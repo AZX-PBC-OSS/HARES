@@ -260,6 +260,10 @@ impl Equipment for HpCooler {
         self.inner.set_sequential_allocation_mode(enabled);
     }
 
+    fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.inner.set_duct_step_context(ctx);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -663,6 +667,10 @@ impl Equipment for GshpCooler {
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.inner.set_sequential_allocation_mode(enabled);
+    }
+
+    fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.inner.set_duct_step_context(ctx);
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -1234,6 +1242,10 @@ impl Equipment for WshpCooler {
         self.inner.set_sequential_allocation_mode(enabled);
     }
 
+    fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.inner.set_duct_step_context(ctx);
+    }
+
     fn reset_stochastic_state(&mut self) {
         // The thermostat's schedule setpoint sources at their seeds and
         // cursors: the warm-up boundary's call, so production reads them
@@ -1563,6 +1575,76 @@ mod tests {
         assert_cooling_delivers_full_nameplate, sample_cooling_step,
     };
 
+    fn dynamic_duct_config(duct_zone_id: Option<u16>, dse_cool: Option<f64>) -> crate::DuctConfig {
+        crate::DuctConfig {
+            dse_cool,
+            duct_zone_id,
+            duct_zone_type: Some("vent_crawlspace_ins_floor_wall".to_string()),
+            duct_house_volume_m3: Some(500.0),
+            duct_supply_leakage_frac: Some(0.05),
+            duct_return_leakage_frac: Some(0.03),
+            duct_supply_ua_w_k: Some(25.0),
+            duct_return_ua_w_k: Some(12.0),
+            duct_supply_area_m2: Some(20.0),
+            duct_return_area_m2: Some(10.0),
+            duct_supply_r_m2_k_w: Some(1.0),
+            duct_return_r_m2_k_w: Some(1.0),
+            ..crate::DuctConfig::default()
+        }
+    }
+
+    fn static_duct_config(duct_zone_id: Option<u16>) -> crate::DuctConfig {
+        crate::DuctConfig {
+            duct_zone_id,
+            duct_zone_type: Some("vent_crawlspace_ins_floor_wall".to_string()),
+            duct_house_volume_m3: Some(500.0),
+            duct_supply_leakage_frac: Some(0.05),
+            duct_return_leakage_frac: Some(0.03),
+            duct_supply_area_m2: Some(20.0),
+            duct_return_area_m2: Some(10.0),
+            duct_supply_r_m2_k_w: Some(1.0),
+            duct_return_r_m2_k_w: Some(1.0),
+            ..crate::DuctConfig::default()
+        }
+    }
+
+    fn dynamic_cooler_config(class: &str, duct: crate::DuctConfig) -> EquipmentConfig {
+        let mut typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.duct = duct;
+        typed.common.shr = Some(0.75);
+        typed.common.fan_power_w = Some(300.0);
+        typed.common.hysteresis_c = Some(1.0);
+        typed.common.capacity_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        typed.common.eir_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        EquipmentConfig::from_typed("dynamic HP cooler".to_string(), class.to_string(), typed)
+            .unwrap()
+    }
+
+    fn dynamic_cooling_env() -> EnvironmentState {
+        let mut env = cooling_env(27.0, 38.0);
+        env.weather.outdoor_humidity_ratio = 0.014;
+        env.zones.push(ZoneState {
+            id: ZoneId(2),
+            temperature_c: 30.0,
+            humidity_ratio: 0.006,
+            volume_m3: 80.0,
+        });
+        env.time_res = ChronoDuration::seconds(900);
+        env
+    }
+
+    fn balanced_duct_context() -> hares_physics::duct_model::DuctStepContext {
+        hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.02,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        }
+    }
+
     fn cooling_env(zone_temp_c: f64, outdoor_c: f64) -> EnvironmentState {
         EnvironmentState {
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
@@ -1680,6 +1762,31 @@ mod tests {
                 data,
             },
         )
+    }
+
+    #[test]
+    fn heat_pump_cooler_wrappers_forward_duct_step_context_to_the_inner_unit() {
+        let ctx = hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.018,
+            mechanical_supply_m3_s: 0.0,
+            mechanical_exhaust_m3_s: 0.025,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+        };
+        let ashp_cfg = single_stage_cooler_config("ASHP Cooler");
+        let mut ashp = HpCooler::ashp_cooler(ashp_cfg);
+        ashp.set_duct_step_context(ctx);
+        assert_eq!(ashp.inner.core.hvac.duct_step_context, ctx);
+
+        let gshp_cfg = single_stage_cooler_config("GSHP Cooler");
+        let mut gshp = GshpCooler::new(gshp_cfg);
+        gshp.set_duct_step_context(ctx);
+        assert_eq!(gshp.inner.core.hvac.duct_step_context, ctx);
+
+        let wshp_cfg = single_stage_cooler_config("WSHP Cooler");
+        let mut wshp = WshpCooler::new(wshp_cfg);
+        wshp.set_duct_step_context(ctx);
+        assert_eq!(wshp.inner.core.hvac.duct_step_context, ctx);
     }
 
     /// The served zone's thermal capacitance the dwelling hands a heat pump
@@ -4274,6 +4381,214 @@ mod tests {
                 u32::from_le_bytes(blob[..4].try_into().unwrap()),
                 8,
                 "{class}: checkpoint blob header must match AC version 8"
+            );
+        }
+    }
+
+    #[test]
+    fn heat_pump_cooler_duct_distribution_follows_four_tiers() {
+        let env = dynamic_cooling_env();
+        // Tier 1: explicit dse_cool discards losses outdoors for both the
+        // Some and None duct-zone spellings.
+        for duct_zone_id in [Some(2), None] {
+            let mut duct = dynamic_duct_config(duct_zone_id, Some(0.8));
+            if duct_zone_id.is_none() {
+                duct.duct_zone_type = None;
+            }
+            let cfg = dynamic_cooler_config("ASHP Cooler", duct);
+            let mut eq = HpCooler::ashp_cooler(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            assert!(!eq.inner.core.hvac.dynamic_ducts_active());
+            assert!((eq.inner.core.hvac.effective_duct_dse() - 0.8).abs() < 1e-12);
+            eq.set_duct_step_context(balanced_duct_context());
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            let duct_loss: f64 = ports
+                .thermal
+                .iter()
+                .filter(|item| item.zone == ZoneId(2))
+                .map(|item| item.sensible_for_category(hares_types::ThermalCategory::DuctLoss))
+                .sum();
+            assert_eq!(
+                duct_loss, 0.0,
+                "Tier 1 must contribute zero duct-zone DuctLoss"
+            );
+        }
+
+        // Tier 2: complete dynamic geometry.
+        let cfg = dynamic_cooler_config("ASHP Cooler", dynamic_duct_config(Some(2), None));
+        let mut dynamic = HpCooler::ashp_cooler(cfg.clone());
+        dynamic.init(&cfg, &env).unwrap();
+        assert!(dynamic.inner.core.hvac.dynamic_ducts_active());
+
+        // Tier 3: corrected static ASHRAE 152 for static geometry without UA
+        // fields; the modeled zone splits a duct fraction, unmodeled is Credit.
+        let cfg = dynamic_cooler_config("ASHP Cooler", static_duct_config(Some(2)));
+        let mut already = HpCooler::ashp_cooler(cfg.clone());
+        already.init(&cfg, &env).unwrap();
+        assert!(!already.inner.core.hvac.dynamic_ducts_active());
+        let dse = already.inner.core.hvac.effective_duct_dse();
+        assert!(dse > 0.0 && dse < 1.0);
+        already.set_duct_step_context(balanced_duct_context());
+        let mut ports = PortSlots::from_declarations(already.ports());
+        already.update_control(&env);
+        already
+            .step(&env, Duration::from_secs(900), &mut ports)
+            .unwrap();
+        let duct_loss: f64 = ports
+            .thermal
+            .iter()
+            .filter(|item| item.zone == ZoneId(2))
+            .map(|item| item.sensible_for_category(hares_types::ThermalCategory::DuctLoss))
+            .sum();
+        assert!(
+            duct_loss < 0.0,
+            "Tier 3 must deposit duct-zone loss, got {duct_loss}"
+        );
+        let cfg = dynamic_cooler_config("ASHP Cooler", static_duct_config(None));
+        let mut credit = HpCooler::ashp_cooler(cfg.clone());
+        credit.init(&cfg, &env).unwrap();
+        assert!(!credit.inner.core.hvac.dynamic_ducts_active());
+        let credit_dse = credit.inner.core.hvac.effective_duct_dse();
+        assert!(credit_dse > 0.0 && credit_dse < 1.0);
+
+        // Tier 4: conditioned-space and absent ducts are unity.
+        let cfg = dynamic_cooler_config("ASHP Cooler", static_duct_config(Some(1)));
+        let mut conditioned = HpCooler::ashp_cooler(cfg.clone());
+        conditioned.init(&cfg, &env).unwrap();
+        assert_eq!(conditioned.inner.core.hvac.effective_duct_dse(), 1.0);
+        let cfg = dynamic_cooler_config("ASHP Cooler", crate::DuctConfig::default());
+        let mut absent = HpCooler::ashp_cooler(cfg.clone());
+        absent.init(&cfg, &env).unwrap();
+        assert_eq!(absent.inner.core.hvac.effective_duct_dse(), 1.0);
+    }
+
+    #[test]
+    fn dynamic_cooling_closes_on_every_heat_pump_cooler_class() {
+        for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let cfg = dynamic_cooler_config(class, dynamic_duct_config(Some(2), None));
+            let env = dynamic_cooling_env();
+            let mut eq: Box<dyn Equipment> =
+                EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &env).unwrap();
+            eq.set_sequential_allocation_mode(true);
+            eq.set_duct_step_context(balanced_duct_context());
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(18.0),
+                cooling_setpoint_c: Some(24.0),
+                deadband_c: None,
+            })
+            .unwrap();
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -4_500.0,
+                degraded: false,
+            })
+            .unwrap();
+            assert_eq!(eq.update_control(&env), OperatingMode::Cooling, "{class}");
+            assert!(
+                eq.ideal_capacity_has_delivery(&env, 24.0, -4_500.0),
+                "{class}"
+            );
+            let empty = PortSlots::from_declarations(eq.ports());
+            let mut ports = empty.clone();
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            let served = ports
+                .thermal
+                .iter()
+                .find(|item| item.zone == ZoneId(1))
+                .map(|item| item.sensible_for_category(hares_types::ThermalCategory::HvacCooling))
+                .unwrap_or(0.0);
+            assert!(
+                (served + 4_500.0).abs() < 1e-3,
+                "{class}: served {served} must close the -4500 W request"
+            );
+            let duct = ports
+                .thermal
+                .iter()
+                .find(|item| item.zone == ZoneId(2))
+                .map(|item| item.sensible_for_category(hares_types::ThermalCategory::DuctLoss))
+                .unwrap_or(0.0);
+            assert!(
+                duct != 0.0,
+                "{class}: physical duct-zone gain must be deposited"
+            );
+            assert!(
+                eq.telemetry()
+                    .get(tk::DUCT_LOSS_W)
+                    .unwrap_or(0.0)
+                    .is_finite(),
+                "{class}"
+            );
+            assert!(
+                eq.telemetry()
+                    .get(tk::DUCT_INFILTRATION_W)
+                    .unwrap_or(f64::NAN)
+                    .is_finite(),
+                "{class}"
+            );
+            hares_types::validate_port_core_thermal_consistency(
+                eq.descriptor(),
+                eq.core_output(),
+                &empty,
+                &ports,
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn dynamic_cooling_checkpoint_and_preview_reuse_match_continuous_step() {
+        let cfg = dynamic_cooler_config("ASHP Cooler", dynamic_duct_config(Some(2), None));
+        let env = dynamic_cooling_env();
+        let mut continuous = HpCooler::ashp_cooler(cfg.clone());
+        continuous.init(&cfg, &env).unwrap();
+        continuous.set_duct_step_context(balanced_duct_context());
+        continuous
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -4_500.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(continuous.update_control(&env), OperatingMode::Cooling);
+        let mut continuous_ports = PortSlots::from_declarations(continuous.ports());
+        continuous
+            .step(&env, Duration::from_secs(900), &mut continuous_ports)
+            .unwrap();
+        let blob = continuous.save_state().unwrap();
+        let mut restored = HpCooler::ashp_cooler(cfg.clone());
+        restored.init(&cfg, &env).unwrap();
+        restored.load_state(&blob).unwrap();
+        restored.set_duct_step_context(balanced_duct_context());
+        restored
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -4_500.0,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(restored.update_control(&env), OperatingMode::Cooling);
+        let mut restored_ports = PortSlots::from_declarations(restored.ports());
+        restored
+            .step(&env, Duration::from_secs(900), &mut restored_ports)
+            .unwrap();
+        for key in [
+            tk::SENSIBLE_COOLING_W,
+            tk::LATENT_COOLING_W,
+            tk::DUCT_LOSS_W,
+            tk::DUCT_INFILTRATION_W,
+            tk::ELECTRIC_KW,
+            tk::PART_LOAD_RATIO,
+        ] {
+            assert_eq!(
+                continuous.telemetry().get(key).map(f64::to_bits),
+                restored.telemetry().get(key).map(f64::to_bits),
+                "{key} must resume bitwise on the first post-restore step"
             );
         }
     }

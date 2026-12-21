@@ -1884,6 +1884,45 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-20: Dynamic duct thermal and airflow modeling, direction-aware
+  duct-zone exfiltration, corrected static ASHRAE 152 fallback, and supply-only
+  ventilation classification. Ducted HVAC equipment now resolves HPXML
+  sum-per-duct `area / R_eff` conductance from `<DuctEffectiveRValue>`, keeps
+  explicit-zero leakage distinct from absent leakage, and runs a coupled
+  zero-allocation duct forward and inverse model over the supply/return plenum,
+  airstream, duct zone, outdoor makeup, and general mechanical supply/exhaust
+  imbalance when one modeled duct zone has complete geometry and a known
+  mechanical direction. A depressurized duct zone receives outdoor makeup; a
+  pressurized duct zone receives none (recorded as the intentional divergence
+  from the non-conservative EnergyPlus EMS `@Abs(Qducts)` shortcut,
+  DIVERGENCES D-066). Static fallback with a modeled duct zone uses
+  `ThermalRegainPolicy::AlreadyModeled` (`DSE_no_regain` capped at clamped `DE`
+  served, `1 - DE` duct zone, remainder outdoors), removing the double credit
+  of duct thermal regain while OCHRE keeps that double credit (DIVERGENCES
+  D-065); the static climate-station lookup reads the dwelling's resolved site
+  coordinates through `DuctConfig`, `GasFurnace` passes its configured stage
+  count plus low-stage capacity and airflow, and `ElectricFurnace` passes its
+  configured stage count with high-speed substitution for absent low-stage
+  fields. Multi-location ducts warn and fall back to static `Credit` with no
+  modeled duct zone. Fixed-stage heating and cooling inverses resolve stage PLF
+  bounds and isolate clamp, saturation, and mechanical-crossover breakpoints
+  analytically while preserving direct `1.0 - cd * (1.0 - plr)` evaluation when
+  no quadratic curve is configured, above-capacity single-airstream requests
+  saturate at the reachable delivery peak, and supply-only and CFIS fans
+  resolve to the coreless `SupplyFan` type. Dynamic ducted heating declares
+  humidity ports on both zones, `duct_infiltration_w` is added as an
+  internal-only telemetry channel, and the dead `seasonal_multiplier` helper is
+  removed. `CHECKPOINT_VERSION` (`36`), the per-equipment HVAC checkpoint
+  versions (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`, `HEATER`
+  `9`, `IDEAL_HVAC` `4`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`),
+  `HARESFS\0 ENVELOPE_VERSION` (`3`), `EnvironmentState`, and the Python API
+  and stubs are unchanged. Exact post-rebase golden, parity, diagnostics, and
+  benchmark measurements are populated below after final recapture. See
+  `docs/PHYSICS_DECISIONS.md` "Dynamic ducts resolve the return plenum,
+  airstream, duct zone, and mechanical imbalance" and "Duct distribution uses
+  four ordered tiers with a corrected static ASHRAE 152 fallback", and
+  `docs/alignment/DIVERGENCES.md` D-065 and D-066.
+
 - 2026-12-20: terrain- and height-corrected dynamic DOE-2 exterior convection,
   safeguarded-Newton exterior-skin balance, and full-column infiltration
   coupling. Outdoor opaque surfaces now evaluate live DOE-2 convection per step

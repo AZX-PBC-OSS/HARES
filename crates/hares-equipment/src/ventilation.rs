@@ -1,4 +1,4 @@
-//! Mechanical ventilation equipment: exhaust fans, balanced fans, HRV, and ERV.
+//! Mechanical ventilation equipment: exhaust fans, supply fans, balanced fans, HRV, and ERV.
 //!
 //! Models residential mechanical ventilation per ASHRAE 62.2 with optional
 //! heat/energy recovery. Better than OCHRE (which uses ScheduledLoad) by
@@ -17,6 +17,7 @@ use hares_physics::air_properties::dry_air_density_kg_m3;
 use hares_physics::constants::{
     CP_DRY_AIR_J_KG_K, LATENT_HEAT_VAPORISATION_0C_J_KG, SEA_LEVEL_PRESSURE_PA,
 };
+use hares_physics::duct_model::MechanicalVentilationDirection;
 use hares_physics::psychrometrics::moist_air_enthalpy;
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 use hares_types::{
@@ -57,11 +58,15 @@ pub struct VentilationConfig {
     /// and is split equally between supply and exhaust fans. For exhaust-only systems
     /// this is the single exhaust fan power.
     pub fan_power_w: Option<f64>,
-    /// Rated supply fan power (W) for balanced systems.
+    /// Rated supply fan power (W).
     /// When both supply and exhaust fan power are provided, fan_power_w
-    /// is ignored. For exhaust-only systems this should be None or 0.
+    /// is ignored. A lone supply_fan_power_w is accepted only for a supply-only
+    /// fan (exhaust side 0 W); any other single-sided combination fails closed.
+    /// For exhaust-only systems this should be None or 0.
     pub supply_fan_power_w: Option<f64>,
     /// Rated exhaust fan power (W). See supply_fan_power_w for interaction rules.
+    /// A lone exhaust_fan_power_w is accepted only for an exhaust-only fan
+    /// (supply side 0 W).
     pub exhaust_fan_power_w: Option<f64>,
     pub sensible_effectiveness: Option<f64>,
     pub latent_effectiveness: Option<f64>,
@@ -98,7 +103,8 @@ pub struct VentilationConfig {
     /// at roughly −25 °C outdoor air temperature.
     /// EnergyPlus HeatRecovery.cc:2997,3035.
     pub defrost_time_increase_rate_per_k: Option<f64>,
-    /// Ventilation type: "exhaust_fan", "balanced", "hrv", or "erv"
+    /// Ventilation type: "exhaust_fan", "supply only" (also "supply_fan" or
+    /// "supply fan"), "balanced", "hrv", or "erv".
     pub ventilation_type: Option<String>,
     /// Whether the system is balanced (balanced fan, HRV, or ERV: supply and
     /// exhaust) or one-directional (exhaust/supply). When unset, resolved from
@@ -116,15 +122,50 @@ impl VentilationConfig {
     /// HRV, or an ERV exchanges supply and exhaust; an exhaust or supply
     /// fan moves air one way). A type string the equipment would reject
     /// resolves as unbalanced here: the equipment's init fails the build
-    /// with the typed error naming the accepted spellings, so this arm is
-    /// never the simulation's answer.
+    /// with the typed error naming the accepted spellings, so this fallback
+    /// is never the simulation's answer.
     pub fn resolved_balanced(&self) -> bool {
-        match self.balanced {
+        self.resolved_mechanical_direction() == MechanicalVentilationDirection::Balanced
+    }
+
+    /// The mechanical supply/exhaust direction the dynamic duct model reads,
+    /// derived from the same configuration fields as [`Self::resolved_balanced`]:
+    /// a balanced system is [`MechanicalVentilationDirection::Balanced`]; an
+    /// unbalanced system is `Supply` for a supply-only declaration and
+    /// `Exhaust` for the exhaust aliases. An explicit unbalanced declaration
+    /// with no ventilation type cannot establish a direction and falls back to
+    /// `Unknown`, which makes the dynamic duct model fail closed to its static
+    /// path rather than guess a baseline.
+    #[must_use]
+    pub fn resolved_mechanical_direction(&self) -> MechanicalVentilationDirection {
+        Self::resolve_mechanical_direction(self.balanced, self.ventilation_type.as_deref())
+    }
+
+    /// Resolve the mechanical direction from the two fields that carry it:
+    /// the explicit balance flag and the ventilation-type spelling. A balanced
+    /// resolution always wins; an unbalanced one reads a supply-only spelling
+    /// as `Supply`, the exhaust aliases as `Exhaust`, and anything else
+    /// (including an explicit unbalanced flag with no type) as `Unknown`.
+    #[must_use]
+    pub fn resolve_mechanical_direction(
+        balanced: Option<bool>,
+        ventilation_type: Option<&str>,
+    ) -> MechanicalVentilationDirection {
+        let parsed = parse_ventilation_type(ventilation_type);
+        let resolved_balanced = match balanced {
             Some(balanced) => balanced,
             None => matches!(
-                parse_ventilation_type(self.ventilation_type.as_deref()),
+                parsed,
                 Ok(VentilationType::Balanced) | Ok(VentilationType::Hrv) | Ok(VentilationType::Erv)
             ),
+        };
+        if resolved_balanced {
+            return MechanicalVentilationDirection::Balanced;
+        }
+        match parsed {
+            Ok(VentilationType::SupplyFan) => MechanicalVentilationDirection::Supply,
+            Ok(VentilationType::ExhaustFan) => MechanicalVentilationDirection::Exhaust,
+            _ => MechanicalVentilationDirection::Unknown,
         }
     }
 }
@@ -227,10 +268,10 @@ impl VentilationConfig {
     /// Validate and resolve the opt-in economizer bypass for
     /// `ventilation_type`, returning `None` when all three fields are absent.
     ///
-    /// Fails closed on a coreless type (`ExhaustFan` or `Balanced`, prefixing
-    /// `unit_name` when called from init), on an incomplete triple naming
-    /// every missing field, on any non-finite field naming the field and
-    /// value, and on an inverted outdoor range
+    /// Fails closed on a coreless type (`ExhaustFan`, `SupplyFan`, or
+    /// `Balanced`, prefixing `unit_name` when called from init), on an
+    /// incomplete triple naming every missing field, on any non-finite field
+    /// naming the field and value, and on an inverted outdoor range
     /// (`bypass_temp_min_c > bypass_temp_max_c`, allowing `min == max` as the
     /// legal single-point band).
     fn resolve_bypass_for(
@@ -244,7 +285,9 @@ impl VentilationConfig {
             return Ok(None);
         }
         match ventilation_type {
-            VentilationType::ExhaustFan | VentilationType::Balanced => {
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced => {
                 let prefix = match unit_name {
                     Some(name) => format!("{name}: "),
                     None => String::new(),
@@ -381,6 +424,8 @@ const BYPASS_SUPPLY_FAN_POWER_FRACTION: f64 = 0.6;
 pub enum VentilationType {
     /// Simple exhaust fan -- no recovery.
     ExhaustFan,
+    /// Supply-only fan -- no recovery, supply-side fan power, no defrost.
+    SupplyFan,
     /// Balanced supply/exhaust fan with no heat-recovery core: equal supply
     /// and exhaust flow, zero sensible and latent recovery, no bypass and no
     /// defrost. Distinct from `Hrv` so a coreless balanced fan never
@@ -397,6 +442,7 @@ impl VentilationType {
     fn equipment_type_name(self) -> &'static str {
         match self {
             VentilationType::ExhaustFan => "ExhaustFan",
+            VentilationType::SupplyFan => "SupplyFan",
             VentilationType::Balanced => "Balanced",
             VentilationType::Hrv => "HRV",
             VentilationType::Erv => "ERV",
@@ -423,17 +469,18 @@ fn parse_ventilation_type(raw: Option<&str>) -> crate::Result<VentilationType> {
     };
     let value = raw.trim().to_ascii_lowercase();
     match value.as_str() {
-        "exhaust_fan" | "exhaust fan" | "exhaust only" | "supply only" | "whole house fan" => {
+        "exhaust_fan" | "exhaust fan" | "exhaust only" | "whole house fan" => {
             Ok(VentilationType::ExhaustFan)
         }
+        "supply only" | "supply_fan" | "supply fan" => Ok(VentilationType::SupplyFan),
         "balanced" => Ok(VentilationType::Balanced),
         "hrv" | "heat recovery ventilator" => Ok(VentilationType::Hrv),
         "erv" | "energy recovery ventilator" => Ok(VentilationType::Erv),
         _ => Err(HaresError::Equipment(format!(
             "unrecognised ventilation_type '{value}'; \
              expected one of: exhaust_fan, exhaust fan, exhaust only, supply only, \
-             whole house fan, balanced, hrv, heat recovery ventilator, erv, \
-             energy recovery ventilator"
+             supply_fan, supply fan, whole house fan, balanced, hrv, \
+             heat recovery ventilator, erv, energy recovery ventilator"
         ))),
     }
 }
@@ -681,7 +728,9 @@ impl Ventilation {
         bypass_active: bool,
     ) -> f64 {
         match self.ventilation_type {
-            VentilationType::ExhaustFan | VentilationType::Balanced => return 0.0,
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced => return 0.0,
             VentilationType::Hrv | VentilationType::Erv => {}
         }
         if bypass_active {
@@ -694,7 +743,10 @@ impl Ventilation {
     fn compute_effective_latent_effectiveness(&self, t_outdoor_c: f64, bypass_active: bool) -> f64 {
         match self.ventilation_type {
             VentilationType::Erv => {}
-            VentilationType::ExhaustFan | VentilationType::Balanced | VentilationType::Hrv => {
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced
+            | VentilationType::Hrv => {
                 return 0.0;
             }
         }
@@ -712,7 +764,10 @@ impl Ventilation {
     fn check_effective_effectiveness_range(&self) -> crate::Result<()> {
         match self.ventilation_type {
             VentilationType::ExhaustFan => {}
-            VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv => {
+            VentilationType::SupplyFan
+            | VentilationType::Balanced
+            | VentilationType::Hrv
+            | VentilationType::Erv => {
                 let rated = self.sensible_effectiveness;
                 if !(0.0..=rated).contains(&self.effective_sensible_effectiveness) {
                     return Err(HaresError::InvariantViolation {
@@ -754,15 +809,24 @@ impl Ventilation {
 
         self.flow_rate_m3_s = c.flow_rate_m3_s;
 
-        // A balanced fan has no heat-recovery core: a supplied non-zero
+        // A coreless fan has no heat-recovery core: a supplied non-zero
         // sensible or latent rating cannot be honoured, so fail closed
         // rather than silently dropping the recovery the caller asked for.
-        if self.ventilation_type == VentilationType::Balanced {
+        let coreless = matches!(
+            self.ventilation_type,
+            VentilationType::Balanced | VentilationType::SupplyFan
+        );
+        if coreless {
             let sensible_supplied = c.sensible_effectiveness.unwrap_or(0.0);
             let latent_supplied = c.latent_effectiveness.unwrap_or(0.0);
             if sensible_supplied != 0.0 || latent_supplied != 0.0 {
+                let label = match self.ventilation_type {
+                    VentilationType::Balanced => "balanced",
+                    VentilationType::SupplyFan => "supply-only",
+                    _ => unreachable!("coreless check covers only balanced and supply fans"),
+                };
                 return Err(HaresError::Equipment(format!(
-                    "{}: balanced ventilation has no heat-recovery core; \
+                    "{}: {label} ventilation has no heat-recovery core; \
                      sensible_effectiveness and latent_effectiveness must be omitted \
                      or zero, got sensible_effectiveness={sensible_supplied}, \
                      latent_effectiveness={latent_supplied}",
@@ -771,34 +835,64 @@ impl Ventilation {
             }
         }
 
-        // Resolve fan power: prefer explicit supply/exhaust, fall back to fan_power_w.
+        // Resolve fan power: prefer explicit supply/exhaust, fall back to
+        // fan_power_w. A lone per-side value is valid only on its matching
+        // single-fan type; anything else fails closed rather than silently
+        // discarding the explicit watts.
         match (c.supply_fan_power_w, c.exhaust_fan_power_w) {
             (Some(s), Some(e)) => {
                 self.supply_fan_power_w = s;
                 self.exhaust_fan_power_w = e;
             }
-            _ => {
+            (Some(s), None) if self.ventilation_type == VentilationType::SupplyFan => {
+                self.supply_fan_power_w = s;
+                self.exhaust_fan_power_w = 0.0;
+            }
+            (None, Some(e)) if self.ventilation_type == VentilationType::ExhaustFan => {
+                self.supply_fan_power_w = 0.0;
+                self.exhaust_fan_power_w = e;
+            }
+            (Some(_), None) => {
+                return Err(HaresError::Equipment(format!(
+                    "{}: {} ventilation received supply_fan_power_w without \
+                     exhaust_fan_power_w; provide both sides or use fan_power_w",
+                    self.descriptor.name,
+                    self.ventilation_type.equipment_type_name()
+                )));
+            }
+            (None, Some(_)) => {
+                return Err(HaresError::Equipment(format!(
+                    "{}: {} ventilation received exhaust_fan_power_w without \
+                     supply_fan_power_w; provide both sides or use fan_power_w",
+                    self.descriptor.name,
+                    self.ventilation_type.equipment_type_name()
+                )));
+            }
+            (None, None) => {
                 let total = c.fan_power_w.unwrap_or(DEFAULT_FAN_POWER_W);
-                let is_balanced = matches!(
-                    self.ventilation_type,
-                    VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv
-                );
-                if is_balanced {
-                    tracing::info!(
-                        total_fan_power_w = total,
-                        "fan_power_w used as total for balanced system; \
-                         splitting equally between supply and exhaust"
-                    );
-                    self.supply_fan_power_w = total / 2.0;
-                    self.exhaust_fan_power_w = total / 2.0;
-                } else {
-                    self.supply_fan_power_w = 0.0;
-                    self.exhaust_fan_power_w = total;
+                match self.ventilation_type {
+                    VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv => {
+                        tracing::info!(
+                            total_fan_power_w = total,
+                            "fan_power_w used as total for balanced system; \
+                             splitting equally between supply and exhaust"
+                        );
+                        self.supply_fan_power_w = total / 2.0;
+                        self.exhaust_fan_power_w = total / 2.0;
+                    }
+                    VentilationType::SupplyFan => {
+                        self.supply_fan_power_w = total;
+                        self.exhaust_fan_power_w = 0.0;
+                    }
+                    VentilationType::ExhaustFan => {
+                        self.supply_fan_power_w = 0.0;
+                        self.exhaust_fan_power_w = total;
+                    }
                 }
             }
         }
         let default_sensible_effectiveness = match self.ventilation_type {
-            VentilationType::Balanced => 0.0,
+            VentilationType::Balanced | VentilationType::SupplyFan => 0.0,
             VentilationType::ExhaustFan | VentilationType::Hrv | VentilationType::Erv => {
                 DEFAULT_SENSIBLE_EFFECTIVENESS
             }
@@ -850,6 +944,24 @@ impl Ventilation {
         self.unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&self.descriptor.name);
 
         Ok(())
+    }
+
+    /// The forced flow the committing step computes from its current control,
+    /// schedule, bus availability, and unavailable-period gates, without
+    /// advancing any equipment state.
+    fn flow_rate_for(&self, env: &EnvironmentState) -> crate::Result<f64> {
+        let period_zeroed = self.unavailable_mask.is_zeroed(env.unavailable_periods);
+        if self.mode == OperatingMode::Off
+            || self.dr_level == DRLevel::GridEmergency
+            || !env.grid.bus_energized(self.electrical_bus_id())
+            || period_zeroed
+        {
+            return Ok(0.0);
+        }
+        let schedule_frac = self.schedule_source.value_at_stateless(env)?;
+        let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
+        let flow = availability.served(self.flow_rate_m3_s * schedule_frac);
+        Ok(if flow > 0.0 { flow } else { 0.0 })
     }
 }
 
@@ -904,7 +1016,9 @@ impl Equipment for Ventilation {
                     ));
                 }
             }
-            VentilationType::ExhaustFan | VentilationType::Balanced => {}
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced => {}
         }
         parameters
     }
@@ -1200,12 +1314,12 @@ impl Equipment for Ventilation {
         let eff_s = self.compute_effective_sensible_effectiveness(t_outdoor_c, bypass_active);
         let eff_l = self.compute_effective_latent_effectiveness(t_outdoor_c, bypass_active);
 
-        // A coreless balanced fan has no recovery core to frost-protect, so
-        // it reports no defrost derating and takes no supply-fan power
+        // A coreless fan has no recovery core to frost-protect, so it
+        // reports no defrost derating and takes no supply-fan power
         // reduction. The recovering types and the exhaust fan keep their
         // existing defrost behavior.
         let defrost_fraction = match self.ventilation_type {
-            VentilationType::Balanced => 0.0,
+            VentilationType::Balanced | VentilationType::SupplyFan => 0.0,
             VentilationType::ExhaustFan | VentilationType::Hrv | VentilationType::Erv => {
                 self.compute_defrost_fraction(t_outdoor_c)
             }
@@ -1419,6 +1533,13 @@ impl Equipment for Ventilation {
 
     fn effective_ventilation_flow_m3_s(&self) -> Option<f64> {
         Some(self.effective_flow_rate_m3_s)
+    }
+
+    fn preview_effective_ventilation_flow_m3_s(
+        &self,
+        env: &EnvironmentState,
+    ) -> Option<crate::Result<f64>> {
+        Some(self.flow_rate_for(env))
     }
 
     fn resolved_zip(&self) -> Option<ResolvedZip> {
@@ -1959,13 +2080,19 @@ mod tests {
             "exhaust_fan",
             "exhaust fan",
             "exhaust only",
-            "supply only",
             "whole house fan",
         ] {
             assert_eq!(
                 parse_ventilation_type(Some(text)).unwrap(),
                 VentilationType::ExhaustFan,
                 "text '{text}' must map to ExhaustFan"
+            );
+        }
+        for text in ["supply only", "supply_fan", "supply fan"] {
+            assert_eq!(
+                parse_ventilation_type(Some(text)).unwrap(),
+                VentilationType::SupplyFan,
+                "text '{text}' must map to SupplyFan"
             );
         }
         for text in ["hrv", "heat recovery ventilator"] {
@@ -3220,6 +3347,39 @@ mod tests {
         assert!((fan.schedule_source.value_at(&env).unwrap() - (8.0 / 24.0)).abs() < 1e-9);
     }
 
+    #[test]
+    fn resolved_mechanical_direction_maps_types_and_falls_back_to_unknown() {
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+
+        let direction = |balanced: Option<bool>, ventilation_type: Option<&str>| {
+            let mut cfg = minimal_ventilation_config();
+            cfg.balanced = balanced;
+            cfg.ventilation_type = ventilation_type.map(str::to_string);
+            cfg.resolved_mechanical_direction()
+        };
+
+        assert_eq!(direction(None, Some("hrv")), Direction::Balanced);
+        assert_eq!(direction(None, Some("erv")), Direction::Balanced);
+        assert_eq!(direction(None, Some("balanced")), Direction::Balanced);
+        assert_eq!(
+            direction(Some(true), Some("exhaust_fan")),
+            Direction::Balanced
+        );
+        assert_eq!(direction(None, Some("exhaust_fan")), Direction::Exhaust);
+        assert_eq!(direction(None, Some("exhaust only")), Direction::Exhaust);
+        assert_eq!(
+            direction(Some(false), Some("whole house fan")),
+            Direction::Exhaust
+        );
+        assert_eq!(direction(None, Some("supply only")), Direction::Supply);
+        assert_eq!(
+            direction(Some(false), Some("supply only")),
+            Direction::Supply
+        );
+        assert_eq!(direction(Some(false), None), Direction::Unknown);
+        assert_eq!(direction(Some(false), Some("hrv")), Direction::Unknown);
+    }
+
     /// A balanced fan is a 50/50 supply/exhaust pair with no heat-recovery
     /// core: `fan_power_w` splits equally, both ratings default to zero, and
     /// the type resolves as balanced for the envelope's recovery gate.
@@ -3301,6 +3461,195 @@ mod tests {
             );
             assert_eq!(fan.telemetry().get(tk::SENSIBLE_RECOVERY_W), Some(0.0));
             assert_eq!(fan.telemetry().get(tk::LATENT_RECOVERY_W), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn supply_only_ventilation_assigns_supply_fan_power_and_skips_defrost() {
+        for spelling in ["supply only", "supply_fan", "supply fan"] {
+            let typed_cfg = VentilationConfig {
+                ventilation_type: Some(spelling.to_string()),
+                balanced: Some(false),
+                fan_power_w: Some(40.0),
+                supply_fan_power_w: None,
+                exhaust_fan_power_w: None,
+                ..minimal_ventilation_config()
+            };
+            assert_eq!(
+                typed_cfg.resolved_mechanical_direction(),
+                MechanicalVentilationDirection::Supply,
+                "spelling '{spelling}' must resolve Supply mechanical direction"
+            );
+            let cfg = EquipmentConfig::from_typed(
+                "Supply Fan".to_string(),
+                "Ventilation Fan".to_string(),
+                typed_cfg,
+            )
+            .expect("supply-only config builds");
+            for t_outdoor in [10.0, -20.0] {
+                let mut fan = Ventilation::new(cfg.clone());
+                let e = env(t_outdoor, 20.0);
+                fan.init(&cfg, &e).unwrap_or_else(|err| {
+                    panic!("spelling '{spelling}' must initialize as a supply fan, got: {err}")
+                });
+                assert_ne!(
+                    fan.descriptor().equipment_type,
+                    "ExhaustFan",
+                    "spelling '{spelling}' must not classify as ExhaustFan"
+                );
+                assert!(
+                    (fan.supply_fan_power_w - 40.0).abs() < 1e-9,
+                    "spelling '{spelling}': expected 40 W supply fan power, got {}",
+                    fan.supply_fan_power_w
+                );
+                assert!(
+                    fan.exhaust_fan_power_w.abs() < 1e-9,
+                    "spelling '{spelling}': expected 0 W exhaust fan power, got {}",
+                    fan.exhaust_fan_power_w
+                );
+                let mut ports = PortSlots {
+                    thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                    ..PortSlots::default()
+                };
+                fan.step(&e, Duration::from_secs(300), &mut ports)
+                    .expect("supply fan step");
+                assert_eq!(
+                    fan.telemetry().get(tk::VENT_SUPPLY_FAN_POWER_W),
+                    Some(40.0),
+                    "spelling '{spelling}' at {t_outdoor} C must publish full supply fan power \
+                     without core defrost derating"
+                );
+                assert_eq!(
+                    fan.telemetry().get(tk::VENT_EXHAUST_FAN_POWER_W),
+                    Some(0.0),
+                    "spelling '{spelling}' at {t_outdoor} C must publish 0 W exhaust fan power"
+                );
+                assert_eq!(
+                    fan.telemetry().get(tk::FAN_POWER_W),
+                    Some(40.0),
+                    "spelling '{spelling}' at {t_outdoor} C must preserve total fan power"
+                );
+            }
+        }
+    }
+
+    /// A supply-only fan is coreless just like a balanced fan: a supplied
+    /// non-zero recovery rating must fail closed rather than being dropped.
+    #[test]
+    fn supply_only_ventilation_rejects_non_zero_recovery_effectiveness() {
+        let e = env(10.0, 20.0);
+        for (sensible, latent) in [(Some(0.5), None), (None, Some(0.1)), (Some(0.1), Some(0.2))] {
+            let cfg = EquipmentConfig::from_typed(
+                "Supply Fan".to_string(),
+                "Ventilation Fan".to_string(),
+                VentilationConfig {
+                    ventilation_type: Some("supply only".to_string()),
+                    sensible_effectiveness: sensible,
+                    latent_effectiveness: latent,
+                    ..minimal_ventilation_config()
+                },
+            )
+            .unwrap();
+            let mut fan = Ventilation::new(cfg.clone());
+            let err = fan
+                .init(&cfg, &e)
+                .expect_err("non-zero recovery on a supply-only fan must fail init");
+            match err {
+                HaresError::Equipment(msg) => assert!(
+                    msg.contains("supply"),
+                    "the error must name the supply-only type, got: {msg}"
+                ),
+                other => panic!("expected Equipment error, got {other:?}"),
+            }
+        }
+    }
+
+    /// A lone per-side fan power is accepted only on its matching single-fan
+    /// type; every mismatch fails closed naming the unit, type, and side.
+    #[test]
+    fn single_sided_fan_power_accepts_only_matching_single_fan_type() {
+        let build =
+            |name: &str, ventilation_type: &str, supply: Option<f64>, exhaust: Option<f64>| {
+                EquipmentConfig::from_typed(
+                    name.to_string(),
+                    "Ventilation Fan".to_string(),
+                    VentilationConfig {
+                        ventilation_type: Some(ventilation_type.to_string()),
+                        fan_power_w: None,
+                        supply_fan_power_w: supply,
+                        exhaust_fan_power_w: exhaust,
+                        ..minimal_ventilation_config()
+                    },
+                )
+                .unwrap()
+            };
+
+        let supply_cfg = build("Supply Fan", "supply only", Some(45.0), None);
+        let mut supply_fan = Ventilation::new(supply_cfg.clone());
+        supply_fan
+            .init(&supply_cfg, &env(10.0, 20.0))
+            .expect("lone supply power on a supply-only fan must initialize");
+        assert_eq!(supply_fan.supply_fan_power_w, 45.0);
+        assert_eq!(supply_fan.exhaust_fan_power_w, 0.0);
+
+        let exhaust_cfg = build("Exhaust Fan", "exhaust_fan", None, Some(45.0));
+        let mut exhaust_fan = Ventilation::new(exhaust_cfg.clone());
+        exhaust_fan
+            .init(&exhaust_cfg, &env(10.0, 20.0))
+            .expect("lone exhaust power on an exhaust-only fan must initialize");
+        assert_eq!(exhaust_fan.supply_fan_power_w, 0.0);
+        assert_eq!(exhaust_fan.exhaust_fan_power_w, 45.0);
+
+        for (label, ventilation_type, supply, exhaust, side) in [
+            (
+                "Supply Fan",
+                "supply only",
+                None,
+                Some(45.0),
+                "exhaust_fan_power_w",
+            ),
+            (
+                "Exhaust Fan",
+                "exhaust_fan",
+                Some(45.0),
+                None,
+                "supply_fan_power_w",
+            ),
+            (
+                "Balanced Fan",
+                "balanced",
+                Some(45.0),
+                None,
+                "supply_fan_power_w",
+            ),
+            (
+                "Balanced Fan",
+                "balanced",
+                None,
+                Some(45.0),
+                "exhaust_fan_power_w",
+            ),
+            ("HRV", "hrv", Some(45.0), None, "supply_fan_power_w"),
+            ("ERV", "erv", None, Some(45.0), "exhaust_fan_power_w"),
+        ] {
+            let cfg = build(label, ventilation_type, supply, exhaust);
+            let mut fan = Ventilation::new(cfg.clone());
+            let err = fan
+                .init(&cfg, &env(10.0, 20.0))
+                .expect_err("mismatched lone fan power must fail closed");
+            match err {
+                HaresError::Equipment(msg) => {
+                    assert!(
+                        msg.contains(label),
+                        "error must name the unit '{label}', got: {msg}"
+                    );
+                    assert!(
+                        msg.contains(side),
+                        "error must name the supplied side '{side}', got: {msg}"
+                    );
+                }
+                other => panic!("expected Equipment error, got {other:?}"),
+            }
         }
     }
 

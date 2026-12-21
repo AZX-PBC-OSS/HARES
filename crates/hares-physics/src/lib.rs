@@ -7,6 +7,7 @@ pub mod ashrae152;
 pub mod biquadratic;
 pub mod borehole;
 pub mod constants;
+pub mod duct_model;
 pub mod film_coefficients;
 pub mod ground;
 pub mod hvac_ratings;
@@ -30,6 +31,12 @@ pub mod test_utils;
 mod tracing_capture;
 
 pub use constants::*;
+pub use duct_model::{
+    DuctAirstreamModel, DuctConditions, DuctErBackupOutcome, DuctForwardResult, DuctInverseOutcome,
+    DuctInverseSolution, DuctOperation, DuctSensibleResponse, DuctStage, DuctStepContext,
+    LinearAirstreamModel, MechanicalVentilationDirection, PreparedDuctStage,
+    linear_plf_sensible_critical_points,
+};
 pub use hvac_ratings::*;
 
 /// The residential electrical service domain types, re-exported so the
@@ -41,12 +48,12 @@ pub use hares_types::electrical_service::{
 };
 
 /// Verify that a specific heat value is physically plausible for building
-/// materials (100–3000 J/(kg·K)).  Values outside this range indicate either
+/// materials (100-3000 J/(kg·K)).  Values outside this range indicate either
 /// unit confusion (kJ vs J) or data corruption.
 ///
 /// Range derived from ASHRAE HoF 2021 Ch.26 material properties table:
 /// common structural materials span ~450 J/(kg·K) (steel) to
-/// ~2400 J/(kg·K) (wood).  100–3000 J/(kg·K) provides a generous margin
+/// ~2400 J/(kg·K) (wood).  100-3000 J/(kg·K) provides a generous margin
 /// that catches kJ/kg-K values mistakenly entered as J/kg-K (1000× off).
 ///
 /// Unconditional in every build profile: the value is user input, so a
@@ -88,7 +95,7 @@ mod tests {
 
     #[test]
     fn specific_heat_at_kj_scale_is_an_error() {
-        // 837400 J/kg-K would be 837.4 kJ/kg-K — the kind of unit mismatch
+        // 837400 J/kg-K would be 837.4 kJ/kg-K, the kind of unit mismatch
         // this check is designed to catch.
         let result = check_specific_heat_plausible(837_400.0, "gypsum (kJ mistaken as J)");
         assert!(result.is_err(), "kJ-scale values must be a typed error");

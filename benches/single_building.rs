@@ -44,6 +44,30 @@ fn bench_single_building(c: &mut Criterion) {
     group.finish();
 }
 
+/// The dynamic-duct entry's bench: a synthetic dwelling with explicit duct
+/// geometry and cold weather so the coupled dynamic duct model runs on every
+/// HVAC step, asserted outside the timed region before measuring.
+fn bench_dynamic_ducts(c: &mut Criterion) {
+    let temp = tempfile::tempdir().expect("benchmark directory");
+    let dir = temp.path();
+    let config = common::dynamic_duct_config(dir, chrono::Duration::days(30));
+    common::assert_dynamic_ducts_active(&config, 24);
+
+    let engine = SimulationEngine::new();
+    let mut group = c.benchmark_group("dynamic_ducts");
+    group.sample_size(10);
+    group.warm_up_time(Duration::from_secs(1));
+    group.measurement_time(Duration::from_secs(2));
+    group.bench_function("30_day", |b| {
+        b.iter(|| {
+            let _ = engine
+                .run(config.clone())
+                .expect("dynamic ducts benchmark run");
+        });
+    });
+    group.finish();
+}
+
 /// The destinations entry's bench: the output pipeline's share of a run
 /// under the four destination shapes the measurement compares.
 fn bench_output_destination(c: &mut Criterion) {
@@ -109,5 +133,10 @@ fn bench_output_destination(c: &mut Criterion) {
     group.finish();
 }
 
-criterion_group!(benches, bench_single_building, bench_output_destination);
+criterion_group!(
+    benches,
+    bench_single_building,
+    bench_output_destination,
+    bench_dynamic_ducts
+);
 criterion_main!(benches);

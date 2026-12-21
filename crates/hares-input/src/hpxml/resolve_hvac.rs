@@ -119,7 +119,10 @@ pub struct DuctDseParams {
     zone_id: Option<u16>,
     zone_type: Option<String>,
     house_volume_m3: f64,
-    supply_leakage_frac: f64,
+    /// Sum of the explicit dimensionless leakage fractions parsed on supply
+    /// ducts, or `None` when no supply duct declared a Percent/Fraction
+    /// measurement. An explicit `Some(0.0)` is distinct from absent.
+    supply_leakage_frac: Option<f64>,
     /// Raw supply-side CFM25 leakage (volumetric flow at 25 Pa).
     /// Converted to fraction in `compute_duct_config` once fan airflow
     /// is available, then added to `supply_leakage_frac` from independent
@@ -132,7 +135,11 @@ pub struct DuctDseParams {
     supply_cfm25_present: bool,
     supply_area_m2: f64,
     supply_r_m2_k_w: f64,
-    return_leakage_frac: f64,
+    /// Summed supply conductance across the distribution ducts, `area / R_eff`
+    /// per duct, or `None` when any participating duct lacks an effective
+    /// R-value or the ducts span more than one unconditioned zone.
+    supply_ua_w_k: Option<f64>,
+    return_leakage_frac: Option<f64>,
     /// Raw return-side CFM25 leakage (volumetric flow at 25 Pa).
     /// See `supply_leakage_cfm25` for conversion semantics.
     return_leakage_cfm25: f64,
@@ -141,39 +148,40 @@ pub struct DuctDseParams {
     return_cfm25_present: bool,
     return_area_m2: f64,
     return_r_m2_k_w: f64,
+    /// Summed return conductance across the distribution ducts, `area / R_eff`
+    /// per duct, or `None` when any participating duct lacks an effective
+    /// R-value or the ducts span more than one unconditioned zone.
+    return_ua_w_k: Option<f64>,
     latitude_deg: f64,
     longitude_deg: f64,
 }
 
 impl DuctDseParams {
-    /// Whether a duct zone type is configured, so a rebuild computes the
-    /// ASHRAE 152 duct DSE from the building and autosized capacity.
+    /// Whether a duct zone type is configured, so a rebuild carries the
+    /// building's resolved duct geometry through the autosized capacity.
     #[must_use]
     pub fn has_duct_zone_type(&self) -> bool {
         self.zone_type.is_some()
     }
 
     fn insert_into_map(&self, params: &mut Map<String, Value>) {
-        if self.zone_id.is_none() || self.zone_type.is_none() {
+        let Some(zone_type) = &self.zone_type else {
             return;
-        }
+        };
         if let Some(zone_id) = self.zone_id {
             params.insert("duct_zone_id".to_string(), json!(zone_id));
         }
-        if let Some(zone_type) = &self.zone_type {
-            params.insert(
-                "duct_zone_type".to_string(),
-                Value::String(zone_type.clone()),
-            );
-        }
+        params.insert(
+            "duct_zone_type".to_string(),
+            Value::String(zone_type.clone()),
+        );
         params.insert(
             "duct_house_volume_m3".to_string(),
             json!(self.house_volume_m3),
         );
-        params.insert(
-            "duct_supply_leakage_frac".to_string(),
-            json!(self.supply_leakage_frac),
-        );
+        if let Some(frac) = self.supply_leakage_frac {
+            params.insert("duct_supply_leakage_frac".to_string(), json!(frac));
+        }
         params.insert(
             "duct_supply_area_m2".to_string(),
             json!(self.supply_area_m2),
@@ -182,10 +190,12 @@ impl DuctDseParams {
             "duct_supply_r_m2_k_w".to_string(),
             json!(self.supply_r_m2_k_w),
         );
-        params.insert(
-            "duct_return_leakage_frac".to_string(),
-            json!(self.return_leakage_frac),
-        );
+        if let Some(ua) = self.supply_ua_w_k {
+            params.insert("duct_supply_ua_w_k".to_string(), json!(ua));
+        }
+        if let Some(frac) = self.return_leakage_frac {
+            params.insert("duct_return_leakage_frac".to_string(), json!(frac));
+        }
         params.insert(
             "duct_return_area_m2".to_string(),
             json!(self.return_area_m2),
@@ -194,6 +204,9 @@ impl DuctDseParams {
             "duct_return_r_m2_k_w".to_string(),
             json!(self.return_r_m2_k_w),
         );
+        if let Some(ua) = self.return_ua_w_k {
+            params.insert("duct_return_ua_w_k".to_string(), json!(ua));
+        }
         params.insert("duct_latitude_deg".to_string(), json!(self.latitude_deg));
         params.insert("duct_longitude_deg".to_string(), json!(self.longitude_deg));
     }
@@ -204,10 +217,13 @@ impl DuctDseParams {
 #[derive(Default)]
 struct DuctSideTotals {
     leakage_fraction: f64,
+    leakage_fraction_present: bool,
     leakage_cfm25: f64,
     cfm25_present: bool,
     area_m2: f64,
     r_area_product: f64,
+    ua_w_k: f64,
+    ua_incomplete: bool,
     count: u32,
 }
 
@@ -220,26 +236,55 @@ impl DuctSideTotals {
     /// nominal value for the same leak and is excluded so the two cannot
     /// double-count.
     fn add(&mut self, duct: &DuctSystem, weight: f64) {
-        let area = duct.surface_area_m2.unwrap_or(0.0) * weight;
+        let area_opt = duct.surface_area_m2;
+        let area = area_opt.unwrap_or(0.0) * weight;
         self.area_m2 += area;
         self.r_area_product += area * duct.insulation_r_value_m2_k_w.unwrap_or(0.0);
         self.count += 1;
+        match (area_opt, duct.effective_r_value_m2_k_w) {
+            (Some(duct_area), Some(r_eff))
+                if duct_area.is_finite()
+                    && duct_area >= 0.0
+                    && r_eff.is_finite()
+                    && r_eff > 0.0 =>
+            {
+                self.ua_w_k += (duct_area * weight) / r_eff;
+            }
+            _ => self.ua_incomplete = true,
+        }
         match duct.leakage_cfm25 {
             Some(cfm25) => {
                 self.leakage_cfm25 += cfm25 * weight;
                 self.cfm25_present = true;
             }
-            None => self.leakage_fraction += duct.leakage_fraction.unwrap_or(0.0) * weight,
+            None => {
+                if let Some(fraction) = duct.leakage_fraction {
+                    self.leakage_fraction += fraction * weight;
+                    self.leakage_fraction_present = true;
+                }
+            }
         }
     }
 
-    /// Area-weighted mean R-value, or `0.0` when no area was recorded.
+    /// Area-weighted mean nominal insulation R-value, or `0.0` when no area
+    /// was recorded.
     fn r_m2_k_w(&self) -> f64 {
         if self.area_m2 > 0.0 {
             self.r_area_product / self.area_m2
         } else {
             0.0
         }
+    }
+
+    fn leakage_fraction(&self) -> Option<f64> {
+        self.leakage_fraction_present
+            .then_some(self.leakage_fraction)
+    }
+
+    /// Summed per-duct `area / R_eff` conductance, or `None` when the side has
+    /// no participating ducts or any duct lacks complete geometry.
+    fn ua_w_k(&self) -> Option<f64> {
+        (self.count > 0 && !self.ua_incomplete).then_some(self.ua_w_k)
     }
 }
 
@@ -263,34 +308,44 @@ fn validate_duct_cfm25(duct: &DuctSystem, cfm25: f64) -> std::result::Result<(),
     })
 }
 
-/// Extract raw duct parameters for ASHRAE 152 DSE calculation.
-///
-/// Scans `building.zones` for non-conditioned duct systems and passes through
-/// the raw parameters needed by `hares_physics::ashrae152::calculate_dse()`.
-/// The HVAC equipment `init` function computes DSE from these at init time,
-/// when capacity and fan flow are known.
-///
-/// Returns `Ok(DuctDseParams::default())` when all measurements are valid and
-/// no ducts lie outside conditioned space. Returns `Err(HpxmlError::InvalidField)`
-/// for any invalid measurement. Returns `Err(HpxmlError::MissingField)` when
-/// ducts do exist outside conditioned space but the building lacks any of the
-/// three inputs that drive ASHRAE 152 DSE: conditioned volume, site latitude,
-/// site longitude.
-pub fn compute_duct_dse_params(
+/// Reject a programmatic effective R-value that is non-positive or non-finite.
+/// The HPXML parser validates the same range at the element boundary.
+fn validate_duct_effective_r(duct: &DuctSystem, r_eff: f64) -> std::result::Result<(), HpxmlError> {
+    if r_eff.is_finite() && r_eff > 0.0 {
+        return Ok(());
+    }
+    Err(HpxmlError::InvalidField {
+        path: "Ducts/DuctEffectiveRValue",
+        system_kind: "Ducts",
+        system_id: if duct.id.is_empty() {
+            "unknown".to_string()
+        } else {
+            duct.id.clone()
+        },
+        value_received: r_eff.to_string(),
+        reason: "DuctEffectiveRValue must be a finite, positive R-value".into(),
+    })
+}
+
+fn compute_duct_dse_params_inner(
     building: &Building,
     site: Option<&crate::SiteLocation>,
-) -> std::result::Result<DuctDseParams, HpxmlError> {
+) -> std::result::Result<(DuctDseParams, Option<Vec<String>>), HpxmlError> {
     use super::building::DuctType;
     // Aggregate supply vs return duct data from unconditioned zones.
     let mut supply = DuctSideTotals::default();
     let mut return_side = DuctSideTotals::default();
-    let mut duct_zone_idx: Option<usize> = None;
+    let mut duct_zone_indices: Vec<usize> = Vec::new();
     let mut duct_zone_type_str: Option<String> = None;
 
     for (zone_idx, zone) in building.zones.iter().enumerate() {
+        let mut zone_has_unconditioned_duct = false;
         for duct in &zone.duct_systems {
             if let Some(cfm25) = duct.leakage_cfm25 {
                 validate_duct_cfm25(duct, cfm25)?;
+            }
+            if let Some(r_eff) = duct.effective_r_value_m2_k_w {
+                validate_duct_effective_r(duct, r_eff)?;
             }
 
             if matches!(zone.zone_type, ZoneType::Conditioned)
@@ -299,9 +354,13 @@ pub fn compute_duct_dse_params(
                 continue;
             }
 
-            if duct_zone_idx.is_none() {
-                duct_zone_idx = Some(zone_idx);
-                duct_zone_type_str = Some(zone_type_to_ashrae152_str(zone, building)?);
+            if !zone_has_unconditioned_duct {
+                zone_has_unconditioned_duct = true;
+                let zone_str = zone_type_to_ashrae152_str(zone, building)?;
+                if duct_zone_type_str.is_none() {
+                    duct_zone_type_str = Some(zone_str);
+                }
+                duct_zone_indices.push(zone_idx);
             }
 
             match duct.duct_type {
@@ -317,7 +376,7 @@ pub fn compute_duct_dse_params(
     }
 
     if supply.count == 0 && return_side.count == 0 {
-        return Ok(DuctDseParams::default());
+        return Ok((DuctDseParams::default(), None));
     }
 
     let house_volume_m3 = building.conditioned_volume_m3;
@@ -345,25 +404,96 @@ pub fn compute_duct_dse_params(
             }
         })?;
 
-    let zone_idx = duct_zone_idx.unwrap_or(0);
-    let zone_id = (zone_idx as u16) + 1;
-    Ok(DuctDseParams {
-        zone_id: Some(zone_id),
-        zone_type: duct_zone_type_str,
-        house_volume_m3,
-        supply_leakage_frac: supply.leakage_fraction,
-        supply_leakage_cfm25: supply.leakage_cfm25,
-        supply_cfm25_present: supply.cfm25_present,
-        supply_area_m2: supply.area_m2,
-        supply_r_m2_k_w: supply.r_m2_k_w(),
-        return_leakage_frac: return_side.leakage_fraction,
-        return_leakage_cfm25: return_side.leakage_cfm25,
-        return_cfm25_present: return_side.cfm25_present,
-        return_area_m2: return_side.area_m2,
-        return_r_m2_k_w: return_side.r_m2_k_w(),
-        latitude_deg,
-        longitude_deg,
-    })
+    let multiple_duct_zones = duct_zone_indices.len() > 1;
+    let zone_id = if multiple_duct_zones {
+        None
+    } else {
+        duct_zone_indices.first().map(|&idx| (idx as u16) + 1)
+    };
+    let (supply_ua_w_k, return_ua_w_k) = if multiple_duct_zones {
+        (None, None)
+    } else {
+        (supply.ua_w_k(), return_side.ua_w_k())
+    };
+    let multi_zone_locations = multiple_duct_zones.then(|| {
+        duct_zone_indices
+            .iter()
+            .map(|&idx| {
+                let zone = &building.zones[idx];
+                zone.hpxml_location
+                    .clone()
+                    .unwrap_or_else(|| zone.zone_type.label().to_string())
+            })
+            .collect::<Vec<_>>()
+    });
+    Ok((
+        DuctDseParams {
+            zone_id,
+            zone_type: duct_zone_type_str,
+            house_volume_m3,
+            supply_leakage_frac: supply.leakage_fraction(),
+            supply_leakage_cfm25: supply.leakage_cfm25,
+            supply_cfm25_present: supply.cfm25_present,
+            supply_area_m2: supply.area_m2,
+            supply_r_m2_k_w: supply.r_m2_k_w(),
+            supply_ua_w_k,
+            return_leakage_frac: return_side.leakage_fraction(),
+            return_leakage_cfm25: return_side.leakage_cfm25,
+            return_cfm25_present: return_side.cfm25_present,
+            return_area_m2: return_side.area_m2,
+            return_r_m2_k_w: return_side.r_m2_k_w(),
+            return_ua_w_k,
+            latitude_deg,
+            longitude_deg,
+        },
+        multi_zone_locations,
+    ))
+}
+
+/// Extract raw duct parameters for ASHRAE 152 DSE calculation.
+///
+/// Scans `building.zones` for non-conditioned duct systems and passes through
+/// the raw parameters needed by `hares_physics::ashrae152::calculate_dse()`.
+/// The HVAC equipment `init` function computes DSE from these at init time,
+/// when capacity and fan flow are known.
+///
+/// Returns `Ok(DuctDseParams::default())` when all measurements are valid and
+/// no ducts lie outside conditioned space. Returns `Err(HpxmlError::InvalidField)`
+/// for any invalid measurement. Returns `Err(HpxmlError::MissingField)` when
+/// ducts do exist outside conditioned space but the building lacks any of the
+/// three inputs that drive ASHRAE 152 DSE: conditioned volume, site latitude,
+/// site longitude.
+pub fn compute_duct_dse_params(
+    building: &Building,
+    site: Option<&crate::SiteLocation>,
+) -> std::result::Result<DuctDseParams, HpxmlError> {
+    compute_duct_dse_params_inner(building, site).map(|(params, _)| params)
+}
+
+/// Compute the duct parameters and report the multi-location fallback as a
+/// structured warning naming the unconditioned zones whose ducts cannot be
+/// assigned to one modeled duct zone.
+fn compute_duct_dse_params_with_warnings(
+    building: &Building,
+    site: Option<&crate::SiteLocation>,
+    warnings: &mut Vec<Warning>,
+) -> std::result::Result<DuctDseParams, HpxmlError> {
+    let (params, multi_zone_locations) = compute_duct_dse_params_inner(building, site)?;
+    if let Some(locations) = multi_zone_locations {
+        let locations_text = locations.join(", ");
+        let message = format!(
+            "ducts are declared in multiple unconditioned zones ({locations_text}); \
+             combined duct losses cannot be assigned to one modeled duct zone, so \
+             the static ASHRAE 152 Credit fallback discards the duct loss outdoors \
+             with no modeled duct zone"
+        );
+        tracing::warn!(
+            locations = %locations_text,
+            "ducts span multiple unconditioned zones; using static ASHRAE 152 Credit fallback"
+        );
+        warnings.push(Warning::new("hpxml", message));
+    }
+    Ok(params)
 }
 
 /// Rebuild an HVAC equipment typed config using updated parameters.
@@ -1285,12 +1415,12 @@ pub fn deferred_dx_resolved_fields(
 ///
 /// Top-level `resolved_fields` follow insert-or-remove: a key present in the
 /// rebuilt payload replaces the previous value and a key the rebuild omitted
-/// is removed, so no stale placeholder survives. Nested `duct_fields` overlay
-/// only when the rebuilt payload carries a present, non-null value, leaving
-/// unrelated caller-supplied duct fields intact. Metadata carried outside the
-/// typed payload (`setpoints_reconciled`, `hvac_controller`, `zip`,
-/// `electrical_bus_id`) comes from `previous`; `rebuilt` supplies the name and
-/// payload envelope.
+/// is removed, so no stale placeholder survives. Listed nested `duct_fields`
+/// follow the same insert-or-remove rule, including optional geometry whose
+/// absence selects a safe fallback. Unlisted caller-supplied duct fields stay
+/// intact. Metadata carried outside the typed payload (`setpoints_reconciled`,
+/// `hvac_controller`, `zip`, `electrical_bus_id`) comes from `previous`;
+/// `rebuilt` supplies the name and payload envelope.
 ///
 /// # Errors
 ///
@@ -1335,12 +1465,6 @@ pub fn merge_rebuilt_typed_config(
         let Some(Value::Object(rebuilt_duct)) = resolved.get(container) else {
             continue;
         };
-        let has_update = duct_fields
-            .iter()
-            .any(|key| rebuilt_duct.get(*key).is_some_and(|value| !value.is_null()));
-        if !has_update {
-            continue;
-        }
         if !merged.contains_key(container) {
             merged.insert(container.to_string(), Value::Object(Map::new()));
         }
@@ -1352,6 +1476,8 @@ pub fn merge_rebuilt_typed_config(
                 && !value.is_null()
             {
                 previous_duct.insert((*key).to_string(), value.clone());
+            } else {
+                previous_duct.remove(*key);
             }
         }
     }
@@ -1540,25 +1666,30 @@ fn derive_eir_from_final_stage(
     true
 }
 
-/// Resolve one side's leakage fraction from its static component and any
-/// explicit `CFM25` measurement.
+/// Resolve one side's leakage fraction from its explicit Percent/Fraction
+/// component and any explicit `CFM25` measurement.
 ///
-/// Independent Percent/Fraction and CFM25 ducts describe distinct leak paths,
-/// so their resolved fractions add. Each component is validated on its own
-/// first, then the sum: a programmatic `Building` can carry either out of
-/// range, and a CFM25 measurement at or above the fan flow is invalid input.
-/// Both fail closed with a typed physics error in every build profile rather
-/// than being clamped.
+/// An explicit `Some(0.0)` stays distinct from an absent measurement (`None`)
+/// so the caller can suppress the zone type's default leakage class or mark
+/// the geometry incomplete for the dynamic duct model. Independent
+/// Percent/Fraction and CFM25 ducts describe distinct leak paths, so their
+/// resolved fractions add. Each component is validated on its own first, then
+/// the sum: a programmatic `Building` can carry either out of range, and a
+/// CFM25 measurement at or above the fan flow is invalid input. Both fail
+/// closed with a typed physics error in every build profile rather than being
+/// clamped.
 fn resolve_side_leakage(
     side: &str,
-    static_fraction: f64,
+    static_fraction: Option<f64>,
     cfm25: f64,
     cfm25_present: bool,
     fan_flow_m3_s: f64,
-) -> std::result::Result<f64, HpxmlError> {
-    if !(0.0..1.0).contains(&static_fraction) {
+) -> std::result::Result<Option<f64>, HpxmlError> {
+    if let Some(fraction) = static_fraction
+        && (!fraction.is_finite() || !(0.0..1.0).contains(&fraction))
+    {
         return Err(HpxmlError::from(HaresError::Physics(format!(
-            "static {side} leakage fraction must be in [0, 1), got {static_fraction}"
+            "static {side} leakage fraction must be in [0, 1), got {fraction}"
         ))));
     }
     if !cfm25_present {
@@ -1566,12 +1697,13 @@ fn resolve_side_leakage(
     }
     let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
     let cfm25_fraction = cfm25 / fan_flow_cfm;
-    let resolved = static_fraction + cfm25_fraction;
-    if !(0.0..1.0).contains(&resolved) {
+    let base = static_fraction.unwrap_or(0.0);
+    let resolved = base + cfm25_fraction;
+    if !resolved.is_finite() || !(0.0..1.0).contains(&resolved) {
         return Err(HpxmlError::from(HaresError::Physics(format!(
             "combined {side} leakage fraction {resolved} outside [0,1): \
              CFM25 leakage ({cfm25}) over fan flow ({fan_flow_cfm} CFM) \
-             plus static fraction {static_fraction}"
+             plus static fraction {base}"
         ))));
     }
     #[cfg(feature = "observe")]
@@ -1583,11 +1715,11 @@ fn resolve_side_leakage(
         fan_flow_m3_s,
         fan_flow_cfm,
         cfm25_fraction,
-        static_fraction,
+        static_fraction = base,
         resolved_fraction = resolved,
         "converted duct CFM25 to leakage fraction"
     );
-    Ok(resolved)
+    Ok(Some(resolved))
 }
 
 /// The effective fraction on one thermostat axis, matching runtime and
@@ -1603,16 +1735,16 @@ fn effective_axis_load_fraction(
         .or_else(|| params.get("fraction_load_served").and_then(Value::as_f64))
 }
 
-/// The capacity a duct DSE calculation may use on one thermostat axis.
+/// The capacity a duct configuration may use on one thermostat axis.
 ///
 /// A resolved axis load fraction of zero leaves only the positive-capacity
 /// placeholder the equipment constructor requires. The runtime holds that unit
-/// in `Standby` and it serves no flow, so its duct delivery effectiveness is
-/// undefined: deriving it from the placeholder turns any absolute `CFM25`
-/// leakage into a fail-closed out-of-range fraction (a 1 Btu/h fan flow against
-/// a 75 `CFM25` measurement is 2250). Returning zero makes
-/// [`compute_duct_config`] take its documented no-duct-DSE path.
-fn duct_dse_capacity(axis_fraction: Option<f64>, capacity_w: f64) -> f64 {
+/// in `Standby` and it serves no flow, so its duct geometry is undefined:
+/// deriving it from the placeholder turns any absolute `CFM25` leakage into a
+/// fail-closed out-of-range fraction (a 1 Btu/h fan flow against a 75 `CFM25`
+/// measurement is 2250). Returning zero makes [`compute_duct_config`] take its
+/// documented no-duct path.
+fn duct_config_capacity(axis_fraction: Option<f64>, capacity_w: f64) -> f64 {
     if axis_fraction.is_some_and(|fraction| fraction <= 0.0) {
         0.0
     } else {
@@ -1623,49 +1755,43 @@ fn duct_dse_capacity(axis_fraction: Option<f64>, capacity_w: f64) -> f64 {
 /// Compute a `DuctConfig` from the duct parameter bundle produced by
 /// `compute_duct_dse_params`.
 ///
-/// DSE is pre-computed here using ASHRAE 152 so that typed-config equipment
-/// init paths (which only see `DuctConfig.dse_heat/dse_cool`) apply duct
-/// losses correctly. Uses explicit HPXML airflow when present, otherwise a
-/// nominal airflow based on equipment type conventions.
+/// The returned config carries the resolved geometry inputs (zone type, summed
+/// duct UA, areas, nominal R-values, explicit or absent leakage fractions, and
+/// house volume) rather than a pre-computed static DSE so equipment init can
+/// select the dynamic duct model when the geometry is complete and fall back to
+/// the corrected static ASHRAE 152 split otherwise. `CFM25` leakage is
+/// converted to a fraction here because the equipment's airflow is known.
 ///
-/// The resolved unconditioned duct zone id (`duct_params.zone_id`) is carried
-/// onto the returned config so the equipment deposits its duct losses into the
-/// modeled duct zone rather than discarding them.
-///
-/// Returns `DuctConfig::default()` (no DSE, no duct zone) when no duct zone
-/// type was recorded (i.e., ducts are in conditioned space or absent).
+/// Returns `DuctConfig::default()` when no duct zone type was recorded (i.e.,
+/// ducts are in conditioned space or absent) or the capacity is non-positive.
 fn compute_duct_config(
     duct_params: &DuctDseParams,
     capacity_w: f64,
     is_heating: bool,
-    n_speeds: u8,
-    is_heat_pump: bool,
     explicit_airflow_m3_s_per_w: Option<f64>,
 ) -> std::result::Result<DuctConfig, HpxmlError> {
-    use hares_physics::ashrae152::{Ashrae152ZoneType, DuctDseInput, calculate_dse};
     use hares_physics::constants::{CFM_TO_M3_S, W_PER_TON};
 
     let Some(zone_type_str) = duct_params.zone_type.as_deref() else {
         return Ok(DuctConfig::default());
     };
-
-    let zone_type = match zone_type_str {
-        "attic_vented" => Ashrae152ZoneType::AtticVented,
-        "attic_vented_radiant_barrier" => Ashrae152ZoneType::AtticVentedRadiantBarrier,
-        "attic_unvented" => Ashrae152ZoneType::AtticUnvented,
-        "attic_unvented_radiant_barrier" => Ashrae152ZoneType::AtticUnventedRadiantBarrier,
-        "garage" => Ashrae152ZoneType::Garage,
-        "unvent_unins_crawlspace" => Ashrae152ZoneType::UnventUninsulatedCrawlspace,
-        "unvent_crawlspace_ins_floor_wall" => Ashrae152ZoneType::UnventCrawlspaceInsFloorWall,
-        "unvent_crawlspace_ins_floor" => Ashrae152ZoneType::UnventCrawlspaceInsFloor,
-        "vent_unins_crawlspace" => Ashrae152ZoneType::VentUninsulatedCrawlspace,
-        "vent_crawlspace_ins_floor_wall" => Ashrae152ZoneType::VentCrawlspaceInsFloorWall,
-        "vent_crawlspace_ins_floor" => Ashrae152ZoneType::VentCrawlspaceInsFloor,
-        "unins_basement" => Ashrae152ZoneType::UninsulatedBasement,
-        "basement_ins_walls" => Ashrae152ZoneType::BasementInsWalls,
-        "basement_ins_ceiling" => Ashrae152ZoneType::BasementInsCeiling,
-        "under_slab" => Ashrae152ZoneType::UnderSlab,
-        "ext_walls" => Ashrae152ZoneType::ExteriorWalls,
+    match zone_type_str {
+        "attic_vented"
+        | "attic_vented_radiant_barrier"
+        | "attic_unvented"
+        | "attic_unvented_radiant_barrier"
+        | "garage"
+        | "unvent_unins_crawlspace"
+        | "unvent_crawlspace_ins_floor_wall"
+        | "unvent_crawlspace_ins_floor"
+        | "vent_unins_crawlspace"
+        | "vent_crawlspace_ins_floor_wall"
+        | "vent_crawlspace_ins_floor"
+        | "unins_basement"
+        | "basement_ins_walls"
+        | "basement_ins_ceiling"
+        | "under_slab"
+        | "ext_walls" => {}
         other => {
             return Err(HpxmlError::InvalidField {
                 path: "Ducts/zone type",
@@ -1677,15 +1803,7 @@ fn compute_duct_config(
                     .into(),
             });
         }
-    };
-
-    let lat = duct_params.latitude_deg;
-    let lon = duct_params.longitude_deg;
-    let house_vol = duct_params.house_volume_m3;
-    let supply_area = duct_params.supply_area_m2;
-    let supply_r = duct_params.supply_r_m2_k_w;
-    let return_area = duct_params.return_area_m2;
-    let return_r = duct_params.return_r_m2_k_w;
+    }
 
     if capacity_w <= 0.0 {
         return Ok(DuctConfig::default());
@@ -1711,62 +1829,22 @@ fn compute_duct_config(
         fan_flow_m3_s,
     )?;
 
-    // An explicit CFM25 measurement, including `Some(0.0)` for tight ducts,
-    // suppresses the zone type's default leakage class; only an absent
-    // measurement may fall back to it.
-    let (supply_class, return_class) = zone_type.default_leakage_class(is_heating);
-    let supply_class = if !duct_params.supply_cfm25_present && supply_leak == 0.0 {
-        Some(supply_class)
-    } else {
-        None
-    };
-    let return_class = if !duct_params.return_cfm25_present && return_leak == 0.0 {
-        Some(return_class)
-    } else {
-        None
-    };
-
-    let input = DuctDseInput {
-        zone_type,
-        latitude_deg: lat,
-        longitude_deg: lon,
-        house_volume_m3: house_vol,
-        supply_leakage_frac: supply_leak,
-        supply_leakage_class: supply_class,
-        supply_area_m2: supply_area,
-        supply_r_nominal_m2_k_w: supply_r,
-        return_leakage_frac: return_leak,
-        return_leakage_class: return_class,
-        return_area_m2: return_area,
-        return_r_nominal_m2_k_w: return_r,
-        is_heating,
-        capacity_w,
-        fan_flow_m3_s,
-        n_speeds,
-        capacity_low_w: None,
-        fan_flow_low_m3_s: None,
-        is_heat_pump,
-        burial_depth_m: None,
-        soil_conductivity_w_m_k: None,
-    };
-
-    // `calculate_dse` clamps its result to (0, 1] and reports out-of-range
-    // resolved leakage fractions as a typed error in every build profile.
-    let dse = calculate_dse(&input)?.clamp(0.0, 1.0);
-
-    if is_heating {
-        Ok(DuctConfig {
-            dse_heat: Some(dse),
-            duct_zone_id: duct_params.zone_id,
-            ..DuctConfig::default()
-        })
-    } else {
-        Ok(DuctConfig {
-            dse_cool: Some(dse),
-            duct_zone_id: duct_params.zone_id,
-            ..DuctConfig::default()
-        })
-    }
+    Ok(DuctConfig {
+        duct_zone_id: duct_params.zone_id,
+        duct_zone_type: Some(zone_type_str.to_string()),
+        duct_house_volume_m3: Some(duct_params.house_volume_m3),
+        duct_supply_leakage_frac: supply_leak,
+        duct_supply_area_m2: Some(duct_params.supply_area_m2),
+        duct_supply_r_m2_k_w: Some(duct_params.supply_r_m2_k_w),
+        duct_supply_ua_w_k: duct_params.supply_ua_w_k,
+        duct_return_leakage_frac: return_leak,
+        duct_return_area_m2: Some(duct_params.return_area_m2),
+        duct_return_r_m2_k_w: Some(duct_params.return_r_m2_k_w),
+        duct_return_ua_w_k: duct_params.return_ua_w_k,
+        duct_latitude_deg: Some(duct_params.latitude_deg),
+        duct_longitude_deg: Some(duct_params.longitude_deg),
+        ..DuctConfig::default()
+    })
 }
 
 /// Extract AFUE from the params map, trying both the bare AFUE tag path
@@ -2378,10 +2456,8 @@ fn try_build_gas_furnace_config(
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
-        duct_dse_capacity(fraction_load_served, capacity_w),
+        duct_config_capacity(fraction_load_served, capacity_w),
         true,
-        n_speeds,
-        false,
         Some(airflow_m3_s_per_w),
     )?;
     ducts.airflow_m3_s_per_w = Some(airflow_m3_s_per_w);
@@ -2447,10 +2523,8 @@ fn try_build_electric_furnace_config(
     let fraction_load_served = params.get("fraction_load_served").and_then(Value::as_f64);
     let mut ducts = compute_duct_config(
         duct_params,
-        duct_dse_capacity(fraction_load_served, capacity_w),
+        duct_config_capacity(fraction_load_served, capacity_w),
         true,
-        n_speeds,
-        false,
         Some(airflow_m3_s_per_w),
     )?;
     ducts.airflow_m3_s_per_w = Some(airflow_m3_s_per_w);
@@ -2842,9 +2916,7 @@ fn try_build_central_ac_config(
         );
     let duct = compute_duct_config(
         duct_params,
-        duct_dse_capacity(fraction_load_served, capacity_w),
-        false,
-        n_speeds,
+        duct_config_capacity(fraction_load_served, capacity_w),
         false,
         Some(airflow_m3_s_per_w),
     )?;
@@ -3323,12 +3395,10 @@ fn try_build_heat_pump_heater_config(
     } else {
         compute_duct_config(
             duct_params,
-            duct_dse_capacity(
+            duct_config_capacity(
                 effective_axis_load_fraction(params, "fraction_heating_load_served"),
                 ref_cap,
             ),
-            true,
-            n_speeds,
             true,
             Some(airflow_m3_s_per_w),
         )?
@@ -3625,13 +3695,11 @@ fn try_build_heat_pump_cooler_config(
     } else {
         compute_duct_config(
             duct_params,
-            duct_dse_capacity(
+            duct_config_capacity(
                 effective_axis_load_fraction(params, "fraction_cooling_load_served"),
                 ref_cap,
             ),
             false,
-            n_speeds,
-            true,
             Some(airflow_m3_s_per_w),
         )?
     };
@@ -4114,7 +4182,7 @@ pub(super) fn resolve_hvac(
         "hvac_controller".to_string(),
         json!(super::xml_helpers::parse_connected_device(details)?),
     ));
-    let duct_params = compute_duct_dse_params(building, site)?;
+    let duct_params = compute_duct_dse_params_with_warnings(building, site, warnings)?;
 
     // Track parsed system IDs for primary-system invariant checks.
     let mut heating_sys_ids: Vec<String> = Vec::new();
@@ -9059,6 +9127,10 @@ mod tests {
     use super::super::building::{DuctSystem, DuctType, Site, XmlNode, Zone};
     use super::*;
     use crate::hpxml::parse_xml_document;
+
+    #[path = "../../../../../../tests/support/ducted_hpxml.rs"]
+    mod ducted_hpxml;
+    use ducted_hpxml::DuctGeometry;
     use hares_physics::units as conv;
     use hares_types::{BoundaryPolicy, HumidityAccumulator, ScheduleSourceConfig};
     use std::collections::HashMap;
@@ -9149,6 +9221,7 @@ mod tests {
             leakage_fraction: Some(0.0),
             leakage_cfm25: None,
             insulation_r_value_m2_k_w: Some(r_val),
+            effective_r_value_m2_k_w: None,
             surface_area_m2: Some(area_m2),
             location: DuctLocation::OutsideConditionedSpace,
             duct_type,
@@ -9168,6 +9241,398 @@ mod tests {
             height_m: None,
             hpxml_location: None,
         }
+    }
+
+    fn parse_geometry_building(geometry: &DuctGeometry) -> Building {
+        let hvac = format!(
+            "<HVACControl><SystemIdentifier id=\"HVACControl1\"/>\
+             <SetpointTempHeatingSeason>68.0</SetpointTempHeatingSeason>\
+             <SetpointTempCoolingSeason>78.0</SetpointTempCoolingSeason></HVACControl>{}",
+            geometry.hvac_distribution_xml(Some(0.10), Some(0.05))
+        );
+        crate::hpxml::building::parse_building(&geometry.building_hpxml(&hvac))
+            .expect("synthetic duct geometry HPXML must parse")
+    }
+
+    /// `<DuctEffectiveRValue>` converts from IP to SI on each duct and rejects
+    /// non-positive or non-numeric declarations fail-closed.
+    #[test]
+    fn duct_effective_r_value_parses_to_si_and_rejects_non_positive() {
+        let geometry = DuctGeometry::first();
+        let building = parse_geometry_building(&geometry);
+        let ducts: Vec<&DuctSystem> = building
+            .zones
+            .iter()
+            .flat_map(|zone| &zone.duct_systems)
+            .collect();
+        assert_eq!(
+            ducts.len(),
+            2,
+            "the fixture declares one supply and one return"
+        );
+        let supply = ducts
+            .iter()
+            .find(|duct| duct.duct_type == DuctType::Supply)
+            .expect("supply duct");
+        let ret = ducts
+            .iter()
+            .find(|duct| duct.duct_type == DuctType::Return)
+            .expect("return duct");
+        let supply_r = supply
+            .effective_r_value_m2_k_w
+            .expect("supply effective R-value parses");
+        let return_r = ret
+            .effective_r_value_m2_k_w
+            .expect("return effective R-value parses");
+        assert!(
+            (supply_r - geometry.supply_r_eff_si()).abs() < 1e-12,
+            "supply effective R must convert from IP to SI: expected {}, got {supply_r}",
+            geometry.supply_r_eff_si()
+        );
+        assert!(
+            (return_r - geometry.return_r_eff_si()).abs() < 1e-12,
+            "return effective R must convert from IP to SI: expected {}, got {return_r}",
+            geometry.return_r_eff_si()
+        );
+        assert!(
+            (1.7..2.2438).contains(&geometry.supply_r_eff_ip)
+                && (1.7..2.2438).contains(&geometry.return_r_eff_ip),
+            "the synthetic fixture effective R-values must sit in the bare-duct band"
+        );
+
+        let hvac = format!(
+            "<HVACControl><SystemIdentifier id=\"HVACControl1\"/></HVACControl>{}",
+            geometry.hvac_distribution_xml(Some(0.10), Some(0.05))
+        );
+        let xml = geometry.building_hpxml(&hvac);
+        let supply_decl = format!(
+            "<DuctEffectiveRValue>{}</DuctEffectiveRValue>",
+            geometry.supply_r_eff_ip
+        );
+        for invalid in ["0", "-1", "-0.5"] {
+            let bad = xml.replacen(
+                &supply_decl,
+                &format!("<DuctEffectiveRValue>{invalid}</DuctEffectiveRValue>"),
+                1,
+            );
+            let err = crate::hpxml::building::parse_building(&bad)
+                .expect_err("non-positive DuctEffectiveRValue must fail closed");
+            assert!(
+                matches!(
+                    err,
+                    HpxmlError::InvalidField { path, .. } if path == "Ducts/DuctEffectiveRValue"
+                ),
+                "expected InvalidField naming DuctEffectiveRValue, got {err:?}"
+            );
+        }
+        let bad_text = xml.replacen(
+            &supply_decl,
+            "<DuctEffectiveRValue>not-a-number</DuctEffectiveRValue>",
+            1,
+        );
+        let err = crate::hpxml::building::parse_building(&bad_text)
+            .expect_err("non-numeric DuctEffectiveRValue must fail closed");
+        assert!(
+            err.to_string().contains("DuctEffectiveRValue"),
+            "the parse error must name DuctEffectiveRValue, got {err}"
+        );
+    }
+
+    /// The resolver sums exact per-duct `area / R_eff` conductances for both
+    /// synthetic geometries instead of keeping an area-weighted mean R-value.
+    #[test]
+    fn summed_duct_ua_matches_synthetic_geometries() {
+        for geometry in DuctGeometry::all() {
+            let building = parse_geometry_building(&geometry);
+            let params = compute_duct_dse_params(&building, None)
+                .unwrap_or_else(|err| panic!("{}: duct params resolve: {err}", geometry.name));
+            let supply_ua = params
+                .supply_ua_w_k
+                .unwrap_or_else(|| panic!("{}: supply UA resolves", geometry.name));
+            let return_ua = params
+                .return_ua_w_k
+                .unwrap_or_else(|| panic!("{}: return UA resolves", geometry.name));
+            assert!(
+                (supply_ua - geometry.supply_ua_w_k).abs() < 1e-9,
+                "{}: supply UA must match {} W/K, got {supply_ua}",
+                geometry.name,
+                geometry.supply_ua_w_k
+            );
+            assert!(
+                (return_ua - geometry.return_ua_w_k).abs() < 1e-9,
+                "{}: return UA must match {} W/K, got {return_ua}",
+                geometry.name,
+                geometry.return_ua_w_k
+            );
+            let config = compute_duct_config(&params, 12_000.0, true, None)
+                .unwrap_or_else(|err| panic!("{}: duct config resolves: {err}", geometry.name));
+            assert_eq!(config.duct_zone_id, Some(2));
+            assert_eq!(config.duct_zone_type.as_deref(), Some("attic_unvented"));
+            assert!((config.duct_supply_ua_w_k.unwrap() - geometry.supply_ua_w_k).abs() < 1e-9);
+            assert!((config.duct_return_ua_w_k.unwrap() - geometry.return_ua_w_k).abs() < 1e-9);
+            assert_eq!(config.duct_supply_leakage_frac, Some(0.10));
+            assert_eq!(config.duct_return_leakage_frac, Some(0.05));
+            assert!(config.dse_heat.is_none() && config.dse_cool.is_none());
+        }
+    }
+
+    /// Conductance is summed per duct rather than derived from the side's
+    /// area-weighted mean effective R-value.
+    #[test]
+    fn summed_duct_ua_uses_each_ducts_effective_r_value() {
+        let mut supply_low_r = duct(DuctType::Supply, 10.0, 0.5);
+        supply_low_r.effective_r_value_m2_k_w = Some(1.0);
+        let mut supply_high_r = duct(DuctType::Supply, 30.0, 0.5);
+        supply_high_r.effective_r_value_m2_k_w = Some(3.0);
+        let mut return_low_r = duct(DuctType::Return, 12.0, 0.5);
+        return_low_r.effective_r_value_m2_k_w = Some(2.0);
+        let mut return_high_r = duct(DuctType::Return, 8.0, 0.5);
+        return_high_r.effective_r_value_m2_k_w = Some(0.5);
+        let mut building = empty_building(vec![unconditioned_zone(vec![
+            supply_low_r,
+            supply_high_r,
+            return_low_r,
+            return_high_r,
+        ])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let params = compute_duct_dse_params(&building, None)
+            .expect("mixed effective-R duct geometry resolves");
+        assert_eq!(
+            params.supply_ua_w_k,
+            Some(20.0),
+            "10/1 + 30/3 = 20 W/K, unlike total area / mean R = 16 W/K"
+        );
+        assert_eq!(
+            params.return_ua_w_k,
+            Some(22.0),
+            "12/2 + 8/0.5 = 22 W/K, unlike total area / mean R"
+        );
+        let config = compute_duct_config(&params, 12_000.0, true, None)
+            .expect("the mixed geometry reaches the typed duct config");
+        assert_eq!(config.duct_supply_ua_w_k, Some(20.0));
+        assert_eq!(config.duct_return_ua_w_k, Some(22.0));
+    }
+
+    /// An explicit zero Percent/Fraction leakage measurement stays `Some(0.0)`
+    /// on the duct config while an absent measurement stays `None`.
+    #[test]
+    fn explicit_zero_fraction_stays_distinct_from_absent_leakage() {
+        let mut supply_explicit = duct(DuctType::Supply, 20.0, 0.5);
+        supply_explicit.leakage_fraction = Some(0.0);
+        supply_explicit.effective_r_value_m2_k_w = Some(2.0);
+        let mut return_explicit = duct(DuctType::Return, 12.0, 0.5);
+        return_explicit.leakage_fraction = Some(0.0);
+        return_explicit.effective_r_value_m2_k_w = Some(2.0);
+        let mut building = empty_building(vec![unconditioned_zone(vec![
+            supply_explicit,
+            return_explicit,
+        ])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+
+        let explicit = compute_duct_dse_params(&building, None).expect("explicit zero resolves");
+        assert_eq!(explicit.supply_leakage_frac, Some(0.0));
+        assert_eq!(explicit.return_leakage_frac, Some(0.0));
+        let config = compute_duct_config(&explicit, 12_000.0, true, None)
+            .expect("explicit zero config resolves");
+        assert_eq!(config.duct_supply_leakage_frac, Some(0.0));
+        assert_eq!(config.duct_return_leakage_frac, Some(0.0));
+
+        let mut supply_absent = duct(DuctType::Supply, 20.0, 0.5);
+        supply_absent.leakage_fraction = None;
+        supply_absent.effective_r_value_m2_k_w = Some(2.0);
+        let mut return_absent = duct(DuctType::Return, 12.0, 0.5);
+        return_absent.leakage_fraction = None;
+        return_absent.effective_r_value_m2_k_w = Some(2.0);
+        let mut building =
+            empty_building(vec![unconditioned_zone(vec![supply_absent, return_absent])]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+        let absent = compute_duct_dse_params(&building, None).expect("absent leakage resolves");
+        assert_eq!(absent.supply_leakage_frac, None);
+        assert_eq!(absent.return_leakage_frac, None);
+        let config = compute_duct_config(&absent, 12_000.0, true, None)
+            .expect("absent leakage config resolves");
+        assert_eq!(config.duct_supply_leakage_frac, None);
+        assert_eq!(config.duct_return_leakage_frac, None);
+    }
+
+    /// Ducts spanning more than one unconditioned zone emit a structured
+    /// warning naming each location and fall back to static ASHRAE 152 Credit
+    /// with no modeled duct zone instead of assigning combined losses to the
+    /// first zone.
+    #[test]
+    fn multi_location_ducts_warn_and_fall_back_to_static_credit() {
+        let mut attic_duct = duct(DuctType::Supply, 20.0, 0.5);
+        attic_duct.leakage_fraction = Some(0.10);
+        attic_duct.effective_r_value_m2_k_w = Some(2.0);
+        let mut garage_duct = duct(DuctType::Return, 12.0, 0.5);
+        garage_duct.leakage_fraction = Some(0.05);
+        garage_duct.effective_r_value_m2_k_w = Some(2.0);
+        let mut attic = unconditioned_zone(vec![attic_duct]);
+        attic.vented = false;
+        attic.hpxml_location = Some("attic - unvented".to_string());
+        let mut garage = unconditioned_zone(vec![garage_duct]);
+        garage.zone_type = ZoneType::Garage;
+        garage.vented = false;
+        garage.hpxml_location = Some("garage".to_string());
+        let mut building = empty_building(vec![conditioned_zone(), attic, garage]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+        building.conditioned_volume_m3 = 400.0;
+
+        let mut warnings = Vec::new();
+        let logs = crate::hpxml::test_support::captured_warnings(|| {
+            let params = compute_duct_dse_params_with_warnings(&building, None, &mut warnings)
+                .expect("multi-zone duct params resolve");
+            assert_eq!(
+                params.zone_id, None,
+                "combined losses must not be assigned to the first duct zone"
+            );
+            assert_eq!(params.zone_type.as_deref(), Some("attic_unvented"));
+            assert_eq!(params.supply_ua_w_k, None);
+            assert_eq!(params.return_ua_w_k, None);
+            let config = compute_duct_config(&params, 12_000.0, true, None)
+                .expect("fallback duct config resolves");
+            assert_eq!(config.duct_zone_id, None);
+            assert_eq!(config.duct_zone_type.as_deref(), Some("attic_unvented"));
+            assert!(
+                config.dse_heat.is_none() && config.dse_cool.is_none(),
+                "fallback must not precompute an explicit DSE override"
+            );
+            assert_eq!(config.duct_supply_leakage_frac, Some(0.10));
+            assert_eq!(config.duct_return_leakage_frac, Some(0.05));
+        });
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one structured warning: {warnings:?}"
+        );
+        let message = &warnings[0].message;
+        assert_eq!(warnings[0].source.as_ref(), "hpxml");
+        assert!(
+            message.contains("attic - unvented") && message.contains("garage"),
+            "the warning must name both unconditioned duct locations: {message}"
+        );
+        assert!(
+            message.contains("Credit") && message.contains("no modeled duct zone"),
+            "the warning must state the static Credit fallback: {message}"
+        );
+        assert!(
+            logs.contains("attic - unvented") && logs.contains("garage"),
+            "the tracing warning must carry the location names, got: {logs}"
+        );
+    }
+
+    /// The production resolver entry point must surface the multi-location
+    /// duct warning and ship the static Credit fallback on the resolved HVAC
+    /// equipment, not only the private helper.
+    #[test]
+    fn multi_location_duct_warning_reaches_production_resolver_callers() {
+        use hares_equipment::hvac::heating_config::GasFurnaceConfig;
+
+        let mut attic_duct = duct(DuctType::Supply, 20.0, 0.5);
+        attic_duct.leakage_fraction = Some(0.10);
+        attic_duct.effective_r_value_m2_k_w = Some(2.0);
+        let mut garage_duct = duct(DuctType::Return, 12.0, 0.5);
+        garage_duct.leakage_fraction = Some(0.05);
+        garage_duct.effective_r_value_m2_k_w = Some(2.0);
+        let mut attic = unconditioned_zone(vec![attic_duct]);
+        attic.vented = false;
+        attic.hpxml_location = Some("attic - unvented".to_string());
+        let mut garage = unconditioned_zone(vec![garage_duct]);
+        garage.zone_type = ZoneType::Garage;
+        garage.vented = false;
+        garage.hpxml_location = Some("garage".to_string());
+        let mut building = empty_building(vec![conditioned_zone(), attic, garage]);
+        building.site.latitude_deg = Some(40.0);
+        building.site.longitude_deg = Some(-105.0);
+        building.conditioned_volume_m3 = 400.0;
+        building.details_xml = XmlNode {
+            name: String::new(),
+            attrs: HashMap::new(),
+            text: String::new(),
+            children: vec![
+                XmlNode {
+                    name: "BuildingSummary".into(),
+                    attrs: HashMap::new(),
+                    text: String::new(),
+                    children: vec![XmlNode {
+                        name: "BuildingConstruction".into(),
+                        attrs: HashMap::new(),
+                        text: String::new(),
+                        children: vec![XmlNode {
+                            name: "NumberofBedrooms".into(),
+                            attrs: HashMap::new(),
+                            text: "3".into(),
+                            children: vec![],
+                        }],
+                    }],
+                },
+                XmlNode {
+                    name: "Systems".into(),
+                    attrs: HashMap::new(),
+                    text: String::new(),
+                    children: vec![XmlNode {
+                        name: "HVAC".into(),
+                        attrs: HashMap::new(),
+                        text: String::new(),
+                        children: vec![furnace_xml("36000", "0.80")],
+                    }],
+                },
+            ],
+        };
+
+        let mut warnings = Vec::new();
+        let specs = crate::hpxml::equipment::resolve_equipment(
+            &building,
+            None,
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut warnings,
+        )
+        .expect("the production resolver must succeed on multi-location ducts");
+
+        let duct_warnings: Vec<_> = warnings
+            .iter()
+            .filter(|warning| {
+                warning.message.contains("attic - unvented") && warning.message.contains("garage")
+            })
+            .collect();
+        assert_eq!(
+            duct_warnings.len(),
+            1,
+            "resolve_equipment must emit exactly one multi-location duct warning: {warnings:?}"
+        );
+        assert!(
+            duct_warnings[0].message.contains("Credit")
+                && duct_warnings[0].message.contains("no modeled duct zone"),
+            "the warning must state the static Credit fallback: {}",
+            duct_warnings[0].message
+        );
+
+        let gas_furnace = specs
+            .iter()
+            .find(|spec| spec.name == "Gas Furnace")
+            .expect("the furnace must resolve");
+        let cfg: GasFurnaceConfig = gas_furnace
+            .typed_config
+            .as_ref()
+            .expect("resolved furnace carries a typed config")
+            .typed()
+            .expect("typed config deserializes");
+        assert_eq!(
+            cfg.ducts.duct_zone_id, None,
+            "multi-location ducts must not be assigned to the first duct zone"
+        );
+        assert_eq!(cfg.ducts.duct_zone_type.as_deref(), Some("attic_unvented"));
+        assert!(
+            cfg.ducts.dse_heat.is_none() && cfg.ducts.dse_cool.is_none(),
+            "the fallback must not precompute an explicit DSE override"
+        );
     }
 
     /// Regression test for bug: duct R-value used `.max()` across ducts instead
@@ -9808,16 +10273,18 @@ mod tests {
             zone_id: Some(1),
             zone_type: Some("attic_unvented".to_string()),
             house_volume_m3: 400.0,
-            supply_leakage_frac: 0.08,
+            supply_leakage_frac: Some(0.08),
             supply_leakage_cfm25: 0.0,
             supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
-            return_leakage_frac: 0.05,
+            supply_ua_w_k: Some(40.0),
+            return_leakage_frac: Some(0.05),
             return_leakage_cfm25: 0.0,
             return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
+            return_ua_w_k: Some(24.0),
             latitude_deg: 40.0,
             longitude_deg: -105.0,
         };
@@ -9830,145 +10297,111 @@ mod tests {
             (cfg.ducts.airflow_m3_s_per_w.expect("airflow") - expected).abs() < 1e-12,
             "explicit heating airflow must be converted from CFM to SI and ignore defect ratio"
         );
+        assert_eq!(cfg.ducts.duct_zone_id, Some(1));
+        assert_eq!(cfg.ducts.duct_zone_type.as_deref(), Some("attic_unvented"));
+        assert_eq!(cfg.ducts.duct_supply_ua_w_k, Some(40.0));
+        assert_eq!(cfg.ducts.duct_return_ua_w_k, Some(24.0));
+        assert_eq!(cfg.ducts.duct_supply_leakage_frac, Some(0.08));
+        assert_eq!(cfg.ducts.duct_return_leakage_frac, Some(0.05));
+        assert_eq!(cfg.ducts.duct_latitude_deg, Some(40.0));
+        assert_eq!(cfg.ducts.duct_longitude_deg, Some(-105.0));
         assert!(
-            cfg.ducts.dse_heat.is_some(),
-            "duct DSE must still be computed"
+            cfg.ducts.dse_heat.is_none(),
+            "HPXML resolves duct geometry rather than precomputing a static DSE"
         );
     }
 
     #[test]
     fn cfm25_conversion_matches_direct_fraction() {
-        // CFM25 → fraction conversion must produce the same DSE as
-        // supplying the fraction directly. This proves the deferred
-        // conversion is correct — the parse-time CFM25 value yields
-        // identical results to a pre-computed fraction.
         let capacity_w = 12_000.0;
         let cfm25 = 100.0;
-        // Use an explicit airflow so the fan flow is predictable.
-        // 400 CFM/ton = 400 / 12000 * CFM_TO_M3_S ≈ 1.573e-5 m³/s/W
         let airflow_m3_s_per_w = 400.0 * CFM_TO_M3_S / 12_000.0;
         let fan_flow_m3_s = capacity_w * airflow_m3_s_per_w;
         let fan_flow_cfm = fan_flow_m3_s / CFM_TO_M3_S;
         let expected_fraction = cfm25 / fan_flow_cfm;
 
-        // Params with CFM25 and zero static fraction.
         let params_cfm25 = DuctDseParams {
             zone_id: Some(1),
             zone_type: Some("attic_unvented".to_string()),
             house_volume_m3: 400.0,
-            supply_leakage_frac: 0.0,
+            supply_leakage_frac: None,
             supply_leakage_cfm25: cfm25,
             supply_cfm25_present: true,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
-            return_leakage_frac: 0.0,
+            supply_ua_w_k: Some(40.0),
+            return_leakage_frac: None,
             return_leakage_cfm25: 0.0,
             return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
+            return_ua_w_k: Some(24.0),
             latitude_deg: 40.0,
             longitude_deg: -105.0,
         };
-
-        // Params with the expected fraction directly — zero CFM25.
         let params_direct = DuctDseParams {
-            zone_id: Some(1),
-            zone_type: Some("attic_unvented".to_string()),
-            house_volume_m3: 400.0,
-            supply_leakage_frac: expected_fraction,
+            supply_leakage_frac: Some(expected_fraction),
             supply_leakage_cfm25: 0.0,
             supply_cfm25_present: false,
-            supply_area_m2: 20.0,
-            supply_r_m2_k_w: 0.5,
-            return_leakage_frac: 0.0,
-            return_leakage_cfm25: 0.0,
-            return_cfm25_present: false,
-            return_area_m2: 12.0,
-            return_r_m2_k_w: 0.5,
-            latitude_deg: 40.0,
-            longitude_deg: -105.0,
+            ..params_cfm25.clone()
         };
 
-        let dse_from_cfm25 = compute_duct_config(
-            &params_cfm25,
-            capacity_w,
-            true, // heating
-            1,    // single speed
-            false,
-            Some(airflow_m3_s_per_w),
-        )
-        .unwrap();
-        let dse_from_direct = compute_duct_config(
-            &params_direct,
-            capacity_w,
-            true,
-            1,
-            false,
-            Some(airflow_m3_s_per_w),
-        )
-        .unwrap();
+        let from_cfm25 =
+            compute_duct_config(&params_cfm25, capacity_w, true, Some(airflow_m3_s_per_w)).unwrap();
+        let from_direct =
+            compute_duct_config(&params_direct, capacity_w, true, Some(airflow_m3_s_per_w))
+                .unwrap();
 
+        let resolved_cfm25 = from_cfm25
+            .duct_supply_leakage_frac
+            .expect("CFM25 leakage resolves to an explicit fraction");
+        let resolved_direct = from_direct
+            .duct_supply_leakage_frac
+            .expect("direct fraction is carried");
         assert!(
-            dse_from_cfm25.dse_heat.is_some(),
-            "DSE must be computed when CFM25 is present and fan flow is known"
+            (resolved_cfm25 - resolved_direct).abs() < 1e-12,
+            "CFM25-derived fraction ({resolved_cfm25}) must match direct fraction              ({resolved_direct}); expected {expected_fraction}"
         );
         assert!(
-            dse_from_direct.dse_heat.is_some(),
-            "DSE must be computed when direct fraction is provided"
+            (resolved_cfm25 - expected_fraction).abs() < 1e-12,
+            "CFM25 conversion must equal cfm25 / fan_flow_cfm"
         );
-
-        let dse_cfm25_val = dse_from_cfm25.dse_heat.unwrap();
-        let dse_direct_val = dse_from_direct.dse_heat.unwrap();
-        assert!(
-            (dse_cfm25_val - dse_direct_val).abs() < 1e-9,
-            "CFM25-derived DSE ({dse_cfm25_val}) must match direct-fraction DSE ({dse_direct_val}); \
-             expected fraction = {expected_fraction}"
-        );
-        assert!(
-            dse_cfm25_val > 0.0 && dse_cfm25_val < 1.0,
-            "DSE from CFM25 must be in (0,1) for realistic input; got {dse_cfm25_val}"
+        assert_eq!(
+            from_cfm25.duct_return_leakage_frac, None,
+            "absent return leakage must stay absent instead of becoming zero"
         );
     }
 
     #[test]
     fn percent_and_fraction_duct_leakage_unaffected_by_cfm25_support() {
-        // Percent and Fraction units must continue to work after adding
-        // CFM25 support — no regression on existing duct leakage paths.
         let supply_leak = 0.12;
         let return_leak = 0.06;
         let params = DuctDseParams {
             zone_id: Some(1),
             zone_type: Some("attic_unvented".to_string()),
             house_volume_m3: 400.0,
-            supply_leakage_frac: supply_leak,
+            supply_leakage_frac: Some(supply_leak),
             supply_leakage_cfm25: 0.0,
             supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
-            return_leakage_frac: return_leak,
+            supply_ua_w_k: Some(40.0),
+            return_leakage_frac: Some(return_leak),
             return_leakage_cfm25: 0.0,
             return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
+            return_ua_w_k: Some(24.0),
             latitude_deg: 40.0,
             longitude_deg: -105.0,
         };
-        let config = compute_duct_config(
-            &params, 12_000.0, // capacity_w
-            true,     // heating
-            1,        // single speed
-            false, None, // nominal airflow
-        )
-        .unwrap();
-        assert!(
-            config.dse_heat.is_some(),
-            "DSE must be computed when Percent/Fraction leakage is present"
-        );
-        // DSE must be < 1.0 (leakage is > 0, so losses exist).
-        assert!(
-            config.dse_heat.unwrap() < 1.0,
-            "DSE must reflect duct losses for nonzero leakage fraction"
-        );
+        let config = compute_duct_config(&params, 12_000.0, true, None).unwrap();
+        assert_eq!(config.duct_supply_leakage_frac, Some(supply_leak));
+        assert_eq!(config.duct_return_leakage_frac, Some(return_leak));
+        assert_eq!(config.duct_zone_type.as_deref(), Some("attic_unvented"));
+        assert_eq!(config.duct_supply_ua_w_k, Some(40.0));
+        assert_eq!(config.duct_return_ua_w_k, Some(24.0));
+        assert!(config.dse_heat.is_none() && config.dse_cool.is_none());
     }
 
     /// A static leakage fraction outside [0, 1) is a typed physics error, not
@@ -9982,9 +10415,9 @@ mod tests {
             ("supply below zero", -0.1, 0.05),
         ] {
             let mut params = ducted_dse_params(2);
-            params.supply_leakage_frac = supply;
-            params.return_leakage_frac = return_leak;
-            let err = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+            params.supply_leakage_frac = Some(supply);
+            params.return_leakage_frac = Some(return_leak);
+            let err = compute_duct_config(&params, 12_000.0, true, None)
                 .expect_err(&format!("{label} must be a typed error"));
             assert!(
                 matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
@@ -9994,27 +10427,18 @@ mod tests {
     }
 
     #[test]
-    fn near_unit_static_duct_leakage_still_produces_distribution_loss() {
+    fn near_unit_static_duct_leakage_resolves_explicit_fraction() {
         for leakage in [0.99, 0.999, 0.999999, 1.0 - f64::EPSILON / 2.0] {
             for (supply, return_leak) in [(leakage, 0.05), (0.08, leakage)] {
                 let mut params = ducted_dse_params(2);
-                params.supply_leakage_frac = supply;
-                params.return_leakage_frac = return_leak;
+                params.supply_leakage_frac = Some(supply);
+                params.return_leakage_frac = Some(return_leak);
 
                 for is_heating in [true, false] {
-                    let config = compute_duct_config(&params, 12_000.0, is_heating, 1, false, None)
+                    let config = compute_duct_config(&params, 12_000.0, is_heating, None)
                         .expect("the parser's accepted upper-boundary fraction must resolve");
-                    let dse = if is_heating {
-                        config.dse_heat
-                    } else {
-                        config.dse_cool
-                    }
-                    .expect("ducted equipment must have a DSE");
-                    assert!(
-                        dse < 1.0,
-                        "near-unit leakage must retain distribution loss \
-                         (supply={supply}, return={return_leak}, heating={is_heating})"
-                    );
+                    assert_eq!(config.duct_supply_leakage_frac, Some(supply));
+                    assert_eq!(config.duct_return_leakage_frac, Some(return_leak));
                 }
             }
         }
@@ -10033,19 +10457,45 @@ mod tests {
             params.return_cfm25_present = return_cfm25 > 0.0;
 
             for is_heating in [true, false] {
-                let err = compute_duct_config(
-                    &params,
-                    capacity_w,
-                    is_heating,
-                    1,
-                    false,
-                    Some(explicit_airflow),
-                )
-                .expect_err("leakage equal to the entire fan flow must fail closed");
+                let err =
+                    compute_duct_config(&params, capacity_w, is_heating, Some(explicit_airflow))
+                        .expect_err("leakage equal to the entire fan flow must fail closed");
                 assert!(
                     matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
                     "expected a typed physics error, got {err:?}"
                 );
+            }
+        }
+    }
+
+    /// A programmatic `Building` can carry an invalid effective R-value that
+    /// no HPXML parse produces; the resolve rejects it before aggregation.
+    #[test]
+    fn compute_duct_dse_params_rejects_invalid_programmatic_effective_r() {
+        for (label, r_eff) in [
+            ("zero", 0.0),
+            ("negative", -1.0),
+            ("not a number", f64::NAN),
+            ("positive infinity", f64::INFINITY),
+            ("negative infinity", f64::NEG_INFINITY),
+        ] {
+            let mut measured = duct(DuctType::Supply, 10.0, 6.0);
+            measured.id = "SupplyDuct1".to_string();
+            measured.effective_r_value_m2_k_w = Some(r_eff);
+            let mut building = empty_building(vec![unconditioned_zone(vec![measured])]);
+            building.site.latitude_deg = Some(40.0);
+            building.site.longitude_deg = Some(-105.0);
+
+            let err = compute_duct_dse_params(&building, None)
+                .expect_err(&format!("{label} effective R-value must be rejected"));
+            match err {
+                HpxmlError::InvalidField {
+                    system_id, path, ..
+                } => {
+                    assert_eq!(system_id, "SupplyDuct1", "{label}: wrong duct");
+                    assert_eq!(path, "Ducts/DuctEffectiveRValue", "{label}: wrong path");
+                }
+                other => panic!("{label}: expected HpxmlError::InvalidField, got {other:?}"),
             }
         }
     }
@@ -10119,20 +10569,21 @@ mod tests {
 
         let params = compute_duct_dse_params(&building, None).expect("CFM25 duct resolves");
         assert_eq!(
-            params.supply_leakage_frac, 0.0,
+            params.supply_leakage_frac, None,
             "the stale static fraction must not join the CFM25 measurement"
         );
         assert_eq!(params.supply_leakage_cfm25, cfm25);
         assert!(params.supply_cfm25_present);
         assert!(!params.return_cfm25_present);
-        assert_eq!(params.return_leakage_frac, 0.0);
+        assert_eq!(params.return_leakage_frac, None);
     }
 
-    /// An explicit `Some(0.0)` CFM25 measurement describes tight ducts, so it
-    /// suppresses the zone type's nonzero default leakage class instead of
-    /// falling back to it.
+    /// An explicit `Some(0.0)` CFM25 measurement describes tight ducts and
+    /// resolves to an explicit zero fraction, while an absent measurement
+    /// stays `None` so equipment init falls back to the zone type's default
+    /// leakage class.
     #[test]
-    fn explicit_zero_cfm25_does_not_fall_back_to_zone_default_class() {
+    fn explicit_zero_cfm25_stays_distinct_from_absent_leakage() {
         let capacity_w = 12_000.0;
         let mut supply = duct(DuctType::Supply, 20.0, 0.5);
         supply.leakage_fraction = Some(0.3);
@@ -10148,32 +10599,36 @@ mod tests {
             compute_duct_dse_params(&building, None).expect("explicit zero CFM25 resolves");
         assert!(explicit_zero.supply_cfm25_present);
         assert!(explicit_zero.return_cfm25_present);
-        assert_eq!(explicit_zero.supply_leakage_frac, 0.0);
-        assert_eq!(explicit_zero.return_leakage_frac, 0.0);
+        assert_eq!(explicit_zero.supply_leakage_frac, None);
+        assert_eq!(explicit_zero.return_leakage_frac, None);
+
+        let explicit_zero_config = compute_duct_config(&explicit_zero, capacity_w, true, None)
+            .expect("an explicit zero CFM25 measurement resolves");
+        assert_eq!(
+            explicit_zero_config.duct_supply_leakage_frac,
+            Some(0.0),
+            "explicit zero CFM25 must remain an explicit zero fraction"
+        );
+        assert_eq!(
+            explicit_zero_config.duct_return_leakage_frac,
+            Some(0.0),
+            "explicit zero CFM25 must remain an explicit zero fraction"
+        );
 
         let absent = DuctDseParams {
             supply_cfm25_present: false,
             return_cfm25_present: false,
             ..explicit_zero.clone()
         };
-
-        let zero_dse = compute_duct_config(&explicit_zero, capacity_w, true, 1, false, None)
-            .expect("an explicit zero CFM25 measurement resolves")
-            .dse_heat
-            .expect("heating DSE");
-        let class_dse = compute_duct_config(&absent, capacity_w, true, 1, false, None)
-            .expect("an absent CFM25 falls back to the zone default class")
-            .dse_heat
-            .expect("heating DSE");
-
-        assert!(
-            zero_dse > class_dse,
-            "explicit zero leakage ({zero_dse}) must lose less than the attic's \
-             default Unsealed class ({class_dse})"
+        let absent_config = compute_duct_config(&absent, capacity_w, true, None)
+            .expect("an absent leakage measurement resolves");
+        assert_eq!(
+            absent_config.duct_supply_leakage_frac, None,
+            "absent supply leakage must stay None so init can apply the zone default class"
         );
-        assert!(
-            (0.0..1.0).contains(&zero_dse),
-            "the explicit-zero DSE must remain a real loss factor, got {zero_dse}"
+        assert_eq!(
+            absent_config.duct_return_leakage_frac, None,
+            "absent return leakage must stay None so init can apply the zone default class"
         );
     }
 
@@ -10193,11 +10648,11 @@ mod tests {
         assert_eq!(params.return_leakage_cfm25, 50.0);
         assert!(params.supply_cfm25_present && params.return_cfm25_present);
         assert_eq!(
-            params.supply_leakage_frac, 0.0,
+            params.supply_leakage_frac, None,
             "the stale fraction is excluded"
         );
         assert_eq!(
-            params.return_leakage_frac, 0.0,
+            params.return_leakage_frac, None,
             "the stale fraction is excluded"
         );
     }
@@ -10222,30 +10677,27 @@ mod tests {
         building.site.longitude_deg = Some(-105.0);
 
         let params = compute_duct_dse_params(&building, None).expect("mixed systems resolve");
-        assert_eq!(params.supply_leakage_frac, static_fraction);
+        assert_eq!(params.supply_leakage_frac, Some(static_fraction));
         assert_eq!(params.supply_leakage_cfm25, cfm25);
         assert!(params.supply_cfm25_present);
 
-        // The same total expressed as one direct fraction must resolve to the
-        // same DSE.
         let mut direct = params.clone();
-        direct.supply_leakage_frac = static_fraction + cfm25 / fan_flow_cfm;
+        direct.supply_leakage_frac = Some(static_fraction + cfm25 / fan_flow_cfm);
         direct.supply_leakage_cfm25 = 0.0;
         direct.supply_cfm25_present = false;
 
-        let mixed =
-            compute_duct_config(&params, capacity_w, true, 1, false, Some(explicit_airflow))
-                .expect("mixed leakage resolves")
-                .dse_heat
-                .expect("heating DSE");
-        let direct_dse =
-            compute_duct_config(&direct, capacity_w, true, 1, false, Some(explicit_airflow))
+        let mixed = compute_duct_config(&params, capacity_w, true, Some(explicit_airflow))
+            .expect("mixed leakage resolves")
+            .duct_supply_leakage_frac
+            .expect("mixed supply leakage resolves");
+        let direct_fraction =
+            compute_duct_config(&direct, capacity_w, true, Some(explicit_airflow))
                 .expect("direct fraction resolves")
-                .dse_heat
-                .expect("heating DSE");
+                .duct_supply_leakage_frac
+                .expect("direct supply leakage resolves");
         assert!(
-            (mixed - direct_dse).abs() < 1e-12,
-            "additive mixed DSE ({mixed}) must match the equivalent direct fraction ({direct_dse})"
+            (mixed - direct_fraction).abs() < 1e-12,
+            "additive mixed leakage ({mixed}) must match the equivalent direct fraction              ({direct_fraction})"
         );
     }
 
@@ -10257,11 +10709,11 @@ mod tests {
         let explicit_airflow = 400.0 * CFM_TO_M3_S / capacity_w;
         let fan_flow_cfm = capacity_w * explicit_airflow / CFM_TO_M3_S;
         let mut params = ducted_dse_params(2);
-        params.supply_leakage_frac = 0.5;
+        params.supply_leakage_frac = Some(0.5);
         params.supply_leakage_cfm25 = fan_flow_cfm * 0.5;
         params.supply_cfm25_present = true;
 
-        let err = compute_duct_config(&params, capacity_w, true, 1, false, Some(explicit_airflow))
+        let err = compute_duct_config(&params, capacity_w, true, Some(explicit_airflow))
             .expect_err("a combined fraction of one must fail closed");
         assert!(
             matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
@@ -10281,9 +10733,9 @@ mod tests {
 
         let params = compute_duct_dse_params(&building, None)
             .expect("two individually valid duct fractions resolve");
-        assert_eq!(params.supply_leakage_frac, 1.0);
+        assert_eq!(params.supply_leakage_frac, Some(1.0));
 
-        let err = compute_duct_config(&params, 12_000.0, true, 1, false, None)
+        let err = compute_duct_config(&params, 12_000.0, true, None)
             .expect_err("an aggregate that leaks the entire fan flow must fail closed");
         assert!(
             matches!(err, HpxmlError::Equipment(HaresError::Physics(_))),
@@ -10292,55 +10744,40 @@ mod tests {
     }
 
     #[test]
-    fn zero_explicit_leakage_defaults_to_zone_type_class() {
+    fn duct_programmatic_duplicate_zone_types_are_area_weighted_and_keep_geometry() {
         let capacity_w = 12_000.0;
         let make_params = |zone_type: &str| -> DuctDseParams {
             DuctDseParams {
                 zone_id: Some(1),
                 zone_type: Some(zone_type.to_string()),
                 house_volume_m3: 400.0,
-                supply_leakage_frac: 0.0,
+                supply_leakage_frac: None,
                 supply_leakage_cfm25: 0.0,
                 supply_cfm25_present: false,
                 supply_area_m2: 20.0,
                 supply_r_m2_k_w: 0.5,
-                return_leakage_frac: 0.0,
+                supply_ua_w_k: Some(40.0),
+                return_leakage_frac: None,
                 return_leakage_cfm25: 0.0,
                 return_cfm25_present: false,
                 return_area_m2: 12.0,
                 return_r_m2_k_w: 0.5,
+                return_ua_w_k: Some(24.0),
                 latitude_deg: 40.0,
                 longitude_deg: -105.0,
             }
         };
 
-        let params_attic = make_params("attic_unvented");
-        let params_basement = make_params("unins_basement");
-
-        let cfg_attic =
-            compute_duct_config(&params_attic, capacity_w, true, 1, false, None).unwrap();
-        let cfg_basement =
-            compute_duct_config(&params_basement, capacity_w, true, 1, false, None).unwrap();
-
-        let attic_dse = cfg_attic
-            .dse_heat
-            .expect("attic DSE must be computed when zone-type class default is applied");
-        let basement_dse = cfg_basement
-            .dse_heat
-            .expect("basement DSE must be computed when zone-type class default is applied");
-        assert!(
-            attic_dse < basement_dse,
-            "attic DSE ({attic_dse}) must be < basement DSE ({basement_dse}) — \
-             attic defaults to Unsealed (more leakage), basement to WellSealed (less leakage)"
-        );
-        assert!(
-            (0.0..1.0).contains(&attic_dse),
-            "attic DSE {attic_dse} must be in (0,1) — class-default leakage must not be zero"
-        );
-        assert!(
-            (0.0..1.0).contains(&basement_dse),
-            "basement DSE {basement_dse} must be in (0,1) — class-default leakage must not be zero"
-        );
+        for zone_type in ["attic_unvented", "unins_basement"] {
+            let config = compute_duct_config(&make_params(zone_type), capacity_w, true, None)
+                .expect("duct config resolves");
+            assert_eq!(config.duct_zone_type.as_deref(), Some(zone_type));
+            assert_eq!(
+                config.duct_supply_leakage_frac, None,
+                "absent leakage must stay None for the dynamic geometry gate and the                  static default-class fallback"
+            );
+            assert_eq!(config.duct_return_leakage_frac, None);
+        }
     }
 
     /// A `DuctDseParams` with a resolved unconditioned duct zone and an
@@ -10351,51 +10788,44 @@ mod tests {
             zone_id: Some(zone_id),
             zone_type: Some("attic_unvented".to_string()),
             house_volume_m3: 400.0,
-            supply_leakage_frac: 0.08,
+            supply_leakage_frac: Some(0.08),
             supply_leakage_cfm25: 0.0,
             supply_cfm25_present: false,
             supply_area_m2: 20.0,
             supply_r_m2_k_w: 0.5,
-            return_leakage_frac: 0.05,
+            supply_ua_w_k: Some(40.0),
+            return_leakage_frac: Some(0.05),
             return_leakage_cfm25: 0.0,
             return_cfm25_present: false,
             return_area_m2: 12.0,
             return_r_m2_k_w: 0.5,
+            return_ua_w_k: Some(24.0),
             latitude_deg: 40.0,
             longitude_deg: -105.0,
         }
     }
 
-    /// `compute_duct_config` carries the resolved duct zone onto both the
-    /// heating and cooling arms, so a ducted system deposits its losses into
-    /// the modeled unconditioned duct zone instead of discarding them.
+    /// `compute_duct_config` carries the resolved duct zone and complete
+    /// geometry onto both the heating and cooling arms, without precomputing a
+    /// static DSE.
     #[test]
-    fn compute_duct_config_propagates_duct_zone_id_on_both_arms() {
+    fn compute_duct_config_carries_zone_and_geometry_on_both_arms() {
         let params = ducted_dse_params(2);
 
-        let heating = compute_duct_config(&params, 12_000.0, true, 1, false, None)
-            .expect("heating duct config resolves");
-        assert_eq!(
-            heating.duct_zone_id,
-            Some(2),
-            "the heating arm must carry the resolved duct zone"
-        );
-        assert!(
-            heating.dse_heat.is_some(),
-            "the heating arm computes a heating DSE"
-        );
-
-        let cooling = compute_duct_config(&params, 12_000.0, false, 1, false, None)
-            .expect("cooling duct config resolves");
-        assert_eq!(
-            cooling.duct_zone_id,
-            Some(2),
-            "the cooling arm must carry the resolved duct zone"
-        );
-        assert!(
-            cooling.dse_cool.is_some(),
-            "the cooling arm computes a cooling DSE"
-        );
+        for is_heating in [true, false] {
+            let config = compute_duct_config(&params, 12_000.0, is_heating, None)
+                .expect("duct config resolves");
+            assert_eq!(config.duct_zone_id, Some(2));
+            assert_eq!(config.duct_zone_type.as_deref(), Some("attic_unvented"));
+            assert_eq!(config.duct_house_volume_m3, Some(400.0));
+            assert_eq!(config.duct_supply_ua_w_k, Some(40.0));
+            assert_eq!(config.duct_return_ua_w_k, Some(24.0));
+            assert_eq!(config.duct_supply_leakage_frac, Some(0.08));
+            assert_eq!(config.duct_return_leakage_frac, Some(0.05));
+            assert_eq!(config.duct_latitude_deg, Some(40.0));
+            assert_eq!(config.duct_longitude_deg, Some(-105.0));
+            assert!(config.dse_heat.is_none() && config.dse_cool.is_none());
+        }
     }
 
     /// Absent ducts, conditioned-space ducts (skipped by the resolver, so they
@@ -10410,6 +10840,7 @@ mod tests {
             leakage_fraction: Some(0.0),
             leakage_cfm25: None,
             insulation_r_value_m2_k_w: Some(0.5),
+            effective_r_value_m2_k_w: Some(2.0),
             surface_area_m2: Some(10.0),
             location: DuctLocation::InsideConditionedSpace,
             duct_type: DuctType::Supply,
@@ -10428,7 +10859,7 @@ mod tests {
             ("negative capacity", ducted_dse_params(2), -12_000.0),
         ] {
             for is_heating in [true, false] {
-                let config = compute_duct_config(&params, capacity_w, is_heating, 1, false, None)
+                let config = compute_duct_config(&params, capacity_w, is_heating, None)
                     .unwrap_or_else(|err| panic!("{label} must resolve: {err}"));
                 assert_eq!(
                     config,
@@ -10443,10 +10874,10 @@ mod tests {
     /// placeholder the constructor requires. The builder must not derive a
     /// duct DSE from it: an absolute CFM25 leakage against a 1 Btu/h fan flow
     /// resolves far outside [0, 1) and would fail the whole build. The
-    /// placeholder axis takes the no-DSE path; a served twin keeps its
-    /// computed DSE.
+    /// placeholder axis takes the no-duct path; a served twin keeps its
+    /// resolved dynamic geometry.
     #[test]
-    fn zero_axis_fraction_builders_skip_the_duct_dse() {
+    fn zero_axis_fraction_builders_skip_duct_geometry() {
         let mut duct_params = ducted_dse_params(2);
         duct_params.supply_leakage_cfm25 = 75.0;
         duct_params.supply_cfm25_present = true;
@@ -10463,8 +10894,10 @@ mod tests {
         use hares_equipment::hvac::cooling_config::CentralAirConditionerConfig;
         let cooling: CentralAirConditionerConfig = cooling.typed().expect("typed central AC");
         assert!(
-            cooling.duct.dse_cool.is_none() && cooling.duct.duct_zone_id.is_none(),
-            "a zero-fraction cooler must take the no-duct-DSE path"
+            cooling.duct.duct_zone_id.is_none()
+                && cooling.duct.duct_supply_ua_w_k.is_none()
+                && cooling.duct.dse_cool.is_none(),
+            "a zero-fraction cooler must take the no-duct path"
         );
 
         let mut heating_params = minimal_furnace_params(0.96, floor_w);
@@ -10474,8 +10907,10 @@ mod tests {
         use hares_equipment::hvac::heating_config::GasFurnaceConfig;
         let heating: GasFurnaceConfig = heating.typed().expect("typed gas furnace");
         assert!(
-            heating.ducts.dse_heat.is_none() && heating.ducts.duct_zone_id.is_none(),
-            "a zero-fraction furnace must take the no-duct-DSE path"
+            heating.ducts.duct_zone_id.is_none()
+                && heating.ducts.duct_supply_ua_w_k.is_none()
+                && heating.ducts.dse_heat.is_none(),
+            "a zero-fraction furnace must take the no-duct path"
         );
 
         // A served twin keeps the DSE its real capacity produces.
@@ -10487,7 +10922,11 @@ mod tests {
         .expect("the served cooler builds");
         let served_cooling: CentralAirConditionerConfig =
             served_cooling.typed().expect("typed central AC");
-        assert!(served_cooling.duct.dse_cool.is_some());
+        assert!(
+            served_cooling.duct.duct_zone_id == Some(2)
+                && served_cooling.duct.duct_supply_ua_w_k == Some(40.0),
+            "a served cooler must keep the resolved dynamic duct geometry"
+        );
 
         let served_heating = try_build_gas_furnace_config(
             "Gas Furnace",
@@ -10496,7 +10935,11 @@ mod tests {
         )
         .expect("the served furnace builds");
         let served_heating: GasFurnaceConfig = served_heating.typed().expect("typed gas furnace");
-        assert!(served_heating.ducts.dse_heat.is_some());
+        assert!(
+            served_heating.ducts.duct_zone_id == Some(2)
+                && served_heating.ducts.duct_supply_ua_w_k == Some(40.0),
+            "a served furnace must keep the resolved dynamic duct geometry"
+        );
     }
 
     /// Heat-pump runtime and autosizing resolve an axis fraction from the
@@ -10504,7 +10947,7 @@ mod tests {
     /// treated as unset. The duct guard must use that same effective fraction
     /// rather than deriving a DSE from the zero-load placeholder capacity.
     #[test]
-    fn heat_pump_duct_dse_uses_the_effective_axis_fraction() {
+    fn heat_pump_duct_geometry_uses_the_effective_axis_fraction() {
         let mut duct_params = ducted_dse_params(2);
         duct_params.supply_leakage_cfm25 = 75.0;
         duct_params.supply_cfm25_present = true;
@@ -10537,8 +10980,10 @@ mod tests {
         );
         let heater: HeatPumpHeaterConfig = heater.unwrap().typed().expect("typed ASHP heater");
         let cooler: HeatPumpCoolerConfig = cooler.unwrap().typed().expect("typed ASHP cooler");
-        assert!(heater.common.duct.dse_heat.is_none());
-        assert!(cooler.common.duct.dse_cool.is_none());
+        assert!(heater.common.duct.duct_zone_id.is_none());
+        assert!(heater.common.duct.duct_supply_ua_w_k.is_none());
+        assert!(cooler.common.duct.duct_zone_id.is_none());
+        assert!(cooler.common.duct.duct_supply_ua_w_k.is_none());
     }
 
     /// Every ducted builder carries the resolved duct zone onto its typed
@@ -10628,9 +11073,14 @@ mod tests {
             Some(2),
             "the autosize rebuild must preserve the resolved duct zone"
         );
+        assert_eq!(cfg.ducts.duct_zone_type.as_deref(), Some("attic_unvented"));
+        assert_eq!(cfg.ducts.duct_supply_ua_w_k, Some(40.0));
+        assert_eq!(cfg.ducts.duct_return_ua_w_k, Some(24.0));
+        assert_eq!(cfg.ducts.duct_supply_leakage_frac, Some(0.08));
+        assert_eq!(cfg.ducts.duct_return_leakage_frac, Some(0.05));
         assert!(
-            cfg.ducts.dse_heat.is_some(),
-            "the autosize rebuild recomputes the heating DSE"
+            cfg.ducts.dse_heat.is_none(),
+            "the autosize rebuild resolves geometry rather than precomputing a static DSE"
         );
     }
 

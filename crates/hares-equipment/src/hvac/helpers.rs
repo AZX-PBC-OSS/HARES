@@ -19,6 +19,9 @@ use hares_types::{
 
 use crate::{ConfigPayload, EquipmentConfig};
 
+use super::duct_distribution::{
+    DynamicDuctResolution, evaluate_dynamic_step_delivery, simple_heating_dynamic_request_delivery,
+};
 use super::equivalent_battery::EquivalentBatteryWindow;
 use super::hvac_core::MAX_CONDITIONED_ZONE_TEMP_C;
 use super::thermostat::{DrSetpoint, ThermostatMode, ThermostatSetpointState, lookup_zone_temp};
@@ -637,6 +640,17 @@ pub fn simple_heating_ideal_forced_off(
     dr_level == hares_types::DRLevel::GridEmergency
 }
 
+/// Inputs for the dynamic-duct composition of a simple heating preview.
+#[derive(Clone, Copy)]
+pub struct SimpleHeatingPreviewInputs {
+    /// Rated indoor blower heat at full duty [W].
+    pub fan_power_w: f64,
+    /// Full-on coil and blower heat after voltage and bus-availability response [W].
+    pub served_full_on_sensible_w: f64,
+    /// Arrived ideal solver request [W], when one is pending.
+    pub ideal_capacity_w: Option<f64>,
+}
+
 /// Pure Step 1c preview of a simple heating unit's direct call, matching the
 /// committing [`update_heating_control`] decision without mutating state.
 ///
@@ -644,8 +658,10 @@ pub fn simple_heating_ideal_forced_off(
 /// schedule tier is current. A de-energized bus, an unavailable heating
 /// period, a forced `Off`, a GridEmergency shed, a conditioned-zone safety
 /// cutoff, a zero space fraction, or a non-positive rated capacity returns
-/// `false`; a forced `Heating`/`On` override returns `true`; otherwise the
-/// thermostat's prepared mode decides.
+/// `false`; otherwise the forced `Heating`/`On` override or thermostat's
+/// prepared mode decides. Dynamic ducts additionally require the committed
+/// forward model to deliver positive net heat; a missing or invalid duct
+/// context fails closed.
 #[must_use]
 pub fn preview_simple_heating_call(
     hvac: &HvacEquipment,
@@ -654,6 +670,7 @@ pub fn preview_simple_heating_call(
     mode_override: Option<OperatingMode>,
     dr_level: hares_types::DRLevel,
     rated_capacity_w: f64,
+    inputs: SimpleHeatingPreviewInputs,
 ) -> bool {
     if hvac.has_control_error()
         || !env.grid.bus_energized(bus_id)
@@ -674,25 +691,81 @@ pub fn preview_simple_heating_call(
     if conditioned_zone_over_safe_temp(hvac, env) {
         return false;
     }
-    // Match `apply_simple_mode_override_in_control`: forced heating precedes
-    // DR, but not the conditioned-zone safety cutoff.
-    if matches!(
+    let forced_heating = matches!(
         mode_override,
         Some(OperatingMode::Heating | OperatingMode::On)
-    ) {
-        return true;
-    }
-    if dr_level == hares_types::DRLevel::GridEmergency {
+    );
+    let called = if forced_heating {
+        true
+    } else if dr_level == hares_types::DRLevel::GridEmergency {
+        false
+    } else {
+        hvac.thermostat_fsm
+            .preview_mode_at_prepared_with_scheduled_dr(
+                env,
+                zone.temperature_c,
+                ThermostatAxis::Heating,
+                simple_heating_dr_setpoint_offset_c(dr_level),
+            )
+            == ThermostatMode::Heating
+    };
+    if !called {
         return false;
     }
-    hvac.thermostat_fsm
-        .preview_mode_at_prepared_with_scheduled_dr(
+    if !hvac.dynamic_ducts_active() {
+        return true;
+    }
+    let full_on_sensible_w = rated_capacity_w + inputs.fan_power_w;
+    if let Some(request_w) = inputs.ideal_capacity_w {
+        if request_w <= f64::EPSILON {
+            return false;
+        }
+        return simple_heating_dynamic_request_delivery(
+            hvac,
             env,
-            zone.temperature_c,
-            ThermostatAxis::Heating,
-            simple_heating_dr_setpoint_offset_c(dr_level),
+            full_on_sensible_w,
+            inputs.served_full_on_sensible_w,
+            request_w,
+            hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
         )
-        == ThermostatMode::Heating
+        .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 0.0));
+    }
+    let duty = if forced_heating || hvac.use_ideal_capacity(env) {
+        1.0
+    } else {
+        let ((heat_zero, heat_full), _) = hvac.thermostat_fsm.duty_bands();
+        let band_fraction = cycling_load_fraction(zone.temperature_c, heat_zero, heat_full);
+        netted_cycling_duty(
+            band_fraction,
+            hvac.runtime.non_hvac_input_w,
+            hvac.rated_capacity_w(ThermostatMode::Heating),
+        )
+    };
+    if duty <= 0.0 || full_on_sensible_w <= 0.0 {
+        return false;
+    }
+    let resolution = match hvac.resolve_dynamic_duct_at_capacity(env, rated_capacity_w) {
+        Ok(resolution) => resolution,
+        Err(_) => return false,
+    };
+    match resolution {
+        DynamicDuctResolution::StaticFallback {
+            served_fraction, ..
+        } => served_fraction > 0.0 && inputs.served_full_on_sensible_w > 0.0,
+        resolution @ DynamicDuctResolution::Dynamic { .. } => {
+            let total_sensible_w = inputs.served_full_on_sensible_w * duty;
+            match evaluate_dynamic_step_delivery(
+                &resolution,
+                duty,
+                hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
+                total_sensible_w,
+                0.0,
+            ) {
+                Ok(Some(delivery)) => !delivery.held_off && delivery.served_sensible_w > 0.0,
+                _ => false,
+            }
+        }
+    }
 }
 
 /// Whether a simple heating unit's solved ideal capacity will deliver, the
@@ -714,6 +787,34 @@ pub fn simple_heating_ideal_capacity_has_delivery(
         && hvac.has_served_zone_delivery()
         && rated_capacity_w > 0.0
         && !hvac.control_forced_off
+}
+
+/// Dynamic-duct arm of the simple-heating delivery predicate: solve the live
+/// dynamic forward model against the request and report whether net delivery
+/// to the served zone is positive. A missing or invalid dynamic context fails
+/// closed to `false`.
+#[must_use]
+pub fn simple_heating_dynamic_ideal_capacity_has_delivery(
+    hvac: &HvacEquipment,
+    env: &EnvironmentState,
+    rated_capacity_w: f64,
+    fan_power_w: f64,
+    served_full_on_sensible_w: f64,
+    solved_capacity_w: f64,
+    availability_fraction: f64,
+) -> bool {
+    if solved_capacity_w <= 1.0 {
+        return false;
+    }
+    simple_heating_dynamic_request_delivery(
+        hvac,
+        env,
+        rated_capacity_w + fan_power_w,
+        served_full_on_sensible_w,
+        solved_capacity_w,
+        availability_fraction,
+    )
+    .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 1.0))
 }
 
 /// Apply `ModeOverride` and `DemandResponse` signals for simple heating-only
@@ -950,100 +1051,9 @@ pub fn apply_simple_mode_override_in_control(
     None
 }
 
-/// Resolve duct DSE from equipment config.
-///
-/// Checks for a direct `duct_dse` override first, then builds ASHRAE 152
-/// inputs from raw duct parameters and computes DSE dynamically.
-///
-/// `capacity_low_w` and `fan_flow_low_m3_s` must be `Some` for multi-speed
-/// systems so the ASHRAE 152 low-speed branch uses actual low-speed values.
-/// Passing `None` for a multi-speed system causes the low-speed branch to fall
-/// back to high-speed values, which underestimates duct losses.
-pub struct DuctDseContext {
-    pub is_heating: bool,
-    pub capacity_w: f64,
-    pub fan_flow_m3_s: f64,
-    pub n_speeds: u8,
-    pub capacity_low_w: Option<f64>,
-    pub fan_flow_low_m3_s: Option<f64>,
-    pub is_heat_pump: bool,
-}
-
-pub fn resolve_duct_dse(config: &EquipmentConfig, ctx: &DuctDseContext) -> crate::Result<f64> {
-    // Direct override takes priority.
-    if let Some(dse) = first_f64(config, &["duct_dse", "duct_distribution_efficiency"]) {
-        return Ok(dse.clamp(0.0, 1.0));
-    }
-
-    // Check for raw duct params from ASHRAE 152 passthrough.
-    let Some(zone_type_str) = config.get_str("duct_zone_type") else {
-        return Ok(1.0);
-    };
-    let Some(zone_type) = parse_ashrae152_zone_type(zone_type_str) else {
-        return Ok(1.0);
-    };
-
-    let lat = config.get_f64("duct_latitude_deg").unwrap_or(40.0);
-    let lon = config.get_f64("duct_longitude_deg").unwrap_or(-100.0);
-    let house_vol = config.get_f64("duct_house_volume_m3").ok_or_else(|| {
-        HaresError::Equipment(format!(
-            "{}: duct_zone_type is set but duct_house_volume_m3 is not; the duct \
-             distribution efficiency needs the conditioned volume",
-            config.name
-        ))
-    })?;
-    let supply_leak = config.get_f64("duct_supply_leakage_frac").unwrap_or(0.0);
-    let supply_area = config.get_f64("duct_supply_area_m2").unwrap_or(0.0);
-    let supply_r = config.get_f64("duct_supply_r_m2_k_w").unwrap_or(0.0);
-    let return_leak = config.get_f64("duct_return_leakage_frac").unwrap_or(0.0);
-    let return_area = config.get_f64("duct_return_area_m2").unwrap_or(0.0);
-    let return_r = config.get_f64("duct_return_r_m2_k_w").unwrap_or(0.0);
-
-    // Need positive capacity and fan flow for meaningful DSE calculation.
-    if ctx.capacity_w <= 0.0 || ctx.fan_flow_m3_s <= 0.0 {
-        return Ok(1.0);
-    }
-
-    let (supply_class, return_class) = zone_type.default_leakage_class(ctx.is_heating);
-    let supply_class = if supply_leak == 0.0 {
-        Some(supply_class)
-    } else {
-        None
-    };
-    let return_class = if return_leak == 0.0 {
-        Some(return_class)
-    } else {
-        None
-    };
-
-    let input = hares_physics::ashrae152::DuctDseInput {
-        zone_type,
-        latitude_deg: lat,
-        longitude_deg: lon,
-        house_volume_m3: house_vol,
-        supply_leakage_frac: supply_leak,
-        supply_leakage_class: supply_class,
-        supply_area_m2: supply_area,
-        supply_r_nominal_m2_k_w: supply_r,
-        return_leakage_frac: return_leak,
-        return_leakage_class: return_class,
-        return_area_m2: return_area,
-        return_r_nominal_m2_k_w: return_r,
-        is_heating: ctx.is_heating,
-        capacity_w: ctx.capacity_w,
-        fan_flow_m3_s: ctx.fan_flow_m3_s,
-        n_speeds: ctx.n_speeds,
-        capacity_low_w: ctx.capacity_low_w,
-        fan_flow_low_m3_s: ctx.fan_flow_low_m3_s,
-        is_heat_pump: ctx.is_heat_pump,
-        burial_depth_m: None,
-        soil_conductivity_w_m_k: None,
-    };
-
-    hares_physics::ashrae152::calculate_dse(&input)
-}
-
-fn parse_ashrae152_zone_type(s: &str) -> Option<hares_physics::ashrae152::Ashrae152ZoneType> {
+pub(crate) fn parse_ashrae152_zone_type(
+    s: &str,
+) -> Option<hares_physics::ashrae152::Ashrae152ZoneType> {
     use hares_physics::ashrae152::Ashrae152ZoneType;
     match s {
         "attic_vented" => Some(Ashrae152ZoneType::AtticVented),
@@ -1228,13 +1238,11 @@ mod tests {
         hvac::heating_config::{ElectricBoilerConfig, GasFurnaceConfig},
     };
 
-    use crate::config::{ConfigPayload, ConfigValue};
-
     use super::{
-        DuctDseContext, HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
+        HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
         apply_simple_mode_override_and_dr, cycling_load_fraction, loop_id_from_config,
         netted_cycling_duty, parse_fuel_type, parse_zone_id_key, register_ebm_telemetry_keys,
-        resolve_duct_dse, simple_heating_ideal_capacity_has_delivery, step_equivalent_battery,
+        simple_heating_ideal_capacity_has_delivery, step_equivalent_battery,
         validate_checkpointed_simple_heating_controller, write_ebm_telemetry, zone_id_from_config,
     };
     use hares_types::{
@@ -1512,136 +1520,6 @@ mod tests {
             zone_id_from_config(&config).unwrap(),
             None,
             "zone_id_from_config must return None when zone_id key is absent from the typed config"
-        );
-    }
-
-    fn duct_dse_context() -> DuctDseContext {
-        DuctDseContext {
-            is_heating: true,
-            capacity_w: 12_000.0,
-            fan_flow_m3_s: 0.5,
-            n_speeds: 1,
-            capacity_low_w: None,
-            fan_flow_low_m3_s: None,
-            is_heat_pump: false,
-        }
-    }
-
-    fn raw_duct_config(zone_type: &str, supply_leak: f64, return_leak: f64) -> EquipmentConfig {
-        EquipmentConfig::with_payload(
-            "test".to_string(),
-            "Gas Furnace".to_string(),
-            ConfigPayload::Raw {
-                data: std::collections::HashMap::from([
-                    (
-                        "duct_zone_type".to_string(),
-                        ConfigValue::Text(zone_type.to_string()),
-                    ),
-                    ("duct_latitude_deg".to_string(), ConfigValue::Float(40.0)),
-                    ("duct_longitude_deg".to_string(), ConfigValue::Float(-105.0)),
-                    (
-                        "duct_house_volume_m3".to_string(),
-                        ConfigValue::Float(400.0),
-                    ),
-                    (
-                        "duct_supply_leakage_frac".to_string(),
-                        ConfigValue::Float(supply_leak),
-                    ),
-                    (
-                        "duct_return_leakage_frac".to_string(),
-                        ConfigValue::Float(return_leak),
-                    ),
-                    ("duct_supply_area_m2".to_string(), ConfigValue::Float(20.0)),
-                    ("duct_supply_r_m2_k_w".to_string(), ConfigValue::Float(0.5)),
-                    ("duct_return_area_m2".to_string(), ConfigValue::Float(12.0)),
-                    ("duct_return_r_m2_k_w".to_string(), ConfigValue::Float(0.5)),
-                ]),
-            },
-        )
-    }
-
-    #[test]
-    fn zero_explicit_leakage_defaults_to_zone_type_class() {
-        let attic_dse = resolve_duct_dse(
-            &raw_duct_config("attic_unvented", 0.0, 0.0),
-            &duct_dse_context(),
-        )
-        .unwrap();
-        let basement_dse = resolve_duct_dse(
-            &raw_duct_config("unins_basement", 0.0, 0.0),
-            &duct_dse_context(),
-        )
-        .unwrap();
-
-        assert!(
-            attic_dse < basement_dse,
-            "attic DSE ({attic_dse}) must be < basement DSE ({basement_dse}): \
-             attic defaults to Unsealed (more leakage), basement to WellSealed (less leakage)"
-        );
-        assert!(
-            (0.0..1.0).contains(&attic_dse),
-            "attic DSE {attic_dse} must be in (0,1): class-default leakage must not be zero"
-        );
-        assert!(
-            (0.0..1.0).contains(&basement_dse),
-            "basement DSE {basement_dse} must be in (0,1): class-default leakage must not be zero"
-        );
-    }
-
-    #[test]
-    fn raw_duct_leakage_outside_fraction_domain_is_rejected() {
-        for (label, supply, return_leak, invalid_value) in [
-            ("supply at one", 1.0, 0.05, "1"),
-            ("return at one", 0.08, 1.0, "1"),
-            ("supply above one", 1.5, 0.05, "1.5"),
-            ("return above one", 0.08, 1.5, "1.5"),
-            ("supply below zero", -0.1, 0.05, "-0.1"),
-            ("return below zero", 0.08, -0.1, "-0.1"),
-            ("supply NaN", f64::NAN, 0.05, "NaN"),
-            ("return NaN", 0.08, f64::NAN, "NaN"),
-        ] {
-            let err = resolve_duct_dse(
-                &raw_duct_config("attic_unvented", supply, return_leak),
-                &duct_dse_context(),
-            )
-            .expect_err("out-of-range raw leakage must not be clamped into a valid DSE");
-            assert!(
-                matches!(err, hares_types::HaresError::Physics(_)),
-                "{label}: expected a typed physics error, got {err:?}"
-            );
-            assert!(
-                err.to_string().contains(invalid_value),
-                "{label}: the error must retain the rejected input, got {err}"
-            );
-        }
-    }
-
-    /// Duct parameters with no conditioned volume are an error naming the
-    /// unit, not a 400 m3 house.
-    #[test]
-    fn duct_dse_without_a_house_volume_errors() {
-        use std::collections::HashMap;
-
-        let config = EquipmentConfig::with_payload(
-            "Unhoused".to_string(),
-            "Gas Furnace".to_string(),
-            ConfigPayload::Raw {
-                data: HashMap::from([
-                    (
-                        "duct_zone_type".to_string(),
-                        ConfigValue::Text("attic_unvented".to_string()),
-                    ),
-                    ("duct_latitude_deg".to_string(), ConfigValue::Float(40.0)),
-                    ("duct_longitude_deg".to_string(), ConfigValue::Float(-105.0)),
-                ]),
-            },
-        );
-        let err =
-            resolve_duct_dse(&config, &duct_dse_context()).expect_err("no house volume must fail");
-        assert!(
-            err.to_string().contains("Unhoused")
-                && err.to_string().contains("duct_house_volume_m3"),
-            "got: {err}"
         );
     }
 

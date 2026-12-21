@@ -2088,9 +2088,11 @@ the references' differing scopes.
   cooling load about 7 percent against an equivalent-sensible-effectiveness
   HRV. All
   12 golden manifests remain bitwise identical (`CHECKPOINT_VERSION`
-  unchanged). Exhaust-only, supply-only and whole-house fan resolution is
-  unchanged; central fan integrated supply now resolves as a coreless supply
-  fan rather than passing through the unrecognized-type HRV fallback.
+  unchanged). Exhaust-only and whole-house fan resolution is unchanged;
+  supply-only and central fan integrated supply now resolve as coreless
+  `SupplyFan` types with supply-side fan power, zero recovery, no bypass, and
+  no defrost derating rather than passing through the unrecognized-type HRV
+  fallback or classifying as exhaust fans.
 - **Pinning tests:** `crates/hares-physics/src/ventilation.rs` (the numeric
   oracles, the RenewAire cross-form agreement, the fail-closed bounds),
   `crates/hares-input/tests/hpxml_parsing_tests.rs` (the per-metric rating
@@ -2786,8 +2788,10 @@ the references' differing scopes.
   xfails, with the 24 h HARES records and the BEopt thermal-trace records
   re-captured to their measured values and the Python comparison tolerances
   unchanged. The Rust `cz4a_ashp_hpwh_active` unconditioned-attic metric
-  uses a fixture-specific `1.2 C` band for the measured linearization
-  residual rather than the default `0.5 C` band. The `cz4a_ashp_hpwh`
+  used a fixture-specific `1.2 C` band for the measured linearization
+  residual rather than the default `0.5 C` band; D-065 replaces that with a
+  two-sided `RecordedAbsoluteMae` lock within 2 percent of the measured
+  residual. The `cz4a_ashp_hpwh`
   pinned diagnostics snapshot re-captures with the coupling (its zone
   temperatures and `opaque_solar_lwr_w` shift).
 - **Pinning tests:** `crates/hares-envelope/src/boundary_rc.rs`
@@ -3702,3 +3706,25 @@ the references' differing scopes.
   (`beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness`),
   `tests/bestest/mod.rs` (`zero_ulp_pin` and `drift_baseline`), and
   `frame_golden compare-all` (default and `-F dst`).
+
+---
+
+## D-065: HARES credits duct thermal regain once, while OCHRE credits it in both the served fraction and the duct zone
+
+- **Quantity:** how a static ASHRAE 152 duct distribution split treats thermal regain, and how duct-zone conduction and leakage heat reaches the served and unconditioned zones when a duct zone is modeled.
+- **Reference behavior:** OCHRE's `calculate_duct_dse` (`vendors/OCHRE/ochre/utils/equipment.py:358-404`) adds supply and return thermal regain to the seasonal delivery effectiveness and system efficiency, then `HVAC` routes the seasonal DSE to the served zone and `1 - DSE` to the duct zone (`vendors/OCHRE/ochre/Equipment/HVAC.py:188-197`, `:565`). The duct zone also couples back to the served zone through the envelope, so the regain credit is counted once in the served fraction and again as heat returned from the duct zone.
+- **HARES behavior (since this change):** one modeled unconditioned duct zone with complete geometry and a known mechanical-flow direction runs the live coupled duct model (`crates/hares-physics/src/duct_model.rs`), which resolves return-plenum, airstream, duct-zone conduction, leakage, and envelope infiltration from the actual geometry and airflow. Static ASHRAE 152 fallback uses `ThermalRegainPolicy::AlreadyModeled` when one duct zone is modeled (served share is `DSE_no_regain` capped at the clamped `DE`, `duct_fraction = 1 - DE`, and any remaining share is discarded outdoors; return-dominant outcomes whose empirical DSE exceeds `DE` are capped conservatively rather than rejected), and `ThermalRegainPolicy::Credit` with `duct_zone_id: None` when the duct zone is unmodeled or spans multiple locations. The `1 - DE` duct share is placed in the modeled duct zone once under `ThermalCategory::DuctLoss`. There is no hidden compatibility toggle.
+- **Justification:** class (a) against OCHRE, with class (b) correction of HARES's previous static credit. OCHRE's static DSE counts regain twice, while the dynamic model and the corrected static fallback place each physical loss and regain path once.
+- **Measured impact:** relative to `c1e766e54` (live DOE-2 exterior convection, D-064), the 24 h OCHRE heating record moves `21.8109` to `22.0459 kWh` and the total `43.2183` to `43.4534 kWh`; the 48 h thermal trace heating record moves `20.4142` to `20.6495 kWh`, with zone-temperature records at `2.1901 C` worst 6 h, `0.4450 C` mean 48 h, `1.0564 C` overnight worst, and `0.4232 C` overnight mean. The `resstock_bldg0112631_24h` recorded HVAC energy moves `57.1752` to `55.3275 kWh` (with peak HVAC power `0.9207 kW` and water heating `13.3640 kWh` unchanged), and the `cz4a_ashp_hpwh_active` attic MAE moves from `1.251 C` (under D-064 alone) to `1.541979 C` once the corrected static fallback uses the fixture's resolved Denver site station, locked two-sided within 2 percent via `RecordedAbsoluteMae` rather than widening a one-sided ceiling; generic parity bands are unchanged. Exact golden movements and provenance are in `docs/python.md` under "Numeric changes".
+- **Pinning tests:** `crates/hares-physics/src/ashrae152.rs` (`credit_policy_matches_calculate_dse_bitwise`, `already_modeled_splits_served_duct_and_outdoor_without_regain_credit`, `already_modeled_caps_served_share_when_empirical_dse_exceeds_de`, `already_modeled_accepts_return_dominant_heating_and_cooling_splits`), `crates/hares-equipment/src/hvac/duct_distribution.rs` (the four-tier precedence and dynamic-duct tests), `tests/parity/metrics.rs` (`resstock_hvac_uses_two_sided_recorded_divergences`, `active_hpwh_attic_mae_uses_a_two_sided_residual_record`, and the `fixture_rule` two-sided records), `tests/python/test_ochre_parity.py` (the 24 h records), `tests/python/test_thermal_trace.py` (the 48 h trace records), and `frame_golden compare-all` in the default and `-F dst` feature sets.
+
+---
+
+## D-066: HARES applies direction-aware First-Law duct-zone exfiltration, while the EnergyPlus EMS `@Abs(Qducts)` shortcut admits makeup air regardless of flow direction
+
+- **Quantity:** whether outdoor makeup air is admitted to an unconditioned duct zone when duct leakage pressurizes it.
+- **Reference behavior:** OpenStudio-HPXML's EnergyPlus EMS duct-loss model uses `@Abs(Qducts)` in the duct-zone heat and moisture balance (`in.idf:7546-7552`), so the outdoor makeup term is applied with the same sign for a pressurized duct zone (`f_s > f_r`) as for a depressurized one (`f_r > f_s`).
+- **HARES behavior (since this change):** `crates/hares-physics/src/duct_model.rs` is direction-aware. A depressurized duct zone (`FracOutsideToDZ > 0`, `f_r > f_s`) receives outdoor makeup sensible heat and moisture at the outdoor state, while a pressurized duct zone (`FracDZToOutside > 0`, `f_s > f_r`) sets `dq_out_to_dz = 0.0` and `dw_out_to_dz = 0.0`; exfiltration leaves at the duct-zone state `(T_dz, W_dz)` with zero zone-relative enthalpy shift. The forward model closes the First Law exactly (`A_on + DZ_on = Q_on + (f_r - f_s) * m_on * cp * (T_dz - T_in)` before latent and imbalance composition), and the inverse solver calls the same committing forward function. There is no hidden compatibility toggle.
+- **Justification:** class (b). Applying outdoor makeup on a pressurized duct zone is non-conservative and double-counts outdoor air in the zone heat balance; the direction-aware form follows the physical flow sign and preserves the First Law at both signs.
+- **Measured impact:** the direction-aware behavior is pinned by the symmetric pressurized and depressurized duct-model cases (`direction_aware_makeup_is_zero_when_pressurized_and_exact_when_depressurized`); its energy effect is folded into the dynamic-duct movement and the re-captured golden manifests listed in `docs/python.md` under "Numeric changes". No schema or checkpoint format changes.
+- **Pinning tests:** `crates/hares-physics/src/duct_model.rs` (the First-Law closure, pressurized zero-makeup, depressurized exact-makeup, PLR/RTF composition, general mechanical imbalance, inverse round-trip, and negative-delivery cold-snap tests), `crates/hares-core/tests/duct_step_context_plumbing.rs`, and the assembled dynamic-duct integration tests in `crates/hares-core/tests/duct_leakage_percent.rs` and `crates/hares-core/tests/ducted_ideal_capacity.rs`.

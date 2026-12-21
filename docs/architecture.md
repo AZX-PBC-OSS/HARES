@@ -72,7 +72,7 @@ graph TD
 | Crate | Role |
 |-------|------|
 | **hares-types** | Leaf dependency. Shared types: `EnvironmentState`, `PortContribution`, `PortSlots`, `ControlSignal`, `DomainSolver` trait, error types |
-| **hares-physics** | Pure physics: psychrometrics, solar position, Perez irradiance, infiltration (ASHRAE 152), film coefficients, mains water temperature |
+| **hares-physics** | Pure physics: psychrometrics, coupled dynamic duct model and ASHRAE 152 DSE, solar position, Perez irradiance, infiltration (ASHRAE 152), film coefficients, mains water temperature |
 | **hares-control** | Control signal definitions, capability bitflags, dispatch routing |
 | **hares-envelope** | RC thermal network, state-space discretization, thermal/humidity/electrical/fluid domain solvers |
 | **hares-equipment** | `Equipment` trait + implementations: HVAC, battery, PV, water heater, EV, generators, scheduled/event loads |

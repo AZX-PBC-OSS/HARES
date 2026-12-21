@@ -481,14 +481,23 @@ impl HvacEquipment {
         plf
     }
 
-    /// Evaluate PLF without publishing it into the runtime state. Delivery
-    /// previews use this to price the current request without changing the
-    /// committed step's telemetry.
-    pub(crate) fn part_load_factor_at(&self, plr: f64, stage_index: usize) -> f64 {
-        let plr = plr.clamp(0.0, 1.0);
+    /// Resolved PLF clamp bounds `[plf_min, plf_max]` for a speed stage.
+    ///
+    /// A typed curve set may declare per-stage bounds; otherwise the scalar
+    /// bounds apply. Every PLF consumer resolves bounds through this single
+    /// lookup so the inverse model and the committing path stay in lockstep.
+    pub(crate) fn resolved_plf_bounds(&self, stage_index: usize) -> (f64, f64) {
+        match &self.config.stage_plf_bounds {
+            Some(bounds) if !bounds.is_empty() => bounds[stage_index.min(bounds.len() - 1)],
+            _ => (self.config.plf_min, self.config.plf_max),
+        }
+    }
 
-        let plf_raw = if let Some(ref curves) = self.config.eir_plr_coefficients {
-            let coeffs = if curves.len() == 1 {
+    /// Unclamped quadratic PLF coefficients `[c0, c1, c2]` for a speed stage,
+    /// evaluated as `c0 + c1 * plr + c2 * plr^2`.
+    pub(crate) fn resolved_plf_coefficients(&self, stage_index: usize) -> [f64; 3] {
+        if let Some(ref curves) = self.config.eir_plr_coefficients {
+            if curves.len() == 1 {
                 curves[0]
             } else if let Some(&c) = curves.get(stage_index) {
                 c
@@ -499,8 +508,20 @@ impl HvacEquipment {
                     "PLF stage index out of range, using last curve"
                 );
                 curves.last().copied().unwrap_or([1.0, 0.0, 0.0])
-            };
-            quadratic(&coeffs, plr)
+            }
+        } else {
+            let cd = self.runtime.plf_cooling_degradation_coeff.clamp(0.0, 1.0);
+            [1.0 - cd, cd, 0.0]
+        }
+    }
+
+    /// Evaluate PLF without publishing it into the runtime state. Delivery
+    /// previews use this to price the current request without changing the
+    /// committed step's telemetry.
+    pub(crate) fn part_load_factor_at(&self, plr: f64, stage_index: usize) -> f64 {
+        let plr = plr.clamp(0.0, 1.0);
+        let plf_raw = if self.config.eir_plr_coefficients.is_some() {
+            quadratic(&self.resolved_plf_coefficients(stage_index), plr)
         } else {
             let cd = self.runtime.plf_cooling_degradation_coeff.clamp(0.0, 1.0);
             1.0 - cd * (1.0 - plr)
@@ -508,13 +529,9 @@ impl HvacEquipment {
 
         // The bounds are `[plf_min, plf_max]` (OCHRE `min(max(plf_ratio, min_plf),
         // max_plf)`): a resolved PLF curve may legitimately fall below the
-        // stage's part-load ratio. A typed curve set may declare per-stage
-        // bounds; otherwise the scalar bounds apply. Callers clamp the derived
-        // runtime fraction to `[0, 1]`.
-        let (plf_min, plf_max) = match &self.config.stage_plf_bounds {
-            Some(bounds) if !bounds.is_empty() => bounds[stage_index.min(bounds.len() - 1)],
-            _ => (self.config.plf_min, self.config.plf_max),
-        };
+        // stage's part-load ratio. Callers clamp the derived runtime fraction
+        // to `[0, 1]`.
+        let (plf_min, plf_max) = self.resolved_plf_bounds(stage_index);
         if plf_raw < plf_min {
             tracing::debug!(
                 plf_raw,
@@ -807,6 +824,36 @@ mod tests {
                 "PLR={plr}: expected PLF={expected_plf}, got {plf}"
             );
         }
+    }
+
+    /// Without an explicit quadratic PLF curve, `part_load_factor_at` keeps
+    /// the exact `1.0 - cd * (1.0 - plr)` evaluation so linear-Cd paths do not
+    /// drift by 1 ULP from `(1.0 - cd) + cd * plr`.
+    #[test]
+    fn linear_cd_plf_preserves_zero_ulp_arithmetic_and_stage_bounds() {
+        let mut hvac = make_single_speed();
+        hvac.config.eir_plr_coefficients = None;
+        hvac.runtime.plf_cooling_degradation_coeff = 0.2;
+        hvac.config.stage_plf_bounds = Some(vec![(0.7, 0.99)]);
+
+        let plr = 0.1;
+        let expected_direct = 1.0 - 0.2_f64 * (1.0 - plr);
+        let reassociated = (1.0 - 0.2_f64) + 0.2_f64 * plr;
+        assert_ne!(
+            expected_direct.to_bits(),
+            reassociated.to_bits(),
+            "test inputs must distinguish direct 1 - cd*(1 - plr) from (1 - cd) + cd*plr"
+        );
+        assert_eq!(
+            hvac.part_load_factor_at(plr, 0).to_bits(),
+            expected_direct.to_bits(),
+            "linear-Cd PLF must preserve exact IEEE-754 bits"
+        );
+        assert_eq!(
+            hvac.part_load_factor_at(1.0, 0),
+            0.99,
+            "per-stage PLF bounds still clamp the linear-Cd path"
+        );
     }
 
     /// PLR = 0.0: raw PLF = 1 - 0.25*1 = 0.75.

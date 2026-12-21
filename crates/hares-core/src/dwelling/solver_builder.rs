@@ -2105,12 +2105,27 @@ pub(crate) fn build_default_solvers(
     }
 
     // --- Mechanical ventilation from equipment specs ---
+    // With no ventilation fan or scheduled flow configured the mechanical
+    // baseline is zero on both sides, which is a balanced baseline. A raw
+    // schedule with nonzero flow has no direction declaration, so it retains
+    // the Unknown fallback rather than masquerading as balanced. A configured
+    // fan overwrites this from its own resolved direction.
+    if building
+        .ventilation_flow_schedule_values
+        .iter()
+        .all(|&flow| flow == 0.0)
+    {
+        thermal_cfg.ventilation.mechanical_direction =
+            hares_physics::duct_model::MechanicalVentilationDirection::Balanced;
+    }
     if let Some(vent_spec) = equipment_specs.iter().find(|s| s.name == "Ventilation Fan") {
         let applied = if let Some(ref tc) = vent_spec.typed_config {
             match tc.typed::<hares_equipment::VentilationConfig>() {
                 Ok(cfg) => {
                     thermal_cfg.ventilation_flow_m3_s = cfg.flow_rate_m3_s;
                     thermal_cfg.ventilation.balanced = cfg.resolved_balanced();
+                    thermal_cfg.ventilation.mechanical_direction =
+                        cfg.resolved_mechanical_direction();
                     if let Some(sens) = cfg.sensible_effectiveness {
                         thermal_cfg.ventilation.sensible_recovery_efficiency = sens;
                     }
@@ -2129,22 +2144,7 @@ pub(crate) fn build_default_solvers(
             false
         };
         if !applied {
-            let params = &vent_spec.parameters;
-            if let Some(flow_m3_s) = params.get("flow_rate_m3_s").and_then(|v| v.as_f64()) {
-                thermal_cfg.ventilation_flow_m3_s = flow_m3_s;
-            }
-            if let Some(balanced) = params.get("balanced").and_then(|v| v.as_bool()) {
-                thermal_cfg.ventilation.balanced = balanced;
-            }
-            if let Some(sens_re) = params
-                .get("sensible_effectiveness")
-                .and_then(|v| v.as_f64())
-            {
-                thermal_cfg.ventilation.sensible_recovery_efficiency = sens_re;
-            }
-            if let Some(lat_re) = params.get("latent_effectiveness").and_then(|v| v.as_f64()) {
-                thermal_cfg.ventilation.latent_recovery_efficiency = lat_re;
-            }
+            apply_raw_ventilation_params(&vent_spec.parameters, &mut thermal_cfg);
         }
     }
 
@@ -2347,6 +2347,38 @@ pub(crate) fn build_default_solvers(
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
         envelope_diagnostics,
     })
+}
+
+/// Applies a raw-parameter ventilation fan's fields to the thermal solver's
+/// ventilation configuration. A declared `ventilation_type` uses the typed
+/// config's direction inference. Without a type, only an explicit balanced
+/// declaration establishes direction; other raw configs stay `Unknown` so
+/// the dynamic duct model fails closed to its static path.
+fn apply_raw_ventilation_params(
+    params: &serde_json::Map<String, Value>,
+    thermal_cfg: &mut ThermalSolverConfig,
+) {
+    if let Some(flow_m3_s) = params.get("flow_rate_m3_s").and_then(Value::as_f64) {
+        thermal_cfg.ventilation_flow_m3_s = flow_m3_s;
+    }
+    let balanced = params.get("balanced").and_then(Value::as_bool);
+    if let Some(balanced) = balanced {
+        thermal_cfg.ventilation.balanced = balanced;
+    }
+    let ventilation_type = params.get("ventilation_type").and_then(Value::as_str);
+    thermal_cfg.ventilation.mechanical_direction = if balanced.is_none()
+        && ventilation_type.is_none()
+    {
+        hares_physics::duct_model::MechanicalVentilationDirection::Unknown
+    } else {
+        hares_equipment::VentilationConfig::resolve_mechanical_direction(balanced, ventilation_type)
+    };
+    if let Some(sens_re) = params.get("sensible_effectiveness").and_then(Value::as_f64) {
+        thermal_cfg.ventilation.sensible_recovery_efficiency = sens_re;
+    }
+    if let Some(lat_re) = params.get("latent_effectiveness").and_then(Value::as_f64) {
+        thermal_cfg.ventilation.latent_recovery_efficiency = lat_re;
+    }
 }
 
 /// Air changes of an unvented crawlspace, unconditioned basement or unvented
@@ -2583,10 +2615,11 @@ fn garage_infiltration_method(
 #[cfg(test)]
 mod tests {
     use super::{
-        attic_infiltration_method, attic_interior_emissivity, exterior_emissivity,
-        exterior_solar_absorptance, facade_side_ratio, foundation_infiltration_method,
-        garage_infiltration_method, include_interior_lwr, interior_solar_absorptance, needs_wsf,
-        opposite_face_normal, skin_rad_coupling, unit_exterior_ach50,
+        apply_raw_ventilation_params, attic_infiltration_method, attic_interior_emissivity,
+        exterior_emissivity, exterior_solar_absorptance, facade_side_ratio,
+        foundation_infiltration_method, garage_infiltration_method, include_interior_lwr,
+        interior_solar_absorptance, needs_wsf, opposite_face_normal, skin_rad_coupling,
+        unit_exterior_ach50,
     };
     use crate::resolved::SideRatioSource;
     use hares_envelope::INTERIOR_SOLAR_ABSORPTANCE_DEFAULT;
@@ -4445,6 +4478,87 @@ mod tests {
             3,
         )
         .expect_err("missing geometry must fail");
+    }
+
+    #[test]
+    fn raw_ventilation_parameters_map_direction_and_recovery() {
+        use hares_envelope::ThermalSolverConfig;
+        use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
+        use serde_json::json;
+
+        let mut cfg = ThermalSolverConfig::new(ZoneId(1));
+        let params = json!({
+            "flow_rate_m3_s": 0.04,
+            "balanced": false,
+            "sensible_effectiveness": 0.6,
+            "latent_effectiveness": 0.2
+        });
+        apply_raw_ventilation_params(params.as_object().expect("object parameters"), &mut cfg);
+        assert_eq!(cfg.ventilation_flow_m3_s, 0.04);
+        assert!(!cfg.ventilation.balanced);
+        assert_eq!(cfg.ventilation.mechanical_direction, Direction::Unknown);
+        assert_eq!(cfg.ventilation.sensible_recovery_efficiency, 0.6);
+        assert_eq!(cfg.ventilation.latent_recovery_efficiency, 0.2);
+
+        let mut typed_direction = ThermalSolverConfig::new(ZoneId(1));
+        let params = json!({
+            "flow_rate_m3_s": 0.04,
+            "balanced": false,
+            "ventilation_type": "supply only"
+        });
+        apply_raw_ventilation_params(
+            params.as_object().expect("object parameters"),
+            &mut typed_direction,
+        );
+        assert_eq!(
+            typed_direction.ventilation.mechanical_direction,
+            Direction::Supply
+        );
+
+        let mut exhaust_direction = ThermalSolverConfig::new(ZoneId(1));
+        let params = json!({"balanced": false, "ventilation_type": "exhaust_fan"});
+        apply_raw_ventilation_params(
+            params.as_object().expect("object parameters"),
+            &mut exhaust_direction,
+        );
+        assert_eq!(
+            exhaust_direction.ventilation.mechanical_direction,
+            Direction::Exhaust
+        );
+
+        let mut balanced = ThermalSolverConfig::new(ZoneId(1));
+        let params = json!({"flow_rate_m3_s": 0.03, "balanced": true});
+        apply_raw_ventilation_params(
+            params.as_object().expect("object parameters"),
+            &mut balanced,
+        );
+        assert!(balanced.ventilation.balanced);
+        assert_eq!(
+            balanced.ventilation.mechanical_direction,
+            Direction::Balanced
+        );
+
+        let mut inferred_balanced = ThermalSolverConfig::new(ZoneId(1));
+        let params = json!({"flow_rate_m3_s": 0.03, "ventilation_type": "hrv"});
+        apply_raw_ventilation_params(
+            params.as_object().expect("object parameters"),
+            &mut inferred_balanced,
+        );
+        assert_eq!(
+            inferred_balanced.ventilation.mechanical_direction,
+            Direction::Balanced
+        );
+
+        let mut typeless = ThermalSolverConfig::new(ZoneId(1));
+        let params = json!({"flow_rate_m3_s": 0.03});
+        apply_raw_ventilation_params(
+            params.as_object().expect("object parameters"),
+            &mut typeless,
+        );
+        assert_eq!(
+            typeless.ventilation.mechanical_direction,
+            Direction::Unknown
+        );
     }
 
     #[test]
@@ -7319,6 +7433,7 @@ occupancy = 1.0
             leakage_fraction: Some(leakage_fraction),
             leakage_cfm25: None,
             insulation_r_value_m2_k_w: None,
+            effective_r_value_m2_k_w: None,
             surface_area_m2: None,
             location,
             duct_type,

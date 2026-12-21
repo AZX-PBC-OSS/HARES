@@ -3,24 +3,632 @@
 //! Extracted from `hvac_core.rs` to isolate zone heat routing from speed
 //! staging and thermostat control. No speed or staging knowledge here.
 
+use hares_physics::ashrae152::{DuctDseInput, ThermalRegainPolicy, calculate_duct_distribution};
+use hares_physics::duct_model::{
+    DuctAirstreamModel, DuctConditions, DuctForwardResult, DuctOperation, DuctStage,
+    DuctStepContext, LinearAirstreamModel, PreparedDuctStage,
+};
 use hares_types::{
     HaresError, PortContribution, PortDeclaration, PortSlots, ThermalCategory, ZoneId,
 };
 use tracing::warn;
 
+use super::core_config::DuctConfig;
+use super::helpers::parse_ashrae152_zone_type;
 use super::hvac_core::HvacEquipment;
 
+/// Standard dry-air density [kg/m^3] at 20 C and 101.325 kPa.
+/// Used to convert design volumetric airflow to the duct model's mass flow.
+pub(crate) const STANDARD_AIR_DENSITY_KG_M3: f64 = 1.2041;
+
+/// Default site coordinates used when a config carries no explicit duct site.
+/// Matches the legacy ANSI/ASHRAE 152 resolution defaults.
+const DEFAULT_DUCT_LATITUDE_DEG: f64 = 40.0;
+const DEFAULT_DUCT_LONGITUDE_DEG: f64 = -100.0;
+
+/// Which season's duct distribution is being initialized.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DuctSeason {
+    Heating,
+    Cooling,
+}
+
+/// The resolved duct distribution tier for one equipment instance.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) enum DuctDistributionState {
+    /// Pre-initializer legacy split: `1 - DSE` routes to `duct_zone_id`
+    /// whenever one is configured.
+    #[default]
+    Legacy,
+    /// Static or unity split with explicit fractions of gross output.
+    Static {
+        served_fraction: f64,
+        duct_loss_fraction: f64,
+    },
+    /// Dynamic coupled duct model geometry with its corrected static fallback
+    /// split for a live context whose mechanical direction is unknown. The
+    /// prepared stage is rebuilt at the selected stage airflow each step.
+    Dynamic {
+        geometry: DuctStageGeometry,
+        /// Static fallback evaluated at init but surfaced only if a live
+        /// context actually needs it. Keeping the result preserves dynamic
+        /// precedence when ASHRAE 152 cannot represent an extreme stage
+        /// ladder that the coupled model handles directly.
+        fallback: crate::Result<StaticSplit>,
+    },
+}
+
+/// Duct geometry with the reference capacity and airflow that set the
+/// per-capacity airflow for a selected heating stage.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct DuctStageGeometry {
+    supply_ua_w_k: f64,
+    return_ua_w_k: f64,
+    supply_leakage_frac: f64,
+    return_leakage_frac: f64,
+    interzone_mixing_kg_s: f64,
+    reference_capacity_w: f64,
+    reference_fan_flow_m3_s: f64,
+}
+
+impl DuctStageGeometry {
+    fn stage_at_capacity(&self, capacity_w: f64) -> DuctStage {
+        let airflow_m3_s = if self.reference_capacity_w > 0.0 {
+            self.reference_fan_flow_m3_s * (capacity_w.max(0.0) / self.reference_capacity_w)
+        } else {
+            self.reference_fan_flow_m3_s
+        };
+        DuctStage {
+            mass_flow_kg_s: airflow_m3_s * STANDARD_AIR_DENSITY_KG_M3,
+            supply_ua_w_k: self.supply_ua_w_k,
+            return_ua_w_k: self.return_ua_w_k,
+            supply_leakage_frac: self.supply_leakage_frac,
+            return_leakage_frac: self.return_leakage_frac,
+            interzone_mixing_kg_s: self.interzone_mixing_kg_s,
+        }
+    }
+
+    pub(crate) fn prepare_for_capacity(&self, capacity_w: f64) -> crate::Result<PreparedDuctStage> {
+        self.stage_at_capacity(capacity_w).prepare()
+    }
+
+    pub(crate) fn prepare_for_flow_m3_s(
+        &self,
+        airflow_m3_s: f64,
+    ) -> crate::Result<PreparedDuctStage> {
+        DuctStage {
+            mass_flow_kg_s: airflow_m3_s * STANDARD_AIR_DENSITY_KG_M3,
+            supply_ua_w_k: self.supply_ua_w_k,
+            return_ua_w_k: self.return_ua_w_k,
+            supply_leakage_frac: self.supply_leakage_frac,
+            return_leakage_frac: self.return_leakage_frac,
+            interzone_mixing_kg_s: self.interzone_mixing_kg_s,
+        }
+        .prepare()
+    }
+
+    #[must_use]
+    pub(crate) fn reference_capacity_w(&self) -> f64 {
+        self.reference_capacity_w
+    }
+
+    /// Full-on duct imbalance volume flow (m^3/s) at an explicit airflow.
+    #[must_use]
+    pub(crate) fn duct_imbalance_m3_s_at_flow(
+        &self,
+        airflow_m3_s: f64,
+        outdoor_air_density_kg_m3: f64,
+    ) -> f64 {
+        (self.supply_leakage_frac - self.return_leakage_frac).abs()
+            * airflow_m3_s
+            * STANDARD_AIR_DENSITY_KG_M3
+            / outdoor_air_density_kg_m3
+    }
+
+    /// Full-on duct imbalance volume flow (m^3/s) driven by a stage capacity.
+    #[must_use]
+    pub(crate) fn duct_imbalance_m3_s_at_capacity(
+        &self,
+        capacity_w: f64,
+        outdoor_air_density_kg_m3: f64,
+    ) -> f64 {
+        let stage = self.stage_at_capacity(capacity_w);
+        (self.supply_leakage_frac - self.return_leakage_frac).abs() * stage.mass_flow_kg_s
+            / outdoor_air_density_kg_m3
+    }
+}
+
+/// Inputs the shared duct distribution initializer needs from the equipment's
+/// resolved capacity and airflow.
+pub(crate) struct DuctDistributionInputs {
+    pub season: DuctSeason,
+    pub capacity_w: f64,
+    pub fan_flow_m3_s: f64,
+    pub n_speeds: u8,
+    pub capacity_low_w: Option<f64>,
+    pub fan_flow_low_m3_s: Option<f64>,
+    pub is_heat_pump: bool,
+}
+
+/// Live duct-model resolution for the current step.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DynamicDuctResolution {
+    Dynamic {
+        stage: PreparedDuctStage,
+        conditions: DuctConditions,
+        context: DuctStepContext,
+    },
+    StaticFallback {
+        served_fraction: f64,
+        duct_loss_fraction: f64,
+    },
+}
+
+/// Geometry and live conditions for a dynamic-duct unit, before a stage
+/// airflow is chosen.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct DynamicDuctModel {
+    pub geometry: DuctStageGeometry,
+    pub conditions: DuctConditions,
+    pub context: DuctStepContext,
+}
+
+/// Base dynamic-duct resolution: either the live model ready to prepare at a
+/// stage airflow, or the corrected static fallback when the mechanical
+/// ventilation direction is unknown.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum DynamicDuctBase {
+    Dynamic(DynamicDuctModel),
+    StaticFallback {
+        served_fraction: f64,
+        duct_loss_fraction: f64,
+    },
+}
+
+/// Physical delivery produced by the dynamic duct model for one step.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct DynamicDuctDelivery {
+    pub served_sensible_w: f64,
+    pub served_latent_w: f64,
+    pub duct_zone_sensible_w: f64,
+    pub duct_zone_latent_w: f64,
+    pub infiltration_sensible_w: f64,
+    pub duct_loss_w: f64,
+    pub held_off: bool,
+}
+
+/// A static ASHRAE 152 split as fractions of gross output.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct StaticSplit {
+    served_fraction: f64,
+    duct_loss_fraction: f64,
+}
+
+fn parse_duct_zone_type(
+    duct: &DuctConfig,
+) -> crate::Result<Option<hares_physics::ashrae152::Ashrae152ZoneType>> {
+    let Some(raw) = duct.duct_zone_type.as_deref() else {
+        return Ok(None);
+    };
+    let zone_type = parse_ashrae152_zone_type(raw).ok_or_else(|| {
+        HaresError::Equipment(format!(
+            "unrecognized duct_zone_type '{raw}': expected an ASHRAE 152 duct zone type"
+        ))
+    })?;
+    Ok(Some(zone_type))
+}
+
+fn static_duct_split(
+    duct: &DuctConfig,
+    inputs: &DuctDistributionInputs,
+    duct_zone_modeled: bool,
+) -> crate::Result<Option<StaticSplit>> {
+    let Some(zone_type) = parse_duct_zone_type(duct)? else {
+        return Ok(None);
+    };
+    if inputs.capacity_w <= 0.0 || inputs.fan_flow_m3_s <= 0.0 {
+        return Ok(Some(StaticSplit {
+            served_fraction: 1.0,
+            duct_loss_fraction: 0.0,
+        }));
+    }
+    let house_volume_m3 = duct.duct_house_volume_m3.ok_or_else(|| {
+        HaresError::Equipment(
+            "duct_zone_type is set but duct_house_volume_m3 is not; the duct \
+             distribution efficiency needs the conditioned volume"
+                .to_string(),
+        )
+    })?;
+    if !house_volume_m3.is_finite() || house_volume_m3 <= 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "duct_house_volume_m3 must be finite and positive, got {house_volume_m3}"
+        )));
+    }
+    let is_heating = inputs.season == DuctSeason::Heating;
+    let (default_supply_class, default_return_class) = zone_type.default_leakage_class(is_heating);
+    let (supply_leakage_frac, supply_leakage_class) = match duct.duct_supply_leakage_frac {
+        Some(frac) => (frac, None),
+        None => (0.0, Some(default_supply_class)),
+    };
+    let (return_leakage_frac, return_leakage_class) = match duct.duct_return_leakage_frac {
+        Some(frac) => (frac, None),
+        None => (0.0, Some(default_return_class)),
+    };
+    let supply_area_m2 = duct.duct_supply_area_m2.unwrap_or(0.0);
+    let supply_r_nominal_m2_k_w = duct.duct_supply_r_m2_k_w.unwrap_or(0.0);
+    let return_area_m2 = duct.duct_return_area_m2.unwrap_or(0.0);
+    let return_r_nominal_m2_k_w = duct.duct_return_r_m2_k_w.unwrap_or(0.0);
+    if !supply_area_m2.is_finite()
+        || supply_area_m2 < 0.0
+        || !supply_r_nominal_m2_k_w.is_finite()
+        || supply_r_nominal_m2_k_w < 0.0
+        || !return_area_m2.is_finite()
+        || return_area_m2 < 0.0
+        || !return_r_nominal_m2_k_w.is_finite()
+        || return_r_nominal_m2_k_w < 0.0
+    {
+        return Err(HaresError::Equipment(
+            "duct surface areas and R-values must be finite and non-negative".to_string(),
+        ));
+    }
+    let dse_input = DuctDseInput {
+        zone_type,
+        latitude_deg: duct.duct_latitude_deg.unwrap_or(DEFAULT_DUCT_LATITUDE_DEG),
+        longitude_deg: duct
+            .duct_longitude_deg
+            .unwrap_or(DEFAULT_DUCT_LONGITUDE_DEG),
+        house_volume_m3,
+        supply_leakage_frac,
+        supply_leakage_class,
+        supply_area_m2,
+        supply_r_nominal_m2_k_w,
+        return_leakage_frac,
+        return_leakage_class,
+        return_area_m2,
+        return_r_nominal_m2_k_w,
+        is_heating,
+        capacity_w: inputs.capacity_w,
+        fan_flow_m3_s: inputs.fan_flow_m3_s,
+        n_speeds: inputs.n_speeds,
+        capacity_low_w: inputs.capacity_low_w,
+        fan_flow_low_m3_s: inputs.fan_flow_low_m3_s,
+        is_heat_pump: inputs.is_heat_pump,
+        burial_depth_m: None,
+        soil_conductivity_w_m_k: None,
+    };
+    let policy = if duct_zone_modeled {
+        ThermalRegainPolicy::AlreadyModeled
+    } else {
+        ThermalRegainPolicy::Credit
+    };
+    let split = calculate_duct_distribution(&dse_input, policy)?;
+    Ok(Some(StaticSplit {
+        served_fraction: split.served_fraction,
+        duct_loss_fraction: split.duct_fraction,
+    }))
+}
+
+fn dynamic_geometry_from_config(
+    duct: &DuctConfig,
+    inputs: &DuctDistributionInputs,
+) -> crate::Result<Option<DuctStageGeometry>> {
+    if parse_duct_zone_type(duct)?.is_none() {
+        return Ok(None);
+    }
+    let (
+        Some(supply_ua_w_k),
+        Some(return_ua_w_k),
+        Some(supply_leakage_frac),
+        Some(return_leakage_frac),
+        Some(house_volume_m3),
+    ) = (
+        duct.duct_supply_ua_w_k,
+        duct.duct_return_ua_w_k,
+        duct.duct_supply_leakage_frac,
+        duct.duct_return_leakage_frac,
+        duct.duct_house_volume_m3,
+    )
+    else {
+        return Ok(None);
+    };
+    if !house_volume_m3.is_finite() || house_volume_m3 <= 0.0 {
+        return Ok(None);
+    }
+    if !inputs.fan_flow_m3_s.is_finite() || inputs.fan_flow_m3_s <= 0.0 {
+        return Ok(None);
+    }
+    let geometry = DuctStageGeometry {
+        supply_ua_w_k,
+        return_ua_w_k,
+        supply_leakage_frac,
+        return_leakage_frac,
+        // The configuration carries no separate interzone airflow rate;
+        // duct leakage and envelope infiltration carry the coupling.
+        interzone_mixing_kg_s: 0.0,
+        reference_capacity_w: inputs.capacity_w,
+        reference_fan_flow_m3_s: inputs.fan_flow_m3_s,
+    };
+    geometry.prepare_for_capacity(inputs.capacity_w)?;
+    Ok(Some(geometry))
+}
+
 impl HvacEquipment {
+    /// Shared four-tier duct distribution initializer.
+    ///
+    /// Precedence:
+    /// 1. explicit per-season `dse_heat`/`dse_cool` override: `DE = DSE`, the
+    ///    `(1 - DSE)` share is discarded outdoors with no duct-zone loss;
+    /// 2. dynamic coupled model for one modeled unconditioned duct zone with
+    ///    complete geometry;
+    /// 3. corrected static ASHRAE 152 `AlreadyModeled` for a modeled duct zone
+    ///    or `Credit` for an unmodeled one;
+    /// 4. unity `1.0` for conditioned-space or absent ducts.
+    pub(crate) fn init_duct_distribution(
+        &mut self,
+        duct: &DuctConfig,
+        inputs: &DuctDistributionInputs,
+    ) -> crate::Result<()> {
+        let served_zone = self.config.served_zone()?;
+        let duct_zone = duct.duct_zone_id.map(ZoneId);
+        self.config.duct_zone_id = duct_zone;
+        self.duct_step_context_received = false;
+        let explicit_dse = match inputs.season {
+            DuctSeason::Heating => duct.dse_heat,
+            DuctSeason::Cooling => duct.dse_cool,
+        }
+        .map(|dse| dse.clamp(0.0, 1.0));
+
+        let state = if let Some(dse) = explicit_dse {
+            DuctDistributionState::Static {
+                served_fraction: dse,
+                duct_loss_fraction: 0.0,
+            }
+        } else if duct_zone == Some(served_zone) {
+            DuctDistributionState::Static {
+                served_fraction: 1.0,
+                duct_loss_fraction: 0.0,
+            }
+        } else if let Some(_duct_zone) = duct_zone {
+            if let Some(geometry) = dynamic_geometry_from_config(duct, inputs)? {
+                let fallback = static_duct_split(duct, inputs, true).map(|split| {
+                    split.unwrap_or(StaticSplit {
+                        served_fraction: 1.0,
+                        duct_loss_fraction: 0.0,
+                    })
+                });
+                DuctDistributionState::Dynamic { geometry, fallback }
+            } else if let Some(split) = static_duct_split(duct, inputs, true)? {
+                DuctDistributionState::Static {
+                    served_fraction: split.served_fraction,
+                    duct_loss_fraction: split.duct_loss_fraction,
+                }
+            } else {
+                DuctDistributionState::Static {
+                    served_fraction: 1.0,
+                    duct_loss_fraction: 0.0,
+                }
+            }
+        } else if let Some(split) = static_duct_split(duct, inputs, false)? {
+            DuctDistributionState::Static {
+                served_fraction: split.served_fraction,
+                duct_loss_fraction: 0.0,
+            }
+        } else {
+            DuctDistributionState::Static {
+                served_fraction: 1.0,
+                duct_loss_fraction: 0.0,
+            }
+        };
+
+        self.config.duct_dse = match &state {
+            DuctDistributionState::Static {
+                served_fraction, ..
+            } => *served_fraction,
+            DuctDistributionState::Dynamic { .. } => 1.0,
+            DuctDistributionState::Legacy => self.config.duct_dse,
+        };
+        self.duct_distribution = state;
+        self.update_zone_heat_fractions()?;
+        Ok(())
+    }
+
+    /// Whether this unit uses the live coupled dynamic duct model.
+    #[must_use]
+    pub fn dynamic_ducts_active(&self) -> bool {
+        matches!(
+            self.duct_distribution,
+            DuctDistributionState::Dynamic { .. }
+        )
+    }
+
+    /// Clears the per-step duct context so a restored unit fails closed until
+    /// the thermal solver pushes the next prepared context.
+    pub(crate) fn clear_duct_step_context(&mut self) {
+        self.duct_step_context = DuctStepContext::default();
+        self.duct_step_context_received = false;
+    }
+
+    /// Resolve the live dynamic duct model for this step, or the corrected
+    /// static fallback when the prepared context has no mechanical-flow
+    /// direction.
+    pub(crate) fn resolve_dynamic_duct(
+        &self,
+        env: &hares_types::EnvironmentState,
+    ) -> crate::Result<DynamicDuctResolution> {
+        match &self.duct_distribution {
+            DuctDistributionState::Dynamic { geometry, .. } => {
+                self.resolve_dynamic_duct_at_capacity(env, geometry.reference_capacity_w())
+            }
+            _ => Err(HaresError::Equipment(
+                "dynamic duct resolution requested for non-dynamic ducts".to_string(),
+            )),
+        }
+    }
+
+    /// Resolve the dynamic-duct base for the current step without choosing a
+    /// stage airflow. The live model carries geometry and conditions; an
+    /// unknown mechanical direction resolves to the corrected static fallback.
+    pub(crate) fn resolve_dynamic_duct_base(
+        &self,
+        env: &hares_types::EnvironmentState,
+    ) -> crate::Result<DynamicDuctBase> {
+        let DuctDistributionState::Dynamic { geometry, fallback } = &self.duct_distribution else {
+            return Err(HaresError::Equipment(
+                "dynamic duct resolution requested for non-dynamic ducts".to_string(),
+            ));
+        };
+        if !self.duct_step_context_received {
+            return Err(HaresError::Physics(
+                "missing DuctStepContext for dynamic duct evaluation".to_string(),
+            ));
+        }
+        if !self.duct_step_context.has_known_direction() {
+            if self.dynamic_duct_direction_warned.try_fire() {
+                warn!(
+                    equipment = %self.config.name,
+                    served_zone = ?self.config.zone_id,
+                    duct_zone = ?self.config.duct_zone_id,
+                    "dynamic duct model requires a known mechanical ventilation direction; \
+                     falling back to corrected static ASHRAE 152 duct distribution"
+                );
+            }
+            let fallback = fallback.clone()?;
+            return Ok(DynamicDuctBase::StaticFallback {
+                served_fraction: fallback.served_fraction,
+                duct_loss_fraction: fallback.duct_loss_fraction,
+            });
+        }
+        let served_zone = self.config.zone_id.ok_or_else(|| {
+            HaresError::Equipment("duct distribution: served zone not resolved".to_string())
+        })?;
+        let duct_zone = self.config.duct_zone_id.ok_or_else(|| {
+            HaresError::Equipment(
+                "dynamic duct distribution requires a modeled duct zone".to_string(),
+            )
+        })?;
+        let conditions = duct_conditions_from_env(env, served_zone, duct_zone)?;
+        Ok(DynamicDuctBase::Dynamic(DynamicDuctModel {
+            geometry: *geometry,
+            conditions,
+            context: self.duct_step_context,
+        }))
+    }
+
+    /// Resolve the live dynamic duct model for the selected stage capacity,
+    /// preparing its geometry at the airflow that capacity drives.
+    pub(crate) fn resolve_dynamic_duct_at_capacity(
+        &self,
+        env: &hares_types::EnvironmentState,
+        stage_capacity_w: f64,
+    ) -> crate::Result<DynamicDuctResolution> {
+        match self.resolve_dynamic_duct_base(env)? {
+            DynamicDuctBase::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            } => Ok(DynamicDuctResolution::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            }),
+            DynamicDuctBase::Dynamic(model) => Ok(DynamicDuctResolution::Dynamic {
+                stage: model.geometry.prepare_for_capacity(stage_capacity_w)?,
+                conditions: model.conditions,
+                context: model.context,
+            }),
+        }
+    }
+
+    /// Resolve the live dynamic duct model for an explicit stage airflow.
+    pub(crate) fn resolve_dynamic_duct_at_flow(
+        &self,
+        env: &hares_types::EnvironmentState,
+        airflow_m3_s: f64,
+    ) -> crate::Result<DynamicDuctResolution> {
+        match self.resolve_dynamic_duct_base(env)? {
+            DynamicDuctBase::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            } => Ok(DynamicDuctResolution::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            }),
+            DynamicDuctBase::Dynamic(model) => Ok(DynamicDuctResolution::Dynamic {
+                stage: model.geometry.prepare_for_flow_m3_s(airflow_m3_s)?,
+                conditions: model.conditions,
+                context: model.context,
+            }),
+        }
+    }
+
+    /// Write the dynamic duct model's physical deliveries into the declared
+    /// zones: net served delivery as `category`, and the pure duct-zone gain
+    /// as `ThermalCategory::DuctLoss`.
+    pub(crate) fn write_dynamic_duct_contributions(
+        &self,
+        ports: &mut PortSlots,
+        delivery: &DynamicDuctDelivery,
+        category: ThermalCategory,
+    ) -> crate::Result<()> {
+        if self.config.zone_heat_fractions.is_empty() {
+            return Err(HaresError::Equipment(
+                "write_zone_thermal_contributions called before update_zone_heat_fractions".into(),
+            ));
+        }
+        let h_fg = hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
+        for &(zone, fraction) in &self.config.zone_heat_fractions {
+            if fraction > 0.0 {
+                ports.accumulate(&PortContribution::Thermal {
+                    zone,
+                    sensible_gain_w: delivery.served_sensible_w * fraction,
+                    radiant_gain_w: 0.0,
+                    latent_gain_w: delivery.served_latent_w * fraction,
+                    category,
+                })?;
+                if delivery.served_latent_w != 0.0 {
+                    ports.accumulate(&PortContribution::Humidity {
+                        zone,
+                        moisture_mass_flow_kg_s: delivery.served_latent_w * fraction / h_fg,
+                    })?;
+                }
+            }
+        }
+        if let Some(duct_zone) = self.config.duct_zone_id
+            && Some(duct_zone) != self.config.zone_id
+        {
+            ports.accumulate(&PortContribution::Thermal {
+                zone: duct_zone,
+                sensible_gain_w: delivery.duct_zone_sensible_w,
+                radiant_gain_w: 0.0,
+                latent_gain_w: delivery.duct_zone_latent_w,
+                category: ThermalCategory::DuctLoss,
+            })?;
+            if delivery.duct_zone_latent_w != 0.0 {
+                ports.accumulate(&PortContribution::Humidity {
+                    zone: duct_zone,
+                    moisture_mass_flow_kg_s: delivery.duct_zone_latent_w / h_fg,
+                })?;
+            }
+        }
+        Ok(())
+    }
+
     /// Effective duct distribution system efficiency (DSE) in `[0.0, 1.0]`.
     ///
     /// When `duct_zone_id` equals the served zone, duct losses stay inside the
     /// conditioned space and loop back to the served zone, so effective DSE is
-    /// `1.0`. Otherwise returns `duct_dse.clamp(0.0, 1.0)`.
+    /// `1.0`. Otherwise returns the resolved served fraction.
     #[must_use]
     pub fn effective_duct_dse(&self) -> f64 {
-        match (self.config.zone_id, self.config.duct_zone_id) {
-            (Some(served), Some(duct)) if served == duct => 1.0,
-            _ => self.config.duct_dse.clamp(0.0, 1.0),
+        match &self.duct_distribution {
+            DuctDistributionState::Static {
+                served_fraction, ..
+            } => *served_fraction,
+            DuctDistributionState::Dynamic { .. } => 1.0,
+            DuctDistributionState::Legacy => {
+                match (self.config.zone_id, self.config.duct_zone_id) {
+                    (Some(served), Some(duct)) if served == duct => 1.0,
+                    _ => self.config.duct_dse.clamp(0.0, 1.0),
+                }
+            }
         }
     }
 
@@ -36,7 +644,10 @@ impl HvacEquipment {
         let served_zone = self.config.served_zone()?;
         // When ducts are located within the conditioned space, losses loop back to
         // the same zone (effectively DSE = 1.0). Route full served capacity there.
-        if self.config.duct_zone_id == Some(served_zone) && self.config.duct_dse < 1.0 {
+        if matches!(self.duct_distribution, DuctDistributionState::Legacy)
+            && self.config.duct_zone_id == Some(served_zone)
+            && self.config.duct_dse < 1.0
+        {
             warn!(
                 duct_dse = self.config.duct_dse,
                 zone_id = %served_zone,
@@ -44,10 +655,18 @@ impl HvacEquipment {
                  treating as DSE=1.0 (losses stay in conditioned space)"
             );
         }
-        let effective_dse = self.effective_duct_dse();
+        let served_basis = match &self.duct_distribution {
+            // The legacy fraction list also carries its duct share, appended
+            // below after the served and basement entries.
+            DuctDistributionState::Legacy => self.effective_duct_dse(),
+            DuctDistributionState::Static {
+                served_fraction, ..
+            } => *served_fraction,
+            DuctDistributionState::Dynamic { .. } => 1.0,
+        };
         let basement_frac = self.config.basement_heat_frac.clamp(0.0, 1.0);
 
-        let conditioned_frac = effective_dse * (1.0 - basement_frac);
+        let conditioned_frac = served_basis * (1.0 - basement_frac);
         self.config.zone_heat_fractions = vec![(served_zone, conditioned_frac)];
 
         if basement_frac > 0.0
@@ -56,16 +675,17 @@ impl HvacEquipment {
         {
             self.config
                 .zone_heat_fractions
-                .push((basement_zone, effective_dse * basement_frac));
+                .push((basement_zone, served_basis * basement_frac));
         }
 
-        if effective_dse < 1.0
+        if matches!(self.duct_distribution, DuctDistributionState::Legacy)
+            && served_basis < 1.0
             && let Some(duct_zone) = self.config.duct_zone_id
             && duct_zone != served_zone
         {
             self.config
                 .zone_heat_fractions
-                .push((duct_zone, 1.0 - effective_dse));
+                .push((duct_zone, 1.0 - served_basis));
         }
 
         // Deduplicate zone entries when basement_zone == duct_zone: merge by
@@ -102,13 +722,22 @@ impl HvacEquipment {
     /// DSE directly instead of trusting fractions that may have been computed
     /// before the DSE changed.
     pub(crate) fn has_served_zone_delivery(&self) -> bool {
-        self.effective_duct_dse() > 0.0
-            && self.config.zone_id.is_some_and(|served| {
-                self.config
-                    .zone_heat_fractions
-                    .iter()
-                    .any(|&(zone, fraction)| zone == served && fraction > 0.0)
-            })
+        match &self.duct_distribution {
+            DuctDistributionState::Dynamic { .. } => self
+                .config
+                .zone_heat_fractions
+                .iter()
+                .any(|&(zone, fraction)| Some(zone) == self.config.zone_id && fraction > 0.0),
+            _ => {
+                self.effective_duct_dse() > 0.0
+                    && self.config.zone_id.is_some_and(|served| {
+                        self.config
+                            .zone_heat_fractions
+                            .iter()
+                            .any(|&(zone, fraction)| zone == served && fraction > 0.0)
+                    })
+            }
+        }
     }
 
     /// Distribute pre-DSE capacity across zones using absolute `zone_heat_fractions`.
@@ -144,10 +773,12 @@ impl HvacEquipment {
             Ok(())
         };
         for &(zone, fraction) in fractions {
-            // A duct zone distinct from the served zone carries DuctLoss. When
-            // it is also the basement zone, its merged fraction includes
-            // post-DSE delivery, which must retain the caller's category.
-            if self.config.duct_zone_id.is_some_and(|dz| dz == zone)
+            // A duct zone distinct from the served zone carries DuctLoss in the
+            // legacy state. When it is also the basement zone, its merged
+            // fraction includes post-DSE delivery, which must retain the
+            // caller's category.
+            if matches!(self.duct_distribution, DuctDistributionState::Legacy)
+                && self.config.duct_zone_id.is_some_and(|dz| dz == zone)
                 && Some(zone) != self.config.zone_id
             {
                 let duct_fraction = 1.0 - self.effective_duct_dse();
@@ -159,6 +790,15 @@ impl HvacEquipment {
             } else {
                 accumulate(zone, fraction, category)?;
             }
+        }
+        if let DuctDistributionState::Static {
+            duct_loss_fraction, ..
+        } = &self.duct_distribution
+            && *duct_loss_fraction > 0.0
+            && let Some(duct_zone) = self.config.duct_zone_id
+            && Some(duct_zone) != self.config.zone_id
+        {
+            accumulate(duct_zone, *duct_loss_fraction, ThermalCategory::DuctLoss)?;
         }
         Ok(())
     }
@@ -182,6 +822,13 @@ impl HvacEquipment {
     #[must_use]
     #[inline]
     pub fn pre_dse_capacity_w(&self, zone_load_w: f64) -> f64 {
+        if self.dynamic_ducts_active() {
+            return if zone_load_w.is_finite() {
+                zone_load_w
+            } else {
+                0.0
+            };
+        }
         let dse = self.effective_duct_dse();
         if dse <= 0.0 || !dse.is_finite() || !zone_load_w.is_finite() {
             return 0.0;
@@ -201,19 +848,391 @@ impl HvacEquipment {
     /// `zone_heat_fractions`. Call after `update_zone_heat_fractions()` in init
     /// so that the port list matches the zones that will receive contributions.
     ///
-    /// `needs_humidity` gates the `PortType::Humidity` declaration. Only
-    /// equipment that writes `PortContribution::Humidity` (air conditioners,
-    /// heat pump coolers) should pass `true`; heating-only equipment passes
-    /// `false` to avoid spurious `HumidityAccumulator` allocations.
+    /// `needs_humidity` gates the `PortType::Humidity` declaration. Equipment
+    /// passes `true` only when it writes `PortContribution::Humidity`, including
+    /// dynamic ducted heating with served and duct-zone moisture transport.
     pub fn rebuild_thermal_ports(&self, ports: &mut Vec<PortDeclaration>, needs_humidity: bool) {
         use hares_types::PortType;
         ports.retain(|p| p.port_type != PortType::Thermal && p.port_type != PortType::Humidity);
-        for &(zone, _) in &self.config.zone_heat_fractions {
-            ports.push(PortDeclaration::thermal(zone));
-            if needs_humidity {
+        let add_zone = |zone: ZoneId, ports: &mut Vec<PortDeclaration>| {
+            if !ports
+                .iter()
+                .any(|p| p.port_type == PortType::Thermal && p.zone == Some(zone))
+            {
+                ports.push(PortDeclaration::thermal(zone));
+            }
+            if needs_humidity
+                && !ports
+                    .iter()
+                    .any(|p| p.port_type == PortType::Humidity && p.zone == Some(zone))
+            {
                 ports.push(PortDeclaration::humidity(zone));
             }
+        };
+        for &(zone, _) in &self.config.zone_heat_fractions {
+            add_zone(zone, ports);
         }
+        let include_duct_zone = match &self.duct_distribution {
+            DuctDistributionState::Static {
+                duct_loss_fraction, ..
+            } => *duct_loss_fraction > 0.0,
+            DuctDistributionState::Dynamic { .. } => true,
+            DuctDistributionState::Legacy => false,
+        };
+        if include_duct_zone
+            && let Some(duct_zone) = self.config.duct_zone_id
+            && Some(duct_zone) != self.config.zone_id
+        {
+            add_zone(duct_zone, ports);
+        }
+    }
+}
+
+/// Evaluate a prepared stage at an explicit part-load ratio with a model.
+pub(crate) fn forward_dynamic_at_plr<M: DuctAirstreamModel>(
+    stage: &PreparedDuctStage,
+    conditions: &DuctConditions,
+    context: &DuctStepContext,
+    model: &M,
+    plr: f64,
+) -> crate::Result<DuctForwardResult> {
+    let operation = DuctOperation {
+        part_load_ratio: plr,
+        runtime_fraction: model.runtime_fraction(plr),
+        airstream_sensible_w: model.average_sensible_w(plr),
+        airstream_latent_w: model.average_latent_w(plr),
+        on_cycle_sensible_w: model.on_cycle_sensible_w(),
+    };
+    stage.forward(conditions, Some(context), &operation)
+}
+
+/// Locate interior stationary points of a smooth scalar response over
+/// `[0, 1]` by scanning each analytic segment and bisecting derivative sign
+/// changes. Scoped to the variable-speed bracket interpolators whose airflow
+/// enters `exp(-UA / (m_on(f) * cp))` transcendentally; fixed-stage cycling
+/// models resolve their critical points analytically through
+/// `plf_sensible_critical_points` instead of sampling. Deterministic,
+/// stack-only, and bounded by the caller's output capacity.
+pub(crate) fn derivative_extrema<F>(
+    evaluate: F,
+    breakpoints: &[f64],
+    out: &mut [f64],
+) -> Result<usize, HaresError>
+where
+    F: Fn(f64) -> Result<f64, HaresError>,
+{
+    const ROOT_TOLERANCE: f64 = 1e-12;
+
+    let mut bounds = [0.0_f64; 8];
+    let mut bound_count = 2usize;
+    bounds[0] = 0.0;
+    bounds[1] = 1.0;
+    for &point in breakpoints {
+        if point.is_finite() && point > 0.0 && point < 1.0 && bound_count < bounds.len() {
+            bounds[bound_count] = point;
+            bound_count += 1;
+        }
+    }
+    bounds[..bound_count].sort_unstable_by(f64::total_cmp);
+
+    let derivative = |x: f64| -> Result<f64, HaresError> {
+        let h = 1.0e-6_f64.min(0.25 * x.min(1.0 - x).max(1.0e-9));
+        let lo = (x - h).max(0.0);
+        let hi = (x + h).min(1.0);
+        let span = hi - lo;
+        if span <= 0.0 {
+            Ok(0.0)
+        } else {
+            Ok((evaluate(hi)? - evaluate(lo)?) / span)
+        }
+    };
+
+    let mut count = 0usize;
+    for segment in bounds[..bound_count].windows(2) {
+        let a = segment[0];
+        let b = segment[1];
+        if b - a <= ROOT_TOLERANCE {
+            continue;
+        }
+        let samples = 8usize;
+        let mut previous_x = a;
+        let mut previous_d = derivative(previous_x)?;
+        for j in 1..=samples {
+            let x = a + (b - a) * j as f64 / samples as f64;
+            let d = derivative(x)?;
+            if (previous_d < 0.0 && d > 0.0) || (previous_d > 0.0 && d < 0.0) {
+                let mut lo = previous_x;
+                let mut hi = x;
+                let mut d_lo = previous_d;
+                for _ in 0..50 {
+                    let mid = 0.5 * (lo + hi);
+                    let d_mid = derivative(mid)?;
+                    if (d_lo < 0.0 && d_mid > 0.0) || (d_lo > 0.0 && d_mid < 0.0) {
+                        hi = mid;
+                    } else {
+                        lo = mid;
+                        d_lo = d_mid;
+                    }
+                    if hi - lo <= 1.0e-12 {
+                        break;
+                    }
+                }
+                let root = 0.5 * (lo + hi);
+                let duplicate = out[..count]
+                    .iter()
+                    .any(|&existing| (existing - root).abs() <= 1.0e-8);
+                if root > 0.0 && root < 1.0 && !duplicate {
+                    if count >= out.len() {
+                        return Err(HaresError::Physics(
+                            "duct model exceeded critical point buffer capacity".to_string(),
+                        ));
+                    }
+                    out[count] = root;
+                    count += 1;
+                }
+            }
+            previous_x = x;
+            previous_d = d;
+        }
+    }
+    Ok(count)
+}
+
+/// Result of resolving a simple heating unit's dynamic duct step.
+pub(crate) enum SimpleDynamicStep {
+    Dynamic {
+        plr: f64,
+        delivery: DynamicDuctDelivery,
+    },
+    StaticFallback {
+        served_fraction: f64,
+    },
+}
+
+/// Resolve a simple heating unit's ideal request through the live dynamic duct
+/// model. Returns `Ok(None)` when dynamic ducts are inactive.
+pub(crate) fn resolve_simple_heating_dynamic(
+    hvac: &HvacEquipment,
+    env: &hares_types::EnvironmentState,
+    full_on_sensible_w: f64,
+    requested_w: f64,
+) -> crate::Result<Option<SimpleDynamicStep>> {
+    if !hvac.dynamic_ducts_active() {
+        return Ok(None);
+    }
+    match hvac.resolve_dynamic_duct(env)? {
+        DynamicDuctResolution::StaticFallback {
+            served_fraction,
+            duct_loss_fraction: _,
+        } => Ok(Some(SimpleDynamicStep::StaticFallback { served_fraction })),
+        DynamicDuctResolution::Dynamic {
+            stage,
+            conditions,
+            context,
+        } => {
+            let model = LinearAirstreamModel {
+                full_on_sensible_w,
+                full_on_latent_w: 0.0,
+            };
+            if requested_w <= f64::EPSILON {
+                let forward = forward_dynamic_at_plr(&stage, &conditions, &context, &model, 0.0)?;
+                let delivery = dynamic_delivery_from_forward(&forward, 0.0, false);
+                return Ok(Some(SimpleDynamicStep::Dynamic { plr: 0.0, delivery }));
+            }
+            let outcome = stage.invert_ideal(&conditions, &context, &model, requested_w, &[])?;
+            if let Some(solution) = outcome.solution {
+                let airstream_pre_w = model.average_sensible_w(solution.part_load_ratio);
+                let delivery =
+                    dynamic_delivery_from_forward(&solution.forward, airstream_pre_w, false);
+                return Ok(Some(SimpleDynamicStep::Dynamic {
+                    plr: solution.part_load_ratio,
+                    delivery,
+                }));
+            }
+            if outcome.best_delivery_w > 0.0
+                && let Some(solution) = stage
+                    .invert_ideal(&conditions, &context, &model, outcome.best_delivery_w, &[])?
+                    .solution
+                && solution.forward.served_sensible_w > 0.0
+            {
+                let airstream_pre_w = model.average_sensible_w(solution.part_load_ratio);
+                let delivery =
+                    dynamic_delivery_from_forward(&solution.forward, airstream_pre_w, false);
+                return Ok(Some(SimpleDynamicStep::Dynamic {
+                    plr: solution.part_load_ratio,
+                    delivery,
+                }));
+            }
+            let full_forward = forward_dynamic_at_plr(&stage, &conditions, &context, &model, 1.0)?;
+            let held_off = outcome.best_delivery_w <= 0.0 || full_forward.served_sensible_w <= 0.0;
+            let plr = if held_off { 0.0 } else { 1.0 };
+            let airstream_pre_w = if held_off {
+                0.0
+            } else {
+                model.full_on_sensible_w
+            };
+            let delivery = if held_off {
+                DynamicDuctDelivery {
+                    held_off: true,
+                    ..DynamicDuctDelivery::default()
+                }
+            } else {
+                dynamic_delivery_from_forward(&full_forward, airstream_pre_w, false)
+            };
+            Ok(Some(SimpleDynamicStep::Dynamic { plr, delivery }))
+        }
+    }
+}
+
+/// Evaluate a simple heating request at the inverse's operating point using
+/// the full-on heat that survives voltage and bus-availability response.
+/// Returns `Ok(None)` when dynamic ducts are inactive.
+pub(crate) fn simple_heating_dynamic_request_delivery(
+    hvac: &HvacEquipment,
+    env: &hares_types::EnvironmentState,
+    inverse_full_on_sensible_w: f64,
+    served_full_on_sensible_w: f64,
+    requested_w: f64,
+    availability_fraction: f64,
+) -> crate::Result<Option<f64>> {
+    let Some(step) =
+        resolve_simple_heating_dynamic(hvac, env, inverse_full_on_sensible_w, requested_w)?
+    else {
+        return Ok(None);
+    };
+    let served_full_on_sensible_w = served_full_on_sensible_w.max(0.0);
+    match step {
+        SimpleDynamicStep::Dynamic { plr, delivery, .. } => {
+            if delivery.held_off || plr <= 0.0 || served_full_on_sensible_w <= 0.0 {
+                return Ok(Some(0.0));
+            }
+            match hvac.resolve_dynamic_duct(env)? {
+                DynamicDuctResolution::StaticFallback {
+                    served_fraction, ..
+                } => Ok(Some(served_full_on_sensible_w * plr * served_fraction)),
+                resolution @ DynamicDuctResolution::Dynamic { .. } => {
+                    let delivery = evaluate_dynamic_step_delivery(
+                        &resolution,
+                        plr,
+                        availability_fraction,
+                        served_full_on_sensible_w * plr,
+                        0.0,
+                    )?;
+                    Ok(Some(delivery.map_or(0.0, |delivery| {
+                        if delivery.held_off {
+                            0.0
+                        } else {
+                            delivery.served_sensible_w
+                        }
+                    })))
+                }
+            }
+        }
+        SimpleDynamicStep::StaticFallback { served_fraction } => {
+            let duty = if served_fraction > 0.0 && inverse_full_on_sensible_w > 0.0 {
+                (requested_w / served_fraction / inverse_full_on_sensible_w).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            Ok(Some(served_full_on_sensible_w * duty * served_fraction))
+        }
+    }
+}
+
+fn duct_conditions_from_env(
+    env: &hares_types::EnvironmentState,
+    served_zone: ZoneId,
+    duct_zone: ZoneId,
+) -> crate::Result<DuctConditions> {
+    let served = env
+        .zones
+        .iter()
+        .find(|zone| zone.id == served_zone)
+        .ok_or_else(|| HaresError::Equipment(format!("zone {served_zone:?} not found")))?;
+    let duct = env
+        .zones
+        .iter()
+        .find(|zone| zone.id == duct_zone)
+        .ok_or_else(|| HaresError::Equipment(format!("zone {duct_zone:?} not found")))?;
+    let outdoor_temp_c = env.weather.outdoor_temp_c;
+    let outdoor_humidity_ratio = env.weather.outdoor_humidity_ratio;
+    let outdoor_air_density_kg_m3 = hares_physics::air_properties::moist_air_density_kg_m3(
+        env.weather.pressure_pa(),
+        outdoor_temp_c,
+        outdoor_humidity_ratio,
+    );
+    Ok(DuctConditions {
+        zone_temp_c: served.temperature_c,
+        zone_humidity_ratio: served.humidity_ratio,
+        duct_zone_temp_c: duct.temperature_c,
+        duct_zone_humidity_ratio: duct.humidity_ratio,
+        outdoor_temp_c,
+        outdoor_humidity_ratio,
+        outdoor_air_density_kg_m3,
+    })
+}
+
+/// Evaluate the dynamic stage for a step's final committed airstream output
+/// (after voltage, availability, and curtailment response). Average heat is
+/// already availability-scaled; on-cycle heat is recovered by removing that
+/// factor while duct runtime carries it, so leakage infiltration runs only
+/// during the energized fraction.
+pub(crate) fn evaluate_dynamic_step_delivery(
+    resolution: &DynamicDuctResolution,
+    plr: f64,
+    availability_fraction: f64,
+    airstream_sensible_w: f64,
+    airstream_latent_w: f64,
+) -> crate::Result<Option<DynamicDuctDelivery>> {
+    let DynamicDuctResolution::Dynamic {
+        stage,
+        conditions,
+        context,
+    } = resolution
+    else {
+        return Ok(None);
+    };
+    let energized_plr = plr * availability_fraction;
+    let full_on_sensible_w = if energized_plr > 0.0 {
+        airstream_sensible_w / energized_plr
+    } else {
+        0.0
+    };
+    let operation = DuctOperation {
+        part_load_ratio: plr,
+        runtime_fraction: energized_plr.clamp(0.0, 1.0),
+        airstream_sensible_w,
+        airstream_latent_w,
+        on_cycle_sensible_w: full_on_sensible_w,
+    };
+    let forward = stage.forward(conditions, Some(context), &operation)?;
+    let held_off =
+        energized_plr <= 0.0 || (airstream_sensible_w > 0.0 && forward.served_sensible_w <= 0.0);
+    let delivery = if held_off {
+        DynamicDuctDelivery {
+            held_off: true,
+            ..DynamicDuctDelivery::default()
+        }
+    } else {
+        dynamic_delivery_from_forward(&forward, airstream_sensible_w, false)
+    };
+    Ok(Some(delivery))
+}
+
+/// Build the physical delivery summary from a dynamic forward result.
+pub(crate) fn dynamic_delivery_from_forward(
+    forward: &DuctForwardResult,
+    airstream_pre_w: f64,
+    held_off: bool,
+) -> DynamicDuctDelivery {
+    DynamicDuctDelivery {
+        served_sensible_w: forward.served_sensible_w,
+        served_latent_w: forward.served_latent_w,
+        duct_zone_sensible_w: forward.duct_zone_sensible_w,
+        duct_zone_latent_w: forward.duct_zone_latent_w,
+        infiltration_sensible_w: forward.infiltration_sensible_w,
+        duct_loss_w: airstream_pre_w - forward.served_sensible_w - forward.served_latent_w,
+        held_off,
     }
 }
 
@@ -930,8 +1949,9 @@ mod tests {
             HvacEquipmentType::WshpHeatPumpCooling,
         ];
 
-        // Heating-only types that call rebuild_thermal_ports (via furnace, boiler,
-        // or heat pump heater init). They never write PortContribution::Humidity.
+        // Non-dynamic heating paths that call rebuild_thermal_ports (via furnace,
+        // boiler, or heat pump heater init) do not write humidity. Dynamic
+        // heating humidity wiring is covered by the equipment init tests.
         let non_writers: &[HvacEquipmentType] = &[
             HvacEquipmentType::GasFurnace,
             HvacEquipmentType::ElectricFurnace,
@@ -969,6 +1989,604 @@ mod tests {
                 !has_humidity,
                 "{eq_type:?} does not write Humidity but humidity port declaration present"
             );
+        }
+    }
+    use super::super::core_config::DuctConfig;
+    use super::{
+        DuctDistributionInputs, DuctDistributionState, DuctSeason, DynamicDuctResolution,
+        calculate_duct_distribution, parse_ashrae152_zone_type,
+    };
+    use chrono::TimeZone;
+    use hares_physics::ashrae152::{DuctDseInput, ThermalRegainPolicy};
+    use hares_types::{
+        EnvironmentState, PortDeclaration, PortSlots, PortType, ThermalAccumulator,
+        ThermalCategory, ZoneState,
+    };
+
+    fn distribution_inputs(capacity_w: f64, fan_flow_m3_s: f64) -> DuctDistributionInputs {
+        DuctDistributionInputs {
+            season: DuctSeason::Heating,
+            capacity_w,
+            fan_flow_m3_s,
+            n_speeds: 1,
+            capacity_low_w: None,
+            fan_flow_low_m3_s: None,
+            is_heat_pump: false,
+        }
+    }
+
+    fn env_with_zones() -> EnvironmentState {
+        let mut env = EnvironmentState {
+            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+            zones: Vec::new(),
+            weather: hares_types::WeatherState::default(),
+            grid: hares_types::GridState::default(),
+            domains: hares_types::DomainSlots::default(),
+            schedule_row: None,
+            unavailable_periods: hares_types::UnavailablePeriodState::default(),
+            equipment_telemetry: std::collections::HashMap::new(),
+            equipment_core: std::collections::HashMap::new(),
+            current_time: chrono::FixedOffset::east_opt(0)
+                .unwrap()
+                .with_ymd_and_hms(2026, 3, 18, 12, 0, 0)
+                .single()
+                .unwrap(),
+            dst_offset_secs: 0,
+            time_res: chrono::Duration::minutes(1),
+            price_signal: Default::default(),
+            electrical: Default::default(),
+        };
+        env.zones = vec![
+            ZoneState {
+                id: ZoneId(1),
+                temperature_c: 20.0,
+                humidity_ratio: 0.008,
+                volume_m3: 200.0,
+            },
+            ZoneState {
+                id: ZoneId(2),
+                temperature_c: 5.0,
+                humidity_ratio: 0.004,
+                volume_m3: 80.0,
+            },
+        ];
+        env.weather.outdoor_temp_c = -5.0;
+        env.weather.outdoor_humidity_ratio = 0.002;
+        env
+    }
+
+    fn complete_duct_config(duct_zone_id: Option<u16>) -> DuctConfig {
+        DuctConfig {
+            duct_zone_id,
+            duct_zone_type: Some("vent_crawlspace_ins_floor_wall".to_string()),
+            duct_house_volume_m3: Some(500.0),
+            duct_supply_leakage_frac: Some(0.05),
+            duct_return_leakage_frac: Some(0.03),
+            duct_supply_ua_w_k: Some(20.0),
+            duct_return_ua_w_k: Some(10.0),
+            duct_supply_area_m2: Some(20.0),
+            duct_return_area_m2: Some(10.0),
+            duct_supply_r_m2_k_w: Some(1.0),
+            duct_return_r_m2_k_w: Some(1.0),
+            ..DuctConfig::default()
+        }
+    }
+
+    fn static_duct_config(duct_zone_id: Option<u16>) -> DuctConfig {
+        DuctConfig {
+            duct_zone_id,
+            duct_zone_type: Some("attic_vented".to_string()),
+            duct_house_volume_m3: Some(340.0),
+            duct_supply_leakage_frac: Some(0.10),
+            duct_return_leakage_frac: Some(0.06),
+            duct_supply_area_m2: Some(9.29),
+            duct_return_area_m2: Some(4.65),
+            duct_supply_r_m2_k_w: Some(1.76),
+            duct_return_r_m2_k_w: Some(1.76),
+            ..DuctConfig::default()
+        }
+    }
+
+    #[test]
+    fn derivative_extrema_finds_a_narrow_extremum_next_to_an_endpoint() {
+        let breakpoints = [0.0, 1.0];
+        let mut out = [0.0; 4];
+        let count =
+            super::derivative_extrema(|x| Ok((x - 0.9) * (x - 1.0)), &breakpoints, &mut out)
+                .unwrap();
+        assert!(
+            out[..count].iter().any(|x| (x - 0.95).abs() < 1e-6),
+            "the extremum at 0.95 must not escape between the last interior sample and the endpoint: {out:?}"
+        );
+    }
+
+    #[test]
+    fn tier1_explicit_dse_discards_losses_outdoors_for_some_and_none_duct_zone() {
+        for duct_zone_id in [Some(2), None] {
+            let mut hvac = make_hvac();
+            let mut duct = DuctConfig {
+                dse_heat: Some(0.8),
+                duct_zone_id,
+                ..DuctConfig::default()
+            };
+            if duct_zone_id.is_some() {
+                duct.duct_zone_type = Some("attic_vented".to_string());
+            }
+            hvac.init_duct_distribution(&duct, &distribution_inputs(10_000.0, 0.47))
+                .unwrap();
+            assert_eq!(hvac.config.duct_dse, 0.8);
+            assert!(matches!(
+                hvac.duct_distribution,
+                DuctDistributionState::Static {
+                    served_fraction,
+                    duct_loss_fraction: 0.0,
+                } if (served_fraction - 0.8).abs() < 1e-12
+            ));
+            let mut ports = PortSlots {
+                thermal: vec![
+                    ThermalAccumulator::new(ZoneId(1)),
+                    ThermalAccumulator::new(ZoneId(2)),
+                ],
+                ..PortSlots::default()
+            };
+            hvac.write_zone_thermal_contributions(
+                &mut ports,
+                10_000.0,
+                0.0,
+                ThermalCategory::HvacHeating,
+            )
+            .unwrap();
+            let served = ports.thermal[0].sensible_for_category(ThermalCategory::HvacHeating);
+            let duct_loss = ports.thermal[1].sensible_for_category(ThermalCategory::DuctLoss);
+            assert!(
+                (served - 8_000.0).abs() < 1e-9,
+                "duct_zone={duct_zone_id:?}: {served}"
+            );
+            assert_eq!(
+                duct_loss, 0.0,
+                "duct_zone={duct_zone_id:?} must carry zero DuctLoss"
+            );
+            let mut decls = vec![PortDeclaration::electrical()];
+            hvac.rebuild_thermal_ports(&mut decls, false);
+            assert!(
+                !decls
+                    .iter()
+                    .any(|p| p.port_type == PortType::Thermal && p.zone == Some(ZoneId(2))),
+                "Tier-1 explicit DSE declares no duct-zone thermal port"
+            );
+        }
+    }
+
+    #[test]
+    fn tier3_already_modeled_splits_served_duct_and_outdoor_without_regain() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &static_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        let (served_frac, duct_frac) = match hvac.duct_distribution {
+            DuctDistributionState::Static {
+                served_fraction,
+                duct_loss_fraction,
+            } => (served_fraction, duct_loss_fraction),
+            ref other => panic!("expected static AlreadyModeled, got {other:?}"),
+        };
+        let expected = calculate_duct_distribution(
+            &DuctDseInput {
+                zone_type: parse_ashrae152_zone_type("attic_vented").unwrap(),
+                latitude_deg: 40.0,
+                longitude_deg: -100.0,
+                house_volume_m3: 340.0,
+                supply_leakage_frac: 0.10,
+                supply_leakage_class: None,
+                supply_area_m2: 9.29,
+                supply_r_nominal_m2_k_w: 1.76,
+                return_leakage_frac: 0.06,
+                return_leakage_class: None,
+                return_area_m2: 4.65,
+                return_r_nominal_m2_k_w: 1.76,
+                is_heating: true,
+                capacity_w: 10_000.0,
+                fan_flow_m3_s: 0.47,
+                n_speeds: 1,
+                capacity_low_w: None,
+                fan_flow_low_m3_s: None,
+                is_heat_pump: false,
+                burial_depth_m: None,
+                soil_conductivity_w_m_k: None,
+            },
+            ThermalRegainPolicy::AlreadyModeled,
+        )
+        .unwrap();
+        assert!((served_frac - expected.served_fraction).abs() < 1e-12);
+        assert!((duct_frac - expected.duct_fraction).abs() < 1e-12);
+        assert!(served_frac > 0.0 && served_frac < 1.0);
+        assert!(duct_frac > 0.0);
+        assert!(served_frac + duct_frac < 1.0, "outdoor share remains");
+        let mut ports = PortSlots {
+            thermal: vec![
+                ThermalAccumulator::new(ZoneId(1)),
+                ThermalAccumulator::new(ZoneId(2)),
+            ],
+            ..PortSlots::default()
+        };
+        hvac.write_zone_thermal_contributions(
+            &mut ports,
+            10_000.0,
+            0.0,
+            ThermalCategory::HvacHeating,
+        )
+        .unwrap();
+        let served = ports.thermal[0].sensible_for_category(ThermalCategory::HvacHeating);
+        let duct = ports.thermal[1].sensible_for_category(ThermalCategory::DuctLoss);
+        assert!((served - served_frac * 10_000.0).abs() < 1e-9);
+        assert!((duct - duct_frac * 10_000.0).abs() < 1e-9);
+        assert!((served + duct) < 10_000.0, "outdoor share is discarded");
+    }
+
+    #[test]
+    fn tier3_credit_without_modeled_duct_zone_discards_remainder_outdoors() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &static_duct_config(None),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        let served_frac = match hvac.duct_distribution {
+            DuctDistributionState::Static {
+                served_fraction,
+                duct_loss_fraction,
+            } => {
+                assert_eq!(duct_loss_fraction, 0.0);
+                served_fraction
+            }
+            ref other => panic!("expected static Credit, got {other:?}"),
+        };
+        assert!(served_frac > 0.0 && served_frac <= 1.0);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        hvac.write_zone_thermal_contributions(
+            &mut ports,
+            10_000.0,
+            0.0,
+            ThermalCategory::HvacHeating,
+        )
+        .unwrap();
+        let served = ports.thermal[0].sensible_for_category(ThermalCategory::HvacHeating);
+        assert!((served - served_frac * 10_000.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn tier1_explicit_dse_precedes_a_conditioned_duct_location() {
+        let mut hvac = make_hvac();
+        let mut duct = static_duct_config(Some(1));
+        duct.dse_heat = Some(0.8);
+        hvac.init_duct_distribution(&duct, &distribution_inputs(10_000.0, 0.47))
+            .unwrap();
+
+        assert_eq!(hvac.effective_duct_dse(), 0.8);
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        hvac.write_zone_thermal_contributions(
+            &mut ports,
+            10_000.0,
+            0.0,
+            ThermalCategory::HvacHeating,
+        )
+        .unwrap();
+        assert_eq!(
+            ports.thermal[0].sensible_for_category(ThermalCategory::HvacHeating),
+            8_000.0
+        );
+        assert_eq!(
+            ports.thermal[0].sensible_for_category(ThermalCategory::DuctLoss),
+            0.0
+        );
+    }
+
+    #[test]
+    fn tier4_conditioned_space_and_absent_ducts_are_unity() {
+        let mut conditioned = make_hvac();
+        let duct = static_duct_config(Some(1));
+        conditioned
+            .init_duct_distribution(&duct, &distribution_inputs(10_000.0, 0.47))
+            .unwrap();
+        assert_eq!(conditioned.effective_duct_dse(), 1.0);
+        assert!((conditioned.config.zone_heat_fractions[0].1 - 1.0).abs() < 1e-12);
+
+        let mut absent = make_hvac();
+        absent
+            .init_duct_distribution(&DuctConfig::default(), &distribution_inputs(10_000.0, 0.47))
+            .unwrap();
+        assert_eq!(absent.effective_duct_dse(), 1.0);
+        assert!((absent.config.zone_heat_fractions[0].1 - 1.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn tier3_static_split_uses_configured_site_coordinates() {
+        let mut denver = make_hvac();
+        let mut denver_duct = static_duct_config(Some(2));
+        denver_duct.duct_latitude_deg = Some(40.01);
+        denver_duct.duct_longitude_deg = Some(-105.27);
+        denver
+            .init_duct_distribution(&denver_duct, &distribution_inputs(10_000.0, 0.47))
+            .unwrap();
+
+        let mut phoenix = make_hvac();
+        let mut phoenix_duct = static_duct_config(Some(2));
+        phoenix_duct.duct_latitude_deg = Some(33.45);
+        phoenix_duct.duct_longitude_deg = Some(-112.02);
+        phoenix
+            .init_duct_distribution(&phoenix_duct, &distribution_inputs(10_000.0, 0.47))
+            .unwrap();
+
+        let mut legacy = make_hvac();
+        legacy
+            .init_duct_distribution(
+                &static_duct_config(Some(2)),
+                &distribution_inputs(10_000.0, 0.47),
+            )
+            .unwrap();
+
+        assert!(
+            (denver.effective_duct_dse() - phoenix.effective_duct_dse()).abs() > 1e-6,
+            "distinct configured sites must resolve distinct ASHRAE 152 stations: Denver {} vs Phoenix {}",
+            denver.effective_duct_dse(),
+            phoenix.effective_duct_dse()
+        );
+        assert!(
+            (legacy.effective_duct_dse() - denver.effective_duct_dse()).abs() > 1e-6,
+            "an absent site must not equal the configured Denver site"
+        );
+    }
+
+    #[test]
+    fn tier3_already_modeled_caps_served_share_for_extreme_return_dominance() {
+        let mut hvac = make_hvac();
+        let duct = DuctConfig {
+            duct_zone_id: Some(2),
+            duct_zone_type: Some("attic_vented".to_string()),
+            duct_house_volume_m3: Some(1_000.0),
+            duct_supply_leakage_frac: Some(0.0),
+            duct_return_leakage_frac: Some(0.5),
+            duct_supply_area_m2: Some(9.29),
+            duct_return_area_m2: Some(4.65),
+            duct_supply_r_m2_k_w: Some(1.76),
+            duct_return_r_m2_k_w: Some(1.76),
+            ..DuctConfig::default()
+        };
+        hvac.init_duct_distribution(&duct, &distribution_inputs(10_000.0, 0.566))
+            .expect("return-dominant ducts must split conservatively");
+        match hvac.duct_distribution {
+            DuctDistributionState::Static {
+                served_fraction,
+                duct_loss_fraction,
+            } => {
+                assert!(
+                    served_fraction > 0.0 && served_fraction < 1.0,
+                    "served share must be capped below unity for return-dominant ducts: {served_fraction}"
+                );
+                assert!(
+                    duct_loss_fraction > 0.0 && duct_loss_fraction < 1.0,
+                    "duct loss must preserve the physical 1 - DE share: {duct_loss_fraction}"
+                );
+                assert!(
+                    (served_fraction + duct_loss_fraction - 1.0).abs() < 1e-12,
+                    "served and duct shares must sum to 1: {served_fraction} + {duct_loss_fraction}"
+                );
+            }
+            ref other => panic!("expected Tier 3 static split, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn tier2_dynamic_requires_context_and_falls_back_on_unknown_direction() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &complete_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        assert!(hvac.dynamic_ducts_active());
+        let env = env_with_zones();
+        let err = hvac
+            .resolve_dynamic_duct(&env)
+            .expect_err("missing context must fail closed");
+        assert!(err.to_string().contains("DuctStepContext"));
+
+        hvac.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.02,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        });
+        assert!(matches!(
+            hvac.resolve_dynamic_duct(&env).unwrap(),
+            DynamicDuctResolution::Dynamic { .. }
+        ));
+
+        hvac.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.0,
+            mechanical_exhaust_m3_s: 0.0,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
+        });
+        let fallback = hvac.resolve_dynamic_duct(&env).unwrap();
+        assert!(matches!(
+            fallback,
+            DynamicDuctResolution::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            } if served_fraction > 0.0 && duct_loss_fraction > 0.0
+        ));
+        assert!(
+            !hvac.dynamic_duct_direction_warned.try_fire(),
+            "the unknown-direction diagnostic latches once"
+        );
+    }
+
+    #[test]
+    fn simple_dynamic_delivery_uses_pre_duct_airstream_for_loss_telemetry() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &complete_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        hvac.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.02,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        });
+        let env = env_with_zones();
+        let step = super::resolve_simple_heating_dynamic(&hvac, &env, 5_000.0, 2_000.0)
+            .unwrap()
+            .unwrap();
+        let super::SimpleDynamicStep::Dynamic { plr, delivery } = step else {
+            panic!("the complete geometry must resolve dynamically");
+        };
+        let DynamicDuctResolution::Dynamic {
+            stage,
+            conditions,
+            context,
+        } = hvac.resolve_dynamic_duct(&env).unwrap()
+        else {
+            panic!("the complete geometry must resolve dynamically");
+        };
+        let model = hares_physics::duct_model::LinearAirstreamModel {
+            full_on_sensible_w: 5_000.0,
+            full_on_latent_w: 0.0,
+        };
+        let forward =
+            super::forward_dynamic_at_plr(&stage, &conditions, &context, &model, plr).unwrap();
+        let expected = 5_000.0 * plr - forward.served_sensible_w - forward.served_latent_w;
+        assert!(expected > 0.0, "the fixture must have a positive duct loss");
+        assert!(
+            (delivery.duct_loss_w - expected).abs() < 1.0e-9,
+            "loss telemetry must use pre-duct airstream heat: expected {expected}, got {}",
+            delivery.duct_loss_w
+        );
+    }
+
+    #[test]
+    fn tier2_dynamic_init_rejects_supply_leakage_above_bypass() {
+        let mut hvac = make_hvac();
+        let mut duct = complete_duct_config(Some(2));
+        duct.duct_supply_leakage_frac = Some(0.99);
+        duct.duct_supply_ua_w_k = Some(1_000.0);
+        let err = hvac
+            .init_duct_distribution(&duct, &distribution_inputs(10_000.0, 0.47))
+            .expect_err("f_s >= B_s must fail closed");
+        assert!(err.to_string().contains("k = B_s - f_s"), "got {err}");
+    }
+
+    #[test]
+    fn dynamic_ports_declare_duct_zone_and_humidity_when_enabled() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &complete_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        let mut decls = vec![PortDeclaration::electrical()];
+        hvac.rebuild_thermal_ports(&mut decls, true);
+        assert!(
+            decls
+                .iter()
+                .any(|p| p.port_type == PortType::Thermal && p.zone == Some(ZoneId(1)))
+        );
+        assert!(
+            decls
+                .iter()
+                .any(|p| p.port_type == PortType::Thermal && p.zone == Some(ZoneId(2)))
+        );
+        assert!(
+            decls
+                .iter()
+                .any(|p| p.port_type == PortType::Humidity && p.zone == Some(ZoneId(1)))
+        );
+        assert!(
+            decls
+                .iter()
+                .any(|p| p.port_type == PortType::Humidity && p.zone == Some(ZoneId(2)))
+        );
+    }
+
+    #[test]
+    fn tier3_return_dominant_static_fallback_initializes_heating_and_cooling() {
+        for (label, season, lat, lon, cap_w, flow_m3_s) in [
+            (
+                "heating",
+                DuctSeason::Heating,
+                39.74,
+                -104.87,
+                10_000.0,
+                0.47,
+            ),
+            (
+                "cooling",
+                DuctSeason::Cooling,
+                25.79,
+                -80.29,
+                10_550.0,
+                0.472,
+            ),
+        ] {
+            let mut hvac = make_hvac();
+            let duct = DuctConfig {
+                duct_zone_id: Some(2),
+                duct_zone_type: Some("attic_vented".to_string()),
+                duct_house_volume_m3: Some(550.0),
+                duct_supply_leakage_frac: Some(0.05),
+                duct_return_leakage_frac: Some(0.15),
+                duct_supply_area_m2: Some(20.0),
+                duct_return_area_m2: Some(10.0),
+                duct_supply_r_m2_k_w: Some(1.4),
+                duct_return_r_m2_k_w: Some(1.4),
+                duct_latitude_deg: Some(lat),
+                duct_longitude_deg: Some(lon),
+                ..DuctConfig::default()
+            };
+            let inputs = DuctDistributionInputs {
+                season,
+                ..distribution_inputs(cap_w, flow_m3_s)
+            };
+            hvac.init_duct_distribution(&duct, &inputs)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "Tier 3 AlreadyModeled init must accept valid return-dominant {label} \
+                         ducts, got error: {err}"
+                    )
+                });
+            match hvac.duct_distribution {
+                DuctDistributionState::Static {
+                    served_fraction,
+                    duct_loss_fraction,
+                } => {
+                    assert!(
+                        served_fraction > 0.0 && served_fraction <= 1.0,
+                        "{label} served_fraction out of range: {served_fraction}"
+                    );
+                    assert!(
+                        (0.0..=1.0).contains(&duct_loss_fraction),
+                        "{label} duct_loss_fraction out of range: {duct_loss_fraction}"
+                    );
+                    assert!(
+                        served_fraction + duct_loss_fraction <= 1.0 + 1e-12,
+                        "{label} served + duct must not exceed 1.0: {served_fraction} + {duct_loss_fraction}"
+                    );
+                }
+                ref other => panic!("{label}: expected Tier 3 static split, got {other:?}"),
+            }
         }
     }
 }

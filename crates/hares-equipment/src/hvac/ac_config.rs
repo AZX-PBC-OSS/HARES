@@ -44,6 +44,7 @@ pub(super) fn default_telemetry() -> Telemetry {
     telemetry.insert(tk::MAIN_POWER_KW, 0.0);
     // ASHRAE 152: duct_loss = served_capacity * (1 - dse).
     telemetry.insert(tk::DUCT_LOSS_W, 0.0);
+    telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
     telemetry.insert(tk::SUPPLY_TEMP_C, 0.0);
     telemetry.insert(tk::APPARATUS_DEW_POINT_C, 0.0);
     telemetry.insert(tk::BYPASS_FACTOR, 0.0);
@@ -144,7 +145,11 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::power_w(
             tk::DUCT_LOSS_W,
-            "Duct distribution losses per ASHRAE 152: served_capacity * (1 - dse)",
+            "Duct distribution loss: static-tier coil capacity times (1 - DSE), or dynamic-tier pre-duct cooling minus net conditioned delivery",
+        ),
+        TelemetryField::power_w(
+            tk::DUCT_INFILTRATION_W,
+            "Sensible load on the conditioned zone from duct-driven envelope infiltration",
         ),
         TelemetryField::temp_c(tk::SUPPLY_TEMP_C, "Supply air temperature leaving the coil"),
         TelemetryField::temp_c(

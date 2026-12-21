@@ -75,10 +75,10 @@
   ├─────────────────────────────────────────┼──────────────────┼────────────────────────┤
   │ Crankcase heater                        │ Yes              │ Yes                    │
   ├─────────────────────────────────────────┼──────────────────┼────────────────────────┤
-  │ Duct DSE losses                         │ Yes (ASHRAE 152) │ Yes (multiplier-based) │
+  │ Duct DSE losses                         │ Yes (ASHRAE 152) │ Yes (dynamic/static)  │
   └─────────────────────────────────────────┴──────────────────┴────────────────────────┘
 
-  Gap: OCHRE computes DSE dynamically from duct parameters via ASHRAE 152. HARES uses a pre-computed DSE multiplier.
+  Status: HARES resolves the live coupled duct model when one modeled duct zone has complete geometry and a known mechanical direction, and falls back to the corrected static ASHRAE 152 split otherwise (DIVERGENCES D-065 and D-066).
 
   Ground Coupling
 
@@ -144,6 +144,6 @@
 
   Key Gaps Summary
 
-  1. Dynamic duct DSE: OCHRE computes from duct properties per ASHRAE 152; HARES uses a static multiplier
+  1. Duct regain accounting: OCHRE credits ASHRAE 152 thermal regain in both the served fraction and the duct zone; HARES credits it once through the dynamic coupled duct model or the corrected static fallback (DIVERGENCES D-065)
   2. Tank inversion mixing: confirmed in OCHRE, needs verification in HARES
 

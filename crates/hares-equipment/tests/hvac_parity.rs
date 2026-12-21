@@ -1635,25 +1635,21 @@ fn gas_furnace_first_law_thermal_less_than_fuel() {
 }
 
 // ---------------------------------------------------------------------------
-// 15. Gas furnace DSE multi-zone energy conservation
+// 15. Gas furnace explicit-DSE outdoor discard
 //
-// With duct_dse < 1.0 and an explicit duct_zone_id, the furnace must route
-// the gross capacity to both zones such that:
-//   zone_1 + zone_2 = rated_capacity (energy conservation)
-//   zone_1 = rated * DSE
-//   zone_2 = rated * (1 - DSE)
-//
-// This exercises the full equipment pipeline: config parsing, zone_heat_fractions
-// initialisation, and write_zone_thermal_contributions at step time.
+// An explicit DSE override delivers its served fraction to the conditioned
+// zone and discards the remainder outdoors, even when a duct zone is modeled.
+// This exercises config parsing, zone_heat_fractions initialisation, and
+// write_zone_thermal_contributions at step time.
 //
 // Setup: capacity=10000 W, DSE=0.80, duct_zone_id=2, fan_power=0 W.
 // Expected (tolerance 10 W for floating-point):
 //   zone_1_thermal ≈ 8000 W
-//   zone_2_thermal ≈ 2000 W
-//   zone_1 + zone_2 ≈ 10000 W
+//   zone_2_thermal = 0 W
+//   zone_1 + zone_2 ≈ 8000 W
 // ---------------------------------------------------------------------------
 #[test]
-fn gas_furnace_dse_multi_zone_energy_conservation() {
+fn gas_furnace_explicit_dse_discards_loss_outdoors() {
     let c = EquipmentConfig::from_typed(
         "furnace".to_string(),
         "Gas Furnace".to_string(),
@@ -1697,15 +1693,14 @@ fn gas_furnace_dse_multi_zone_energy_conservation() {
         (zone1_w - 8_000.0).abs() < 10.0,
         "conditioned zone must receive capacity * DSE = 8000 W; got {zone1_w:.2} W"
     );
-    // zone_2 = 10000 * (1 - 0.80) = 2000 W
-    assert!(
-        (zone2_w - 2_000.0).abs() < 10.0,
-        "duct zone must receive capacity * (1-DSE) = 2000 W; got {zone2_w:.2} W"
+    // The explicit override discards its loss outdoors, not into the modeled zone.
+    assert_eq!(
+        zone2_w, 0.0,
+        "the modeled duct zone must receive no explicit-DSE loss; got {zone2_w:.2} W"
     );
-    // Conservation: zone_1 + zone_2 = rated capacity
     assert!(
-        (total_w - 10_000.0).abs() < 10.0,
-        "total delivered heat must conserve energy: zone1 + zone2 = 10000 W; \
+        (total_w - 8_000.0).abs() < 10.0,
+        "only the served 80% remains: zone1 + zone2 = 8000 W; \
          got zone1={zone1_w:.2} W + zone2={zone2_w:.2} W = {total_w:.2} W"
     );
 }

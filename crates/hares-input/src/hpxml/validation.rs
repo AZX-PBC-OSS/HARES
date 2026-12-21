@@ -1155,6 +1155,7 @@ mod tests {
             leakage_fraction,
             leakage_cfm25,
             insulation_r_value_m2_k_w: Some(0.5),
+            effective_r_value_m2_k_w: None,
             surface_area_m2: Some(10.0),
             location: DuctLocation::OutsideConditionedSpace,
             duct_type: DuctType::Supply,

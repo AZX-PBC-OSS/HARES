@@ -41,11 +41,11 @@ const SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K: f64 = 2_560_000.0;
 /// measured at 25 Pa test pressure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DuctLeakageClass {
-    /// ~2 CFM/100 ft² at 25 Pa — ASHRAE 152-2014 Table 5.
+    /// ~2 CFM/100 ft² at 25 Pa, ASHRAE 152-2014 Table 5.
     WellSealed,
-    /// ~6 CFM/100 ft² at 25 Pa — ASHRAE 152-2014 Table 5.
+    /// ~6 CFM/100 ft² at 25 Pa, ASHRAE 152-2014 Table 5.
     Sealed,
-    /// ~12 CFM/100 ft² at 25 Pa — ASHRAE 152-2014 Table 5.
+    /// ~12 CFM/100 ft² at 25 Pa, ASHRAE 152-2014 Table 5.
     Unsealed,
 }
 
@@ -97,20 +97,13 @@ pub enum Ashrae152ZoneType {
 }
 
 impl Ashrae152ZoneType {
-    /// Default duct insulation R-values (IP units: ft²·h·°F/Btu) from
-    /// ASHRAE 152-2014 Tables 5-A through 5-D.
+    /// Default duct insulation R-values (IP units: ft²·h·°F/Btu).
     ///
-    /// Returns `(supply_r_ip, return_r_ip)` — the default uninsulated R-values
+    /// Returns `(supply_r_ip, return_r_ip)`, the default uninsulated R-values
     /// for supply and return ducts located in this zone type, keyed by
-    /// heating vs. cooling season.
+    /// heating vs. cooling season. R-1.7 is the bare-sheet-metal fallback used
+    /// in OCHRE and the previous HARES implementation.
     pub fn default_insulation_r_ip(&self, _is_heating: bool) -> (f64, f64) {
-        // ASHRAE 152-2014 Tables 5-A through 5-D define per-zone-type default
-        // uninsulated duct R-values for heating and cooling seasons.
-        // The standard text is not available in this codebase; R-1.7 is the
-        // universal bare-sheet-metal-duct fallback used in OCHRE and the prior
-        // HARES implementation. Per-zone-type values should be filled in when
-        // the standard is obtained.
-        // See Known Limitations in T-0412 Implementation Notes.
         (1.7, 1.7)
     }
 
@@ -149,30 +142,6 @@ impl Ashrae152ZoneType {
             }
         }
     }
-
-    /// Seasonal delivery effectiveness multiplier from ASHRAE 152-2014
-    /// Tables 5-A through 5-D.
-    ///
-    /// These multipliers are empirical corrections that account for cyclic
-    /// losses, part-load effects, and air distribution patterns not captured
-    /// by the steady-state NTU-effectiveness model. Values vary by zone type,
-    /// season (heating vs. cooling), and equipment type (heat pump vs.
-    /// non-heat-pump for heating season).
-    ///
-    /// Returns a multiplier in (0.0, 1.0] per the ASHRAE 152 convention.
-    pub fn seasonal_multiplier(&self, _is_heating: bool, _is_heat_pump: bool) -> f64 {
-        // ASHRAE 152-2014 Tables 5-A (heating exterior), 5-B (heating interior),
-        // 5-C (cooling exterior), and 5-D (cooling interior) define per-zone-type,
-        // per-season seasonal delivery effectiveness multipliers.
-        //
-        // The standard text is not available in this codebase. All variants
-        // currently return 1.0 (identity) so that existing DSE results are
-        // preserved. Per-zone-type values from the standard tables must be
-        // filled in when the standard is obtained.
-        //
-        // See Known Limitations in T-0414 Implementation Notes.
-        1.0
-    }
 }
 
 /// Inputs to the ASHRAE 152 DSE calculation.
@@ -186,7 +155,7 @@ pub struct DuctDseInput {
     pub longitude_deg: f64,
     /// Conditioned space volume (m³).
     pub house_volume_m3: f64,
-    /// Supply duct leakage as a fraction of fan flow (0–1).
+    /// Supply duct leakage as a fraction of fan flow (0..1).
     pub supply_leakage_frac: f64,
     /// Optional ASHRAE 152 leakage class override for supply ducts.
     /// When present, the leakage fraction is derived from this class,
@@ -196,7 +165,7 @@ pub struct DuctDseInput {
     pub supply_area_m2: f64,
     /// Supply duct nominal R-value (m²·K/W); ≤ 0 → uninsulated default.
     pub supply_r_nominal_m2_k_w: f64,
-    /// Return duct leakage as a fraction of fan flow (0–1).
+    /// Return duct leakage as a fraction of fan flow (0..1).
     pub return_leakage_frac: f64,
     /// Optional ASHRAE 152 leakage class override for return ducts.
     /// When present, the leakage fraction is derived from this class,
@@ -225,9 +194,9 @@ pub struct DuctDseInput {
     /// Only relevant for [`Ashrae152ZoneType::UnderSlab`]. When `Some` and
     /// positive, enables a bounded exponential interpolation between the
     /// conditioned-space reference temperature and the deep ground temperature.
-    /// This interpolation is **unvalidated** — the exponential decay shape has
+    /// This interpolation is **unvalidated**: the exponential decay shape has
     /// not been verified against ASHRAE Standard 152-2014 and is a
-    /// mathematical placeholder pending tabular correction factors (T-1965).
+    /// mathematical placeholder pending tabular correction factors.
     /// When `None` or zero, zone temperature falls back to `gnd`.
     pub burial_depth_m: Option<f64>,
     /// Soil thermal conductivity [W/(m·K)].
@@ -375,14 +344,14 @@ fn nearest_station(lat: f64, lon: f64) -> &'static ClimateStation {
 /// **This function is a mathematical placeholder.** The exponential decay
 /// shape and characteristic depth have not been verified against ASHRAE
 /// Standard 152-2014. Tabular buried-duct correction factors from the
-/// standard (if they exist) would replace this interpolation; see T-1965.
+/// standard (if they exist) would replace this interpolation.
 ///
 /// All temperatures in °F. Depth in metres; conductivity in W/(m·K).
 ///
 /// # References
 ///
 /// - Ingersoll, L.R., Zobel, O.J. & Ingersoll, A.C. (1954), *Heat Conduction
-///   with Engineering, Geological, and Other Applications*, §2.4 — ρc =
+///   with Engineering, Geological, and Other Applications*, §2.4, ρc =
 ///   2.56 MJ/(m³·K) for average moist soil.
 fn soil_temp_at_burial_depth_f(
     t_conditioned_f: f64,
@@ -393,13 +362,13 @@ fn soil_temp_at_burial_depth_f(
     if burial_depth_m <= 0.0 || soil_conductivity_w_m_k <= 0.0 {
         return gnd_temp_f;
     }
-    // α = k / (ρc) — thermal diffusivity [m²/s]
+    // α = k / (ρc), thermal diffusivity [m²/s]
     let alpha_m2_per_s = soil_conductivity_w_m_k / SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K;
-    // τ = 365 days [s] — annual period for damping depth
+    // τ = 365 days [s], annual period for damping depth
     let tau_s = 365.0 * SECONDS_PER_DAY;
     // Unvalidated characteristic depth: √(α·τ/π) with τ = 365 days.
     // The exponential decay shape is not derived from steady-state
-    // conduction for this boundary condition. See T-0415 Known Limitations.
+    // conduction for this boundary condition.
     let damping_depth_m = (alpha_m2_per_s * tau_s / PI).sqrt();
     let attenuation = libm::exp(-burial_depth_m / damping_depth_m);
     gnd_temp_f + (t_conditioned_f - gnd_temp_f) * attenuation
@@ -419,7 +388,7 @@ struct StationTemps {
     c_des: f64,
     /// Cooling seasonal dry-bulb temperature [°F]
     c_seas: f64,
-    /// Ground temperature — mean of heating and cooling design [°F]
+    /// Ground temperature, mean of heating and cooling design [°F]
     gnd: f64,
 }
 
@@ -605,7 +574,7 @@ pub fn design_temperatures_f(lat: f64, lon: f64) -> Option<(f64, f64)> {
             station_lat = station.latitude_deg,
             station_lon = station.longitude_deg,
             distance_km = station_distance_km,
-            "ASHRAE 152: nearest climate station for design temperatures is {:.0} km away — \
+            "ASHRAE 152: nearest climate station for design temperatures is {:.0} km away: \
              design temperatures may be unreliable",
             station_distance_km
         );
@@ -613,13 +582,119 @@ pub fn design_temperatures_f(lat: f64, lon: f64) -> Option<(f64, f64)> {
     Some((station.heating_design_temp_f, station.cooling_design_temp_f))
 }
 
-/// Calculate the ASHRAE 152 Duct Distribution System Efficiency.
+/// How the static ASHRAE 152 fallback treats thermal regain credit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThermalRegainPolicy {
+    /// Credit thermal regain to the conditioned zone, used when the duct zone
+    /// is not modeled separately.
+    Credit,
+    /// The duct zone is modeled explicitly, so the fallen-back static model
+    /// must split served, duct-zone, and outdoor shares without double-counting
+    /// the regain credit.
+    AlreadyModeled,
+}
+
+/// Static ASHRAE 152 duct distribution split as fractions of gross capacity.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DuctDistribution {
+    /// Fraction of gross capacity delivered to the served conditioned zone.
+    pub served_fraction: f64,
+    /// Fraction of gross capacity delivered to the modeled duct zone.
+    pub duct_fraction: f64,
+    /// Fraction of gross capacity discarded outdoors.
+    pub outdoor_fraction: f64,
+    /// Delivery effectiveness with thermal regain, before system factors.
+    pub delivery_effectiveness: f64,
+    /// Unclamped seasonal distribution system efficiency with thermal regain.
+    pub dse: f64,
+    /// Unclamped seasonal distribution system efficiency without thermal regain.
+    pub dse_no_regain: f64,
+}
+
+struct DseComponents {
+    delivery_effectiveness: f64,
+    dse: f64,
+    dse_no_regain: f64,
+}
+
+/// Calculate the ASHRAE 152 Duct Distribution System Efficiency under the
+/// thermal-regain-credit policy.
 ///
 /// Returns a DSE clamped to `(0.0, 1.0]`. All inputs must be in SI units;
 /// see [`DuctDseInput`] for field documentation. Resolved leakage fractions
 /// outside [0, 1] and degenerate configurations that produce a non-finite DSE
 /// are typed errors in every build profile.
 pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
+    let components = evaluate_dse_components(input)?;
+    Ok(components.dse.clamp(f64::MIN_POSITIVE, 1.0))
+}
+
+/// Compute the static ASHRAE 152 duct distribution split for the given thermal
+/// regain policy.
+///
+/// Under [`ThermalRegainPolicy::Credit`], the served share is the bitwise
+/// [`calculate_dse`] result and the remainder is discarded outdoors. Under
+/// [`ThermalRegainPolicy::AlreadyModeled`], the duct-zone share is `1 - DE`
+/// (with `DE` capped at `1.0`), the served share is the no-regain DSE capped
+/// at the capped `DE`, and any remainder is discarded outdoors. Return-dominant
+/// leakage can make the empirical seasonal DSE exceed `DE`, so the served share
+/// is conservatively capped rather than treating the excess as delivery.
+///
+/// # Errors
+///
+/// Returns [`HaresError::Physics`] for the same invalid inputs as
+/// [`calculate_dse`], or when `AlreadyModeled` receives a non-finite or
+/// non-positive `DE` or a non-finite or negative `DSE_no_regain`.
+pub fn calculate_duct_distribution(
+    input: &DuctDseInput,
+    policy: ThermalRegainPolicy,
+) -> Result<DuctDistribution, HaresError> {
+    let components = evaluate_dse_components(input)?;
+    let de = components.delivery_effectiveness;
+    let dse = components.dse;
+    let dse_no_regain = components.dse_no_regain;
+
+    match policy {
+        ThermalRegainPolicy::Credit => {
+            let served = dse.clamp(f64::MIN_POSITIVE, 1.0);
+            Ok(DuctDistribution {
+                served_fraction: served,
+                duct_fraction: 0.0,
+                outdoor_fraction: 1.0 - served,
+                delivery_effectiveness: de,
+                dse,
+                dse_no_regain,
+            })
+        }
+        ThermalRegainPolicy::AlreadyModeled => {
+            if !de.is_finite() || de <= 0.0 {
+                return Err(HaresError::Physics(format!(
+                    "ASHRAE 152 AlreadyModeled split requires finite positive DE, got {de}"
+                )));
+            }
+            if !dse_no_regain.is_finite() || dse_no_regain < 0.0 {
+                return Err(HaresError::Physics(format!(
+                    "ASHRAE 152 AlreadyModeled split requires finite non-negative DSE_no_regain, \
+                     got {dse_no_regain}"
+                )));
+            }
+            let de_clamped = de.min(1.0);
+            let served = dse_no_regain.min(de_clamped);
+            let duct = 1.0 - de_clamped;
+            let outdoor = (de_clamped - served).max(0.0);
+            Ok(DuctDistribution {
+                served_fraction: served,
+                duct_fraction: duct,
+                outdoor_fraction: outdoor,
+                delivery_effectiveness: de,
+                dse,
+                dse_no_regain,
+            })
+        }
+    }
+}
+
+fn evaluate_dse_components(input: &DuctDseInput) -> Result<DseComponents, HaresError> {
     let hvac_mult = if input.is_heating { 1.0 } else { -1.0 };
 
     // ------------------------------------------------------------------
@@ -688,7 +763,7 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
             station_lat = station.latitude_deg,
             station_lon = station.longitude_deg,
             distance_km = station_distance_km,
-            "ASHRAE 152 DSE: nearest climate station is {:.0} km away — \
+            "ASHRAE 152 DSE: nearest climate station is {:.0} km away: \
              DSE may be unreliable",
             station_distance_km
         );
@@ -754,7 +829,7 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
                     burial_depth_provided = input.burial_depth_m.is_some(),
                     soil_conductivity_provided = input.soil_conductivity_w_m_k.is_some(),
                     raw_ground_temp_f = ground_temp,
-                    "ASHRAE 152 under-slab soil temperature correction not applied — \
+                    "ASHRAE 152 under-slab soil temperature correction not applied: \
                      burial depth and/or soil conductivity not provided; \
                      using raw ground temperature gnd = {:.1}°F",
                     ground_temp
@@ -1001,37 +1076,12 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
             / dte_high;
 
     // ------------------------------------------------------------------
-    // 15. Seasonal delivery effectiveness multiplier
-    // ------------------------------------------------------------------
-    // ASHRAE 152-2014 Tables 5-A through 5-D specify per-zone-type, per-season
-    // empirical multipliers that account for cyclic losses, part-load effects,
-    // and air distribution patterns not captured by the steady-state
-    // NTU-effectiveness model. These are applied after regain but before
-    // equipment, load, and cycle-loss factors.
-    let seasonal_mult = input
-        .zone_type
-        .seasonal_multiplier(input.is_heating, input.is_heat_pump);
-
-    #[cfg(feature = "observe")]
-    {
-        tracing::debug!(
-            target: "observe",
-            column = "ashrae152_seasonal_multiplier",
-            zone_type = ?input.zone_type,
-            is_heating = input.is_heating,
-            is_heat_pump = input.is_heat_pump,
-            seasonal_multiplier = seasonal_mult,
-            "ASHRAE 152 seasonal delivery effectiveness multiplier applied"
-        );
-    }
-
-    let seas_de = seas_de * seasonal_mult;
-
-    // ------------------------------------------------------------------
-    // 16. Final DSE
+    // 15. Final DSE with and without thermal regain
     // ------------------------------------------------------------------
     let seas_dse = seas_de * seas_equip_factor * seas_load_factor * (1.0 - fcycloss);
-    if !seas_dse.is_finite() {
+    let seas_dse_no_regain =
+        seas_uncorr_de * seas_equip_factor * seas_load_factor * (1.0 - fcycloss);
+    if !seas_dse.is_finite() || !seas_dse_no_regain.is_finite() {
         // A degenerate duct configuration is invalid input, not evidence of
         // perfect delivery. Never disguise NaN/Inf as no distribution loss.
         return Err(HaresError::Physics(format!(
@@ -1040,7 +1090,11 @@ pub fn calculate_dse(input: &DuctDseInput) -> Result<f64, HaresError> {
              fan flow {fan_flow_cfm} CFM"
         )));
     }
-    Ok(seas_dse.clamp(f64::MIN_POSITIVE, 1.0))
+    Ok(DseComponents {
+        delivery_effectiveness: seas_de,
+        dse: seas_dse,
+        dse_no_regain: seas_dse_no_regain,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1135,7 +1189,7 @@ mod tests {
     fn dse_heating_single_speed_in_bounds() {
         let dse = calculate_dse(&representative_heating_input()).unwrap();
         assert!(dse > 0.0 && dse <= 1.0, "DSE out of bounds: {dse}");
-        // Typical ASHRAE 152 result for this configuration is 0.70–0.95
+        // Typical ASHRAE 152 result for this configuration is 0.70 to 0.95
         assert!(dse > 0.6, "DSE unexpectedly low: {dse}");
     }
 
@@ -1362,7 +1416,7 @@ mod tests {
         let distance_km = haversine_km(39.7, -104.9, station.latitude_deg, station.longitude_deg);
         assert!(
             distance_km <= 200.0,
-            "Denver nearest station is {:.1} km away — exceeds 200 km threshold",
+            "Denver nearest station is {:.1} km away, exceeding the 200 km threshold",
             distance_km
         );
     }
@@ -1411,12 +1465,8 @@ mod tests {
     /// strictly-positive `(supply_r_ip, return_r_ip)` tuple from
     /// `default_insulation_r_ip` for both heating and cooling.
     ///
-    /// Once ASHRAE 152-2014 Tables 5-A through 5-D per-zone-type defaults
-    /// are filled in, each variant should return distinct values appropriate
-    /// for its zone type. The current implementation returns R-1.7 for all
-    /// variants because the standard text is not available in the codebase.
-    /// The assertion shape here ensures each variant is covered and forward-
-    /// compatible with per-zone-type values.
+    /// All variants use the same R-1.7 bare-sheet-metal fallback. Enumerating
+    /// every variant guards against an accidental missing or zero default.
     #[test]
     fn all_zone_types_return_nonzero_insulation_defaults() {
         let variants = [
@@ -1466,13 +1516,8 @@ mod tests {
     /// zero-nominal-R path produces valid DSE and that different zone types
     /// yield different results (driven by zone temperature differences).
     ///
-    /// Note: currently does not verify that the default R-value itself varies
-    /// by zone type, since all variants return the same R-1.7 bare-duct
-    /// fallback (see Known Limitations in the ticket). Once per-zone-type
-    /// constants from ASHRAE 152 Tables 5-A through 5-D are filled in,
-    /// this test should be extended to assert that two zone types with
-    /// deliberately different table defaults produce different
-    /// `default_insulation_r_ip` tuples.
+    /// All zone types share the same R-1.7 bare-duct fallback, so the DSE
+    /// difference checked below comes from the zone-temperature formulas.
     #[test]
     fn zero_nominal_r_uses_zone_type_default() {
         let input = DuctDseInput {
@@ -1498,7 +1543,7 @@ mod tests {
             burial_depth_m: None,
             soil_conductivity_w_m_k: None,
         };
-        // The DSE must be valid — a zero default R-value would produce NaN.
+        // The DSE must be valid; a zero default R-value would produce NaN.
         let dse = calculate_dse(&input).unwrap();
         assert!(
             dse > 0.0 && dse <= 1.0,
@@ -1508,7 +1553,7 @@ mod tests {
         // Verify that different zone types affect the result even when
         // both use the default R-value path (because zone temperatures differ).
         // BasementInsCeiling has a very different zone temperature formula than
-        // AtticVented — the DSE should differ meaningfully.
+        // AtticVented, so the DSE should differ meaningfully.
         let basement_input = DuctDseInput {
             zone_type: Ashrae152ZoneType::BasementInsCeiling,
             ..input
@@ -1522,7 +1567,7 @@ mod tests {
         // than attic ducts, so DSE should be higher (less loss).
         assert!(
             dse_basement > dse,
-            "basement DSE ({dse_basement}) should exceed attic DSE ({dse}) — \
+            "basement DSE ({dse_basement}) should exceed attic DSE ({dse}): \
              basements are ground-moderated, attics are ambient-coupled"
         );
     }
@@ -1541,7 +1586,7 @@ mod tests {
             house_volume_m3: 340.0,
             supply_leakage_frac: 0.10,
             supply_leakage_class: None,
-            supply_area_m2: 18.58, // ~200 ft² — larger area amplifies conduction effect
+            supply_area_m2: 18.58, // ~200 ft², larger area amplifies conduction effect
             supply_r_nominal_m2_k_w: 0.0, // default path
             return_leakage_frac: 0.06,
             return_leakage_class: None,
@@ -1583,7 +1628,7 @@ mod tests {
         assert!(
             dse_cold < dse_mild,
             "cold-climate attic DSE ({dse_cold}) should be lower than mild-climate \
-             attic DSE ({dse_mild}) — colder attic → more conduction loss"
+             attic DSE ({dse_mild}); colder attic means more conduction loss"
         );
     }
 
@@ -1732,143 +1777,6 @@ mod tests {
         let (s, r) = Ashrae152ZoneType::VentUninsulatedCrawlspace.default_leakage_class(true);
         assert_eq!(s, DuctLeakageClass::Sealed);
         assert_eq!(r, DuctLeakageClass::Sealed);
-    }
-
-    // ------------------------------------------------------------------
-    // Seasonal multiplier tests
-    // ------------------------------------------------------------------
-
-    /// Every `Ashrae152ZoneType` variant must return a seasonal multiplier
-    /// in (0.0, 1.0] for both heating and cooling.
-    #[test]
-    fn all_zone_types_return_plausible_seasonal_multiplier() {
-        let variants = [
-            Ashrae152ZoneType::AtticVented,
-            Ashrae152ZoneType::AtticVentedRadiantBarrier,
-            Ashrae152ZoneType::AtticUnvented,
-            Ashrae152ZoneType::AtticUnventedRadiantBarrier,
-            Ashrae152ZoneType::Garage,
-            Ashrae152ZoneType::UnventUninsulatedCrawlspace,
-            Ashrae152ZoneType::UnventCrawlspaceInsFloorWall,
-            Ashrae152ZoneType::UnventCrawlspaceInsFloor,
-            Ashrae152ZoneType::VentUninsulatedCrawlspace,
-            Ashrae152ZoneType::VentCrawlspaceInsFloorWall,
-            Ashrae152ZoneType::VentCrawlspaceInsFloor,
-            Ashrae152ZoneType::UninsulatedBasement,
-            Ashrae152ZoneType::BasementInsWalls,
-            Ashrae152ZoneType::BasementInsCeiling,
-            Ashrae152ZoneType::UnderSlab,
-            Ashrae152ZoneType::ExteriorWalls,
-        ];
-        assert_eq!(
-            variants.len(),
-            16,
-            "precondition: all 16 Ashrae152ZoneType variants must be enumerated"
-        );
-
-        for &zone in &variants {
-            for &is_heating in &[true, false] {
-                for &is_heat_pump in &[true, false] {
-                    let mult = zone.seasonal_multiplier(is_heating, is_heat_pump);
-                    assert!(
-                        mult > 0.0 && mult <= 1.0,
-                        "{zone:?} is_heating={is_heating} is_heat_pump={is_heat_pump}: \
-                         seasonal multiplier must be in (0.0, 1.0], got {mult}"
-                    );
-                }
-            }
-        }
-    }
-
-    /// ASHRAE 152-2014 Table 5-A prescribes a seasonal delivery effectiveness
-    /// multiplier for ducts in unconditioned vented attics during heating
-    /// season that is less than 1.0 (typically 0.80–0.95).
-    ///
-    /// This test currently expects failure because the standard text is not
-    /// available in the codebase — all variants return 1.0 (identity) as a
-    /// placeholder. Remove `#[should_panic]` once the ASHRAE 152-2014
-    /// table values are filled in.
-    #[test]
-    #[should_panic(
-        expected = "attic vented heating multiplier must be <1.0 per ASHRAE 152-2014 Table 5-A"
-    )]
-    fn attic_vented_heating_multiplier_less_than_one() {
-        let mult = Ashrae152ZoneType::AtticVented.seasonal_multiplier(true, false);
-        assert!(
-            mult < 1.0,
-            "attic vented heating multiplier must be <1.0 per ASHRAE 152-2014 Table 5-A; \
-             current value is {mult} — the standard table values have not been filled in"
-        );
-    }
-
-    /// ASHRAE 152-2014 Table 5-C prescribes a seasonal delivery effectiveness
-    /// multiplier for ducts in unconditioned vented attics during cooling
-    /// season that is less than 1.0 (typically 0.80–0.95).
-    ///
-    /// This test currently expects failure because the standard text is not
-    /// available in the codebase — all variants return 1.0 (identity) as a
-    /// placeholder. Remove `#[should_panic]` once the ASHRAE 152-2014
-    /// table values are filled in.
-    #[test]
-    #[should_panic(
-        expected = "attic vented cooling multiplier must be <1.0 per ASHRAE 152-2014 Table 5-C"
-    )]
-    fn attic_vented_cooling_multiplier_less_than_one() {
-        let mult = Ashrae152ZoneType::AtticVented.seasonal_multiplier(false, false);
-        assert!(
-            mult < 1.0,
-            "attic vented cooling multiplier must be <1.0 per ASHRAE 152-2014 Table 5-C; \
-             current value is {mult} — the standard table values have not been filled in"
-        );
-    }
-
-    /// Verify that the seasonal multiplier is applied within `calculate_dse`
-    /// and that the DSE result with multiplier matches the DSE without
-    /// multiplier when the multiplier is 1.0 (identity). This confirms the
-    /// multiplier path is exercised end-to-end.
-    #[test]
-    fn dse_with_identity_seasonal_multiplier_preserves_result() {
-        let input = DuctDseInput {
-            zone_type: Ashrae152ZoneType::AtticVented,
-            latitude_deg: 39.74,
-            longitude_deg: -104.87,
-            house_volume_m3: 340.0,
-            supply_leakage_frac: 0.10,
-            supply_leakage_class: None,
-            supply_area_m2: 9.29,
-            supply_r_nominal_m2_k_w: 1.76,
-            return_leakage_frac: 0.06,
-            return_leakage_class: None,
-            return_area_m2: 4.65,
-            return_r_nominal_m2_k_w: 1.76,
-            is_heating: true,
-            capacity_w: 14_650.0,
-            fan_flow_m3_s: 0.566,
-            n_speeds: 1,
-            capacity_low_w: None,
-            fan_flow_low_m3_s: None,
-            is_heat_pump: false,
-            burial_depth_m: None,
-            soil_conductivity_w_m_k: None,
-        };
-        let dse = calculate_dse(&input).unwrap();
-        assert!(
-            dse > 0.0 && dse <= 1.0,
-            "DSE with seasonal multiplier path must be in (0, 1], got {dse}"
-        );
-
-        // Verify the multiplier is 1.0 for this zone type and season
-        let mult = input
-            .zone_type
-            .seasonal_multiplier(input.is_heating, input.is_heat_pump);
-        assert!(
-            (mult - 1.0).abs() < 1e-9,
-            "seasonal multiplier must be 1.0 (identity); value will change when \
-             ASHRAE 152-2014 table values are filled in"
-        );
-
-        // Verify DSE is in the typical range for this configuration
-        assert!(dse > 0.6, "DSE unexpectedly low: {dse}");
     }
 
     /// Regression: compute DSE with `WellSealed` leakage class vs.
@@ -2144,5 +2052,257 @@ mod tests {
             cooling_dse > 0.0 && cooling_dse <= 1.0,
             "corrected cooling under-slab DSE out of bounds: {cooling_dse}"
         );
+    }
+
+    #[test]
+    fn credit_policy_matches_calculate_dse_bitwise() {
+        let heating = representative_heating_input();
+        let cooling = DuctDseInput {
+            zone_type: Ashrae152ZoneType::AtticVented,
+            latitude_deg: 33.45,
+            longitude_deg: -112.02,
+            house_volume_m3: 340.0,
+            supply_leakage_frac: 0.10,
+            supply_leakage_class: None,
+            supply_area_m2: 9.29,
+            supply_r_nominal_m2_k_w: 1.76,
+            return_leakage_frac: 0.06,
+            return_leakage_class: None,
+            return_area_m2: 4.65,
+            return_r_nominal_m2_k_w: 1.76,
+            is_heating: false,
+            capacity_w: 10_550.0,
+            fan_flow_m3_s: 0.472,
+            n_speeds: 1,
+            capacity_low_w: None,
+            fan_flow_low_m3_s: None,
+            is_heat_pump: false,
+            burial_depth_m: None,
+            soil_conductivity_w_m_k: None,
+        };
+        for (input, reference_bits) in [
+            (&heating, 0x3fe9_5d64_6b45_7177),
+            (&cooling, 0x3fe9_1398_b415_0ae8),
+        ] {
+            let dse = calculate_dse(input).unwrap();
+            assert_eq!(
+                dse.to_bits(),
+                reference_bits,
+                "calculate_dse must preserve the pre-policy numerical result bitwise"
+            );
+            let split = calculate_duct_distribution(input, ThermalRegainPolicy::Credit).unwrap();
+            assert_eq!(
+                split.served_fraction.to_bits(),
+                dse.to_bits(),
+                "Credit served fraction must match calculate_dse bitwise"
+            );
+            assert_eq!(split.duct_fraction, 0.0);
+            assert!((split.outdoor_fraction - (1.0 - dse)).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn already_modeled_splits_served_duct_and_outdoor_without_regain_credit() {
+        let cooling = DuctDseInput {
+            latitude_deg: 33.45,
+            longitude_deg: -112.02,
+            is_heating: false,
+            capacity_w: 10_550.0,
+            fan_flow_m3_s: 0.472,
+            ..representative_heating_input()
+        };
+        for input in [representative_heating_input(), cooling] {
+            let credit = calculate_duct_distribution(&input, ThermalRegainPolicy::Credit).unwrap();
+            let split =
+                calculate_duct_distribution(&input, ThermalRegainPolicy::AlreadyModeled).unwrap();
+
+            assert!(
+                split.served_fraction < credit.served_fraction,
+                "AlreadyModeled served share ({}) must remove the thermal regain credit from Credit ({})",
+                split.served_fraction,
+                credit.served_fraction
+            );
+            assert!(
+                (split.served_fraction - split.dse_no_regain).abs() < 1e-12,
+                "served share must be the no-regain DSE, got {} vs {}",
+                split.served_fraction,
+                split.dse_no_regain
+            );
+            assert!(
+                (split.duct_fraction - (1.0 - split.delivery_effectiveness)).abs() < 1e-12,
+                "duct share must be 1 - DE, got {} vs {}",
+                split.duct_fraction,
+                1.0 - split.delivery_effectiveness
+            );
+            assert!(
+                (split.outdoor_fraction - (split.delivery_effectiveness - split.served_fraction))
+                    .abs()
+                    < 1e-12,
+                "outdoor share must be DE - served, got {}",
+                split.outdoor_fraction
+            );
+            assert!(
+                (split.served_fraction + split.duct_fraction + split.outdoor_fraction - 1.0).abs()
+                    < 1e-12,
+                "AlreadyModeled fractions must sum to 1"
+            );
+            assert!(split.delivery_effectiveness >= split.dse);
+        }
+    }
+
+    #[test]
+    fn already_modeled_caps_served_share_when_empirical_dse_exceeds_de() {
+        let input = DuctDseInput {
+            zone_type: Ashrae152ZoneType::AtticVented,
+            latitude_deg: 39.74,
+            longitude_deg: -104.87,
+            house_volume_m3: 1_000.0,
+            supply_leakage_frac: 0.0,
+            supply_leakage_class: None,
+            supply_area_m2: 9.29,
+            supply_r_nominal_m2_k_w: 1.76,
+            return_leakage_frac: 0.5,
+            return_leakage_class: None,
+            return_area_m2: 4.65,
+            return_r_nominal_m2_k_w: 1.76,
+            is_heating: true,
+            capacity_w: 10_000.0,
+            fan_flow_m3_s: 0.566,
+            n_speeds: 1,
+            capacity_low_w: None,
+            fan_flow_low_m3_s: None,
+            is_heat_pump: false,
+            burial_depth_m: None,
+            soil_conductivity_w_m_k: None,
+        };
+        let split = calculate_duct_distribution(&input, ThermalRegainPolicy::AlreadyModeled)
+            .expect("return-dominant outcome must split conservatively");
+        assert!(split.dse_no_regain > split.delivery_effectiveness);
+        assert!(
+            (split.served_fraction - split.delivery_effectiveness).abs() < 1e-12,
+            "served share must be capped at DE, got {} vs DE {}",
+            split.served_fraction,
+            split.delivery_effectiveness
+        );
+        assert!(
+            (split.duct_fraction - (1.0 - split.delivery_effectiveness)).abs() < 1e-12,
+            "duct share must preserve the physical loss 1 - DE"
+        );
+        assert_eq!(split.outdoor_fraction, 0.0);
+        assert!(
+            (split.served_fraction + split.duct_fraction + split.outdoor_fraction - 1.0).abs()
+                < 1e-12,
+            "split fractions must sum to 1"
+        );
+    }
+
+    #[test]
+    fn already_modeled_rejects_non_positive_delivery_effectiveness() {
+        let input = DuctDseInput {
+            zone_type: Ashrae152ZoneType::UninsulatedBasement,
+            latitude_deg: 25.79,
+            longitude_deg: -80.29,
+            house_volume_m3: 550.0,
+            supply_leakage_frac: 0.05,
+            supply_leakage_class: None,
+            supply_area_m2: 20.0,
+            supply_r_nominal_m2_k_w: 1.4,
+            return_leakage_frac: 0.15,
+            return_leakage_class: None,
+            return_area_m2: 10.0,
+            return_r_nominal_m2_k_w: 1.4,
+            is_heating: false,
+            capacity_w: 500.0,
+            fan_flow_m3_s: 0.472,
+            n_speeds: 1,
+            capacity_low_w: None,
+            fan_flow_low_m3_s: None,
+            is_heat_pump: false,
+            burial_depth_m: None,
+            soil_conductivity_w_m_k: None,
+        };
+        let err = calculate_duct_distribution(&input, ThermalRegainPolicy::AlreadyModeled)
+            .expect_err("non-positive DE is invalid duct input and must fail closed");
+        assert!(matches!(err, HaresError::Physics(_)));
+        assert!(
+            err.to_string().contains("DE"),
+            "error must name DE, got {err}"
+        );
+    }
+
+    #[test]
+    fn already_modeled_accepts_return_dominant_heating_and_cooling_splits() {
+        let heating = DuctDseInput {
+            zone_type: Ashrae152ZoneType::AtticVented,
+            latitude_deg: 39.74,
+            longitude_deg: -104.87,
+            house_volume_m3: 550.0,
+            supply_leakage_frac: 0.05,
+            supply_leakage_class: None,
+            supply_area_m2: 20.0,
+            supply_r_nominal_m2_k_w: 1.4,
+            return_leakage_frac: 0.15,
+            return_leakage_class: None,
+            return_area_m2: 10.0,
+            return_r_nominal_m2_k_w: 1.4,
+            is_heating: true,
+            capacity_w: 10_000.0,
+            fan_flow_m3_s: 0.47,
+            n_speeds: 1,
+            capacity_low_w: None,
+            fan_flow_low_m3_s: None,
+            is_heat_pump: false,
+            burial_depth_m: None,
+            soil_conductivity_w_m_k: None,
+        };
+        let cooling = DuctDseInput {
+            latitude_deg: 25.79,
+            longitude_deg: -80.29,
+            is_heating: false,
+            capacity_w: 10_550.0,
+            fan_flow_m3_s: 0.472,
+            ..heating
+        };
+        for (label, input) in [("heating", heating), ("cooling", cooling)] {
+            let credit = calculate_duct_distribution(&input, ThermalRegainPolicy::Credit)
+                .expect("Credit policy succeeds for valid return-dominant ducts");
+            assert!(
+                credit.dse > credit.delivery_effectiveness,
+                "{label} fixture must exercise return-dominant DSE > DE (got DE={}, DSE={})",
+                credit.delivery_effectiveness,
+                credit.dse
+            );
+            let split = calculate_duct_distribution(&input, ThermalRegainPolicy::AlreadyModeled)
+                .unwrap_or_else(|err| {
+                    panic!(
+                        "AlreadyModeled must accept valid return-dominant {label} ASHRAE 152 \
+                         outcome where DSE ({}) > DE ({}), got error: {err}",
+                        credit.dse, credit.delivery_effectiveness
+                    )
+                });
+            assert!(
+                split.served_fraction > 0.0 && split.served_fraction <= 1.0,
+                "{label} served_fraction must be in (0, 1], got {}",
+                split.served_fraction
+            );
+            assert!(
+                (0.0..=1.0).contains(&split.duct_fraction),
+                "{label} duct_fraction must be in [0, 1], got {}",
+                split.duct_fraction
+            );
+            assert!(
+                (0.0..=1.0).contains(&split.outdoor_fraction),
+                "{label} outdoor_fraction must be in [0, 1], got {}",
+                split.outdoor_fraction
+            );
+            assert!(
+                (split.served_fraction + split.duct_fraction + split.outdoor_fraction - 1.0).abs()
+                    < 1e-12,
+                "{label} split fractions must conserve unity, got served={}, duct={}, outdoor={}",
+                split.served_fraction,
+                split.duct_fraction,
+                split.outdoor_fraction
+            );
+        }
     }
 }

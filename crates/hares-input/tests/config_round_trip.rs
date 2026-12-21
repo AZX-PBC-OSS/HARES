@@ -34,10 +34,14 @@ fn sample_duct_config() -> DuctConfig {
         duct_supply_leakage_frac: Some(0.08),
         duct_supply_area_m2: Some(12.0),
         duct_supply_r_m2_k_w: Some(2.5),
+        duct_supply_ua_w_k: Some(3.5),
         duct_return_leakage_frac: Some(0.05),
         duct_return_area_m2: Some(9.0),
         duct_return_r_m2_k_w: Some(1.8),
+        duct_return_ua_w_k: Some(2.25),
         duct_zone_type: Some("attic_vented".to_string()),
+        duct_latitude_deg: Some(40.01),
+        duct_longitude_deg: Some(-105.27),
     }
 }
 
@@ -902,6 +906,119 @@ typed_config_tests!(
     RoomAcConfig,
     sample_room_ac_config
 );
+
+/// The summed supply/return duct UA fields are optional and additive: an
+/// explicit pair round-trips through JSON and TOML, an absent pair is omitted
+/// from both serialisations, and a legacy payload without the keys still
+/// deserialises to `None`.
+#[test]
+fn duct_ua_fields_round_trip_and_are_omitted_when_absent() {
+    let configured = DuctConfig {
+        duct_supply_ua_w_k: Some(102.881),
+        duct_return_ua_w_k: Some(19.052),
+        ..DuctConfig::default()
+    };
+    let json = serde_json::to_value(&configured).unwrap();
+    let back: DuctConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(back, configured);
+    let toml_text = toml::to_string(&configured).unwrap();
+    let back: DuctConfig = toml::from_str(&toml_text).unwrap();
+    assert_eq!(back, configured);
+
+    let absent = DuctConfig::default();
+    let json = serde_json::to_value(&absent).unwrap();
+    assert!(json.get("duct_supply_ua_w_k").is_none());
+    assert!(json.get("duct_return_ua_w_k").is_none());
+    let toml_text = toml::to_string(&absent).unwrap();
+    assert!(!toml_text.contains("duct_supply_ua_w_k"));
+    assert!(!toml_text.contains("duct_return_ua_w_k"));
+
+    let legacy: DuctConfig = serde_json::from_value(serde_json::json!({
+        "dse_heat": 0.9,
+        "duct_zone_id": 2
+    }))
+    .unwrap();
+    assert_eq!(legacy.duct_supply_ua_w_k, None);
+    assert_eq!(legacy.duct_return_ua_w_k, None);
+}
+
+#[test]
+fn duct_ua_fields_validate_as_finite_non_negative_conductance() {
+    for (field, value) in [
+        ("duct_supply_ua_w_k", -1.0),
+        ("duct_return_ua_w_k", -1.0),
+        ("duct_supply_ua_w_k", f64::NAN),
+        ("duct_return_ua_w_k", f64::NAN),
+    ] {
+        let mut config = DuctConfig::default();
+        if field == "duct_supply_ua_w_k" {
+            config.duct_supply_ua_w_k = Some(value);
+        } else {
+            config.duct_return_ua_w_k = Some(value);
+        }
+        let err = config
+            .validate("test")
+            .expect_err("invalid duct conductance must fail validation");
+        assert!(err.to_string().contains(field), "{err}");
+    }
+
+    DuctConfig {
+        duct_supply_ua_w_k: Some(0.0),
+        duct_return_ua_w_k: Some(0.0),
+        ..DuctConfig::default()
+    }
+    .validate("test")
+    .expect("zero conductance is valid for zero-area ducts");
+}
+
+/// The static-fallback site coordinate pair round-trips, is omitted when
+/// absent, and rejects a half or out-of-range pair at validation.
+#[test]
+fn duct_site_coordinates_round_trip_are_omitted_when_absent_and_validate_as_a_pair() {
+    let configured = DuctConfig {
+        duct_latitude_deg: Some(40.01),
+        duct_longitude_deg: Some(-105.27),
+        ..DuctConfig::default()
+    };
+    let json = serde_json::to_value(&configured).unwrap();
+    let back: DuctConfig = serde_json::from_value(json).unwrap();
+    assert_eq!(back, configured);
+    let toml_text = toml::to_string(&configured).unwrap();
+    let back: DuctConfig = toml::from_str(&toml_text).unwrap();
+    assert_eq!(back, configured);
+
+    let absent = DuctConfig::default();
+    let json = serde_json::to_value(&absent).unwrap();
+    assert!(json.get("duct_latitude_deg").is_none());
+    assert!(json.get("duct_longitude_deg").is_none());
+    assert!(absent.validate("test").is_ok());
+
+    for invalid in [
+        DuctConfig {
+            duct_latitude_deg: Some(40.0),
+            ..DuctConfig::default()
+        },
+        DuctConfig {
+            duct_longitude_deg: Some(-105.0),
+            ..DuctConfig::default()
+        },
+        DuctConfig {
+            duct_latitude_deg: Some(91.0),
+            duct_longitude_deg: Some(-105.0),
+            ..DuctConfig::default()
+        },
+        DuctConfig {
+            duct_latitude_deg: Some(40.0),
+            duct_longitude_deg: Some(f64::NAN),
+            ..DuctConfig::default()
+        },
+    ] {
+        let err = invalid
+            .validate("test")
+            .expect_err("an invalid coordinate pair must fail validation");
+        assert!(err.to_string().contains("duct_latitude_deg"), "{err}");
+    }
+}
 
 /// An explicit `plf_cd` round-trips, and an absent one is skipped so the
 /// serialized form is unchanged for configs that never set it.

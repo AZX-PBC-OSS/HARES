@@ -27,7 +27,7 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     helpers::{
-        HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
+        HvacHelperTelemetryCaches, SimpleHeatingPreviewInputs, advance_simple_heating_dr_duration,
         apply_simple_heating_ideal_capacity_control, apply_simple_hvac_controller_update,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, lookup_zone, loop_id_from_config, outage_forces_off,
@@ -1020,6 +1020,11 @@ impl Equipment for ElectricBoiler {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
+            SimpleHeatingPreviewInputs {
+                fan_power_w: 0.0,
+                served_full_on_sensible_w: 0.0,
+                ideal_capacity_w: None,
+            },
         )
     }
 
@@ -1846,6 +1851,11 @@ impl Equipment for GasBoiler {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
+            SimpleHeatingPreviewInputs {
+                fan_power_w: 0.0,
+                served_full_on_sensible_w: 0.0,
+                ideal_capacity_w: None,
+            },
         )
     }
 

@@ -1009,6 +1009,14 @@ pub static DST_OBSERVED: HpxmlElement = HpxmlElement {
     description: "the <DSTObserved> element the parser reads under its parent",
 };
 
+/// the `<DuctEffectiveRValue>` element the parser reads under its parent
+pub static DUCT_EFFECTIVE_R_VALUE: HpxmlElement = HpxmlElement {
+    name: "DuctEffectiveRValue",
+    context: "BuildingDetails/Systems/HVAC/HVACDistribution/DistributionSystemType/AirDistribution/Ducts/DuctEffectiveRValue",
+    unit: None,
+    description: "the <DuctEffectiveRValue> element the parser reads under its parent",
+};
+
 /// the `<DuctInsulationRValue>` element the parser reads under its parent
 pub static DUCT_INSULATION_R_VALUE: HpxmlElement = HpxmlElement {
     name: "DuctInsulationRValue",
@@ -3629,6 +3637,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &DST_END_DAY_OF_MONTH,
     &DST_END_MONTH,
     &DST_OBSERVED,
+    &DUCT_EFFECTIVE_R_VALUE,
     &DUCT_INSULATION_R_VALUE,
     &DUCT_LEAKAGE,
     &DUCT_LEAKAGE_MEASUREMENT,

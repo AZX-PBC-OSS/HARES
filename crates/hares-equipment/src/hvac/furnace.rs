@@ -10,7 +10,7 @@ use hares_types::{
     EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, ExecutionStage, FuelPower, FuelType,
     HaresError, HvacControllerSnapshot, HvacControllerUpdate, OperatingMode, PortContribution,
     PortDeclaration, PortSlots, ResolvedHvacController, Telemetry, TelemetryField,
-    TelemetrySlotCache, ThermalCategory, Warning, ZoneId,
+    TelemetrySlotCache, ThermalCategory, Warning,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,18 +25,22 @@ use crate::{
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
+    duct_distribution::{
+        DuctDistributionInputs, DuctSeason, DynamicDuctDelivery, DynamicDuctResolution,
+        SimpleDynamicStep, evaluate_dynamic_step_delivery, resolve_simple_heating_dynamic,
+    },
     helpers::{
-        HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
+        HvacHelperTelemetryCaches, SimpleHeatingPreviewInputs, advance_simple_heating_dr_duration,
         apply_simple_heating_ideal_capacity_control, apply_simple_hvac_controller_update,
         apply_simple_mode_override_and_dr, apply_simple_mode_override_in_control,
         combustion_fuel_from_config, outage_forces_off, prepare_heating_control,
         prepare_simple_hvac_controller_update, preview_simple_heating_call,
         register_ebm_telemetry_keys, resolve_setpoints_for_control_shortcut, served_zone_ports,
-        simple_heating_forced_off, simple_heating_ideal_capacity_has_delivery,
-        simple_heating_ideal_forced_off, simple_heating_setpoint_state,
-        simple_hvac_controller_snapshot, step_equivalent_battery, unavailable_period_forces_off,
-        update_heating_control, validate_checkpointed_simple_heating_controller,
-        write_ebm_telemetry,
+        simple_heating_dynamic_ideal_capacity_has_delivery, simple_heating_forced_off,
+        simple_heating_ideal_capacity_has_delivery, simple_heating_ideal_forced_off,
+        simple_heating_setpoint_state, simple_hvac_controller_snapshot, step_equivalent_battery,
+        unavailable_period_forces_off, update_heating_control,
+        validate_checkpointed_simple_heating_controller, write_ebm_telemetry,
     },
 };
 use crate::config::{constructor_equipment_id, constructor_zone_id};
@@ -85,6 +89,10 @@ pub struct ElectricFurnace {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    /// Solver's post-DSE heating demand for the current step (transient).
+    ideal_capacity_w: f64,
+    /// Whether an IdealCapacity signal arrived for the current step.
+    ideal_capacity_signal_arrived: bool,
     telemetry_caches: FurnaceTelemetryCaches,
 }
 
@@ -115,6 +123,10 @@ pub struct GasFurnace {
     zip: hares_physics::zip::ResolvedZip,
     /// Memo of `zip.pf`'s tangent, refreshed when `zip` is (re)assigned.
     zip_pf_cache: hares_physics::zip::PowerFactorCache,
+    /// Solver's post-DSE heating demand for the current step (transient).
+    ideal_capacity_w: f64,
+    /// Whether an IdealCapacity signal arrived for the current step.
+    ideal_capacity_signal_arrived: bool,
     telemetry_caches: FurnaceTelemetryCaches,
 }
 
@@ -177,6 +189,7 @@ struct FurnaceTelemetryCaches {
     runtime_fraction: TelemetrySlotCache,
     main_power_kw: TelemetrySlotCache,
     duct_loss_w: TelemetrySlotCache,
+    duct_infiltration_w: TelemetrySlotCache,
     speed_index: TelemetrySlotCache,
     speed_frac: TelemetrySlotCache,
     part_load_ratio: TelemetrySlotCache,
@@ -237,8 +250,21 @@ impl ElectricFurnace {
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             fan_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            ideal_capacity_w: 0.0,
+            ideal_capacity_signal_arrived: false,
             telemetry_caches: FurnaceTelemetryCaches::default(),
         }
+    }
+
+    fn served_full_on_sensible_w(&self, env: &EnvironmentState) -> f64 {
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        let element_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
+        let fan_multiplier = super::reactive::secondary_motor_real_multiplier(
+            &super::reactive::FAN_MOTOR_ZIP,
+            bus_voltage_pu,
+        );
+        BusAvailability::of(&env.grid, self.electrical_bus_id())
+            .served(self.rated_capacity_w * element_multiplier + self.fan_power_w * fan_multiplier)
     }
 }
 
@@ -257,6 +283,10 @@ impl Equipment for ElectricFurnace {
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
+    fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.hvac.set_duct_step_context(ctx);
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -342,10 +372,21 @@ impl Equipment for ElectricFurnace {
         }
         self.fan_power_w = self.hvac.fan_power_w(airflow_m3_s);
         typed.ducts.validate("Electric Furnace")?;
-        self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
-        self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
-        self.hvac.update_zone_heat_fractions()?;
-        self.hvac.rebuild_thermal_ports(&mut self.ports, false);
+        self.hvac.init_duct_distribution(
+            &typed.ducts,
+            &DuctDistributionInputs {
+                season: DuctSeason::Heating,
+                capacity_w: self.rated_capacity_w,
+                fan_flow_m3_s: airflow_m3_s,
+                n_speeds: typed.number_of_speeds.max(1),
+                capacity_low_w: None,
+                fan_flow_low_m3_s: None,
+                is_heat_pump: false,
+            },
+        )?;
+        let needs_humidity = self.hvac.dynamic_ducts_active();
+        self.hvac
+            .rebuild_thermal_ports(&mut self.ports, needs_humidity);
         self.descriptor.zone = self.hvac.config.zone_id;
         self.hvac.config.heating_capacities_w = vec![self.rated_capacity_w];
         self.hvac.config.eir_by_stage = vec![self.eir];
@@ -432,7 +473,40 @@ impl Equipment for ElectricFurnace {
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
-        let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let ideal_capacity_w = std::mem::take(&mut self.ideal_capacity_w);
+        let ideal_capacity_signal_arrived = std::mem::take(&mut self.ideal_capacity_signal_arrived);
+        let mut duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let dynamic_requested = self.hvac.dynamic_ducts_active()
+            && self.use_ideal
+            && ideal_capacity_signal_arrived
+            && !self.hvac.control_forced_off;
+        if dynamic_requested {
+            let full_on_sensible_w = self.rated_capacity_w + self.fan_power_w;
+            match resolve_simple_heating_dynamic(
+                &self.hvac,
+                env,
+                full_on_sensible_w,
+                ideal_capacity_w,
+            )? {
+                Some(SimpleDynamicStep::Dynamic { plr, delivery, .. }) => {
+                    duty = if delivery.held_off { 0.0 } else { plr };
+                }
+                Some(SimpleDynamicStep::StaticFallback { served_fraction }) => {
+                    duty = if served_fraction > 0.0 && full_on_sensible_w > 0.0 {
+                        (ideal_capacity_w / served_fraction / full_on_sensible_w).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+                None => {}
+            }
+            self.hvac.runtime.duty_cycle = duty;
+        }
+        let dynamic_resolution = if self.hvac.dynamic_ducts_active() {
+            Some(self.hvac.resolve_dynamic_duct(env)?)
+        } else {
+            None
+        };
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the resistive element's draw and its delivered
         // heat evaluate the unit row's real polynomial at the ACTUAL bus
@@ -459,17 +533,17 @@ impl Equipment for ElectricFurnace {
         // through their own rows. The premise aggregate weights this unit
         // by it and answers the assembled response, the scaled sum over it.
         let nominal_component_w = self.rated_capacity_w * duty * self.eir + self.fan_power_w * duty;
-        let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
-        let gross_capacity_w = self.rated_capacity_w * duty * element_multiplier;
-        let fan_w = (self.fan_power_w * duty) * fan_multiplier;
+        let mut last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
+        let mut gross_capacity_w = self.rated_capacity_w * duty * element_multiplier;
+        let mut fan_w = (self.fan_power_w * duty) * fan_multiplier;
         // Heating element power + fan power
         let element_w = gross_capacity_w * self.eir;
-        let electric_w = element_w + fan_w;
+        let mut electric_w = element_w + fan_w;
 
         // Per-component reactive (see `hvac::reactive`): the resistance
         // element at the unit ZIP (pf 1.0 → Q ≡ 0), the blower fan motor at
         // pf 0.87.
-        let reactive_power_var =
+        let mut reactive_power_var =
             self.zip
                 .reactive_var_cached(&self.zip_pf_cache, element_w, bus_voltage_pu)
                 + self
@@ -477,20 +551,70 @@ impl Equipment for ElectricFurnace {
                     .reactive_var_cached(&self.fan_zip_pf_cache, fan_w, bus_voltage_pu);
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
-        let total_sensible_w = gross_capacity_w + fan_heat_w;
+        let mut total_sensible_w = gross_capacity_w + fan_heat_w;
         let dse = self.hvac.effective_duct_dse();
-        let thermal_output_w = total_sensible_w * dse;
         // An immediate island transfer energizes the bus for only part of
         // the outage's first step: the element and blower draw and deliver
         // heat for the energized fraction.
         let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
         let switchover_unserved_w = availability.unserved(electric_w);
-        let gross_capacity_w = availability.served(gross_capacity_w);
-        let fan_w = availability.served(fan_w);
-        let electric_w = availability.served(electric_w);
-        let reactive_power_var = availability.served(reactive_power_var);
-        let total_sensible_w = availability.served(total_sensible_w);
-        let thermal_output_w = availability.served(thermal_output_w);
+        gross_capacity_w = availability.served(gross_capacity_w);
+        fan_w = availability.served(fan_w);
+        electric_w = availability.served(electric_w);
+        reactive_power_var = availability.served(reactive_power_var);
+        total_sensible_w = availability.served(total_sensible_w);
+        let mut dynamic_delivery = match &dynamic_resolution {
+            Some(DynamicDuctResolution::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            }) => Some(DynamicDuctDelivery {
+                served_sensible_w: total_sensible_w * served_fraction,
+                served_latent_w: 0.0,
+                duct_zone_sensible_w: total_sensible_w * duct_loss_fraction,
+                duct_zone_latent_w: 0.0,
+                infiltration_sensible_w: 0.0,
+                duct_loss_w: total_sensible_w * (1.0 - served_fraction),
+                held_off: false,
+            }),
+            Some(resolution) => {
+                if duty <= 0.0 || total_sensible_w <= 0.0 {
+                    Some(DynamicDuctDelivery {
+                        held_off: true,
+                        ..DynamicDuctDelivery::default()
+                    })
+                } else {
+                    evaluate_dynamic_step_delivery(
+                        resolution,
+                        duty,
+                        availability.fraction(),
+                        total_sensible_w,
+                        0.0,
+                    )?
+                }
+            }
+            None => None,
+        };
+        if dynamic_delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.held_off)
+        {
+            gross_capacity_w = 0.0;
+            fan_w = 0.0;
+            electric_w = 0.0;
+            reactive_power_var = 0.0;
+            total_sensible_w = 0.0;
+            dynamic_delivery = Some(DynamicDuctDelivery {
+                held_off: true,
+                ..DynamicDuctDelivery::default()
+            });
+            self.hvac.runtime.duty_cycle = 0.0;
+            last_nominal_draw_w = None;
+            self.operating_mode = OperatingMode::Off;
+        }
+        let thermal_output_w = match &dynamic_delivery {
+            Some(delivery) => delivery.served_sensible_w + delivery.served_latent_w,
+            None => total_sensible_w * dse,
+        };
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if electric_w > 0.0 {
@@ -501,7 +625,20 @@ impl Equipment for ElectricFurnace {
                 switchover_unserved_w,
             })?;
         }
-        if total_sensible_w > 0.0 {
+        if let Some(ref delivery) = dynamic_delivery {
+            if !delivery.held_off
+                && (delivery.served_sensible_w != 0.0
+                    || delivery.served_latent_w != 0.0
+                    || delivery.duct_zone_sensible_w != 0.0
+                    || delivery.duct_zone_latent_w != 0.0)
+            {
+                self.hvac.write_dynamic_duct_contributions(
+                    ports,
+                    delivery,
+                    ThermalCategory::HvacHeating,
+                )?;
+            }
+        } else if total_sensible_w > 0.0 {
             self.hvac.write_zone_thermal_contributions(
                 ports,
                 total_sensible_w,
@@ -514,8 +651,13 @@ impl Equipment for ElectricFurnace {
             self.run_time_s += dt.as_secs_f64();
         }
 
-        // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
-        let duct_loss_w = gross_capacity_w * (1.0 - dse);
+        let duct_loss_w = match &dynamic_delivery {
+            Some(delivery) => delivery.duct_loss_w,
+            None => gross_capacity_w * (1.0 - dse),
+        };
+        let duct_infiltration_w = dynamic_delivery
+            .as_ref()
+            .map_or(0.0, |delivery| delivery.infiltration_sensible_w);
         // OCHRE HVAC.py:575: main_power = total_input - fan.
         // Electric furnace: main = heating elements = electric_w - fan_w.
         let main_power_w = (electric_w - fan_w).max(0.0);
@@ -607,6 +749,11 @@ impl Equipment for ElectricFurnace {
             &mut self.telemetry_caches.duct_loss_w,
             tk::DUCT_LOSS_W,
             duct_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duct_infiltration_w,
+            tk::DUCT_INFILTRATION_W,
+            duct_infiltration_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.speed_index,
@@ -834,7 +981,10 @@ impl Equipment for ElectricFurnace {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        self.hvac.clear_duct_step_context();
         let _ = self.hvac.take_control_error();
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
         // The moment's assembled base restores with the draw it un-scales;
         // a non-finite or non-positive report is no base.
         self.last_nominal_draw_w = decoded
@@ -853,6 +1003,7 @@ impl Equipment for ElectricFurnace {
         self.telemetry
             .insert(tk::MAIN_POWER_KW, decoded.main_power_w);
         self.telemetry.insert(tk::DUCT_LOSS_W, decoded.duct_loss_w);
+        self.telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
         // Rebuild the restore-instant output from the persisted step
         // values — mirroring the step's own literal: the flows from the
         // checkpointed `electric_w`/`thermal_output_w`, the mode from the
@@ -898,6 +1049,10 @@ impl Equipment for ElectricFurnace {
         )? {
             return Ok(());
         }
+        if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
+            self.ideal_capacity_w = *capacity_w;
+            self.ideal_capacity_signal_arrived = true;
+        }
         self.hvac.apply_control_signal(signal)?;
         let forced_off =
             simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
@@ -926,24 +1081,45 @@ impl Equipment for ElectricFurnace {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
+            SimpleHeatingPreviewInputs {
+                fan_power_w: self.fan_power_w,
+                served_full_on_sensible_w: self.served_full_on_sensible_w(env),
+                ideal_capacity_w: self
+                    .ideal_capacity_signal_arrived
+                    .then_some(self.ideal_capacity_w),
+            },
         )
     }
 
     fn ideal_capacity_has_delivery(
         &self,
-        _env: &EnvironmentState,
+        env: &EnvironmentState,
         _target_c: f64,
         solved_capacity_w: f64,
     ) -> bool {
         let forced_off =
             simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
-        !forced_off
-            && simple_heating_ideal_capacity_has_delivery(
-                &self.hvac,
-                self.use_ideal,
-                self.rated_capacity_w,
-                solved_capacity_w,
-            )
+        if forced_off {
+            return false;
+        }
+        if self.hvac.dynamic_ducts_active() {
+            return self.use_ideal
+                && simple_heating_dynamic_ideal_capacity_has_delivery(
+                    &self.hvac,
+                    env,
+                    self.rated_capacity_w,
+                    self.fan_power_w,
+                    self.served_full_on_sensible_w(env),
+                    solved_capacity_w,
+                    BusAvailability::of(&env.grid, self.electrical_bus_id()).fraction(),
+                );
+        }
+        simple_heating_ideal_capacity_has_delivery(
+            &self.hvac,
+            self.use_ideal,
+            self.rated_capacity_w,
+            solved_capacity_w,
+        )
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -1021,8 +1197,17 @@ impl GasFurnace {
                 hares_physics::zip::ZipLoad::constant_power(),
             ),
             zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
+            ideal_capacity_w: 0.0,
+            ideal_capacity_signal_arrived: false,
             telemetry_caches: FurnaceTelemetryCaches::default(),
         }
+    }
+
+    fn served_full_on_sensible_w(&self, env: &EnvironmentState) -> f64 {
+        let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
+        let fan_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
+        BusAvailability::of(&env.grid, self.electrical_bus_id())
+            .served(self.rated_capacity_w + self.fan_power_w * fan_multiplier)
     }
 }
 
@@ -1041,6 +1226,10 @@ impl Equipment for GasFurnace {
 
     fn set_sequential_allocation_mode(&mut self, enabled: bool) {
         self.hvac.set_sequential_allocation_mode(enabled);
+    }
+
+    fn set_duct_step_context(&mut self, ctx: hares_physics::duct_model::DuctStepContext) {
+        self.hvac.set_duct_step_context(ctx);
     }
 
     fn reset_stochastic_state(&mut self) {
@@ -1123,11 +1312,6 @@ impl Equipment for GasFurnace {
             };
         }
         self.fan_power_w = self.hvac.fan_power_w(rated_airflow_m3_s);
-        self.hvac.config.duct_dse = typed.ducts.dse_heat.unwrap_or(1.0).clamp(0.0, 1.0);
-        self.hvac.config.duct_zone_id = typed.ducts.duct_zone_id.map(ZoneId);
-        self.hvac.update_zone_heat_fractions()?;
-        self.hvac.rebuild_thermal_ports(&mut self.ports, false);
-        self.descriptor.zone = self.hvac.config.zone_id;
         self.hvac.config.heating_capacities_w =
             if let Some(stages) = &typed.stage_heating_capacities_w {
                 stages.clone()
@@ -1146,6 +1330,30 @@ impl Equipment for GasFurnace {
                 "heating capacity and EIR stage counts must match".to_string(),
             ));
         }
+        let n_speeds = (usize::from(typed.number_of_speeds))
+            .max(stage_count)
+            .min(255) as u8;
+        let capacity_low_w = (n_speeds > 1)
+            .then(|| self.hvac.config.heating_capacities_w.first().copied())
+            .flatten();
+        let fan_flow_low_m3_s =
+            capacity_low_w.map(|capacity_w| capacity_w * self.hvac.config.airflow_m3_s_per_w);
+        self.hvac.init_duct_distribution(
+            &typed.ducts,
+            &DuctDistributionInputs {
+                season: DuctSeason::Heating,
+                capacity_w: self.rated_capacity_w,
+                fan_flow_m3_s: rated_airflow_m3_s,
+                n_speeds,
+                capacity_low_w,
+                fan_flow_low_m3_s,
+                is_heat_pump: false,
+            },
+        )?;
+        let needs_humidity = self.hvac.dynamic_ducts_active();
+        self.hvac
+            .rebuild_thermal_ports(&mut self.ports, needs_humidity);
+        self.descriptor.zone = self.hvac.config.zone_id;
         self.hvac.runtime.startup.c_d = 0.0;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
@@ -1229,13 +1437,46 @@ impl Equipment for GasFurnace {
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
-        let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let ideal_capacity_w = std::mem::take(&mut self.ideal_capacity_w);
+        let ideal_capacity_signal_arrived = std::mem::take(&mut self.ideal_capacity_signal_arrived);
+        let mut duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
+        let dynamic_requested = self.hvac.dynamic_ducts_active()
+            && self.use_ideal
+            && ideal_capacity_signal_arrived
+            && !self.hvac.control_forced_off;
+        if dynamic_requested {
+            let full_on_sensible_w = self.rated_capacity_w + self.fan_power_w;
+            match resolve_simple_heating_dynamic(
+                &self.hvac,
+                env,
+                full_on_sensible_w,
+                ideal_capacity_w,
+            )? {
+                Some(SimpleDynamicStep::Dynamic { plr, delivery, .. }) => {
+                    duty = if delivery.held_off { 0.0 } else { plr };
+                }
+                Some(SimpleDynamicStep::StaticFallback { served_fraction }) => {
+                    duty = if served_fraction > 0.0 && full_on_sensible_w > 0.0 {
+                        (ideal_capacity_w / served_fraction / full_on_sensible_w).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                }
+                None => {}
+            }
+            self.hvac.runtime.duty_cycle = duty;
+        }
+        let dynamic_resolution = if self.hvac.dynamic_ducts_active() {
+            Some(self.hvac.resolve_dynamic_duct(env)?)
+        } else {
+            None
+        };
         // Fuel is computed from gross capacity: the furnace burns fuel regardless
         // of duct losses. zone_heat_fractions distributes gross output by DSE.
         // The declared load fraction no longer scales the served surface; the
         // sequential allocator sets the control request and a zero fraction
         // is held in `Standby` by the control pass.
-        let gross_capacity_w = self.rated_capacity_w * duty;
+        let mut gross_capacity_w = self.rated_capacity_w * duty;
         // The declared deep-sag response (docs/PHYSICS_DECISIONS.md, the
         // deep-sag entry): the blower motor's draw evaluates the unit row
         // (the fan-motor row) at the ACTUAL bus voltage, and its waste
@@ -1244,29 +1485,79 @@ impl Equipment for GasFurnace {
         // draw; the voltage response multiplies the result.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
         let fan_multiplier = self.zip.deep_sag_real_multiplier(bus_voltage_pu);
-        let fan_w = (self.fan_power_w * duty) * fan_multiplier;
+        let mut fan_w = (self.fan_power_w * duty) * fan_multiplier;
         // An immediate island transfer energizes the bus for only part of
         // the outage's first step. The burner controls and blower are
         // electric, so fuel, delivered heat, and fan power all run for that
         // fraction, matching the dead-bus force-off contract.
         let availability = BusAvailability::of(&env.grid, self.electrical_bus_id());
         let switchover_unserved_w = availability.unserved(fan_w);
-        let fan_w = availability.served(fan_w);
-        let gross_capacity_w = availability.served(gross_capacity_w);
-        let fuel_input_w = if gross_capacity_w > 0.0 {
+        fan_w = availability.served(fan_w);
+        gross_capacity_w = availability.served(gross_capacity_w);
+        let mut fuel_input_w = if gross_capacity_w > 0.0 {
             gross_capacity_w / self.fuel_efficiency
         } else {
             0.0
         };
-        let reactive_power_var =
+        let mut reactive_power_var =
             self.zip
                 .reactive_var_cached(&self.zip_pf_cache, fan_w, bus_voltage_pu);
         // Fan waste heat contributes to zone sensible gain (OCHRE HVAC.py line 543).
         let fan_heat_w = fan_w;
-        let total_sensible_w = gross_capacity_w + fan_heat_w;
+        let mut total_sensible_w = gross_capacity_w + fan_heat_w;
         // Telemetry reports delivered capacity (post-DSE) for the conditioned zone.
         let dse = self.hvac.effective_duct_dse();
-        let thermal_output_w = total_sensible_w * dse;
+        let mut dynamic_delivery = match &dynamic_resolution {
+            Some(DynamicDuctResolution::StaticFallback {
+                served_fraction,
+                duct_loss_fraction,
+            }) => Some(DynamicDuctDelivery {
+                served_sensible_w: total_sensible_w * served_fraction,
+                served_latent_w: 0.0,
+                duct_zone_sensible_w: total_sensible_w * duct_loss_fraction,
+                duct_zone_latent_w: 0.0,
+                infiltration_sensible_w: 0.0,
+                duct_loss_w: total_sensible_w * (1.0 - served_fraction),
+                held_off: false,
+            }),
+            Some(resolution) => {
+                if duty <= 0.0 || total_sensible_w <= 0.0 {
+                    Some(DynamicDuctDelivery {
+                        held_off: true,
+                        ..DynamicDuctDelivery::default()
+                    })
+                } else {
+                    evaluate_dynamic_step_delivery(
+                        resolution,
+                        duty,
+                        availability.fraction(),
+                        total_sensible_w,
+                        0.0,
+                    )?
+                }
+            }
+            None => None,
+        };
+        if dynamic_delivery
+            .as_ref()
+            .is_some_and(|delivery| delivery.held_off)
+        {
+            gross_capacity_w = 0.0;
+            fan_w = 0.0;
+            fuel_input_w = 0.0;
+            reactive_power_var = 0.0;
+            total_sensible_w = 0.0;
+            dynamic_delivery = Some(DynamicDuctDelivery {
+                held_off: true,
+                ..DynamicDuctDelivery::default()
+            });
+            self.hvac.runtime.duty_cycle = 0.0;
+            self.operating_mode = OperatingMode::Off;
+        }
+        let thermal_output_w = match &dynamic_delivery {
+            Some(delivery) => delivery.served_sensible_w + delivery.served_latent_w,
+            None => total_sensible_w * dse,
+        };
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
 
         if fuel_input_w > 0.0 {
@@ -1283,7 +1574,20 @@ impl Equipment for GasFurnace {
                 switchover_unserved_w,
             })?;
         }
-        if total_sensible_w > 0.0 {
+        if let Some(ref delivery) = dynamic_delivery {
+            if !delivery.held_off
+                && (delivery.served_sensible_w != 0.0
+                    || delivery.served_latent_w != 0.0
+                    || delivery.duct_zone_sensible_w != 0.0
+                    || delivery.duct_zone_latent_w != 0.0)
+            {
+                self.hvac.write_dynamic_duct_contributions(
+                    ports,
+                    delivery,
+                    ThermalCategory::HvacHeating,
+                )?;
+            }
+        } else if total_sensible_w > 0.0 {
             self.hvac.write_zone_thermal_contributions(
                 ports,
                 total_sensible_w,
@@ -1296,8 +1600,13 @@ impl Equipment for GasFurnace {
             self.run_time_s += dt.as_secs_f64();
         }
 
-        // ASHRAE 152: duct_loss = gross_capacity * (1 - dse).
-        let duct_loss_w = gross_capacity_w * (1.0 - dse);
+        let duct_loss_w = match &dynamic_delivery {
+            Some(delivery) => delivery.duct_loss_w,
+            None => gross_capacity_w * (1.0 - dse),
+        };
+        let duct_infiltration_w = dynamic_delivery
+            .as_ref()
+            .map_or(0.0, |delivery| delivery.infiltration_sensible_w);
         // OCHRE HVAC.py:575: main_power = total_input_w - fan_w.
         // Gas furnace: main = gas input converted to kW. Fan is separate (electric).
         // OCHRE uses gas_therms_per_hour / kwh_to_therms; HARES uses fuel_input_w / 1000.
@@ -1400,6 +1709,11 @@ impl Equipment for GasFurnace {
             &mut self.telemetry_caches.duct_loss_w,
             tk::DUCT_LOSS_W,
             duct_loss_w,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.duct_infiltration_w,
+            tk::DUCT_INFILTRATION_W,
+            duct_infiltration_w,
         );
         self.telemetry.set_existing_cached(
             &mut self.telemetry_caches.speed_frac,
@@ -1612,7 +1926,10 @@ impl Equipment for GasFurnace {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        self.hvac.clear_duct_step_context();
         let _ = self.hvac.take_control_error();
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
         self.hvac.runtime.last_speed_index = decoded.speed_index as usize;
 
         self.telemetry.insert(tk::FAN_KW, decoded.electric_w);
@@ -1631,6 +1948,7 @@ impl Equipment for GasFurnace {
         self.telemetry
             .insert(tk::MAIN_POWER_KW, decoded.main_power_w);
         self.telemetry.insert(tk::DUCT_LOSS_W, decoded.duct_loss_w);
+        self.telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
         // Rebuild the restore-instant output from the persisted step
         // values — mirroring the gas step's own literal (fuel and speed
         // arms included): the flows from the checkpointed
@@ -1675,6 +1993,10 @@ impl Equipment for GasFurnace {
         )? {
             return Ok(());
         }
+        if let ControlSignal::IdealCapacity { capacity_w, .. } = signal {
+            self.ideal_capacity_w = *capacity_w;
+            self.ideal_capacity_signal_arrived = true;
+        }
         self.hvac.apply_control_signal(signal)?;
         let forced_off =
             simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
@@ -1703,24 +2025,45 @@ impl Equipment for GasFurnace {
             self.mode_override,
             self.dr_level,
             self.rated_capacity_w,
+            SimpleHeatingPreviewInputs {
+                fan_power_w: self.fan_power_w,
+                served_full_on_sensible_w: self.served_full_on_sensible_w(env),
+                ideal_capacity_w: self
+                    .ideal_capacity_signal_arrived
+                    .then_some(self.ideal_capacity_w),
+            },
         )
     }
 
     fn ideal_capacity_has_delivery(
         &self,
-        _env: &EnvironmentState,
+        env: &EnvironmentState,
         _target_c: f64,
         solved_capacity_w: f64,
     ) -> bool {
         let forced_off =
             simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
-        !forced_off
-            && simple_heating_ideal_capacity_has_delivery(
-                &self.hvac,
-                self.use_ideal,
-                self.rated_capacity_w,
-                solved_capacity_w,
-            )
+        if forced_off {
+            return false;
+        }
+        if self.hvac.dynamic_ducts_active() {
+            return self.use_ideal
+                && simple_heating_dynamic_ideal_capacity_has_delivery(
+                    &self.hvac,
+                    env,
+                    self.rated_capacity_w,
+                    self.fan_power_w,
+                    self.served_full_on_sensible_w(env),
+                    solved_capacity_w,
+                    BusAvailability::of(&env.grid, self.electrical_bus_id()).fraction(),
+                );
+        }
+        simple_heating_ideal_capacity_has_delivery(
+            &self.hvac,
+            self.use_ideal,
+            self.rated_capacity_w,
+            solved_capacity_w,
+        )
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
@@ -1751,7 +2094,7 @@ pub fn register_with_registry(registry: &mut EquipmentRegistry) {
 }
 
 fn electric_furnace_default_telemetry() -> Telemetry {
-    let mut telemetry = Telemetry::with_capacity(23);
+    let mut telemetry = Telemetry::with_capacity(24);
     telemetry.insert(tk::FAN_KW, 0.0);
     telemetry.insert(tk::ELECTRIC_KW, 0.0);
     telemetry.insert(tk::REACTIVE_POWER_KVAR, 0.0);
@@ -1767,6 +2110,7 @@ fn electric_furnace_default_telemetry() -> Telemetry {
     telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
     telemetry.insert(tk::MAIN_POWER_KW, 0.0);
     telemetry.insert(tk::DUCT_LOSS_W, 0.0);
+    telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
     telemetry.insert(tk::SPEED_INDEX, 0.0);
     telemetry.insert(tk::SPEED_FRAC, 0.0);
     telemetry.insert(tk::PART_LOAD_RATIO, 0.0);
@@ -1779,7 +2123,7 @@ fn electric_furnace_default_telemetry() -> Telemetry {
 }
 
 fn gas_furnace_default_telemetry() -> Telemetry {
-    let mut telemetry = Telemetry::with_capacity(25);
+    let mut telemetry = Telemetry::with_capacity(26);
     telemetry.insert(tk::FAN_KW, 0.0);
     telemetry.insert(tk::ELECTRIC_KW, 0.0);
     telemetry.insert(tk::REACTIVE_POWER_KVAR, 0.0);
@@ -1797,6 +2141,7 @@ fn gas_furnace_default_telemetry() -> Telemetry {
     telemetry.insert(tk::RUNTIME_FRACTION, 0.0);
     telemetry.insert(tk::MAIN_POWER_KW, 0.0);
     telemetry.insert(tk::DUCT_LOSS_W, 0.0);
+    telemetry.insert(tk::DUCT_INFILTRATION_W, 0.0);
     telemetry.insert(tk::SPEED_FRAC, 0.0);
     telemetry.insert(tk::PART_LOAD_RATIO, 0.0);
     telemetry.insert(tk::PART_LOAD_FACTOR, 0.0);
@@ -1806,6 +2151,8 @@ fn gas_furnace_default_telemetry() -> Telemetry {
     telemetry.insert(tk::MODE_DURATION_S, 0.0);
     telemetry
 }
+
+const DUCT_LOSS_DESCRIPTION: &str = "Duct distribution loss: static gross capacity times (1 - DSE), or dynamic pre-duct delivery minus net conditioned delivery";
 
 fn setpoint_telemetry_fields() -> Vec<TelemetryField> {
     vec![
@@ -1866,9 +2213,10 @@ fn electric_furnace_telemetry_fields() -> Vec<TelemetryField> {
             tk::MAIN_POWER_KW,
             "Main power (total_input - fan) per OCHRE HVAC.py:575",
         ),
+        TelemetryField::power_w(tk::DUCT_LOSS_W, DUCT_LOSS_DESCRIPTION),
         TelemetryField::power_w(
-            tk::DUCT_LOSS_W,
-            "Duct distribution losses per ASHRAE 152: gross_capacity * (1 - dse)",
+            tk::DUCT_INFILTRATION_W,
+            "Sensible load on the conditioned zone from duct-driven envelope infiltration",
         ),
         TelemetryField::code_code(
             tk::SPEED_INDEX,
@@ -1965,9 +2313,10 @@ fn gas_furnace_telemetry_fields() -> Vec<TelemetryField> {
             tk::MAIN_POWER_KW,
             "Main power (gas input in kW) per OCHRE HVAC.py:575",
         ),
+        TelemetryField::power_w(tk::DUCT_LOSS_W, DUCT_LOSS_DESCRIPTION),
         TelemetryField::power_w(
-            tk::DUCT_LOSS_W,
-            "Duct distribution losses per ASHRAE 152: gross_capacity * (1 - dse)",
+            tk::DUCT_INFILTRATION_W,
+            "Sensible load on the conditioned zone from duct-driven envelope infiltration",
         ),
         TelemetryField::ratio(
             tk::SPEED_FRAC,
@@ -2307,6 +2656,24 @@ mod tests {
                 "error must name the offending signal for {bad:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn furnaces_forward_duct_step_context_to_their_hvac_core() {
+        let ctx = hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.015,
+            mechanical_supply_m3_s: 0.0,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+        };
+        let mut electric = ElectricFurnace::new(ef_config(8_000.0, 1.0));
+        electric.set_duct_step_context(ctx);
+        assert_eq!(electric.hvac.duct_step_context, ctx);
+
+        let mut gas = GasFurnace::new(gf_config(8_000.0, 0.9));
+        gas.set_duct_step_context(ctx);
+        assert_eq!(gas.hvac.duct_step_context, ctx);
     }
 
     #[test]
@@ -3284,11 +3651,11 @@ mod tests {
         }
     }
 
-    /// A ducted ideal-capacity request is inverted back to pre-DSE capacity so
-    /// the served zone receives the full solved load and the duct zone carries
-    /// only the distribution loss.
+    /// Tier 1 explicit DSE is a direct capacity multiplier: the served zone
+    /// receives the solved load and the `(1 - DSE)` share is discarded
+    /// outdoors, never deposited into a modeled duct zone.
     #[test]
-    fn ducted_ideal_capacity_inverts_duct_dse_across_served_and_duct_zones() {
+    fn explicit_dse_ideal_capacity_discards_loss_outdoors() {
         for class in ["Gas Furnace", "Electric Furnace"] {
             let cfg = ducted_furnace_config(class, 10_000.0, 0.80, None, Some(3));
             let out = run_ideal_furnace_step(class, &cfg, 4_000.0);
@@ -3297,10 +3664,9 @@ mod tests {
                 "{class}: served zone must receive the solved 4000 W, got {}",
                 out.served_w
             );
-            assert!(
-                (out.duct_w - 1_000.0).abs() < 1e-9,
-                "{class}: duct zone must receive the 1000 W distribution loss, got {}",
-                out.duct_w
+            assert_eq!(
+                out.duct_w, 0.0,
+                "{class}: explicit DSE must discard losses outdoors with zero duct-zone DuctLoss"
             );
             assert!(out.has_delivery, "{class}: the solved load is deliverable");
         }
@@ -3318,10 +3684,9 @@ mod tests {
                 "{class}: saturated served delivery is rated * dse, got {}",
                 out.served_w
             );
-            assert!(
-                (out.duct_w - 2_000.0).abs() < 1e-9,
-                "{class}: saturated duct loss is rated * (1 - dse), got {}",
-                out.duct_w
+            assert_eq!(
+                out.duct_w, 0.0,
+                "{class}: Tier-1 explicit DSE discards saturation loss outdoors"
             );
         }
     }
@@ -3763,6 +4128,142 @@ mod tests {
             (duct_loss_w - CAP_W * (1.0 - DSE)).abs() < 1e-6,
             "duct_loss_w must be gross_capacity * (1 - dse) = {}, got {duct_loss_w}",
             CAP_W * (1.0 - DSE)
+        );
+    }
+
+    fn static_attic_duct_config() -> DuctConfig {
+        DuctConfig {
+            duct_zone_id: Some(2),
+            duct_zone_type: Some("attic_vented".to_string()),
+            duct_house_volume_m3: Some(340.0),
+            duct_supply_leakage_frac: Some(0.10),
+            duct_return_leakage_frac: Some(0.06),
+            duct_supply_area_m2: Some(9.29),
+            duct_return_area_m2: Some(4.65),
+            duct_supply_r_m2_k_w: Some(1.76),
+            duct_return_r_m2_k_w: Some(1.76),
+            ..DuctConfig::default()
+        }
+    }
+
+    /// Tier-3 static ASHRAE 152 fallback receives the furnace's configured
+    /// stage count and low-stage capacity instead of a hardcoded single speed.
+    #[test]
+    fn multi_stage_furnaces_pass_configured_stages_to_static_duct_split() {
+        let environment = env(18.0);
+        let ducts = static_attic_duct_config();
+
+        let single_gas = EquipmentConfig::from_typed(
+            "GF single".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                fan_power_w: Some(0.0),
+                zone_id: Some(1),
+                ducts: ducts.clone(),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut single_gas_eq = GasFurnace::new(single_gas.clone());
+        single_gas_eq.init(&single_gas, &environment).unwrap();
+
+        let staged_gas = EquipmentConfig::from_typed(
+            "GF staged".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                number_of_speeds: 2,
+                stage_heating_capacities_w: Some(vec![4_000.0, 10_000.0]),
+                fan_power_w: Some(0.0),
+                zone_id: Some(1),
+                ducts: ducts.clone(),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut staged_gas_eq = GasFurnace::new(staged_gas.clone());
+        staged_gas_eq.init(&staged_gas, &environment).unwrap();
+
+        let low_ladder_gas = EquipmentConfig::from_typed(
+            "GF low ladder".to_string(),
+            "Gas Furnace".to_string(),
+            GasFurnaceConfig {
+                capacity_w: 10_000.0,
+                number_of_speeds: 2,
+                stage_heating_capacities_w: Some(vec![2_000.0, 10_000.0]),
+                fan_power_w: Some(0.0),
+                zone_id: Some(1),
+                ducts: ducts.clone(),
+                ..GasFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut low_ladder_gas_eq = GasFurnace::new(low_ladder_gas.clone());
+        low_ladder_gas_eq
+            .init(&low_ladder_gas, &environment)
+            .unwrap();
+
+        assert!(
+            (single_gas_eq.hvac.effective_duct_dse() - staged_gas_eq.hvac.effective_duct_dse())
+                .abs()
+                > 1e-6,
+            "a multi-stage gas furnace must resolve a multi-speed DSE: single {} vs staged {}",
+            single_gas_eq.hvac.effective_duct_dse(),
+            staged_gas_eq.hvac.effective_duct_dse()
+        );
+        assert!(
+            (low_ladder_gas_eq.hvac.effective_duct_dse() - staged_gas_eq.hvac.effective_duct_dse())
+                .abs()
+                > 1e-6,
+            "the configured low-stage capacity must feed the multi-speed DSE: 2 kW {} vs 4 kW {}",
+            low_ladder_gas_eq.hvac.effective_duct_dse(),
+            staged_gas_eq.hvac.effective_duct_dse()
+        );
+
+        let single_electric = EquipmentConfig::from_typed(
+            "EF single".to_string(),
+            "Electric Furnace".to_string(),
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                fan_power_w: Some(0.0),
+                zone_id: Some(1),
+                ducts,
+                ..ElectricFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut single_electric_eq = ElectricFurnace::new(single_electric.clone());
+        single_electric_eq
+            .init(&single_electric, &environment)
+            .unwrap();
+
+        let multi_speed_ducts = static_attic_duct_config();
+        let multi_electric = EquipmentConfig::from_typed(
+            "EF multi".to_string(),
+            "Electric Furnace".to_string(),
+            ElectricFurnaceConfig {
+                capacity_w: 10_000.0,
+                number_of_speeds: 2,
+                fan_power_w: Some(0.0),
+                zone_id: Some(1),
+                ducts: multi_speed_ducts,
+                ..ElectricFurnaceConfig::default()
+            },
+        )
+        .unwrap();
+        let mut multi_electric_eq = ElectricFurnace::new(multi_electric.clone());
+        multi_electric_eq
+            .init(&multi_electric, &environment)
+            .unwrap();
+        assert!(
+            (single_electric_eq.hvac.effective_duct_dse()
+                - multi_electric_eq.hvac.effective_duct_dse())
+            .abs()
+                > 1e-6,
+            "a multi-speed electric furnace must resolve a multi-speed DSE: single {} vs multi {}",
+            single_electric_eq.hvac.effective_duct_dse(),
+            multi_electric_eq.hvac.effective_duct_dse()
         );
     }
 
@@ -5090,6 +5591,7 @@ mod tests {
             .expect("an explicit design airflow above own max is accepted");
         assert_eq!(gf.hvac.config.design_airflow_m3_s, explicit);
     }
+
     fn step_furnace(eq: &mut dyn Equipment, env: &EnvironmentState, secs: u64) {
         let mut ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
@@ -5220,6 +5722,928 @@ mod tests {
                     target.hvac_controller(),
                     before_controller,
                     "{kind}: {label}"
+                );
+            }
+        }
+    }
+
+    fn dynamic_ducted_furnace_config(class: &str, capacity_w: f64) -> EquipmentConfig {
+        let ducts = DuctConfig {
+            duct_zone_id: Some(2),
+            duct_zone_type: Some("vent_crawlspace_ins_floor_wall".to_string()),
+            duct_house_volume_m3: Some(500.0),
+            duct_supply_leakage_frac: Some(0.05),
+            duct_return_leakage_frac: Some(0.03),
+            duct_supply_ua_w_k: Some(20.0),
+            duct_return_ua_w_k: Some(10.0),
+            duct_supply_area_m2: Some(20.0),
+            duct_return_area_m2: Some(10.0),
+            duct_supply_r_m2_k_w: Some(1.0),
+            duct_return_r_m2_k_w: Some(1.0),
+            ..DuctConfig::default()
+        };
+        match class {
+            "Gas Furnace" => EquipmentConfig::from_typed(
+                "GF dynamic".to_string(),
+                "Gas Furnace".to_string(),
+                GasFurnaceConfig {
+                    design_airflow_m3_s: None,
+                    afue: 0.8,
+                    capacity_w,
+                    fan_power_w: Some(300.0),
+                    zone_id: Some(1),
+                    ducts,
+                    ..GasFurnaceConfig::default()
+                },
+            )
+            .unwrap(),
+            "Electric Furnace" => EquipmentConfig::from_typed(
+                "EF dynamic".to_string(),
+                "Electric Furnace".to_string(),
+                ElectricFurnaceConfig {
+                    design_airflow_m3_s: None,
+                    eir: 1.0,
+                    capacity_w,
+                    fan_power_w: Some(300.0),
+                    zone_id: Some(1),
+                    ducts,
+                    ..ElectricFurnaceConfig::default()
+                },
+            )
+            .unwrap(),
+            other => panic!("no dynamic furnace config for {other}"),
+        }
+    }
+
+    fn dynamic_env(zone_temp_c: f64) -> EnvironmentState {
+        let mut state = env(zone_temp_c);
+        state.weather.outdoor_temp_c = -5.0;
+        state.zones.push(ZoneState {
+            id: ZoneId(2),
+            temperature_c: 5.0,
+            humidity_ratio: 0.004,
+            volume_m3: 80.0,
+        });
+        state
+    }
+
+    fn balanced_duct_context() -> hares_physics::duct_model::DuctStepContext {
+        hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.02,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_forward_inverse_round_trip_closes_served_load() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+            let environment = dynamic_env(18.0);
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.set_duct_step_context(balanced_duct_context());
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&environment);
+            assert!(
+                eq.ideal_capacity_has_delivery(&environment, 20.0, 4_000.0),
+                "{class}"
+            );
+            assert!(
+                eq.preview_hvac_call(&environment),
+                "{class}: a deliverable dynamic call must remain visible to the interlock"
+            );
+            let empty = PortSlots::from_declarations(eq.ports());
+            let mut ports = empty.clone();
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let served =
+                ports.thermal[0].sensible_for_category(hares_types::ThermalCategory::HvacHeating);
+            let duct =
+                ports.thermal[1].sensible_for_category(hares_types::ThermalCategory::DuctLoss);
+            assert!(
+                (served - 4_000.0).abs() < 1e-4,
+                "{class}: served {served} must close 4000 W"
+            );
+            assert!(
+                duct != 0.0,
+                "{class}: physical duct-zone gain must be deposited"
+            );
+            let thermal = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+            assert!(
+                (thermal
+                    - (served
+                        + ports.thermal[0]
+                            .latent_for_category(hares_types::ThermalCategory::HvacHeating)))
+                .abs()
+                    < 1e-6
+            );
+            let duct_loss = eq.telemetry().get(tk::DUCT_LOSS_W).unwrap();
+            assert!(duct_loss > 0.0, "{class}: duct loss telemetry {duct_loss}");
+            let infiltration = eq.telemetry().get(tk::DUCT_INFILTRATION_W).unwrap();
+            assert!(
+                infiltration.is_finite(),
+                "{class}: infiltration telemetry finite"
+            );
+            hares_types::validate_port_core_thermal_consistency(
+                eq.descriptor(),
+                eq.core_output(),
+                &empty,
+                &ports,
+                None,
+            )
+            .unwrap();
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_saturates_at_the_reachable_delivery_peak() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let base = dynamic_ducted_furnace_config(class, 5_000.0);
+            let cfg = match class {
+                "Gas Furnace" => {
+                    let mut typed = base.typed::<GasFurnaceConfig>().unwrap();
+                    typed.fan_power_w = Some(0.0);
+                    typed.ducts.duct_supply_leakage_frac = Some(0.32);
+                    typed.ducts.duct_return_leakage_frac = Some(0.02);
+                    EquipmentConfig::from_typed(
+                        "peak-limited gas furnace".to_string(),
+                        class.to_string(),
+                        typed,
+                    )
+                    .unwrap()
+                }
+                "Electric Furnace" => {
+                    let mut typed = base.typed::<ElectricFurnaceConfig>().unwrap();
+                    typed.fan_power_w = Some(0.0);
+                    typed.ducts.duct_supply_leakage_frac = Some(0.32);
+                    typed.ducts.duct_return_leakage_frac = Some(0.02);
+                    EquipmentConfig::from_typed(
+                        "peak-limited electric furnace".to_string(),
+                        class.to_string(),
+                        typed,
+                    )
+                    .unwrap()
+                }
+                other => panic!("no peak-limited fixture for {other}"),
+            };
+            let mut environment = dynamic_env(20.0);
+            environment.weather.outdoor_temp_c = -25.0;
+            environment.zones[1].temperature_c = 5.0;
+            let context = hares_physics::duct_model::DuctStepContext {
+                raw_infiltration_m3_s: 0.05,
+                mechanical_supply_m3_s: 0.0,
+                mechanical_exhaust_m3_s: 0.0,
+                mechanical_direction:
+                    hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+            };
+            let stage = hares_physics::duct_model::DuctStage {
+                mass_flow_kg_s: 5_000.0
+                    * super::super::hvac_core::AIRFLOW_HEATING_M3_S_PER_W
+                    * super::super::duct_distribution::STANDARD_AIR_DENSITY_KG_M3,
+                supply_ua_w_k: 20.0,
+                return_ua_w_k: 10.0,
+                supply_leakage_frac: 0.32,
+                return_leakage_frac: 0.02,
+                interzone_mixing_kg_s: 0.0,
+            }
+            .prepare()
+            .unwrap();
+            let conditions = hares_physics::duct_model::DuctConditions {
+                zone_temp_c: 20.0,
+                zone_humidity_ratio: environment.zones[0].humidity_ratio,
+                duct_zone_temp_c: 5.0,
+                duct_zone_humidity_ratio: environment.zones[1].humidity_ratio,
+                outdoor_temp_c: -25.0,
+                outdoor_humidity_ratio: environment.weather.outdoor_humidity_ratio,
+                outdoor_air_density_kg_m3: hares_physics::air_properties::moist_air_density_kg_m3(
+                    environment.weather.pressure_pa(),
+                    -25.0,
+                    environment.weather.outdoor_humidity_ratio,
+                ),
+            };
+            let model = hares_physics::duct_model::LinearAirstreamModel {
+                full_on_sensible_w: 5_000.0,
+                full_on_latent_w: 0.0,
+            };
+            let unreachable = stage
+                .invert_ideal(&conditions, &context, &model, 1_000_000.0, &[])
+                .unwrap();
+            assert!(unreachable.solution.is_none());
+            let full = stage
+                .forward(
+                    &conditions,
+                    Some(&context),
+                    &hares_physics::duct_model::DuctOperation {
+                        part_load_ratio: 1.0,
+                        runtime_fraction: 1.0,
+                        airstream_sensible_w: 5_000.0,
+                        airstream_latent_w: 0.0,
+                        on_cycle_sensible_w: 5_000.0,
+                    },
+                )
+                .unwrap();
+            assert!(
+                unreachable.best_delivery_w > full.served_sensible_w + 1.0,
+                "{class}: the fixture must peak above full-runtime delivery"
+            );
+            let peak = stage
+                .invert_ideal(
+                    &conditions,
+                    &context,
+                    &model,
+                    unreachable.best_delivery_w,
+                    &[],
+                )
+                .unwrap()
+                .solution
+                .expect("the reachable peak must invert");
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.set_duct_step_context(context);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: unreachable.best_delivery_w + 1.0,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&environment);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let served =
+                ports.thermal[0].sensible_for_category(hares_types::ThermalCategory::HvacHeating);
+            assert!(
+                (served - peak.forward.served_sensible_w).abs() < 1e-4,
+                "{class}: served {served} W must saturate at the reachable peak {} W, not full-runtime {} W (PLR {})",
+                peak.forward.served_sensible_w,
+                full.served_sensible_w,
+                eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_steady_steps_allocate_nothing() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+            let environment = dynamic_env(18.0);
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.set_duct_step_context(balanced_duct_context());
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            for _ in 0..2 {
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: 4_000.0,
+                    degraded: false,
+                })
+                .unwrap();
+                eq.update_control(&environment);
+                eq.step(&environment, Duration::from_secs(60), &mut ports)
+                    .unwrap();
+                ports.zero();
+            }
+
+            let before = hares_types::alloc_count::thread_allocations()
+                .expect("this crate's test build installs the counting allocator");
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&environment);
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let after = hares_types::alloc_count::thread_allocations()
+                .expect("this crate's test build installs the counting allocator");
+            assert_eq!(after - before, 0, "{class}: steady dynamic step");
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_unknown_direction_fallback_closes_served_load() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+            let environment = dynamic_env(18.0);
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+                raw_infiltration_m3_s: 0.03,
+                mechanical_supply_m3_s: 0.0,
+                mechanical_exhaust_m3_s: 0.0,
+                mechanical_direction:
+                    hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
+            });
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
+            eq.update_control(&environment);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+
+            let served =
+                ports.thermal[0].sensible_for_category(hares_types::ThermalCategory::HvacHeating);
+            assert!(
+                (served - 4_000.0).abs() < 1e-6,
+                "{class}: static fallback served {served} W instead of the requested 4000 W"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_declares_humidity_ports_and_non_dynamic_does_not() {
+        let dynamic_cfg = dynamic_ducted_furnace_config("Gas Furnace", 10_000.0);
+        let env = dynamic_env(18.0);
+        let eq = EquipmentRegistry::new()
+            .create("Gas Furnace", dynamic_cfg.clone())
+            .unwrap();
+        // create() does not run init; initialise to rebuild the declared ports.
+        let mut eq = eq;
+        eq.init(&dynamic_cfg, &env).unwrap();
+        assert!(
+            eq.ports()
+                .iter()
+                .any(|p| p.port_type == hares_types::PortType::Humidity),
+            "dynamic ducted heating declares humidity ports"
+        );
+
+        let static_cfg = ducted_furnace_config("Gas Furnace", 10_000.0, 0.8, None, Some(3));
+        let mut static_eq = EquipmentRegistry::new()
+            .create("Gas Furnace", static_cfg.clone())
+            .unwrap();
+        static_eq.init(&static_cfg, &env).unwrap();
+        assert!(
+            !static_eq
+                .ports()
+                .iter()
+                .any(|p| p.port_type == hares_types::PortType::Humidity),
+            "non-dynamic heating declares no humidity ports"
+        );
+    }
+    #[test]
+    fn dynamic_furnace_fails_closed_without_context_and_on_invalid_leakage() {
+        let cfg = dynamic_ducted_furnace_config("Gas Furnace", 10_000.0);
+        let environment = dynamic_env(18.0);
+        let mut eq = EquipmentRegistry::new()
+            .create("Gas Furnace", cfg.clone())
+            .unwrap();
+        eq.init(&cfg, &environment).unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 4_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        let err = eq
+            .step(
+                &environment,
+                Duration::from_secs(60),
+                &mut PortSlots::from_declarations(eq.ports()),
+            )
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("DuctStepContext"),
+            "missing context must fail closed, got {err}"
+        );
+
+        let bad = {
+            let duct = dynamic_ducted_furnace_config("Gas Furnace", 10_000.0);
+            let mut typed = duct.typed::<GasFurnaceConfig>().unwrap();
+            typed.ducts.duct_supply_leakage_frac = Some(0.99);
+            typed.ducts.duct_supply_ua_w_k = Some(1_000.0);
+            EquipmentConfig::from_typed("bad gas".to_string(), "Gas Furnace".to_string(), typed)
+                .unwrap()
+        };
+        let mut bad_eq = EquipmentRegistry::new()
+            .create("Gas Furnace", bad.clone())
+            .unwrap();
+        let err = bad_eq
+            .init(&bad, &environment)
+            .expect_err("f_s >= B_s must fail closed at init");
+        assert!(err.to_string().contains("k = B_s - f_s"), "got {err}");
+    }
+
+    #[test]
+    fn dynamic_net_inverted_electric_furnace_holds_off_without_nominal_draw() {
+        let base = dynamic_ducted_furnace_config("Electric Furnace", 1_000.0);
+        let mut typed = base.typed::<ElectricFurnaceConfig>().unwrap();
+        typed.fan_power_w = Some(0.0);
+        typed.ducts.duct_supply_ua_w_k = Some(100.0);
+        typed.ducts.duct_return_ua_w_k = Some(10.0);
+        let cfg = EquipmentConfig::from_typed(
+            "net-inverted electric furnace".to_string(),
+            "Electric Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut environment = dynamic_env(18.0);
+        environment.weather.outdoor_temp_c = -10.0;
+        environment.zones[1].temperature_c = 0.0;
+        let mut eq = ElectricFurnace::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.set_duct_step_context(balanced_duct_context());
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 1_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&environment), OperatingMode::Heating);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+        assert_eq!(
+            eq.core_output()
+                .flows
+                .electric_w
+                .map(|power| power.net_consumption_w()),
+            Some(0.0)
+        );
+        assert_eq!(eq.run_time_s, 0.0, "a held-off step accumulates no runtime");
+        assert_eq!(
+            eq.nominal_electric_draw_w(),
+            None,
+            "a zero-draw held-off step must not retain a nominal electrical response base"
+        );
+    }
+
+    #[test]
+    fn dynamic_net_inverted_gas_furnace_accumulates_no_runtime() {
+        let base = dynamic_ducted_furnace_config("Gas Furnace", 1_000.0);
+        let mut typed = base.typed::<GasFurnaceConfig>().unwrap();
+        typed.fan_power_w = Some(0.0);
+        typed.ducts.duct_supply_ua_w_k = Some(100.0);
+        typed.ducts.duct_return_ua_w_k = Some(10.0);
+        let cfg = EquipmentConfig::from_typed(
+            "net-inverted gas furnace".to_string(),
+            "Gas Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut environment = dynamic_env(18.0);
+        environment.weather.outdoor_temp_c = -10.0;
+        environment.zones[1].temperature_c = 0.0;
+        let mut eq = GasFurnace::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.set_duct_step_context(balanced_duct_context());
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 1_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&environment), OperatingMode::Heating);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+        assert_eq!(eq.run_time_s, 0.0);
+        assert_eq!(
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::Off)
+        );
+    }
+
+    #[test]
+    fn dynamic_net_inverted_furnace_preview_reports_no_delivery() {
+        let base = dynamic_ducted_furnace_config("Electric Furnace", 1_000.0);
+        let mut typed = base.typed::<ElectricFurnaceConfig>().unwrap();
+        typed.fan_power_w = Some(0.0);
+        typed.ducts.duct_supply_ua_w_k = Some(100.0);
+        typed.ducts.duct_return_ua_w_k = Some(10.0);
+        let cfg = EquipmentConfig::from_typed(
+            "net-inverted furnace preview".to_string(),
+            "Electric Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut environment = dynamic_env(18.0);
+        environment.weather.outdoor_temp_c = -10.0;
+        environment.zones[1].temperature_c = 0.0;
+        let mut eq = ElectricFurnace::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.set_duct_step_context(balanced_duct_context());
+        eq.prepare_control(&environment);
+
+        assert!(
+            !eq.preview_hvac_call(&environment),
+            "the preview must use the same net-delivery hold-off as the committed step"
+        );
+        assert_eq!(eq.update_control(&environment), OperatingMode::Heating);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+    }
+
+    #[test]
+    fn dynamic_furnace_voltage_response_delivery_matches_commit() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            for supply_ua_w_k in [20.0, 40.0, 60.0, 80.0] {
+                for voltage_pu in [0.3, 0.5, 0.7] {
+                    let base = dynamic_ducted_furnace_config(class, 1_000.0);
+                    let cfg = match class {
+                        "Gas Furnace" => {
+                            let mut typed = base.typed::<GasFurnaceConfig>().unwrap();
+                            typed.fan_power_w = Some(300.0);
+                            typed.ducts.duct_supply_ua_w_k = Some(supply_ua_w_k);
+                            typed.ducts.duct_return_ua_w_k = Some(10.0);
+                            EquipmentConfig::from_typed(
+                                "dynamic sag gas furnace".to_string(),
+                                class.to_string(),
+                                typed,
+                            )
+                            .unwrap()
+                        }
+                        "Electric Furnace" => {
+                            let mut typed = base.typed::<ElectricFurnaceConfig>().unwrap();
+                            typed.fan_power_w = Some(0.0);
+                            typed.ducts.duct_supply_ua_w_k = Some(supply_ua_w_k);
+                            typed.ducts.duct_return_ua_w_k = Some(10.0);
+                            EquipmentConfig::from_typed(
+                                "dynamic sag electric furnace".to_string(),
+                                class.to_string(),
+                                typed,
+                            )
+                            .unwrap()
+                        }
+                        other => panic!("no sag fixture for {other}"),
+                    };
+                    let mut environment = dynamic_env(18.0);
+                    environment.weather.outdoor_temp_c = -10.0;
+                    environment.zones[1].temperature_c = 0.0;
+                    environment.grid.voltage_pu = voltage_pu;
+                    let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+                    eq.init(&cfg, &environment).unwrap();
+                    eq.set_duct_step_context(balanced_duct_context());
+                    eq.prepare_control(&environment);
+                    eq.apply_control(&ControlSignal::IdealCapacity {
+                        capacity_w: 500.0,
+                        degraded: false,
+                    })
+                    .unwrap();
+                    let previewed = eq.preview_hvac_call(&environment);
+                    eq.update_control(&environment);
+                    let predicted = eq.ideal_capacity_has_delivery(&environment, 20.0, 500.0);
+                    let mut ports = PortSlots::from_declarations(eq.ports());
+                    eq.step(&environment, Duration::from_secs(60), &mut ports)
+                        .unwrap();
+                    let served = eq.core_output().flows.thermal_output_w.unwrap();
+                    assert_eq!(
+                        predicted,
+                        served > 1.0,
+                        "{class}, UA={supply_ua_w_k}, voltage={voltage_pu}: predicate={predicted}, served={served}"
+                    );
+                    assert_eq!(
+                        previewed,
+                        served > 0.0,
+                        "{class}, UA={supply_ua_w_k}, voltage={voltage_pu}: preview={previewed}, served={served}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_partial_bus_scales_duct_runtime_with_coil_and_fan() {
+        const AVAILABILITY: f64 = 0.25;
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+            let run = |availability: f64| {
+                let mut env = dynamic_env(18.0);
+                if availability < 1.0 {
+                    env.grid.voltage_pu = 0.0;
+                    env.grid.island_bus_voltage_pu = Some(1.0);
+                    env.grid.main_energized_fraction = availability;
+                }
+                let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &env).unwrap();
+                eq.set_duct_step_context(balanced_duct_context());
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: 4_000.0,
+                    degraded: false,
+                })
+                .unwrap();
+                eq.update_control(&env);
+                let mut ports = PortSlots::from_declarations(eq.ports());
+                eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+                let served = ports.thermal[0]
+                    .sensible_for_category(hares_types::ThermalCategory::HvacHeating);
+                let duct =
+                    ports.thermal[1].sensible_for_category(hares_types::ThermalCategory::DuctLoss);
+                let infiltration = eq.telemetry().get(tk::DUCT_INFILTRATION_W).unwrap();
+                let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap();
+                (env, eq, served, duct, infiltration, plr)
+            };
+            let full = run(1.0);
+            let partial = run(AVAILABILITY);
+            assert_eq!(full.5, partial.5, "{class}: availability changed PLR");
+            assert!(full.4.abs() > 1.0, "{class}: no duct infiltration");
+
+            let stage = hares_physics::duct_model::DuctStage {
+                mass_flow_kg_s: super::super::hvac_core::AIRFLOW_HEATING_M3_S_PER_W
+                    * 10_000.0
+                    * super::super::duct_distribution::STANDARD_AIR_DENSITY_KG_M3,
+                supply_ua_w_k: 20.0,
+                return_ua_w_k: 10.0,
+                supply_leakage_frac: 0.05,
+                return_leakage_frac: 0.03,
+                interzone_mixing_kg_s: 0.0,
+            }
+            .prepare()
+            .unwrap();
+            let served_zone = &partial.0.zones[0];
+            let duct_zone = &partial.0.zones[1];
+            let conditions = hares_physics::duct_model::DuctConditions {
+                zone_temp_c: served_zone.temperature_c,
+                zone_humidity_ratio: served_zone.humidity_ratio,
+                duct_zone_temp_c: duct_zone.temperature_c,
+                duct_zone_humidity_ratio: duct_zone.humidity_ratio,
+                outdoor_temp_c: partial.0.weather.outdoor_temp_c,
+                outdoor_humidity_ratio: partial.0.weather.outdoor_humidity_ratio,
+                outdoor_air_density_kg_m3: hares_physics::air_properties::moist_air_density_kg_m3(
+                    partial.0.weather.pressure_pa(),
+                    partial.0.weather.outdoor_temp_c,
+                    partial.0.weather.outdoor_humidity_ratio,
+                ),
+            };
+            let context = balanced_duct_context();
+            let expected = stage
+                .forward(
+                    &conditions,
+                    Some(&context),
+                    &hares_physics::duct_model::DuctOperation {
+                        part_load_ratio: partial.5,
+                        runtime_fraction: full.5 * AVAILABILITY,
+                        airstream_sensible_w: 10_300.0 * partial.5 * AVAILABILITY,
+                        airstream_latent_w: 0.0,
+                        on_cycle_sensible_w: 10_300.0,
+                    },
+                )
+                .unwrap();
+            assert!(
+                (partial.2 - expected.served_sensible_w).abs() < 1e-6,
+                "{class}: partial served heat {} must match {}",
+                partial.2,
+                expected.served_sensible_w
+            );
+            assert!(
+                (partial.3 - expected.duct_zone_sensible_w).abs() < 1e-6,
+                "{class}: partial duct-zone heat {} must match {}",
+                partial.3,
+                expected.duct_zone_sensible_w
+            );
+            assert!(
+                (partial.4 - expected.infiltration_sensible_w).abs() < 1e-6,
+                "{class}: partial infiltration {} must match {}",
+                partial.4,
+                expected.infiltration_sensible_w
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_partial_bus_request_delivery_matches_commit() {
+        let base = dynamic_ducted_furnace_config("Electric Furnace", 1_000.0);
+        let mut typed = base.typed::<ElectricFurnaceConfig>().unwrap();
+        typed.fan_power_w = Some(0.0);
+        typed.ducts.duct_supply_ua_w_k = Some(60.0);
+        typed.ducts.duct_return_ua_w_k = Some(10.0);
+        let cfg = EquipmentConfig::from_typed(
+            "dynamic partial-bus electric furnace".to_string(),
+            "Electric Furnace".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut environment = dynamic_env(18.0);
+        environment.weather.outdoor_temp_c = -10.0;
+        environment.zones[1].temperature_c = 0.0;
+        environment.grid.voltage_pu = 0.0;
+        environment.grid.island_bus_voltage_pu = Some(1.0);
+        environment.grid.main_energized_fraction = 0.5;
+        for direction in [
+            hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+            hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
+        ] {
+            let mut eq = ElectricFurnace::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            eq.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+                mechanical_direction: direction,
+                ..balanced_duct_context()
+            });
+            eq.prepare_control(&environment);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 500.0,
+                degraded: false,
+            })
+            .unwrap();
+            let availability =
+                hares_types::BusAvailability::of(&environment.grid, eq.electrical_bus_id());
+            let projected =
+                super::super::duct_distribution::simple_heating_dynamic_request_delivery(
+                    &eq.hvac,
+                    &environment,
+                    eq.rated_capacity_w + eq.fan_power_w,
+                    eq.served_full_on_sensible_w(&environment),
+                    500.0,
+                    availability.fraction(),
+                )
+                .unwrap()
+                .unwrap();
+
+            eq.update_control(&environment);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            let served = eq.core_output().flows.thermal_output_w.unwrap();
+            assert!(
+                (projected - served).abs() < 1e-6,
+                "{direction:?}: projected delivery {projected} W must match committed delivery {served} W"
+            );
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_zero_ideal_request_previews_no_delivery() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+            let environment = dynamic_env(18.0);
+            let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            eq.init(&cfg, &environment).unwrap();
+            eq.set_duct_step_context(balanced_duct_context());
+            eq.prepare_control(&environment);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 0.0,
+                degraded: false,
+            })
+            .unwrap();
+
+            assert!(
+                !eq.preview_hvac_call(&environment),
+                "{class}: an arrived zero request must not preview a heating call"
+            );
+            eq.update_control(&environment);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&environment, Duration::from_secs(60), &mut ports)
+                .unwrap();
+            assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_checkpoint_restore_requires_fresh_context_and_matches_continuous_step() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+            let environment = dynamic_env(18.0);
+            let mut continuous = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            continuous.init(&cfg, &environment).unwrap();
+            continuous.set_duct_step_context(balanced_duct_context());
+            let mut continuous_ports = PortSlots::from_declarations(continuous.ports());
+            for _ in 0..2 {
+                continuous
+                    .apply_control(&ControlSignal::IdealCapacity {
+                        capacity_w: 4_000.0,
+                        degraded: false,
+                    })
+                    .unwrap();
+                continuous.update_control(&environment);
+                continuous
+                    .step(&environment, Duration::from_secs(60), &mut continuous_ports)
+                    .unwrap();
+                continuous_ports.zero();
+            }
+            let checkpoint = continuous.save_state().unwrap();
+
+            let mut restored = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+            restored.init(&cfg, &environment).unwrap();
+            // A stale pre-restore context must be cleared by load_state.
+            restored.set_duct_step_context(balanced_duct_context());
+            restored.load_state(&checkpoint).unwrap();
+            let err = restored
+                .step(
+                    &environment,
+                    Duration::from_secs(60),
+                    &mut PortSlots::from_declarations(restored.ports()),
+                )
+                .expect_err("a restored dynamic furnace must require fresh duct airflow");
+            assert!(
+                err.to_string().contains("DuctStepContext"),
+                "{class}: restore must clear the replaced run's duct context, got {err}"
+            );
+
+            restored.set_duct_step_context(balanced_duct_context());
+            let mut restored_ports = PortSlots::from_declarations(restored.ports());
+            for (eq, ports) in [
+                (&mut continuous, &mut continuous_ports),
+                (&mut restored, &mut restored_ports),
+            ] {
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: 4_000.0,
+                    degraded: false,
+                })
+                .unwrap();
+                eq.update_control(&environment);
+                eq.step(&environment, Duration::from_secs(60), ports)
+                    .unwrap();
+            }
+
+            for key in [
+                tk::THERMAL_OUTPUT_W,
+                tk::ELECTRIC_KW,
+                tk::FUEL_INPUT_W,
+                tk::DUCT_LOSS_W,
+                tk::DUCT_INFILTRATION_W,
+                tk::PART_LOAD_RATIO,
+            ] {
+                assert_eq!(
+                    continuous.telemetry().get(key).map(f64::to_bits),
+                    restored.telemetry().get(key).map(f64::to_bits),
+                    "{class}: {key} must resume bitwise on the first post-restore step"
+                );
+            }
+            for (category, zone) in [
+                (hares_types::ThermalCategory::HvacHeating, ZoneId(1)),
+                (hares_types::ThermalCategory::DuctLoss, ZoneId(2)),
+            ] {
+                let value = |ports: &PortSlots| {
+                    ports
+                        .thermal
+                        .iter()
+                        .find(|accumulator| accumulator.zone == zone)
+                        .map(|accumulator| accumulator.sensible_for_category(category).to_bits())
+                };
+                assert_eq!(
+                    value(&continuous_ports),
+                    value(&restored_ports),
+                    "{class}: {category:?} zone {zone:?} must match continuous"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn dynamic_furnace_ideal_request_does_not_override_forced_off() {
+        for class in ["Gas Furnace", "Electric Furnace"] {
+            for (label, signal) in [
+                (
+                    "mode override",
+                    ControlSignal::ModeOverride {
+                        mode: OperatingMode::Off,
+                    },
+                ),
+                (
+                    "grid emergency",
+                    ControlSignal::DemandResponse {
+                        level: DRLevel::GridEmergency,
+                        duration_s: Some(60.0),
+                    },
+                ),
+            ] {
+                let cfg = dynamic_ducted_furnace_config(class, 10_000.0);
+                let environment = dynamic_env(18.0);
+                let mut eq = EquipmentRegistry::new().create(class, cfg.clone()).unwrap();
+                eq.init(&cfg, &environment).unwrap();
+                eq.set_duct_step_context(balanced_duct_context());
+                eq.prepare_control(&environment);
+                eq.apply_control(&signal).unwrap();
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: 4_000.0,
+                    degraded: false,
+                })
+                .unwrap();
+
+                assert_eq!(eq.update_control(&environment), OperatingMode::Off);
+                let mut ports = PortSlots::from_declarations(eq.ports());
+                eq.step(&environment, Duration::from_secs(60), &mut ports)
+                    .unwrap();
+                assert_eq!(
+                    eq.core_output().flows.thermal_output_w,
+                    Some(0.0),
+                    "{class}: {label} must keep the furnace off despite a later ideal request"
+                );
+                assert_eq!(
+                    eq.core_output()
+                        .flows
+                        .electric_w
+                        .map(|power| power.net_consumption_w()),
+                    Some(0.0),
+                    "{class}: {label} must not consume blower or element power"
+                );
+                assert_eq!(
+                    eq.core_output()
+                        .flows
+                        .fuel_w
+                        .map_or(0.0, |power| power.consumption_w),
+                    0.0,
+                    "{class}: {label} must not consume fuel"
                 );
             }
         }

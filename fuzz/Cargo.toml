@@ -3,6 +3,7 @@
 # `cargo check`/`cargo test` must never build libFuzzer or the nightly-only
 # sanitizer runtime. `make fuzz-quick` and the fuzz CI jobs drive it here, and
 # `fuzz/Cargo.lock` is committed so those runs build a locked dependency set.
+
 [package]
 name = "hares-fuzz"
 version = "0.0.0"

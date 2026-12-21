@@ -70,7 +70,8 @@ impl FanKind {
     /// The `ventilation_type` string the equipment parses.
     pub(super) fn ventilation_type(self) -> &'static str {
         match self {
-            Self::ExhaustOnly | Self::SupplyOnly | Self::WholeHouseFan => "exhaust_fan",
+            Self::ExhaustOnly | Self::WholeHouseFan => "exhaust_fan",
+            Self::SupplyOnly => "supply only",
             Self::Balanced => "balanced",
             Self::Hrv | Self::Unrecognized => "hrv",
             Self::Erv => "erv",
@@ -802,8 +803,8 @@ mod tests {
     fn coreless_fan_types_preserve_none_effectiveness() {
         for (fan_type, expected_type) in [
             ("exhaust only", "exhaust_fan"),
-            ("supply only", "exhaust_fan"),
-            ("central fan integrated supply", "exhaust_fan"),
+            ("supply only", "supply only"),
+            ("central fan integrated supply", "supply only"),
             ("whole house fan", "exhaust_fan"),
         ] {
             let (resolved, warnings) = resolve(&format!(

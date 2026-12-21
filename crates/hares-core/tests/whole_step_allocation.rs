@@ -105,6 +105,9 @@ mod common;
 #[path = "../../../tests/support/hvac_assembled.rs"]
 mod hvac_assembled;
 
+#[path = "../../../tests/support/ducted_hpxml.rs"]
+mod ducted_hpxml;
+
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
@@ -1355,6 +1358,182 @@ fn the_overlapping_companion_interlock_step_allocates_nothing_in_steady_state() 
         0,
         "the overlapping companion interlock step allocated {} times: the pair \
          map is roster-frozen and forwarding must not allocate",
+        after - before,
+    );
+}
+
+/// The synthetic HPXML dynamic-duct steady-state allocation witness: both
+/// duct geometries through a cold-snap heating window and a summer cooling
+/// window allocate nothing after the warm-in while duct delivery is active.
+#[test]
+fn the_hpxml_dynamic_duct_step_allocates_nothing_in_steady_state() {
+    for geometry in ducted_hpxml::DuctGeometry::all() {
+        for (season, plant, outdoor_c, end_use) in [
+            (
+                "winter",
+                ducted_hpxml::cold_snap_heat_pump_plant(),
+                -30.0,
+                EndUse::HVAC_HEATING,
+            ),
+            (
+                "summer",
+                ducted_hpxml::multi_stage_cooling_plant(),
+                40.0,
+                EndUse::HVAC_COOLING,
+            ),
+        ] {
+            let hpxml = ducted_hpxml::synthetic_hpxml(&geometry, plant);
+            let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, outdoor_c);
+            let mut step_result = StepResult::default();
+            step_n(&mut dwelling, &mut step_result, 8, "dynamic duct warm-in");
+            let before = thread_allocations().expect("the counting allocator is installed");
+            let mut active_steps = 0usize;
+            let mut dynamic_steps = 0usize;
+            for step in 0..32 {
+                dwelling.step_into(&mut step_result).unwrap_or_else(|err| {
+                    panic!(
+                        "{} {season} dynamic duct asserted step {step} must succeed: {err:?}",
+                        geometry.name
+                    )
+                });
+                let delivered = if end_use == EndUse::HVAC_HEATING {
+                    step_result.hvac_heating_w
+                } else {
+                    step_result.hvac_cooling_w
+                };
+                if delivered.abs() > 1e-6 {
+                    active_steps += 1;
+                }
+                let infiltration =
+                    hvac_assembled::hvac_telemetry(&dwelling, &end_use, tk::DUCT_INFILTRATION_W)
+                        .unwrap_or(0.0);
+                if infiltration.abs() > 1e-9 {
+                    dynamic_steps += 1;
+                }
+            }
+            let after = thread_allocations().expect("the counting allocator is installed");
+            assert!(
+                active_steps > 0,
+                "{} {season}: the asserted window must run the dynamic ducted unit",
+                geometry.name
+            );
+            assert!(
+                dynamic_steps > 0,
+                "{} {season}: the asserted window must execute the dynamic duct model",
+                geometry.name
+            );
+            assert_eq!(
+                after - before,
+                0,
+                "{} {season}: the dynamic duct HPXML step allocated {} times over 32 \
+                 steady-state steps; dynamic duct preparation, evaluation, and \
+                 telemetry must stay allocation-free",
+                geometry.name,
+                after - before,
+            );
+        }
+    }
+}
+
+/// The dynamic-ducted furnace and whole-building ventilation preview share
+/// the same steady-state allocation contract: once warm, a step that runs
+/// the furnace through the dynamic duct model while the ventilation preview
+/// feeds the duct airflow context allocates nothing.
+#[test]
+fn the_dynamic_furnace_and_ventilation_preview_step_allocates_nothing_in_steady_state() {
+    const FURNACE_PLANT: &str = r#"<HVACPlant>
+      <PrimarySystems>
+        <PrimaryHeatingSystem idref="HeatingSystem1"/>
+      </PrimarySystems>
+      <HeatingSystem>
+        <SystemIdentifier id="HeatingSystem1"/>
+        <DistributionSystem idref="HVACDistribution1"/>
+        <HeatingSystemType><Furnace/></HeatingSystemType>
+        <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+        <HeatingCapacity>36000.0</HeatingCapacity>
+        <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.80</Value></AnnualHeatingEfficiency>
+      </HeatingSystem>
+    </HVACPlant>"#;
+    let geometry = ducted_hpxml::DuctGeometry::first();
+    let hvac = ducted_hpxml::hvac_body(
+        FURNACE_PLANT,
+        &geometry.hvac_distribution_xml(Some(0.10), Some(0.05)),
+    );
+    let hpxml = geometry.building_hpxml(&hvac).replace(
+        "</Systems>",
+        "<MechanicalVentilation><VentilationFans><VentilationFan>\
+             <SystemIdentifier id=\"VentilationFan1\"/>\
+             <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>\
+             <FanType>exhaust only</FanType><RatedFlowRate>50</RatedFlowRate>\
+             <FanPower>40</FanPower>\
+             </VentilationFan></VentilationFans></MechanicalVentilation></Systems>",
+    );
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, -5.0);
+    let mut step_result = StepResult::default();
+    step_n(
+        &mut dwelling,
+        &mut step_result,
+        8,
+        "dynamic furnace warm-in",
+    );
+    let equipment_names: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    assert!(
+        equipment_names.iter().any(|name| name == "Gas Furnace"),
+        "the synthetic dwelling must carry the furnace: {equipment_names:?}"
+    );
+    assert!(
+        equipment_names
+            .iter()
+            .any(|name| name.contains("Ventilation")),
+        "the synthetic dwelling must carry the ventilation fan: {equipment_names:?}"
+    );
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let mut active_furnace_steps = 0usize;
+    let mut dynamic_duct_steps = 0usize;
+    let mut preview_steps = 0usize;
+    for step in 0..32 {
+        dwelling.step_into(&mut step_result).unwrap_or_else(|err| {
+            panic!("dynamic furnace/ventilation asserted step {step} must succeed: {err:?}")
+        });
+        if step_result.hvac_heating_w.abs() > 1e-6 {
+            active_furnace_steps += 1;
+        }
+        let infiltration = hvac_assembled::hvac_telemetry(
+            &dwelling,
+            &EndUse::HVAC_HEATING,
+            tk::DUCT_INFILTRATION_W,
+        )
+        .unwrap_or(0.0);
+        if infiltration.abs() > 1e-9 {
+            dynamic_duct_steps += 1;
+        }
+        let ventilation_flow = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().end_use == EndUse::VENTILATION)
+            .and_then(|eq| eq.telemetry().get(tk::FAN_POWER_W))
+            .unwrap_or(0.0);
+        if ventilation_flow.abs() > 1e-9 {
+            preview_steps += 1;
+        }
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert!(active_furnace_steps > 0, "the window must run the furnace");
+    assert!(
+        dynamic_duct_steps > 0,
+        "the window must run the dynamic duct model"
+    );
+    assert!(preview_steps > 0, "the window must run the ventilation fan");
+    assert_eq!(
+        after - before,
+        0,
+        "the dynamic furnace and ventilation preview step allocated {} times over 32 \
+         steady-state steps",
         after - before,
     );
 }

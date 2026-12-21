@@ -2,9 +2,10 @@
 //!
 //! The thermal solver solves for the post-DSE served-zone sensible demand, the
 //! ducted equipment inverts that demand back to pre-DSE capacity, and the
-//! served zone receives exactly the solved demand while the unconditioned duct
-//! zone carries the distribution loss. These tests drive the real `Dwelling`
-//! step pipeline (the thermal solver, the sequential HVAC allocation leg, the
+//! served zone receives exactly the solved demand. Dynamic and modeled-static
+//! tiers route their physical duct share to the unconditioned duct zone, while
+//! an explicit DSE override discards that share outdoors. These tests drive
+//! the real `Dwelling` step pipeline (the thermal solver, the sequential HVAC allocation leg, the
 //! equipment control and delivery, and the port read-back) rather than a
 //! self-assembled graph of collaborators.
 //!
@@ -26,8 +27,13 @@ use hares_equipment::{
 use hares_types::telemetry_keys as tk;
 use hares_types::{EndUse, OperatingMode, ZoneId};
 
-#[path = "../../../tests/support/denver_offset.rs"]
-mod denver_offset;
+#[path = "../../../tests/support/hvac_assembled.rs"]
+mod hvac_assembled;
+
+#[path = "../../../tests/support/ducted_hpxml.rs"]
+mod ducted_hpxml;
+
+use ducted_hpxml::DuctGeometry;
 
 /// The served zone the sample home conditions.
 const SERVED_ZONE: ZoneId = ZoneId(1);
@@ -54,7 +60,7 @@ fn ducted_host() -> Dwelling {
         &root.join("tests/fixtures/hpxml/ochre_samples/base.xml"),
         &root.join("data/examples/BEopt_example_schedule.csv"),
         &root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
-        denver_offset::denver_offset()
+        hvac_assembled::fixture_start::denver_offset::denver_offset()
             .with_ymd_and_hms(2023, 1, 15, 10, 0, 0)
             .single()
             .expect("the sample start time parses"),
@@ -71,8 +77,8 @@ fn ducted_host() -> Dwelling {
 }
 
 /// A ducted electric furnace serving `fraction` of the heating axis with the
-/// given heating DSE and rated capacity, its `(1 - dse)` loss routed to the
-/// unconditioned duct zone.
+/// given explicit heating DSE and rated capacity. The `(1 - dse)` share is
+/// discarded outdoors rather than deposited into the modeled duct zone.
 fn add_ducted_furnace(
     dwelling: &mut Dwelling,
     name: &str,
@@ -114,6 +120,101 @@ fn add_ducted_furnace(
     dwelling
         .add_equipment(equipment)
         .expect("the ducted electric furnace joins the roster");
+}
+
+/// A ducted electric furnace carrying complete dynamic duct geometry, so
+/// init resolves Tier 2 and the live duplex model routes physical DuctLoss.
+fn add_dynamic_ducted_furnace(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
+            zone_id: Some(SERVED_ZONE.0),
+            capacity_w,
+            eir: 1.0,
+            fraction_load_served: Some(1.0),
+            fan_power_w: Some(300.0),
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(HEATING_SETPOINT_C),
+                cooling_setpoint_c: Some(35.0),
+                ..Default::default()
+            },
+            ducts: DuctConfig {
+                duct_zone_id: Some(DUCT_ZONE.0),
+                duct_zone_type: Some("attic_vented".to_string()),
+                duct_house_volume_m3: Some(500.0),
+                duct_supply_leakage_frac: Some(0.05),
+                duct_return_leakage_frac: Some(0.03),
+                duct_supply_ua_w_k: Some(30.0),
+                duct_return_ua_w_k: Some(12.0),
+                duct_supply_area_m2: Some(20.0),
+                duct_return_area_m2: Some(10.0),
+                duct_supply_r_m2_k_w: Some(1.0),
+                duct_return_r_m2_k_w: Some(1.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the dynamic ducted electric furnace config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Furnace", config.clone())
+        .expect("the dynamic ducted electric furnace creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the dynamic ducted electric furnace initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the dynamic ducted electric furnace joins the roster");
+}
+
+/// A ducted electric furnace with static ASHRAE 152 geometry but no summed UA,
+/// so init resolves Tier 3 `AlreadyModeled` and routes the physical duct share
+/// into the modeled duct zone.
+fn add_already_modeled_ducted_furnace(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
+            zone_id: Some(SERVED_ZONE.0),
+            capacity_w,
+            eir: 1.0,
+            fraction_load_served: Some(1.0),
+            fan_power_w: Some(0.0),
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(HEATING_SETPOINT_C),
+                cooling_setpoint_c: Some(35.0),
+                ..Default::default()
+            },
+            ducts: DuctConfig {
+                duct_zone_id: Some(DUCT_ZONE.0),
+                duct_zone_type: Some("attic_vented".to_string()),
+                duct_house_volume_m3: Some(340.0),
+                duct_supply_leakage_frac: Some(0.10),
+                duct_return_leakage_frac: Some(0.06),
+                duct_supply_area_m2: Some(9.29),
+                duct_return_area_m2: Some(4.65),
+                duct_supply_r_m2_k_w: Some(1.76),
+                duct_return_r_m2_k_w: Some(1.76),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the already-modeled ducted electric furnace config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Furnace", config.clone())
+        .expect("the already-modeled ducted electric furnace creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the already-modeled ducted electric furnace initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the already-modeled ducted electric furnace joins the roster");
 }
 
 /// A ducted air-source heat pump with `backup_w` of electric-resistance backup,
@@ -161,6 +262,62 @@ fn add_ducted_ashp(dwelling: &mut Dwelling, name: &str, dse: f64, hp_w: f64, bac
     dwelling
         .add_equipment(equipment)
         .expect("the ducted heat pump joins the roster");
+}
+
+/// A dynamic-duct air-source heat pump with ER backup and complete duct
+/// geometry, so Tier 2 runs through the real dwelling pipeline.
+fn add_dynamic_ducted_ashp(dwelling: &mut Dwelling, name: &str, hp_w: f64, backup_w: f64) {
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "ASHP Heater".to_string(),
+        HeatPumpHeaterConfig {
+            common: HeatPumpCommonConfig {
+                design_airflow_m3_s: None,
+                zone_id: Some(SERVED_ZONE.0),
+                heating_capacity_w: Some(hp_w),
+                heating_eir: Some(0.33),
+                backup_capacity_w: Some(backup_w),
+                backup_eir: Some(1.0),
+                number_of_speeds: 1,
+                fan_power_w: Some(300.0),
+                setpoint: HvacSetpointConfig {
+                    heating_setpoint_c: Some(HEATING_SETPOINT_C),
+                    cooling_setpoint_c: Some(35.0),
+                    ..Default::default()
+                },
+                hysteresis_c: Some(1.0),
+                duct: DuctConfig {
+                    duct_zone_id: Some(DUCT_ZONE.0),
+                    duct_zone_type: Some("attic_vented".to_string()),
+                    duct_house_volume_m3: Some(500.0),
+                    duct_supply_leakage_frac: Some(0.05),
+                    duct_return_leakage_frac: Some(0.03),
+                    duct_supply_ua_w_k: Some(30.0),
+                    duct_return_ua_w_k: Some(12.0),
+                    duct_supply_area_m2: Some(20.0),
+                    duct_return_area_m2: Some(10.0),
+                    duct_supply_r_m2_k_w: Some(1.0),
+                    duct_return_r_m2_k_w: Some(1.0),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            er_lockout_temp_c: Some(10.0),
+            max_oat_supplemental_c: Some(21.0),
+            er_setpoint_offset_c: Some(3.0),
+            ..Default::default()
+        },
+    )
+    .expect("the dynamic ducted heat pump config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("ASHP Heater", config.clone())
+        .expect("the dynamic ducted heat pump creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the dynamic ducted heat pump initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the dynamic ducted heat pump joins the roster");
 }
 
 fn equipment<'a>(dwelling: &'a Dwelling, name: &str) -> &'a dyn Equipment {
@@ -236,12 +393,11 @@ fn solved_served_load() -> f64 {
     solved
 }
 
-/// A ducted electric furnace serves the full solved load (not `dse` of it),
-/// deposits the `(1 - dse)` distribution loss into the unconditioned duct zone
-/// under the `DuctLoss` category, and converges to the heating setpoint without
-/// permanent droop.
+/// A Tier-1 explicit-DSE electric furnace serves the full solved load (not
+/// `dse` of it), discards the `(1 - dse)` share outdoors with zero duct-zone
+/// `DuctLoss`, and converges to the heating setpoint without permanent droop.
 #[test]
-fn ducted_electric_furnace_reaches_setpoint_and_routes_duct_loss() {
+fn ducted_electric_furnace_reaches_setpoint_and_discards_explicit_dse_loss() {
     const DSE: f64 = 0.60;
     const CAPACITY_W: f64 = 20_000.0;
 
@@ -249,7 +405,6 @@ fn ducted_electric_furnace_reaches_setpoint_and_routes_duct_loss() {
 
     let mut dwelling = ducted_host();
     add_ducted_furnace(&mut dwelling, "Ducted Furnace", 1.0, DSE, CAPACITY_W);
-    let duct_start_c = zone_temp_c(&dwelling, DUCT_ZONE);
 
     // Step 0 shares the unity twin's initial state, so the ducted unit must
     // serve the same solved load. A direct (non-inverted) feed would serve only
@@ -259,6 +414,7 @@ fn ducted_electric_furnace_reaches_setpoint_and_routes_duct_loss() {
     let served = delivered_w(&dwelling, "Ducted Furnace");
     let gross = electric_w(&dwelling, "Ducted Furnace");
     let duct_loss = dwelling.thermal_solver().component_gains().duct_loss_w;
+    let telemetry_loss = telemetry(&dwelling, "Ducted Furnace", tk::DUCT_LOSS_W);
 
     assert!(
         (served - solved).abs() <= 1e-6 * solved,
@@ -268,10 +424,14 @@ fn ducted_electric_furnace_reaches_setpoint_and_routes_duct_loss() {
         (gross * DSE - solved).abs() <= 1e-6 * solved,
         "the gross output must be the pre-DSE inverse of the solved load: gross={gross}, dse={DSE}, solved={solved}"
     );
-    let expected_loss = (1.0 - DSE) / DSE * solved;
+    assert_eq!(
+        duct_loss, 0.0,
+        "Tier-1 explicit DSE must deposit zero DuctLoss into the modeled duct zone"
+    );
+    let expected_outdoor_loss = (1.0 - DSE) * gross;
     assert!(
-        (duct_loss - expected_loss).abs() <= 1e-6 * expected_loss,
-        "the DuctLoss category must carry the (1 - dse) share of the gross output: expected {expected_loss}, got {duct_loss}"
+        (telemetry_loss - expected_outdoor_loss).abs() <= 1e-6 * expected_outdoor_loss,
+        "the outdoor discard telemetry must equal (1 - dse) * gross: expected {expected_outdoor_loss}, got {telemetry_loss}"
     );
 
     let mut zone_temps = vec![zone_temp_c(&dwelling, SERVED_ZONE)];
@@ -294,11 +454,8 @@ fn ducted_electric_furnace_reaches_setpoint_and_routes_duct_loss() {
         "the furnace must stop adding heat once the zone is above setpoint, delivered: {delivered:?}"
     );
 
-    let duct_end_c = zone_temp_c(&dwelling, DUCT_ZONE);
-    assert!(
-        duct_end_c > duct_start_c,
-        "the duct loss must warm the unconditioned duct zone: start {duct_start_c} C, end {duct_end_c} C"
-    );
+    // The component-gain assertion above proves that no equipment DuctLoss
+    // reaches the duct zone; the envelope may still move it independently.
 }
 
 /// A ducted air-source heat pump with electric-resistance backup serves the
@@ -457,4 +614,417 @@ fn ducted_sequential_group_spills_the_full_load_at_zero_dse() {
         (served - solved).abs() <= 1e-6 * solved,
         "the group must deliver the full solved load {solved}, got {served}"
     );
+}
+
+/// Tier-2 dynamic ducted heating routes the physical duct-zone gain under
+/// `DuctLoss`, reports live duct infiltration telemetry, and closes reverse
+/// mass/energy consistency through the real dwelling pipeline.
+#[test]
+fn dynamic_ducted_furnace_routes_physical_duct_loss_and_infiltration() {
+    let solved = solved_served_load();
+    let mut dwelling = ducted_host();
+    add_dynamic_ducted_furnace(&mut dwelling, "Dynamic Furnace", 50_000.0);
+    dwelling.step().expect("the dwelling steps");
+
+    let served_sensible = dwelling.thermal_solver().component_gains().hvac_heating_w;
+    assert!(
+        (served_sensible - solved).abs() <= 1e-4 * solved,
+        "dynamic furnace must serve the solved sensible load {solved}, got {served_sensible}"
+    );
+    assert!(
+        delivered_w(&dwelling, "Dynamic Furnace").is_finite(),
+        "dynamic furnace core thermal output must be finite"
+    );
+    let duct_loss = dwelling.thermal_solver().component_gains().duct_loss_w;
+    assert!(
+        duct_loss.abs() > 1.0,
+        "dynamic heating must deposit physical duct-zone gain, got {duct_loss}"
+    );
+    let telemetry_loss = telemetry(&dwelling, "Dynamic Furnace", tk::DUCT_LOSS_W);
+    assert!(telemetry_loss > 0.0, "duct-loss telemetry must be positive");
+    let infiltration = telemetry(&dwelling, "Dynamic Furnace", tk::DUCT_INFILTRATION_W);
+    assert!(
+        infiltration.is_finite(),
+        "duct infiltration telemetry must be finite"
+    );
+}
+
+/// Tier-3 static `AlreadyModeled` routing sends the duct share into the
+/// modeled duct zone while discarding only the outdoor remainder.
+#[test]
+fn already_modeled_furnace_routes_duct_loss_to_modeled_zone() {
+    let solved = solved_served_load();
+    let mut dwelling = ducted_host();
+    add_already_modeled_ducted_furnace(&mut dwelling, "Static Modeled Furnace", 50_000.0);
+    dwelling.step().expect("the dwelling steps");
+
+    let served = delivered_w(&dwelling, "Static Modeled Furnace");
+    assert!(
+        (served - solved).abs() <= 1e-4 * solved,
+        "AlreadyModeled furnace must serve the solved load {solved}, got {served}"
+    );
+    let duct_loss = dwelling.thermal_solver().component_gains().duct_loss_w;
+    assert!(
+        duct_loss > 1.0,
+        "AlreadyModeled must route a positive duct share into the modeled duct zone, got {duct_loss}"
+    );
+}
+
+fn dynamic_step_snapshot(dwelling: &Dwelling, name: &str) -> Vec<u64> {
+    let gains = dwelling.thermal_solver().component_gains();
+    let unit = equipment(dwelling, name);
+    let flows = &unit.core_output().flows;
+    let mut values = vec![
+        flows.thermal_output_w.unwrap_or(0.0).to_bits(),
+        flows
+            .electric_w
+            .map(|power| power.net_consumption_w())
+            .unwrap_or(0.0)
+            .to_bits(),
+        telemetry(dwelling, name, tk::DUCT_LOSS_W).to_bits(),
+        telemetry(dwelling, name, tk::DUCT_INFILTRATION_W).to_bits(),
+        gains.hvac_heating_w.to_bits(),
+        gains.duct_loss_w.to_bits(),
+    ];
+    for zone in [SERVED_ZONE, DUCT_ZONE] {
+        values.push(zone_temp_c(dwelling, zone).to_bits());
+    }
+    values
+}
+
+/// Dynamic heating checkpoints resume bitwise on the first post-restore step,
+/// with every checkpoint version unchanged.
+#[test]
+fn dynamic_ducted_heating_checkpoints_resume_bitwise() {
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 36);
+    assert_eq!(
+        <hares_equipment::hvac::furnace::ElectricFurnace as Equipment>::checkpoint_version(),
+        5
+    );
+
+    for (label, add) in [
+        (
+            "dynamic furnace",
+            (|d: &mut Dwelling| add_dynamic_ducted_furnace(d, "Dynamic Furnace", 50_000.0))
+                as fn(&mut Dwelling),
+        ),
+        (
+            "dynamic heat pump",
+            (|d: &mut Dwelling| add_dynamic_ducted_ashp(d, "Dynamic Heat Pump", 8_000.0, 8_000.0))
+                as fn(&mut Dwelling),
+        ),
+    ] {
+        let name = if label == "dynamic furnace" {
+            "Dynamic Furnace"
+        } else {
+            "Dynamic Heat Pump"
+        };
+        let mut continuous = ducted_host();
+        add(&mut continuous);
+        for _ in 0..2 {
+            continuous.step().expect("continuous pre-checkpoint step");
+        }
+        let mut interrupted = ducted_host();
+        add(&mut interrupted);
+        for _ in 0..2 {
+            interrupted.step().expect("interrupted pre-checkpoint step");
+        }
+        let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
+        let mut resumed = ducted_host();
+        add(&mut resumed);
+        resumed
+            .load_checkpoint(checkpoint)
+            .expect("checkpoint restores into a fresh dwelling");
+
+        continuous.step().expect("continuous post-checkpoint step");
+        resumed.step().expect("resumed post-checkpoint step");
+        assert_eq!(
+            dynamic_step_snapshot(&continuous, name),
+            dynamic_step_snapshot(&resumed, name),
+            "{label}: first post-restore step must match the continuous run bitwise"
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synthetic HPXML dwellings matching the two dynamic duct geometries
+// ---------------------------------------------------------------------------
+
+fn synthetic_geometry_dwelling(
+    geometry: &DuctGeometry,
+    plant: &str,
+    outdoor_c: f64,
+) -> (tempfile::TempDir, Dwelling) {
+    let hpxml = ducted_hpxml::synthetic_hpxml(geometry, plant);
+    synthetic_document_dwelling(geometry.name, &hpxml, outdoor_c)
+}
+
+fn synthetic_document_dwelling(
+    geometry_name: &str,
+    hpxml: &str,
+    outdoor_c: f64,
+) -> (tempfile::TempDir, Dwelling) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let hpxml_path = dir.path().join("home.xml");
+    let schedule_path = dir.path().join("schedule.csv");
+    let weather_path = dir.path().join("weather.epw");
+    std::fs::write(&hpxml_path, hpxml).expect("synthetic HPXML writes");
+    std::fs::write(&schedule_path, hvac_assembled::one_day_schedule())
+        .expect("synthetic schedule writes");
+    std::fs::write(&weather_path, hvac_assembled::constant_weather(outdoor_c))
+        .expect("synthetic weather writes");
+    let start = hvac_assembled::fixture_start::fixture_start();
+    let root = project_root();
+    let dwelling = Dwelling::from_hpxml(
+        &hpxml_path,
+        &schedule_path,
+        &weather_path,
+        start,
+        Duration::minutes(15),
+        Duration::hours(24),
+        None,
+        &root.join("python/hares/defaults"),
+    )
+    .unwrap_or_else(|err| panic!("{geometry_name}: synthetic dwelling builds: {err}"));
+    (dir, dwelling)
+}
+
+/// An autosized HPXML heat pump retains its recomputed duct geometry through
+/// the real capacity rebuild and runs the coupled dynamic model.
+#[test]
+fn synthetic_hpxml_autosized_duct_geometry_reaches_dynamic_heating() {
+    let geometry = DuctGeometry::first();
+    let hpxml = ducted_hpxml::synthetic_hpxml(&geometry, ducted_hpxml::cold_snap_heat_pump_plant())
+        .replacen("<HeatingCapacity>36000.0</HeatingCapacity>", "", 1)
+        .replacen("<CoolingCapacity>36000.0</CoolingCapacity>", "", 1);
+    let (_dir, mut dwelling) = synthetic_document_dwelling(geometry.name, &hpxml, -30.0);
+    let autosized_capacity_w =
+        hvac_assembled::parameter(dwelling.resolved_model(), "ASHP Heater", "rated_capacity_w")
+            .value;
+    assert!(
+        autosized_capacity_w.is_finite()
+            && autosized_capacity_w > 0.0
+            && (autosized_capacity_w - 10_554.0).abs() > 1.0,
+        "the omitted nameplate must be autosized rather than replaced by the 36000 Btu/h placeholder: {autosized_capacity_w}"
+    );
+
+    let mut dynamic_delivery_observed = false;
+    for step in 0..8 {
+        dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("autosized winter step {step} fails: {err}"));
+        let infiltration = telemetry(&dwelling, "ASHP Heater", tk::DUCT_INFILTRATION_W);
+        if infiltration.abs() > 1e-9
+            && dwelling.thermal_solver().component_gains().duct_loss_w > 1.0
+        {
+            dynamic_delivery_observed = true;
+            break;
+        }
+    }
+    assert!(
+        dynamic_delivery_observed,
+        "the autosized heat pump must report live duct infiltration and physical attic DuctLoss"
+    );
+}
+
+/// A synthetic HPXML winter cold-snap through the real `Dwelling::from_hpxml`
+/// entry point: the assembled ASHP with electric-resistance backup engages ER
+/// on the large bare-duct geometry, routes physical DuctLoss into the attic,
+/// reports live duct infiltration, and keeps the solver's standalone leakage
+/// fields at zero.
+#[test]
+fn synthetic_hpxml_dynamic_duct_winter_heating_cold_snap_and_er_runs() {
+    for geometry in DuctGeometry::all() {
+        let (_dir, mut dwelling) = synthetic_geometry_dwelling(
+            &geometry,
+            ducted_hpxml::cold_snap_heat_pump_plant(),
+            -30.0,
+        );
+        let config = dwelling.thermal_solver().config();
+        assert_eq!(
+            config.supply_duct_leakage_m3_s, 0.0,
+            "{}: HPXML supply leakage must not reach the standalone solver field",
+            geometry.name
+        );
+        assert_eq!(
+            config.return_duct_leakage_m3_s, 0.0,
+            "{}: HPXML return leakage must not reach the standalone solver field",
+            geometry.name
+        );
+
+        let mut any_heating = false;
+        let mut any_duct_loss_positive = false;
+        let mut any_er = false;
+        let mut any_infiltration = false;
+        let mut any_duct_loss_telemetry = false;
+        for step in 0..dwelling.clock.total_steps() {
+            dwelling
+                .step()
+                .unwrap_or_else(|err| panic!("{}: winter step {step} fails: {err}", geometry.name));
+            let gains = dwelling.thermal_solver().component_gains();
+            if gains.hvac_heating_w > 1.0 {
+                any_heating = true;
+            }
+            if gains.duct_loss_w > 1.0 {
+                any_duct_loss_positive = true;
+            }
+            let er = telemetry(&dwelling, "ASHP Heater", tk::ER_CAPACITY_W);
+            if er > 0.0 {
+                any_er = true;
+            }
+            let infiltration = telemetry(&dwelling, "ASHP Heater", tk::DUCT_INFILTRATION_W);
+            assert!(
+                infiltration.is_finite(),
+                "{}: step {step}: infiltration telemetry must be finite",
+                geometry.name
+            );
+            if infiltration.abs() > 1e-9 {
+                any_infiltration = true;
+            }
+            let duct_loss = telemetry(&dwelling, "ASHP Heater", tk::DUCT_LOSS_W);
+            assert!(
+                duct_loss.is_finite(),
+                "{}: step {step}: duct loss telemetry must be finite",
+                geometry.name
+            );
+            if duct_loss > 1e-6 {
+                any_duct_loss_telemetry = true;
+            }
+        }
+        assert!(
+            any_heating,
+            "{}: the winter run must deliver heating",
+            geometry.name
+        );
+        assert!(
+            any_duct_loss_positive,
+            "{}: the attic must receive physical positive DuctLoss during heating",
+            geometry.name
+        );
+        assert!(
+            any_er,
+            "{}: the cold snap must engage electric-resistance backup",
+            geometry.name
+        );
+        assert!(
+            any_infiltration,
+            "{}: dynamic duct infiltration telemetry must be live",
+            geometry.name
+        );
+        assert!(
+            any_duct_loss_telemetry,
+            "{}: dynamic duct loss telemetry must report the pre-duct loss",
+            geometry.name
+        );
+    }
+}
+
+/// A synthetic HPXML summer run through `Dwelling::from_hpxml`: the assembled
+/// two-stage heat pump cools through the dynamic ducts, stages above the low
+/// stage, deposits negative physical DuctLoss in the attic, and reports live
+/// duct infiltration with zero standalone solver leakage fields.
+#[test]
+fn synthetic_hpxml_dynamic_duct_summer_multi_stage_cooling_runs() {
+    for geometry in DuctGeometry::all() {
+        let (_dir, mut dwelling) =
+            synthetic_geometry_dwelling(&geometry, ducted_hpxml::multi_stage_cooling_plant(), 40.0);
+        let config = dwelling.thermal_solver().config();
+        assert_eq!(config.supply_duct_leakage_m3_s, 0.0);
+        assert_eq!(config.return_duct_leakage_m3_s, 0.0);
+
+        let mut any_cooling = false;
+        let mut any_duct_loss_negative = false;
+        let mut any_multi_stage = false;
+        let mut any_infiltration = false;
+        for step in 0..dwelling.clock.total_steps() {
+            dwelling
+                .step()
+                .unwrap_or_else(|err| panic!("{}: summer step {step} fails: {err}", geometry.name));
+            let gains = dwelling.thermal_solver().component_gains();
+            if gains.hvac_cooling_w < -1.0 {
+                any_cooling = true;
+            }
+            if gains.duct_loss_w < -1.0 {
+                any_duct_loss_negative = true;
+            }
+            let speed = telemetry(&dwelling, "ASHP Cooler", tk::SPEED_INDEX);
+            let speed_frac = telemetry(&dwelling, "ASHP Cooler", tk::SPEED_FRAC);
+            if gains.hvac_cooling_w < -1.0 && (speed >= 1.0 || speed_frac > 0.0) {
+                any_multi_stage = true;
+            }
+            let infiltration = telemetry(&dwelling, "ASHP Cooler", tk::DUCT_INFILTRATION_W);
+            assert!(infiltration.is_finite());
+            if infiltration.abs() > 1e-9 {
+                any_infiltration = true;
+            }
+            let duct_loss = telemetry(&dwelling, "ASHP Cooler", tk::DUCT_LOSS_W);
+            assert!(duct_loss.is_finite());
+        }
+        assert!(
+            any_cooling,
+            "{}: the summer run must deliver cooling",
+            geometry.name
+        );
+        assert!(
+            any_duct_loss_negative,
+            "{}: the attic must receive physical negative DuctLoss during cooling",
+            geometry.name
+        );
+        assert!(
+            any_multi_stage,
+            "{}: the two-stage cooler must stage above the low stage",
+            geometry.name
+        );
+        assert!(
+            any_infiltration,
+            "{}: dynamic duct infiltration telemetry must be live in cooling",
+            geometry.name
+        );
+    }
+}
+
+/// Synthetic HPXML dynamic-duct dwellings checkpoint and resume bitwise on the
+/// first post-restore step for both duct geometries and both seasons, with the
+/// global checkpoint version unchanged.
+#[test]
+fn synthetic_hpxml_dynamic_duct_checkpoint_parity() {
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 36);
+    for geometry in DuctGeometry::all() {
+        for (label, plant, outdoor_c, name) in [
+            (
+                "winter",
+                ducted_hpxml::cold_snap_heat_pump_plant(),
+                -15.0,
+                "ASHP Heater",
+            ),
+            (
+                "summer",
+                ducted_hpxml::multi_stage_cooling_plant(),
+                40.0,
+                "ASHP Cooler",
+            ),
+        ] {
+            let (_cont_dir, mut continuous) =
+                synthetic_geometry_dwelling(&geometry, plant, outdoor_c);
+            let (_int_dir, mut interrupted) =
+                synthetic_geometry_dwelling(&geometry, plant, outdoor_c);
+            for _ in 0..2 {
+                continuous.step().expect("continuous pre-checkpoint step");
+                interrupted.step().expect("interrupted pre-checkpoint step");
+            }
+            let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
+            let (_res_dir, mut resumed) = synthetic_geometry_dwelling(&geometry, plant, outdoor_c);
+            resumed
+                .load_checkpoint(checkpoint)
+                .expect("checkpoint restores into a fresh dwelling");
+            continuous.step().expect("continuous post-checkpoint step");
+            resumed.step().expect("resumed post-checkpoint step");
+            assert_eq!(
+                dynamic_step_snapshot(&continuous, name),
+                dynamic_step_snapshot(&resumed, name),
+                "{} {label}: first post-restore step must match the continuous run bitwise",
+                geometry.name
+            );
+        }
+    }
 }
