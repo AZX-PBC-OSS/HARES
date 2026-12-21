@@ -263,6 +263,14 @@ struct IdealHvacState {
     configured_band_explicit: bool,
 }
 
+/// Round-off slack at the ideal controller's cooling bound [C]. An ideal
+/// solve that lands exactly on `cooling_c` can evaluate a few ulps below it;
+/// the bound is inclusive, so the next step must still choose the cooling
+/// bound rather than the mid-band heating target whose sign filter would
+/// discard the cooling the zone needs. 1e-9 C is many orders below any
+/// physical temperature change and above the accumulated floating error.
+const SETPOINT_BOUNDARY_TOLERANCE_C: f64 = 1e-9;
+
 impl IdealHvac {
     fn supports_remote_dr(&self) -> bool {
         self.descriptor
@@ -527,7 +535,7 @@ impl IdealHvac {
         let setpoints = self.thermostat_fsm.effective_setpoints();
         if zone_temp_c <= setpoints.heating_c {
             Some((zone, setpoints.heating_c))
-        } else if zone_temp_c >= setpoints.cooling_c {
+        } else if zone_temp_c >= setpoints.cooling_c - SETPOINT_BOUNDARY_TOLERANCE_C {
             Some((zone, setpoints.cooling_c))
         } else if setpoints.heating_c < setpoints.cooling_c {
             Some((zone, setpoints.heating_c))
@@ -5527,6 +5535,21 @@ mod tests {
             (temp - 20.0).abs() < 1e-9,
             "target must be heating bound 20.0, got {temp}"
         );
+    }
+
+    #[test]
+    fn ideal_target_keeps_the_cooling_bound_when_the_landing_rounds_below() {
+        // An ideal cooling solve that lands on the cooling bound can read a
+        // few ulps below it. The bound is inclusive, so the next step must
+        // still carry the cooling bound; falling into the mid-band heating
+        // target would discard the negative solve and let the zone free-float
+        // above the bound until the following step.
+        let at_landing = init_ideal("IH-cooling-landing", 20.0, 26.0, 26.0 - 1e-12);
+        assert_eq!(at_landing.ideal_target(), Some((ZoneId(1), 26.0)));
+        // A real gap inside the band still targets the heating bound so the
+        // deadband keeps its freedom to float.
+        let in_band = init_ideal("IH-cooling-below-band", 20.0, 26.0, 26.0 - 1e-6);
+        assert_eq!(in_band.ideal_target(), Some((ZoneId(1), 20.0)));
     }
 
     #[test]

@@ -3790,18 +3790,24 @@ the references' differing scopes.
   `cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture`;
   the annual check is ignored by default. Ten golden manifests re-capture
   with `git_dirty=false` after the netting repair (movements in
-  `docs/python.md` under "Numeric changes"). The step-scoped port-share state
-  travels in `ThermalSnapshot` schema `7`, advancing `CHECKPOINT_VERSION`
-  from `37` to `38`. The 13 Rust OCHRE parity fixtures and the
-  rebuilt-release Python OCHRE suite pass without tolerance changes.
+  `docs/python.md` under "Numeric changes"). The prepare non-HVAC port input
+  vector and the full-column late-arrival delta, including late radiant and
+  shortwave surface injections, travel in `ThermalSnapshot` schema `8`,
+  advancing `CHECKPOINT_VERSION` from `37` to `39` (the intermediate schema
+  `7`/version `38` counted only the zone-column shares). The ideal controller's
+  inclusive cooling bound carries a `1e-9 C` round-off slack so an exact
+  landing does not fall into the mid-band heating target. The 13 Rust OCHRE
+  parity fixtures and the rebuilt-release Python OCHRE suite pass without
+  tolerance changes.
 - **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`
   (exact DC fixed point, 30-day benchmark, stiff vented attic, coalescing
   guard) and the inline `crates/hares-envelope/src/state_space.rs` test
   module (singular fail-closed, committed-buffer isolation, scalar tail
   validation), `crates/hares-envelope/tests/solver_energy_conservation.rs`,
   `crates/hares-envelope/tests/thermal_pathway_physics.rs` (ideal-capacity
-  target landing under solar, interior longwave, changing port, and
-  late-arrival equipment injections),
-  `crates/hares-core/tests/dr_recovery_metering.rs`,
+  target landing under solar, interior longwave, current-prepare, and
+  late-arrival port injections including radiant and shortwave surface
+  shares), `crates/hares-equipment/src/hvac/ideal_hvac.rs` (inclusive
+  cooling-bound landing), `crates/hares-core/tests/dr_recovery_metering.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).

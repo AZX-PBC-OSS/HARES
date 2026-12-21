@@ -246,12 +246,18 @@ use serde::{Deserialize, Serialize};
 /// experimental per-step film correction. Checkpoints written by v36 builds
 /// are rejected by the version gate.
 ///
-/// v38: the thermal snapshot (schema v7) carries the prepare build's non-HVAC
+/// v38: the thermal snapshot (schema v7) carried the prepare build's non-HVAC
 /// port share and the previous integrate's late-arrival equipment share that
 /// the ideal-capacity solve nets, so a resumed dwelling delivers the same
 /// HVAC share as the continuous run. Checkpoints written by v37 builds are
 /// rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 38;
+///
+/// v39: the thermal snapshot (schema v8) carries the full-column non-HVAC
+/// port input vectors (prepare vector and late-arrival delta), including late
+/// radiant and shortwave surface injections, so a resumed solve matches the
+/// continuous run bit for bit. Checkpoints written by v38 builds are rejected
+/// by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 39;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1233,8 +1239,8 @@ mod tests {
             ideal_capacity_failure_counts: vec![],
             last_good_capacity_w: vec![],
             non_hvac_zone_input_w: vec![],
-            non_hvac_port_zone_input_w: vec![],
-            late_non_hvac_port_zone_input_w: vec![],
+            non_hvac_port_input_w: vec![],
+            late_non_hvac_port_input_delta: vec![],
             natural_ventilation_open_fraction_override: None,
         }
     }
@@ -1296,8 +1302,8 @@ mod tests {
                 ideal_capacity_failure_counts: vec![(ZoneId(1), 2)],
                 last_good_capacity_w: vec![(ZoneId(1), 5537.98)],
                 non_hvac_zone_input_w: vec![(ZoneId(1), 412.5)],
-                non_hvac_port_zone_input_w: vec![(ZoneId(1), 512.5)],
-                late_non_hvac_port_zone_input_w: vec![(ZoneId(1), 37.25)],
+                non_hvac_port_input_w: vec![512.5],
+                late_non_hvac_port_input_delta: vec![37.25],
                 natural_ventilation_open_fraction_override: Some(0.4),
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
@@ -1495,9 +1501,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 38;
+    const PINNED_VERSION: u32 = 39;
     const PINNED_SCHEMA_SHA256: &str =
-        "7d54d53f9db64a1d9f0008a068b45cfd56fc6aebd0e44f7dfea2e82ea094f7dc";
+        "c9cb0ffa2f0aa7e66c82ef8c4187a913b9d3c0a54c74b6ef4c5075e65115998a";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

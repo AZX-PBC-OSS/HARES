@@ -68,27 +68,28 @@ const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
 /// min C)`, printed at round-trip precision. Re-based 2026-12-19 for the
 /// full-column Woodbury coupling and 2026-12-20 for ideal-capacity
-/// environmental and non-HVAC port netting: the four airflow-bearing cases
-/// moved with the restored within-step mass response, and the conditioned
-/// 600/900 controls moved again with the corrected delivery and the netted
-/// radiant air share. The free-float cases and the zero-column in-depth
-/// controls 195 and 395 stayed bitwise at the netting repair. The pins are
-/// the current production runs' bitwise output; a future physics change
-/// re-bases them with its own measured movement rather than editing an arm's
-/// delta.
+/// environmental and non-HVAC port netting, including the full-column
+/// late-arrival port vector and the inclusive cooling-bound round-off slack:
+/// the four airflow-bearing cases moved with the restored within-step mass
+/// response, and the conditioned 600/900/395 controls moved again with the
+/// corrected delivery, netted surface gains, and boundary target. The
+/// free-float 600FF/900FF and zero-column control 195 stayed bitwise. The
+/// pins are the current production runs' bitwise output; a future physics
+/// change re-bases them with its own measured movement rather than editing
+/// an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4799.5678417939325,
-            5896.65037179313,
-            37.128351581648836,
-            20.175812165489802,
+            4731.259338186988,
+            5941.881373988237,
+            37.06807571040534,
+            19.999999999999993,
         ),
         "900" => (
-            1969.5271344234316,
-            2497.956964790166,
-            29.391069240835996,
-            20.071955105503303,
+            1949.7305210756579,
+            2521.844519735224,
+            29.361497948076263,
+            19.999999999999993,
         ),
         "600FF" => (0.0, 0.0, 70.27307506800415, -12.785252067145564),
         "900FF" => (0.0, 0.0, 44.74449454911138, -0.1451513774650509),
@@ -99,9 +100,9 @@ fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
             19.99999999999999,
         ),
         "395" => (
-            4385.568650904416,
-            11.081155743159256,
-            28.927716546822673,
+            4385.627135481703,
+            12.602706911128223,
+            27.79263007809802,
             19.99999999999999,
         ),
         _ => panic!("no control pin for case {case_id}"),

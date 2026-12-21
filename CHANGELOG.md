@@ -145,20 +145,25 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   from `-17.1` and `-4.5` percent). `solve_ideal_capacity_for_target` now
   also subtracts the window solar, exterior-skin, and interior script-F
   longwave written onto the zone sensible column by the step's input build,
-  plus the current step's non-HVAC port share (the prepare build's convective
-  gains and radiant/shortwave air shares, less the HVAC convective categories,
-  and the previous integrate's late-arrival equipment share), so sunlit
-  conditioned zones and occupancy or equipment gain ramps land on their
-  target (Case 600 cooling drift at 3600 s falls from 5.29 percent to 2.15
-  percent). The factorization is pivoted LU without a Cholesky assumption and
-  fails closed on singular or non-finite coupling records, including at
-  snapshot restore; the DC-gain autosizers propagate numerical failures as
-  the typed `ThermalSolverError::AutosizeFailed` error.
+  plus the current step's non-HVAC port input vector (the prepare build's
+  convective, radiant, and shortwave port contributions across every input
+  column, less the HVAC categories, and the previous integrate's late-arrival
+  delta including late radiant and shortwave surface injections), so sunlit
+  conditioned zones and prepared or late equipment gain ramps land on their
+  target (Case 600 cooling drift at 3600 s falls from 5.29 percent to 1.08
+  percent). The ideal controller's inclusive cooling bound also carries a
+  `1e-9 C` round-off slack so a step that lands on the bound does not read a
+  few ulps below it and fall into the mid-band heating target, which discarded
+  the cooling and let solar gains free-float past the bound. The factorization
+  is pivoted LU without a Cholesky assumption and fails closed on singular or
+  non-finite coupling records, including at snapshot restore; the DC-gain
+  autosizers propagate numerical failures as the typed
+  `ThermalSolverError::AutosizeFailed` error.
   `ThermalSnapshot.last_coupling` is retyped to the coupling records with an
-  optional `last_diag_coupling` beside it, and the snapshot (schema `7`)
-  carries the prepare non-HVAC and late-arrival port shares the ideal solve
-  nets: `CHECKPOINT_VERSION` advances from `36` to `38` and
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `7`, with no per-equipment
+  optional `last_diag_coupling` beside it, and the snapshot (schema `8`)
+  carries the prepare non-HVAC port input vector and the late-arrival delta
+  the ideal solve nets: `CHECKPOINT_VERSION` advances from `36` to `39` and
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `8`, with no per-equipment
   checkpoint or Python API changes. Ten golden manifests are re-captured
   with `git_dirty=false` and two stay bitwise identical; the numeric log is in
   [docs/python.md](docs/python.md) under "Numeric changes", the physics

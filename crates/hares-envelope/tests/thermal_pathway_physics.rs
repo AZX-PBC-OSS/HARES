@@ -2269,6 +2269,7 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
         )]),
         window_zone_ids: HashMap::from([(99, ZONE)]),
         window_ids_sorted: vec![99],
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 0.5 })],
         interior_lwr_zones: vec![lwr_zone],
         interior_lwr_method: InteriorLwrMethod::ScriptF,
         ..ThermalSolverConfig::new(ZONE)
@@ -2368,7 +2369,9 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     // establishes the late-arrival share; the next step's prepare sees only
     // the pre-prepare gains, and the solve must still net the late equipment
     // gain it will receive during the step.
-    const LATE_GAIN_W: f64 = 300.0;
+    const LATE_CONVECTIVE_GAIN_W: f64 = 300.0;
+    const LATE_RADIANT_GAIN_W: f64 = 120.0;
+    const LATE_SHORTWAVE_GAIN_W: f64 = 60.0;
     let mut pre_prepare_ports = PortSlots {
         thermal: vec![ThermalAccumulator::new(ZONE)],
         ..Default::default()
@@ -2383,11 +2386,13 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     pre_prepare_ports.thermal[0].shortwave_gain_w = 200.0;
     let mut late_ports = pre_prepare_ports.clone();
     late_ports.thermal[0].add(
-        LATE_GAIN_W,
+        LATE_CONVECTIVE_GAIN_W,
         0.0,
         0.0,
         hares_types::ThermalCategory::InternalGain,
     );
+    late_ports.thermal[0].radiant_gain_w += LATE_RADIANT_GAIN_W;
+    late_ports.thermal[0].shortwave_gain_w += LATE_SHORTWAVE_GAIN_W;
     solver
         .prepare_inputs(&pre_prepare_ports, &env_sunny)
         .unwrap();
@@ -2408,8 +2413,9 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
     let late_actual_c = zone_temp(&out);
     assert!(
         (late_actual_c - target_c).abs() < 1e-6,
-        "ideal capacity must net equipment gains deposited after prepare: \
-         target={target_c}, actual={late_actual_c}, capacity={late_capacity_w}"
+        "ideal capacity must net convective, radiant, and shortwave equipment gains \
+         deposited after prepare: target={target_c}, actual={late_actual_c}, \
+         capacity={late_capacity_w}"
     );
 }
 

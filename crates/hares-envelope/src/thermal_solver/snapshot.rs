@@ -51,13 +51,19 @@ use crate::state_space::{ColumnCoupling, WoodburyScratch, ZERO_GAIN_EPSILON};
 /// Woodbury operator, and the experimental `PerStepTarp` diagonal couplings
 /// travel separately in the optional `last_diag_coupling`.
 ///
-/// v7: the snapshot carries the prepare build's non-HVAC port share of the
+/// v7: the snapshot carried the prepare build's non-HVAC port share of the
 /// zone sensible input column and the previous integrate's late-arrival
 /// equipment share, the two step-scoped terms the ideal-capacity solve nets
 /// so a checkpoint restored on a step boundary delivers the same HVAC share
 /// as the continuous run. Schema v6 serialized only the previous integrate's
 /// convective cycling share.
-pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 7;
+///
+/// v8: the two port-share fields become the full non-HVAC port input vectors
+/// across every input column: the prepare build's port-only vector and the
+/// previous integrate's late-arrival delta, so late radiant and shortwave
+/// surface injections also travel with the checkpoint and the restored solve
+/// matches the continuous run bit for bit.
+pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 8;
 
 /// Captured thermal state for checkpoint save/restore: every piece of
 /// mutable solver state that a step's or an ideal-capacity solve's result
@@ -115,20 +121,20 @@ pub struct ThermalSnapshot {
     /// column (W) from the last integrate, sorted by zone. Cycling equipment
     /// nets this share out of its band-position duty.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
-    /// Per-zone non-HVAC port share of the zone sensible input column (W)
-    /// from the most recent prepare build, sorted by zone: the pre-prepare
-    /// convective, radiant-air, and shortwave-air gains less the HVAC
-    /// convective categories. The ideal-capacity solve nets this with
-    /// `late_non_hvac_port_zone_input_w`. The non-port environmental injection
-    /// is not serialized and is recomputed by `prepare_inputs`.
-    pub non_hvac_port_zone_input_w: Vec<(ZoneId, f64)>,
-    /// Per-zone late-arrival non-HVAC port share of the zone sensible input
-    /// column (W), sorted by zone: the last integrate's non-HVAC port share
-    /// less that step's prepare share, the equipment gains deposited after
-    /// prepare that the next step's ideal-capacity solve estimates. The
-    /// non-port environmental injection is not serialized and is recomputed
-    /// by `prepare_inputs`.
-    pub late_non_hvac_port_zone_input_w: Vec<(ZoneId, f64)>,
+    /// Non-HVAC port-only input vector from the most recent prepare build,
+    /// one value per input column [W]: the pre-prepare convective, radiant,
+    /// and shortwave port contributions less the HVAC categories. The
+    /// ideal-capacity solve adds the late-arrival delta to its background and
+    /// nets the zone column's prepared plus late shares. The non-port
+    /// environmental injection is not serialized and is recomputed by
+    /// `prepare_inputs`.
+    pub non_hvac_port_input_w: Vec<f64>,
+    /// Late-arrival non-HVAC port input delta for the next step, one value
+    /// per input column [W]: the last integrate's port-only vector less that
+    /// step's prepare port-only vector, including late radiant and shortwave
+    /// surface injections. The non-port environmental injection is not
+    /// serialized and is recomputed by `prepare_inputs`.
+    pub late_non_hvac_port_input_delta: Vec<f64>,
     /// Runtime operable-window opening-fraction override applied in place of
     /// the policy's configured fraction while `Some`, as last set by
     /// [`ThermalSolver::set_natural_ventilation_open_fraction_override`].
@@ -233,10 +239,12 @@ impl ThermalSolver {
             ideal_capacity_failure_counts: sorted_zone_pairs(&self.ideal_capacity_failure_counts),
             last_good_capacity_w: sorted_zone_pairs(&self.last_good_capacity_w),
             non_hvac_zone_input_w: sorted_zone_pairs(&self.non_hvac_zone_input_w),
-            non_hvac_port_zone_input_w: sorted_zone_pairs(&self.non_hvac_port_zone_input_w),
-            late_non_hvac_port_zone_input_w: sorted_zone_pairs(
-                &self.late_non_hvac_port_zone_input_w,
-            ),
+            non_hvac_port_input_w: self.non_hvac_port_input_w.iter().copied().collect(),
+            late_non_hvac_port_input_delta: self
+                .late_non_hvac_port_input_delta
+                .iter()
+                .copied()
+                .collect(),
             natural_ventilation_open_fraction_override: self
                 .natural_ventilation_open_fraction_override,
         }
@@ -381,15 +389,20 @@ impl ThermalSolver {
         self.validate_zone_pairs("non_hvac_zone_input_w", &snap.non_hvac_zone_input_w, |w| {
             w.is_finite()
         })?;
-        self.validate_zone_pairs(
-            "non_hvac_port_zone_input_w",
-            &snap.non_hvac_port_zone_input_w,
-            |w| w.is_finite(),
+        check_len(
+            "non_hvac_port_input_w",
+            snap.non_hvac_port_input_w.len(),
+            self.last_u.len(),
         )?;
-        self.validate_zone_pairs(
-            "late_non_hvac_port_zone_input_w",
-            &snap.late_non_hvac_port_zone_input_w,
-            |w| w.is_finite(),
+        check_finite("non_hvac_port_input_w", &snap.non_hvac_port_input_w)?;
+        check_len(
+            "late_non_hvac_port_input_delta",
+            snap.late_non_hvac_port_input_delta.len(),
+            self.last_u.len(),
+        )?;
+        check_finite(
+            "late_non_hvac_port_input_delta",
+            &snap.late_non_hvac_port_input_delta,
         )
     }
 
@@ -705,13 +718,11 @@ impl ThermalSolver {
             .extend(snap.non_hvac_zone_input_w.iter().copied());
         self.non_port_zone_input_w.clear();
         self.non_port_zone_input_buf.clear();
-        self.non_hvac_port_zone_input_w.clear();
-        self.non_hvac_port_zone_input_w
-            .extend(snap.non_hvac_port_zone_input_w.iter().copied());
-        self.non_hvac_port_zone_input_buf.clear();
-        self.late_non_hvac_port_zone_input_w.clear();
-        self.late_non_hvac_port_zone_input_w
-            .extend(snap.late_non_hvac_port_zone_input_w.iter().copied());
+        self.non_hvac_port_input_w
+            .copy_from_slice(&snap.non_hvac_port_input_w);
+        self.non_hvac_port_input_buf.fill(0.0);
+        self.late_non_hvac_port_input_delta
+            .copy_from_slice(&snap.late_non_hvac_port_input_delta);
         self.ideal_capacity_degraded_zones.clear();
         self.ideal_capacity_warned_zones.clear();
         self.ideal_capacity_degraded_warned_zones.clear();

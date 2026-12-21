@@ -70,66 +70,75 @@ impl ThermalSolver {
     /// equipment resides.
     pub(super) fn apply_port_radiant_inputs(&mut self, u: &mut DVector<f64>, ports: &PortSlots) {
         for thermal in &ports.thermal {
-            let radiant_w = thermal.radiant_gain_w;
-            if radiant_w <= 0.0 {
-                continue;
-            }
+            self.apply_port_radiant_gain(u, thermal.zone, thermal.radiant_gain_w);
+        }
+    }
 
-            let zone_id = thermal.zone;
-            let zone_air_idx = self
-                .zone_coupling_indices
-                .iter()
-                .find(|(z, _, _)| *z == zone_id)
-                .map(|&(_, _, idx)| idx)
-                .or_else(|| {
-                    self.wiring
-                        .zone_sensible_input_indices
-                        .get(&zone_id)
-                        .copied()
-                });
+    /// Distributes one zone's radiant port gain to its interior surfaces and
+    /// air node. Shared by the full port pass and the non-HVAC port-only
+    /// vector the ideal-capacity solve estimates late surface gains from.
+    fn apply_port_radiant_gain(
+        &mut self,
+        u: &mut DVector<f64>,
+        zone_id: hares_types::ZoneId,
+        radiant_w: f64,
+    ) {
+        if radiant_w <= 0.0 {
+            return;
+        }
+        let zone_air_idx = self
+            .zone_coupling_indices
+            .iter()
+            .find(|(z, _, _)| *z == zone_id)
+            .map(|&(_, _, idx)| idx)
+            .or_else(|| {
+                self.wiring
+                    .zone_sensible_input_indices
+                    .get(&zone_id)
+                    .copied()
+            });
 
-            // Prefer interior_lwr_zones (ScriptF mode, has full surface info
-            // with emissivity and driving_temp), fall back to
-            // interior_solar_zones (StarMesh mode, has area/absorptance/
-            // radiation_frac).
-            if let Some(zone_cfg) = self
-                .config
-                .interior_lwr_zones
-                .iter()
-                .find(|z| z.zone_id == zone_id)
-            {
-                distribute_radiant_lwr_surfaces(
-                    u,
-                    radiant_w,
-                    zone_air_idx,
-                    &zone_cfg.surfaces,
-                    &mut self.radiant_weights_buf,
-                );
-                continue;
-            }
+        // Prefer interior_lwr_zones (ScriptF mode, has full surface info
+        // with emissivity and driving_temp), fall back to
+        // interior_solar_zones (StarMesh mode, has area/absorptance/
+        // radiation_frac).
+        if let Some(zone_cfg) = self
+            .config
+            .interior_lwr_zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+        {
+            distribute_radiant_lwr_surfaces(
+                u,
+                radiant_w,
+                zone_air_idx,
+                &zone_cfg.surfaces,
+                &mut self.radiant_weights_buf,
+            );
+            return;
+        }
 
-            if let Some(zone_cfg) = self
-                .config
-                .interior_solar_zones
-                .iter()
-                .find(|z| z.zone_id == zone_id)
-            {
-                distribute_radiant_solar_surfaces(
-                    u,
-                    radiant_w,
-                    zone_air_idx,
-                    &zone_cfg.surfaces,
-                    &mut self.radiant_weights_buf,
-                );
-                continue;
-            }
+        if let Some(zone_cfg) = self
+            .config
+            .interior_solar_zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+        {
+            distribute_radiant_solar_surfaces(
+                u,
+                radiant_w,
+                zone_air_idx,
+                &zone_cfg.surfaces,
+                &mut self.radiant_weights_buf,
+            );
+            return;
+        }
 
-            // No surface info for this zone: dump all radiant gain to zone air.
-            if let Some(idx) = zone_air_idx
-                && idx < u.len()
-            {
-                u[idx] += radiant_w;
-            }
+        // No surface info for this zone: dump all radiant gain to zone air.
+        if let Some(idx) = zone_air_idx
+            && idx < u.len()
+        {
+            u[idx] += radiant_w;
         }
     }
 }
@@ -201,6 +210,63 @@ impl ThermalSolver {
             }
         }
         (injected_w, glazing_out_w)
+    }
+
+    /// Applies only the non-HVAC thermal ports to a zeroed input vector,
+    /// preserving the production pass order (convective, radiant, shortwave).
+    /// HVAC heating, cooling, dehumidification, and residual-ideal categories
+    /// are excluded from the convective and radiant passes; short-wave gains
+    /// are InternalGain by construction and always included. The caller uses
+    /// this port-only vector to separate late-arriving equipment gains from
+    /// environment and HVAC columns before the next ideal-capacity solve.
+    pub(super) fn apply_non_hvac_port_inputs(
+        &mut self,
+        u: &mut DVector<f64>,
+        ports: &PortSlots,
+        is_winter: bool,
+    ) {
+        const HVAC_CATEGORIES: [hares_types::ThermalCategory; 4] = [
+            hares_types::ThermalCategory::HvacHeating,
+            hares_types::ThermalCategory::HvacCooling,
+            hares_types::ThermalCategory::HvacDehumidification,
+            hares_types::ThermalCategory::ResidualIdealHvac,
+        ];
+        let hvac_convective = |acc: &hares_types::ThermalAccumulator| -> f64 {
+            HVAC_CATEGORIES
+                .iter()
+                .map(|&category| acc.sensible_for_category(category))
+                .sum()
+        };
+        let hvac_radiant = |acc: &hares_types::ThermalAccumulator| -> f64 {
+            HVAC_CATEGORIES
+                .iter()
+                .map(|&category| acc.radiant_for_category(category))
+                .sum()
+        };
+
+        for thermal in &ports.thermal {
+            let input_idx = self
+                .zone_coupling_indices
+                .iter()
+                .find(|(z, _, _)| *z == thermal.zone)
+                .map(|&(_, _, idx)| idx)
+                .or_else(|| {
+                    self.wiring
+                        .zone_sensible_input_indices
+                        .get(&thermal.zone)
+                        .copied()
+                });
+            if let Some(idx) = input_idx
+                && idx < u.len()
+            {
+                u[idx] += thermal.sensible_gain_w - hvac_convective(thermal);
+            }
+        }
+        for thermal in &ports.thermal {
+            let radiant_w = (thermal.radiant_gain_w - hvac_radiant(thermal)).max(0.0);
+            self.apply_port_radiant_gain(u, thermal.zone, radiant_w);
+        }
+        self.apply_port_shortwave_inputs(u, ports, is_winter);
     }
 }
 

@@ -919,13 +919,15 @@ impl ThermalSolver {
     /// The solve first computes the absolute zone sensible input, then subtracts
     /// the current step's non-port environmental zone-column injection (window
     /// solar, exterior-skin share, interior ScriptF longwave) and the non-HVAC
-    /// port share of that column: the prepare build's current share (convective
-    /// non-HVAC gains, radiant air share, shortwave air share) plus the
-    /// previous integrate's late-arrival share for equipment gains deposited
-    /// after prepare. The dispatcher hands the returned HVAC share to equipment
-    /// that delivers exactly it (OCHRE's contract, HVAC.py:424 "h_desired
-    /// should be equal to self.delivered_heat"), so delivering that share with
-    /// the other gains and stepping lands the zone on the target.
+    /// port input vector: the prepare build's convective, radiant, and
+    /// shortwave port contributions across every input column (less the HVAC
+    /// categories) plus the previous integrate's late-arrival delta for
+    /// equipment gains deposited after prepare, including late radiant and
+    /// shortwave surface injections. The dispatcher hands the returned HVAC
+    /// share to equipment that delivers exactly it (OCHRE's contract,
+    /// HVAC.py:424 "h_desired should be equal to self.delivered_heat"), so
+    /// delivering that share with the other gains and stepping lands the zone
+    /// on the target for prepared and late gains alike.
     ///
     /// Logging behaviour: failure emits `tracing::warn!` with structured context
     /// (zone, target, zone temp, outdoor temp, error) on the first failure in a
@@ -954,10 +956,21 @@ impl ThermalSolver {
         // projection is active: the absolute zone-column result is then the
         // pre-transfer value the integration projects, so the nonlinear
         // transfer is not counted twice. Without floor surfaces it is `last_u`.
-        let background: &DVector<f64> = if self.config.floor_buoyancy_surfaces.is_empty() {
-            &self.last_u
-        } else {
-            &self.floor_buoyancy_pre_u
+        let background: &DVector<f64> = {
+            let base_background = if self.config.floor_buoyancy_surfaces.is_empty() {
+                &self.last_u
+            } else {
+                &self.floor_buoyancy_pre_u
+            };
+            self.ideal_background_buf.copy_from(base_background);
+            for (value, &late) in self
+                .ideal_background_buf
+                .iter_mut()
+                .zip(self.late_non_hvac_port_input_delta.iter())
+            {
+                *value += late;
+            }
+            &self.ideal_background_buf
         };
 
         // Shared per-step prefix: filled by the first solve call of the step
@@ -1078,13 +1091,13 @@ impl ThermalSolver {
                     .copied()
                     .unwrap_or(0.0);
                 let non_hvac_w = self
-                    .non_hvac_port_zone_input_w
-                    .get(&zone)
+                    .non_hvac_port_input_w
+                    .get(input_idx)
                     .copied()
                     .unwrap_or(0.0)
                     + self
-                        .late_non_hvac_port_zone_input_w
-                        .get(&zone)
+                        .late_non_hvac_port_input_delta
+                        .get(input_idx)
                         .copied()
                         .unwrap_or(0.0);
                 let hvac_share = zone_input - non_port_w - non_hvac_w;
@@ -2143,8 +2156,8 @@ impl ThermalSolver {
             &mut self.non_port_zone_input_buf,
         );
         std::mem::swap(
-            &mut self.non_hvac_port_zone_input_w,
-            &mut self.non_hvac_port_zone_input_buf,
+            &mut self.non_hvac_port_input_w,
+            &mut self.non_hvac_port_input_buf,
         );
 
         self.last_u.copy_from(&u);
@@ -2353,22 +2366,6 @@ impl ThermalSolver {
             &mut self.non_port_zone_input_buf,
         );
 
-        // Derive the post-prepare non-HVAC port share that the next step's
-        // ideal-capacity solve estimates: the integrated build's non-HVAC port
-        // share minus this step's prepare share. Equipment gains deposited
-        // after prepare (plug loads, appliances, generators, batteries) are
-        // unavailable when the solve runs, so the next step carries this
-        // difference; pre-prepare gains stay current through
-        // `non_hvac_port_zone_input_w`. The prepared share is left in place,
-        // so after integrate the two terms sum to the integrated share.
-        self.late_non_hvac_port_zone_input_w.clear();
-        for (&zone, &integrated) in &self.non_hvac_port_zone_input_buf {
-            if let Some(&prepared) = self.non_hvac_port_zone_input_w.get(&zone) {
-                self.late_non_hvac_port_zone_input_w
-                    .insert(zone, integrated - prepared);
-            }
-        }
-
         // Record each zone's non-HVAC convective share of the sensible input
         // column for cycling duty (`non_hvac_zone_inputs`): the full port
         // accumulation (this step's equipment has stepped) minus the HVAC
@@ -2376,8 +2373,8 @@ impl ThermalSolver {
         // alongside the physical HVAC categories, so the solver treats it as
         // HVAC service rather than crediting it to a non-HVAC gain. The
         // prepare phase's partial accumulation does not write this estimate;
-        // the ideal-capacity solve nets `non_hvac_port_zone_input_w` plus
-        // `late_non_hvac_port_zone_input_w` instead.
+        // the ideal-capacity solve nets `non_hvac_port_input_w` plus
+        // `late_non_hvac_port_input_delta` at the zone column instead.
         self.non_hvac_zone_input_w.clear();
         for acc in &ports.thermal {
             let non_hvac_w = acc.sensible_gain_w
@@ -3132,6 +3129,16 @@ impl ThermalSolver {
                 self.port_receipt_bd_buf = b_d_port;
                 self.port_receipt_u_buf = u_port;
             }
+        }
+
+        // Publish the late-arrival non-HVAC port input vector for the next
+        // step's ideal-capacity solve: the integrated build's port-only vector
+        // minus this step's prepared vector, across every input column. The
+        // prepared vector is left in place, so after integrate the two sum to
+        // the integrated non-HVAC port injection.
+        for i in 0..self.late_non_hvac_port_input_delta.len() {
+            self.late_non_hvac_port_input_delta[i] =
+                self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
         }
 
         self.last_u.copy_from(&u);

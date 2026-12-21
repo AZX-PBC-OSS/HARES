@@ -583,10 +583,13 @@ All three paths solve a single linear equation for the HVAC input index that
 drives the zone output to the setpoint. The absolute column value is then
 reduced to the HVAC's own share by subtracting the current step's non-port
 environmental zone-column injection (window solar, exterior-skin share,
-interior ScriptF longwave) and the non-HVAC port share of that column: the
-prepare build's convective non-HVAC gains plus radiant and shortwave air
-shares (less the HVAC convective categories), and the previous integrate's
-late-arrival equipment share for gains deposited after prepare.
+interior ScriptF longwave) and the non-HVAC port input vector: the prepare
+build's convective, radiant, and shortwave port contributions across every
+input column (less the HVAC categories), plus the previous integrate's
+late-arrival delta for gains deposited after prepare, including their late
+radiant and shortwave surface injections. Late equipment gains therefore land
+on the one-step target as well as prepared gains do. The snapshot serializes
+both vectors (schema 8) for bitwise restore.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's
@@ -596,8 +599,9 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
-prepare and late-arrival port shares travel in `ThermalSnapshot` schema `7`;
-the non-port environmental term is recomputed by `prepare_inputs` and a
+prepare port input vector and late-arrival delta travel in
+`ThermalSnapshot` schema `8`; the non-port environmental term is recomputed
+by `prepare_inputs` and a
 standalone caller restoring a snapshot with nonzero solar or interior
 longwave injection must prepare before solving.
 

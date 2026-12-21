@@ -17,12 +17,13 @@
 //! regression harness: those targets are untouched and keep running.
 //!
 //! Re-measured post-Woodbury and ideal-capacity environmental and non-HVAC
-//! port netting (2026-12-20): all five asserted metrics sit outside their
-//! bands - Case 600 annual heating 4799.567842 against the 4504 ceiling, Case
-//! 395 annual heating 4385.568651 against the 4565 floor, Case 900 annual
-//! heating 1969.527134 against the 1814 ceiling, Case 600FF peak zone
-//! temperature 70.273075 against the 68.4 ceiling, and Case 900FF minimum
-//! zone temperature -0.145151 against the 0.6 floor.
+//! port netting, including late-arrival surface gains and the inclusive
+//! cooling-bound target (2026-12-20): all five asserted metrics sit outside
+//! their bands - Case 600 annual heating 4731.259338 against the 4504
+//! ceiling, Case 395 annual heating 4385.627135 against the 4565 floor, Case
+//! 900 annual heating 1949.730521 against the 1814 ceiling, Case 600FF peak
+//! zone temperature 70.273075 against the 68.4 ceiling, and Case 900FF
+//! minimum zone temperature -0.145151 against the 0.6 floor.
 //! The bands and the selection are unchanged; each residual remains the
 //! attribution study's object.
 //!

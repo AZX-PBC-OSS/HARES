@@ -346,7 +346,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 38).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 39).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -2092,8 +2092,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   that column: the prepare build's current convective non-HVAC gains plus the
   radiant and shortwave air shares (less the HVAC convective categories), and
   the previous integrate's late-arrival equipment share for gains deposited
-  after prepare (plug loads, appliances, generators, batteries). Cycling
-  equipment keeps the previous integrate's convective-only non-HVAC share for
+  after prepare (plug loads, appliances, generators, batteries). The late
+  estimate covers only the zone sensible column, not late radiant or
+  shortwave injections into surface columns, so those late equipment gains
+  can still miss the one-step target. Cycling equipment keeps the previous
+  integrate's convective-only non-HVAC share for
   `netted_cycling_duty`. `ThermalSnapshot` schema moves from `6` to `7` to
   carry the prepare port share and late-arrival equipment share, and
   `CHECKPOINT_VERSION` moves from `37` to `38` (from `5` and `36` before this
