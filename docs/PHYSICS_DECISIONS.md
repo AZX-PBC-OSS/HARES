@@ -6167,7 +6167,7 @@ slack, changes the BESTEST rows: from the prior pin Case 600 heating
 `5018.40 -> 5067.89` kWh (over, baseline refreshed); Case 900 heating
 `1969.53 -> 1949.73` kWh (over, baseline refreshed) and cooling
 `2497.96 -> 2521.84` kWh (in band); Case 920 heating `4035.94 -> 4008.20`
-kWh (over, baseline refreshed) and cooling `2746.88 -> 2787.25` kWh (in
+kWh (over, baseline refreshed) and cooling `2768.23 -> 2787.25` kWh (in
 band); Case 950 cooling `843.25 -> 856.82` kWh (over, baseline refreshed);
 Case 395 heating `4385.57 -> 4385.63` kWh and cooling `11.08 -> 12.60` kWh
 (both pinned to the measured bits). Free-float Cases 600FF/900FF stay
@@ -6183,7 +6183,7 @@ annual horizon. The opt-in annual regression reproduces these figures with
 it is ignored by default, while the committed 14-day regression suite
 (`tests/bestest/timestep_sweep.rs`) bounds every refinement unconditionally
 within 5 percent of the finest limit (worst 3600-to-300 drift: Case 640
-heating 1.63 percent and Case 600 cooling 1.08 percent, down from 5.29
+heating 3.23 percent; Case 600 cooling 1.08 percent, down from 5.29
 percent before the netting repair) and keeps monotonicity as a diagnostic
 only. The same change re-captures ten golden manifests (values in
 `docs/python.md` under "Numeric changes"), and the alignment record is

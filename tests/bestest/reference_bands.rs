@@ -215,7 +215,7 @@ pub fn core_reference_bands(case_id: &str) -> Vec<ReferenceBand> {
         // in-band under the initial full-column Woodbury coupling: Case 650
         // (cooling 4536.8 in [4186, 4945]) and Case 950 (cooling 685.1 in
         // [586, 707]). Subsequent ideal-capacity environmental and non-HVAC
-        // port netting moves them above their ceilings (5018.4 and 843.2
+        // port netting moves them above their ceilings (5067.9 and 856.8
         // respectively), pinned as measured drift baselines. Widening or
         // ignoring the bands is forbidden either way.
         "650" => vec![

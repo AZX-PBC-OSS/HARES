@@ -309,45 +309,48 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// 685.11 (both in band). The remaining out-of-band rows are pinned at their
 /// measured baselines; no band widened.
 /// Re-measured 2026-12-20 (the ideal-capacity solve nets the prepare
-/// build's non-HVAC port share, including radiant and shortwave air shares,
-/// plus the late-arrival equipment share estimated by the last integrate,
-/// alongside the current step's non-port environmental injection): netting
-/// the radiant air share moves every conditioned row slightly toward less
-/// heating and more cooling. Case 600 heating 4796.92 -> 4799.57, cooling
-/// 5376.50 -> 5896.65; 640 heating energy 3065.45 -> 3030.18, cooling
-/// 5708.17 -> 5708.90; 650 cooling 4536.83 -> 5018.40; 900 heating 1974.31
-/// -> 1969.53, cooling 2192.79 -> 2497.96; 920 heating 4104.69 -> 4035.94,
-/// cooling 2606.69 -> 2768.23; 950 cooling 685.11 -> 843.25. Case 600
-/// cooling, 900 cooling, and 920 cooling sit inside their bands and retire
-/// their baselines. The free-float cases 600FF and 900FF and the in-depth
-/// controls 195 and 395 are bitwise unchanged. Annual 3600/900/300 s sweeps
-/// over the committed `600.toml` and `900.toml` fixtures
-/// (`duration = 31536000`, start `2024-01-01T00:00:00-07:00`) measure Case
-/// 600 heating 4799.57/4733.76/4729.54 kWh and cooling
-/// 5896.65/6034.27/6071.06 kWh, and Case 900 heating 1969.53/1934.08/1927.22
-/// kWh and cooling 2497.96/2535.44/2551.84 kWh under this netting; all sit
-/// within 3 percent of the 300 s limit. Reproduce them with `cargo test
-/// --release -p hares-core --test bestest
+/// build's full non-HVAC port input vector, including radiant and shortwave
+/// surface contributions, plus the full-column late-arrival delta estimated
+/// by the last integrate, alongside the current step's non-port environmental
+/// injection, and the ideal controller's inclusive cooling bound carries a
+/// 1e-9 C round-off slack): the conditioned rows move with the corrected
+/// delivery and bound. Case 600 heating 4799.57 -> 4731.26, cooling 5896.65
+/// -> 5941.88; 640 heating energy 3030.18 -> 2977.37, cooling 5708.90 ->
+/// 5756.88; 650 cooling 5018.40 -> 5067.89; 900 heating 1969.53 -> 1949.73,
+/// cooling 2497.96 -> 2521.84; 920 heating 4035.94 -> 4008.20, cooling
+/// 2768.23 -> 2787.25; 950 cooling 843.25 -> 856.82; 395 heating 4385.57 ->
+/// 4385.63, cooling 11.08 -> 12.60. Case 600, 640, 900, and 920 cooling sit
+/// inside their bands and retire their baselines; Case 600/640/900/920
+/// heating, 650/950 cooling, and 395 heating remain out of band on their
+/// refreshed baselines. The free-float cases 600FF and 900FF and the in-depth
+/// control 195 are bitwise unchanged. Annual 3600/900/300 s sweeps over the
+/// committed `600.toml` and `900.toml` fixtures (`duration = 31536000`, start
+/// `2024-01-01T00:00:00-07:00`) measure Case 600 heating
+/// 4731.26/4719.54/4726.87 kWh and cooling 5941.88/6044.99/6073.13 kWh, and
+/// Case 900 heating 1949.73/1928.64/1926.12 kWh and cooling
+/// 2521.84/2542.61/2553.32 kWh under this netting; all sit within 3 percent
+/// of the 300 s limit. Reproduce them with `cargo test --release -p
+/// hares-core --test bestest
 /// timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
 /// -- --exact --ignored --nocapture`; the annual check is ignored by default,
 /// while the routine regression suite runs 14-day windows. No band widened.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
-        // 600: heating 4799.57 vs band [3993, 4504] (over the ceiling);
-        // cooling 5896.65 returns inside [5432, 6162] and retires its
-        // baseline. 640: heating energy 3030.18 vs [2403, 2682] (over the
-        // ceiling). 650: cooling 5018.40 vs [4186, 4945] (over the ceiling).
+        // 600: heating 4731.26 vs band [3993, 4504] (over the ceiling);
+        // cooling 5941.88 returns inside [5432, 6162] and retires its
+        // baseline. 640: heating energy 2977.37 vs [2403, 2682] (over the
+        // ceiling). 650: cooling 5067.89 vs [4186, 4945] (over the ceiling).
         ("600", AnnualHeatingLoadKwh) => 4731.259338186988,
         ("640", AnnualHeatingEnergyKwh) => 2977.3667788010866,
         ("650", AnnualCoolingLoadKwh) => 5067.894068084766,
-        // 395: the zero-column control's heating 4385.57 vs band 4565-5145
-        // (below the floor; cooling 11.08 in [4, 21]). The 195 twin (the same
+        // 395: the zero-column control's heating 4385.63 vs band 4565-5145
+        // (below the floor; cooling 12.60 in [4, 21]). The 195 twin (the same
         // envelope at emittance 0.1) lands in band; the emittance-0.9 row
         // carries the modeling-choice aggregate the function doc names.
         ("395", AnnualHeatingLoadKwh) => 4385.627135481703,
-        // 900: heating 1969.53 vs band 1379-1814 (over the ceiling); cooling
-        // 2497.96 returns inside [2267, 2714] and retires its baseline.
+        // 900: heating 1949.73 vs band 1379-1814 (over the ceiling); cooling
+        // 2521.84 returns inside [2267, 2714] and retires its baseline.
         ("900", AnnualHeatingLoadKwh) => 1949.7305210756579,
         // 600FF: peak 70.27 vs band 62.4-68.4 (still over); min -12.79 in
         // [-13.8, -9.9]. Free-float cases are bitwise unchanged.
@@ -355,10 +358,10 @@ fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
         // 900FF: peak 44.74 in [43.3, 46.0] (baseline withdrawn); min -0.15
         // vs 0.6-2.2 (under the floor).
         ("900FF", MinZoneTempC) => -0.1451513774650509,
-        // 920: heating 4035.94 vs band [2956, 3607] (over the ceiling);
-        // cooling 2768.23 in [2549, 3128].
+        // 920: heating 4008.20 vs band [2956, 3607] (over the ceiling);
+        // cooling 2787.25 in [2549, 3128].
         ("920", AnnualHeatingLoadKwh) => 4008.195225933356,
-        // 950: cooling 843.25 vs band [586, 707] (over the ceiling).
+        // 950: cooling 856.82 vs band [586, 707] (over the ceiling).
         ("950", AnnualCoolingLoadKwh) => 856.8234576161074,
         _ => return None,
     })
