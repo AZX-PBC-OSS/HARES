@@ -612,6 +612,17 @@ by `prepare_inputs` and a
 standalone caller restoring a snapshot with nonzero solar or interior
 longwave injection must prepare before solving.
 
+A failed prepare or integrate does not publish its staged input or coupling
+state. Both phases also roll back the checkpointed exterior and interior
+radiative warm starts, so correcting the input and retrying does not reuse a
+surface state produced by the failed build. `DomainSolver::resolve` wraps its
+prepare and integrate phases in one transaction: if either phase fails, it
+restores the committed state captured at resolve entry, including the
+non-serialized non-port environmental share and other solve-read state, so the
+untouched-state contract holds at the public boundary as well. Per-step
+diagnostic and reusable scratch buffers may be rebuilt on that retry; they are
+not committed thermal state.
+
 ### EnvelopeComponentGains
 
 Populated by tracking u-vector sums before/after each application phase:

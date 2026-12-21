@@ -2051,6 +2051,46 @@ impl ThermalSolver {
         (z, converged)
     }
 
+    /// Save the persisted radiative warm starts before a speculative build.
+    fn save_lwr_warm_starts(&mut self) {
+        self.ext_temps_save_buf
+            .copy_from_slice(&self.exterior_surface_temps);
+        for (save, committed) in self
+            .interior_surface_temps_save_buf
+            .iter_mut()
+            .zip(&self.interior_surface_temps)
+        {
+            save.copy_from_slice(committed);
+        }
+        for (save, committed) in self
+            .interior_surface_prev_temps_save_buf
+            .iter_mut()
+            .zip(&self.interior_surface_prev_temps)
+        {
+            save.copy_from_slice(committed);
+        }
+    }
+
+    /// Restore the persisted radiative warm starts after a failed build.
+    fn restore_lwr_warm_starts(&mut self) {
+        self.exterior_surface_temps
+            .copy_from_slice(&self.ext_temps_save_buf);
+        for (committed, save) in self
+            .interior_surface_temps
+            .iter_mut()
+            .zip(&self.interior_surface_temps_save_buf)
+        {
+            committed.copy_from_slice(save);
+        }
+        for (committed, save) in self
+            .interior_surface_prev_temps
+            .iter_mut()
+            .zip(&self.interior_surface_prev_temps_save_buf)
+        {
+            committed.copy_from_slice(save);
+        }
+    }
+
     /// Phase 1: build input vector and coupling from current weather/solar/infiltration.
     /// Stores results in `last_u` and `last_coupling` so that
     /// `solve_ideal_capacity_for_target` sees current-step data.
@@ -2082,6 +2122,7 @@ impl ThermalSolver {
         control: AirflowControl,
     ) -> Result<(), HaresError> {
         let previous_active_flow_model = self.active_flow_model;
+        self.save_lwr_warm_starts();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_trial_u
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2093,6 +2134,7 @@ impl ThermalSolver {
             // last_coupling so it cannot mix the failed step's inputs with the
             // previously committed operator.
             self.active_flow_model = previous_active_flow_model;
+            self.restore_lwr_warm_starts();
             if !self.config.floor_buoyancy_surfaces.is_empty() {
                 self.floor_buoyancy_pre_u
                     .copy_from(&self.floor_buoyancy_trial_u);
@@ -2120,14 +2162,9 @@ impl ThermalSolver {
         // rebuilt below: any shared ideal-capacity prefix is stale.
         self.invalidate_shared_prefix();
 
-        self.ext_temps_save_buf
-            .copy_from_slice(&self.exterior_surface_temps);
-        let inputs = self.build_input_vector(ports, env, true, control);
-        // A fail-closed environment build is still a prepare attempt: do not
-        // let solves completed before the error advance the pre-step snapshot.
+        let (mut u, latent) = self.build_input_vector(ports, env, true, control)?;
         self.exterior_surface_temps
             .copy_from_slice(&self.ext_temps_save_buf);
-        let (mut u, latent) = inputs?;
 
         self.build_coupling()?;
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
@@ -2255,6 +2292,7 @@ impl ThermalSolver {
     ) -> Result<(), HaresError> {
         let previous_active_flow_model = self.active_flow_model;
         let previous_input_phase = self.input_phase;
+        self.save_lwr_warm_starts();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u_save_buf
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2270,6 +2308,7 @@ impl ThermalSolver {
             // background refill instead of reusing the failed step's scratch.
             self.active_flow_model = previous_active_flow_model;
             self.input_phase = previous_input_phase;
+            self.restore_lwr_warm_starts();
             if !self.config.floor_buoyancy_surfaces.is_empty() {
                 self.floor_buoyancy_pre_u
                     .copy_from(&self.floor_buoyancy_pre_u_save_buf);
@@ -3209,8 +3248,153 @@ impl ThermalSolver {
         Ok(())
     }
 
+    /// Capture the committed state `resolve_internal` must restore when either
+    /// phase fails, reusing preallocated buffers so the steady-state hot path
+    /// stays allocation-free.
+    fn capture_resolve_backup(&mut self) {
+        let backup = &mut self.resolve_backup;
+        backup.x.copy_from(&self.x);
+        backup.last_u.copy_from(&self.last_u);
+        backup
+            .floor_buoyancy_pre_u
+            .copy_from(&self.floor_buoyancy_pre_u);
+        backup
+            .exterior_surface_temps
+            .copy_from_slice(&self.exterior_surface_temps);
+        for (save, committed) in backup
+            .interior_surface_temps
+            .iter_mut()
+            .zip(&self.interior_surface_temps)
+        {
+            save.copy_from_slice(committed);
+        }
+        for (save, committed) in backup
+            .interior_surface_prev_temps
+            .iter_mut()
+            .zip(&self.interior_surface_prev_temps)
+        {
+            save.copy_from_slice(committed);
+        }
+        backup.last_coupling.clear();
+        backup.last_coupling.extend_from_slice(&self.last_coupling);
+        backup.last_diag_coupling.clear();
+        match &self.last_diag_coupling {
+            Some(diag) => {
+                backup.last_diag_coupling.extend_from_slice(diag);
+                backup.last_diag_coupling_present = true;
+            }
+            None => backup.last_diag_coupling_present = false,
+        }
+        backup.active_flow_model = self.active_flow_model;
+        backup.input_phase = self.input_phase;
+        backup
+            .non_hvac_port_input_w
+            .copy_from(&self.non_hvac_port_input_w);
+        backup
+            .late_non_hvac_port_input_delta
+            .copy_from(&self.late_non_hvac_port_input_delta);
+        backup.non_hvac_zone_input_w.clear();
+        backup.non_hvac_zone_input_w.extend(
+            self.non_hvac_zone_input_w
+                .iter()
+                .map(|(&zone, &w)| (zone, w)),
+        );
+        backup.non_port_zone_input_w.clear();
+        backup.non_port_zone_input_w.extend(
+            self.non_port_zone_input_w
+                .iter()
+                .map(|(&zone, &w)| (zone, w)),
+        );
+        backup.ideal_capacity_degraded_zones.clear();
+        backup
+            .ideal_capacity_degraded_zones
+            .extend(self.ideal_capacity_degraded_zones.iter().copied());
+        backup.last_prepared_natural_vent_flow_m3_s = self.last_prepared_natural_vent_flow_m3_s;
+    }
+
+    /// Restore the committed state captured before `resolve_internal`: both
+    /// phases are rolled back together so a failed resolve leaves the
+    /// simulation state at its entry point rather than at the committed
+    /// prepare, including the non-serialized non-port environmental share.
+    fn restore_resolve_backup(&mut self) {
+        let backup = &self.resolve_backup;
+        self.active_flow_model = backup.active_flow_model;
+        self.input_phase = backup.input_phase;
+        self.x.copy_from(&backup.x);
+        self.last_u.copy_from(&backup.last_u);
+        self.floor_buoyancy_pre_u
+            .copy_from(&backup.floor_buoyancy_pre_u);
+        self.exterior_surface_temps
+            .copy_from_slice(&backup.exterior_surface_temps);
+        for (committed, save) in self
+            .interior_surface_temps
+            .iter_mut()
+            .zip(&backup.interior_surface_temps)
+        {
+            committed.copy_from_slice(save);
+        }
+        for (committed, save) in self
+            .interior_surface_prev_temps
+            .iter_mut()
+            .zip(&backup.interior_surface_prev_temps)
+        {
+            committed.copy_from_slice(save);
+        }
+        self.last_coupling.clone_from(&backup.last_coupling);
+        if backup.last_diag_coupling_present {
+            match &mut self.last_diag_coupling {
+                Some(diag) => diag.clone_from(&backup.last_diag_coupling),
+                None => self.last_diag_coupling = Some(backup.last_diag_coupling.clone()),
+            }
+        } else {
+            self.last_diag_coupling = None;
+        }
+        self.coupling_buf.clone_from(&self.last_coupling);
+        match &self.last_diag_coupling {
+            Some(diag) => self.diag_coupling_buf.clone_from(diag),
+            None => self.diag_coupling_buf.clear(),
+        }
+        self.non_hvac_port_input_w
+            .copy_from(&backup.non_hvac_port_input_w);
+        self.late_non_hvac_port_input_delta
+            .copy_from(&backup.late_non_hvac_port_input_delta);
+        self.non_hvac_zone_input_w.clear();
+        self.non_hvac_zone_input_w.extend(
+            backup
+                .non_hvac_zone_input_w
+                .iter()
+                .map(|(&zone, &w)| (zone, w)),
+        );
+        self.non_port_zone_input_w.clear();
+        self.non_port_zone_input_w.extend(
+            backup
+                .non_port_zone_input_w
+                .iter()
+                .map(|(&zone, &w)| (zone, w)),
+        );
+        self.ideal_capacity_degraded_zones.clear();
+        self.ideal_capacity_degraded_zones
+            .extend(backup.ideal_capacity_degraded_zones.iter().copied());
+        self.last_prepared_natural_vent_flow_m3_s = backup.last_prepared_natural_vent_flow_m3_s;
+        self.non_port_zone_input_buf.clear();
+        self.non_hvac_port_input_buf.fill(0.0);
+        self.raw_coupling_buf.clear();
+        self.legacy_coupling_buf.clear();
+        self.invalidate_shared_prefix();
+        self.invalidate_n_x();
+        self.invalidate_woodbury_factorization();
+        self.airflow_cache.invalidate();
+        self.env_cache_valid = false;
+    }
+
     /// Convenience: calls both phases with the same ports/env.
     /// Used by `DomainSolver::resolve` for non-dwelling callers.
+    ///
+    /// The two phases are transactional together: if either prepare or
+    /// integrate fails, the solver restores the committed state captured at
+    /// entry rather than the just-committed prepare, honoring the
+    /// `DomainSolver::resolve` contract that a failing step leaves the
+    /// simulation state untouched.
     pub(super) fn resolve_internal(
         &mut self,
         ports: &PortSlots,
@@ -3222,8 +3406,14 @@ impl ThermalSolver {
         // dwelling pipeline to set it; the solver's actual-port failsafe and
         // its legacy port-derived dehumidifier scope still apply.
         let control = AirflowControl::default();
-        self.prepare_inputs_inner(ports, env, control)?;
-        self.integrate_inner(ports, env, out, control)
+        self.capture_resolve_backup();
+        let result = self
+            .prepare_inputs_inner(ports, env, control)
+            .and_then(|()| self.integrate_inner(ports, env, out, control));
+        if result.is_err() {
+            self.restore_resolve_backup();
+        }
+        result
     }
 
     // ── Design-day autosizing ───────────────────────────────────────────────────

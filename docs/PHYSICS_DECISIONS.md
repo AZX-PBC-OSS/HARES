@@ -6128,7 +6128,15 @@ and IdealHVAC under-cooled by that amount, overshooting the setpoint by
 `g_zone(dt) * env_u_z` (`+1.77 K` at 3600 s versus `+0.72 K` at 300 s on
 sunlit Case 600). `build_input_vector` now stages those column values and
 commits them only after every fallible step of the build succeeds; the solve
-subtracts that zero-lag term together with the non-HVAC port share.
+subtracts that zero-lag term together with the non-HVAC port share. The
+exterior and interior ScriptF radiative warm starts are likewise saved before
+a speculative prepare or integrate and restored if that phase fails, so a
+retry cannot inherit surface state from the rejected build. The public
+`DomainSolver::resolve` entry point also runs its prepare and integrate phases
+as one transaction: a failure in either phase restores the committed state
+captured at resolve entry, including the non-serialized non-port environmental
+share and other solve-read state, rather than leaving the just-committed
+prepare in place.
 
 The first port-share repair also exposed that the previous integrate's
 convective-only share was both stale and incomplete: the production pipeline

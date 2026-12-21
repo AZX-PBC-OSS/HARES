@@ -227,6 +227,33 @@ struct FloorBuoyancyResponse {
 /// infiltration pass without hashing.
 type ZoneLatentLoads = Vec<(ZoneId, f64)>;
 
+/// Committed state captured before [`ThermalSolver::resolve_internal`] runs
+/// its prepare and integrate phases. A failure in either phase restores this
+/// backup so the public `DomainSolver::resolve` contract leaves the simulation
+/// state untouched. Every field is sized to the solver's dimensions at
+/// construction so capture allocates nothing.
+#[derive(Debug, Clone)]
+struct ThermalResolveBackup {
+    x: DVector<f64>,
+    last_u: DVector<f64>,
+    floor_buoyancy_pre_u: DVector<f64>,
+    exterior_surface_temps: Vec<f64>,
+    interior_surface_temps: Vec<Vec<f64>>,
+    interior_surface_prev_temps: Vec<Vec<f64>>,
+    last_coupling: Vec<ColumnCoupling>,
+    last_diag_coupling: Vec<(usize, f64, f64)>,
+    last_diag_coupling_present: bool,
+    active_flow_model: Option<usize>,
+    input_phase: ThermalInputPhase,
+    non_hvac_port_input_w: DVector<f64>,
+    late_non_hvac_port_input_delta: DVector<f64>,
+    non_hvac_zone_input_w: HashMap<ZoneId, f64>,
+    non_port_zone_input_w: HashMap<ZoneId, f64>,
+    ideal_capacity_degraded_zones: HashSet<ZoneId>,
+    last_prepared_natural_vent_flow_m3_s: f64,
+}
+
+
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -324,6 +351,10 @@ pub struct ThermalSolver {
     /// Model variant the Woodbury scratch was factored against; `None` when
     /// the scratch carries no valid factorization.
     woodbury_factorized_model: Option<ActiveModelToken>,
+    /// Preallocated pre-resolve committed state used to make
+    /// [`Self::resolve_internal`] transactional across its prepare and
+    /// integrate phases.
+    resolve_backup: ThermalResolveBackup,
     /// The step's active ventilation-flow model variant: `Some` when the
     /// step's scheduled flow value matches one of the config's variants (the
     /// discretization whose continuous matrices carry that flow's
@@ -340,9 +371,9 @@ pub struct ThermalSolver {
     /// Per-exterior-surface converged surface temperatures [°C] for LWR continuity.
     /// Indexed parallel to `config.exterior_surfaces`.
     exterior_surface_temps: Vec<f64>,
-    /// Persistent save buffer for `exterior_surface_temps`:
-    /// `prepare_inputs_inner` copies the temperatures in before
-    /// `build_input_vector` mutates them and copies them back afterwards
+    /// Persistent save buffer for `exterior_surface_temps`: input builds copy
+    /// the temperatures in before mutation; prepare restores them after its
+    /// environment capture, and either phase restores them after a failure
     /// (was a per-step `Vec` clone).
     ext_temps_save_buf: Vec<f64>,
     /// Last-step component gains for output/diagnostics.
@@ -360,6 +391,9 @@ pub struct ThermalSolver {
     /// Persistent previous-iteration interior surface temperatures [°C] used by
     /// heavy-ball damping, indexed parallel to `interior_surface_temps`.
     interior_surface_prev_temps: Vec<Vec<f64>>,
+    /// Pre-allocated warm-start backups for failed prepare/integrate rollback.
+    interior_surface_temps_save_buf: Vec<Vec<f64>>,
+    interior_surface_prev_temps_save_buf: Vec<Vec<f64>>,
     /// Pre-allocated buffer for infiltration couplings returned by build_input_vector.
     infiltration_buf: Vec<InfiltrationCoupling>,
     /// Bitwise-keyed cache of the infiltration/ventilation solve: its
@@ -2378,6 +2412,31 @@ impl ThermalSolver {
             config.soil_diffusivity_m2_per_day,
         );
 
+        let resolve_backup = ThermalResolveBackup {
+            x: DVector::zeros(n_states),
+            last_u: DVector::zeros(n_inputs),
+            floor_buoyancy_pre_u: DVector::zeros(n_inputs),
+            exterior_surface_temps: vec![0.0; n_ext_surfaces],
+            interior_surface_temps: interior_surface_temps
+                .iter()
+                .map(|zone| vec![0.0; zone.len()])
+                .collect(),
+            interior_surface_prev_temps: interior_surface_prev_temps
+                .iter()
+                .map(|zone| vec![0.0; zone.len()])
+                .collect(),
+            last_coupling: Vec::with_capacity(max_column_couplings),
+            last_diag_coupling: Vec::with_capacity(max_diag_couplings),
+            last_diag_coupling_present: false,
+            active_flow_model: None,
+            input_phase: ThermalInputPhase::Unprepared,
+            non_hvac_port_input_w: DVector::zeros(n_inputs),
+            late_non_hvac_port_input_delta: DVector::zeros(n_inputs),
+            non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            non_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            ideal_capacity_degraded_zones: HashSet::with_capacity(n_zones_for_latent),
+            last_prepared_natural_vent_flow_m3_s: 0.0,
+        };
         Ok(Self {
             model,
             wiring,
@@ -2411,6 +2470,7 @@ impl ThermalSolver {
             legacy_coupling_buf,
             woodbury_scratch,
             woodbury_factorized_model: None,
+            resolve_backup,
             active_flow_model: None,
             last_coupling,
             last_diag_coupling,
@@ -2487,6 +2547,8 @@ impl ThermalSolver {
             interior_surf_temps_buf: Vec::with_capacity(max_interior_surfaces),
             interior_surf_base_buf: Vec::with_capacity(max_interior_surfaces),
             interior_surf_prev_buf: Vec::with_capacity(max_interior_surfaces),
+            interior_surface_temps_save_buf: interior_surface_temps.clone(),
+            interior_surface_prev_temps_save_buf: interior_surface_prev_temps.clone(),
             interior_surface_temps,
             interior_surface_prev_temps,
             infiltration_buf: Vec::with_capacity(env.zones.len()),

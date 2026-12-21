@@ -1477,6 +1477,7 @@ fn failed_integrate_preserves_committed_floor_buoyancy_capacity_inputs() {
     solver.prepare_inputs(&ports, &env).unwrap();
     let committed_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
     assert!(committed_capacity_w.is_finite() && committed_capacity_w < 0.0);
+    let committed_snapshot = solver.snapshot_state();
 
     let mut changed_env = env.clone();
     changed_env.weather.outdoor_temp_c = -10.0;
@@ -1491,12 +1492,97 @@ fn failed_integrate_preserves_committed_floor_buoyancy_capacity_inputs() {
         .integrate(&ports, &changed_env, &mut out)
         .expect_err("a non-finite integrated input must fail the coupled step");
 
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed integrate must preserve every checkpointed committed state field"
+    );
     let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
     assert_eq!(
         recovered_capacity_w.to_bits(),
         committed_capacity_w.to_bits(),
         "a failed integrate must preserve the committed buoyancy background and coupling: \
          before={committed_capacity_w}, after={recovered_capacity_w}"
+    );
+}
+
+#[test]
+fn failed_integrate_preserves_committed_exterior_warm_start() {
+    let (mut solver, mut env) = prepared_iterative_exterior_solver();
+    let committed_snapshot = solver.snapshot_state();
+    let mut ports = common::radiant_ports(0.0);
+    ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    env.weather.outdoor_temp_c = -10.0;
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .integrate(&ports, &env, &mut out)
+        .expect_err("the coupled step must reject the non-finite input");
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed integrate must not advance the checkpointed exterior warm start"
+    );
+}
+
+#[test]
+fn failed_resolve_preserves_committed_simulation_state() {
+    let (mut solver, mut env) = prepared_iterative_exterior_solver();
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .resolve(
+            &PortSlots::default(),
+            &env,
+            Duration::from_secs(3600),
+            &mut out,
+        )
+        .unwrap();
+    let committed_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 21.0);
+    assert!(committed_capacity_w.is_finite());
+    let committed_snapshot = solver.snapshot_state();
+
+    let mut ports = common::radiant_ports(0.0);
+    ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    env.weather.outdoor_temp_c = -10.0;
+    solver
+        .resolve(&ports, &env, Duration::from_secs(3600), &mut out)
+        .expect_err("the coupled step must reject the non-finite input");
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed resolve must leave the simulation state untouched"
+    );
+    let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 21.0);
+    assert_eq!(
+        recovered_capacity_w.to_bits(),
+        committed_capacity_w.to_bits(),
+        "a failed resolve must preserve the non-serialized non-port environmental share: \
+         before={committed_capacity_w}, after={recovered_capacity_w}"
+    );
+}
+
+#[test]
+fn failed_prepare_preserves_committed_exterior_warm_start() {
+    let (mut solver, mut env) = prepared_iterative_exterior_solver();
+    let committed_snapshot = solver.snapshot_state();
+    env.weather.outdoor_temp_c = -10.0;
+    env.weather.pressure_kpa = f64::NAN;
+    solver
+        .prepare_inputs(&PortSlots::default(), &env)
+        .expect_err("invalid air density must fail the prepare");
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed prepare must not advance the checkpointed exterior warm start"
     );
 }
 
@@ -1824,6 +1910,15 @@ fn design_day_solver_with_opaque_surface_layout(
         ..ThermalSolverConfig::new(ZONE)
     };
     ThermalSolver::new(model, wiring, config, 3600.0, &env, 21.0).unwrap()
+}
+
+fn prepared_iterative_exterior_solver() -> (ThermalSolver, EnvironmentState) {
+    let mut solver = design_day_solver_with_opaque_surface_skin(Some(0.5), 0.8, 0.9, 0.001, 4);
+    solver.set_ventilation_flow(0.05).unwrap();
+    let mut env = make_env(21.0, 30.0, 17.0);
+    env.time_res = chrono::TimeDelta::seconds(3600);
+    solver.prepare_inputs(&PortSlots::default(), &env).unwrap();
+    (solver, env)
 }
 
 /// Heating autosizing must apply the same opaque exterior longwave coupling
@@ -2695,6 +2790,7 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
         .unwrap();
     let committed_capacity_w = direct_solver.solve_ideal_capacity_for_target(ZONE, target_c);
     let committed_non_hvac_w = direct_solver.non_hvac_zone_inputs()[&ZONE];
+    let committed_snapshot = direct_solver.snapshot_state();
     let mut non_finite_ports = pre_prepare_ports.clone();
     non_finite_ports.thermal[0].add(
         f64::INFINITY,
@@ -2709,6 +2805,11 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
         err.to_string().contains("non-finite"),
         "the failure must identify the non-finite input: {err}"
     );
+    assert_eq!(
+        direct_solver.snapshot_state(),
+        committed_snapshot,
+        "a failed integrate must preserve the checkpointed interior LWR warm starts"
+    );
     let recovered_capacity_w = direct_solver.solve_ideal_capacity_for_target(ZONE, target_c);
     assert_eq!(
         recovered_capacity_w.to_bits(),
@@ -2720,6 +2821,18 @@ fn ideal_capacity_lands_on_target_with_environmental_and_changing_port_injection
         direct_solver.non_hvac_zone_inputs()[&ZONE].to_bits(),
         committed_non_hvac_w.to_bits(),
         "a failed integrate must preserve the committed cycling-duty share"
+    );
+
+    let mut invalid_env = env_dark.clone();
+    invalid_env.weather.outdoor_temp_c = -5.0;
+    invalid_env.weather.pressure_kpa = f64::NAN;
+    direct_solver
+        .prepare_inputs(&pre_prepare_ports, &invalid_env)
+        .expect_err("invalid air density must fail the prepare");
+    assert_eq!(
+        direct_solver.snapshot_state(),
+        committed_snapshot,
+        "a failed prepare must preserve the checkpointed interior LWR warm starts"
     );
 }
 
