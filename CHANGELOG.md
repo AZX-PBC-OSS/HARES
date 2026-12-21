@@ -23,22 +23,23 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   assignment, and atomic rollback. `GSHPHeater`, `GSHPCooler`, `CookingRange`,
   and `ClothesDryer` join the typed Python equipment wrappers; `ASHPHeater`
   and `MSHPHeater` expose `cop`, `hp_lockout_temp_c`, and
-  `er_lockout_temp_c`; storage water heaters expose `ua_w_per_k` and
-  `jacket_r_value_m2_k_w` and report `ua_w_per_k` in the resolved-parameter
-  read-back. Live roster changes reconcile surviving schedule columns and
-  shared wet-appliance hot-water draws, revert or re-pair shared forced-air
-  blower design airflow across every mutation entrance, size heating, cooling,
-  and water-heater capacities against the assembly reference, preserve
-  configured heat-pump lockout and backup telemetry, and retain fluid-loop
-  temperatures only for loops whose fluid type is unchanged. Post-step port
-  extension stays monotonic, report schemas stay frozen while metrics and
-  end-use accounting evolve, and equipment identity assignment fails closed at
-  `u32::MAX`. Checkpoints restore onto a dwelling carrying the same final
-  equipment roster and port layout; cross-roster checkpoint reconstruction is
-  not supported. `CHECKPOINT_VERSION` (`36`), the per-equipment logical
-  checkpoint versions, `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`), and
-  `HARESFS\0 ENVELOPE_VERSION` (`3`) are unchanged. The numeric log is in
-  [docs/python.md](docs/python.md) under "Numeric changes".
+  `er_lockout_temp_c`; `GasWaterHeater`, `ElectricResistanceWH`, and
+  `HeatPumpWH` expose `ua_w_per_k` and `jacket_r_value_m2_k_w` and report the
+  configured values in the resolved-parameter read-back. Live roster changes
+  reconcile surviving schedule columns and shared wet-appliance hot-water
+  draws, revert or re-pair shared forced-air blower design airflow across every
+  mutation entrance, size heating, cooling, and water-heater capacities against
+  the assembly reference, preserve configured heat-pump lockout, backup, and
+  compressor-fraction telemetry, and retain fluid-loop temperatures only for
+  loops whose fluid type is unchanged. Post-step port extension stays
+  monotonic, report schemas stay frozen while metrics and end-use accounting
+  evolve, and equipment identity assignment fails closed at `u32::MAX`.
+  Checkpoints restore onto the same equipment roster and port layout they were
+  saved with; cross-roster checkpoint reconstruction is not supported.
+  `CHECKPOINT_VERSION` (`36`), the per-equipment checkpoint versions,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`), and `HARESFS\0 ENVELOPE_VERSION`
+  (`3`) are unchanged. The numeric log is in [docs/python.md](docs/python.md)
+  under "Numeric changes".
 
 - Fixed: dynamic duct thermal and airflow physics, direction-aware
   duct-zone exfiltration, and the corrected static ASHRAE 152 fallback.
