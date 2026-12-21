@@ -34,8 +34,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   loops whose fluid type is unchanged. Post-step port extension stays
   monotonic, report schemas stay frozen while metrics and end-use accounting
   evolve, and equipment identity assignment fails closed at `u32::MAX`.
-  Checkpoints restore onto the same equipment roster and port layout they were
-  saved with; cross-roster checkpoint reconstruction is not supported.
+  Checkpoints restore onto the same equipment roster, port layout, and
+  report/metrics layout they were saved with; reconstruction onto a different
+  roster or output layout is not supported.
   `CHECKPOINT_VERSION` (`36`), the per-equipment checkpoint versions,
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`), and `HARESFS\0 ENVELOPE_VERSION`
   (`3`) are unchanged. The numeric log is in [docs/python.md](docs/python.md)

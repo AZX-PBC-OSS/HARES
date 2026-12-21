@@ -570,8 +570,9 @@ report schema stays frozen and `RunMetrics` end-use accounting evolves.
 Removing or replacing equipment invalidates observation plans compiled
 against its old `EquipmentId`; recompile with
 `Dwelling.observation_plan(fields)`.
-Checkpoints restore onto the same equipment roster and port layout they were
-saved with; cross-roster checkpoint reconstruction is not supported.
+Checkpoints restore onto the same equipment roster, port layout, and
+report/metrics layout they were saved with; reconstruction onto a different
+roster or output layout is not supported.
 
 Heat-pump heater wrappers `ASHPHeater` and `MSHPHeater` expose keyword-only
 `cop`, `hp_lockout_temp_c`, and `er_lockout_temp_c`; `cop` maps to the `COP`
