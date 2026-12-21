@@ -351,8 +351,8 @@ def test_output_columns_present(
 # inclusive) hold each measured pair so the reasons cannot go stale.
 # ---------------------------------------------------------------------------
 
-TRACE_WORST_6H_C = 2.1654
-TRACE_MEAN_48H_C = 0.4102
+TRACE_WORST_6H_C = 2.1927
+TRACE_MEAN_48H_C = 0.4461
 TRACE_HEATING_OCHRE_KWH = 47.052
 # OVERNIGHT_WORST_C updated by the opaque-R precedence row (the
 # numeric-fixes ledger's opaque-R precedence entry, 2026-10-16): the declared
@@ -460,9 +460,17 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # heating draw moves the 48 h record from 23.3257 to 22.4363 kWh (the OCHRE
 # side is the vendor's own, unmoved at 47.052 kWh; the zone-temperature records
 # held inside their 2 percent bounds).
-TRACE_HEATING_HARES_KWH = 22.4363
-OVERNIGHT_WORST_C = 1.0704
-OVERNIGHT_MEAN_C = 0.4112
+# Re-captured 2026-12-20 for terrain- and height-corrected live DOE-2 exterior
+# convection, safeguarded-Newton exterior skin balance, and full-column
+# infiltration coupling (DIVERGENCES D-064): the 48 h heating draw moves
+# 22.4363 to 20.4142 kWh, the worst-6 h zone divergence moves 2.1654 to
+# 2.1927 C, the 48 h mean moves 0.4102 to 0.4461 C, the overnight worst
+# divergence moves 1.0704 to 1.0684 C, and the overnight mean moves 0.4112 to
+# 0.4235 C (the OCHRE side at 47.052 kWh and the window solar records are
+# unchanged).
+TRACE_HEATING_HARES_KWH = 20.4142
+OVERNIGHT_WORST_C = 1.0684
+OVERNIGHT_MEAN_C = 0.4235
 SOLAR_MEAN_RATIO = 0.7393
 SOLAR_WORST_REL_ERR = 0.3913
 
@@ -489,8 +497,9 @@ ENVELOPE_RESPONSE = (
         f"{TRACE_HEATING_OCHRE_KWH:.1f} kWh): HARES converts the single-speed HSPF "
         f"through the OpenStudio-HPXML 47 F gross COP regression while OCHRE keeps "
         f"the seasonal HSPF/3.412141633 conversion, and the HPXML timed "
-        f"reverse-cycle defrost policy with unified DefrostEIRFT evaluation widens "
-        f"the gap."
+        f"reverse-cycle defrost policy with unified DefrostEIRFT evaluation plus "
+        f"live DOE-2 exterior convection and full-column infiltration coupling "
+        f"(DIVERGENCES D-064) widen the gap."
     ),
     raises=AssertionError,
     strict=True,

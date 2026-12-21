@@ -5,9 +5,10 @@ whole-building results are correct.
 
 HARES uses a layered validation strategy: individual physics functions
 are checked against published reference values, equipment models are
-compared against OCHRE as a reference oracle, the thermal envelope is
-validated against ASHRAE 140 (BESTEST) reference bands, and conservation
-laws are enforced at runtime via invariant checks.
+compared against OCHRE as a pinned ballpark and differential reference, the
+thermal envelope is validated against EnergyPlus and ASHRAE correlations,
+analytical balances, and ASHRAE 140 (BESTEST) reference bands, and
+conservation laws are enforced at runtime via invariant checks.
 
 ---
 
@@ -16,9 +17,9 @@ laws are enforced at runtime via invariant checks.
 | Layer | What it validates | Reference source | Location |
 |-------|-------------------|------------------|----------|
 | [Physics properties](#physics-reference-values) | Psychrometrics, convection, infiltration, solar | ASHRAE HOF, PsychroLib, EnergyPlus, ISA 1976 | `hares-physics/tests/physics_validation_tests.rs` |
-| [Equipment parity](#ochre-parity-tests) | HVAC, water heater, DER, loads | OCHRE simulator | `hares-equipment/tests/*_parity.rs` |
-| [Envelope parity](#envelope-oracle-tests) | Zone temperatures, thermal response | OCHRE simulator | `tests/*_oracle.rs` |
-| [Whole-building parity](#ochre-parity-tests) | End-to-end energy, power columns | OCHRE simulator | `tests/python/test_ochre_parity.py` |
+| [Equipment parity](#ochre-parity-tests) | HVAC, water heater, DER, loads | OCHRE ballpark reference | `hares-equipment/tests/*_parity.rs` |
+| [Envelope validation](#envelope-oracle-tests) | Zone temperatures, thermal response, attic surface and zone balances, roof wiring | EnergyPlus/ASHRAE analytical balances and OCHRE ballpark reference | `tests/*_oracle.rs`, `crates/hares-envelope/tests/multi_zone_coupling.rs` |
+| [Whole-building parity](#ochre-parity-tests) | End-to-end energy, power columns | OCHRE ballpark reference | `tests/python/test_ochre_parity.py` |
 | [BESTEST](#bestest-ashrae-140) | Annual loads, peak temperatures | ASHRAE 140-2023 | `tests/bestest/` |
 | [A3 acceptance](#the-normative-a3-acceptance-mode) | The normative software acceptance criteria (single-value ranges, the two dates' hourly comparisons, the minimum-case rule) | ASHRAE 140-2023 Addendum a | `tests/bestest/a3/` |
 | [Empirical validation](#empirical-validation-ashrae-140-section-13) | Steady-state heater energy vs measured ETNA data within measurement uncertainty | ASHRAE 140-2023 Addendum b Section 13 | `tests/etna/` |
@@ -30,11 +31,13 @@ laws are enforced at runtime via invariant checks.
 ## OCHRE Parity Tests
 
 OCHRE ([Blonsky et al. 2021](https://doi.org/10.1016/j.apenergy.2021.116732),
-repo at https://github.com/NREL/OCHRE) is the primary reference oracle,
-vendored as a git submodule at `vendors/OCHRE/`. The pinned commit is
-recorded in the "OCHRE Reference" section above. HARES runs side-by-side
-simulations on identical inputs (same HPXML building description, weather
-file, and schedules) and compares output columns.
+repo at https://github.com/NREL/OCHRE) is the pinned ballpark and differential
+reference for energy and power comparisons, vendored as a git submodule at
+`vendors/OCHRE/`. It is not a correctness oracle for envelope physics:
+EnergyPlus, ASHRAE, and BESTEST own that role. The pinned commit is recorded
+in the "OCHRE Reference" section above. HARES runs side-by-side simulations
+on identical inputs (same HPXML building description, weather file, and
+schedules) and compares output columns.
 
 ### Whole-building parity
 
@@ -74,14 +77,15 @@ Each equipment subsystem has its own parity test against OCHRE:
 ### Envelope oracle tests
 
 These compare HARES thermal envelope response against OCHRE for
-controlled scenarios:
+controlled scenarios and pin the structural wiring and analytical balances:
 
 | Test file | Scenario |
 |-----------|----------|
 | `tests/freefloat_oracle.rs` | No equipment: envelope response only |
-| `tests/conditioned_oracle.rs` | Conditioned envelope: ideal HVAC and dynamic ASHP modes |
+| `tests/conditioned_oracle.rs` | Conditioned envelope: ideal HVAC scheduled setpoint tracking, dynamic ASHP setpoint telemetry and seasonal activation, physical attic invariants, and OCHRE diagnostic output |
 | `tests/envelope_oracle.rs` | Zone temperature evolution |
-| `tests/structural_envelope_oracle.rs` | Structural element validation |
+| `tests/structural_envelope_oracle.rs` | Structural element validation and real HPXML roof wiring |
+| `crates/hares-envelope/tests/multi_zone_coupling.rs` | Multi-zone coupling, the independent EnergyPlus/ASHRAE attic steady-state balance, and its infiltration-coupling timestep invariance |
 
 Fixture data is stored in `tests/fixtures/` under scenario directories
 (`freefloat/`, `conditioned_ideal/`, `conditioned_dynamic/`), each with
@@ -499,7 +503,7 @@ Different validation layers use different tolerance strategies:
 | ASHRAE HOF 2021 Ch. 4 | Natural convection (TARP h formula) |
 | ASHRAE 152-2019 | Duct distribution system efficiency |
 | EnergyPlus Engineering Reference | Film coefficients, water mains, performance curves, defrost |
-| OCHRE (NREL) | Primary reference oracle for equipment and whole-building parity testing |
+| OCHRE (NREL) | Pinned ballpark and differential reference for equipment and whole-building parity testing, not an envelope correctness oracle |
 | PsychroLib | Cross-validation of psychrometric functions |
 | ISA 1976 / ICAO Doc 7488 | Standard atmosphere for altitude corrections |
 | Walker & Wilson 1998 | AIM-2 infiltration model |
@@ -513,7 +517,7 @@ Different validation layers use different tolerance strategies:
 - **Publication:** Blonsky, M., Maguire, J., McKenna, K., Cutler, D., Balamurugan, S. P., & Jin, X. (2021). OCHRE: The Object-oriented, Controllable, High-resolution Residential Energy Model for Dynamic Integration Studies. *Applied Energy*, *290*, 116732. https://doi.org/10.1016/j.apenergy.2021.116732
 - **Status:** Published in Applied Energy (peer-reviewed journal). The NREL technical report NREL/TP-5500-84658 (Maguire et al. 2024) is an example of a study using OCHRE.
 
-HARES vendors OCHRE as a git submodule at `vendors/OCHRE/` and uses it as the primary reference oracle for equipment-level and whole-building parity tests. The specific commit pinned in the submodule is the auditable reference version against which all parity assertions are made. If OCHRE's algorithms change in a future commit, HARES parity tests may begin failing unless the submodule is updated and parity re-validated.
+HARES vendors OCHRE as a git submodule at `vendors/OCHRE/` and uses it as the pinned ballpark and differential reference for equipment-level and whole-building parity tests. The specific commit pinned in the submodule is the auditable reference version against which the parity assertions are made. If OCHRE's algorithms change in a future commit, HARES parity tests may begin failing unless the submodule is updated and parity re-validated.
 
 Commit hash verification: `git submodule status vendors/OCHRE`
 
@@ -523,14 +527,17 @@ Commit hash verification: `git submodule status vendors/OCHRE`
 
 ```bash
 # Physics reference values
-cargo test -p hares-physics physics_validation
+cargo test -p hares-physics --test physics_validation_tests
 
 # Equipment parity against OCHRE
-cargo test -p hares-equipment hvac_parity
-cargo test -p hares-equipment water_heater_parity
+cargo test -p hares-equipment --test hvac_parity
+cargo test -p hares-equipment --test water_heater_parity
 
 # Envelope energy conservation
-cargo test -p hares-envelope solver_energy_conservation
+cargo test -p hares-envelope --test solver_energy_conservation
+
+# Multi-zone coupling and independent attic steady-state balances
+cargo test -p hares-envelope --test multi_zone_coupling
 
 # Envelope oracle (vs OCHRE)
 cargo test -p hares-core -F observe --test freefloat_oracle
@@ -539,8 +546,8 @@ cargo test -p hares-core -F observe --test conditioned_oracle
 # Whole-building parity (requires maturin develop)
 uv run pytest tests/python/test_ochre_parity.py
 
-# BESTEST (long-running, requires --release and --ignored)
-cargo test --release -- --ignored bestest
+# BESTEST (long-running; run in release)
+cargo test -p hares-core --release --test bestest
 
 # All Rust tests
 cargo test

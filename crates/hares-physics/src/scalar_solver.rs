@@ -19,6 +19,26 @@ pub struct ScalarSample {
     pub derivative: f64,
 }
 
+/// A certified solve outcome from [`safeguarded_newton_with_stats`] or
+/// [`safeguarded_newton_with_stats_early_certification`].
+///
+/// `root` is the returned iterate. `iterations` counts the loop iterations
+/// (and therefore interior residual evaluations) performed after the endpoint
+/// check. `bracket_width` is the final sign-change bracket width in the same
+/// units as `x`; an exact zero residual reports `0.0`. `residual` is the
+/// returned root's residual `f(root)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarSolveOutcome {
+    /// The certified root estimate.
+    pub root: f64,
+    /// Loop iterations executed after the initial endpoint evaluation.
+    pub iterations: u32,
+    /// Final certified bracket width (`0.0` for an exact zero root).
+    pub bracket_width: f64,
+    /// Residual `f(root)` at the returned root.
+    pub residual: f64,
+}
+
 /// Failure modes of [`safeguarded_newton`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
@@ -58,10 +78,6 @@ fn bracket_midpoint(lo: f64, hi: f64) -> f64 {
     }
 }
 
-fn smaller_residual_endpoint(lo: f64, f_lo: f64, hi: f64, f_hi: f64) -> f64 {
-    if f_lo.abs() <= f_hi.abs() { lo } else { hi }
-}
-
 /// Maximum consecutive iterations without halving the bracket before forcing
 /// bisection to guarantee geometric progress.
 const MAX_NON_HALVING_ITERS: u32 = 10;
@@ -95,6 +111,7 @@ const MAX_NON_HALVING_ITERS: u32 = 10;
 /// when a residual is non-finite; [`ScalarSolveError::NoSignChange`] when the
 /// endpoints share a sign; and [`ScalarSolveError::IterationLimit`] when
 /// `max_iter` is exhausted.
+#[inline]
 pub fn safeguarded_newton<F>(
     lo: f64,
     hi: f64,
@@ -103,6 +120,77 @@ pub fn safeguarded_newton<F>(
     max_iter: u32,
     eval: F,
 ) -> Result<f64, ScalarSolveError>
+where
+    F: Fn(f64) -> ScalarSample,
+{
+    safeguarded_newton_impl::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
+        .map(|outcome| outcome.root)
+}
+
+/// [`safeguarded_newton`] returning iteration count and the certified bracket
+/// width and residual alongside the root.
+///
+/// The root is bit-for-bit identical to [`safeguarded_newton`]: both call the
+/// polishing kernel. The signature stays allocation-free and keeps the same
+/// convergence and failure contract.
+///
+/// # Errors
+///
+/// Same as [`safeguarded_newton`]: [`ScalarSolveError::InvalidBracket`],
+/// [`ScalarSolveError::NonFiniteEvaluation`],
+/// [`ScalarSolveError::NoSignChange`], or [`ScalarSolveError::IterationLimit`].
+#[inline]
+pub fn safeguarded_newton_with_stats<F>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval: F,
+) -> Result<ScalarSolveOutcome, ScalarSolveError>
+where
+    F: Fn(f64) -> ScalarSample,
+{
+    safeguarded_newton_impl::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
+}
+
+/// [`safeguarded_newton_with_stats`] with early interior bracket certification.
+///
+/// When a Newton step already falls within `0.5 * x_tol` of the estimate, this
+/// variant takes the certification step immediately instead of waiting for a
+/// sub-ULP Newton step or a stall. Warm-started callers use it to close a
+/// near-root solve in one extra evaluation; the result obeys the same
+/// `x_tol` bracket certificate and failure contract as [`safeguarded_newton`].
+///
+/// # Errors
+///
+/// Same as [`safeguarded_newton`]: [`ScalarSolveError::InvalidBracket`],
+/// [`ScalarSolveError::NonFiniteEvaluation`],
+/// [`ScalarSolveError::NoSignChange`], or [`ScalarSolveError::IterationLimit`].
+#[inline]
+pub fn safeguarded_newton_with_stats_early_certification<F>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval: F,
+) -> Result<ScalarSolveOutcome, ScalarSolveError>
+where
+    F: Fn(f64) -> ScalarSample,
+{
+    safeguarded_newton_impl::<F, true>(lo, hi, initial, x_tol, max_iter, eval)
+}
+
+#[inline]
+fn safeguarded_newton_impl<F, const EARLY_CERTIFICATION: bool>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval: F,
+) -> Result<ScalarSolveOutcome, ScalarSolveError>
 where
     F: Fn(f64) -> ScalarSample,
 {
@@ -118,10 +206,20 @@ where
         return Err(ScalarSolveError::NonFiniteEvaluation);
     }
     if f_lo.residual == 0.0 {
-        return Ok(lo);
+        return Ok(ScalarSolveOutcome {
+            root: lo,
+            iterations: 0,
+            bracket_width: 0.0,
+            residual: 0.0,
+        });
     }
     if f_hi.residual == 0.0 {
-        return Ok(hi);
+        return Ok(ScalarSolveOutcome {
+            root: hi,
+            iterations: 0,
+            bracket_width: 0.0,
+            residual: 0.0,
+        });
     }
     // Compare signs directly rather than the product: `f_lo * f_hi` can
     // overflow to infinity or underflow to zero for extreme residuals.
@@ -144,23 +242,39 @@ where
     let mut bisect_remaining: u32 = 0;
     let mut ref_width = hi - lo;
     let mut iters_since_halving: u32 = 0;
+    let mut iterations: u32 = 0;
+
+    let bracketed = |lo: f64, f_lo: f64, hi: f64, f_hi: f64, iterations: u32| {
+        let (root, residual) = if f_lo.abs() <= f_hi.abs() {
+            (lo, f_lo)
+        } else {
+            (hi, f_hi)
+        };
+        ScalarSolveOutcome {
+            root,
+            iterations,
+            bracket_width: hi - lo,
+            residual,
+        }
+    };
 
     for _ in 0..max_iter {
         if hi - lo <= x_tol || hi <= lo.next_up() {
-            return Ok(smaller_residual_endpoint(
-                lo,
-                f_lo.residual,
-                hi,
-                f_hi.residual,
-            ));
+            return Ok(bracketed(lo, f_lo.residual, hi, f_hi.residual, iterations));
         }
 
+        iterations = iterations.saturating_add(1);
         let f_x = eval(x);
         if !f_x.residual.is_finite() {
             return Err(ScalarSolveError::NonFiniteEvaluation);
         }
         if f_x.residual == 0.0 {
-            return Ok(x);
+            return Ok(ScalarSolveOutcome {
+                root: x,
+                iterations,
+                bracket_width: 0.0,
+                residual: 0.0,
+            });
         }
 
         let updated_lo = (f_x.residual < 0.0) == (f_lo.residual < 0.0);
@@ -174,12 +288,7 @@ where
 
         let width = hi - lo;
         if width <= x_tol || hi <= lo.next_up() {
-            return Ok(smaller_residual_endpoint(
-                lo,
-                f_lo.residual,
-                hi,
-                f_hi.residual,
-            ));
+            return Ok(bracketed(lo, f_lo.residual, hi, f_hi.residual, iterations));
         }
 
         if width <= 0.5 * ref_width {
@@ -249,7 +358,14 @@ where
         // (residual noise floor), step `0.5 * x_tol` (at least 1 ULP) across
         // the root to certify a `<= x_tol` bracket in one evaluation without
         // stalling on one-sided curves or cutting off a polishing Newton step.
-        if points_inward && (newton == x || (abs_step <= half_tol && stalled)) {
+        // Warm-started callers opt into certifying as soon as the step is
+        // inside `0.5 * x_tol`, closing the solve in one extra evaluation.
+        let certify_now = if EARLY_CERTIFICATION {
+            abs_step <= half_tol
+        } else {
+            newton == x || (abs_step <= half_tol && stalled)
+        };
+        if points_inward && certify_now {
             let cert_x = if updated_lo {
                 (lo + half_tol).max(lo.next_up())
             } else {
@@ -666,5 +782,117 @@ mod tests {
             safeguarded_newton(0.0, 1.0, 0.5, 1e-320, 5, sample),
             Err(ScalarSolveError::IterationLimit)
         );
+    }
+    #[test]
+    fn default_solver_polishes_past_a_half_tolerance_newton_step() {
+        let expected = 2.0_f64.sqrt();
+        let sample = |x: f64| ScalarSample {
+            residual: x * x - 2.0,
+            derivative: 2.0 * x,
+        };
+        let direct = safeguarded_newton(0.0, 2.0, expected + 2e-11, 1e-10, 64, sample).unwrap();
+        let stats =
+            safeguarded_newton_with_stats(0.0, 2.0, expected + 2e-11, 1e-10, 64, sample).unwrap();
+        assert_eq!(stats.root.to_bits(), direct.to_bits());
+        assert!(
+            (direct - expected).abs() <= 1e-14,
+            "a Newton step inside half tolerance must keep polishing, got {direct} for {expected}"
+        );
+    }
+
+    #[test]
+    fn early_certification_closes_a_near_root_solve_within_tolerance() {
+        let expected = 2.0_f64.sqrt();
+        let outcome = safeguarded_newton_with_stats_early_certification(
+            0.0,
+            2.0,
+            expected + 2e-11,
+            1e-10,
+            64,
+            |x| ScalarSample {
+                residual: x * x - 2.0,
+                derivative: 2.0 * x,
+            },
+        )
+        .unwrap();
+        assert!(outcome.bracket_width <= 1e-10);
+        assert!(
+            (outcome.root - expected).abs() <= 1e-10,
+            "early certification must stay inside x_tol, got {} for {expected}",
+            outcome.root
+        );
+    }
+
+    #[test]
+    fn stats_report_root_iterations_certified_bracket_and_residual() {
+        let sample = |x: f64| ScalarSample {
+            residual: x * x - 2.0,
+            derivative: 2.0 * x,
+        };
+        let direct = safeguarded_newton(0.0, 2.0, 0.5, 1e-10, 64, sample).unwrap();
+        let outcome = safeguarded_newton_with_stats(0.0, 2.0, 0.5, 1e-10, 64, sample).unwrap();
+        assert_eq!(outcome.root.to_bits(), direct.to_bits());
+        assert!(outcome.iterations > 0);
+        assert!(
+            outcome.bracket_width <= 1e-10,
+            "certified bracket must close within x_tol, got {}",
+            outcome.bracket_width
+        );
+        assert!(
+            outcome.residual.abs() < 1e-9,
+            "reported residual must be close to zero, got {}",
+            outcome.residual
+        );
+    }
+
+    #[test]
+    fn stats_report_exact_roots_with_zero_bracket() {
+        let endpoint = safeguarded_newton_with_stats(0.0, 1.0, 0.5, 1e-10, 64, |x| ScalarSample {
+            residual: x,
+            derivative: 1.0,
+        })
+        .unwrap();
+        assert_eq!(endpoint.root, 0.0);
+        assert_eq!(endpoint.iterations, 0);
+        assert_eq!(endpoint.bracket_width, 0.0);
+        assert_eq!(endpoint.residual, 0.0);
+
+        let interior = safeguarded_newton_with_stats(0.0, 1.0, 0.5, 1e-10, 64, |x| ScalarSample {
+            residual: x - 0.5,
+            derivative: 1.0,
+        })
+        .unwrap();
+        assert_eq!(interior.root, 0.5);
+        assert_eq!(interior.iterations, 1);
+        assert_eq!(interior.bracket_width, 0.0);
+        assert_eq!(interior.residual, 0.0);
+    }
+
+    #[test]
+    fn singular_derivative_seed_falls_back_to_bisection() {
+        let evals = std::cell::Cell::new(0_u32);
+        let sample = |x: f64| {
+            evals.set(evals.get() + 1);
+            let derivative = if x == 0.0 {
+                f64::NAN
+            } else {
+                1.0 + 0.1 / (3.0 * x.abs().powf(2.0 / 3.0)) * x.signum()
+            };
+            ScalarSample {
+                residual: x - 0.3 + 0.1 * libm::cbrt(x.abs()),
+                derivative,
+            }
+        };
+        let outcome = safeguarded_newton_with_stats(0.0, 1.0, 0.0, 1e-10, 64, sample)
+            .expect("bisection fallback must certify a bracketed root");
+        assert!(outcome.iterations > 0);
+        assert!(outcome.bracket_width <= 1e-10);
+        assert!(
+            outcome.residual.abs() < 1e-9,
+            "residual at root {} is {}",
+            outcome.root,
+            outcome.residual
+        );
+        assert!(evals.get() > 2);
     }
 }

@@ -3632,6 +3632,63 @@ midpoint's neighbourhood), 650 cooling 4860.4 → 4515.3 kWh (in band), every
 no-ventilation case bit-identical (the variant path is reachable only
 through a declared schedule column).
 
+## Infiltration coupling spreads over the full input column
+
+The per-step infiltration heat transfer is `h_inf * (T_forcing - T_zone)`
+injected at the zone-air node. The zone-air row uses the semi-implicit
+diagonal form (`x_zone = (rhs + d * T_forcing) / (1 + d)`, `d = h_inf *
+B_eff[zone, input]`), while every other coupled state row receives the
+explicit zero-damping coupling forcing `h_inf * B_eff[k, input] * (T_forcing
+- x_zone_old)`. The fixed point therefore injects the heat through the full
+`B_eff` input column (the exact discrete response of a constant input over
+the step), so the steady-state heat balance is exact for any timestep. Multiple
+zones may each carry infiltration: their diagonal entries aggregate before the
+row division, preserving the same full-column fixed-point balance alongside
+the zero-at-fixed-point skin relaxation. The input-column forcing
+entries are part of the coupling tuple stream as `(row, 0.0, forcing)`; the
+checkpoint snapshot validator accepts a zero coefficient when the forcing
+itself is bounded (`|forcing| <= 1e4 K`, the state-temperature forcing bound).
+
+Why: the former diagonal-only entry used only `d = h_inf * B_ii`, which
+injects `h_inf * (T_forcing - T_zone) * B_ii * e_i` instead of the continuous
+heat through the whole input column. For a small-capacitance attic the omitted
+column shares biased the steady state by `O(dt)`: against the independent
+EnergyPlus/ASHRAE attic balance at `54.457429 C`, the solver read `54.990670
+C` at 600 s (`+0.533 K`) and `55.890784 C` at 3600 s (`+1.433 K`), a `0.900 K`
+timestep spread. With the input-column spread the same balance reads
+`54.4574295 C` at 600 s and `54.4574296 C` at 3600 s (spread `6.3e-9 K`),
+and the independent balance stays exact at the production 1-minute step.
+The same correction is pinned in `crates/hares-envelope/tests/
+multi_zone_coupling.rs` (`attic_infiltration_balance_is_timestep_independent`
+and `multi_zone_infiltration_balance_is_timestep_independent`).
+The scheduled ventilation variants already fold their fan conductance into the
+continuous matrices before discretization; their residual infiltration and
+natural-ventilation share is now spread the same way.
+
+Alternatives rejected: an exact rank-1 implicit input-column solve (Woodbury
+update over every coupled step and the ideal-capacity solve, changing the
+coupling tuple contract and snapshot representation) and sub-stepping for
+large timesteps (same accuracy gain is available in the ZOH column without
+paying per-substep cost). The eliminated-skin damping (`rad_frac > 0`) stays
+a diagonal zero-at-fixed-point relaxation because it has no steady-state heat
+source; the legacy linearised `rad_frac == 0` branch still uses the
+diagonal-only form and is recorded as an open limitation (spreading it
+pushed the six-surface paired benchmark above the 1.20 release ceiling).
+
+Measured direction: the corrected infiltration heat raises heating loads and
+lowers cooling loads in the BESTEST cases with infiltration (600 heating
+4050.4 to 4862.9 kWh and cooling 6027.4 to 5712.6; 640 heating energy 2534.8
+to 3104.3; 650 cooling 5031.1 to 4873.3, now in band; 900 heating 1222.5 to
+1937.7 and cooling 2840.0 to 2391.5; 600FF peak 74.97 to 72.52 and min -12.79
+to -13.70 C; 900FF peak 48.01 to 45.67, now in band, and min 2.765 to -0.267
+C; 920 heating 3031.4 to 4001.1; 950 cooling 776.9 to 784.7). The 195/395
+windowless controls have zero infiltration and are untouched by the
+infiltration spread itself, while the inclusive 90.001 degree windward
+boundary and skin-damping threshold moved 195 heating 3806.0 to 3806.9 kWh
+and 395 heating 4519.9 to 4521.7 kWh. All 12 golden manifests were
+re-captured; exact movements are in the `docs/python.md` Numeric changes
+ledger and `docs/alignment/DIVERGENCES.md` D-064.
+
 ## The price pipeline's precedence: an applied price wins over the tariff feed for its step
 
 A dwelling's price for a step resolves from two sources: the tariff
@@ -5595,3 +5652,131 @@ ideal HVAC `3 -> 4`. The global `CHECKPOINT_VERSION` stays `36` and no
 `Equipment::resolved_parameters()` entry changes. Every pre-existing fixture
 used by the golden manifests resolves to unspecified controller metadata,
 leaving those manifests 0-ULP unchanged in both the default and `-F dst` runs.
+
+## Terrain- and height-corrected dynamic DOE-2 exterior convection with a certified skin solve
+
+The static exterior film is built once per boundary from the site's resolved
+terrain class (D-008), the surface's OpenStudio-HPXML / EnergyPlus centroid
+height, and the terrain- and height-corrected annual-average local wind
+(`terrain_wind_speed_for_class`). The DOE-2 baseline composes the MoWITT
+windward/horizontal and leeward correlations with TARP natural convection and
+HARES's ASHRAE 2005 material roughness factor (D-010). Window Step-1
+`r_glass + Ri + Ro = 1 / U` decomposition, the `T_sky` estimation, and
+exterior longwave emissivity 0.9 are unchanged.
+
+Each timestep evaluates live exterior convection from the current wind and
+direction (MoWITT forced `3.26 * V^0.89` windward/horizontal and
+`3.55 * V^0.617` leeward through `libm::pow`, with the surface's local wind
+factor already applied and EnergyPlus's inclusive 90.001 degree windward
+incidence boundary), dynamic TARP buoyancy selected by the signed outward
+`cos(tilt)` and the live surface-minus-air difference in the signed cube-root
+coordinate (via pinned deterministic `libm::cbrt`), and the roughness multiplier
+applied to the forced excess.
+`PreparedExteriorSurface` stays within four 64-byte cache lines and keeps the
+construction-derived convection inputs (local wind factor, roughness factor,
+signed-tilt natural-convection slopes, azimuth, and baseline conductance), the
+exact forced coefficient memoized on the wind bits, and an exact-bit
+per-surface evaluation memo covering both eliminated-skin and direct-node
+surfaces (cleared on checkpoint restore so work-accounting counters match a
+fresh process). The live coefficient and its analytic surface-temperature
+derivative are built by `ExteriorConvectionPrepared`, which precomputes the
+signed natural-convection slopes and roughness factor once per surface. The
+skin bracket cube roots are memoized on the outdoor air-temperature bits.
+Eliminated-skin surfaces (`rad_frac > 0`) solve the exact balance
+`T_s = t_init + (Q_solar + Q_lwr(T_s) + DeltaQ_conv(T_s)) * rad_res`, where
+`DeltaQ_conv(T_s) = (G_live(T_s) - G_base) * (T_air - T_s)`, in the signed
+cube-root coordinate `y = cbrt(T_s - T_air)`. That coordinate makes the TARP
+natural term linear in `|y|`, removing the cube root from every Newton
+iteration while preserving the balance. The initial Newton seed is derived
+deterministically from the persisted exterior surface temperature and current
+outdoor air temperature, so a fresh-process checkpoint restore reproduces the
+continuous trajectory bitwise. An exact-input skin point memo only skips
+recomputation when the environment bits, RC node temperature bits, and
+persisted warm surface temperature all repeat; its presence cannot change the
+certified result. Local certified Newton attempts, with a second Newton
+refinement when the first tolerance bracket misses, certify nearby roots with
+tolerance-width brackets of exact Kelvin width `<= 1e-10 K`, falling back
+promptly to the allocation-free
+`safeguarded_newton_with_stats_early_certification` kernel on the
+`[-100, 200] C` bracket with `x_tol = 1e-10 K` and `max_iter = 64`, analytic
+residual and derivative with the dynamic-convection derivative, bisection
+fallback at the zero-difference cube-root derivative singularity, and
+fail-closed errors carrying surface ID and solve context. The certified bracket
+width is converted to a Kelvin upper bound for `max_skin_bracket_k`.
+State-dependent skin damping candidates above the static upper bound are
+evaluated in `build_coupling` against the active flow model's `B_eff`, and
+gains above the 0.15 dimensionless feedback-gain threshold enter the
+semi-implicit diagonal as a zero-at-fixed-point coupling, so steady injection
+is unchanged while a high-wind light outer node stays linearly stable. Failed
+`integrate_inner` steps restore the pre-step exterior warm-start temperatures
+before returning so checkpointed `lwr_t_prev_c` never advances on error. No
+A-matrix is rebuilt, and the hot loop allocates nothing.
+
+Direct-node opaque surfaces (`rad_frac == 0`) evaluate the full `T^4` LWR
+diagnostic, linearised radiative coupling, and live DOE-2 convection at the
+current node temperature with pinned deterministic `libm::cbrt` (memoized on
+exact `(t_ext, t_sky, wind_speed, wind_dir, t_node)` bits) and inject
+`DeltaG * (T_air - T_node)` explicitly into the node input; the semi-implicit
+coupling carries only positive radiative damping. Diagnostics replace the old
+iteration-cap and lag counters with `skin_solver_iterations` (zero on exact
+memo hits), `skin_solver_memo_hits`, `skin_solver_full_bracket_fallbacks`,
+`max_skin_bracket_k`, and `max_skin_residual_k` across the solver, capture
+cache, and component gains.
+`EnvIdentity` and `AirflowIdentity` continue to key on wind speed and
+direction. `CHECKPOINT_VERSION = 36`, `THERMAL_SNAPSHOT_SCHEMA_VERSION = 5`,
+and `HARESFS\0 ENVELOPE_VERSION = 3` are unchanged.
+
+Measured direction of the delta against `dd5cd4c8a`: all 12 committed golden
+manifests were re-captured from a clean detached worktree (`git_dirty: false`
+at `59c7892db`, identical under default and `-F dst` `compare-all`);
+representative movements are `full_year_hourly` gross consumption `9233.0695`
+to `9332.7577 kWh` and cooling COP `1.3234` to `1.4565` (comfort `8552.0` and
+unmet `208.0 h` unchanged); `full_year_900s_dst` (`-F dst`) gross consumption
+`11097.4653` to `11281.3761 kWh`, cooling COP `2.6820` to `2.6960`, heating
+COP `2.0020` to `2.0024`, comfort `8677.0` to `8665.5 h`, and unmet `83.0` to
+`94.5 h`; `consumer_shape_900s` gross consumption `12153.7531` to `12291.6335
+kWh`, cooling COP `2.3863` to `2.4299`, comfort `8680.5` to `8671.0 h`, and
+unmet `79.5` to `89.0 h`; and `fleet_same_offset_300s` home net energy
+`36.6002` to `38.3815`, `47.4467` to `48.4733`, and `39.7078` to `41.5391
+kWh` (the full 12-manifest ledger is in `docs/python.md` under "Numeric
+changes"). All 13 Rust parity fixtures pass; the `resstock_bldg0112631_24h`
+recorded HVAC actual moves `59.2372` to `57.1752 kWh` (`0.9210` to `0.9207 kW`
+peak), and the `cz4a_ashp_hpwh_active` unconditioned attic residual moves
+`1.017` to `1.251 C`, inside the fixture's `1.4 C` measured-residual band for
+the calm-wind TARP natural branch at 0.0 m/s first-hour wind versus the static
+wind-averaged film. The conditioned comparison against OCHRE is diagnostic for
+the attic: OCHRE freezes the attic-roof exterior film at `0.067285 m^2*K/W`
+(`h_ext = 14.8622 W/(m^2*K)`), so the warm-season attic MAE against that
+reference moved from 1.62 to 3.73 C in spring and from 2.07 to 4.57 C in
+summer, with the remaining baseline residual also carrying the deliberate
+divergences in D-008, D-009, D-010, D-025, and D-031.
+`tests/conditioned_oracle.rs` no longer gates on an OCHRE attic MAE; it
+enforces ideal-mode scheduled comfort-band and setpoint tracking, dynamic-mode
+setpoint telemetry, seasonal HVAC activation, and physical attic coupling
+invariants, while the attic equations are pinned against an independent
+EnergyPlus/ASHRAE steady-state balance in
+`attic_steady_state_matches_energyplus_surface_and_zone_balances` and the real
+HPXML roof wiring in
+`beopt_attic_roofs_wire_suburban_centroid_wind_and_roughness`. The balance
+check claims equation-level fidelity to EnergyPlus and OpenStudio-HPXML
+correlations plus independent balance closure; no whole-house EnergyPlus
+simulation was run for comparison. Python OCHRE parity passes (62 passed, 10
+strict xfails across the full `-m ochre` suite): the 24 h HARES records move
+`22.8496` to `21.8109 kWh` heating and `44.2570` to `43.2183 kWh` total with
+water heating `11.3668 kWh` unchanged, and the 48 h thermal trace moves
+`22.4363` to `20.4142 kWh` heating, `2.1654` to `2.1927 C` worst-6 h,
+`0.4102` to `0.4461 C` mean, `1.0704` to `1.0684 C` overnight worst, and
+`0.4112` to `0.4235 C` overnight mean. The 10 active BESTEST cases are
+re-pinned exactly in `tests/bestest/mod.rs`; the ASHRAE 140 Annex B8 bands are
+unchanged, and out-of-band metrics carry measured drift baselines. The
+`cz4a_ashp_hpwh` diagnostics snapshot is re-captured (`17.9886` to `17.9895 C`
+zone 1, `-4.0977` to `-4.0088 C` zone 2, `-10145.9` to `-10195.6 W` opaque
+solar plus longwave, last step `electrical_net_w` `2820.0071` to `2810.4949
+W`). The paired release benchmark against `dd5cd4c8a` (three interleaved
+rounds, median head/base ratios) measures
+`thermal_step/full_step_6_surfaces_15min` `1.1528` (`406.9` to `469.1 ns`),
+`prepare_solve_integrate/six_surfaces_15min` `1.1629` (`406.6` to `471.0 ns`),
+`window_distribution/four_window_zone_15min` `0.9900` (`452.4` to `447.0 ns`),
+`single_building/30_day` `1.1289` (`388.6` to `435.8 ms`), and
+`single_building/1_year` `1.1380` (`4.332` to `4.926 s`), all within the 20
+percent release ceiling. See `docs/alignment/DIVERGENCES.md` D-064.

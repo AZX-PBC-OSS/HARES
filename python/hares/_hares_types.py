@@ -188,7 +188,7 @@ class ResolvedOpeningDict(TypedDict):
     ``z_bot_m`` the sill elevation above the zone reference, and
     ``side_ratio`` the facade width over adjacent wall width the pressure
     coefficient reads. ``height_source`` is ``"overhang"`` when the window's
-    parsed overhang geometry set the height, ``"configured"`` when an explicit
+    declared overhang distances set the height, ``"configured"`` when an explicit
     configuration value (such as a synthetic TOML window's ``height_m``) set
     it, and ``"default"`` when the OpenStudio-HPXML 4 ft default stood in;
     ``side_ratio_source`` is ``"gross_wall_area"`` when the gross exterior

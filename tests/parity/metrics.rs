@@ -63,9 +63,9 @@ const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 /// reference's HVAC energy and peak power sit well below HARES' over the
 /// 24 h window. The lock catches a drift of either side independently
 /// rather than pretending they agree.
-const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 59.237_178_348_840_73;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 57.175_2;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 44.649_261_038_425_84;
-const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_974_818_396_105_4;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_7;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.514_664_062_500_000_1;
 
 /// One instance's side of the reconciliation, from the dwelling's own
@@ -218,11 +218,15 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // edge is over-coupled relative to OCHRE's full T^4 radiation
         // (4*e*s*T_ref^3 overstates the true coefficient near 258.4 K by
         // ~46-47%). Restoring the inter-zone exterior edge moved the attic
-        // residual from 0.489 C to 1.037 C; the band is the measured
+        // residual from 0.489 C to 1.037 C, and the live DOE-2 exterior
+        // convection on the attic roof and walls moved it to 1.250 C (the
+        // static terrain/height baseline alone measured 1.017 C). The shift
+        // is the calm-wind TARP natural branch on the sky-exposed attic roof
+        // at 0.0 m/s first-hour wind (D-064); the fixture band is the measured
         // residual plus margin, and the conditioned zone stays inside its
         // 0.6 C band.
         ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {
-            Some(ToleranceBand::AbsoluteMae { max_abs: 1.2 })
+            Some(ToleranceBand::AbsoluteMae { max_abs: 1.4 })
         }
         // resstock_bldg0112631_24h HVAC energy and peak power: the fixture's
         // inverted 72 F / 68 F pair. OCHRE separates the pair by its fixed

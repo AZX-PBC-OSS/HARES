@@ -31,9 +31,8 @@
 //! topology: one conditioned zone, 4 opaque exterior surfaces (roof +
 //! 3 walls, iterative rad_frac > 0 path), 1 south window (U-factor
 //! correction path), 1 slab to ground (linearized path), AIM-2-style
-//! infiltration coupling. 15-minute timestep (n_iter = 4 per OCHRE's
-//! formula). The `window_distribution` fixture is one zone with four
-//! cardinal windows and four interior solar surfaces.
+//! infiltration coupling. 15-minute timestep. The `window_distribution` fixture
+//! is one zone with four cardinal windows and four interior solar surfaces.
 
 use std::collections::HashMap;
 use std::hint::black_box;
@@ -248,7 +247,9 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
             azimuth_deg: 180.0,
             rad_frac: r_film / (r_film + r_half),
             rad_res_k_w: (r_film * r_half / (r_film + r_half)) / 40.0,
-            n_iter: 4,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: 40.0 / r_film,
             absorptance: 0.7,
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
@@ -267,7 +268,9 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
         azimuth_deg: 180.0,
         rad_frac: 0.0,
         rad_res_k_w: 0.0,
-        n_iter: 4,
+        local_wind_factor: 1.0,
+        roughness_factor: 1.67,
+        baseline_conductance_w_k: 8.0 / 0.04,
         absorptance: 0.0,
         boundary_category: Some(BoundaryCategory::Window),
         u_factor_w_m2_k: 2.5,
@@ -285,7 +288,9 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
         azimuth_deg: 180.0,
         rad_frac: 0.0,
         rad_res_k_w: 0.0,
-        n_iter: 4,
+        local_wind_factor: 1.0,
+        roughness_factor: 1.67,
+        baseline_conductance_w_k: 48.0 / 0.04,
         absorptance: 0.0,
         boundary_category: Some(BoundaryCategory::Floor),
         u_factor_w_m2_k: 0.0,

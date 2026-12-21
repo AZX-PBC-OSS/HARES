@@ -790,10 +790,12 @@ impl InteriorLwrZoneConfig {
     }
 }
 
-/// Metadata for one exterior surface used to compute longwave radiation at runtime.
+/// Metadata for one exterior surface used to compute longwave radiation and
+/// live exterior convection at runtime.
 ///
-/// The solver prepares the tilt-only sky view factor and the window's
-/// overhang-adjusted sky coefficient from this resolved geometry at construction.
+/// The solver prepares the tilt-only sky view factor, the window's
+/// overhang-adjusted sky coefficient, and construction-derived convection
+/// scalars from this resolved geometry at construction.
 ///
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ExteriorSurfaceInfo {
@@ -801,7 +803,8 @@ pub struct ExteriorSurfaceInfo {
     pub surface_id: u32,
     /// Index into the state vector `x` for the RC node whose temperature approximates this surface.
     pub state_index: usize,
-    /// Index into the input vector `u` where the longwave flux (W) is accumulated.
+    /// Index into the input vector `u` where exterior longwave and live-convection
+    /// fluxes (W) are accumulated.
     pub input_index: usize,
     /// Surface area (m²).
     pub area_m2: f64,
@@ -834,8 +837,19 @@ pub struct ExteriorSurfaceInfo {
     /// Converts net surface heat flux (W) to a temperature perturbation on
     /// the exterior surface.
     pub rad_res_k_w: f64,
-    /// Number of sub-iterations per timestep: `floor(dt_s / 300.0) + 1`.
-    pub n_iter: u32,
+    /// Terrain- and height-corrected local wind factor applied to the
+    /// meteorological wind speed before the live DOE-2 forced-convection
+    /// correlation [-] (construction-derived scalar).
+    pub local_wind_factor: f64,
+    /// DOE-2 exterior surface roughness multiplier `r_f` applied to the forced
+    /// convection excess [-] (construction-derived scalar).
+    pub roughness_factor: f64,
+    /// Baseline exterior film conductance `G_base` baked into the RC network's
+    /// static exterior film resistance [W/K]: `area / r_film_exterior`.
+    ///
+    /// The live per-step convection delta is measured relative to this
+    /// conductance so the A-matrix never rebuilds.
+    pub baseline_conductance_w_k: f64,
     /// Solar absorptance [-] (0–1). Default 0.70 for opaque surfaces (EnergyPlus
     /// Material IDD default), 0.05 for radiant barriers.
     pub absorptance: f64,
@@ -1049,10 +1063,12 @@ impl ThermalSolverConfig {
     ///
     /// Checks, per exterior surface: finite non-negative area (zero is the
     /// inert-surface marker used by synthetic test buildings — every flux
-    /// term scales with area and vanishes), emissivity in
-    /// (0, 1], absorptance in [0, 1], `n_iter >= 1`, `rad_frac` in [0, 1]
-    /// with a finite non-negative `rad_res_k_w`, and state/input indices
-    /// within the model dimensions. Across surfaces: `surface_id` uniqueness
+    /// term scales with area and vanishes), finite tilt and azimuth,
+    /// emissivity in (0, 1], absorptance in [0, 1], `rad_frac` in [0, 1]
+    /// with a finite non-negative `rad_res_k_w`, finite non-negative
+    /// `local_wind_factor` and `baseline_conductance_w_k`, positive finite
+    /// `roughness_factor`, and state/input indices within the model
+    /// dimensions. Across surfaces: `surface_id` uniqueness
     /// (a duplicate breaks irradiance lookup). `input_index` and
     /// `state_index` are NOT checked for uniqueness here: multiple exterior
     /// faces of one assembly legitimately share a mass node, and surfaces
@@ -1085,8 +1101,35 @@ impl ThermalSolverConfig {
                     info.absorptance
                 ));
             }
-            if info.n_iter == 0 {
-                return Err(format!("{surface}: n_iter must be >= 1"));
+            if !info.tilt_deg.is_finite() {
+                return Err(format!(
+                    "{surface}: tilt_deg must be finite, got {}",
+                    info.tilt_deg
+                ));
+            }
+            if !info.azimuth_deg.is_finite() {
+                return Err(format!(
+                    "{surface}: azimuth_deg must be finite, got {}",
+                    info.azimuth_deg
+                ));
+            }
+            if !info.local_wind_factor.is_finite() || info.local_wind_factor < 0.0 {
+                return Err(format!(
+                    "{surface}: local_wind_factor must be finite and non-negative, got {}",
+                    info.local_wind_factor
+                ));
+            }
+            if !info.roughness_factor.is_finite() || info.roughness_factor <= 0.0 {
+                return Err(format!(
+                    "{surface}: roughness_factor must be finite and positive, got {}",
+                    info.roughness_factor
+                ));
+            }
+            if !info.baseline_conductance_w_k.is_finite() || info.baseline_conductance_w_k < 0.0 {
+                return Err(format!(
+                    "{surface}: baseline_conductance_w_k must be finite and non-negative, got {}",
+                    info.baseline_conductance_w_k
+                ));
             }
             if !info.rad_frac.is_finite() || !(0.0..=1.0).contains(&info.rad_frac) {
                 return Err(format!(
@@ -1584,20 +1627,20 @@ pub struct EnvelopeComponentGains {
     /// positive ideal-capacity delivery this step.
     #[cfg(feature = "observe")]
     pub natural_ventilation_hvac_delivery_call: bool,
-    /// Exterior-skin fixed-point iterations that exited on the iteration
-    /// cap this step: the iterative-path (rad_frac > 0) surfaces whose
-    /// budget ran out without the 0.01 K step tolerance break. The
-    /// budget is each surface's own `n_iter`, wired per surface - the
-    /// solver never derives it from dt: the production wiring
-    /// (`solver_builder`'s thermal-solver construction) supplies
-    /// `floor(dt/300) + 1`, which at the 60 s production timestep is
-    /// one damped iteration, and this solver's own fixtures hardcode
-    /// the same `n_iter: 1`. The warm-start design converges across
-    /// timesteps mid-transient, so a cap exit is intended behavior -
-    /// but a run whose skins cap every step is a run whose skins never
-    /// close, and this count is where that shows.
+    /// Total safeguarded-Newton iterations spent solving the iterative-path
+    /// exterior skins this step (`rad_frac > 0` surfaces). Exact per-surface
+    /// point memo hits perform no Newton evaluations and contribute zero.
+    /// Zero when the step has no iterative-path exterior surface.
     #[cfg(feature = "observe")]
-    pub skin_iteration_cap_exits: u64,
+    pub skin_solver_iterations: u64,
+    /// Eliminated-skin surfaces served from the exact per-surface point memo
+    /// this step without running the Newton solver.
+    #[cfg(feature = "observe")]
+    pub skin_solver_memo_hits: u64,
+    /// Eliminated-skin surfaces that fell back from the local certified fast
+    /// path to the full-bracket safeguarded-Newton solver this step.
+    #[cfg(feature = "observe")]
+    pub skin_solver_full_bracket_fallbacks: u64,
     /// Interior-convection injections whose per-step TARP correction was
     /// withheld this step because the TARP coefficient did not exceed the
     /// frozen static film (`delta_h <= 0`, Walton 1983 NBSSIR 83-2655
@@ -1607,12 +1650,15 @@ pub struct EnvelopeComponentGains {
     /// film the A-matrix carries - so a zero count is the disabled
     /// correction, not an immaterial limitation.
     pub tarp_negative_delta_skips: u64,
-    /// The largest exterior-skin residual this step (K): the greatest
-    /// |t_skin − F| against the skin's own fixed point
-    /// F = t_init + (solar + lwr)·rad_res over the iterative-path
-    /// surfaces, converged or not. Zero when no iterative-path surface
-    /// exists. A residual above 1 K means the delivered skin temperature
-    /// sits far from the balance the injection assumed.
+    /// Largest certified exterior-skin bracket width this step (K) over the
+    /// iterative-path surfaces. The safeguarded-Newton kernel certifies a
+    /// width at or below `1e-10 K` (or an exact zero root, reported as
+    /// `0.0`). Zero when no iterative-path surface exists.
+    #[cfg(feature = "observe")]
+    pub max_skin_bracket_k: f64,
+    /// Largest absolute residual `|f(T_skin)|` this step (K) over the
+    /// iterative-path surfaces' live solar + longwave + dynamic-convection
+    /// skin balance. Zero when no iterative-path surface exists.
     #[cfg(feature = "observe")]
     pub max_skin_residual_k: f64,
     /// Outdoor moist-air density used for infiltration/ventilation mass flow conversion [kg/m³].
@@ -1698,8 +1744,14 @@ impl Clone for EnvelopeComponentGains {
             #[cfg(feature = "observe")]
             natural_ventilation_hvac_delivery_call: self.natural_ventilation_hvac_delivery_call,
             #[cfg(feature = "observe")]
-            skin_iteration_cap_exits: self.skin_iteration_cap_exits,
+            skin_solver_iterations: self.skin_solver_iterations,
+            #[cfg(feature = "observe")]
+            skin_solver_memo_hits: self.skin_solver_memo_hits,
+            #[cfg(feature = "observe")]
+            skin_solver_full_bracket_fallbacks: self.skin_solver_full_bracket_fallbacks,
             tarp_negative_delta_skips: self.tarp_negative_delta_skips,
+            #[cfg(feature = "observe")]
+            max_skin_bracket_k: self.max_skin_bracket_k,
             #[cfg(feature = "observe")]
             max_skin_residual_k: self.max_skin_residual_k,
             air_density_kg_m3: self.air_density_kg_m3,
@@ -1779,7 +1831,10 @@ impl Clone for EnvelopeComponentGains {
             self.natural_ventilation_hvac_interlocked = source.natural_ventilation_hvac_interlocked;
             self.natural_ventilation_hvac_delivery_call =
                 source.natural_ventilation_hvac_delivery_call;
-            self.skin_iteration_cap_exits = source.skin_iteration_cap_exits;
+            self.skin_solver_iterations = source.skin_solver_iterations;
+            self.skin_solver_memo_hits = source.skin_solver_memo_hits;
+            self.skin_solver_full_bracket_fallbacks = source.skin_solver_full_bracket_fallbacks;
+            self.max_skin_bracket_k = source.max_skin_bracket_k;
             self.max_skin_residual_k = source.max_skin_residual_k;
         }
         self.tarp_negative_delta_skips = source.tarp_negative_delta_skips;
@@ -1805,7 +1860,9 @@ pub struct ExtSurfaceDiag {
     pub lwr_gain_w: f64,
     /// Converged exterior surface temperature [°C].
     pub surface_temp_c: f64,
-    /// Heat actually injected into the RC node [W] = (solar + lwr) × rad_frac.
+    /// Net heat applied to the RC node [W]: the rad_frac-scaled live skin
+    /// flux for eliminated-skin surfaces, or the linearised longwave exchange
+    /// plus explicit live convection delta for direct-node surfaces.
     pub injected_w: f64,
     /// Exterior film coefficient as received from boundary film resistance [W/(m²·K)].
     /// This is the raw computed value before the guard threshold is applied.
@@ -2071,7 +2128,9 @@ mod tests {
             azimuth_deg: 180.0,
             rad_frac: 0.375,
             rad_res_k_w: 9.375e-4,
-            n_iter: 3,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: 600.0,
             absorptance: 0.7,
             boundary_category: Some(BoundaryCategory::Wall),
             u_factor_w_m2_k: 0.0,
@@ -2185,6 +2244,64 @@ mod tests {
     /// The window sky correction scales by `sky_dome_factor`, so a value
     /// outside the physical `[0, 1]` view-factor range is a wiring error the
     /// solver must reject before a step rather than silently scale the flux.
+    #[test]
+    fn validate_rejects_invalid_live_convection_scalars() {
+        for (field, mutate) in [
+            (
+                "local_wind_factor",
+                (|s: &mut ExteriorSurfaceInfo| s.local_wind_factor = -0.1)
+                    as fn(&mut ExteriorSurfaceInfo),
+            ),
+            ("local_wind_factor", |s| s.local_wind_factor = f64::NAN),
+            ("roughness_factor", |s| s.roughness_factor = 0.0),
+            ("roughness_factor", |s| s.roughness_factor = f64::INFINITY),
+            ("baseline_conductance_w_k", |s| {
+                s.baseline_conductance_w_k = -1.0
+            }),
+            ("baseline_conductance_w_k", |s| {
+                s.baseline_conductance_w_k = f64::NAN
+            }),
+            ("tilt_deg", |s| s.tilt_deg = f64::NAN),
+            ("azimuth_deg", |s| s.azimuth_deg = f64::INFINITY),
+        ] {
+            let mut surface = valid_exterior_surface(3, 0, 1);
+            mutate(&mut surface);
+            let config = ThermalSolverConfig {
+                exterior_surfaces: vec![surface],
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            let err = config
+                .validate(4, 4)
+                .expect_err("invalid convection scalar must fail closed");
+            assert!(
+                err.contains(field) && err.contains("exterior surface 3"),
+                "error must name the field and surface, got: {err}"
+            );
+        }
+        for (field, mutate) in [
+            (
+                "local_wind_factor",
+                (|s: &mut ExteriorSurfaceInfo| s.local_wind_factor = 0.0)
+                    as fn(&mut ExteriorSurfaceInfo),
+            ),
+            ("roughness_factor", |s| s.roughness_factor = 1.0),
+            ("baseline_conductance_w_k", |s| {
+                s.baseline_conductance_w_k = 0.0
+            }),
+        ] {
+            let mut surface = valid_exterior_surface(3, 0, 1);
+            mutate(&mut surface);
+            let config = ThermalSolverConfig {
+                exterior_surfaces: vec![surface],
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            assert!(
+                config.validate(4, 4).is_ok(),
+                "valid boundary value for {field} must pass validation"
+            );
+        }
+    }
+
     #[test]
     fn validate_rejects_non_physical_sky_dome_factor() {
         for bad in [1.5, -0.1, f64::NAN, f64::INFINITY] {

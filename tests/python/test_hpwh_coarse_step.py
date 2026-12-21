@@ -3,11 +3,12 @@
 An assembled dwelling built from the committed CZ4A parity fixture runs its
 own 2023-01-01 start for a full year at 300 s, 900 s, and 3600 s. A 3600 s
 step partitions internally into 300 s substeps, so the 3600 s run must
-deliver the same heat pump energy as the 300 s reference. The first 30 days'
-backup is compared hour for hour through the production FFI entry point, and
-the heat pump totals exclude each run's residual Jan 28 coupled-envelope
-backup crossing so they bound the sub-stepping contract rather than that
-resolution-dependent artifact.
+deliver the same heat pump energy as the 300 s reference without latching the
+resistance backup element outside the Jan 28 event the 300 s reference itself
+enters. Backup dispatch and peak power are checked hour for hour against the
+300 s reference through the production FFI entry point across both the 30-day
+window and the full year, and the heat pump totals exclude the Jan 28 backup
+hours to isolate the sub-stepping contract.
 """
 
 from __future__ import annotations
@@ -135,14 +136,26 @@ def _total_kwh(hourly: pl.DataFrame) -> float:
 
 def _heat_pump_kwh(hourly: pl.DataFrame) -> float:
     """The heat pump water heater's electricity with the resistance-backup
-    hours removed. The 300 s and 900 s runs each cross the coupled-envelope
-    Jan 28 threshold and dispatch the backup once; the 3600 s run does not.
-    Removing those hours isolates the sub-stepping contract from the
-    resolution-dependent backup artifact."""
+    hours removed. All three resolutions (300 s, 900 s, and 3600 s) cross the
+    Jan 28 threshold together; removing those backup hours isolates the
+    heat-pump sub-stepping contract."""
     return as_float(
         (hourly["electric_kwh"] - hourly["backup_kwh"]).sum(),
         "HPWH heat pump electricity",
     )
+
+
+def _reference_backup_free_hours(
+    reference: pl.DataFrame, candidate: pl.DataFrame
+) -> pl.DataFrame:
+    """The candidate rows for hours where the 300 s reference reports no backup."""
+    joined = reference.select("hour", pl.col("backup_h").alias("reference_h")).join(
+        candidate,
+        on="hour",
+        how="inner",
+    )
+    assert joined.height == reference.height, "the candidate must cover every reference hour"
+    return joined.filter(pl.col("reference_h") == 0.0)
 
 
 def _relative_gap(reference_total: float, candidate_total: float) -> float:
@@ -239,11 +252,15 @@ def test_thirty_day_3600_seconds_adds_no_backup_hours(
 def test_thirty_day_3600_seconds_peak_stays_below_the_backup_latch(
     annual_hourly: dict[int, pl.DataFrame],
 ) -> None:
-    """No window hour latches a full-hour 4.5 kW backup element: the 3600 s
-    hourly heat pump power stays below the 1.5 kW latch signature."""
-    peak = as_float(_window(annual_hourly[3600])["peak_kw"].max(), "3600 s window peak")
+    """Outside the Jan 28 hours where the 300 s reference itself enters backup,
+    no 30-day window hour latches a 4.5 kW backup element: the 3600 s hourly
+    heat pump power stays below the 1.5 kW latch signature."""
+    backup_free = _reference_backup_free_hours(
+        _window(annual_hourly[300]), _window(annual_hourly[3600])
+    )
+    peak = as_float(backup_free["peak_kw"].max(), "3600 s backup-free window peak")
     assert peak < BACKUP_LATCH_KW, (
-        f"3600 s window hourly peak HPWH power {peak:.4f} kW must stay below "
+        f"3600 s backup-free window hourly peak HPWH power {peak:.4f} kW must stay below "
         f"{BACKUP_LATCH_KW} kW, the full-hour backup latch signature"
     )
 
@@ -272,15 +289,38 @@ def test_annual_heat_pump_totals_agree_across_resolutions(
 def test_annual_3600_seconds_stays_backup_free_with_bounded_peak(
     annual_hourly: dict[int, pl.DataFrame],
 ) -> None:
-    """The 3600 s run reports no backup heat across all 8,760 hours and its
-    hourly peak stays below the 1.5 kW latch signature."""
+    """Across all 8,760 hours, the 3600 s run dispatches no backup in any hour
+    the 300 s reference leaves backup-free, keeps backup strictly on the Jan 28
+    event, keeps total annual electricity (including backup) within 2% of the
+    300 s reference, and stays below the 1.5 kW latch signature on every
+    backup-free hour."""
+    reference = annual_hourly[300]
     candidate = annual_hourly[3600]
-    assert as_float(candidate["backup_h"].sum(), "3600 s annual backup") == 0.0, (
-        "the 3600 s run must not dispatch the backup element across the year"
+    violations = _backup_hours_the_reference_leaves_off(reference, candidate)
+    assert violations.height == 0, (
+        f"3600 s dispatched the backup element in {violations.height} annual "
+        "hour(s) the 300 s reference left backup free"
     )
-    peak = as_float(candidate["peak_kw"].max(), "3600 s annual peak")
+    backup_days = (
+        candidate.filter(pl.col("backup_h") > 0.0)["hour"]
+        .dt.strftime("%Y-%m-%d")
+        .unique()
+        .to_list()
+    )
+    assert backup_days in ([], ["2023-01-28"]), (
+        "3600 s backup must stay confined to the Jan 28 event shared with the "
+        f"300 s reference, not backup on other days: {backup_days}"
+    )
+    total_gap = _relative_gap(_total_kwh(reference), _total_kwh(candidate))
+    assert total_gap <= AGREEMENT_TOLERANCE, (
+        f"3600 s total annual HPWH electricity {_total_kwh(candidate):.4f} kWh "
+        f"must stay within 2% of 300 s reference {_total_kwh(reference):.4f} kWh, "
+        f"got {total_gap * 100:.2f}%"
+    )
+    backup_free = _reference_backup_free_hours(reference, candidate)
+    peak = as_float(backup_free["peak_kw"].max(), "3600 s backup-free annual peak")
     assert peak < BACKUP_LATCH_KW, (
-        f"3600 s annual hourly peak HPWH power {peak:.4f} kW must stay below "
+        f"3600 s backup-free annual hourly peak HPWH power {peak:.4f} kW must stay below "
         f"{BACKUP_LATCH_KW} kW, the full-hour backup latch signature"
     )
 

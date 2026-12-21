@@ -10,12 +10,13 @@ and per-timestep heat balance resolution in `hares-envelope`.
 ```
 hares-envelope/src/
 ├── thermal_solver/
-│   ├── mod.rs           ThermalSolver struct, DomainSolver impl, resolve() dispatch
+│   ├── mod.rs           ThermalSolver struct, DomainSolver impl, resolve() dispatch,
+│   │                    build_input_vector() (environment and port input passes)
 │   ├── config.rs        Config types, EnvelopeComponentGains, wiring indices
 │   ├── initialization.rs Steady-state initialization from outdoor conditions
 │   ├── stepping.rs      resolve_internal() ZOH step, semi-implicit infiltration coupling
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
-│   ├── ports.rs         build_input_vector(): outdoor, solar, LWR, ports, infiltration
+│   ├── ports.rs         Port input passes: convective, radiant, and shortwave
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
 │   └── infiltration.rs  InfiltrationCoupling: conductance + forcing for semi-implicit
 ├── boundary_rc.rs       Building geometry → RC network assembly
@@ -217,7 +218,7 @@ factorization replaces the O(n) diagonal-scaling path.
 
 `ThermalSolver::resolve(ports, env, dt)` delegates to `resolve_internal()` in
 `stepping.rs`. The resolve is split into two stages: input vector construction
-(`build_input_vector()` in `ports.rs`) and ZOH stepping with semi-implicit
+(`build_input_vector()` in `mod.rs`) and ZOH stepping with semi-implicit
 infiltration coupling (`resolve_internal()` in `stepping.rs`). All buffers are
 pre-allocated — zero per-step heap allocation.
 
@@ -249,8 +250,8 @@ apply_solar_inputs            Window SHGC × IAM × POA → zone inputs
 apply_exterior_solar_inputs   Opaque absorptance × irradiance (non-iterative path)
  ↓
 apply_exterior_longwave_inputs_iterative
-                              Iterative surface temp solver with heavy-ball damping
-                              Couples solar + LWR to RC node via film resistance
+                              Safeguarded-Newton exterior skin solve (cube-root coordinate)
+                              Couples live solar + LWR + DOE-2 convection to the RC node
  ↓
 apply_interior_longwave_inputs
                               Linearized multi-surface radiation exchange
@@ -329,17 +330,50 @@ View factors (linear, not raised to 1.5):
 - F_gnd = 1 − F_sky
 - β = √F_sky (splits sky hemisphere into true-sky and near-horizon)
 
-**Iterative** (rad_frac > 0): Couples surface temperature to RC node:
+**Iterative** (rad_frac > 0): Closes the exact live solar, longwave, and
+dynamic DOE-2 convection skin balance with the allocation-free
+`safeguarded_newton_with_stats_early_certification` kernel (the
+early-certification companion to `safeguarded_newton`):
 
-1. Estimate surface temp: `T_surf = rad_frac·T_node + (1−rad_frac)·T_ext`
-2. Iterate (n_iter = ⌈dt/300⌉ sub-iterations):
-   - Compute net LWR at current T_surf
-   - Solve: `T_new = T_surf_init + (solar + q_lw)·R_film`
-   - Clamp step to ±2°C (stability)
-   - Heavy-ball update: `T = T + 0.5·(T_new − T) + 0.1·(T − T_prev)`
-   - Converge when ΔT < 0.01°C
-3. Persist converged T_surf as warm-start for next timestep
-4. Inject: `u[idx] += (solar + q_lw) · rad_frac`
+1. Hoist construction-derived scalars on `PreparedExteriorSurface`
+   (`ExteriorConvectionPrepared` precomputes the natural-convection slopes and
+   roughness factor), the per-step `T_air^4`, `T_sky^4`, wind-bits forced
+   MoWITT coefficient, and air-temperature-bits y-bracket `cbrt(-100 - T_air)`
+   / `cbrt(200 - T_air)`.
+2. Solve `f(y) = T_s - t_init - (Q_solar + Q_lwr(T_s) + DeltaQ_conv(T_s)) *
+   rad_res = 0` in the signed cube-root coordinate `y = cbrt(T_s - T_air)`,
+   seeding from the deterministic signed cube root of the persisted warm
+   surface temperature minus the outdoor air temperature. An exact-input skin
+   point and outcome memo skips recomputation only when the environment bits,
+   node temperature bits, and warm surface temperature bits all repeat; its
+   presence cannot change the certified result, so a fresh checkpoint restore
+   reproduces the continuous trajectory bitwise. Local Newton attempts, with
+   a second refinement when the first tolerance bracket misses, certify nearby
+   roots with tolerance-width brackets of exact Kelvin width `<= 1e-10 K`;
+   when they cannot certify promptly, the allocation-free
+   `safeguarded_newton_with_stats_early_certification` kernel solves the
+   `[-100, 200] C` bracket
+   with `x_tol = 1e-10 K` and `max_iter = 64`, analytic residual and
+   derivative with the dynamic-convection derivative, and bisection fallback
+   at the zero-difference cube-root derivative singularity. Unbracketable or
+   non-converged solves fail closed naming the surface and solve context.
+3. Store the solved surface temperature as the persisted warm start (the next
+   step derives the signed cube-root seed from it) and certify the bracket
+   width and residual diagnostics.
+4. Inject: `u[idx] += (solar + q_lw + DeltaQ_conv) * rad_frac` without
+   rebuilding any A-matrix or allocating in the hot loop. When the injected
+   flux has positive damping `H = -dF_injected/dT_node` and dimensionless
+   feedback gain `H * B_eff[state, input] > 0.15`, a zero-at-fixed-point
+   coupling entry `H * (T_node_old - T_node_new)` is also added through the
+   semi-implicit diagonal, keeping the steady-state injection unchanged while
+   stabilising high-wind light outer nodes.
+
+Direct-node surfaces (`rad_frac <= 0`) evaluate the live exterior convection
+coefficient at the current node temperature with pinned deterministic
+`libm::cbrt` and add `DeltaG * (T_air - T_node)` explicitly to
+`u[input_index]`; their semi-implicit coupling carries only positive radiative
+damping. Window `U`-factor sky correction and the Step-1
+`r_glass + Ri + Ro = 1 / U` decomposition are unchanged.
 
 ### Interior Longwave Radiation
 
@@ -415,25 +449,36 @@ default when no column is declared.
 vector. Instead, `apply_infiltration_and_ventilation()` returns per-zone
 `InfiltrationCoupling` structs containing `h_inf_w_k` (sensible conductance
 [W/K]) and `t_forcing_c` (outdoor driving temperature). In `resolve_internal()`,
-the temperature-dependent term `−h_inf·T_zone` is moved to the implicit (M)
-side of the state-space system following EnergyPlus ERM 26.1 — Basis for the Zone and Air System Integration. This
-guarantees monotonic, oscillation-free convergence even when the infiltration
-time constant is much smaller than the timestep.
+the zone-air row keeps the semi-implicit damping following EnergyPlus ERM
+26.1 (Basis for the Zone and Air System Integration), guaranteeing
+monotonic, oscillation-free convergence even when the infiltration time
+constant is much smaller than the timestep.
 
-The coupling modifies M's diagonal per-step:
+The heat transfer is injected through the zone-air input column, so every
+coupled state receives that column's full zero-order-hold response, not only
+the zone-air row:
 ```
 d = h_inf × B_eff[(state, input)]
-M_coupled = M + diag(d)
-forcing = h_inf × T_out × B_eff + d × x[k]  (compensation for N-side)
+row state:     forcing = h_inf × T_out × B_eff[(state, input)] + d × x[state]
+row k != state: forcing_k = h_inf × B_eff[k, input] × (T_out − x[state])
 ```
+The zone row enters the diagonal solve as before
+(`x[state] = (rhs[state] + d × T_out)/(1 + d)`); the other rows carry the
+explicit zero-damping forcing entries. The fixed point therefore injects
+`h_inf · (T_out − T_zone)` through the whole `B_eff` column at every timestep,
+matching the continuous steady-state heat balance; the diagonal-only form
+left the coupled mass with an O(dt) steady-state bias. The eliminated-skin
+damping (`rad_frac > 0`) remains a zero-at-fixed-point diagonal relaxation,
+so its steady state is unchanged; the legacy linearised `rad_frac == 0`
+branch still carries its diagonal-only forcing.
 
 With M = I (the current ZOH path), the coupled step uses an O(n)
 closed-form diagonal solve instead of LU factorization:
 `(I + D)·x = b` ⇒ `x[i] = b[i] / (1 + d_i)` for coupled rows,
-`x[i] = b[i]` for uncoupled rows. When the M matrix is non-identity
-(future CN migration), a per-step `CoupledState::LU` would be built
-from `M + diag(d)` and reused for both the ideal HVAC solve and the
-ZOH step.
+`x[i] = b[i]` for uncoupled rows (the input-column forcing entries carry
+`d = 0`). When the M matrix is non-identity (future CN migration), a
+per-step `CoupledState::LU` would be built from `M + diag(d)` and reused for
+both the ideal HVAC solve and the ZOH step.
 
 ### Committed-Temperature Airflow Diagnostics
 
@@ -480,8 +525,9 @@ residual   = stored_w − (u[zone] + exchange_w + coupled_w)
 so a scheduled forced-flow step closes against the variant whose
 conductance the step folded into the continuous matrices. `coupled_w`
 sums the operator's own semi-implicit coupling entries at the zone node
-(airflow, linearised exterior LWR, per-step TARP convection correction),
-which is exact for every coupling type and carries the multi-node
+(airflow, linearised exterior LWR, eliminated-skin damping, and per-step TARP
+convection correction), which is exact for every coupling type and carries the
+multi-node
 `C_zone·B_eff[zone, input]/dt` factor, so it neither double-counts the
 folded forced conductance nor re-introduces the pre-step-temperature
 error. Airflow-isolated zones close to machine precision
@@ -568,10 +614,10 @@ Accessible via `solver.component_gains()`.
 
 | File | Purpose |
 |------|---------|
-| `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl |
+| `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl, `build_input_vector()` |
 | `hares-envelope/src/thermal_solver/config.rs` | Config types, EnvelopeComponentGains, wiring |
 | `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), semi-implicit ZOH step |
-| `hares-envelope/src/thermal_solver/ports.rs` | build_input_vector(): all input application |
+| `hares-envelope/src/thermal_solver/ports.rs` | Port convective, radiant, and shortwave input passes |
 | `hares-envelope/src/thermal_solver/longwave.rs` | Exterior iterative + interior LWR application |
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |

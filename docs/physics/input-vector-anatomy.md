@@ -28,7 +28,7 @@ Writers per column class (all in `thermal_solver/`):
 | Columns | Writer | Contents |
 |---|---|---|
 | environmental | `apply_outdoor_inputs` | driving temperatures (outdoor, per-depth Kusuda ground) |
-| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr)·rad_frac`). ScriptF inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
+| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr+DeltaQ_conv)·rad_frac`; rad_frac==0 surfaces: explicit `DeltaQ_conv`). ScriptF inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
 | int-surface | solar distribution deposits (`solar.rs`), interior LWR (ScriptF mode), radiant port distribution | interior flux splits via `radiation_frac` |
 | zone sensible | ports/infiltration/ventilation accumulators, window solar air share, window LWR correction, no-node boundary fallbacks | direct zone-air watts |
 
@@ -49,5 +49,7 @@ the return values.
 
 **Semi-implicit couplings bypass `u` entirely.** Infiltration, the
 linearized exterior LWR branch (rad_frac==0), and per-step TARP convection
-corrections travel through `coupling_buf` (diagonal damping + forcing),
-not through input columns. See `stepping.rs::build_coupling`.
+corrections travel through `coupling_buf` (diagonal damping + forcing);
+infiltration additionally carries zero-damping forcing entries spreading its
+input-column heat transfer onto the other coupled states. See
+`stepping.rs::build_coupling`.

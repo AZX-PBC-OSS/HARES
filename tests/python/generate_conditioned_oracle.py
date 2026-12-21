@@ -1,7 +1,12 @@
-"""Generate conditioned HVAC oracle data from OCHRE.
+"""Generate conditioned HVAC ballpark-comparison data from OCHRE.
 
 Runs OCHRE with HVAC equipment active and other equipment stripped.
 Exports per-timestep CSV at verbosity=9 for comparison with HARES.
+
+OCHRE is a pinned ballpark and differential reference, not a correctness
+oracle: HARES targets ASHRAE and EnergyPlus physics. The conditioned-zone
+and HVAC-load columns support coarse comparison, while the attic temperature
+deltas are diagnostic only because OCHRE freezes an unadjusted roof film.
 
 Two modes per scenario:
 - use_ideal_capacity=True -> output to tests/fixtures/conditioned_ideal/

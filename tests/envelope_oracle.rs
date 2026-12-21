@@ -9,92 +9,20 @@
 //! physics-grounded bounds for plausibility and flag large OCHRE deltas as
 //! diagnostics rather than correctness failures.
 
-#[path = "support/denver_offset.rs"]
-mod denver_offset;
+#[path = "support/beopt_config.rs"]
+mod beopt_config;
 
 #[cfg(test)]
 mod tests {
-    use super::denver_offset::denver_offset;
-    use hares_core::DwellingSettings;
-    use hares_input::{DefaultsSource, InputSource, WeatherInput};
+    use super::beopt_config::{beopt_config, project_root};
     use std::collections::BTreeMap;
     use std::fs;
     use std::path::PathBuf;
 
-    use chrono::{Duration, TimeZone};
-    use hares_core::{DwellingConfig, SimulationConfig, SimulationEngine};
-
-    fn examples_dir() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../data/examples")
-    }
-
-    fn project_root() -> PathBuf {
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-    }
+    use hares_core::SimulationEngine;
 
     fn fixture_dir() -> PathBuf {
         project_root().join("tests/fixtures/parity/beopt_smoke_1h")
-    }
-
-    fn beopt_config(csv_path: PathBuf) -> DwellingConfig {
-        DwellingConfig {
-            hpxml: InputSource::Path(examples_dir().join("BEopt_example.xml")),
-            schedule: Some(InputSource::Path(
-                examples_dir().join("BEopt_example_schedule.csv"),
-            )),
-            weather: WeatherInput::Path(
-                // The OCHRE reference's zero-order hold of the weather, prepared
-                // by the Python adapter's hold_weather and committed: this test
-                // compares against OCHRE output, so it reads the held file
-                // instead of asking the engine for an override.
-                project_root().join("tests/fixtures/ochre_hold/USA_CO_Denver_60s.epw"),
-            ),
-            defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
-            settings: DwellingSettings::new(
-                SimulationConfig {
-                    metrics_min_hvac_runtime_fraction:
-                        hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-                    metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-                    daylight_saving: hares_input::DaylightSavingMode::Off,
-                    grid: Default::default(),
-                    max_memory_rows: None,
-                    scenario_seed: None,
-                    schedule_diversity: Default::default(),
-                    // Denver local noon (UTC-7).
-                    start_time: denver_offset()
-                        .with_ymd_and_hms(2019, 5, 5, 12, 0, 0)
-                        .unwrap(),
-                    duration: Duration::hours(1),
-                    time_res: Duration::minutes(1),
-                    reports: vec![hares_input::ReportSpec {
-                        name: "frame".to_string(),
-                        selection: hares_input::Selection::Verbosity(6), // envelope component breakdown
-                        frequency: hares_input::Frequency::default(),
-                        destination: hares_input::Destination::Csv {
-                            path: csv_path,
-                            overwrite: false,
-                        },
-                    }],
-                    diagnostics: false,
-                    metrics: false,
-                    output_chunk_size: 1024,
-                    setpoint_deadband_c: None,
-                    master_seed: 42,
-                    civil_timezone: None,
-                    site_location: hares_input::SiteLocationOverride::default(),
-                    max_consecutive_step_failures:
-                        hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-                    health_policy: hares_input::HealthPolicy::default(),
-                    first_hour_interpolation: Default::default(),
-                    weather_year: hares_input::WeatherYear::default(),
-                    warmup: hares_input::Warmup::Disabled,
-                    strict_envelope_lut: false,
-                },
-                None,
-                1,
-                None,
-            ),
-        }
     }
 
     // ── OCHRE oracle values ─────────────────────────────────────────────────

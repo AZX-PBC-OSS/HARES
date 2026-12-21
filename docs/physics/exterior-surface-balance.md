@@ -1,6 +1,7 @@
 # Exterior Surface Balance — the eliminated skin node
 
-The authoritative derivation for the exterior solar + longwave coupling.
+The authoritative derivation for the exterior solar + longwave + convection
+coupling.
 Code comments point here; if you change the physics, change this document
 in the same commit.
 
@@ -13,19 +14,23 @@ environment through a **skin** — the outer face of the construction:
                 absorbed solar S = α·A·POA            net LWR q_lwr(T_s)
                         │                                 │
                         ▼                                 ▼
- outdoor air ──[R_film]──● SKIN (T_s) ──[R_outer_half]──● outermost RC node
+ outdoor air ──[r_film]──● SKIN (T_s) ──[r_outer_half]──● outermost RC node
    T_air                                                T_node
 ```
 
-- `R_film` — convection-only exterior film resistance [m²K/W]
-  (TARP/DOE-2; the A-matrix deliberately carries **no** h_rad in the film —
-  LWR is handled explicitly, so there is no double counting).
-- `R_outer_half` — half of the outermost material sub-layer [m²K/W].
+- `r_film`: construction-time baseline convection-only exterior film
+  resistance per unit area [m²K/W] (TARP/DOE-2; the A-matrix deliberately
+  carries **no** h_rad in the film; LWR is handled explicitly, so there is no
+  double counting). The live per-step coefficient is `h_live(T_s)` [W/(m²K)].
+- `r_outer_half`: half of the outermost material sub-layer resistance per unit
+  area [m²K/W].
+- `R_f = r_film/A` and `R_h = r_outer_half/A`: the corresponding total
+  resistances [K/W].
 
 The skin has no capacitance. Its exact steady balance is:
 
 ```
-(T_s − T_air)/R_f  +  (T_s − T_node)/R_h  =  S + q_lwr(T_s)        (1)
+h_live(T_s)·A·(T_s − T_air)  +  (T_s − T_node)/R_h  =  S + q_lwr(T_s)   (1)
 ```
 
 with `q_lwr = ε·σ·A·[(1−β·F_sky)·T_air⁴ + β·F_sky·T_sky⁴ − T_s⁴]`
@@ -41,15 +46,21 @@ t_init = rad_frac·T_node + (1 − rad_frac)·T_air,
 rad_frac = R_f / (R_f + R_h)
 ```
 
-(the exact solution of (1) when S = q_lwr = 0). Expanding (1) around
-`t_init`, every flux Q injected at the skin satisfies
+(the exact solution of the baseline form of (1) when
+S = q_lwr = DeltaQ_conv = 0). Expanding (1) around `t_init`, every flux Q
+injected at the skin satisfies
 
 ```
 T_s = t_init + Q·R_par,   R_par = (R_f·R_h)/(R_f + R_h)             (2)
+Q = S + q_lwr(T_s) + DeltaQ_conv(T_s)
+DeltaQ_conv(T_s) = (h_live(T_s)·A − 1/R_f)·(T_air − T_s)
 ```
 
-— the **parallel** (Thévenin) combination, per area:
-`R_par/A = (r_film·r_half)/(r_film + r_half)/area`.
+The convection delta corrects the baseline film already embedded in the RC
+network, so the live coefficient enters without rebuilding that network.
+
+The equivalent per-area **parallel** (Thévenin) resistance is
+`r_par = (r_film·r_outer_half)/(r_film + r_outer_half)`, so `R_par = r_par/A`.
 
 And the flux share that reaches the RC node is the current-divider
 fraction of Q:
@@ -59,10 +70,15 @@ Q_into_node = Q · rad_frac                                          (3)
 ```
 
 (the complement `(1 − rad_frac)·Q` leaves via the film to outdoor air).
-With (2) and (3) in the parallel form, the eliminated scheme is **exact at
-every state**, not just steady state: the A-matrix series conductance
-`1/(R_f + R_h)` plus the divider injection reproduce the skinned network
-identically.
+With (2) and (3) in the parallel form, the eliminated network algebra is
+**exact at every state**, not just steady state: the A-matrix series
+conductance `1/(R_f + R_h)` plus the divider injection reproduce the skinned
+network identically. Because the solved flux depends on the RC node
+temperature, positive damping `H = -d(Q_into_node)/dT_node` above the 0.15
+dimensionless feedback-gain threshold is applied through a zero-at-fixed-point
+semi-implicit coupling `H·(T_node_old − T_node_new)`. The explicit injection
+is unchanged at steady state, while the timestepping linearises that feedback
+implicitly so it cannot oscillate on a light outer node at long timesteps.
 
 ## The four quantities (do not conflate them)
 
@@ -82,13 +98,23 @@ I-02 defect (+141 MWh/yr phantom gain with physical indoor temperatures).
 - `hares_envelope::boundary_rc::skin_rad_coupling(r_film, r_beyond, area)`
   → `Option<SkinCoupling { rad_frac, rad_res_k_w }>` — the **single**
   constructor for (2)/(3). `None` when there is no material half-layer.
-- Exterior iterative path (rad_frac > 0):
+- Exterior eliminated-skin path (rad_frac > 0):
   `thermal_solver/longwave.rs::apply_exterior_longwave_inputs_iterative` —
-  solves (2) by damped fixed-point iteration with a cross-step warm start
-  (`exterior_surface_temps`), injects (3) into the outer RC node.
-- Exterior linearized path (rad_frac == 0, no half-layer): same file —
+  solves (2) in the signed cube-root coordinate `y = cbrt(T_s − T_air)` with a
+  deterministic seed from the persisted warm surface temperature, local
+  certified Newton attempts (with a second refinement when the first tolerance
+  bracket misses), and an allocation-free safeguarded Newton fallback. Exact
+  input caching only skips recomputation when all environment, RC node
+  temperature, and warm-start bits repeat and cannot change the certified
+  result, so checkpoint restore is bitwise. The certified bracket closes within
+  `1e-10 K`; unbracketable, non-finite, or unconverged solves fail closed with
+  surface context. The live solar + LWR + convection share (3) enters the outer
+  RC node without an A-matrix rebuild.
+- Exterior direct-node path (rad_frac == 0, no half-layer): same file,
   exact T⁴ factorization `q_lw ≡ h_rad·(T_eff − T_surf)` routed through
-  the semi-implicit coupling (`build_coupling`), unconditionally stable.
+  the semi-implicit coupling (`build_coupling`), plus the explicit live
+  convection delta `(h_live·A − 1/R_f)·(T_air − T_node)` in `u`. The
+  semi-implicit diagonal carries only positive radiative damping.
 - Interior ScriptF path: same file, `apply_interior_longwave_inputs` —
   same skin algebra against the zone air node.
 - Production wiring: `hares-core::dwelling::solver_builder` consumes
@@ -97,9 +123,9 @@ I-02 defect (+141 MWh/yr phantom gain with physical indoor temperatures).
 
 ## Deliberate divergences from OCHRE
 
-See `docs/alignment/DIVERGENCES.md` (D-001). OCHRE uses the bare film
-`R_f/A` for R_par with the parallel form commented out in its own source
-(Envelope.py, "assumes res_material >> res_film"). The bare form
+See `docs/alignment/DIVERGENCES.md` (D-001). OCHRE uses the bare total film
+resistance `R_f` for `R_par` with the parallel form commented out in its own
+source (Envelope.py, "assumes res_material >> res_film"). The bare form
 over-drives the skin by `Q·R_f²/(R_f + R_h)` whenever the outer layer
 conducts comparably to the film (wood siding, stucco, metal — the ASHRAE
 140 case 600 wall is exactly this regime). Measured delta of the fix:
@@ -107,11 +133,17 @@ conducts comparably to the film (wood siding, stucco, metal — the ASHRAE
 
 ## Pinning tests
 
+- `thermal_solver/longwave.rs::tests::iterative_skin_solve_closes_live_balance_and_ignores_warm_start`
+  - live-balance closure and warm-start independence.
+- `thermal_solver/longwave.rs::tests::unchanged_weather_checkpoint_restore_matches_the_continuous_skin_cache`
+  - fresh-process checkpoint restore matches the continuous trajectory bitwise.
 - `thermal_solver/longwave.rs::tests::iterative_skin_temperature_satisfies_exact_skin_balance`
-  — iteration-level closure vs. a Newton-solved exact (1).
+  - independent exact-balance comparison across film/layer resistance ratios.
 - `tests/exterior_skin_balance.rs` — end-to-end steady state through the
-  assembled RC network, conducting and insulated regimes, ratio sweep.
+  assembled RC network, conducting and insulated regimes, ratio sweep, wind
+  speed and direction sensitivity, zero-delta crossover, extreme transients,
+  and fail-closed errors.
 - `skin_rad_coupling_uses_parallel_resistance` — formula + identity
-  `rad_res == rad_frac·R_half/A` + routing edge cases.
-- Skin-closure invariant in the iterative solve: converged skins must sit
-  on their fixed point within 0.05 K (a typed error in every build).
+  `rad_res == rad_frac·r_outer_half/A` + routing edge cases.
+- Certified bracket and residual diagnostics in the safeguarded-Newton solve,
+  plus prepare/integrate cache equivalence and checkpoint-restore controls.

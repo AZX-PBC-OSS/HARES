@@ -3,17 +3,20 @@
 //!
 //! Interior convection uses the ASHRAE "Simple" algorithm (fixed h_conv
 //! values by surface orientation, convection-only, with radiative component
-//! already subtracted per ASHRAE 1985 Table 1). Exterior forced convection
-//! follows the DOE-2 model with a surface-roughness correction factor.
-//! Declared HPXML assembly R-value stripping uses the OpenStudio-HPXML v1.9
-//! combined standard `AirFilm` table (`materials.rb`), keyed by boundary type,
-//! tilt, `FloorOrCeiling`, and exterior adjacency.
+//! already subtracted per ASHRAE 1985 Table 1). Exterior convection composes
+//! the TARP natural-convection correlation with the DOE-2 MoWITT forced-
+//! convection correlations (windward/horizontal and leeward) and the
+//! surface-roughness correction factor. Declared HPXML assembly R-value
+//! stripping uses the OpenStudio-HPXML v1.9 combined standard `AirFilm` table
+//! (`materials.rb`), keyed by boundary type, tilt, `FloorOrCeiling`, and
+//! exterior adjacency.
 //!
 //! All inputs and outputs are in SI units.
 //!
 //! # References
 //! - EnergyPlus ERM 26.1: Inside Surface Heat Balance: TARP Algorithm.
-//! - EnergyPlus ConvectionCoefficients.cc `CalcASHRAESimpleIntConvCoeff`.
+//! - EnergyPlus ConvectionCoefficients.cc `CalcASHRAESimpleIntConvCoeff`,
+//!   `CalcDOE2Windward`, `CalcDOE2Leeward`, and `CalcDOE2Forced`.
 //! - EnergyPlus ERM 26.1: Outside Surface Heat Balance: DOE-2 Exterior Convection.
 //! - OpenStudio-HPXML v1.9 `HPXMLtoOpenStudio/resources/materials.rb`
 //!   (`AirFilm` standard combined film constants and sloped-roof correlations).
@@ -26,6 +29,7 @@
 
 use hares_types::HaresError;
 
+use crate::infiltration::wind_incidence_angle_deg;
 use crate::units::r_value_ip_to_si;
 
 /// Combined exterior film coefficient [W/(m²·K)] — ASHRAE conventional
@@ -402,19 +406,37 @@ pub fn typical_zone_temps(avg_ground_c: f64, avg_ambient_c: f64) -> [f64; 6] {
     ]
 }
 
-/// Upward (enhanced) TARP natural-convection correlation constants
+/// TARP natural-convection correlation constants
 /// (Walton 1983, NBSSIR 83-2655, p. 79).
+const TARP_VERTICAL_TILT_TOL_DEG: f64 = 1e-9;
+const TARP_VERTICAL_COEFF: f64 = 1.31;
 const TARP_UPWARD_NUMERATOR: f64 = 9.482;
 const TARP_UPWARD_DENOM_OFFSET: f64 = 7.238;
+const TARP_DOWNWARD_NUMERATOR: f64 = 1.810;
+const TARP_DOWNWARD_DENOM_OFFSET: f64 = 1.382;
+
+#[inline]
+fn tarp_is_vertical(tilt_deg: f64) -> bool {
+    (tilt_deg - 90.0).abs() < TARP_VERTICAL_TILT_TOL_DEG
+}
 
 /// Upward (enhanced) TARP natural-convection prefactor [W/(m^2*K^(4/3))]
 /// for a non-vertical surface with precomputed `abs_cos_tilt = |cos(tilt)|`.
 ///
-/// Used by the floor-buoyancy projection so it shares the Walton (1983)
-/// upward constants with [`tarp_h_natural_with_abs_cos`].
+/// Used by the floor-buoyancy projection and [`ExteriorConvectionPrepared`] so
+/// they share the Walton (1983) upward constants with
+/// [`tarp_h_natural_with_abs_cos`].
 #[must_use]
+#[inline]
 pub fn tarp_upward_coeff(abs_cos_tilt: f64) -> f64 {
     TARP_UPWARD_NUMERATOR / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt)
+}
+
+/// Downward (reduced) TARP natural-convection prefactor [W/(m^2*K^(4/3))]
+/// for a non-vertical surface with precomputed `abs_cos_tilt = |cos(tilt)|`.
+#[inline]
+fn tarp_downward_coeff(abs_cos_tilt: f64) -> f64 {
+    TARP_DOWNWARD_NUMERATOR / (TARP_DOWNWARD_DENOM_OFFSET + abs_cos_tilt)
 }
 
 /// TARP natural convection coefficient h [W/(m²·K)].
@@ -440,6 +462,7 @@ pub fn tarp_h_natural(tilt_deg: f64, delta_t_k: f64, above_hotter: bool) -> f64 
 /// same `tilt_deg` (the caller's precomputation contract); the result is then
 /// bit-for-bit identical to [`tarp_h_natural`]. `tilt_deg` still selects the
 /// vertical branch, so a precomputed value is never evaluated alone.
+#[inline]
 pub fn tarp_h_natural_with_abs_cos(
     tilt_deg: f64,
     abs_cos_tilt: f64,
@@ -447,14 +470,14 @@ pub fn tarp_h_natural_with_abs_cos(
     above_hotter: bool,
 ) -> f64 {
     let cbrt_dt = libm::cbrt(delta_t_k);
-    if (tilt_deg - 90.0).abs() < 1e-9 {
-        1.31 * cbrt_dt
+    if tarp_is_vertical(tilt_deg) {
+        TARP_VERTICAL_COEFF * cbrt_dt
     } else if above_hotter {
         // Keep `(a * cbrt_dt) / denom` operation order so `tarp_h_natural`
         // stays bit-identical to the Walton (1983) reference formula.
         TARP_UPWARD_NUMERATOR * cbrt_dt / (TARP_UPWARD_DENOM_OFFSET - abs_cos_tilt)
     } else {
-        1.810 * cbrt_dt / (1.382 + abs_cos_tilt)
+        TARP_DOWNWARD_NUMERATOR * cbrt_dt / (TARP_DOWNWARD_DENOM_OFFSET + abs_cos_tilt)
     }
 }
 
@@ -660,20 +683,423 @@ pub fn standard_combined_air_film_r(boundary: StandardAirFilmBoundary) -> f64 {
     }
 }
 
-/// Film resistances for a building envelope boundary [m²·K/W].
+/// EnergyPlus `Windward` horizontal-surface cosine threshold: `|cos(tilt)| >= 0.98`.
+pub const DOE2_HORIZONTAL_COS_TILT_THRESHOLD: f64 = 0.98;
+
+/// Whether a surface with precomputed `cos_tilt = cos(tilt)` satisfies
+/// EnergyPlus's `Windward` horizontal-surface test (`|cos(tilt)| >= 0.98`).
+#[inline]
+#[must_use]
+pub fn doe2_is_horizontal_from_cos_tilt(cos_tilt: f64) -> bool {
+    cos_tilt.abs() >= DOE2_HORIZONTAL_COS_TILT_THRESHOLD
+}
+
+/// EnergyPlus `Windward` horizontal-surface test: `|cos(tilt)| >= 0.98`.
+///
+/// A sufficiently horizontal surface is always treated as windward regardless
+/// of wind direction (EnergyPlus ConvectionCoefficients.cc `Windward`). Tilt is
+/// measured from horizontal for the outward normal.
+#[inline]
+#[must_use]
+pub fn doe2_is_horizontal(tilt_deg: f64) -> bool {
+    doe2_is_horizontal_from_cos_tilt(libm::cos(tilt_deg.to_radians()))
+}
+
+/// EnergyPlus's inclusive wind-incidence limit for a windward surface [°].
+const DOE2_WINDWARD_INCIDENCE_LIMIT_DEG: f64 = 90.001;
+
+/// DOE-2 MoWITT windward/horizontal forced-convection coefficient [W/(m²·K)].
+///
+/// `3.26 * V^0.89` (EnergyPlus ConvectionCoefficients.cc
+/// `CalcMoWITTForcedWindward`, used directly for horizontal surfaces and for
+/// windward non-horizontal surfaces). A zero or negative wind speed gives
+/// zero forced convection.
+#[inline]
+#[must_use]
+pub fn doe2_mowitt_windward_h(wind_speed_m_s: f64) -> f64 {
+    if wind_speed_m_s <= 0.0 {
+        0.0
+    } else {
+        3.26 * libm::pow(wind_speed_m_s, 0.89)
+    }
+}
+
+/// DOE-2 MoWITT leeward forced-convection coefficient [W/(m²·K)].
+///
+/// `3.55 * V^0.617` (EnergyPlus ConvectionCoefficients.cc
+/// `CalcMoWITTForcedLeeward`). A zero or negative wind speed gives zero forced
+/// convection.
+#[inline]
+#[must_use]
+pub fn doe2_mowitt_leeward_h(wind_speed_m_s: f64) -> f64 {
+    if wind_speed_m_s <= 0.0 {
+        0.0
+    } else {
+        3.55 * libm::pow(wind_speed_m_s, 0.617)
+    }
+}
+
+/// DOE-2 MoWITT smooth forced convection for a surface's windward/leeward
+/// exposure [W/(m²·K)].
+///
+/// A horizontal surface (`|cos(tilt)| >= 0.98`) always takes the
+/// windward/horizontal correlation, matching EnergyPlus `Windward`; a
+/// non-horizontal surface takes the windward branch when `windward` and the
+/// leeward branch otherwise. The branch helper treats incidence up to 90.001°
+/// as windward, matching EnergyPlus's inclusive boundary tolerance.
+#[inline]
+#[must_use]
+pub fn doe2_mowitt_forced_h(tilt_deg: f64, wind_speed_m_s: f64, windward: bool) -> f64 {
+    if doe2_is_horizontal(tilt_deg) || windward {
+        doe2_mowitt_windward_h(wind_speed_m_s)
+    } else {
+        doe2_mowitt_leeward_h(wind_speed_m_s)
+    }
+}
+
+/// Direction-agnostic annual-average DOE-2 smooth forced convection
+/// [W/(m²·K)] for the construction-time baseline film.
+///
+/// Horizontal surfaces take the windward/horizontal correlation; other
+/// surfaces average the windward and leeward coefficients, since the annual
+/// average wind carries no direction. The live per-step solver replaces this
+/// baseline with the actual windward or leeward branch at the current wind
+/// direction.
+fn doe2_static_forced_h(tilt_deg: f64, wind_speed_m_s: f64) -> f64 {
+    let windward_h = doe2_mowitt_forced_h(tilt_deg, wind_speed_m_s, true);
+    if doe2_is_horizontal(tilt_deg) {
+        windward_h
+    } else {
+        0.5 * (windward_h + doe2_mowitt_forced_h(tilt_deg, wind_speed_m_s, false))
+    }
+}
+
+/// DOE-2 exterior convection coefficient [W/(m²·K)] from TARP natural
+/// convection and the smooth MoWITT forced term.
+///
+/// Matches EnergyPlus's total exterior `Hn + CalcDOE2Forced` composition:
+/// `h_natural` is the TARP natural coefficient at `delta_t_k` and
+/// `above_hotter`; the smooth total is `sqrt(h_natural² + h_forced_smooth²)`;
+/// the roughness multiplier scales the forced excess `h_smooth - h_natural`;
+/// the returned coefficient is `h_natural + h_forced`.
+#[inline]
+#[must_use]
+pub fn doe2_exterior_convection_coefficient(
+    tilt_deg: f64,
+    delta_t_k: f64,
+    above_hotter: bool,
+    forced_smooth_h: f64,
+    roughness: SurfaceRoughness,
+) -> f64 {
+    let h_natural = tarp_h_natural(tilt_deg, delta_t_k, above_hotter);
+    let h_smooth = (h_natural * h_natural + forced_smooth_h * forced_smooth_h).sqrt();
+    let h_forced = roughness.factor() * (h_smooth - h_natural);
+    h_natural + h_forced
+}
+
+/// Live DOE-2 exterior convection coefficient and its analytic derivative
+/// with respect to the exterior surface temperature.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExteriorConvectionSample {
+    /// Total exterior convection coefficient `h` [W/(m^2*K)].
+    pub h_w_m2_k: f64,
+    /// Analytic derivative `dh/dT_surface` [W/(m^2*K^2)].
+    ///
+    /// At `T_surface == T_air` the TARP natural-convection term has a
+    /// cube-root singularity and this derivative is `NaN`; callers fall back
+    /// to a bracketed bisection step rather than trusting a non-finite Newton
+    /// step.
+    pub dh_dt_surface_w_m2_k2: f64,
+}
+
+/// Live exterior convection coefficient and its derivative with respect to
+/// the signed cube root of `T_surface - T_air`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ExteriorConvectionCubeRootSample {
+    /// Total exterior convection coefficient `h` [W/(m^2*K)].
+    pub h_w_m2_k: f64,
+    /// Analytic derivative `dh/d(delta^(1/3))` [W/(m^2*K^(4/3))].
+    ///
+    /// Non-finite at `T_surface == T_air`, where the enhanced and reduced
+    /// one-sided natural-convection slopes can differ and the skin residual's
+    /// Newton step is singular.
+    pub dh_d_delta_cuberoot_w_m2_k4_3: f64,
+}
+
+/// Per-surface, per-step DOE-2 exterior-convection composition constants.
+///
+/// Precomputes the signed-cube-root natural-convection slopes and forced term
+/// so the exterior-skin inner solve can evaluate the live coefficient and its
+/// derivative from `y = cbrt(T_surface - T_air)` without a cube-root
+/// transcendental, tilt branch, or division per iteration. The composition
+/// matches [`doe2_exterior_convection_and_derivative`] to floating-point
+/// rounding.
+#[derive(Debug, Clone, Copy)]
+pub struct ExteriorConvectionPrepared {
+    natural_slope_pos: f64,
+    natural_slope_neg: f64,
+    forced_square: f64,
+    roughness_factor: f64,
+}
+
+impl ExteriorConvectionPrepared {
+    /// Precompute the tilt slopes and forced-convection term for one surface.
+    ///
+    /// `signed_cos_tilt` must equal `libm::cos(tilt_deg.to_radians())` for the
+    /// same `tilt_deg` (the caller's precomputation contract, matching
+    /// [`tarp_h_natural_with_abs_cos`]).
+    #[must_use]
+    #[inline]
+    pub fn new(
+        tilt_deg: f64,
+        signed_cos_tilt: f64,
+        forced_smooth_h: f64,
+        roughness_factor: f64,
+    ) -> Self {
+        let vertical = tarp_is_vertical(tilt_deg);
+        let abs_cos_tilt = signed_cos_tilt.abs();
+        let enhanced = tarp_upward_coeff(abs_cos_tilt);
+        let reduced = tarp_downward_coeff(abs_cos_tilt);
+        let natural_slope_pos = if vertical {
+            TARP_VERTICAL_COEFF
+        } else if signed_cos_tilt > 0.0 {
+            enhanced
+        } else {
+            reduced
+        };
+        let natural_slope_neg = if vertical {
+            TARP_VERTICAL_COEFF
+        } else if signed_cos_tilt < 0.0 {
+            enhanced
+        } else {
+            reduced
+        };
+        Self {
+            natural_slope_pos,
+            natural_slope_neg,
+            forced_square: forced_smooth_h * forced_smooth_h,
+            roughness_factor,
+        }
+    }
+
+    /// Replaces the smooth forced-convection term while keeping the
+    /// construction-time natural-convection slopes.
+    #[must_use]
+    #[inline]
+    pub fn with_forced_smooth_h(self, forced_smooth_h: f64) -> Self {
+        Self {
+            forced_square: forced_smooth_h * forced_smooth_h,
+            ..self
+        }
+    }
+
+    /// Natural-convection coefficient and signed derivative with respect to
+    /// the signed cube-root coordinate.
+    #[must_use]
+    #[inline]
+    fn natural_terms(&self, delta_cuberoot_c: f64) -> (f64, f64) {
+        if delta_cuberoot_c > 0.0 {
+            let slope = self.natural_slope_pos;
+            (slope * delta_cuberoot_c, slope)
+        } else if delta_cuberoot_c < 0.0 {
+            let slope = self.natural_slope_neg;
+            (slope * -delta_cuberoot_c, -slope)
+        } else {
+            (0.0, f64::NAN)
+        }
+    }
+
+    /// Total exterior convection coefficient only, for calls that do not need
+    /// the derivative (bracket endpoint checks and post-solve injection).
+    #[must_use]
+    #[inline]
+    pub fn h_at_delta_cuberoot(&self, delta_cuberoot_c: f64) -> f64 {
+        let (h_natural, _) = self.natural_terms(delta_cuberoot_c);
+        if self.forced_square == 0.0 && self.roughness_factor.is_finite() {
+            return h_natural;
+        }
+        let h_smooth = (h_natural * h_natural + self.forced_square).sqrt();
+        h_natural + self.roughness_factor * (h_smooth - h_natural)
+    }
+
+    /// Evaluate the coefficient and derivative at signed
+    /// `y = cbrt(T_surface - T_air)`.
+    #[must_use]
+    #[inline]
+    pub fn sample_at_delta_cuberoot(
+        &self,
+        delta_cuberoot_c: f64,
+    ) -> ExteriorConvectionCubeRootSample {
+        let (h_natural, dh_natural_dy) = self.natural_terms(delta_cuberoot_c);
+        if self.forced_square == 0.0 && self.roughness_factor.is_finite() {
+            let dh_total_dy = if delta_cuberoot_c != 0.0 && h_natural > 0.0 {
+                dh_natural_dy
+            } else {
+                f64::NAN
+            };
+            return ExteriorConvectionCubeRootSample {
+                h_w_m2_k: h_natural,
+                dh_d_delta_cuberoot_w_m2_k4_3: dh_total_dy,
+            };
+        }
+        let h_smooth = (h_natural * h_natural + self.forced_square).sqrt();
+        let h_total = h_natural + self.roughness_factor * (h_smooth - h_natural);
+
+        let dh_total_dy = if delta_cuberoot_c == 0.0 {
+            f64::NAN
+        } else {
+            let dh_smooth_dy = if h_smooth > 0.0 {
+                (h_natural / h_smooth) * dh_natural_dy
+            } else {
+                f64::NAN
+            };
+            if dh_smooth_dy.is_finite() {
+                dh_natural_dy + self.roughness_factor * (dh_smooth_dy - dh_natural_dy)
+            } else {
+                f64::NAN
+            }
+        };
+
+        ExteriorConvectionCubeRootSample {
+            h_w_m2_k: h_total,
+            dh_d_delta_cuberoot_w_m2_k4_3: dh_total_dy,
+        }
+    }
+}
+
+/// Shared windward rule given a precomputed horizontal classification.
+#[inline]
+fn doe2_is_windward_for_horizontal(
+    is_horizontal: bool,
+    azimuth_deg: f64,
+    wind_dir_deg: f64,
+) -> bool {
+    is_horizontal
+        || wind_incidence_angle_deg(azimuth_deg, wind_dir_deg) <= DOE2_WINDWARD_INCIDENCE_LIMIT_DEG
+}
+
+/// Whether a surface is windward for the live DOE-2 MoWITT forced-convection
+/// branch.
+///
+/// A horizontal surface (`|cos(tilt)| >= 0.98`) is always treated as
+/// windward, matching EnergyPlus `Windward`. A non-horizontal surface is
+/// windward when the wind blows toward its outward normal, i.e. the
+/// incidence angle from [`wind_incidence_angle_deg`] is at most 90.001 degrees.
+/// Grazing wind at exactly 90 degrees therefore takes the windward branch.
+#[inline]
+#[must_use]
+pub fn doe2_surface_is_windward(tilt_deg: f64, azimuth_deg: f64, wind_dir_deg: f64) -> bool {
+    doe2_is_windward_for_horizontal(doe2_is_horizontal(tilt_deg), azimuth_deg, wind_dir_deg)
+}
+
+/// Live DOE-2 MoWITT smooth forced convection [W/(m^2*K)] for the current
+/// wind speed and direction.
+///
+/// `wind_speed_m_s` is the meteorological wind speed, corrected by the
+/// surface's `local_wind_factor` before the MoWITT correlation is evaluated.
+#[inline]
+#[must_use]
+pub fn doe2_live_forced_h(
+    tilt_deg: f64,
+    azimuth_deg: f64,
+    wind_dir_deg: f64,
+    wind_speed_m_s: f64,
+    local_wind_factor: f64,
+) -> f64 {
+    doe2_live_forced_h_for_surface(
+        doe2_is_horizontal(tilt_deg),
+        azimuth_deg,
+        wind_dir_deg,
+        wind_speed_m_s,
+        local_wind_factor,
+    )
+}
+
+/// [`doe2_live_forced_h`] with the surface's horizontal flag precomputed from
+/// its tilt, so the per-step hot loop does not re-evaluate the tilt cosine.
+#[inline]
+#[must_use]
+pub fn doe2_live_forced_h_for_surface(
+    is_horizontal: bool,
+    azimuth_deg: f64,
+    wind_dir_deg: f64,
+    wind_speed_m_s: f64,
+    local_wind_factor: f64,
+) -> f64 {
+    let local_wind_speed_m_s = wind_speed_m_s * local_wind_factor;
+    if doe2_is_windward_for_horizontal(is_horizontal, azimuth_deg, wind_dir_deg) {
+        doe2_mowitt_windward_h(local_wind_speed_m_s)
+    } else {
+        doe2_mowitt_leeward_h(local_wind_speed_m_s)
+    }
+}
+
+/// Live DOE-2 exterior convection coefficient from dynamic TARP buoyancy and
+/// the MoWITT forced term, with its analytic derivative.
+///
+/// The TARP natural coefficient is evaluated at the live `T_surface - T_air`
+/// magnitude and the signed outward `cos(tilt)` branch rule (enhanced when
+/// `(T_surface - T_air) * cos(tilt) > 0`, otherwise reduced). The smooth
+/// total is `sqrt(h_natural^2 + forced_smooth_h^2)` and the roughness
+/// multiplier scales the forced excess:
+/// `h = h_natural + r_f * (h_smooth - h_natural)`.
+///
+/// The derivative with respect to `T_surface` is analytic: the natural
+/// coefficient `c * |dT|^(1/3)` has derivative `h_natural / (3 * dT)` away
+/// from `dT = 0`, and the forced composition differentiates through
+/// `h_smooth`. At `dT == 0` the cube-root derivative is singular and the
+/// returned derivative is `NaN`, signalling the caller to bisect.
+#[inline]
+#[must_use]
+pub fn doe2_exterior_convection_and_derivative(
+    tilt_deg: f64,
+    signed_cos_tilt: f64,
+    forced_smooth_h: f64,
+    roughness_factor: f64,
+    surface_temp_c: f64,
+    air_temp_c: f64,
+) -> ExteriorConvectionSample {
+    let delta_t_k = surface_temp_c - air_temp_c;
+    let delta_cuberoot_c = if delta_t_k < 0.0 {
+        -libm::cbrt(-delta_t_k)
+    } else {
+        libm::cbrt(delta_t_k)
+    };
+    let prepared = ExteriorConvectionPrepared::new(
+        tilt_deg,
+        signed_cos_tilt,
+        forced_smooth_h,
+        roughness_factor,
+    );
+    let sample = prepared.sample_at_delta_cuberoot(delta_cuberoot_c);
+    let dh_dt_surface_w_m2_k2 = if delta_t_k == 0.0 || delta_cuberoot_c == 0.0 {
+        f64::NAN
+    } else {
+        sample.dh_d_delta_cuberoot_w_m2_k4_3 / (3.0 * delta_cuberoot_c * delta_cuberoot_c)
+    };
+    ExteriorConvectionSample {
+        h_w_m2_k: sample.h_w_m2_k,
+        dh_dt_surface_w_m2_k2,
+    }
+}
+
+/// Static baseline exterior film resistances for a building envelope boundary
+/// [m²·K/W].
 ///
 /// Returns `(r_interior, r_exterior)`.
 ///
-/// Interior resistance uses TARP natural convection.  Exterior resistance
-/// additionally applies the DOE-2 forced-convection model when
-/// `exterior_zone` is [`ZoneLabel::Outdoor`]; otherwise it equals the
-/// interior resistance.
+/// Interior resistance uses the ASHRAE Simple interior convention. Exterior
+/// resistance composes TARP natural convection with the DOE-2 MoWITT forced
+/// correlations and roughness multiplier when `exterior_zone` is
+/// [`ZoneLabel::Outdoor`]; otherwise it equals the interior resistance or zero
+/// for ground contact.
 ///
 /// # Parameters
 /// - `tilt_deg` -- surface tilt in degrees from horizontal (0 = floor/ceiling,
 ///   90 = vertical wall).
 /// - `interior_zone` / `exterior_zone` -- zones bounding the surface.
-/// - `avg_wind_speed_m_s` -- site average wind speed [m/s].
+/// - `avg_wind_speed_m_s` -- annual-average local wind speed at the surface
+///   centroid [m/s], already terrain- and height-corrected.
 /// - `avg_ground_temp_c` -- annual average ground temperature [°C].
 /// - `avg_ambient_temp_c` -- annual average outdoor dry-bulb temperature [°C].
 /// - `roughness` -- surface roughness class for the DOE-2 `r_f` factor.
@@ -690,12 +1116,15 @@ pub fn film_resistances(
     let t_int = temps[interior_zone.height_order() as usize];
     let t_ext = temps[exterior_zone.height_order() as usize];
 
-    let ext_above = exterior_zone.height_order() > interior_zone.height_order();
-    let t_ext_hotter = t_ext >= t_int;
-    // The TARP exterior natural convection's above/below flag (the warm
-    // side's position); the interior film's frozen regime does not read
-    // it: its horizontal branches key on the tilt's geometry.
-    let above_hotter_ext = !(ext_above ^ t_ext_hotter);
+    // EnergyPlus CalcASHRAETARPNatural selects enhanced convection when
+    // `Tsurf - Tamb` and the outward `cos(tilt)` have the same sign. The
+    // static baseline uses the interior zone's typical temperature as Tsurf.
+    // The interior film's frozen regime does not read this flag: its
+    // horizontal branches key on the tilt's geometry.
+    let surface_minus_air = t_int - t_ext;
+    let cos_tilt = libm::cos(tilt_deg.to_radians());
+    let above_hotter_ext =
+        (surface_minus_air > 0.0 && cos_tilt > 0.0) || (surface_minus_air < 0.0 && cos_tilt < 0.0);
 
     // ASHRAE "Simple" interior convection algorithm — fixed h_conv [W/(m²·K)]
     // by surface orientation, with the radiative component already subtracted.
@@ -739,11 +1168,7 @@ pub fn film_resistances(
             );
         }
         let delta_t = delta_t_unfloored.max(0.1);
-        let h_natural = tarp_h_natural(tilt_deg, delta_t, above_hotter_ext);
-        let h_natural2 = h_natural * h_natural;
-        let wind_term = 3.40 * libm::pow(avg_wind_speed_m_s, 0.75);
-        let h_glass = (h_natural2 + wind_term * wind_term).sqrt();
-        let h_forced = roughness.factor() * (h_glass - h_natural);
+        let forced_smooth_h = doe2_static_forced_h(tilt_deg, avg_wind_speed_m_s);
         // Floor the exterior convection coefficient to 1.0 W/(m²·K) — the
         // natural convection floor for a vertical surface at ΔT ≈ 0.4°C
         // (ASHRAE HoF 2021 Ch. 4 §4.2). At zero wind and ΔT → 0, the DOE-2
@@ -753,7 +1178,13 @@ pub fn film_resistances(
         // denominator at longwave.rs:106). A minimum of 1.0 protects all
         // consumers of exterior film resistance, not just the window path.
         // The floor's firing is counted, never silent.
-        let h_ext_unfloored = h_natural + h_forced;
+        let h_ext_unfloored = doe2_exterior_convection_coefficient(
+            tilt_deg,
+            delta_t,
+            above_hotter_ext,
+            forced_smooth_h,
+            roughness,
+        );
         #[cfg(feature = "observe")]
         if h_ext_unfloored < 1.0 {
             hares_types::clamp_census::record(
@@ -998,11 +1429,51 @@ mod tests {
             1.0 / (h_conv + h_rad)
         );
         let delta_t = 5.0_f64;
-        let h_natural = 1.31 * delta_t.cbrt();
-        let h_glass = (h_natural.powi(2) + (3.40 * 2.0_f64.powf(0.75)).powi(2)).sqrt();
+        let h_natural = 1.31 * libm::cbrt(delta_t);
+        let windward = 3.26 * libm::pow(2.0_f64, 0.89);
+        let leeward = 3.55 * libm::pow(2.0_f64, 0.617);
+        let forced_smooth = 0.5 * (windward + leeward);
+        let h_glass = libm::sqrt(h_natural * h_natural + forced_smooth * forced_smooth);
         let h_forced = 1.67 * (h_glass - h_natural);
         assert_approx(r_ext, 1.0 / (h_natural + h_forced), 1e-6);
         assert!(r_ext < r_int, "r_ext={r_ext} should be < r_int={r_int}");
+    }
+
+    /// Outdoor TARP natural convection follows EnergyPlus's signed
+    /// `Tsurf - Tamb` and outward `cos(tilt)` branch rule in both temperature
+    /// directions. Zero wind isolates the natural-convection branch.
+    #[test]
+    fn outdoor_horizontal_natural_convection_follows_temperature_and_tilt() {
+        for (label, tilt_deg, avg_ambient_c, enhanced) in [
+            ("winter roof", 0.0, 10.0, true),
+            ("summer roof", 0.0, 30.0, false),
+            ("winter floor", 180.0, 10.0, false),
+            ("summer floor", 180.0, 30.0, true),
+        ] {
+            let (_, r_ext) = film_resistances(
+                tilt_deg,
+                ZoneLabel::Conditioned,
+                ZoneLabel::Outdoor,
+                0.0,
+                10.0,
+                avg_ambient_c,
+                SurfaceRoughness::Rough,
+            );
+            let t_surface = 20.0;
+            let t_air = avg_ambient_c + 5.0;
+            let delta_t = (t_surface - t_air).abs();
+            let abs_cos_tilt = libm::cos(tilt_deg.to_radians()).abs();
+            let expected_h = if enhanced {
+                9.482 * libm::cbrt(delta_t) / (7.238 - abs_cos_tilt)
+            } else {
+                1.810 * libm::cbrt(delta_t) / (1.382 + abs_cos_tilt)
+            };
+            assert!(
+                (r_ext - 1.0 / expected_h).abs() <= 1e-12,
+                "{label}: expected h={expected_h}, got h={}",
+                1.0 / r_ext
+            );
+        }
     }
 
     #[test]
@@ -1068,8 +1539,10 @@ mod tests {
             SurfaceRoughness::Rough,
         );
         let delta_t = 5.0_f64;
-        let h_natural = 1.31 * delta_t.cbrt();
-        let h_glass = (h_natural.powi(2) + (3.40 * 2.0_f64.powf(0.75)).powi(2)).sqrt();
+        let h_natural = 1.31 * libm::cbrt(delta_t);
+        let forced_smooth =
+            0.5 * (3.26 * libm::pow(2.0_f64, 0.89) + 3.55 * libm::pow(2.0_f64, 0.617));
+        let h_glass = libm::sqrt(h_natural * h_natural + forced_smooth * forced_smooth);
         let h_forced = 1.67 * (h_glass - h_natural);
         let r_expected = 1.0 / (h_natural + h_forced);
         assert_approx(r_ext, r_expected, 1e-6);
@@ -1620,6 +2093,86 @@ mod tests {
         );
     }
 
+    /// DOE-2 MoWITT forced convection dispatches windward/horizontal and
+    /// leeward branches and stays zero at zero wind. The horizontal branch is
+    /// selected by |cos(tilt)| >= 0.98 regardless of the windward flag.
+    #[test]
+    fn doe2_mowitt_forced_convection_branches() {
+        let wind = 3.0_f64;
+        let windward = 3.26 * libm::pow(wind, 0.89);
+        let leeward = 3.55 * libm::pow(wind, 0.617);
+        assert_approx(doe2_mowitt_windward_h(wind), windward, 1e-12);
+        assert_approx(doe2_mowitt_leeward_h(wind), leeward, 1e-12);
+
+        // Vertical wall: windward and leeward branches differ.
+        assert_approx(doe2_mowitt_forced_h(90.0, wind, true), windward, 1e-12);
+        assert_approx(doe2_mowitt_forced_h(90.0, wind, false), leeward, 1e-12);
+        assert!(windward > leeward);
+
+        // Horizontal surfaces (tilt 0 and 180) always take the
+        // windward/horizontal correlation.
+        for tilt in [0.0, 180.0] {
+            assert!(
+                doe2_is_horizontal(tilt),
+                "tilt {tilt} must take the horizontal branch"
+            );
+            assert_approx(doe2_mowitt_forced_h(tilt, wind, false), windward, 1e-12);
+        }
+        // A clearly pitched roof is not horizontal and follows the exposure.
+        assert!(!doe2_is_horizontal(26.565));
+        assert_approx(doe2_mowitt_forced_h(26.565, wind, false), leeward, 1e-12);
+
+        // Zero wind produces zero forced convection on every branch.
+        for (tilt, windward) in [(90.0, true), (90.0, false), (0.0, false)] {
+            assert_eq!(doe2_mowitt_forced_h(tilt, 0.0, windward), 0.0);
+        }
+    }
+
+    /// The DOE-2 exterior film composition scales only the forced excess by
+    /// the roughness factor r_f and leaves zero wind at the natural
+    /// coefficient.
+    #[test]
+    fn doe2_exterior_composition_scales_roughness_and_zero_wind() {
+        let tilt = 90.0;
+        let delta_t = 5.0;
+        let forced_smooth = doe2_mowitt_forced_h(tilt, 2.0, true);
+        let h_natural = tarp_h_natural(tilt, delta_t, true);
+        let h_smooth = libm::sqrt(h_natural * h_natural + forced_smooth * forced_smooth);
+
+        for roughness in [
+            SurfaceRoughness::VeryRough,
+            SurfaceRoughness::Rough,
+            SurfaceRoughness::MediumRough,
+            SurfaceRoughness::MediumSmooth,
+            SurfaceRoughness::Smooth,
+            SurfaceRoughness::VerySmooth,
+        ] {
+            let expected = h_natural + roughness.factor() * (h_smooth - h_natural);
+            let actual =
+                doe2_exterior_convection_coefficient(tilt, delta_t, true, forced_smooth, roughness);
+            assert_approx(actual, expected, 1e-12);
+        }
+
+        for roughness in [SurfaceRoughness::VeryRough, SurfaceRoughness::Smooth] {
+            let h = doe2_exterior_convection_coefficient(tilt, delta_t, true, 0.0, roughness);
+            assert_approx(h, tarp_h_natural(tilt, delta_t, true), 1e-12);
+        }
+    }
+
+    /// The static baseline is direction-agnostic: horizontal surfaces use the
+    /// windward correlation, while a vertical wall averages windward and
+    /// leeward, so the two tilts differ at the same wind speed.
+    #[test]
+    fn static_baseline_averages_windward_and_leeward_on_vertical_surfaces() {
+        let wind = 4.0_f64;
+        let vertical = doe2_static_forced_h(90.0, wind);
+        let expected_average = 0.5 * (doe2_mowitt_windward_h(wind) + doe2_mowitt_leeward_h(wind));
+        assert_approx(vertical, expected_average, 1e-12);
+        let horizontal = doe2_static_forced_h(0.0, wind);
+        assert_approx(horizontal, doe2_mowitt_windward_h(wind), 1e-12);
+        assert!(horizontal > vertical);
+    }
+
     /// The clamp census counts the exterior film coefficient's floor: at
     /// zero wind and a ΔT just above the TARP model's 0.1 K floor (so
     /// the counted ΔT site stays silent) the DOE-2 model's convection
@@ -1697,5 +2250,211 @@ mod tests {
             "the floored film ΔT records its clamp"
         );
         assert_eq!(census.total(), 1, "no other site fires in this probe");
+    }
+    /// Live DOE-2 forced convection selects windward/leeward from the wind
+    /// incidence angle and applies the construction local wind factor.
+    #[test]
+    fn live_forced_convection_switches_between_windward_and_leeward() {
+        let wind = 4.0_f64;
+        let windward = doe2_mowitt_windward_h(wind);
+        let leeward = doe2_mowitt_leeward_h(wind);
+        assert!(windward > leeward);
+
+        // South-facing wall (azimuth 180) with wind from the south (180):
+        // windward branch; wind from the north (0): leeward branch.
+        assert!(doe2_surface_is_windward(90.0, 180.0, 180.0));
+        assert!(!doe2_surface_is_windward(90.0, 180.0, 0.0));
+        assert_approx(
+            doe2_live_forced_h(90.0, 180.0, 180.0, wind, 1.0),
+            windward,
+            1e-12,
+        );
+        assert_approx(
+            doe2_live_forced_h(90.0, 180.0, 0.0, wind, 1.0),
+            leeward,
+            1e-12,
+        );
+
+        // A horizontal surface takes the windward/horizontal branch from any
+        // direction.
+        for wind_dir in [0.0, 90.0, 180.0, 270.0] {
+            assert!(doe2_surface_is_windward(0.0, 180.0, wind_dir));
+            assert_approx(
+                doe2_live_forced_h(0.0, 180.0, wind_dir, wind, 1.0),
+                windward,
+                1e-12,
+            );
+        }
+
+        // The local wind factor scales the wind speed before the correlation.
+        let local_wind = 0.5 * wind;
+        assert_approx(
+            doe2_live_forced_h(90.0, 180.0, 180.0, wind, 0.5),
+            doe2_mowitt_windward_h(local_wind),
+            1e-12,
+        );
+        assert_eq!(doe2_live_forced_h(90.0, 180.0, 180.0, 0.0, 0.5), 0.0);
+    }
+
+    /// EnergyPlus treats the right-angle wind-incidence boundary as windward
+    /// (with its 0.001 degree tolerance), not as leeward.
+    #[test]
+    fn grazing_wind_at_the_windward_boundary_uses_the_windward_branch() {
+        let wind = 4.0_f64;
+        let expected = doe2_mowitt_windward_h(wind);
+        assert!(doe2_surface_is_windward(90.0, 180.0, 90.0));
+        assert!(doe2_surface_is_windward(90.0, 180.0, 89.999));
+        assert_approx(
+            doe2_live_forced_h(90.0, 180.0, 90.0, wind, 1.0),
+            expected,
+            1e-12,
+        );
+        assert!(!doe2_surface_is_windward(90.0, 180.0, 89.998));
+    }
+
+    /// The live exterior composition matches the analytic TARP + MoWITT
+    /// formula and its analytic derivative matches central finite differences
+    /// away from the zero-delta cube-root singularity.
+    #[test]
+    fn live_exterior_convection_matches_finite_difference_derivative() {
+        let h_step = 1e-5_f64;
+        for tilt_deg in [0.0_f64, 26.565, 90.0, 180.0] {
+            let signed_cos_tilt = libm::cos(tilt_deg.to_radians());
+            for forced in [0.0_f64, 4.0] {
+                for roughness_factor in [1.0_f64, 1.67] {
+                    for delta_t in [-20.0_f64, -4.0, 4.0, 20.0] {
+                        let air_temp_c = 10.0;
+                        let surface_temp_c = air_temp_c + delta_t;
+                        let sample = doe2_exterior_convection_and_derivative(
+                            tilt_deg,
+                            signed_cos_tilt,
+                            forced,
+                            roughness_factor,
+                            surface_temp_c,
+                            air_temp_c,
+                        );
+                        let plus = doe2_exterior_convection_and_derivative(
+                            tilt_deg,
+                            signed_cos_tilt,
+                            forced,
+                            roughness_factor,
+                            surface_temp_c + h_step,
+                            air_temp_c,
+                        )
+                        .h_w_m2_k;
+                        let minus = doe2_exterior_convection_and_derivative(
+                            tilt_deg,
+                            signed_cos_tilt,
+                            forced,
+                            roughness_factor,
+                            surface_temp_c - h_step,
+                            air_temp_c,
+                        )
+                        .h_w_m2_k;
+                        let fd = (plus - minus) / (2.0 * h_step);
+                        let tolerance = 1e-5 * sample.dh_dt_surface_w_m2_k2.abs().max(1.0);
+                        assert!(
+                            (sample.dh_dt_surface_w_m2_k2 - fd).abs() <= tolerance,
+                            "tilt {tilt_deg}, forced {forced}, rf {roughness_factor}, delta {delta_t}: \
+                             analytic {} vs finite difference {fd}",
+                            sample.dh_dt_surface_w_m2_k2
+                        );
+
+                        // Independent composition oracle.
+                        let above_hotter = delta_t * signed_cos_tilt > 0.0;
+                        let h_natural = tarp_h_natural_with_abs_cos(
+                            tilt_deg,
+                            signed_cos_tilt.abs(),
+                            delta_t.abs(),
+                            above_hotter,
+                        );
+                        let h_smooth = libm::sqrt(h_natural * h_natural + forced * forced);
+                        let expected = h_natural + roughness_factor * (h_smooth - h_natural);
+                        assert!(
+                            (sample.h_w_m2_k - expected).abs() <= 1e-12,
+                            "tilt {tilt_deg}, delta {delta_t}: h {} vs {expected}",
+                            sample.h_w_m2_k
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Signed `cos(tilt)` selects the enhanced TARP branch with the live
+    /// surface-to-air delta: a warm roof (cos +1, delta > 0) is enhanced while
+    /// a warm downward-facing floor (cos -1, delta > 0) is reduced, and the
+    /// relation reverses when the surface is colder than the air.
+    #[test]
+    fn live_exterior_convection_uses_signed_cos_tilt_for_buoyancy_branch() {
+        let warm_roof = doe2_exterior_convection_and_derivative(
+            0.0,
+            libm::cos(0.0_f64.to_radians()),
+            0.0,
+            1.67,
+            25.0,
+            10.0,
+        )
+        .h_w_m2_k;
+        let warm_floor = doe2_exterior_convection_and_derivative(
+            180.0,
+            libm::cos(180.0_f64.to_radians()),
+            0.0,
+            1.67,
+            25.0,
+            10.0,
+        )
+        .h_w_m2_k;
+        assert!(warm_roof > warm_floor);
+
+        let cold_roof = doe2_exterior_convection_and_derivative(
+            0.0,
+            libm::cos(0.0_f64.to_radians()),
+            0.0,
+            1.67,
+            5.0,
+            10.0,
+        )
+        .h_w_m2_k;
+        let cold_floor = doe2_exterior_convection_and_derivative(
+            180.0,
+            libm::cos(180.0_f64.to_radians()),
+            0.0,
+            1.67,
+            5.0,
+            10.0,
+        )
+        .h_w_m2_k;
+        assert!(cold_floor > cold_roof);
+    }
+
+    /// At `T_surface == T_air` the TARP natural term is zero (the coefficient
+    /// remains the roughness-scaled forced term), while its cube-root
+    /// derivative is singular and reported as non-finite so the solver
+    /// bisects.
+    #[test]
+    fn live_exterior_convection_zero_delta_handles_derivative_singularity() {
+        let forced = 5.0_f64;
+        let roughness_factor = 1.67_f64;
+        for tilt_deg in [0.0_f64, 90.0, 180.0] {
+            let sample = doe2_exterior_convection_and_derivative(
+                tilt_deg,
+                libm::cos(tilt_deg.to_radians()),
+                forced,
+                roughness_factor,
+                12.0,
+                12.0,
+            );
+            assert!(sample.h_w_m2_k.is_finite());
+            assert_approx(sample.h_w_m2_k, roughness_factor * forced, 1e-12);
+            assert!(
+                !sample.dh_dt_surface_w_m2_k2.is_finite(),
+                "tilt {tilt_deg}: zero-delta derivative must be non-finite"
+            );
+        }
+        // Even at zero wind the coefficient is finite (zero natural, zero forced).
+        let calm = doe2_exterior_convection_and_derivative(90.0, 0.0, 0.0, 1.67, 12.0, 12.0);
+        assert_eq!(calm.h_w_m2_k, 0.0);
+        assert!(!calm.dh_dt_surface_w_m2_k2.is_finite());
     }
 }

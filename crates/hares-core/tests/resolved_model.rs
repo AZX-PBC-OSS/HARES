@@ -2527,6 +2527,38 @@ fn resolved_model_reports_single_storey_natural_ventilation() {
     );
 }
 
+/// A zero-depth overhang does not set the EnergyPlus window geometry, but its
+/// distances still define the natural-ventilation aperture and its provenance.
+#[test]
+fn zero_depth_overhang_retains_natural_ventilation_aperture() {
+    let xml = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
+    let overhang = "<Overhangs><Depth>0.0</Depth>\
+                    <DistanceToTopOfWindow>1.0</DistanceToTopOfWindow>\
+                    <DistanceToBottomOfWindow>4.0</DistanceToBottomOfWindow></Overhangs>";
+    let edited = xml.replacen(
+        "<AttachedToWall idref='Wall1'/>\n          </Window>",
+        &format!("<AttachedToWall idref='Wall1'/>{overhang}\n          </Window>"),
+        1,
+    );
+    assert_ne!(edited, xml, "the first window gains a zero-depth overhang");
+    let (_dir, hpxml_path) = write_hpxml(&edited);
+    let dwelling = Dwelling::from_config(config(&hpxml_path)).expect("the dwelling builds");
+    assert_natural_ventilation_mirrors_solver(&dwelling);
+
+    let nv = dwelling
+        .resolved_model()
+        .natural_ventilation
+        .as_ref()
+        .expect("the windows remain operable");
+    let north = nv
+        .openings
+        .iter()
+        .find(|opening| opening.azimuth_deg == 0.0)
+        .expect("the zero-depth overhang window produces an aperture");
+    assert_eq!(north.height_source, WindowHeightSource::Overhang);
+    assert!((north.height_m - 3.0 * 0.3048).abs() < 1e-12);
+}
+
 /// A declared operable fraction, rather than the 0.67 default, determines
 /// that window's openable area without changing the other windows.
 #[test]

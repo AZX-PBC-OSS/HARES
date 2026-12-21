@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use hares_physics::air_properties::check_air_density_plausible;
 use hares_physics::air_properties::moist_air_density_kg_m3;
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
@@ -145,7 +143,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
     hvac_active: bool,
     close_windows: bool,
     nv_open_fraction_override: Option<f64>,
-    latent_out: &mut HashMap<ZoneId, f64>,
+    latent_out: &mut Vec<(ZoneId, f64)>,
     couplings: &mut Vec<InfiltrationCoupling>,
 ) -> Result<f64, HaresError> {
     couplings.clear();
@@ -450,7 +448,11 @@ pub(crate) fn apply_infiltration_and_ventilation(
             #[cfg(feature = "observe")]
             nv_hvac_interlocked,
         });
-        *latent_out.entry(zone.id).or_insert(0.0) += q_latent;
+        if let Some((_, val)) = latent_out.iter_mut().find(|(id, _)| *id == zone.id) {
+            *val += q_latent;
+        } else {
+            latent_out.push((zone.id, q_latent));
+        }
     }
     Ok(rho)
 }
@@ -592,7 +594,7 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = make_env(5.0, 3.0, 21.0, volume_m3);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -653,7 +655,7 @@ mod tests {
         };
         // wind_speed = 0.0 so wind term is zero
         let env = make_env(t_out, 0.0, t_zone, 300.0);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -709,7 +711,7 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = make_env(t_out, wind_m_s, t_zone, 300.0);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -767,7 +769,7 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = make_env(t_out, 0.0, t_zone, 300.0);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -818,7 +820,7 @@ mod tests {
         };
         let env = make_env(5.0, 3.0, 21.0, volume_m3);
 
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
         apply_infiltration_and_ventilation(
             &config,
@@ -867,7 +869,7 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = make_env(5.0, 3.0, 21.0, volume_m3);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -914,7 +916,7 @@ mod tests {
         };
         let mut env = make_env(5.0, 3.0, 21.0, 300.0);
         env.domains.schedule.payload_mut().push(flow_m3_s);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -951,7 +953,7 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = make_env(5.0, 3.0, 21.0, 300.0);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         let err = apply_infiltration_and_ventilation(
@@ -988,7 +990,7 @@ mod tests {
         };
         let mut env = make_env(5.0, 3.0, 21.0, 300.0);
         env.domains.schedule.payload_mut().push(999.0);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -1029,7 +1031,7 @@ mod tests {
         let mut env = make_env(15.0, 2.0, 26.0, 300.0);
         env.weather.outdoor_humidity_ratio = 0.005;
 
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -1077,7 +1079,7 @@ mod tests {
         // zone=18°C < outdoor=20°C → gating condition fails
         let env = make_env(20.0, 2.0, 18.0, 300.0);
 
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -1128,7 +1130,7 @@ mod tests {
         let model = natural_ventilation_model(&config);
         let env = make_two_zone_env(15.0, 2.0, 26.0, 26.0, 300.0, 250.0);
 
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -1191,7 +1193,7 @@ mod tests {
         env.zones[0].humidity_ratio = w_indoor;
         env.weather.pressure_kpa = p_pa / 1000.0;
 
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         let rho = apply_infiltration_and_ventilation(
@@ -1206,7 +1208,11 @@ mod tests {
         )
         .unwrap();
 
-        let q_latent = latent.get(&ZoneId(1)).copied().unwrap_or(0.0);
+        let q_latent = latent
+            .iter()
+            .find(|(z, _)| *z == ZoneId(1))
+            .map(|(_, v)| *v)
+            .unwrap_or(0.0);
         assert!(
             q_latent > 0.0,
             "outdoor humidity > indoor → positive latent gain, got {q_latent}"
@@ -1262,7 +1268,7 @@ mod tests {
 
         // Cold outdoor → large ΔT to produce a measurable sensible gain.
         let env = make_env(-10.0, 3.0, 21.0, volume_m3);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
 
         apply_infiltration_and_ventilation(
@@ -1369,7 +1375,7 @@ mod tests {
 
         // Cold outdoor → large ΔT for a measurable load.
         let env = make_env(-10.0, 0.0, 20.0, 200.0);
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
         apply_infiltration_and_ventilation(
             &config_bypass,
@@ -1432,7 +1438,7 @@ mod tests {
 
         let env = make_env(-10.0, 0.0, 20.0, 200.0);
 
-        let mut lat_bypass: HashMap<ZoneId, f64> = HashMap::new();
+        let mut lat_bypass: Vec<(ZoneId, f64)> = Vec::new();
         let mut coup_bypass: Vec<InfiltrationCoupling> = Vec::new();
         apply_infiltration_and_ventilation(
             &make_config(0.0),
@@ -1446,7 +1452,7 @@ mod tests {
         )
         .unwrap();
 
-        let mut lat_rated: HashMap<ZoneId, f64> = HashMap::new();
+        let mut lat_rated: Vec<(ZoneId, f64)> = Vec::new();
         let mut coup_rated: Vec<InfiltrationCoupling> = Vec::new();
         apply_infiltration_and_ventilation(
             &make_config(0.75),
@@ -1504,7 +1510,7 @@ mod tests {
         let mut env_sea = make_env(t_out, 0.0, t_zone, volume_m3);
         env_sea.weather.pressure_kpa = p_sea / 1000.0;
 
-        let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+        let mut latent: Vec<(ZoneId, f64)> = Vec::new();
         let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
         apply_infiltration_and_ventilation(
             &config,
@@ -1563,7 +1569,7 @@ mod tests {
         // A warm zone against a mild outdoor: the physics produces flow.
         let mut env = make_env(15.0, 2.0, 25.0, 200.0);
         let flow = |env: &EnvironmentState| {
-            let mut latent: HashMap<ZoneId, f64> = HashMap::new();
+            let mut latent: Vec<(ZoneId, f64)> = Vec::new();
             let mut couplings: Vec<InfiltrationCoupling> = Vec::new();
             apply_infiltration_and_ventilation(
                 &config,
@@ -1615,7 +1621,7 @@ mod tests {
         };
         let model = natural_ventilation_model(&config);
         let env = make_two_zone_env(15.0, 2.0, 24.0, 26.0, 200.0, 300.0);
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         let mut couplings = Vec::new();
 
         let err = apply_infiltration_and_ventilation(
@@ -1657,7 +1663,7 @@ mod tests {
         // Case 1: NaN wind direction with closed comfort gate.
         let mut env_bad_wind = make_two_zone_env(5.0, 2.0, 18.0, 18.0, 200.0, 300.0);
         env_bad_wind.weather.wind_dir_deg = f64::NAN;
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         let mut couplings = Vec::new();
         let err = apply_infiltration_and_ventilation(
             &base_config,
@@ -1750,7 +1756,7 @@ mod tests {
         close_windows: bool,
     ) -> InfiltrationCoupling {
         let model = natural_ventilation_model(config);
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         let mut couplings = Vec::new();
         apply_infiltration_and_ventilation(
             config,
@@ -1784,7 +1790,7 @@ mod tests {
         open_fraction_override: Option<f64>,
     ) -> InfiltrationCoupling {
         let model = natural_ventilation_model(config);
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         let mut couplings = Vec::new();
         apply_infiltration_and_ventilation(
             config,
@@ -2149,7 +2155,7 @@ mod tests {
         );
         let env = make_env(5.0, 3.0, 26.0, 300.0);
         let model = natural_ventilation_model(&config);
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         let mut couplings = Vec::new();
         let without = apply_infiltration_and_ventilation(
             &config,
@@ -2353,7 +2359,7 @@ mod tests {
         };
         config.natural_ventilation = Some(nv);
         let env = make_env(5.0, 3.0, 26.0, 300.0);
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         let mut couplings = Vec::new();
         // The solver builds no AFN model when the openings are empty; the
         // override must be a zero-flow no-op on that path.

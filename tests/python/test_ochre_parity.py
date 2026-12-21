@@ -422,7 +422,7 @@ def test_parity_records(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 22.850 kWh against OCHRE's 30.997 kWh (-26.3%).
+# - HVAC Heating: HARES 21.811 kWh against OCHRE's 30.997 kWh (-29.6%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
@@ -433,11 +433,13 @@ def test_parity_records(
 #   and the defrost draw replaces the heating draw during the events instead
 #   of stacking under it), the two envelope models put the same
 #   constructions' capacitance in different places (DIVERGENCES D-012's
-#   class), the corrected duct-leakage fraction re-couples the zone, and the
+#   class), the corrected duct-leakage fraction re-couples the zone, the
 #   slab floor's ISO 13370 ground model (DIVERGENCES D-043) replaces the
-#   legacy F-factor path, so the thermostat's duty integrates differently
-#   over a day. Heating-side crankcase ownership and threshold plus cubic
-#   part-load blower scaling also reduce the current record.
+#   legacy F-factor path, and live DOE-2 exterior convection plus full-column
+#   infiltration coupling (DIVERGENCES D-064) change the exterior heat balance,
+#   so the thermostat's duty integrates differently over a day. Heating-side
+#   crankcase ownership and threshold plus cubic part-load blower scaling also
+#   reduce the current record.
 # - Other Electric: HARES 7.356 kWh against OCHRE's 7.409 kWh (-0.7%). The
 #   wet appliances' annual energy and hot water follow OpenStudio-HPXML's
 #   cycles rule (operational in residents, Addendum 81 asset otherwise)
@@ -516,18 +518,23 @@ def test_parity_records(
 # the de-averaged discrete defrost power lower the heating draw 24.3788 to
 # 22.8496 kWh and the total 45.7862 to 44.2570 kWh (the OCHRE side and the
 # water heating record are unchanged).
+# Re-captured 2026-12-20 for terrain- and height-corrected live DOE-2 exterior
+# convection, safeguarded-Newton exterior skin balance, and full-column
+# infiltration coupling (DIVERGENCES D-064): the heating draw moves 22.8496 to
+# 21.8109 kWh and the total 44.2570 to 43.2183 kWh (the OCHRE side and the
+# water heating record are unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 22.8496
+PARITY_24H_HEATING_HARES_KWH = 21.8109
 PARITY_24H_COOLING_OCHRE_KWH = 0.9500
 PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 44.2570
+PARITY_24H_TOTAL_HARES_KWH = 43.2183
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 22.850 kWh over 24 h (-26.3%): HARES "
+        "OCHRE 30.997 kWh against HARES 21.811 kWh over 24 h (-29.6%): HARES "
         "converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
@@ -536,8 +543,9 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "consolidation, the two envelope models' capacitance placement "
         "(DIVERGENCES D-012's class), the true HPXML Percent duct-leakage "
         "fraction, the slab floor's ISO 13370 ground model (DIVERGENCES "
-        "D-043), and the cubic blower affinity law (DIVERGENCES D-056) widen "
-        "the gap"
+        "D-043), live DOE-2 exterior convection and full-column infiltration "
+        "coupling (DIVERGENCES D-064), and the cubic blower affinity law "
+        "(DIVERGENCES D-056) widen the gap"
     ),
     "HVAC Cooling Electric Power (kW)": (
         "OCHRE 0.950 kWh against HARES 0.0 kWh over 24 h: OCHRE bills the "
@@ -559,7 +567,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 44.257 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 43.218 kWh over 24 h: the sum of the "
         "four declared end-use divergences above"
     ),
 }

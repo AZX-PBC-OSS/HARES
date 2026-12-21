@@ -5879,6 +5879,7 @@ pub(super) mod tests {
         let typed_spec = FoundationWallThermalSpec {
             connected_space: None,
             depth_below_grade_m: 0.0,
+            height_m: 2.4384,
             layers: vec![FoundationWallLayer {
                 resistance_m2_k_w: 1.5,
                 capacitance_kj_m2_k: 100.0,

@@ -32,7 +32,8 @@ use super::conversions::{
     boundary_zone_index, building_to_zone_inputs, check_multi_unit_zones, has_vented_crawlspace,
     interior_face_tilt, shielding_to_class, site_type_to_terrain,
 };
-use super::envelope_lut::convert_building_boundaries;
+use super::envelope_lut::{BoundaryConversionSite, convert_building_boundaries_with_site};
+use super::surface_geometry::BoundaryExteriorConditions;
 use crate::environment::effective_overhang;
 use crate::resolved::{AssembledOpening, SideRatioSource, WindowHeightSource};
 
@@ -113,6 +114,8 @@ struct SolverBoundary {
     window_solar: Option<WindowSolarData>,
     diagnostic_r_zone_to_inner: Option<f64>,
     r_film_exterior_m2_k_w: f64,
+    exterior_local_wind_factor: f64,
+    exterior_roughness_factor: f64,
 }
 
 // Exterior and interior skin couplings are constructed by the shared
@@ -127,11 +130,20 @@ struct SolverBoundary {
 fn build_solver_boundaries(
     building: &Building,
     boundary_inputs: &[BoundaryInput],
+    exterior_conditions: &[BoundaryExteriorConditions],
     rc: &RCContext<'_>,
     env: &EnvironmentState,
     weather_avgs: &WeatherAverages,
     interior_lwr_method: hares_envelope::InteriorLwrMethod,
 ) -> Result<(Vec<SolverBoundary>, usize, usize)> {
+    if exterior_conditions.len() != building.boundaries.len() {
+        return Err(HaresError::Dwelling(format!(
+            "exterior surface conditions have {} entries for {} boundaries",
+            exterior_conditions.len(),
+            building.boundaries.len()
+        )));
+    }
+
     // `weather_avgs` is consumed only by the `#[cfg(feature = "observe")]`
     // TARP diagnostic block.  Suppress the dead-parameter warning in
     // builds that do not enable the observe feature.
@@ -180,6 +192,7 @@ fn build_solver_boundaries(
 
     for (surface_idx, boundary) in building.boundaries.iter().enumerate() {
         let surface_id = u32::try_from(surface_idx).unwrap_or(u32::MAX);
+        let exterior_condition = &exterior_conditions[surface_idx];
 
         let is_exterior = boundary
             .exterior_zone
@@ -628,6 +641,8 @@ fn build_solver_boundaries(
             window_solar,
             diagnostic_r_zone_to_inner,
             r_film_exterior_m2_k_w: r_film_ext,
+            exterior_local_wind_factor: exterior_condition.local_wind_factor,
+            exterior_roughness_factor: exterior_condition.roughness.factor(),
         });
     }
 
@@ -852,9 +867,10 @@ fn build_natural_ventilation_openings(
             continue;
         }
         let (height_m, height_source) = match window.height {
-            Some(hares_input::hpxml::WindowHeight::Overhang(height_m)) => {
-                (height_m.min(ceiling_height_m), WindowHeightSource::Overhang)
-            }
+            Some(
+                hares_input::hpxml::WindowHeight::Overhang(height_m)
+                | hares_input::hpxml::WindowHeight::NonPositiveOverhang(height_m),
+            ) => (height_m.min(ceiling_height_m), WindowHeightSource::Overhang),
             Some(hares_input::hpxml::WindowHeight::Configured(height_m)) => (
                 height_m.min(ceiling_height_m),
                 WindowHeightSource::Configured,
@@ -1143,13 +1159,20 @@ pub(crate) fn build_default_solvers(
     } else {
         hares_input::LutFilterPolicy::RelaxAndWarn
     };
-    let boundary_conversion = convert_building_boundaries(
+    // Resolve the site terrain once, before boundary conversion: the static
+    // exterior film baseline and the infiltration wind coefficients read the
+    // same TerrainClass.
+    let terrain = site_type_to_terrain(building.site.site_type.as_ref());
+    let boundary_conversion = convert_building_boundaries_with_site(
         building,
         n_zones,
         defaults,
-        weather_avgs.avg_wind_m_s,
-        weather_avgs.avg_ambient_c,
-        weather_avgs.avg_ground_c,
+        BoundaryConversionSite {
+            avg_wind_m_s: weather_avgs.avg_wind_m_s,
+            avg_ambient_c: weather_avgs.avg_ambient_c,
+            avg_ground_c: weather_avgs.avg_ground_c,
+            terrain,
+        },
         lut_policy,
     )?;
     // The envelope warnings merge immediately so a later assembly failure
@@ -1159,6 +1182,7 @@ pub(crate) fn build_default_solvers(
     }
     let mut boundary_inputs = boundary_conversion.inputs;
     let lut_provenance = boundary_conversion.lut_provenance;
+    let exterior_conditions = boundary_conversion.exterior_conditions;
     // The envelope scales, after the row selection: the LUT row (or the
     // input's own material layers) is chosen on the declared R unscaled,
     // then the selected layers multiply by the scales.
@@ -1226,6 +1250,7 @@ pub(crate) fn build_default_solvers(
     let (solver_boundaries, n_ext_surface_inputs, n_int_surface_inputs) = build_solver_boundaries(
         building,
         &boundary_inputs,
+        &exterior_conditions,
         &rc_ctx,
         env,
         weather_avgs,
@@ -1401,9 +1426,6 @@ pub(crate) fn build_default_solvers(
     wiring.node_capacitances = node_capacitances;
     wiring.node_index = node_index;
 
-    // Match OCHRE: iterations = floor(dt / 300 s) + 1.
-    let n_iter = (dt_s / 300.0).floor() as u32 + 1;
-
     // Single pass: populate exterior surfaces, window properties, interior surfaces, diagnostics.
     // Zone order is persisted positionally in the thermal snapshot's nested
     // radiation warm-start vectors. Keep it stable across independently built
@@ -1452,7 +1474,13 @@ pub(crate) fn build_default_solvers(
                 azimuth_deg: sb.azimuth_deg,
                 rad_frac: sb.exterior_rad_frac,
                 rad_res_k_w: sb.exterior_rad_res_k_w,
-                n_iter,
+                local_wind_factor: sb.exterior_local_wind_factor,
+                roughness_factor: sb.exterior_roughness_factor,
+                baseline_conductance_w_k: if sb.r_film_exterior_m2_k_w > 0.0 {
+                    sb.area_m2 / sb.r_film_exterior_m2_k_w
+                } else {
+                    0.0
+                },
                 absorptance: sb.exterior_solar_absorptance,
                 boundary_category: sb.boundary_category,
                 sky_dome_factor: sb
@@ -1908,7 +1936,6 @@ pub(crate) fn build_default_solvers(
     // record, a vented attic's ELA coefficients and a garage's ELA
     // coefficients; an unvented attic exchanges its 0.1 ACH and reads
     // neither the shielding nor the facility type its default reads.
-    let terrain = site_type_to_terrain(building.site.site_type.as_ref());
     let shielding_of = || {
         shielding_to_class(
             building.site.shielding_of_home.as_ref(),
@@ -2572,6 +2599,21 @@ mod tests {
     };
     use hares_types::ZoneId;
 
+    fn test_exterior_conditions(
+        building: &hares_input::Building,
+    ) -> Vec<super::BoundaryExteriorConditions> {
+        building
+            .boundaries
+            .iter()
+            .map(|_| super::BoundaryExteriorConditions {
+                terrain: TerrainClass::Suburban,
+                centroid_height_m: 1.0,
+                local_wind_factor: 0.5,
+                roughness: hares_physics::film_coefficients::SurfaceRoughness::Rough,
+            })
+            .collect()
+    }
+
     fn zone_of_type(zone_type: ZoneType) -> Zone {
         Zone {
             zone_type,
@@ -2989,6 +3031,89 @@ mod tests {
             &mut warnings,
         )
         .expect("the slab dwelling assembles")
+    }
+
+    /// The production builder carries the resolved exterior conditions and
+    /// baseline film resistance into every `ExteriorSurfaceInfo`.
+    #[test]
+    fn exterior_surface_info_carries_terrain_wind_roughness_and_baseline_film() {
+        use hares_input::hpxml::MaterialLayer;
+
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        building.site.site_type = Some(hares_input::hpxml::SiteType::Rural);
+        building.boundaries = vec![Boundary {
+            id: "wall-1".to_string(),
+            boundary_type: BoundaryType::Wall,
+            area_m2: 20.0,
+            azimuth_deg: Some(180.0),
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior_zone: Some(ZoneType::Conditioned),
+            exterior_zone: Some(ZoneType::Outdoor),
+            material_layers: vec![MaterialLayer {
+                thickness_m: 0.1,
+                conductivity_w_m_k: 0.04,
+                density_kg_m3: 30.0,
+                specific_heat_j_kg_k: 1000.0,
+                area_m2: 20.0,
+            }],
+            construction_type: None,
+            finish_type: Some("wood siding".to_string()),
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            lut_boundary_name: None,
+            partition_finish: None,
+            floor_or_ceiling: None,
+            tilt_deg: Some(90.0),
+            framing_factor: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        }];
+
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 3.5,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 10.0,
+            wsf: None,
+        };
+        let defaults = hares_input::DefaultsStore::empty();
+        let conversion = crate::dwelling::envelope_lut::convert_building_boundaries(
+            &building,
+            1,
+            &defaults,
+            weather_avgs.avg_wind_m_s,
+            weather_avgs.avg_ambient_c,
+            weather_avgs.avg_ground_c,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the reference conversion succeeds");
+        let expected_condition = &conversion.exterior_conditions[0];
+        let expected_r_film_ext = conversion.inputs[0].r_film_exterior_m2_k_w;
+        assert!(expected_r_film_ext > 0.0);
+
+        let bundle = slab_bundle(&building, &defaults, &weather_avgs);
+        let surface = &bundle.thermal.config().exterior_surfaces[0];
+        assert_eq!(
+            surface.local_wind_factor.to_bits(),
+            expected_condition.local_wind_factor.to_bits(),
+            "production must wire the resolved local wind factor"
+        );
+        assert_eq!(
+            surface.roughness_factor.to_bits(),
+            expected_condition.roughness.factor().to_bits(),
+            "production must wire the resolved roughness factor"
+        );
+        assert_eq!(
+            surface.baseline_conductance_w_k.to_bits(),
+            (20.0 / expected_r_film_ext).to_bits(),
+            "production must wire the baseline film conductance from r_film_ext"
+        );
     }
 
     /// A real conditioned-zone StarMesh slab dwelling wires the slab's interior
@@ -3465,25 +3590,6 @@ mod tests {
         assert!(skin_rad_coupling(0.03, 0.0, 20.0).is_none());
         assert!(skin_rad_coupling(0.03, 0.05, 0.0).is_none());
         assert!(skin_rad_coupling(0.0, 0.05, 20.0).is_none());
-    }
-
-    #[test]
-    fn n_iter_matches_ochre_formula() {
-        for &dt_s in &[60.0_f64, 300.0, 600.0, 900.0, 3600.0] {
-            let n_iter = (dt_s / 300.0_f64).floor() as u32 + 1;
-            let expected = (dt_s / 300.0_f64).floor() as u32 + 1;
-            assert_eq!(
-                n_iter, expected,
-                "n_iter mismatch for dt_s={dt_s}: got {n_iter}, expected {expected}"
-            );
-        }
-
-        // Specific expected values
-        assert_eq!((60.0_f64 / 300.0).floor() as u32 + 1, 1);
-        assert_eq!((300.0_f64 / 300.0).floor() as u32 + 1, 2);
-        assert_eq!((600.0_f64 / 300.0).floor() as u32 + 1, 3);
-        assert_eq!((900.0_f64 / 300.0).floor() as u32 + 1, 4);
-        assert_eq!((3600.0_f64 / 300.0).floor() as u32 + 1, 13);
     }
 
     /// CFM50 → ACH50 conversion: ach50 = (cfm50 × 60) / volume_ft3.
@@ -4800,6 +4906,7 @@ mod tests {
         let err = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
@@ -5037,6 +5144,7 @@ mod tests {
         let (boundaries, ext_cols, int_cols) = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
@@ -5300,6 +5408,7 @@ mod tests {
             build_solver_boundaries(
                 &building,
                 &boundary_inputs,
+                &test_exterior_conditions(&building),
                 &rc,
                 &env,
                 &weather_avgs,
@@ -5851,6 +5960,7 @@ mod tests {
         let (boundaries, _ext_cols, _int_cols) = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
@@ -6193,6 +6303,7 @@ occupancy = 1.0
         let (boundaries, _ext_cols, _int_cols) = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
@@ -6523,6 +6634,7 @@ occupancy = 1.0
         let (boundaries, _ext_cols, _int_cols) = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
@@ -6830,6 +6942,7 @@ occupancy = 1.0
         let (boundaries, _ext_cols, _int_cols) = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
@@ -7133,6 +7246,7 @@ occupancy = 1.0
         let (boundaries, _ext_cols, _int_cols) = build_solver_boundaries(
             &building,
             &boundary_inputs,
+            &test_exterior_conditions(&building),
             &rc,
             &env,
             &weather_avgs,
