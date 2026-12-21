@@ -1884,6 +1884,35 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-21: Floor-buoyancy late-gain ideal-solve repair. On slab-on-grade
+  dwellings with a prepared late-arrival delta, `prepare_inputs` no longer
+  marks the shared solve prefix valid when the background differs from the
+  prepared vector, and both floor-buoyancy capacity folds read the
+  prepared-plus-late background, so late convective and radiant gains net on
+  the ideal solve and a prepared snapshot restore matches the live solve bit
+  for bit. `ThermalInputPhase` replaces the two input-phase booleans at
+  schema `9` and `CHECKPOINT_VERSION` `40`. Eight golden manifests re-captured
+  cleanly with `git_dirty=false` (`-F dst` selects only `full_year_900s_dst`):
+  `der_pv_battery_ev_900s` (heating 9.3374 to 8.6904 kWh, cooling 20.0310 to
+  20.9491 kWh, gross 232.0318 to 232.0812 kWh, cooling COP 2.6771 to 2.6862,
+  comfort 162.25 to 162.75 h, unmet 5.75 to 5.25 h),
+  `economizer_shoulder_season` (heating 243.6268 to 239.3259 kWh, cooling
+  19.7169 to 20.0370 kWh, gross 345.2743 to 345.1746 kWh, cooling COP 1.4159
+  to 1.4320), `fleet_mixed_offset` (home 1 heating 77.7203 to 73.2233 kWh,
+  gross 192.3935 to 190.3669 kWh), `full_year_900s_dst` under `-F dst`
+  (heating 10693.6573 to 10656.4204 kWh, cooling 412.4703 to 437.5488 kWh,
+  gross 11348.1212 to 11336.7329 kWh, cooling COP 2.6731 to 2.6824, comfort
+  8665.25 to 8673.0 h, unmet 94.75 to 87.0 h), `full_year_hourly` (heating
+  9627.7331 to 9380.0144 kWh, cooling 593.2551 to 638.3231 kWh, gross
+  9276.3783 to 9283.4421 kWh, cooling COP 1.2639 to 1.3147, comfort 8577.0 to
+  8587.0 h, unmet 183.0 to 173.0 h), `leap_year_february_900s` (heating
+  204.1598 to 203.6769 kWh, gross 166.7408 to 166.5206 kWh),
+  `month_boundary_billing_3600s` (heating 779.0348 to 765.7154 kWh, gross
+  362.0758 to 361.5644 kWh), and `weather_wrap_900s` (heating 302.1758 to
+  302.9107 kWh, gross 236.7100 to 237.2114 kWh). `consumer_shape_900s`,
+  `der_pv_battery_900s`, `fleet_same_offset_300s`, and `resstock_2025_fleet`
+  stay identical.
+
 - 2026-12-20: Dynamic duct thermal and airflow modeling, direction-aware
   duct-zone exfiltration, corrected static ASHRAE 152 fallback, and supply-only
   ventilation classification. Ducted HVAC equipment now resolves HPXML
