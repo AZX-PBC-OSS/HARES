@@ -55,17 +55,22 @@ impl Default for HumiditySolverConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct ZoneHumidityScratch {
+    zone_id: ZoneId,
+    temp_c: f64,
+    latent_w: f64,
+    m_dot_inf_kg_s: f64,
+    w_outdoor: f64,
+}
+
 #[derive(Debug, Clone)]
 pub struct HumiditySolver {
     pub config: HumiditySolverConfig,
     pub humidity_ratios: HashMap<ZoneId, f64>,
-    // Reusable per-step buffers; cleared at the start of each resolve call.
-    zone_temp_buf: HashMap<ZoneId, f64>,
-    latent_buf: HashMap<ZoneId, f64>,
-    /// Per-zone infiltration mass flow rate [kg/s] from thermal domain payload.
-    m_dot_inf_buf: HashMap<ZoneId, f64>,
-    /// Per-zone outdoor humidity ratio [kg/kg] from thermal domain payload.
-    w_outdoor_buf: HashMap<ZoneId, f64>,
+    /// Reusable per-step per-zone scratch aligned with `env.zones`, replacing
+    /// four per-step `HashMap<ZoneId, f64>` scratch tables on 1-4 zone buildings.
+    zone_scratch: Vec<ZoneHumidityScratch>,
     /// Per-zone condensation/sublimation mass accumulated during clamping [kg].
     /// Positive = condensation to surfaces (moisture removed from air).
     /// Negative = frost/sublimation (moisture added to air by clamping at zero).
@@ -85,10 +90,7 @@ impl HumiditySolver {
         Self {
             config,
             humidity_ratios,
-            zone_temp_buf: HashMap::with_capacity(n_zones),
-            latent_buf: HashMap::with_capacity(n_zones),
-            m_dot_inf_buf: HashMap::with_capacity(n_zones),
-            w_outdoor_buf: HashMap::with_capacity(n_zones),
+            zone_scratch: Vec::with_capacity(n_zones),
             condensation_kg: HashMap::with_capacity(n_zones),
         }
     }
@@ -157,18 +159,36 @@ impl DomainSolver for HumiditySolver {
         let dt_s = dt.as_secs_f64();
         let p_pa = env.weather.pressure_pa();
 
-        self.zone_temp_buf.clear();
+        self.zone_scratch.clear();
         for zone in &env.zones {
-            self.zone_temp_buf.insert(zone.id, zone.temperature_c);
+            self.zone_scratch.push(ZoneHumidityScratch {
+                zone_id: zone.id,
+                temp_c: zone.temperature_c,
+                latent_w: 0.0,
+                m_dot_inf_kg_s: 0.0,
+                w_outdoor: 0.0,
+            });
         }
 
-        self.latent_buf.clear();
-        self.m_dot_inf_buf.clear();
-        self.w_outdoor_buf.clear();
-        self.condensation_kg.clear();
+        let update_condensation_in_place = self.condensation_kg.len() == env.zones.len()
+            && self
+                .condensation_kg
+                .keys()
+                .all(|&k| env.zones.iter().any(|z| z.id == k))
+            && env
+                .zones
+                .iter()
+                .all(|z| self.condensation_kg.iter().any(|(&k, _)| k == z.id));
+        if !update_condensation_in_place {
+            self.condensation_kg.clear();
+        }
         if let Some(thermal_update) = env.domains.thermal.get() {
             for &(zone_id, t_c) in &thermal_update.zone_temperatures_c {
-                self.zone_temp_buf.insert(zone_id, t_c);
+                for slot in &mut self.zone_scratch {
+                    if slot.zone_id == zone_id {
+                        slot.temp_c = t_c;
+                    }
+                }
             }
             if let Some(payload) = &thermal_update.custom_payload {
                 // Thermal custom_payload format: [zone_id, q_latent_w, m_dot_inf_kg_s, w_outdoor,
@@ -184,12 +204,16 @@ impl DomainSolver for HumiditySolver {
                     let _residual = quint[4];
                     if zone_raw.is_finite() && zone_raw >= 0.0 && zone_raw <= f64::from(u16::MAX) {
                         let zone = ZoneId(zone_raw as u16);
-                        *self.latent_buf.entry(zone).or_insert(0.0) += latent;
-                        if m_dot_inf > 0.0 {
-                            self.m_dot_inf_buf.insert(zone, m_dot_inf);
-                        }
-                        if w_outdoor > 0.0 {
-                            self.w_outdoor_buf.insert(zone, w_outdoor);
+                        for slot in &mut self.zone_scratch {
+                            if slot.zone_id == zone {
+                                slot.latent_w += latent;
+                                if m_dot_inf > 0.0 {
+                                    slot.m_dot_inf_kg_s = m_dot_inf;
+                                }
+                                if w_outdoor > 0.0 {
+                                    slot.w_outdoor = w_outdoor;
+                                }
+                            }
                         }
                     }
                 }
@@ -206,8 +230,9 @@ impl DomainSolver for HumiditySolver {
         // nothing here.
         payload.reserve(env.zones.len() * HUMIDITY_PAYLOAD_STRIDE);
 
-        for zone in &env.zones {
+        for (zone_idx, zone) in env.zones.iter().enumerate() {
             let zone_id = zone.id;
+            let scratch = self.zone_scratch[zone_idx];
 
             let moisture_mass_flow_kg_s = ports
                 .humidity
@@ -222,17 +247,14 @@ impl DomainSolver for HumiditySolver {
                 .filter(|entry| entry.zone == zone_id)
                 .map(|entry| entry.latent_gain_w)
                 .sum::<f64>()
-                + self.latent_buf.get(&zone_id).copied().unwrap_or(0.0);
+                + scratch.latent_w;
 
-            let t_zone_c = self
-                .zone_temp_buf
-                .get(&zone_id)
-                .copied()
-                .unwrap_or(zone.temperature_c);
+            let t_zone_c = scratch.temp_c;
             let w_old = self
                 .humidity_ratios
-                .get(&zone_id)
-                .copied()
+                .iter()
+                .find(|&(&z, _)| z == zone_id)
+                .map(|(_, &w)| w)
                 .unwrap_or_else(|| {
                     // `humidity_ratios` is pre-populated for every zone in
                     // `HumiditySolver::new`, so the fallback to `env.zones`
@@ -249,8 +271,9 @@ impl DomainSolver for HumiditySolver {
             let volume_m3 = self
                 .config
                 .zone_volumes_m3
-                .get(&zone_id)
-                .copied()
+                .iter()
+                .find(|&(&z, _)| z == zone_id)
+                .map(|(_, &v)| v)
                 .unwrap_or(zone.volume_m3);
             let rho_air = moist_air_density_kg_m3(p_pa, t_zone_c, w_old);
 
@@ -263,8 +286,8 @@ impl DomainSolver for HumiditySolver {
             // ṁ_inf enters the implicit denominator coefficient A, just as
             // ṁ_inf*Cp does for sensible heat in "Basis for the Zone and Air
             // System Integration".
-            let m_dot_inf_kg_s = self.m_dot_inf_buf.get(&zone_id).copied().unwrap_or(0.0);
-            let w_outdoor = self.w_outdoor_buf.get(&zone_id).copied().unwrap_or(0.0);
+            let m_dot_inf_kg_s = scratch.m_dot_inf_kg_s;
+            let w_outdoor = scratch.w_outdoor;
             let has_infiltration_coupling = m_dot_inf_kg_s > 0.0;
 
             let (w_new, alpha) = if has_infiltration_coupling {
@@ -368,7 +391,15 @@ impl DomainSolver for HumiditySolver {
                 );
             }
             let w_new = w_new.clamp(0.0, w_sat);
-            self.humidity_ratios.insert(zone_id, w_new);
+            if let Some((_, val)) = self
+                .humidity_ratios
+                .iter_mut()
+                .find(|&(&z, _)| z == zone_id)
+            {
+                *val = w_new;
+            } else {
+                self.humidity_ratios.insert(zone_id, w_new);
+            }
 
             // Condensation / frost deposition mass: moisture removed from (or
             // added to) the zone air by clamp enforcement. Positive = condensation
@@ -380,7 +411,16 @@ impl DomainSolver for HumiditySolver {
             } else {
                 0.0_f64
             };
-            self.condensation_kg.insert(zone_id, condensation_mass_kg);
+            if update_condensation_in_place
+                && let Some((_, val)) = self
+                    .condensation_kg
+                    .iter_mut()
+                    .find(|&(&z, _)| z == zone_id)
+            {
+                *val = condensation_mass_kg;
+            } else {
+                self.condensation_kg.insert(zone_id, condensation_mass_kg);
+            }
 
             out.zone_temperatures_c.push((zone_id, t_zone_c));
             // Canonical humidity custom_payload record, one per zone. Relative

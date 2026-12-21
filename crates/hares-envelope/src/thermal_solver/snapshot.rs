@@ -417,6 +417,12 @@ impl ThermalSolver {
         // from `coupling_buf`, so a solve before the next prepare must see the
         // restored coupling there; `last_coupling` alone is not enough.
         self.coupling_buf.clone_from(&snap.last_coupling);
+        self.coupling_d_buf.clear();
+        for &(row, d, _) in &snap.last_coupling {
+            if d.to_bits() != 0 {
+                self.coupling_d_buf.push((row, d));
+            }
+        }
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self

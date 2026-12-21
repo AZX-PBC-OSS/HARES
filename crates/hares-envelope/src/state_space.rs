@@ -206,6 +206,15 @@ pub struct ScalarSolveTarget {
     pub input_index: usize,
 }
 
+/// Split representation of a step's coupling list: the full `(state_idx, d,
+/// forcing)` slice alongside the sparse `(state_idx, d)` subset carrying
+/// non-zero diagonal damping.
+#[derive(Clone, Copy)]
+pub(crate) struct SplitCouplings<'a> {
+    pub(crate) d: &'a [(usize, f64)],
+    pub(crate) all: &'a [(usize, f64, f64)],
+}
+
 /// Persistent scratch for the scalar ideal-input solves
 /// ([`StateSpaceModel::solve_for_output_input`],
 /// [`StateSpaceModel::solve_for_input`],
@@ -753,12 +762,24 @@ impl StateSpaceModel {
         couplings: &[(usize, f64, f64)],
     ) {
         buf.copy_from(n_x);
-        for &(idx, d, _) in couplings {
-            debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
-            buf[idx] -= match x {
-                Some(x) => d * x[idx],
-                None => d * 0.0,
-            };
+        {
+            let buf_slice = buf.as_mut_slice();
+            if let Some(x) = x {
+                let x_slice = x.as_slice();
+                for &(idx, d, _) in couplings {
+                    debug_assert!(idx < buf_slice.len(), "coupling index {idx} out of bounds");
+                    if d.to_bits() != 0 {
+                        buf_slice[idx] -= d * x_slice[idx];
+                    }
+                }
+            } else {
+                for &(idx, d, _) in couplings {
+                    debug_assert!(idx < buf_slice.len(), "coupling index {idx} out of bounds");
+                    if d.to_bits() != 0 {
+                        buf_slice[idx] -= d * 0.0;
+                    }
+                }
+            }
         }
         match u {
             Some(u) => {
@@ -766,8 +787,48 @@ impl StateSpaceModel {
             }
             None => self.add_b_zero_into(buf),
         }
+        let buf_slice = buf.as_mut_slice();
         for &(idx, _, forcing) in couplings {
-            buf[idx] += forcing; // add forcing
+            buf_slice[idx] += forcing; // add forcing
+        }
+    }
+
+    /// Same as [`Self::build_coupled_rhs_from_products`], reading the non-zero
+    /// diagonal damping terms from `couplings.d` so the `-D·x` pass visits
+    /// only the sparse damped rows rather than every zero-damping forcing row.
+    fn build_coupled_rhs_split_from_products(
+        &self,
+        x: Option<&DVector<f64>>,
+        n_x: &DVector<f64>,
+        u: Option<&DVector<f64>>,
+        buf: &mut DVector<f64>,
+        couplings: SplitCouplings<'_>,
+    ) {
+        buf.copy_from(n_x);
+        {
+            let buf_slice = buf.as_mut_slice();
+            if let Some(x) = x {
+                let x_slice = x.as_slice();
+                for &(idx, d) in couplings.d {
+                    debug_assert!(idx < buf_slice.len(), "coupling index {idx} out of bounds");
+                    buf_slice[idx] -= d * x_slice[idx];
+                }
+            } else {
+                for &(idx, d) in couplings.d {
+                    debug_assert!(idx < buf_slice.len(), "coupling index {idx} out of bounds");
+                    buf_slice[idx] -= d * 0.0;
+                }
+            }
+        }
+        match u {
+            Some(u) => {
+                buf.gemv(1.0, &self.b_eff, u, 1.0); // buf += B_eff·u
+            }
+            None => self.add_b_zero_into(buf),
+        }
+        let buf_slice = buf.as_mut_slice();
+        for &(idx, _, forcing) in couplings.all {
+            buf_slice[idx] += forcing; // add forcing
         }
     }
 
@@ -788,6 +849,7 @@ impl StateSpaceModel {
     /// Coupled RHS for a zero state and zero input: `N·0 + B·0 + f` with the
     /// `-D·0` coupling subtraction. Reuses the construction-time `N·0` and
     /// the cached-or-dense zero-input product.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_zero(
         &self,
         buf: &mut DVector<f64>,
@@ -799,6 +861,7 @@ impl StateSpaceModel {
     /// Coupled RHS for a zero state and the given input: `N·0 + B_eff·u + f`
     /// with the `-D·0` coupling subtraction. Reuses the construction-time
     /// `N·0` and computes only `B_eff·u`.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_u_only(
         &self,
         u: &DVector<f64>,
@@ -812,6 +875,7 @@ impl StateSpaceModel {
     /// already-computed `n_x = N·x`: `n_x - D·x + B·0 + f`. A finite,
     /// non-empty `B` reuses its precomputed zero product; other matrices use
     /// the original dense operation with a preallocated zero operand.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_from_nx_u_zero(
         &self,
         x: &DVector<f64>,
@@ -834,6 +898,33 @@ impl StateSpaceModel {
         couplings: &[(usize, f64, f64)],
     ) {
         self.build_coupled_rhs_from_products(Some(x), n_x, Some(u), buf, couplings);
+    }
+
+    pub(crate) fn build_coupled_rhs_zero_split(
+        &self,
+        buf: &mut DVector<f64>,
+        couplings: SplitCouplings<'_>,
+    ) {
+        self.build_coupled_rhs_split_from_products(None, &self.n_zero, None, buf, couplings);
+    }
+
+    pub(crate) fn build_coupled_rhs_u_only_split(
+        &self,
+        u: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: SplitCouplings<'_>,
+    ) {
+        self.build_coupled_rhs_split_from_products(None, &self.n_zero, Some(u), buf, couplings);
+    }
+
+    pub(crate) fn build_coupled_rhs_from_nx_u_zero_split(
+        &self,
+        x: &DVector<f64>,
+        n_x: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: SplitCouplings<'_>,
+    ) {
+        self.build_coupled_rhs_split_from_products(Some(x), n_x, None, buf, couplings);
     }
 
     /// Uncoupled step for a zero state and the given input: `N·0 + B_eff·u`.
@@ -929,6 +1020,45 @@ impl StateSpaceModel {
         self.apply_identity_coupling_divide(buf, couplings, d_agg);
     }
 
+    pub(crate) fn step_with_identity_coupling_from_nx_split_into_scratch(
+        &self,
+        x: &DVector<f64>,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        buf: &mut DVector<f64>,
+        couplings: SplitCouplings<'_>,
+        d_agg: &mut [f64],
+    ) {
+        self.build_coupled_rhs_split_from_products(Some(x), n_x, Some(u), buf, couplings);
+        self.apply_identity_coupling_divide_split(buf, couplings.d, d_agg);
+    }
+
+    fn apply_identity_coupling_divide_split(
+        &self,
+        buf: &mut DVector<f64>,
+        d_couplings: &[(usize, f64)],
+        d_agg: &mut [f64],
+    ) {
+        let n = self.state_dim();
+        debug_assert!(
+            d_agg.len() >= n,
+            "d_agg scratch buffer too small: {} < state_dim {}",
+            d_agg.len(),
+            n
+        );
+        d_agg[..n].fill(0.0);
+        for &(idx, d_diag) in d_couplings {
+            debug_assert!(idx < n, "coupling index {idx} out of bounds");
+            d_agg[idx] += d_diag;
+        }
+        let buf_slice = buf.as_mut_slice();
+        for i in 0..n {
+            if d_agg[i] != 0.0 {
+                buf_slice[i] /= 1.0 + d_agg[i];
+            }
+        }
+    }
+
     /// Applies semi-implicit identity coupling to an already-computed uncoupled
     /// RHS `rhs = N·x + B_eff·u`, writing `(I + D)⁻¹·(rhs - D·x + f)` into
     /// `buf` and the aggregated damping diagonal into `d_agg`.
@@ -977,7 +1107,9 @@ impl StateSpaceModel {
         d_agg[..n].fill(0.0);
         for &(idx, d_diag, _) in couplings {
             debug_assert!(idx < n, "coupling index {idx} out of bounds");
-            d_agg[idx] += d_diag;
+            if d_diag.to_bits() != 0 {
+                d_agg[idx] += d_diag;
+            }
         }
         for i in 0..n {
             if d_agg[i] != 0.0 {

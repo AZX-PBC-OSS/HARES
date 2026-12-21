@@ -31,7 +31,7 @@ use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
-use crate::state_space::ScalarSolveTarget;
+use crate::state_space::{ScalarSolveTarget, SplitCouplings};
 
 /// Site coordinates and elevation for the solar-geometry and film-model
 /// inputs of the autosizing entry points.
@@ -448,10 +448,9 @@ impl ThermalSolver {
     /// to avoid log flood in pathological runs. When the solver next succeeds after
     /// one or more failures, a single `info!` recovery log is emitted.
     pub fn solve_ideal_capacity_for_target(&mut self, zone: ZoneId, target_c: f64) -> f64 {
-        let Some(&input_idx) = self.wiring.zone_sensible_input_indices.get(&zone) else {
-            return 0.0;
-        };
-        let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
+        let Some(&(_, input_idx, output_idx)) =
+            self.zone_solve_indices.iter().find(|(z, _, _)| *z == zone)
+        else {
             return 0.0;
         };
 
@@ -526,19 +525,6 @@ impl ThermalSolver {
                 &mut self.solve_scratch,
             )
         };
-        let t_zone = self
-            .wiring
-            .zone_state_indices
-            .get(&zone)
-            .map(|&idx| self.x[idx])
-            .unwrap_or(f64::NAN);
-        let t_out = self
-            .wiring
-            .outdoor_temp_input_indices
-            .first()
-            .map(|&idx| self.last_u[idx])
-            .unwrap_or(f64::NAN);
-
         match total {
             Ok(capacity) => {
                 // The solve returns the zone sensible column's absolute value;
@@ -561,15 +547,26 @@ impl ThermalSolver {
                     )
                     .0
                 };
-                let hvac_share = zone_input
-                    - self
-                        .non_hvac_zone_input_w
-                        .get(&zone)
-                        .copied()
-                        .unwrap_or(0.0);
-                self.last_good_capacity_w.insert(zone, hvac_share);
-                let prethreshold = self.ideal_capacity_warned_zones.remove(&zone);
-                let degraded = self.ideal_capacity_degraded_warned_zones.remove(&zone);
+                let non_hvac = self
+                    .non_hvac_zone_input_w
+                    .iter()
+                    .find(|&(&z, _)| z == zone)
+                    .map(|(_, &v)| v)
+                    .unwrap_or(0.0);
+                let hvac_share = zone_input - non_hvac;
+                if let Some((_, val)) = self
+                    .last_good_capacity_w
+                    .iter_mut()
+                    .find(|&(&z, _)| z == zone)
+                {
+                    *val = hvac_share;
+                } else {
+                    self.last_good_capacity_w.insert(zone, hvac_share);
+                }
+                let prethreshold = !self.ideal_capacity_warned_zones.is_empty()
+                    && self.ideal_capacity_warned_zones.remove(&zone);
+                let degraded = !self.ideal_capacity_degraded_warned_zones.is_empty()
+                    && self.ideal_capacity_degraded_warned_zones.remove(&zone);
                 if prethreshold || degraded {
                     let count = self
                         .ideal_capacity_failure_counts
@@ -582,12 +579,24 @@ impl ThermalSolver {
                         "solve_ideal_capacity_for_target: recovered after {count} \
                          consecutive failures"
                     );
-                } else {
+                } else if !self.ideal_capacity_failure_counts.is_empty() {
                     self.ideal_capacity_failure_counts.remove(&zone);
                 }
                 hvac_share
             }
             Err(e) => {
+                let t_zone = self
+                    .wiring
+                    .zone_state_indices
+                    .get(&zone)
+                    .map(|&idx| self.x[idx])
+                    .unwrap_or(f64::NAN);
+                let t_out = self
+                    .wiring
+                    .outdoor_temp_input_indices
+                    .first()
+                    .map(|&idx| self.last_u[idx])
+                    .unwrap_or(f64::NAN);
                 let count = self
                     .ideal_capacity_failure_counts
                     .entry(zone)
@@ -652,6 +661,7 @@ impl ThermalSolver {
 
     pub(super) fn build_coupling(&mut self) {
         self.coupling_buf.clear();
+        self.coupling_d_buf.clear();
         // The scheduled flow's share of the indoor zone's airflow conductance
         // rides the active variant's discretized matrices (the conductance is
         // folded into the continuous matrices before discretization); the
@@ -669,10 +679,11 @@ impl ThermalSolver {
             if inf.h_inf_w_k.abs() < 1e-15 {
                 continue;
             }
-            let Some(&state_idx) = self.wiring.zone_state_indices.get(&inf.zone) else {
-                continue;
-            };
-            let Some(&input_idx) = self.wiring.zone_sensible_input_indices.get(&inf.zone) else {
+            let Some(&(_, state_idx, input_idx)) = self
+                .zone_coupling_indices
+                .iter()
+                .find(|(z, _, _)| *z == inf.zone)
+            else {
                 continue;
             };
             let h_coupled_w_k = match indoor_forced_conductance_w_k {
@@ -687,6 +698,9 @@ impl ThermalSolver {
             let x_i = self.x[state_idx];
             let forcing = h_coupled_w_k * inf.t_forcing_c * b_coeff + d * x_i;
             self.coupling_buf.push((state_idx, d, forcing));
+            if d.to_bits() != 0 {
+                self.coupling_d_buf.push((state_idx, d));
+            }
             Self::push_input_column_forcing(
                 &mut self.coupling_buf,
                 b_eff,
@@ -718,6 +732,9 @@ impl ThermalSolver {
             let d = h_rad * b_coeff;
             let forcing = h_rad * t_eff_c * b_coeff + d * self.x[state_idx];
             self.coupling_buf.push((state_idx, d, forcing));
+            if d.to_bits() != 0 {
+                self.coupling_d_buf.push((state_idx, d));
+            }
         }
         if !self.skin_damping_buf.is_empty() {
             for &(state_idx, input_idx, coupling_w_k, t_node_c) in &self.skin_damping_buf {
@@ -731,6 +748,25 @@ impl ThermalSolver {
                 }
                 let forcing = coupling_w_k * t_node_c * b_coeff + d * self.x[state_idx];
                 self.coupling_buf.push((state_idx, d, forcing));
+                self.coupling_d_buf.push((state_idx, d));
+            }
+        }
+    }
+
+    /// Snapshot the subset of `coupling_buf` observable by
+    /// `solve_ideal_capacity_for_target` into `last_coupling`.
+    ///
+    /// `solve_identity_coupled_tail` and `floor_buoyancy_capacity_share` apply
+    /// couplings elementwise per state row and only read rows with non-zero
+    /// diagonal damping or rows in `ideal_solve_observed_rows` (non-zero
+    /// columns of `C` plus floor-buoyancy surface states). Dropping unobserved
+    /// zero-damping rows preserves bitwise-identical ideal-capacity solves
+    /// while keeping `last_coupling` and checkpoint JSON compact.
+    fn sync_last_coupling(&mut self) {
+        self.last_coupling.clear();
+        for &(row, d, forcing) in &self.coupling_buf {
+            if d != 0.0 || self.ideal_solve_observed_rows[row] {
+                self.last_coupling.push((row, d, forcing));
             }
         }
     }
@@ -760,13 +796,10 @@ impl ThermalSolver {
         if drive_k == 0.0 {
             return;
         }
-        let column = b_eff.column(input_idx);
-        for row in 0..b_eff.nrows() {
-            if row == state_idx {
-                continue;
-            }
-            let b_row = column[row];
-            if b_row == 0.0 {
+        let col = b_eff.column(input_idx);
+        let col_slice = col.as_slice();
+        for (row, &b_row) in col_slice.iter().enumerate() {
+            if row == state_idx || b_row == 0.0 {
                 continue;
             }
             let forcing = coupling_w_k * b_row * drive_k;
@@ -881,8 +914,15 @@ impl ThermalSolver {
 
             self.coupling_buf
                 .push((inj.surface_state_index, d_surface, forcing_surface));
+            if d_surface.to_bits() != 0 {
+                self.coupling_d_buf
+                    .push((inj.surface_state_index, d_surface));
+            }
             self.coupling_buf
                 .push((inj.zone_state_index, d_zone, forcing_zone));
+            if d_zone.to_bits() != 0 {
+                self.coupling_d_buf.push((inj.zone_state_index, d_zone));
+            }
         }
     }
 
@@ -1480,11 +1520,11 @@ impl ThermalSolver {
         }
 
         self.last_u.copy_from(&u);
-        self.last_coupling.clone_from(&self.coupling_buf);
+        self.sync_last_coupling();
         self.u_buf = u;
-        // Return the latent map's table to `latent_buf`: the next
+        // Return the latent buffer's allocation to `latent_buf`: the next
         // `build_input_vector` call reuses it instead of allocating a fresh
-        // map every step.
+        // Vec every step.
         self.latent_buf = latent;
         Ok(())
     }
@@ -1506,7 +1546,13 @@ impl ThermalSolver {
     fn recompute_airflow_diagnostics(&mut self) {
         let indoor_zone = self.config.indoor_zone_id;
         for c in &mut self.infiltration_buf {
-            let Some(&state_idx) = self.wiring.zone_state_indices.get(&c.zone) else {
+            let Some(state_idx) = self
+                .zone_coupling_indices
+                .iter()
+                .find(|(z, _, _)| *z == c.zone)
+                .map(|&(_, idx, _)| idx)
+                .or_else(|| self.wiring.zone_state_indices.get(&c.zone).copied())
+            else {
                 continue;
             };
             if state_idx >= self.x.len() {
@@ -1670,14 +1716,39 @@ impl ThermalSolver {
         // HVAC categories, so the solver treats it as HVAC service rather
         // than crediting it to a non-HVAC gain. The prepare phase's partial
         // accumulation does not write this estimate.
-        self.non_hvac_zone_input_w.clear();
-        for acc in &ports.thermal {
-            let non_hvac_w = acc.sensible_gain_w
+        let non_hvac_sensible_w = |acc: &hares_types::ThermalAccumulator| -> f64 {
+            acc.sensible_gain_w
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacHeating)
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacCooling)
                 - acc.sensible_for_category(hares_types::ThermalCategory::HvacDehumidification)
-                - acc.sensible_for_category(hares_types::ThermalCategory::ResidualIdealHvac);
-            self.non_hvac_zone_input_w.insert(acc.zone, non_hvac_w);
+                - acc.sensible_for_category(hares_types::ThermalCategory::ResidualIdealHvac)
+        };
+        let mut in_place_ok = self.non_hvac_zone_input_w.len() == ports.thermal.len()
+            && self
+                .non_hvac_zone_input_w
+                .keys()
+                .all(|&k| ports.thermal.iter().any(|acc| acc.zone == k));
+        if in_place_ok {
+            for acc in &ports.thermal {
+                let non_hvac_w = non_hvac_sensible_w(acc);
+                if let Some((_, val)) = self
+                    .non_hvac_zone_input_w
+                    .iter_mut()
+                    .find(|&(&z, _)| z == acc.zone)
+                {
+                    *val = non_hvac_w;
+                } else {
+                    in_place_ok = false;
+                    break;
+                }
+            }
+        }
+        if !in_place_ok {
+            self.non_hvac_zone_input_w.clear();
+            for acc in &ports.thermal {
+                self.non_hvac_zone_input_w
+                    .insert(acc.zone, non_hvac_sensible_w(acc));
+            }
         }
 
         // Reuse the staged floor-buoyancy base state when all buoyancy fluxes
@@ -1689,12 +1760,16 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                model.step_with_identity_coupling_from_nx_into_scratch(
+                let split = SplitCouplings {
+                    d: &self.coupling_d_buf,
+                    all: &self.coupling_buf,
+                };
+                model.step_with_identity_coupling_from_nx_split_into_scratch(
                     &self.x,
                     self.solve_scratch.n_x(),
                     &u,
                     &mut self.rhs_buf,
-                    &self.coupling_buf,
+                    split,
                     &mut self.balance_d_agg,
                 );
             } else {
@@ -1889,15 +1964,8 @@ impl ThermalSolver {
         // Airflow-isolated zones close to machine precision. On production
         // zones the port input's within-step discretization and surface-
         // injection conduction remain reporting terms outside this closure.
-        if let (Some(&zone_state_idx), Some(&c_zone), Some(&zone_input_idx)) = (
-            self.wiring
-                .zone_state_indices
-                .get(&self.config.indoor_zone_id),
-            self.wiring.c_zone_j_k.get(&self.config.indoor_zone_id),
-            self.wiring
-                .zone_sensible_input_indices
-                .get(&self.config.indoor_zone_id),
-        ) && !self.active_zone_exchange_row().row_w.is_empty()
+        if let Some((zone_state_idx, c_zone, zone_input_idx)) = self.indoor_zone_balance_indices
+            && !self.active_zone_exchange_row().row_w.is_empty()
             && zone_state_idx < self.x.len()
             && zone_state_idx < self.rhs_buf.len()
             && zone_input_idx < u.len()
@@ -1962,23 +2030,27 @@ impl ThermalSolver {
         // multi-node models distribute energy across wall-mass nodes. The actual
         // residual for a working multi-node model can approach 6 kW during step
         // changes (see invariants.rs:2770-2777 comment).
-        self.energy_balance_residuals.clear();
-        self.zone_air_stored_w.clear();
-        for (&zone, &state_idx) in &self.wiring.zone_state_indices {
-            let Some(&c_zone) = self.wiring.c_zone_j_k.get(&zone) else {
-                continue;
-            };
-            let Some(&input_idx) = self.wiring.zone_sensible_input_indices.get(&zone) else {
-                continue;
-            };
+        self.zone_energy_residuals_buf.clear();
+        let update_maps_in_place = self.energy_balance_residuals.len()
+            == self.zone_energy_balance_specs.len()
+            && self.zone_air_stored_w.len() == self.zone_energy_balance_specs.len();
+        if !update_maps_in_place {
+            self.energy_balance_residuals.clear();
+            self.zone_air_stored_w.clear();
+        }
+        for &(zone, state_idx, c_zone, input_idx) in &self.zone_energy_balance_specs {
             let t_prev = self.rhs_buf[state_idx];
             let t_next = self.x[state_idx];
             let delta_stored = c_zone * (t_next - t_prev) / self.dt_s;
             let q_port = u[input_idx];
             let residual = (delta_stored - q_port).abs();
 
-            self.energy_balance_residuals.insert(zone, residual);
-            self.zone_air_stored_w.insert(zone, delta_stored);
+            self.zone_energy_residuals_buf
+                .push((zone, residual, delta_stored));
+            if !update_maps_in_place {
+                self.energy_balance_residuals.insert(zone, residual);
+                self.zone_air_stored_w.insert(zone, delta_stored);
+            }
 
             // Diagnostic: residual above 5 kW may indicate port-wiring errors.
             // Wall-mass energy redistribution in multi-node RC models can produce
@@ -1998,6 +2070,26 @@ impl ThermalSolver {
                     "zone energy balance residual exceeds 5000 W — \
                      possible port wiring or sign error"
                 );
+            }
+        }
+        if update_maps_in_place {
+            for (&zone, val) in &mut self.energy_balance_residuals {
+                if let Some(&(_, residual, _)) = self
+                    .zone_energy_residuals_buf
+                    .iter()
+                    .find(|(z, _, _)| *z == zone)
+                {
+                    *val = residual;
+                }
+            }
+            for (&zone, val) in &mut self.zone_air_stored_w {
+                if let Some(&(_, _, delta_stored)) = self
+                    .zone_energy_residuals_buf
+                    .iter()
+                    .find(|(z, _, _)| *z == zone)
+                {
+                    *val = delta_stored;
+                }
             }
         }
 
@@ -2111,40 +2203,38 @@ impl ThermalSolver {
                 // three balance terms divide by the same per-state damping.
                 let d_agg = &self.balance_d_agg;
 
+                let split = SplitCouplings {
+                    d: &self.coupling_d_buf,
+                    all: &self.coupling_buf,
+                };
                 // h  = coupled_step(0, 0): reuses the precomputed N·0 and B·0.
-                model.build_coupled_rhs_zero(h, &self.coupling_buf);
-                for i in 0..n_states {
-                    if d_agg[i] != 0.0 {
-                        h[i] /= 1.0 + d_agg[i];
-                    }
-                }
+                model.build_coupled_rhs_zero_split(h, split);
 
                 // g_u = coupled_step(0, u) − h: reuses N·0, computes B·u.
-                model.build_coupled_rhs_u_only(&u, g_u, &self.coupling_buf);
-                for i in 0..n_states {
-                    if d_agg[i] != 0.0 {
-                        g_u[i] /= 1.0 + d_agg[i];
-                    }
-                }
-                for i in 0..n_states {
-                    g_u[i] -= h[i];
-                }
+                model.build_coupled_rhs_u_only_split(&u, g_u, split);
 
                 // f_minus_i_x = coupled_step(x_prev, 0) − h − x_prev: reuses
                 // the step's N·x and the precomputed B·0.
-                model.build_coupled_rhs_from_nx_u_zero(
+                model.build_coupled_rhs_from_nx_u_zero_split(
                     &self.rhs_buf,
                     self.solve_scratch.n_x(),
                     f_minus_i_x,
-                    &self.coupling_buf,
+                    split,
                 );
+                let h_s = h.as_mut_slice();
+                let g_u_s = g_u.as_mut_slice();
+                let f_s = f_minus_i_x.as_mut_slice();
+                let x_prev_s = self.rhs_buf.as_slice();
                 for i in 0..n_states {
-                    if d_agg[i] != 0.0 {
-                        f_minus_i_x[i] /= 1.0 + d_agg[i];
+                    let d_i = d_agg[i];
+                    if d_i != 0.0 {
+                        let denom = 1.0 + d_i;
+                        h_s[i] /= denom;
+                        g_u_s[i] /= denom;
+                        f_s[i] /= denom;
                     }
-                }
-                for i in 0..n_states {
-                    f_minus_i_x[i] = f_minus_i_x[i] - h[i] - self.rhs_buf[i];
+                    g_u_s[i] -= h_s[i];
+                    f_s[i] = f_s[i] - h_s[i] - x_prev_s[i];
                 }
 
                 let mut external_w = 0.0_f64;
@@ -2206,7 +2296,11 @@ impl ThermalSolver {
                     // `u`-dependent half of the balance block's `g_u`. The
                     // affine term `h` is `u`-independent and is subtracted
                     // so only the ports' share remains.
-                    model.build_coupled_rhs_u_only(&u_port, &mut b_d_port, &self.coupling_buf);
+                    let split = SplitCouplings {
+                        d: &self.coupling_d_buf,
+                        all: &self.coupling_buf,
+                    };
+                    model.build_coupled_rhs_u_only_split(&u_port, &mut b_d_port, split);
                     for i in 0..b_d_port.len() {
                         let d = self.balance_d_agg[i];
                         if d != 0.0 {
@@ -2243,7 +2337,7 @@ impl ThermalSolver {
         }
 
         self.last_u.copy_from(&u);
-        self.last_coupling.clone_from(&self.coupling_buf);
+        self.sync_last_coupling();
         self.u_buf = u;
 
         self.format_domain_update(&y_next, latent_by_zone, out);
@@ -2416,6 +2510,7 @@ impl ThermalSolver {
         // runs uncoupled against the base model.
         let mut work = self.clone();
         work.coupling_buf.clear();
+        work.coupling_d_buf.clear();
         work.last_coupling.clear();
         work.active_flow_model = None;
         work.invalidate_shared_prefix();

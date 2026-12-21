@@ -170,6 +170,10 @@ struct FloorBuoyancyResponse {
     d_variants: Vec<Vec<f64>>,
 }
 
+/// Per-zone latent load pairs `(zone, q_latent_w)` accumulated during one
+/// infiltration pass without hashing.
+type ZoneLatentLoads = Vec<(ZoneId, f64)>;
+
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -182,7 +186,7 @@ pub struct ThermalSolver {
     /// Reusable input buffer: swapped during build_input_vector to avoid per-step allocation.
     u_buf: DVector<f64>,
     /// Reusable latent-load accumulator: cleared at the start of each infiltration pass.
-    latent_buf: HashMap<ZoneId, f64>,
+    latent_buf: ZoneLatentLoads,
     /// Reusable state-step buffer: receives N·x + B_eff·u (coupling-scaled
     /// when couplings are active).
     rhs_buf: DVector<f64>,
@@ -240,6 +244,11 @@ pub struct ThermalSolver {
     airflow_computations: usize,
     /// Per-step coupling tuples: (state_idx, d_implicit, forcing). Reused each step.
     coupling_buf: Vec<(usize, f64, f64)>,
+    /// Sparse subset of `coupling_buf` carrying non-zero diagonal damping
+    /// `(state_idx, d_implicit)`. Mirrors every non-zero-`d` entry pushed to
+    /// `coupling_buf` so coupled RHS subtraction and diagonal aggregation skip
+    /// zero-damping input-column forcing rows.
+    coupling_d_buf: Vec<(usize, f64)>,
     /// The step's active ventilation-flow model variant: `Some` when the
     /// step's scheduled flow value matches one of the config's variants (the
     /// discretization whose continuous matrices carry that flow's
@@ -248,8 +257,16 @@ pub struct ThermalSolver {
     active_flow_model: Option<usize>,
     /// Coupling tuples of the last prepared or integrated step, read by
     /// `solve_ideal_capacity_for_target`: non-empty selects the
-    /// identity-coupled solve, empty the uncoupled one.
+    /// identity-coupled solve, empty the uncoupled one. Stores every row with
+    /// non-zero diagonal damping plus any zero-damping row observed by the
+    /// ideal-capacity solve (output matrix `C` support and floor-buoyancy
+    /// surface rows), omitting unobserved off-diagonal rows that cannot affect
+    /// any ideal-capacity query.
     last_coupling: Vec<(usize, f64, f64)>,
+    /// Precomputed state-row mask marking rows whose forcing can be observed by
+    /// `solve_ideal_capacity_for_target` (non-zero columns of `C` on any model
+    /// variant plus `floor_buoyancy_surfaces` state rows).
+    ideal_solve_observed_rows: Vec<bool>,
     /// Per-exterior-surface converged surface temperatures [°C] for LWR continuity.
     /// Indexed parallel to `config.exterior_surfaces`.
     exterior_surface_temps: Vec<f64>,
@@ -524,6 +541,29 @@ pub struct ThermalSolver {
     /// `energy_balance_residuals`, consumed by the dwelling's run-level
     /// energy-closure accumulation.
     zone_air_stored_w: HashMap<ZoneId, f64>,
+    /// Pre-resolved `(zone, output_idx)` parallel to `zone_temps_buf` so
+    /// `format_domain_update` updates temperatures without per-step HashMap
+    /// lookups.
+    zone_temps_output_indices: Vec<usize>,
+    /// Pre-resolved `(state_idx, c_zone, input_idx)` for `config.indoor_zone_id`
+    /// so `integrate_inner`'s zone-air balance residual avoids per-step HashMap
+    /// lookups.
+    indoor_zone_balance_indices: Option<(usize, f64, usize)>,
+    /// Pre-resolved `(zone, state_idx, c_zone, input_idx)` tuples for
+    /// `integrate_inner`'s per-zone energy-balance closure pass (eliminates
+    /// per-step `HashMap` lookups on static wiring maps).
+    zone_energy_balance_specs: Vec<(ZoneId, usize, f64, usize)>,
+    /// Pre-allocated per-zone `(zone, residual_w, delta_stored_w)` tuples
+    /// parallel to `zone_energy_balance_specs` for `format_domain_update` and
+    /// in-place `energy_balance_residuals`/`zone_air_stored_w` updates.
+    zone_energy_residuals_buf: Vec<(ZoneId, f64, f64)>,
+    /// Pre-resolved `(zone, state_idx, input_idx)` pairs for `build_coupling`,
+    /// `recompute_airflow_diagnostics`, and port injection (avoids per-step
+    /// HashMap lookups across zones).
+    zone_coupling_indices: Vec<(ZoneId, usize, usize)>,
+    /// Pre-resolved `(zone, input_idx, output_idx)` pairs for
+    /// `solve_ideal_capacity_for_target` (avoids per-call HashMap lookups).
+    zone_solve_indices: Vec<(ZoneId, usize, usize)>,
     /// Full-system stored energy rate [W] = Σ C_i × (T_next_i − T_prev_i) / dt
     /// across ALL thermal state nodes.  Populated by `integrate_inner`, consumed
     /// by the dwelling invariant check for thermal energy conservation.
@@ -1927,8 +1967,46 @@ impl ThermalSolver {
                     .saturating_mul(2),
             );
         let coupling_buf = Vec::with_capacity(coupling_capacity);
+        let coupling_d_buf = Vec::with_capacity(
+            env.zones
+                .len()
+                .saturating_add(config.exterior_surfaces.len())
+                .saturating_add(
+                    config
+                        .interior_convection_injections
+                        .len()
+                        .saturating_mul(2),
+                ),
+        );
         let last_coupling = Vec::new();
-        let latent_buf = HashMap::new();
+        let mut ideal_solve_observed_rows = vec![false; n_states];
+        for c_mat in std::iter::once(model.c()).chain(
+            config
+                .ventilation
+                .flow_models
+                .iter()
+                .map(|variant| variant.model.c()),
+        ) {
+            for col in 0..c_mat.ncols().min(n_states) {
+                for row in 0..c_mat.nrows() {
+                    if c_mat[(row, col)] != 0.0 {
+                        ideal_solve_observed_rows[col] = true;
+                        break;
+                    }
+                }
+            }
+        }
+        for surface in &config.floor_buoyancy_surfaces {
+            if surface.zone_state_row < n_states {
+                ideal_solve_observed_rows[surface.zone_state_row] = true;
+            }
+            for &(row, _) in &surface.temp_from_state {
+                if row < n_states {
+                    ideal_solve_observed_rows[row] = true;
+                }
+            }
+        }
+        let latent_buf = Vec::with_capacity(wiring.zone_output_indices.len());
         let exterior_surface_temps =
             vec![env.weather.outdoor_temp_c; config.exterior_surfaces.len()];
         let ext_temps_save_buf = vec![0.0; config.exterior_surfaces.len()];
@@ -1991,6 +2069,50 @@ impl ThermalSolver {
             .map(|zone| (*zone, indoor_temp_c))
             .collect();
         zone_temps_buf.sort_by_key(|(zone, _)| *zone);
+        let zone_temps_output_indices: Vec<usize> = zone_temps_buf
+            .iter()
+            .map(|(zone, _)| wiring.zone_output_indices[zone])
+            .collect();
+        let indoor_zone_balance_indices = match (
+            wiring.zone_state_indices.get(&config.indoor_zone_id),
+            wiring.c_zone_j_k.get(&config.indoor_zone_id),
+            wiring
+                .zone_sensible_input_indices
+                .get(&config.indoor_zone_id),
+        ) {
+            (Some(&state_idx), Some(&c_zone), Some(&input_idx)) => {
+                Some((state_idx, c_zone, input_idx))
+            }
+            _ => None,
+        };
+        let mut zone_energy_balance_specs: Vec<(ZoneId, usize, f64, usize)> = wiring
+            .zone_state_indices
+            .iter()
+            .filter_map(|(&zone, &state_idx)| {
+                let &c_zone = wiring.c_zone_j_k.get(&zone)?;
+                let &input_idx = wiring.zone_sensible_input_indices.get(&zone)?;
+                Some((zone, state_idx, c_zone, input_idx))
+            })
+            .collect();
+        zone_energy_balance_specs.sort_by_key(|(zone, _, _, _)| *zone);
+        let mut zone_coupling_indices: Vec<(ZoneId, usize, usize)> = wiring
+            .zone_state_indices
+            .iter()
+            .filter_map(|(&zone, &state_idx)| {
+                let &input_idx = wiring.zone_sensible_input_indices.get(&zone)?;
+                Some((zone, state_idx, input_idx))
+            })
+            .collect();
+        zone_coupling_indices.sort_by_key(|(zone, _, _)| *zone);
+        let mut zone_solve_indices: Vec<(ZoneId, usize, usize)> = wiring
+            .zone_sensible_input_indices
+            .iter()
+            .filter_map(|(&zone, &input_idx)| {
+                let &output_idx = wiring.zone_output_indices.get(&zone)?;
+                Some((zone, input_idx, output_idx))
+            })
+            .collect();
+        zone_solve_indices.sort_by_key(|(zone, _, _)| *zone);
         let n_zones_for_latent = zone_temps_buf.len();
 
         // Used unconditionally by `lwr_coupling_buf` below (and additionally by
@@ -2077,10 +2199,20 @@ impl ThermalSolver {
                     .chain(config.ventilation.flow_models.iter().map(|v| &v.model))
                     .map(|m| m.b_eff()[(info.state_index, info.input_index)])
                     .fold(0.0_f64, f64::max);
+                let window_zone = config
+                    .window_zone_ids
+                    .get(&info.surface_id)
+                    .copied()
+                    .unwrap_or(config.indoor_zone_id);
+                let window_zone_input_idx = wiring
+                    .zone_sensible_input_indices
+                    .get(&window_zone)
+                    .copied();
                 PreparedExteriorSurface::new(
                     info,
                     config.window_properties.contains_key(&info.surface_id),
                     max_b_eff,
+                    window_zone_input_idx,
                 )
             })
             .collect();
@@ -2146,8 +2278,10 @@ impl ThermalSolver {
             #[cfg(test)]
             airflow_computations: 0,
             coupling_buf,
+            coupling_d_buf,
             active_flow_model: None,
             last_coupling,
+            ideal_solve_observed_rows,
             latent_buf,
             exterior_surface_temps,
             ext_temps_save_buf,
@@ -2277,6 +2411,12 @@ impl ThermalSolver {
             lwr_linearised_warned_zones: HashSet::new(),
             energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
             zone_air_stored_w: HashMap::with_capacity(n_zones_for_latent),
+            zone_temps_output_indices,
+            indoor_zone_balance_indices,
+            zone_energy_residuals_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
+            zone_energy_balance_specs,
+            zone_coupling_indices,
+            zone_solve_indices,
             balance_node_terms,
             ideal_capacity_failure_counts: HashMap::with_capacity(n_zones_for_latent),
             last_good_capacity_w: HashMap::with_capacity(n_zones_for_latent),
@@ -2460,7 +2600,7 @@ impl ThermalSolver {
         env: &EnvironmentState,
         capture_env: bool,
         control: AirflowControl,
-    ) -> std::result::Result<(DVector<f64>, HashMap<ZoneId, f64>), HaresError> {
+    ) -> std::result::Result<(DVector<f64>, ZoneLatentLoads), HaresError> {
         let mut u = std::mem::replace(&mut self.u_buf, DVector::zeros(0));
         let n = self.model.input_dim();
         if u.len() == n {
@@ -2910,20 +3050,21 @@ impl ThermalSolver {
     fn format_domain_update(
         &mut self,
         y_next: &DVector<f64>,
-        latent_by_zone: HashMap<ZoneId, f64>,
+        latent_by_zone: ZoneLatentLoads,
         out: &mut DomainUpdate,
     ) {
-        // Update temperatures in pre-sorted zone_temps_buf (no allocation, no sort).
-        for (zone, temp) in &mut self.zone_temps_buf {
-            if let Some(&output_idx) = self.wiring.zone_output_indices.get(zone) {
-                *temp = y_next[output_idx];
-            }
+        // Update temperatures in pre-sorted zone_temps_buf (no allocation, no HashMap).
+        for ((_, temp), &output_idx) in self
+            .zone_temps_buf
+            .iter_mut()
+            .zip(&self.zone_temps_output_indices)
+        {
+            *temp = y_next[output_idx];
         }
 
         // Reuse latent_pairs_buf and custom_payload_buf.
         self.latent_pairs_buf.clear();
-        self.latent_pairs_buf
-            .extend(latent_by_zone.iter().map(|(&z, &v)| (z, v)));
+        self.latent_pairs_buf.extend_from_slice(&latent_by_zone);
         self.latent_pairs_buf.sort_by_key(|(zone, _)| *zone);
 
         self.custom_payload_buf.clear();
@@ -2934,6 +3075,12 @@ impl ThermalSolver {
                 .find(|c| c.zone == zone)
                 .map(|c| (c.m_dot_lat_kg_s, c.w_outdoor))
                 .unwrap_or((0.0, 0.0));
+            let energy_balance_residual = self
+                .zone_energy_residuals_buf
+                .iter()
+                .find(|(z, _, _)| *z == zone)
+                .map(|(_, r, _)| *r)
+                .unwrap_or(0.0);
             // Thermal custom_payload format: [zone_id, q_latent_w, m_dot_inf_kg_s, w_outdoor,
             // energy_balance_residual_w] per zone, extending the original 2-float format to carry
             // moisture coupling data for semi-implicit humidity solver treatment and the per-step
@@ -2942,12 +3089,7 @@ impl ThermalSolver {
             self.custom_payload_buf.push(latent);
             self.custom_payload_buf.push(m_dot_inf_kg_s);
             self.custom_payload_buf.push(w_outdoor);
-            self.custom_payload_buf.push(
-                self.energy_balance_residuals
-                    .get(&zone)
-                    .copied()
-                    .unwrap_or(0.0),
-            );
+            self.custom_payload_buf.push(energy_balance_residual);
         }
 
         self.latent_buf = latent_by_zone;
@@ -3069,7 +3211,7 @@ impl ThermalSolver {
         env: &EnvironmentState,
         hvac_active: bool,
         close_windows: bool,
-        latent_by_zone: &mut HashMap<ZoneId, f64>,
+        latent_by_zone: &mut ZoneLatentLoads,
     ) -> std::result::Result<f64, HaresError> {
         let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
         let nv_override = self.natural_ventilation_open_fraction_override;
@@ -11635,7 +11777,7 @@ mod tests {
             &solver.rhs_buf,
             &solver.last_u,
             &mut buf,
-            &solver.last_coupling,
+            &solver.coupling_buf,
             &mut d_agg,
         );
         buf
@@ -11723,7 +11865,7 @@ mod tests {
         let u_zero = DVector::zeros(model.input_dim());
         let x_prev = &solver.rhs_buf;
         let u = &solver.last_u;
-        let couplings = &solver.last_coupling;
+        let couplings = &solver.coupling_buf;
         let mut expected_gains = Vec::new();
         let mut h = DVector::zeros(n);
         let mut d_agg = vec![0.0; n];
@@ -13095,7 +13237,7 @@ mod tests {
             info.rad_frac = 0.0;
             info.rad_res_k_w = 0.0;
             solver.prepared_exterior_surfaces[0] =
-                super::longwave::PreparedExteriorSurface::new(info, false, 0.0);
+                super::longwave::PreparedExteriorSurface::new(info, false, 0.0, None);
             solver
         };
         let mut solver = direct_node_only(&env);

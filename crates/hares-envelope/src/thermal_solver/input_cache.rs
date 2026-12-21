@@ -13,6 +13,7 @@
 //! caches reuse their buffers in place: a refresh or store allocates
 //! nothing after the first call.
 
+#[cfg(test)]
 use std::collections::HashMap;
 
 use hares_physics::ground::kusuda_achenbach_temp;
@@ -412,7 +413,7 @@ impl AirflowCache {
         nv_open_fraction_override: Option<f64>,
         rho: f64,
         couplings: &[InfiltrationCoupling],
-        latent_by_zone: &HashMap<ZoneId, f64>,
+        latent_by_zone: &[(ZoneId, f64)],
     ) {
         self.identity.capture(
             config,
@@ -427,8 +428,7 @@ impl AirflowCache {
         self.couplings.clear();
         self.couplings.extend_from_slice(couplings);
         self.latent_by_zone.clear();
-        self.latent_by_zone
-            .extend(latent_by_zone.iter().map(|(&zone, &value)| (zone, value)));
+        self.latent_by_zone.extend_from_slice(latent_by_zone);
         self.latent_by_zone.sort_unstable_by_key(|(zone, _)| *zone);
         self.valid = true;
     }
@@ -761,7 +761,7 @@ mod tests {
         let mut cache = AirflowCache::default();
         assert!(!cache.matches(&config, &env, false, None, false, None, None));
 
-        let mut latent = HashMap::from([(ZoneId(1), 12.0), (ZoneId(2), 4.0)]);
+        let mut latent = vec![(ZoneId(1), 12.0), (ZoneId(2), 4.0)];
         cache.store(
             &config,
             &env,
@@ -880,9 +880,9 @@ mod tests {
             "selected scheduled flow"
         );
 
-        // Re-storing refills the latent map in place.
+        // Re-storing refills the latent list in place.
         latent.clear();
-        latent.insert(ZoneId(1), 99.0);
+        latent.push((ZoneId(1), 99.0));
         cache.store(
             &config,
             &env,
@@ -905,7 +905,7 @@ mod tests {
     fn airflow_identity_ignores_hvac_toggle_unless_a_duct_leaks() {
         let env = env(1.0);
         let mut cache = AirflowCache::default();
-        let latent = HashMap::new();
+        let latent: Vec<(ZoneId, f64)> = Vec::new();
 
         // Both leakages zero: fan cycling hits.
         let config = airflow_config();
@@ -1002,7 +1002,7 @@ mod tests {
         let env = env(1.0);
         let config = airflow_config();
         let mut cache = AirflowCache::default();
-        let latent = HashMap::new();
+        let latent: Vec<(ZoneId, f64)> = Vec::new();
         cache.store(
             &config,
             &env,
@@ -1068,18 +1068,7 @@ mod tests {
         let env = env(1.0);
         let config = airflow_config();
         let mut cache = AirflowCache::default();
-        cache.store(
-            &config,
-            &env,
-            false,
-            None,
-            false,
-            None,
-            None,
-            1.2,
-            &[],
-            &HashMap::new(),
-        );
+        cache.store(&config, &env, false, None, false, None, None, 1.2, &[], &[]);
         assert!(cache.matches(&config, &env, false, None, false, None, None));
         cache.invalidate();
         assert!(!cache.matches(&config, &env, false, None, false, None, None));
@@ -1092,7 +1081,7 @@ mod tests {
         let env = env(1.0);
         let config = airflow_config();
         let mut couplings = Vec::new();
-        let mut latent = HashMap::new();
+        let mut latent = Vec::new();
         apply_infiltration_and_ventilation(
             &config,
             &env,
@@ -1138,7 +1127,7 @@ mod tests {
         let env = env(1.0);
         let config = airflow_config();
         let mut cache = AirflowCache::default();
-        let latent = HashMap::new();
+        let latent: Vec<(ZoneId, f64)> = Vec::new();
         cache.store(
             &config,
             &env,
@@ -1192,7 +1181,7 @@ mod tests {
         let env = env(1.0);
         let config = airflow_config();
         let mut cache = AirflowCache::default();
-        let latent = HashMap::new();
+        let latent: Vec<(ZoneId, f64)> = Vec::new();
         cache.store(
             &config,
             &env,

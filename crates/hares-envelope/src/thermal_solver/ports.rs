@@ -17,17 +17,20 @@ impl ThermalSolver {
     /// unconditional construction error.
     pub(super) fn apply_port_convective_inputs(&self, u: &mut DVector<f64>, ports: &PortSlots) {
         for thermal in &ports.thermal {
-            if let Some(&idx) = self.wiring.zone_sensible_input_indices.get(&thermal.zone)
-                && idx < u.len()
+            if let Some(&(_, _, idx)) = self
+                .zone_coupling_indices
+                .iter()
+                .find(|(z, _, _)| *z == thermal.zone)
             {
-                u[idx] += thermal.sensible_gain_w;
-            }
-            #[cfg(feature = "observe")]
-            if !self
-                .wiring
-                .zone_sensible_input_indices
-                .contains_key(&thermal.zone)
-            {
+                if idx < u.len() {
+                    u[idx] += thermal.sensible_gain_w;
+                }
+            } else if let Some(&idx) = self.wiring.zone_sensible_input_indices.get(&thermal.zone) {
+                if idx < u.len() {
+                    u[idx] += thermal.sensible_gain_w;
+                }
+            } else {
+                #[cfg(feature = "observe")]
                 tracing::warn!(
                     zone = %thermal.zone,
                     sensible_w = thermal.sensible_gain_w,
@@ -74,10 +77,16 @@ impl ThermalSolver {
 
             let zone_id = thermal.zone;
             let zone_air_idx = self
-                .wiring
-                .zone_sensible_input_indices
-                .get(&zone_id)
-                .copied();
+                .zone_coupling_indices
+                .iter()
+                .find(|(z, _, _)| *z == zone_id)
+                .map(|&(_, _, idx)| idx)
+                .or_else(|| {
+                    self.wiring
+                        .zone_sensible_input_indices
+                        .get(&zone_id)
+                        .copied()
+                });
 
             // Prefer interior_lwr_zones (ScriptF mode, has full surface info
             // with emissivity and driving_temp), fall back to

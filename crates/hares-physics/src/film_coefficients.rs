@@ -915,6 +915,9 @@ impl ExteriorConvectionPrepared {
     #[inline]
     pub fn h_at_delta_cuberoot(&self, delta_cuberoot_c: f64) -> f64 {
         let (h_natural, _) = self.natural_terms(delta_cuberoot_c);
+        if self.forced_square == 0.0 && self.roughness_factor.is_finite() {
+            return h_natural;
+        }
         let h_smooth = (h_natural * h_natural + self.forced_square).sqrt();
         h_natural + self.roughness_factor * (h_smooth - h_natural)
     }
@@ -928,6 +931,17 @@ impl ExteriorConvectionPrepared {
         delta_cuberoot_c: f64,
     ) -> ExteriorConvectionCubeRootSample {
         let (h_natural, dh_natural_dy) = self.natural_terms(delta_cuberoot_c);
+        if self.forced_square == 0.0 && self.roughness_factor.is_finite() {
+            let dh_total_dy = if delta_cuberoot_c != 0.0 && h_natural > 0.0 {
+                dh_natural_dy
+            } else {
+                f64::NAN
+            };
+            return ExteriorConvectionCubeRootSample {
+                h_w_m2_k: h_natural,
+                dh_d_delta_cuberoot_w_m2_k4_3: dh_total_dy,
+            };
+        }
         let h_smooth = (h_natural * h_natural + self.forced_square).sqrt();
         let h_total = h_natural + self.roughness_factor * (h_smooth - h_natural);
 
