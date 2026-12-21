@@ -318,10 +318,9 @@ fn steady_convection_evaluation(
     }
     let d_t_surface_d_y = 3.0 * y * y;
     let derivative = if d_t_surface_d_y > 0.0 && d_t_surface_d_y.is_finite() {
-        let d_delta_q_dy = info.area_m2
-            * sample.dh_d_delta_cuberoot_w_m2_k4_3
-            * (t_ext_c - t_surface_c)
-            - (g_live - prep.baseline_conductance_w_k) * d_t_surface_d_y;
+        let d_delta_q_dy =
+            info.area_m2 * sample.dh_d_delta_cuberoot_w_m2_k4_3 * (t_ext_c - t_surface_c)
+                - (g_live - prep.baseline_conductance_w_k) * d_t_surface_d_y;
         d_delta_q_dy / d_t_surface_d_y
     } else {
         -(g_live - prep.baseline_conductance_w_k)
@@ -1162,8 +1161,7 @@ impl ThermalSolver {
             .irr_slot()
             .and_then(|slot| solar_irradiance.get(slot))
             .map(|irr| {
-                prep.solar_abs_area_m2
-                    * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
+                prep.solar_abs_area_m2 * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
             })
             .unwrap_or(0.0);
         let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * t_ext_c;
@@ -1186,8 +1184,8 @@ impl ThermalSolver {
             });
         }
         let t_air_k4 = fourth_power(t_ext_c + CELSIUS_TO_KELVIN);
-        let h_lwr_inj = prep.e_factor
-            * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_air_k4);
+        let h_lwr_inj =
+            prep.e_factor * ((1.0 - prep.beta_f_sky) * t_air_k4 + prep.beta_f_sky * t_air_k4);
         let forced_smooth_h = doe2_live_forced_h_for_surface(
             prep.is_horizontal,
             prep.azimuth_deg,
@@ -1254,13 +1252,12 @@ impl ThermalSolver {
         }
         qd_prime = -4.0 * prep.e_factor * (t_skin_k * t_skin_k * t_skin_k) + d_delta_q_conv_dt;
         let d_balance_dt_surface = 1.0 - qd_prime * info.rad_res_k_w;
-        let derivative_w_k = if d_balance_dt_surface.is_finite()
-            && d_balance_dt_surface.abs() > f64::EPSILON
-        {
-            qd_prime * info.rad_frac * info.rad_frac / d_balance_dt_surface
-        } else {
-            0.0
-        };
+        let derivative_w_k =
+            if d_balance_dt_surface.is_finite() && d_balance_dt_surface.abs() > f64::EPSILON {
+                qd_prime * info.rad_frac * info.rad_frac / d_balance_dt_surface
+            } else {
+                0.0
+            };
         Ok(SteadyStateExteriorInjection {
             injection_w: outcome.injected_w,
             derivative_w_k,

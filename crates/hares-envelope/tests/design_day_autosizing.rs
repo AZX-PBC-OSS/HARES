@@ -150,9 +150,8 @@ fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
                 let skin_balance = |skin_c: f64| {
                     skin_c
                         - initial_skin_c
-                        - (hares_envelope::exterior_longwave_w(
-                            &surface, t_ext, t_ext, skin_c,
-                        ) + convection_w(skin_c))
+                        - (hares_envelope::exterior_longwave_w(&surface, t_ext, t_ext, skin_c)
+                            + convection_w(skin_c))
                             * rad_res_k_w
                 };
                 let mut lower = -100.0;
@@ -167,9 +166,8 @@ fn dc_gain_heating_autosize_converges_iterative_surface_without_solar() {
                 }
                 0.5 * (lower + upper)
             };
-            let exterior_w =
-                hares_envelope::exterior_longwave_w(&surface, t_ext, t_ext, skin_c)
-                    + convection_w(skin_c);
+            let exterior_w = hares_envelope::exterior_longwave_w(&surface, t_ext, t_ext, skin_c)
+                + convection_w(skin_c);
             g_zone_wall * (21.0 - wall_c) + 0.5 * exterior_w
         };
         let mut lower = -10.0;

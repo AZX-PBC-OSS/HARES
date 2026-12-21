@@ -253,7 +253,6 @@ struct ThermalResolveBackup {
     last_prepared_natural_vent_flow_m3_s: f64,
 }
 
-
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -1936,10 +1935,9 @@ impl ThermalSolver {
                     continue;
                 };
                 let site = match variant_idx {
-                    Some(idx) => format!(
-                        "zone {:?} (ventilation flow model variant {idx})",
-                        zone.id
-                    ),
+                    Some(idx) => {
+                        format!("zone {:?} (ventilation flow model variant {idx})", zone.id)
+                    }
                     None => format!("zone {:?}", zone.id),
                 };
                 validate_direct_coupling_site(coupling_model, state_idx, input_idx, || site)?;
@@ -11562,7 +11560,6 @@ mod tests {
         let singular_h = -1.0 / b_zone;
 
         for (bad_couplings, expected_in_error) in [
-
             (
                 vec![ColumnCoupling {
                     state_idx: n_states,

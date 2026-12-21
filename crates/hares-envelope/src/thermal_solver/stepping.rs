@@ -2699,8 +2699,7 @@ impl ThermalSolver {
         // effective input vector and includes the zone column's within-step
         // absorption, so both free-floating and conditioned steps close to
         // machine precision.
-        if let Some((zone_state_idx, c_zone, zone_input_idx)) =
-            self.indoor_zone_balance_indices
+        if let Some((zone_state_idx, c_zone, zone_input_idx)) = self.indoor_zone_balance_indices
             && !self.active_zone_exchange_row().row_w.is_empty()
             && zone_state_idx < self.x.len()
             && zone_state_idx < self.rhs_buf.len()
