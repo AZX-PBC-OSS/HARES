@@ -634,10 +634,10 @@ impl ThermalSolver {
     /// logs at warn level again.
     ///
     /// The step-scoped non-port environmental zone-column injection is also
-    /// cleared: schema v7 does not serialize it separately from `last_u`
+    /// cleared: schema v8 does not serialize it separately from `last_u`
     /// (which carries the previous step's HVAC delivery too), so it cannot be
-    /// reconstructed here. The prepare non-HVAC port share and the
-    /// late-arrival equipment share are restored from the snapshot, so a
+    /// reconstructed here. The prepare non-HVAC port input vector and the
+    /// full-column late-arrival delta are restored from the snapshot, so a
     /// checkpointed run resumes the ideal-capacity solve bit-identically.
     /// `Dwelling::step` always calls `prepare_inputs` (recomputing the
     /// environmental term from the step environment) before an ideal-capacity
