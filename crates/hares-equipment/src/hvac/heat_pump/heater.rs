@@ -661,6 +661,17 @@ impl Equipment for HeatPumpHeaterCore {
         self.step_er_allowed_by_lockout = false;
     }
 
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.hvac.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        Ok(self.hvac.remap_schedule_columns(remaps))
+    }
+
     fn checkpoint_version() -> u32 {
         HEATER_CHECKPOINT_VERSION
     }

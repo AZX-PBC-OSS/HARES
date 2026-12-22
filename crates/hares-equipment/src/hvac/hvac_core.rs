@@ -669,6 +669,19 @@ impl HvacEquipment {
         self.control_forced_off = false;
     }
 
+    /// Schedule column indices referenced by the thermostat's setpoint
+    /// sources. The live roster retains these named slots across a handoff.
+    #[must_use]
+    pub fn schedule_column_indices(&self) -> Vec<usize> {
+        self.thermostat_fsm.schedule_column_indices()
+    }
+
+    /// Rewrites the thermostat setpoint column references after restored
+    /// schedule data relocates to new indices.
+    pub fn remap_schedule_columns(&mut self, remaps: &[hares_types::ScheduleColumnRemap]) -> bool {
+        self.thermostat_fsm.remap_schedule_columns(remaps)
+    }
+
     /// The static declared fraction of its axis load this unit serves, read
     /// from config: the sequential-allocation planner's per-member share.
     pub fn hvac_load_fraction(&self) -> Option<f64> {

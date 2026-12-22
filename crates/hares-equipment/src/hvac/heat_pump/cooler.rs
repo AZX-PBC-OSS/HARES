@@ -285,6 +285,17 @@ impl Equipment for HpCooler {
         self.inner.core.reset_stochastic_state();
     }
 
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.inner.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        self.inner.remap_schedule_columns(remaps)
+    }
+
     fn prepare_control(&mut self, env: &EnvironmentState) {
         self.inner.prepare_control(env)
     }
@@ -712,6 +723,17 @@ impl Equipment for GshpCooler {
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
         self.inner.core.reset_stochastic_state();
+    }
+
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.inner.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        self.inner.remap_schedule_columns(remaps)
     }
 
     fn prepare_control(&mut self, env: &EnvironmentState) {
@@ -1306,6 +1328,17 @@ impl Equipment for WshpCooler {
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
         self.inner.core.reset_stochastic_state();
+    }
+
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.inner.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        self.inner.remap_schedule_columns(remaps)
     }
 
     fn prepare_control(&mut self, env: &EnvironmentState) {

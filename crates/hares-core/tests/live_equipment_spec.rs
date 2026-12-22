@@ -3111,6 +3111,158 @@ fn spec_backed_replacement_retains_specless_schedule_source_identity() {
     );
 }
 
+fn specless_hvac_config(
+    class: &str,
+    instance: &str,
+    column_indices: &[(&str, usize)],
+) -> hares_equipment::EquipmentConfig {
+    let EquipmentSpec {
+        typed_config,
+        typed_overrides,
+        ..
+    } = common::live_matrix_spec(class, instance);
+    let mut config = typed_config.expect("the HVAC sample carries a typed config");
+    let data = typed_data_mut(&mut config);
+    for (key, value) in typed_overrides {
+        data.insert(key, value);
+    }
+    data.insert("zone_id".to_string(), json!(1));
+    if matches!(class, "Gas Boiler" | "Electric Boiler") {
+        data.insert("loop_id".to_string(), json!(99));
+    }
+    if matches!(class, "WSHP Heater" | "WSHP Cooler") {
+        data.insert("fraction_heating_load_served".to_string(), json!(0.0));
+        data.insert("fraction_cooling_load_served".to_string(), json!(0.0));
+    }
+    let setpoint = data
+        .get_mut("setpoint")
+        .and_then(Value::as_object_mut)
+        .expect("the HVAC typed config carries a setpoint table");
+    for &(side, index) in column_indices {
+        let source = serde_json::to_value(hares_types::ScheduleSourceConfig::ColumnRef {
+            col_idx: index,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        })
+        .expect("the column source serializes");
+        setpoint.insert(format!("{side}_setpoint_source"), source);
+    }
+    config
+}
+
+#[test]
+fn specless_hvac_setpoint_source_rejects_a_column_from_another_schedule_layout() {
+    const CASES: &[(&str, &[&str])] = &[
+        ("Gas Furnace", &["heating"]),
+        ("Electric Furnace", &["heating"]),
+        ("Electric Baseboard", &["heating"]),
+        ("Gas Boiler", &["heating"]),
+        ("Electric Boiler", &["heating"]),
+        ("Air Conditioner", &["cooling"]),
+        ("Room AC", &["cooling"]),
+        ("ASHP Heater", &["heating"]),
+        ("MSHP Heater", &["heating"]),
+        ("GSHP Heater", &["heating"]),
+        ("WSHP Heater", &["heating"]),
+        ("ASHP Cooler", &["cooling"]),
+        ("MSHP Cooler", &["cooling"]),
+        ("GSHP Cooler", &["cooling"]),
+        ("WSHP Cooler", &["cooling"]),
+        ("Ideal HVAC", &["heating", "cooling"]),
+    ];
+    let hpxml = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+    let mut donor = Dwelling::from_config(base_config_with(&hpxml, Duration::hours(1), None))
+        .expect("donor builds");
+    let mut receiver = Dwelling::from_config(base_config_with(&hpxml, Duration::hours(1), None))
+        .expect("receiver builds");
+    let env = donor.latest_env().clone();
+
+    for &(class, sides) in CASES {
+        let instance = format!("Specless {class}");
+        let class_key = class.replace(' ', "_").to_lowercase();
+        let mut source_indices = Vec::with_capacity(sides.len());
+        for side in sides {
+            let schedule_len = donor.environment.schedule().len();
+            let column_name = format!("specless_{class_key}_{side}_setpoint");
+            let setpoint_c = if *side == "heating" { 21.0 } else { 24.0 };
+            let index = donor
+                .environment
+                .schedule_mut()
+                .append_derived_column_lazy(
+                    &column_name,
+                    hares_input::ScheduleColumn::constant(setpoint_c, schedule_len),
+                    hares_input::ColumnAggregation::Mean,
+                )
+                .unwrap_or_else(|err| panic!("{class}: append {side} setpoint source: {err}"));
+            source_indices.push((*side, index));
+        }
+        let config = specless_hvac_config(class, &instance, &source_indices);
+        let mut equipment = hares_equipment::EquipmentRegistry::new()
+            .create(class, config.clone())
+            .unwrap_or_else(|err| panic!("{class}: directly constructed unit is created: {err}"));
+        hares_equipment::Equipment::init(equipment.as_mut(), &config, &env)
+            .unwrap_or_else(|err| panic!("{class}: directly constructed unit initializes: {err}"));
+        donor
+            .add_equipment(equipment)
+            .unwrap_or_else(|err| panic!("{class}: specless unit joins the donor: {err}"));
+        let equipment = donor
+            .remove_equipment(&instance)
+            .unwrap_or_else(|err| panic!("{class}: specless unit leaves the donor: {err}"));
+        donor.add_equipment(equipment).unwrap_or_else(|err| {
+            panic!("{class}: same schedule layout accepts the returning unit: {err}")
+        });
+        let equipment = donor
+            .remove_equipment(&instance)
+            .unwrap_or_else(|err| panic!("{class}: returning unit leaves the donor: {err}"));
+
+        assert_eq!(
+            receiver.environment.schedule().len(),
+            donor.environment.schedule().len(),
+            "{class}: both dwellings append the same schedule slots"
+        );
+        for &(side, index) in &source_indices {
+            let schedule_len = receiver.environment.schedule().len();
+            let unrelated_name = format!("unrelated_{class_key}_{side}_column");
+            let unrelated_idx = receiver
+                .environment
+                .schedule_mut()
+                .append_derived_column_lazy(
+                    &unrelated_name,
+                    hares_input::ScheduleColumn::constant(0.125, schedule_len),
+                    hares_input::ColumnAggregation::Mean,
+                )
+                .unwrap_or_else(|err| {
+                    panic!("{class}: receiver appends its unrelated column: {err}")
+                });
+            assert_eq!(
+                unrelated_idx, index,
+                "{class}: {side} setpoint slot matches the donor index"
+            );
+        }
+        let before = receiver.environment.schedule().clone();
+
+        let err = receiver.add_equipment(equipment).err().unwrap_or_else(|| {
+            panic!("{class}: a specless HVAC setpoint source must retain its named identity")
+        });
+        assert!(
+            err.to_string()
+                .contains("cannot rejoin with its retained schedule sources"),
+            "{class}: the rejection names the retained-source mismatch: {err}"
+        );
+        assert_eq!(
+            receiver.environment.schedule(),
+            &before,
+            "{class}: a rejected handoff preserves the receiver schedule atomically"
+        );
+        assert!(
+            !receiver
+                .equipment()
+                .iter()
+                .any(|eq| eq.descriptor().name == instance),
+            "{class}: a rejected unit is not in the receiver roster"
+        );
+    }
+}
+
 #[test]
 fn specless_forced_air_replacement_repairs_shared_airflow() {
     let hpxml = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
