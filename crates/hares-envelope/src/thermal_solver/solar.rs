@@ -218,6 +218,80 @@ impl ThermalSolver {
         ))
     }
 
+    /// Pair form of [`Self::distribute_transmitted_solar`]: deposits the same
+    /// distributed solar pool onto `u_full` and `u_non_hvac` in one traversal
+    /// while returning the full vector's `(injected_w, glazing_out_w)`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the distribution inputs are all scalar or borrowed slices; bundling them into a struct would add a one-use type"
+    )]
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn distribute_transmitted_solar_pair(
+        &mut self,
+        u_full: &mut DVector<f64>,
+        u_non_hvac: &mut DVector<f64>,
+        zone_id: ZoneId,
+        is_winter: bool,
+        beam_w: f64,
+        diffuse_w: f64,
+        solar_altitude_deg: f64,
+        solar_azimuth_deg: f64,
+    ) -> Option<(f64, f64)> {
+        let zone_slot = *self.prepared_solar_zone_index.get(&zone_id)?;
+        Some(self.distribute_prepared_zone_pair(
+            u_full,
+            u_non_hvac,
+            zone_slot,
+            is_winter,
+            beam_w,
+            diffuse_w,
+            solar_altitude_deg,
+            solar_azimuth_deg,
+            self.solar_beam_stamp,
+        ))
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the pair distribution mirrors distribute_prepared_zone with the second deposit target"
+    )]
+    fn distribute_prepared_zone_pair(
+        &mut self,
+        u_full: &mut DVector<f64>,
+        u_non_hvac: &mut DVector<f64>,
+        zone_slot: usize,
+        is_winter: bool,
+        beam_w: f64,
+        diffuse_w: f64,
+        solar_altitude_deg: f64,
+        solar_azimuth_deg: f64,
+        stamp: u64,
+    ) -> (f64, f64) {
+        if beam_w > 0.0 {
+            self.prepared_solar_zones[zone_slot].stamp_beam_weights(
+                solar_altitude_deg,
+                solar_azimuth_deg,
+                stamp,
+            );
+        }
+        let zone = &self.prepared_solar_zones[zone_slot];
+        let split = zone.distribute(is_winter, beam_w, diffuse_w, &mut self.solar_absorbed_buf);
+        let (nodes_w, air_spillover) =
+            zone.deposit_pair(&self.solar_absorbed_buf, u_full, u_non_hvac);
+        let mut injected_w = nodes_w;
+        if let Some(air_idx) = zone.air_input_index {
+            let air_total = split.undistributed_w + air_spillover + split.window_air_w;
+            if air_idx < u_full.len() && air_total > 0.0 {
+                u_full[air_idx] += air_total;
+                if air_idx < u_non_hvac.len() {
+                    u_non_hvac[air_idx] += air_total;
+                }
+                injected_w += air_total;
+            }
+        }
+        (injected_w, split.window_out_w)
+    }
+
     /// Distributes a transmitted solar pool over one prepared zone's surfaces
     /// and windows, returning `(injected_w, glazing_out_w)`.
     ///
@@ -486,6 +560,32 @@ impl PreparedSolarZone {
                 {
                     let q_node = q * surface.radiation_frac;
                     u[idx] += q_node;
+                    nodes_w += q_node;
+                }
+                air_total += q * (1.0 - surface.radiation_frac);
+            }
+        }
+        (nodes_w, air_total)
+    }
+
+    fn deposit_pair(
+        &self,
+        absorbed: &[f64],
+        u_full: &mut DVector<f64>,
+        u_non_hvac: &mut DVector<f64>,
+    ) -> (f64, f64) {
+        let mut nodes_w = 0.0;
+        let mut air_total = 0.0;
+        for (surface, &q) in self.surfaces.iter().zip(absorbed.iter()) {
+            if q > 0.0 {
+                if let Some(idx) = surface.input_index
+                    && idx < u_full.len()
+                {
+                    let q_node = q * surface.radiation_frac;
+                    u_full[idx] += q_node;
+                    if idx < u_non_hvac.len() {
+                        u_non_hvac[idx] += q_node;
+                    }
                     nodes_w += q_node;
                 }
                 air_total += q * (1.0 - surface.radiation_frac);

@@ -532,7 +532,9 @@ impl WoodburyScratch {
     /// Invalidates the active factorization and clears its coupling metadata so
     /// callers cannot leave a half-cleared scratch.
     pub(crate) fn invalidate_factorization(&mut self) {
-        self.invalidate();
+        if self.factorization != CouplingFactorization::Unfactored || self.m != 0 {
+            self.invalidate();
+        }
     }
 
     fn solve_rhs_into_q(&mut self) -> Result<()> {
@@ -898,6 +900,7 @@ impl StateSpaceModel {
     /// products accumulate, `-0.0` only when every `u` is negative. Non-finite
     /// `x`/`u` fall back to the dense products, whose `0.0 * ±Inf` and
     /// `0.0 * NaN` terms the copy cannot reproduce.
+    #[inline]
     pub fn output_into(
         &self,
         x: &DVector<f64>,
@@ -1144,6 +1147,7 @@ impl StateSpaceModel {
 
     /// Uncoupled step for a zero state and the given input: `N·0 + B_eff·u`.
     /// Reuses the construction-time `N·0` and computes only `B_eff·u`.
+    #[inline]
     pub(crate) fn step_u_only_into(&self, u: &DVector<f64>, buf: &mut DVector<f64>) {
         buf.copy_from(&self.n_zero);
         buf.gemv(1.0, &self.b_eff, u, 1.0);
@@ -1152,6 +1156,7 @@ impl StateSpaceModel {
     /// Uncoupled step for the given state and a zero input, reusing an
     /// already-computed `n_x = N·x`: `n_x + B·0`. The zero-input product uses
     /// the same cached-or-dense mechanism as the coupled RHS helpers.
+    #[inline]
     pub(crate) fn step_from_nx_u_zero_into(&self, n_x: &DVector<f64>, buf: &mut DVector<f64>) {
         buf.copy_from(n_x);
         self.add_b_zero_into(buf);
@@ -1160,6 +1165,7 @@ impl StateSpaceModel {
     /// Uncoupled step for the given state and input, reusing an already
     /// computed `n_x = N·x`: `n_x + B_eff·u`. This is the uncoupled step's
     /// state advance; the balance decomposition then reuses the same `n_x`.
+    #[inline]
     pub(crate) fn step_from_nx_into(
         &self,
         n_x: &DVector<f64>,
@@ -1660,6 +1666,99 @@ impl StateSpaceModel {
             out[i] = value;
         }
         Ok(())
+    }
+
+    /// Capacitance-weighted full-system balance components for the active
+    /// Woodbury step: returns `(external_w, internal_w, affine_w)` in the
+    /// exact rounding order of the per-row response decomposition. Reads the
+    /// committed step input product and the forward-step `n_x`, solves the
+    /// affine/external/internal coupling right-hand sides through the active
+    /// factorization, and evaluates only the capacity-weighted nodes.
+    pub(crate) fn woodbury_balance_terms_w(
+        &self,
+        n_x: &DVector<f64>,
+        x_prev: &DVector<f64>,
+        balance_node_terms: &[(usize, f64)],
+        dt_s: f64,
+        scratch: &mut WoodburyScratch,
+    ) -> Result<(f64, f64, f64)> {
+        self.validate_coupling_scratch(scratch)?;
+        let m = scratch.m;
+
+        // Affine term h = step(0): q_h = M^-1 H T_drive, then
+        // h[i] = sum_k q_h[k] * B_d[i, col_k].
+        for k in 0..m {
+            let conductance = scratch.conductances[k];
+            let driving_temp = scratch.driving_temps[k];
+            scratch.rhs[k] = conductance * (driving_temp - 0.0);
+        }
+        scratch.solve_rhs_into_q()?;
+        let mut affine_w = 0.0;
+        for &(idx, c_j_k) in balance_node_terms {
+            let mut value = 0.0;
+            for k in 0..m {
+                value += scratch.q[k] * self.b_eff[(idx, scratch.input_cols[k])];
+            }
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_next",
+                    index: idx,
+                    value,
+                });
+            }
+            affine_w += c_j_k * value / dt_s;
+        }
+
+        // External term R(B_d u): dq = -M^-1 H (B_d u)[I], then
+        // g_u[i] = b_u[i] + sum_k dq[k] * B_d[i, col_k].
+        let mut external_w = 0.0;
+        for k in 0..m {
+            let state_idx = scratch.state_indices[k];
+            let conductance = scratch.conductances[k];
+            scratch.rhs[k] = -conductance * scratch.committed_b_u[state_idx];
+        }
+        scratch.solve_rhs_into_dq()?;
+        for &(idx, c_j_k) in balance_node_terms {
+            let mut value = scratch.committed_b_u[idx];
+            for k in 0..m {
+                value += scratch.dq[k] * self.b_eff[(idx, scratch.input_cols[k])];
+            }
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupled_response",
+                    index: idx,
+                    value,
+                });
+            }
+            external_w += c_j_k * value / dt_s;
+        }
+
+        // Internal term R(A_d x) - x: dq = -M^-1 H (A_d x)[I], then
+        // f[i] = n_x[i] - x_prev[i] + sum_k dq[k] * B_d[i, col_k].
+        for k in 0..m {
+            let state_idx = scratch.state_indices[k];
+            let conductance = scratch.conductances[k];
+            scratch.rhs[k] = -conductance * n_x[state_idx];
+        }
+        scratch.solve_rhs_into_dq()?;
+        let mut internal_w = 0.0;
+        for &(idx, c_j_k) in balance_node_terms {
+            let mut value = n_x[idx];
+            for k in 0..m {
+                value += scratch.dq[k] * self.b_eff[(idx, scratch.input_cols[k])];
+            }
+            value -= x_prev[idx];
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupled_response",
+                    index: idx,
+                    value,
+                });
+            }
+            internal_w += c_j_k * value / dt_s;
+        }
+
+        Ok((external_w, internal_w, affine_w))
     }
 
     /// Effective gain of `output_index` per unit of `input_index` under the
@@ -2201,7 +2300,50 @@ pub fn coalesce_column_couplings(
     out: &mut Vec<ColumnCoupling>,
 ) -> Result<()> {
     out.clear();
+    if let [coupling] = raw {
+        if coupling.state_idx >= state_dim {
+            return Err(StateSpaceError::CouplingStateIndexOutOfBounds {
+                index: 0,
+                state_idx: coupling.state_idx,
+                state_dim,
+            });
+        }
+        if coupling.input_col >= input_dim {
+            return Err(StateSpaceError::CouplingInputIndexOutOfBounds {
+                index: 0,
+                input_col: coupling.input_col,
+                input_dim,
+            });
+        }
+        if !coupling.conductance_w_k.is_finite() {
+            return Err(StateSpaceError::NonFiniteCoupling {
+                index: 0,
+                field: "conductance_w_k",
+                value: coupling.conductance_w_k,
+            });
+        }
+        if !coupling.driving_temp_c.is_finite() {
+            return Err(StateSpaceError::NonFiniteCoupling {
+                index: 0,
+                field: "driving_temp_c",
+                value: coupling.driving_temp_c,
+            });
+        }
+        if coupling.conductance_w_k != 0.0
+            || (0.0 + coupling.conductance_w_k * coupling.driving_temp_c) != 0.0
+        {
+            if out.capacity() == 0 {
+                return Err(StateSpaceError::CouplingCapacityExceeded {
+                    required: 1,
+                    capacity: 0,
+                });
+            }
+            out.push(*coupling);
+        }
+        return Ok(());
+    }
     validate_column_couplings(raw, state_dim, input_dim)?;
+    let mut merged = false;
     for coupling in raw.iter().copied() {
         let existing = out
             .iter()
@@ -2209,6 +2351,7 @@ pub fn coalesce_column_couplings(
         match existing {
             Some(index) => {
                 out[index].conductance_w_k += coupling.conductance_w_k;
+                merged = true;
             }
             None => {
                 if out.len() >= out.capacity() {
@@ -2222,21 +2365,38 @@ pub fn coalesce_column_couplings(
         }
     }
 
-    let mut write = 0;
-    for read in 0..out.len() {
-        let group = out[read];
-        let mut net_product = 0.0;
-        for coupling in raw {
-            if same_coupling_group(coupling, &group) {
-                net_product += coupling.conductance_w_k * coupling.driving_temp_c;
+    if merged {
+        let mut write = 0;
+        for read in 0..out.len() {
+            let group = out[read];
+            let mut net_product = 0.0;
+            for coupling in raw {
+                if same_coupling_group(coupling, &group) {
+                    net_product += coupling.conductance_w_k * coupling.driving_temp_c;
+                }
+            }
+            if group.conductance_w_k != 0.0 || net_product != 0.0 {
+                out[write] = group;
+                write += 1;
             }
         }
-        if group.conductance_w_k != 0.0 || net_product != 0.0 {
-            out[write] = group;
-            write += 1;
+        out.truncate(write);
+    } else {
+        // Every group is a single raw record: its summed `h * T_drive` is
+        // already represented by the signed product, so no secondary scan is
+        // needed; still drop exact zero-conductance/zero-product records.
+        let mut write = 0;
+        for read in 0..out.len() {
+            let group = out[read];
+            if group.conductance_w_k != 0.0
+                || (0.0 + group.conductance_w_k * group.driving_temp_c) != 0.0
+            {
+                out[write] = group;
+                write += 1;
+            }
         }
+        out.truncate(write);
     }
-    out.truncate(write);
     Ok(())
 }
 

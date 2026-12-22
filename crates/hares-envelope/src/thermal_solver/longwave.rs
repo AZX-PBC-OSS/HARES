@@ -1359,6 +1359,17 @@ impl ThermalSolver {
         self.opaque_exterior_solar_w = 0.0;
         self.lwr_coupling_buf.clear();
         self.skin_damping_buf.clear();
+        if self.config.exterior_surfaces.is_empty() {
+            #[cfg(feature = "observe")]
+            {
+                self.skin_solver_iterations = 0;
+                self.skin_solver_memo_hits = 0;
+                self.skin_solver_full_bracket_fallbacks = 0;
+                self.max_skin_bracket_k = 0.0;
+                self.max_skin_residual_k = 0.0;
+            }
+            return Ok(());
+        }
         let wind_valid = wind_speed_m_s.is_finite() && wind_dir_deg.is_finite();
         let wind_speed_bits = wind_speed_m_s.to_bits();
         let wind_dir_bits = wind_dir_deg.to_bits();

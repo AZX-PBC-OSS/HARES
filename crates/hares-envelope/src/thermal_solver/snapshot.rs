@@ -265,7 +265,11 @@ impl ThermalSolver {
             ideal_capacity_failure_counts: sorted_zone_pairs(&self.ideal_capacity_failure_counts),
             last_good_capacity_w: sorted_zone_pairs(&self.last_good_capacity_w),
             non_hvac_zone_input_w: sorted_zone_pairs(&self.non_hvac_zone_input_w),
-            non_port_zone_input_w: sorted_zone_pairs(&self.non_port_zone_input_w),
+            non_port_zone_input_w: {
+                let mut pairs = self.non_port_zone_input_w.clone();
+                pairs.sort_unstable_by_key(|&(zone, _)| zone);
+                pairs
+            },
             non_hvac_port_input_w: self.non_hvac_port_input_w.iter().copied().collect(),
             late_non_hvac_port_input_delta: self
                 .late_non_hvac_port_input_delta
@@ -741,6 +745,8 @@ impl ThermalSolver {
         // restored coupling there; `last_coupling` alone is not enough.
         self.coupling_buf.clone_from(&snap.last_coupling);
         self.raw_coupling_buf.clear();
+        self.coupling_is_inert = false;
+        self.coupling_inputs_reusable = false;
         match &snap.last_diag_coupling {
             Some(diag) => {
                 self.diag_coupling_buf.clone_from(diag);
@@ -785,7 +791,7 @@ impl ThermalSolver {
             .extend(snap.non_hvac_zone_input_w.iter().copied());
         self.non_port_zone_input_w.clear();
         self.non_port_zone_input_w
-            .extend(snap.non_port_zone_input_w.iter().copied());
+            .extend_from_slice(&snap.non_port_zone_input_w);
         self.non_port_zone_input_buf.clear();
         self.non_hvac_port_input_w
             .copy_from_slice(&snap.non_hvac_port_input_w);

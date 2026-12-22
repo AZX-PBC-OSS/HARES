@@ -234,10 +234,8 @@ type ZoneLatentLoads = Vec<(ZoneId, f64)>;
 /// construction so capture allocates nothing.
 #[derive(Debug, Clone)]
 struct ThermalResolveBackup {
-    x: DVector<f64>,
     last_u: DVector<f64>,
     floor_buoyancy_pre_u: DVector<f64>,
-    exterior_surface_temps: Vec<f64>,
     interior_surface_temps: Vec<Vec<f64>>,
     interior_surface_prev_temps: Vec<Vec<f64>>,
     last_coupling: Vec<ColumnCoupling>,
@@ -246,9 +244,7 @@ struct ThermalResolveBackup {
     active_flow_model: Option<usize>,
     input_phase: ThermalInputPhase,
     non_hvac_port_input_w: DVector<f64>,
-    late_non_hvac_port_input_delta: DVector<f64>,
-    non_hvac_zone_input_w: HashMap<ZoneId, f64>,
-    non_port_zone_input_w: HashMap<ZoneId, f64>,
+    non_port_zone_input_w: Vec<(ZoneId, f64)>,
     ideal_capacity_degraded_zones: HashSet<ZoneId>,
     last_prepared_natural_vent_flow_m3_s: f64,
 }
@@ -350,6 +346,14 @@ pub struct ThermalSolver {
     /// Model variant the Woodbury scratch was factored against; `None` when
     /// the scratch carries no valid factorization.
     woodbury_factorized_model: Option<ActiveModelToken>,
+    /// Whether every active column coupling's input column has zero injection
+    /// in the active model, so the full-column correction is exactly zero and
+    /// the uncoupled operator applies.
+    coupling_is_inert: bool,
+    /// Whether the most recent input build reused both the environment half
+    /// and the airflow solve, so its coupling source buffers match the previous
+    /// build and the integrate phase may reuse the prepared coupling records.
+    coupling_inputs_reusable: bool,
     /// Preallocated pre-resolve committed state used to make
     /// [`Self::resolve_internal`] transactional across its prepare and
     /// integrate phases.
@@ -662,6 +666,9 @@ pub struct ThermalSolver {
     /// `recompute_airflow_diagnostics`, and port injection (avoids per-step
     /// HashMap lookups across zones).
     zone_coupling_indices: Vec<(ZoneId, usize, usize)>,
+    /// Pre-resolved `(zone, sensible input column)` pairs sorted by zone,
+    /// used to stage the non-port environmental injection without hashing.
+    zone_sensible_columns: Vec<(ZoneId, usize)>,
     /// Pre-resolved `(zone, input_idx, output_idx)` pairs for
     /// `solve_ideal_capacity_for_target` (avoids per-call HashMap lookups).
     zone_solve_indices: Vec<(ZoneId, usize, usize)>,
@@ -767,12 +774,12 @@ pub struct ThermalSolver {
     /// longwave), staged by the current step's [`Self::build_input_vector`].
     /// Committed into `non_port_zone_input_w` only after every fallible step
     /// of the build succeeds.
-    non_port_zone_input_buf: HashMap<ZoneId, f64>,
+    non_port_zone_input_buf: Vec<(ZoneId, f64)>,
     /// Per-zone non-port environmental injection onto the zone sensible input
     /// column [W] from the most recent committed input build. Zero lag:
     /// `solve_ideal_capacity_for_target` nets this step's solar and interior
     /// longwave alongside the current build's non-HVAC port share.
-    non_port_zone_input_w: HashMap<ZoneId, f64>,
+    non_port_zone_input_w: Vec<(ZoneId, f64)>,
     /// Non-HVAC port-only input vector staged by
     /// [`Self::build_input_vector`]: convective, radiant, and shortwave port
     /// contributions across every input column, less the HVAC categories.
@@ -2273,6 +2280,12 @@ impl ThermalSolver {
             .collect();
         zone_solve_indices.sort_by_key(|(zone, _, _)| *zone);
         let n_zones_for_latent = zone_temps_buf.len();
+        let mut zone_sensible_columns: Vec<(ZoneId, usize)> = wiring
+            .zone_sensible_input_indices
+            .iter()
+            .map(|(&zone, &col)| (zone, col))
+            .collect();
+        zone_sensible_columns.sort_by_key(|(zone, _)| *zone);
 
         // Used unconditionally by `lwr_coupling_buf` below (and additionally by
         // cfg-gated diagnostic buffers), so this binding must not be cfg-gated.
@@ -2414,10 +2427,8 @@ impl ThermalSolver {
         );
 
         let resolve_backup = ThermalResolveBackup {
-            x: DVector::zeros(n_states),
             last_u: DVector::zeros(n_inputs),
             floor_buoyancy_pre_u: DVector::zeros(n_inputs),
-            exterior_surface_temps: vec![0.0; n_ext_surfaces],
             interior_surface_temps: interior_surface_temps
                 .iter()
                 .map(|zone| vec![0.0; zone.len()])
@@ -2432,9 +2443,7 @@ impl ThermalSolver {
             active_flow_model: None,
             input_phase: ThermalInputPhase::Unprepared,
             non_hvac_port_input_w: DVector::zeros(n_inputs),
-            late_non_hvac_port_input_delta: DVector::zeros(n_inputs),
-            non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
-            non_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            non_port_zone_input_w: Vec::with_capacity(n_zones_for_latent),
             ideal_capacity_degraded_zones: HashSet::with_capacity(n_zones_for_latent),
             last_prepared_natural_vent_flow_m3_s: 0.0,
         };
@@ -2471,6 +2480,8 @@ impl ThermalSolver {
             legacy_coupling_buf,
             woodbury_scratch,
             woodbury_factorized_model: None,
+            coupling_is_inert: false,
+            coupling_inputs_reusable: false,
             resolve_backup,
             active_flow_model: None,
             last_coupling,
@@ -2614,13 +2625,14 @@ impl ThermalSolver {
             zone_energy_residuals_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
             zone_energy_balance_specs,
             zone_coupling_indices,
+            zone_sensible_columns,
             zone_solve_indices,
             balance_node_terms,
             ideal_capacity_failure_counts: HashMap::with_capacity(n_zones_for_latent),
             last_good_capacity_w: HashMap::with_capacity(n_zones_for_latent),
             non_hvac_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
-            non_port_zone_input_buf: HashMap::with_capacity(n_zones_for_latent),
-            non_port_zone_input_w: HashMap::with_capacity(n_zones_for_latent),
+            non_port_zone_input_buf: Vec::with_capacity(n_zones_for_latent),
+            non_port_zone_input_w: Vec::with_capacity(n_zones_for_latent),
             non_hvac_port_input_buf: DVector::zeros(n_inputs),
             non_hvac_port_input_w: DVector::zeros(n_inputs),
             late_non_hvac_port_input_delta: DVector::zeros(n_inputs),
@@ -3080,27 +3092,26 @@ impl ThermalSolver {
         // interior ScriptF longwave). The ideal-capacity solve nets this
         // zero-lag term so the HVAC share it returns lands the zone on target.
         self.non_port_zone_input_buf.clear();
-        for (&zone, &col) in &self.wiring.zone_sensible_input_indices {
+        for &(zone, col) in &self.zone_sensible_columns {
             if col < u.len() {
-                self.non_port_zone_input_buf.insert(zone, u[col]);
+                self.non_port_zone_input_buf.push((zone, u[col]));
             }
         }
 
-        self.apply_port_convective_inputs(&mut u, ports);
-        self.apply_port_radiant_inputs(&mut u, ports);
-        let shortwave_is_winter = resnet_is_winter(env.current_time.month());
-        self.apply_port_shortwave_inputs(&mut u, ports, shortwave_is_winter);
-
-        // Capture the current build's non-HVAC port-only input vector across
-        // every column (convective, radiant, and shortwave, less HVAC
-        // categories). The ideal-capacity solve nets the prepared vector plus
-        // the previous integrate's late delta, so a current-step ramp and late
-        // equipment gains reach the target without borrowing environment
-        // columns or HVAC deliveries.
-        let mut non_hvac_port_input = std::mem::take(&mut self.non_hvac_port_input_buf);
-        non_hvac_port_input.fill(0.0);
-        self.apply_non_hvac_port_inputs(&mut non_hvac_port_input, ports, shortwave_is_winter);
-        self.non_hvac_port_input_buf = non_hvac_port_input;
+        if ports.thermal.is_empty() {
+            self.non_hvac_port_input_buf.fill(0.0);
+        } else {
+            let mut non_hvac_port_input = std::mem::take(&mut self.non_hvac_port_input_buf);
+            non_hvac_port_input.fill(0.0);
+            let shortwave_is_winter = resnet_is_winter(env.current_time.month());
+            self.apply_port_inputs_and_non_hvac(
+                &mut u,
+                &mut non_hvac_port_input,
+                ports,
+                shortwave_is_winter,
+            );
+            self.non_hvac_port_input_buf = non_hvac_port_input;
+        }
 
         let indoor_zone = self.config.indoor_zone_id;
         let indoor_heat = ports
@@ -3156,7 +3167,9 @@ impl ThermalSolver {
         // The airflow solve, or its cached result when every runtime-mutable
         // input is bitwise unchanged. `rho` is the validated air density the solve
         // already computed, so the diagnostic below never recomputes it.
-        let rho = self.apply_airflow(env, hvac_active, close_windows, &mut latent_by_zone)?;
+        let (rho, airflow_reused) =
+            self.apply_airflow(env, hvac_active, close_windows, &mut latent_by_zone)?;
+        self.coupling_inputs_reusable = reuse && airflow_reused;
         if capture_env {
             // The prepare build's natural-ventilation flow, read by the
             // dwelling pipeline after its open-window prepare to decide
@@ -3587,7 +3600,7 @@ impl ThermalSolver {
         hvac_active: bool,
         close_windows: bool,
         latent_by_zone: &mut ZoneLatentLoads,
-    ) -> std::result::Result<f64, HaresError> {
+    ) -> std::result::Result<(f64, bool), HaresError> {
         let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
         let nv_override = self.natural_ventilation_open_fraction_override;
         let nv_schedule_fraction = natural_ventilation_control::selected_nv_schedule_fraction(
@@ -3611,7 +3624,7 @@ impl ThermalSolver {
                 .extend_from_slice(self.airflow_cache.couplings());
             latent_by_zone.clear();
             latent_by_zone.extend(self.airflow_cache.latent_by_zone().iter().copied());
-            return Ok(self.airflow_cache.rho());
+            return Ok((self.airflow_cache.rho(), true));
         }
         let rho = apply_infiltration_and_ventilation(
             &self.config,
@@ -3641,7 +3654,7 @@ impl ThermalSolver {
                 latent_by_zone,
             );
         }
-        Ok(rho)
+        Ok((rho, false))
     }
 
     pub fn prepare_inputs(
@@ -3798,6 +3811,7 @@ impl DomainSolver for ThermalSolver {
         THERMAL
     }
 
+    #[inline(always)]
     fn resolve(
         &mut self,
         ports: &PortSlots,
@@ -14860,7 +14874,6 @@ mod tests {
             solver.prepared_exterior_surfaces.truncate(1);
             solver.exterior_surface_temps.truncate(1);
             solver.ext_temps_save_buf.truncate(1);
-            solver.resolve_backup.exterior_surface_temps.truncate(1);
             let info = &mut solver.config.exterior_surfaces[0];
             info.rad_frac = 0.0;
             info.rad_res_k_w = 0.0;
