@@ -392,6 +392,17 @@ macro_rules! delegate_equipment_body {
             self.$inner.stored_energy_j()
         }
 
+        fn capture_continuity_state(&self) -> Option<$crate::EquipmentContinuityState> {
+            self.$inner.capture_continuity_state()
+        }
+
+        fn apply_continuity_state(
+            &mut self,
+            state: &$crate::EquipmentContinuityState,
+        ) -> $crate::Result<()> {
+            self.$inner.apply_continuity_state(state)
+        }
+
         fn drain_command_signals(&mut self) -> Vec<(String, hares_types::ControlSignal)> {
             self.$inner.drain_command_signals()
         }

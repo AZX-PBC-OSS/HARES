@@ -1384,6 +1384,37 @@ impl Equipment for ResistanceWH {
         Some(self.tank.stored_energy_j())
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture_storage_continuity(
+            &self.tank,
+            self.draw_l_per_min_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        let name = self.descriptor.name.clone();
+        let mean_tank_temp_c = super::continuity::apply_storage_continuity(
+            &name,
+            &mut self.tank,
+            self.max_tank_temp_c,
+            state,
+            super::continuity::StorageScheduleSources {
+                draw: &mut self.draw_l_per_min_source,
+                mains: &mut self.mains_temp_c_source,
+                appliance: &mut self.appliance_draw_source,
+            },
+            &mut self.warnings,
+        )?;
+        self.telemetry.insert(tk::TANK_AVG_TEMP_C, mean_tank_temp_c);
+        self.tank.update_node_telemetry(&mut self.telemetry);
+        Ok(())
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &ResistanceWhState {

@@ -12,7 +12,7 @@ use hares_core::{
 use hares_equipment::{
     BatteryConfig, BatteryLutType, DerUpdate, EV_AC_MAX_CHARGING_POWER_W,
     EV_L1_DEFAULT_CHARGING_POWER_W, EquipmentConfig, EquipmentRegistry, EvConfig,
-    ProtocolBridgeConfig, PvConfig, PvMountLocation, config::ConfigValue,
+    ProtocolBridgeConfig, PvConfig, PvMountLocation, StateTransferPolicy, config::ConfigValue,
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
 use hares_types::{
@@ -2318,10 +2318,17 @@ impl PyDwelling {
     /// Replace equipment by name with a new typed equipment config object.
     ///
     /// Every typed HVAC, water heater, and appliance config object lowers
-    /// through the same spec-backed pipeline as `add_equipment`, replacing
-    /// the evicted unit with fresh runtime state; `Battery`, `PV`, `EV`,
-    /// `ProtocolBridge`, and `CustomEquipment` use their own construction and
-    /// host-equipment paths.
+    /// through the same spec-backed pipeline as `add_equipment`; `Battery`,
+    /// `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment` use their own
+    /// construction and host-equipment paths.
+    ///
+    /// By default (`transfer_state=False`) the replacement starts fresh from
+    /// its configured initial state. With `transfer_state=True`, supported
+    /// equipment transfers its validated first-law state (for storage water
+    /// heaters, the volume-weighted mean tank temperature and draw-schedule
+    /// position) before the roster commits; an unsupported donor or
+    /// replacement, a cross-domain pair, or an invalid state raises and leaves
+    /// the dwelling unchanged.
     ///
     /// Actors bound to the replaced name stay and drive the replacement
     /// when it keeps that name and accepts their signals; they are removed
@@ -2333,11 +2340,18 @@ impl PyDwelling {
     /// replacement's own driver or battery manager is attached unless an
     /// actor already holds its name. A rejected replacement leaves the
     /// dwelling unchanged.
+    #[pyo3(signature = (name, equipment, *, transfer_state = false))]
     pub fn replace_equipment(
         &mut self,
         name: String,
         equipment: &Bound<'_, PyAny>,
+        transfer_state: bool,
     ) -> PyResult<()> {
+        let policy = if transfer_state {
+            StateTransferPolicy::Preserve
+        } else {
+            StateTransferPolicy::Fresh
+        };
         if equipment.is_instance_of::<crate::py_custom_equipment::PyCustomEquipment>() {
             let adapter = crate::py_custom_equipment::adapter_from_equipment(
                 equipment.py(),
@@ -2347,7 +2361,7 @@ impl PyDwelling {
             let mut dwelling = self.acquire()?;
             return self.map_nonterminal(|| {
                 dwelling
-                    .replace_uninitialized_equipment(&name, adapter)
+                    .replace_uninitialized_equipment_with_options(&name, adapter, policy)
                     .map(|_| ())
             });
         }
@@ -2358,14 +2372,14 @@ impl PyDwelling {
         if let Some(spec) = spec {
             let mut dwelling = self.acquire()?;
             dwelling
-                .replace_equipment_spec(&name, spec)
+                .replace_equipment_spec_with_options(&name, spec, policy)
                 .map_err(to_py_err)?;
             return Ok(());
         }
         let mut dwelling = self.acquire()?;
         let prepared = self.prepare_equipment(equipment, &dwelling)?;
         dwelling
-            .replace_equipment(&name, prepared)
+            .replace_equipment_with_options(&name, prepared, policy)
             .map_err(to_py_err)?;
         Ok(())
     }

@@ -2,6 +2,7 @@
 
 use std::time::Duration;
 
+mod continuity;
 pub mod gas;
 pub mod heat_pump_wh;
 pub(crate) mod hpwh_compressor;

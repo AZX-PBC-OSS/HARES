@@ -540,8 +540,13 @@ Every typed equipment config class can enter a roster from Python:
   replaces.
 - `Dwelling.add_equipment(equipment)` adds a unit to the live roster, before the
   first step and mid-run.
-- `Dwelling.replace_equipment(name, equipment)` replaces the named live unit
-  with a fresh unit carrying the supplied configuration.
+- `Dwelling.replace_equipment(name, equipment, *, transfer_state=False)`
+  replaces the named live unit, initializing it fresh from the supplied
+  configuration by default. Passing `transfer_state=True` preserves supported
+  first-law continuity from the evicted unit before the roster commits: a
+  storage water heater replacement carries the volume-weighted mean tank
+  temperature and draw-schedule positions, while an unsupported, cross-domain,
+  or invalid state raises and leaves the dwelling unchanged.
 
 The accepted classes are the union `hares.BlueprintEquipmentInput` for
 blueprints and the wider `hares.EquipmentInput` for live mutations: all typed
@@ -1075,7 +1080,8 @@ A custom equipment joins a dwelling one of two ways.
   non-callable is refused eagerly with `TypeError`.
 - `Dwelling.add_custom_equipment(equipment)` registers a built instance
   directly, `Dwelling.add_equipment(equipment)` passes it through the live
-  `EquipmentInput` dispatch, and `Dwelling.replace_equipment(name, equipment)`
+  `EquipmentInput` dispatch, and
+  `Dwelling.replace_equipment(name, equipment, *, transfer_state=False)`
   replaces an existing unit (including a custom one) by name. Every direct
   registration entrance assigns the final equipment id, injects the resolved
   electrical service and runs `init` before the roster commits, so a rejected

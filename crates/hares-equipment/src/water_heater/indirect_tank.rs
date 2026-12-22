@@ -19,8 +19,8 @@ use hares_types::{
     CoreState, DRLevel, EndUse, EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage,
     FluidNodeId, FluidType, FuelType, HaresError, HeatTransferDirection, LoopId, OperatingMode,
     PortContribution, PortDeclaration, PortSlots, ScheduleSource, ScheduleSourceState, Telemetry,
-    TelemetryField, TelemetrySlotCache, ThermalCategory, UsageGroup, demand_response_command,
-    telemetry_keys as tk, validate_usage_multiplier,
+    TelemetryField, TelemetrySlotCache, ThermalCategory, UsageGroup, Warning,
+    demand_response_command, telemetry_keys as tk, validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
 
@@ -123,6 +123,9 @@ pub struct IndirectTank {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    /// Runtime warnings raised by continuity application, drained by the
+    /// dwelling at replacement commit. Never checkpointed.
+    warnings: Vec<Warning>,
     telemetry_caches: IndirectTankTelemetryCaches,
 }
 
@@ -221,6 +224,7 @@ impl IndirectTank {
             runtime_usage_multiplier: 1.0,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            warnings: Vec::new(),
             telemetry_caches: IndirectTankTelemetryCaches::default(),
         }
     }
@@ -257,6 +261,7 @@ impl IndirectTank {
         config: &EquipmentConfig,
         env: &EnvironmentState,
     ) -> crate::Result<()> {
+        self.warnings.clear();
         let c = config.require_typed::<IndirectTankConfig>("Indirect Tank")?;
         c.validate()?;
 
@@ -800,6 +805,41 @@ impl Equipment for IndirectTank {
 
     fn stored_energy_j(&self) -> Option<f64> {
         Some(self.tank.stored_energy_j())
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture_storage_continuity(
+            &self.tank,
+            self.draw_l_per_min_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        let name = self.descriptor.name.clone();
+        let mean_tank_temp_c = super::continuity::apply_storage_continuity(
+            &name,
+            &mut self.tank,
+            self.max_tank_temp_c,
+            state,
+            super::continuity::StorageScheduleSources {
+                draw: &mut self.draw_l_per_min_source,
+                mains: &mut self.mains_temp_c_source,
+                appliance: &mut self.appliance_draw_source,
+            },
+            &mut self.warnings,
+        )?;
+        self.telemetry.insert(tk::TANK_AVG_TEMP_C, mean_tank_temp_c);
+        self.tank.update_node_telemetry(&mut self.telemetry);
+        Ok(())
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {

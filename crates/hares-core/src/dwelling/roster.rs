@@ -17,6 +17,7 @@ use arrow::datatypes::Schema;
 use chrono_tz::Tz;
 use hares_control::DispatchTarget;
 use hares_equipment::Equipment;
+use hares_equipment::StateTransferPolicy;
 use hares_input::{EquipmentSpec, Selection};
 use hares_output::{
     Catalogue, CatalogueInput, MetricsCalculator, RowPlan, StreamingRecorder, build_catalogue,
@@ -386,7 +387,7 @@ pub(super) struct RosterPlan {
 /// actors, so built-in actors stay ahead of user actors in registration
 /// order; caller-supplied actors are appended as user actors.
 pub(super) struct ActorRosterChange {
-    keep: Vec<bool>,
+    pub(super) keep: Vec<bool>,
     /// The warning for each live actor the change evicts because it leaves
     /// one of the actor's targets with no equipment to act on.
     orphaned: Vec<String>,
@@ -1776,7 +1777,29 @@ impl Dwelling {
         name: &str,
         new_equipment: Box<dyn Equipment>,
     ) -> Result<Box<dyn Equipment>> {
-        self.replace_equipment_impl(name, new_equipment, false)
+        self.replace_equipment_impl(name, new_equipment, false, StateTransferPolicy::Fresh)
+    }
+
+    /// Replaces equipment by name with the given state-transfer policy.
+    ///
+    /// [`StateTransferPolicy::Fresh`] is exactly [`Self::replace_equipment`].
+    /// [`StateTransferPolicy::Preserve`] captures the evicted unit's typed
+    /// continuity state and applies it to the initialized replacement during
+    /// preparation, before roster, schedule, actor, or identity mutations
+    /// commit; an unsupported donor or replacement, or a rejected state,
+    /// fails closed and leaves the dwelling exactly as before the call.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::replace_equipment`], plus the continuity rejection under
+    /// `Preserve`.
+    pub fn replace_equipment_with_options(
+        &mut self,
+        name: &str,
+        new_equipment: Box<dyn Equipment>,
+        policy: StateTransferPolicy,
+    ) -> Result<Box<dyn Equipment>> {
+        self.replace_equipment_impl(name, new_equipment, false, policy)
     }
 
     /// Replaces the equipment named `name` with an uninitialized host
@@ -1797,7 +1820,25 @@ impl Dwelling {
         name: &str,
         new_equipment: Box<dyn Equipment>,
     ) -> Result<Box<dyn Equipment>> {
-        self.replace_equipment_impl(name, new_equipment, true)
+        self.replace_equipment_impl(name, new_equipment, true, StateTransferPolicy::Fresh)
+    }
+
+    /// The state-transfer-policy counterpart of
+    /// [`Self::replace_uninitialized_equipment`], used by the host-equipment
+    /// entrances (Python `CustomEquipment`) so `Preserve` on an unsupported
+    /// host class fails closed like every other unsupported target.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::replace_uninitialized_equipment`] and
+    /// [`Self::replace_equipment_with_options`].
+    pub fn replace_uninitialized_equipment_with_options(
+        &mut self,
+        name: &str,
+        new_equipment: Box<dyn Equipment>,
+        policy: StateTransferPolicy,
+    ) -> Result<Box<dyn Equipment>> {
+        self.replace_equipment_impl(name, new_equipment, true, policy)
     }
 
     /// The shared body of [`Self::replace_equipment`] and
@@ -1810,6 +1851,7 @@ impl Dwelling {
         name: &str,
         mut new_equipment: Box<dyn Equipment>,
         initialize: bool,
+        policy: StateTransferPolicy,
     ) -> Result<Box<dyn Equipment>> {
         if self.recording_started()
             && (initialize || new_equipment.publishes_declared_telemetry_columns())
@@ -1831,6 +1873,11 @@ impl Dwelling {
                 if initialize {
                     self.initialize_host_equipment(new_equipment.as_mut(), Some(name))?;
                 }
+                super::state_transfer::transfer_continuity_state(
+                    self.equipment[pos].as_ref(),
+                    new_equipment.as_mut(),
+                    policy,
+                )?;
                 Ok((pos, next_equipment_id))
             })
             .and_then(|(pos, next_equipment_id)| {
@@ -1845,11 +1892,17 @@ impl Dwelling {
                             .iter()
                             .any(|t| matches!(&t.target, DispatchTarget::ByName(n) if **n == *name))
                 });
+                let rebuilt = super::state_transfer::rebuilt_actor_predecessors(
+                    &self.actors,
+                    &change.keep,
+                    &self.auto_registered_actor_names,
+                    policy,
+                );
                 self.seed_built_in_actors(
                     &mut change,
                     std::slice::from_ref(&new_equipment),
                     self.tariff_evaluator.as_ref(),
-                    &[],
+                    &rebuilt,
                 )?;
                 let plan =
                     self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;

@@ -3146,3 +3146,133 @@ def test_live_added_heat_pump_preserves_configured_telemetry():
     assert_configured("after init")
     dw.step()
     assert_configured("after step")
+
+
+def test_replace_water_heater_preserve_transfers_state_and_fresh_stays_cold():
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "Electric Resistance Water Heater"
+    dw.replace_equipment(
+        target,
+        hares.ElectricResistanceWH(
+            target,
+            autosize=True,
+            uniform_energy_factor=0.95,
+            setpoint_c=65.0,
+            zone_id=1,
+            avg_water_draw_l_per_day=150.0,
+        ),
+    )
+    donor = next(eq for eq in dw.equipment() if eq.name == target)
+    donor_temp = donor.telemetry()["tank_node_0_c"]
+    assert math.isclose(donor_temp, 65.0, abs_tol=1e-9)
+
+    dw.replace_equipment(
+        target,
+        hares.GasWaterHeater(
+            target,
+            autosize=True,
+            uniform_energy_factor=0.65,
+            setpoint_c=45.0,
+            zone_id=1,
+            avg_water_draw_l_per_day=150.0,
+        ),
+        transfer_state=True,
+    )
+    preserved = next(eq for eq in dw.equipment() if eq.name == target)
+    assert math.isclose(
+        preserved.telemetry()["tank_node_0_c"], donor_temp, abs_tol=1e-12
+    )
+    assert math.isclose(
+        preserved.telemetry()["tank_avg_temp_c"], donor_temp, abs_tol=1e-12
+    )
+
+    dw.replace_equipment(
+        target,
+        hares.GasWaterHeater(
+            target,
+            autosize=True,
+            uniform_energy_factor=0.65,
+            setpoint_c=45.0,
+            zone_id=1,
+            avg_water_draw_l_per_day=150.0,
+        ),
+    )
+    fresh = next(eq for eq in dw.equipment() if eq.name == target)
+    assert fresh.telemetry()["tank_node_0_c"] < donor_temp - 5.0
+
+
+def test_replace_water_heater_preserve_fails_closed_atomically():
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "Electric Resistance Water Heater"
+    before = dw.save_state()
+
+    class UnsupportedCustom(hares.CustomEquipment):
+        def descriptor(self):
+            return hares.EquipmentDescriptor(
+                name=target,
+                end_use=hares.EndUse.OTHER,
+                equipment_type="UnsupportedCustom",
+            )
+
+        def step(self, env, dt_s, ports):
+            return hares.CoreOutput()
+
+    with pytest.raises(HaresEquipmentError, match="does not support water heater"):
+        dw.replace_equipment(
+            target,
+            hares.TanklessWaterHeater(
+                target,
+                autosize=True,
+                uniform_energy_factor=0.82,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before
+    assert target in dw.equipment_names()
+
+    with pytest.raises(HaresEquipmentError, match="does not support water heater"):
+        dw.replace_equipment(target, UnsupportedCustom(), transfer_state=True)
+    assert dw.save_state() == before
+    assert target in dw.equipment_names()
+
+    dw.replace_equipment(
+        target,
+        hares.TanklessWaterHeater(
+            target,
+            autosize=True,
+            uniform_energy_factor=0.82,
+            zone_id=1,
+            avg_water_draw_l_per_day=150.0,
+        ),
+    )
+    tankless_before = dw.save_state()
+    with pytest.raises(HaresEquipmentError, match="does not support state continuity"):
+        dw.replace_equipment(
+            target,
+            hares.GasWaterHeater(
+                target,
+                autosize=True,
+                uniform_energy_factor=0.65,
+                setpoint_c=45.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+            transfer_state=True,
+        )
+    assert dw.save_state() == tankless_before
+    with pytest.raises(TypeError):
+        dw.replace_equipment(
+            target,
+            hares.GasWaterHeater(
+                target,
+                autosize=True,
+                uniform_energy_factor=0.65,
+                setpoint_c=45.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+            # Intentional positional call checks keyword-only enforcement.
+            True,  # type: ignore[reportCallIssue]
+        )

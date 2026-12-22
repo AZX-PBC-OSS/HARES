@@ -18,6 +18,7 @@ mod recording;
 mod roster;
 pub(crate) mod sequential_hvac;
 mod solver_builder;
+mod state_transfer;
 mod step_pipeline;
 mod surface_geometry;
 mod synthetic;

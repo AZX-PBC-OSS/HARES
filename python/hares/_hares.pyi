@@ -5685,8 +5685,22 @@ class Dwelling:
         is reported in `take_warnings()`: its control no longer applies."""
         ...
     def replace_equipment(
-        self, name: str, equipment: EquipmentInput
-    ) -> None: ...
+        self,
+        name: str,
+        equipment: EquipmentInput,
+        *,
+        transfer_state: bool = False,
+    ) -> None:
+        """Replace the named equipment.
+
+        ``transfer_state=False`` (the default) initializes the replacement
+        fresh from its own configuration. ``transfer_state=True`` transfers
+        supported first-law continuity state from the evicted equipment (for
+        storage water heaters, the volume-weighted mean tank temperature and
+        draw-schedule position) before the roster commits; an unsupported or
+        cross-domain replacement, or an invalid state, raises and leaves the
+        dwelling unchanged."""
+        ...
     def hvac_controller(self, name: str) -> ResolvedHvacControllerDict | None:
         """The live HVAC controller metadata and configured switching band of
         the named equipment, or ``None`` when the equipment is not a

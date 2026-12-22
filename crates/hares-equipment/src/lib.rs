@@ -18,6 +18,7 @@ mod macros;
 pub mod battery;
 pub mod combustion;
 pub mod config;
+pub mod continuity;
 pub mod der1547;
 pub mod der1547_voltage;
 pub mod describe_fields;
@@ -113,6 +114,7 @@ pub use config::{
     equipment_id_from_config, normalize_enum_text, parse_zone_id_key, resolve_zip,
     typed_payload_reads, validate_typed_payload, validate_typed_payload_detailed,
 };
+pub use continuity::{EquipmentContinuityState, StateTransferPolicy, WaterHeaterContinuityState};
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547ControllerSnapshot, Der1547Overrides,
     Der1547Settings, Der1547SettingsSnapshot, Der1547State, Der1547Tables, Der1547Technology,
@@ -800,6 +802,29 @@ pub trait Equipment: Send + Sync {
     /// is warned naming the equipment and the energy.
     fn stored_energy_j(&self) -> Option<f64> {
         None
+    }
+
+    /// Captures this equipment's validated first-law continuity state for a
+    /// live replacement that opted into [`StateTransferPolicy::Preserve`].
+    ///
+    /// `None` (the default) declares that this equipment class has no
+    /// continuity contract; a preserve replacement from it fails closed
+    /// before the roster commits.
+    fn capture_continuity_state(&self) -> Option<EquipmentContinuityState> {
+        None
+    }
+
+    /// Applies a captured continuity state to this initialized replacement.
+    ///
+    /// Implementations validate the whole candidate state before mutating any
+    /// live state, so a rejection leaves the replacement untouched. The
+    /// default fails closed for equipment classes without a continuity
+    /// contract, naming the class and the state domain.
+    fn apply_continuity_state(&mut self, state: &EquipmentContinuityState) -> Result<()> {
+        Err(continuity::continuity_mismatch_error(
+            self.descriptor(),
+            state,
+        ))
     }
 
     /// Rename this equipment instance by updating its descriptor `name`.

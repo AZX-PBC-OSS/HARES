@@ -13,7 +13,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use hares_equipment::{DetachedEquipment, Equipment, EquipmentRegistry, SetpointReconciliation};
+use hares_equipment::{
+    DetachedEquipment, Equipment, EquipmentRegistry, SetpointReconciliation, StateTransferPolicy,
+};
 use hares_input::hpxml::equipment::{
     ExplicitEquipmentId, explicit_equipment_id, set_spec_equipment_id,
 };
@@ -554,6 +556,32 @@ impl Dwelling {
         name: &str,
         spec: EquipmentSpec,
     ) -> Result<Box<dyn Equipment>> {
+        self.replace_equipment_spec_with_options(name, spec, StateTransferPolicy::Fresh)
+    }
+
+    /// Replaces the equipment named `name` with a spec-backed unit under the
+    /// given state-transfer policy.
+    ///
+    /// [`StateTransferPolicy::Fresh`] is exactly
+    /// [`Self::replace_equipment_spec`]. [`StateTransferPolicy::Preserve`]
+    /// captures the evicted unit's typed continuity state and applies it to
+    /// the initialized replacement during preparation, before the schedule,
+    /// roster, actor, or resolved-model mutations commit. An unsupported
+    /// donor or replacement, or a rejected continuity state, fails closed and
+    /// leaves the dwelling bitwise unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::RejectedEquipment`] with the candidate's drained warnings
+    /// when the target does not exist, preparation, validation, `init`,
+    /// continuity transfer, or roster planning fails; the dwelling is
+    /// unchanged in that case.
+    pub fn replace_equipment_spec_with_options(
+        &mut self,
+        name: &str,
+        spec: EquipmentSpec,
+        policy: StateTransferPolicy,
+    ) -> Result<Box<dyn Equipment>> {
         let pos = match self
             .equipment
             .iter()
@@ -585,12 +613,23 @@ impl Dwelling {
                 warnings: Vec::new(),
             });
         }
-        let prepared = self.prepare_live_spec(spec, Some(name))?;
-        let planned = self.plan_spec_replace(&prepared, pos, name);
+        let mut prepared = self.prepare_live_spec(spec, Some(name))?;
+        if let Err(err) = super::state_transfer::transfer_continuity_state(
+            self.equipment[pos].as_ref(),
+            prepared.equipment.as_mut(),
+            policy,
+        ) {
+            let mut warnings = std::mem::take(&mut prepared.warnings);
+            return Err(reject_live_spec(
+                err,
+                Some(prepared.equipment.as_mut()),
+                &mut warnings,
+            ));
+        }
+        let planned = self.plan_spec_replace(&prepared, pos, name, policy);
         let (change, plan) = match planned {
             Ok(value) => value,
             Err(err) => {
-                let mut prepared = prepared;
                 let mut warnings = std::mem::take(&mut prepared.warnings);
                 return Err(reject_live_spec(
                     err,
@@ -1834,6 +1873,7 @@ impl Dwelling {
         prepared: &PreparedLiveSpec,
         pos: usize,
         name: &str,
+        policy: StateTransferPolicy,
     ) -> std::result::Result<
         (super::roster::ActorRosterChange, super::roster::RosterPlan),
         HaresError,
@@ -1850,11 +1890,17 @@ impl Dwelling {
                     .iter()
                     .any(|t| matches!(&t.target, hares_control::DispatchTarget::ByName(n) if **n == *name))
         });
+        let rebuilt = super::state_transfer::rebuilt_actor_predecessors(
+            &self.actors,
+            &change.keep,
+            &self.auto_registered_actor_names,
+            policy,
+        );
         self.seed_built_in_actors(
             &mut change,
             std::slice::from_ref(&prepared.equipment),
             self.tariff_evaluator.as_ref(),
-            &[],
+            &rebuilt,
         )?;
         let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
         Ok((change, plan))

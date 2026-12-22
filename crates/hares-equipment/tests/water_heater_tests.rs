@@ -16,14 +16,16 @@ use hares_equipment::water_heater::tankless::TanklessWH;
 use hares_equipment::water_heater::{StratifiedTank, StratifiedTankConfig};
 use hares_equipment::{
     DHW_DEMAND_LOOP, ElectricResistanceWaterHeaterConfig, Equipment, EquipmentConfig,
-    GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
+    EquipmentContinuityState, GasWaterHeaterConfig, HeatPumpWaterHeaterConfig, IndirectTankConfig,
+    TanklessWaterHeaterConfig, WaterHeaterContinuityState,
 };
 use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
 use hares_physics::water_density_kg_m3;
 use hares_types::{
-    BoundaryPolicy, ControlCapabilities, ControlSignal, DomainUpdate, EnvironmentState, FuelType,
-    GridState, OperatingMode, PortSlots, SCHEDULE_DOMAIN_ID, ScheduleSourceConfig, UsageGroup,
-    WeatherState, ZoneId, ZoneState, telemetry_keys as tk,
+    BoundaryPolicy, ControlCapabilities, ControlSignal, DayFilter, DistributionKind, DomainUpdate,
+    EnvironmentState, FuelType, GridState, OperatingMode, PortSlots, SCHEDULE_DOMAIN_ID,
+    ScheduleSourceConfig, TimeWindow, UsageGroup, WeatherState, ZoneId, ZoneState,
+    telemetry_keys as tk,
 };
 
 // ── Shared test helpers ──────────────────────────────────────────────────────
@@ -1427,6 +1429,25 @@ fn constant_draw_source(value: f64) -> ScheduleSourceConfig {
     }
 }
 
+fn noisy_schedule_source(value: f64, seed: u8) -> ScheduleSourceConfig {
+    ScheduleSourceConfig::TimeWindows {
+        windows: vec![TimeWindow::with_noise(
+            DayFilter::Any,
+            0,
+            1440,
+            value,
+            DistributionKind::LogNormal {
+                mu: 0.0,
+                sigma: 0.5,
+            },
+            Some(0.0),
+            None,
+        )],
+        default: Some(value),
+        seed: Some([seed; 32]),
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum WhKind {
     HeatPump,
@@ -2514,5 +2535,402 @@ fn water_heater_draw_tracker_accumulation_overflow_fails_before_state_or_ports()
             kind.label()
         );
         assert_ports_have_no_contributions(kind, &ports);
+    }
+}
+
+#[test]
+fn water_heater_continuity_transfers_mean_verbatim_and_warns_above_high_limit() {
+    let env = make_env(21.0);
+    let mut donor_typed = WhKind::Resistance
+        .config(0.0, 0.0, 70.0, 45.0)
+        .typed::<ElectricResistanceWaterHeaterConfig>()
+        .expect("resistance typed config");
+    donor_typed.tank_nodes = Some(3);
+    donor_typed.initial_tank_temp_c = Some(70.0);
+    donor_typed.setpoint_c = Some(45.0);
+    donor_typed.max_tank_temp_c = Some(300.0);
+    let donor_cfg = EquipmentConfig::from_typed(
+        "RWH".to_string(),
+        "Resistance Water Heater".to_string(),
+        donor_typed,
+    )
+    .expect("donor config");
+    let donor = WhKind::Resistance.build(&donor_cfg, &env);
+    let state = donor
+        .capture_continuity_state()
+        .expect("a storage water heater captures continuity state");
+    let EquipmentContinuityState::WaterHeater(water_heater) = &state;
+    assert_eq!(water_heater.mean_tank_temp_c, 70.0);
+    assert_eq!(water_heater.draw_source_state, None);
+    assert_eq!(water_heater.mains_source_state, None);
+    assert_eq!(
+        water_heater.appliance_draw_source_state,
+        Some(hares_types::ScheduleSourceState::Stateless)
+    );
+
+    let mut replacement_typed = WhKind::HeatPump
+        .config(0.0, 0.0, 20.0, 50.0)
+        .typed::<HeatPumpWaterHeaterConfig>()
+        .expect("hpwh typed config");
+    replacement_typed.tank_nodes = Some(2);
+    replacement_typed.initial_tank_temp_c = Some(20.0);
+    replacement_typed.setpoint_c = Some(50.0);
+    replacement_typed.max_tank_temp_c = Some(60.0);
+    let replacement_cfg = EquipmentConfig::from_typed(
+        "HPWH".to_string(),
+        "Heat Pump Water Heater".to_string(),
+        replacement_typed,
+    )
+    .expect("replacement config");
+    let mut replacement = WhKind::HeatPump.build(&replacement_cfg, &env);
+    replacement
+        .apply_continuity_state(&state)
+        .expect("valid continuity state applies");
+
+    for node in 0..2 {
+        assert_eq!(
+            replacement
+                .telemetry()
+                .get(&tk::tank_node_key(node))
+                .expect("replacement node temperature")
+                .to_bits(),
+            70.0_f64.to_bits(),
+            "replacement node {node} initializes verbatim to the donor mean"
+        );
+    }
+    assert_eq!(
+        replacement
+            .telemetry()
+            .get(tk::TANK_AVG_TEMP_C)
+            .expect("replacement tank average temperature")
+            .to_bits(),
+        70.0_f64.to_bits()
+    );
+    let mut warnings = Vec::new();
+    replacement.drain_warnings(&mut warnings);
+    assert!(
+        warnings.iter().any(|warning| {
+            let text = warning.to_string();
+            text.contains("HPWH") && text.contains("high limit")
+        }),
+        "an over-limit replacement emits a structured warning: {warnings:?}"
+    );
+
+    let mut ports = fresh_ports(WhKind::HeatPump, replacement.as_ref());
+    step_wh_kind(
+        WhKind::HeatPump,
+        replacement.as_mut(),
+        &env,
+        &mut ports,
+        60,
+        None,
+    );
+    assert_eq!(
+        WhKind::HeatPump.heating_component_w(replacement.as_ref()),
+        0.0,
+        "the replacement high-limit cutout holds heating off"
+    );
+    let tank_after = replacement
+        .telemetry()
+        .get(tk::TANK_AVG_TEMP_C)
+        .expect("replacement tank average temperature");
+    assert!(
+        tank_after > 60.0,
+        "stored thermal energy stays unclamped above the 60 C limit; got {tank_after}"
+    );
+}
+
+#[test]
+fn storage_water_heater_continuity_covers_every_storage_class() {
+    let storage = [
+        WhKind::Resistance,
+        WhKind::Gas,
+        WhKind::HeatPump,
+        WhKind::Indirect,
+    ];
+    let env = make_env(21.0);
+
+    for (index, donor_kind) in storage.into_iter().enumerate() {
+        let replacement_kind = storage[(index + 1) % storage.len()];
+        let donor = donor_kind.build(&donor_kind.config(0.0, 0.0, 70.0, 45.0), &env);
+        let state = donor
+            .capture_continuity_state()
+            .unwrap_or_else(|| panic!("{} captures continuity", donor_kind.label()));
+        let mut replacement =
+            replacement_kind.build(&replacement_kind.config(0.0, 0.0, 20.0, 50.0), &env);
+
+        replacement
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{} -> {} continuity applies: {err}",
+                    donor_kind.label(),
+                    replacement_kind.label()
+                )
+            });
+
+        assert_eq!(
+            replacement
+                .telemetry()
+                .get(tk::TANK_AVG_TEMP_C)
+                .expect("replacement tank average")
+                .to_bits(),
+            70.0_f64.to_bits(),
+            "{} -> {} preserves the donor mean",
+            donor_kind.label(),
+            replacement_kind.label()
+        );
+        assert_eq!(
+            replacement
+                .telemetry()
+                .get(&tk::tank_node_key(0))
+                .expect("replacement node temperature")
+                .to_bits(),
+            70.0_f64.to_bits()
+        );
+    }
+}
+
+#[test]
+fn water_heater_continuity_accepts_the_temperature_range_boundaries() {
+    let env = make_env(21.0);
+    let just_below_100_c = f64::from_bits(100.0_f64.to_bits() - 1);
+
+    for accepted in [0.0, just_below_100_c] {
+        let cfg = WhKind::Resistance.config(0.0, 0.0, 40.0, 50.0);
+        let mut wh = WhKind::Resistance.build(&cfg, &env);
+        let state = EquipmentContinuityState::WaterHeater(WaterHeaterContinuityState {
+            mean_tank_temp_c: accepted,
+            draw_source_state: None,
+            mains_source_state: None,
+            appliance_draw_source_state: Some(hares_types::ScheduleSourceState::Stateless),
+        });
+
+        wh.apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("continuity at {accepted} C applies: {err}"));
+
+        assert_eq!(
+            wh.telemetry()
+                .get(&tk::tank_node_key(0))
+                .expect("replacement node temperature")
+                .to_bits(),
+            accepted.to_bits()
+        );
+    }
+}
+
+#[test]
+fn water_heater_continuity_rejects_incompatible_schedules_atomically() {
+    let env = make_env(21.0);
+    let donor = WhKind::Resistance.build(&WhKind::Resistance.config(0.0, 0.0, 70.0, 45.0), &env);
+    let state = donor
+        .capture_continuity_state()
+        .expect("donor captures continuity");
+    let replacement_typed = WhKind::Resistance
+        .config(0.0, 0.0, 20.0, 50.0)
+        .typed::<ElectricResistanceWaterHeaterConfig>()
+        .expect("resistance typed config");
+    let replacement_cfg = EquipmentConfig::from_typed(
+        "RWH".to_string(),
+        "Resistance Water Heater".to_string(),
+        ElectricResistanceWaterHeaterConfig {
+            appliance_draw_flow_rate_source: None,
+            ..replacement_typed
+        },
+    )
+    .expect("replacement config");
+    let mut replacement = WhKind::Resistance.build(&replacement_cfg, &env);
+    let before = replacement.save_state().expect("pre-attempt checkpoint");
+
+    let err = replacement
+        .apply_continuity_state(&state)
+        .expect_err("a missing appliance schedule rejects the donor's schedule state");
+
+    assert!(
+        err.to_string()
+            .contains("schedule state cannot be restored"),
+        "the rejection names schedule compatibility: {err}"
+    );
+    assert_eq!(
+        replacement.save_state().expect("post-rejection checkpoint"),
+        before,
+        "a schedule mismatch leaves the replacement unchanged"
+    );
+}
+
+#[test]
+fn tank_continuity_mean_uses_unequal_node_volumes() {
+    let mut tank = StratifiedTank::new(StratifiedTankConfig {
+        n_nodes: 2,
+        height_m: 1.2,
+        diameter_m: 0.5,
+        ua_w_per_k: 0.0,
+        conductivity_w_m_k: 0.0,
+        initial_temp_c: 20.0,
+        element_nodes: [Some(0), None],
+        node_volumes_m3: None,
+        ua_end_cap_w_per_k: None,
+    })
+    .expect("two-node tank");
+    tank.step(20.0, 0.0, 20.0, &[(0, 6_000.0)], Duration::from_secs(60))
+        .expect("top-node heating stratifies the tank");
+    let temps = tank.node_temps();
+    let volumes = tank.node_volumes_m3();
+    assert!(temps[0] > temps[1], "the top node is hotter");
+    let expected = temps[0] + (temps[1] - temps[0]) * volumes[1] / (volumes[0] + volumes[1]);
+    let arithmetic_mean = (temps[0] + temps[1]) / 2.0;
+
+    let mean = tank.volume_weighted_mean_temp_c();
+
+    assert!(
+        (mean - expected).abs() <= 1e-12,
+        "the continuity mean is volume weighted: {mean} vs {expected}"
+    );
+    assert!(
+        (mean - arithmetic_mean).abs() > 0.1,
+        "the unequal two-node volumes distinguish the weighted and arithmetic means"
+    );
+    tank.set_uniform_temperature_c(mean)
+        .expect("valid mean applies uniformly");
+    assert!(
+        tank.node_temps()
+            .iter()
+            .all(|temperature| temperature.to_bits() == mean.to_bits()),
+        "every replacement node receives the mean verbatim"
+    );
+}
+
+#[test]
+fn water_heater_continuity_preserves_every_schedule_cursor() {
+    let mut env = make_env(21.0);
+    let donor_typed = WhKind::Resistance
+        .config(0.0, 0.0, 70.0, 45.0)
+        .typed::<ElectricResistanceWaterHeaterConfig>()
+        .expect("resistance typed config");
+    let donor_typed = ElectricResistanceWaterHeaterConfig {
+        draw_flow_rate_source: Some(noisy_schedule_source(0.02, 1)),
+        mains_temp_c_source: Some(noisy_schedule_source(15.0, 2)),
+        appliance_draw_flow_rate_source: Some(noisy_schedule_source(0.01, 3)),
+        ..donor_typed
+    };
+    let donor_cfg = EquipmentConfig::from_typed(
+        "RWH".to_string(),
+        "Resistance Water Heater".to_string(),
+        donor_typed.clone(),
+    )
+    .expect("donor config");
+    let mut donor = WhKind::Resistance.build(&donor_cfg, &env);
+    env.weather.mains_temp_c = f64::NAN;
+    let mut donor_ports = fresh_ports(WhKind::Resistance, donor.as_ref());
+    step_wh_kind(
+        WhKind::Resistance,
+        donor.as_mut(),
+        &env,
+        &mut donor_ports,
+        60,
+        None,
+    );
+    let state = donor
+        .capture_continuity_state()
+        .expect("donor captures all schedule positions");
+
+    let replacement_cfg = EquipmentConfig::from_typed(
+        "RWH".to_string(),
+        "Resistance Water Heater".to_string(),
+        ElectricResistanceWaterHeaterConfig {
+            initial_tank_temp_c: Some(20.0),
+            ..donor_typed
+        },
+    )
+    .expect("replacement config");
+    let mut replacement = WhKind::Resistance.build(&replacement_cfg, &make_env(21.0));
+    replacement
+        .apply_continuity_state(&state)
+        .expect("continuity applies every schedule position");
+    assert_eq!(
+        replacement.capture_continuity_state(),
+        Some(state),
+        "capture after apply reproduces every donor cursor and RNG position"
+    );
+
+    let mut donor_ports = fresh_ports(WhKind::Resistance, donor.as_ref());
+    let mut replacement_ports = fresh_ports(WhKind::Resistance, replacement.as_ref());
+    step_wh_kind(
+        WhKind::Resistance,
+        donor.as_mut(),
+        &env,
+        &mut donor_ports,
+        60,
+        None,
+    );
+    step_wh_kind(
+        WhKind::Resistance,
+        replacement.as_mut(),
+        &env,
+        &mut replacement_ports,
+        60,
+        None,
+    );
+
+    assert_eq!(
+        replacement.save_state().expect("replacement checkpoint"),
+        donor.save_state().expect("continuous donor checkpoint"),
+        "the next step matches the uninterrupted donor, including all schedule states"
+    );
+    assert_eq!(
+        replacement
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("replacement draw")
+            .to_bits(),
+        donor
+            .telemetry()
+            .get(tk::DRAW_FLOW_RATE_KG_S)
+            .expect("continuous donor draw")
+            .to_bits()
+    );
+}
+
+#[test]
+fn water_heater_continuity_rejects_invalid_temperatures_atomically() {
+    let env = make_env(21.0);
+    let cfg = WhKind::Resistance.config(0.0, 0.0, 40.0, 50.0);
+    let mut wh = WhKind::Resistance.build(&cfg, &env);
+    let mut initial_warnings = Vec::new();
+    wh.drain_warnings(&mut initial_warnings);
+    let before = wh.save_state().expect("pre-attempt checkpoint");
+
+    for bad_temp in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        -1.0,
+        100.0,
+        100.5,
+    ] {
+        let state = EquipmentContinuityState::WaterHeater(WaterHeaterContinuityState {
+            mean_tank_temp_c: bad_temp,
+            draw_source_state: None,
+            mains_source_state: None,
+            appliance_draw_source_state: None,
+        });
+        let err = wh
+            .apply_continuity_state(&state)
+            .expect_err("out-of-range or non-finite continuity temperature is rejected");
+        assert!(
+            err.to_string().contains("mean tank temperature"),
+            "rejection names the invalid continuity temperature: {err}"
+        );
+        assert_eq!(
+            wh.save_state().expect("post-rejection checkpoint"),
+            before,
+            "rejected continuity at {bad_temp} leaves the replacement unchanged"
+        );
+        let mut warnings = Vec::new();
+        wh.drain_warnings(&mut warnings);
+        assert!(
+            warnings.is_empty(),
+            "rejected continuity emits no replacement warning: {warnings:?}"
+        );
     }
 }
