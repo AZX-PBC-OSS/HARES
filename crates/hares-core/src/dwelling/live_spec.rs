@@ -28,7 +28,7 @@ use hares_input::{
 };
 use hares_types::rng::RngStream;
 use hares_types::{
-    EndUse, EquipmentId, HaresError, LoopId, ScheduleColumnRemap, Warning,
+    EndUse, EquipmentId, HaresError, LoopId, ScheduleColumnRemap, Warning, WaterHeaterScheduleInfo,
     WetApplianceScheduleInfo, ZoneId,
 };
 use serde_json::{Map, Value};
@@ -663,29 +663,102 @@ impl Dwelling {
             .collect()
     }
 
-    fn live_water_heater_specs(&self, replace_name: Option<&str>) -> Vec<EquipmentSpec> {
-        self.live_water_heater_specs_excluding(|name| {
+    fn equipment_water_heater_schedule_info(
+        equipment: &dyn Equipment,
+    ) -> Option<WaterHeaterScheduleInfo> {
+        if equipment.descriptor().end_use != EndUse::WATER_HEATING {
+            return None;
+        }
+        let info = equipment.water_heater_schedule_info()?;
+        info.appliance_draw_column_index?;
+        Some(info)
+    }
+
+    fn survivor_water_heater_schedule_info(
+        &self,
+        equipment: &dyn Equipment,
+    ) -> Option<WaterHeaterScheduleInfo> {
+        let desc = equipment.descriptor();
+        if desc.end_use != EndUse::WATER_HEATING {
+            return None;
+        }
+        if let Some(spec) = self
+            .live_equipment_specs
+            .get(&desc.name)
+            .filter(|spec| is_water_heater_equipment(&spec.name))
+        {
+            return Some(hares_input::water_heater_schedule_info(spec));
+        }
+        Self::equipment_water_heater_schedule_info(equipment)
+    }
+
+    fn live_water_heater_schedules(
+        &self,
+        replace_name: Option<&str>,
+    ) -> Vec<WaterHeaterScheduleInfo> {
+        self.live_water_heater_schedules_excluding(|name| {
             replace_name.is_some_and(|target| target == name)
         })
     }
 
-    fn live_water_heater_specs_excluding(
+    fn live_water_heater_schedules_excluding(
         &self,
         excluded: impl Fn(&str) -> bool,
-    ) -> Vec<EquipmentSpec> {
+    ) -> Vec<WaterHeaterScheduleInfo> {
         self.equipment
             .iter()
-            .filter(|eq| {
-                !excluded(&eq.descriptor().name) && eq.descriptor().end_use == EndUse::WATER_HEATING
-            })
-            .filter_map(|eq| self.live_equipment_specs.get(&eq.descriptor().name))
-            .filter(|spec| is_water_heater_equipment(&spec.name))
-            .cloned()
+            .filter(|eq| !excluded(&eq.descriptor().name))
+            .filter_map(|eq| self.survivor_water_heater_schedule_info(eq.as_ref()))
             .collect()
     }
 
+    /// Builds the equipment-owned forced-air candidate for an initialized
+    /// unit without a retained spec, failing closed when the metadata a
+    /// forced-air class owes is unavailable.
+    fn shared_airflow_candidate_for_equipment(
+        &self,
+        equipment: &dyn Equipment,
+    ) -> Result<Option<super::design_airflow::AirflowCandidate>> {
+        let desc = equipment.descriptor();
+        if !super::design_airflow::uses_shared_airflow_resolution(desc.equipment_type.as_ref()) {
+            return Ok(None);
+        }
+        let info = equipment.shared_airflow_info().ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "forced-air equipment '{}' ({}) has no shared-airflow metadata; cannot \
+                 reconcile shared blower design airflow across the live roster",
+                desc.name, desc.equipment_type
+            ))
+        })?;
+        let candidate = super::design_airflow::candidate_for_equipment(equipment, &info)
+            .ok_or_else(|| {
+                HaresError::Equipment(format!(
+                    "forced-air equipment '{}' ({}) has no resolvable shared-airflow metadata; \
+                     cannot reconcile shared blower design airflow across the live roster",
+                    desc.name, desc.equipment_type
+                ))
+            })?;
+        Ok(Some(candidate))
+    }
+
+    /// The standalone design airflow for an evicted box: spec-backed units
+    /// use their retained spec and donor override root, specless units their
+    /// equipment-owned metadata.
+    pub(super) fn evicted_standalone_airflow_m3_s(
+        &self,
+        equipment: &dyn Equipment,
+    ) -> Result<Option<f64>> {
+        let name = equipment.descriptor().name.clone();
+        if let Some(spec) = self.live_equipment_specs.get(&name) {
+            return self.standalone_shared_airflow_m3_s(spec, &self.live_override_root_for(&name));
+        }
+        Ok(self
+            .shared_airflow_candidate_for_equipment(equipment)?
+            .and_then(|candidate| super::design_airflow::standalone_candidate_airflow(&candidate)))
+    }
+
     /// Resolves shared blower design airflow across the prospective roster
-    /// (surviving forced-air specs plus the candidate), writes a paired or
+    /// (surviving forced-air units plus the candidate), writes a paired or
     /// reverted value onto `candidate_cfg`, and returns the in-place updates
     /// for surviving equipment whose value changes plus the candidate's own
     /// resolved airflow. The candidate is only constructed after this
@@ -697,42 +770,57 @@ impl Dwelling {
         candidate_stage_table: Option<&HvacStageTable>,
         replace_name: Option<&str>,
     ) -> Result<SharedAirflowPlan> {
+        let candidate = super::design_airflow::uses_shared_airflow_resolution(&candidate_spec.name)
+            .then(|| {
+                super::design_airflow::candidate_for_spec(
+                    candidate_spec,
+                    candidate_cfg,
+                    candidate_stage_table,
+                )
+            });
         self.resolve_shared_airflow_across_roster(
             |name| replace_name.is_some_and(|target| target == name),
-            Some(candidate_spec),
+            candidate,
             Some(candidate_cfg),
-            candidate_stage_table,
         )
     }
 
-    /// Plans shared blower design airflow across the surviving spec-backed
-    /// forced-air units (excluding `excluded`) plus an optional incoming
-    /// spec backed by `override_root`, without mutating live equipment. The
-    /// incoming cfg is resolved from its own retained spec and override
-    /// root, so a returned box keeps its donor provenance.
+    /// Plans shared blower design airflow across the surviving forced-air
+    /// units (excluding `excluded`) plus an optional incoming spec backed by
+    /// `override_root` or an initialized specless equipment candidate, without
+    /// mutating live equipment. The incoming cfg is resolved from its own
+    /// retained spec and override root, so a returned box keeps its donor
+    /// provenance.
     pub(super) fn plan_roster_shared_airflow(
         &self,
         excluded: impl Fn(&str) -> bool,
         incoming: Option<(&EquipmentSpec, &Value)>,
+        incoming_equipment: Option<&dyn Equipment>,
     ) -> Result<SharedAirflowPlan> {
-        let Some((spec, override_root)) = incoming else {
-            return self.resolve_shared_airflow_across_roster(excluded, None, None, None);
+        let candidate = match incoming {
+            Some((spec, override_root)) => {
+                if !super::design_airflow::uses_shared_airflow_resolution(&spec.name) {
+                    None
+                } else {
+                    let cfg = conversions::merged_equipment_config(spec, override_root)?;
+                    let stage_table = HvacStageTable::from_spec_and_effective_config(
+                        spec,
+                        &cfg,
+                        hares_input::declares_autosize(spec),
+                    )?;
+                    Some(super::design_airflow::candidate_for_spec(
+                        spec,
+                        &cfg,
+                        stage_table.as_ref(),
+                    ))
+                }
+            }
+            None => match incoming_equipment {
+                Some(eq) => self.shared_airflow_candidate_for_equipment(eq)?,
+                None => None,
+            },
         };
-        if !super::design_airflow::uses_shared_airflow_resolution(&spec.name) {
-            return self.resolve_shared_airflow_across_roster(excluded, None, None, None);
-        }
-        let mut cfg = conversions::merged_equipment_config(spec, override_root)?;
-        let stage_table = HvacStageTable::from_spec_and_effective_config(
-            spec,
-            &cfg,
-            hares_input::declares_autosize(spec),
-        )?;
-        self.resolve_shared_airflow_across_roster(
-            excluded,
-            Some(spec),
-            Some(&mut cfg),
-            stage_table.as_ref(),
-        )
+        self.resolve_shared_airflow_across_roster(excluded, candidate, None)
     }
 
     /// The standalone design airflow of a spec-backed forced-air unit: its
@@ -763,77 +851,70 @@ impl Dwelling {
     fn resolve_shared_airflow_across_roster(
         &self,
         excluded: impl Fn(&str) -> bool,
-        candidate_spec: Option<&EquipmentSpec>,
-        candidate_cfg: Option<&mut hares_equipment::EquipmentConfig>,
-        candidate_stage_table: Option<&HvacStageTable>,
+        incoming_candidate: Option<super::design_airflow::AirflowCandidate>,
+        incoming_cfg: Option<&mut hares_equipment::EquipmentConfig>,
     ) -> Result<SharedAirflowPlan> {
-        let mut specs: Vec<EquipmentSpec> = Vec::new();
-        let mut configs: Vec<super::design_airflow::PreparedAirflowConfig> = Vec::new();
+        let mut candidates = Vec::new();
         let mut survivors: Vec<AirflowSurvivor> = Vec::new();
         for (eq_idx, eq) in self.equipment.iter().enumerate() {
-            if excluded(&eq.descriptor().name) {
+            let desc = eq.descriptor();
+            if excluded(&desc.name) {
                 continue;
             }
-            let Some(existing_spec) = self.live_equipment_specs.get(&eq.descriptor().name) else {
-                continue;
+            let candidate = if let Some(existing_spec) = self.live_equipment_specs.get(&desc.name) {
+                if !super::design_airflow::uses_shared_airflow_resolution(&existing_spec.name) {
+                    continue;
+                }
+                let cfg = conversions::merged_equipment_config(
+                    existing_spec,
+                    &self.live_override_root_for(&desc.name),
+                )?;
+                let stage_table = HvacStageTable::from_spec_and_effective_config(
+                    existing_spec,
+                    &cfg,
+                    hares_input::declares_autosize(existing_spec),
+                )?;
+                super::design_airflow::candidate_for_spec(existing_spec, &cfg, stage_table.as_ref())
+            } else {
+                match self.shared_airflow_candidate_for_equipment(eq.as_ref())? {
+                    Some(candidate) => candidate,
+                    None => continue,
+                }
             };
-            if !super::design_airflow::uses_shared_airflow_resolution(&existing_spec.name) {
-                continue;
-            }
-            let cfg = conversions::merged_equipment_config(
-                existing_spec,
-                &self.live_override_root_for(&eq.descriptor().name),
-            )?;
-            let stage_table = HvacStageTable::from_spec_and_effective_config(
-                existing_spec,
-                &cfg,
-                hares_input::declares_autosize(existing_spec),
-            )?;
-            let spec_index = specs.len();
-            specs.push(existing_spec.clone());
-            let config_index = configs.len();
-            configs.push(super::design_airflow::PreparedAirflowConfig {
-                spec_index,
-                config: cfg,
-                stage_table,
-            });
+            let config_index = candidates.len();
+            candidates.push(candidate);
             survivors.push(AirflowSurvivor {
                 config_index,
                 equipment_index: eq_idx,
             });
         }
-        let candidate_index = match (candidate_spec, candidate_cfg.as_deref()) {
-            (Some(spec), Some(cfg))
-                if super::design_airflow::uses_shared_airflow_resolution(&spec.name) =>
-            {
-                let spec_index = specs.len();
-                specs.push(spec.clone());
-                let config_index = configs.len();
-                configs.push(super::design_airflow::PreparedAirflowConfig {
-                    spec_index,
-                    config: cfg.clone(),
-                    stage_table: candidate_stage_table.cloned(),
-                });
-                Some(config_index)
-            }
-            _ => None,
-        };
-        if configs.is_empty() {
+        let candidate_index = incoming_candidate.map(|candidate| {
+            let index = candidates.len();
+            candidates.push(candidate);
+            index
+        });
+        if candidates.is_empty() {
             return Ok(SharedAirflowPlan::default());
         }
-        let resolved =
-            super::design_airflow::resolve_live_shared_design_airflow(&specs, &mut configs);
-        let incoming_airflow_m3_s = if let Some(index) = candidate_index {
-            if let Some(cfg) = candidate_cfg {
-                *cfg = configs[index].config.clone();
-            }
-            resolved[index]
-        } else {
-            None
-        };
+        let resolution = super::design_airflow::resolve_candidates(&candidates);
+        if let (Some(index), Some(cfg)) = (candidate_index, incoming_cfg) {
+            super::design_airflow::apply_derived_candidate_airflow(
+                cfg,
+                &candidates,
+                &resolution,
+                index,
+            );
+        }
+        let incoming_airflow_m3_s =
+            candidate_index.and_then(|index| resolution.effective().get(index).copied().flatten());
         let mut survivor_updates = Vec::new();
         for survivor in survivors {
-            let Some(design_airflow_m3_s) = resolved[survivor.config_index] else {
+            let Some(design_airflow_m3_s) = resolution
+                .effective()
+                .get(survivor.config_index)
+                .copied()
+                .flatten()
+            else {
                 continue;
             };
             let current = self.equipment[survivor.equipment_index].shared_design_airflow_m3_s();
@@ -1172,7 +1253,7 @@ impl Dwelling {
         if candidate_is_wet_appliance {
             wet_appliance_specs.push(spec.clone());
         }
-        let surviving_water_heater_specs = self.live_water_heater_specs(replace_name);
+        let surviving_water_heater_specs = self.live_water_heater_schedules(replace_name);
         let profiles = bp.inputs.defaults.profiles();
         inject_schedule_into_live_spec(
             &mut spec,
@@ -1227,12 +1308,13 @@ impl Dwelling {
             .resolve_live_shared_airflow(&spec, &mut merged_cfg, stage_table.as_ref(), replace_name)
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
         let evicted_airflow_m3_s = match replace_name {
-            Some(name) => match self.live_equipment_specs.get(name) {
-                Some(evicted_spec) => self
-                    .standalone_shared_airflow_m3_s(
-                        evicted_spec,
-                        &self.live_override_root_for(name),
-                    )
+            Some(name) => match self
+                .equipment
+                .iter()
+                .find(|eq| eq.descriptor().name == name)
+            {
+                Some(evicted) => self
+                    .evicted_standalone_airflow_m3_s(evicted.as_ref())
                     .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?,
                 None => None,
             },
@@ -1441,7 +1523,7 @@ impl Dwelling {
         if !removed_water_heater && !removed_wet_appliance {
             return Ok(());
         }
-        let water_heaters = self.live_water_heater_specs(Some(removed_name));
+        let water_heaters = self.live_water_heater_schedules(Some(removed_name));
         let wet_appliances = self.live_wet_appliance_specs(Some(removed_name));
         let previous_water_heaters = self
             .equipment
@@ -1450,7 +1532,7 @@ impl Dwelling {
             .count();
         let wh_count = previous_water_heaters - usize::from(removed_water_heater);
         let pre_period = self.live_pre_period_columns()?;
-        hares_input::reconcile_live_water_heater_schedules(
+        hares_input::reconcile_live_water_heater_schedule_infos(
             &water_heaters,
             &wet_appliances,
             wh_count,
@@ -1471,7 +1553,7 @@ impl Dwelling {
             return Ok(());
         }
         let excluded = |name: &str| removed_names.iter().any(|removed| removed == name);
-        let water_heaters = self.live_water_heater_specs_excluding(excluded);
+        let water_heaters = self.live_water_heater_schedules_excluding(excluded);
         let wet_appliances = self.live_wet_appliance_specs_excluding(excluded);
         let previous_water_heaters = self
             .equipment
@@ -1480,7 +1562,7 @@ impl Dwelling {
             .count();
         let wh_count = previous_water_heaters - removed_water_heaters;
         let pre_period = self.live_pre_period_columns()?;
-        hares_input::reconcile_live_water_heater_schedules(
+        hares_input::reconcile_live_water_heater_schedule_infos(
             &water_heaters,
             &wet_appliances,
             wh_count,
@@ -1520,24 +1602,26 @@ impl Dwelling {
         {
             return Ok(());
         }
-        let mut water_heaters: Vec<EquipmentSpec> = self
+        let mut water_heaters: Vec<WaterHeaterScheduleInfo> = self
             .equipment
             .iter()
             .filter(|eq| {
                 replace_name.is_none_or(|name| eq.descriptor().name != name)
                     && eq.descriptor().end_use == EndUse::WATER_HEATING
             })
-            .filter_map(|eq| self.live_equipment_specs.get(&eq.descriptor().name))
-            .filter(|spec| is_water_heater_equipment(&spec.name))
-            .cloned()
+            .filter_map(|eq| self.survivor_water_heater_schedule_info(eq.as_ref()))
             .collect();
         let mut wet_appliances = self.live_wet_appliance_specs(replace_name);
         if let Some(spec) = restored_spec {
             if grown_water_heater {
-                water_heaters.push(spec.clone());
+                water_heaters.push(hares_input::water_heater_schedule_info(spec));
             }
             if grown_wet_appliance {
                 wet_appliances.push(spec.clone());
+            }
+        } else if grown_water_heater {
+            if let Some(info) = Self::equipment_water_heater_schedule_info(candidate) {
+                water_heaters.push(info);
             }
         } else if grown_wet_appliance {
             let desc = candidate.descriptor();
@@ -1560,7 +1644,7 @@ impl Dwelling {
         let wh_count =
             previous_water_heaters - replaced_water_heaters + usize::from(grown_water_heater);
         let pre_period = self.live_pre_period_columns()?;
-        hares_input::reconcile_live_water_heater_schedules(
+        hares_input::reconcile_live_water_heater_schedule_infos(
             &water_heaters,
             &wet_appliances,
             wh_count,

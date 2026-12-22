@@ -207,6 +207,8 @@ impl HpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.source_system_id = source.source_system_id.clone();
+        cfg.distribution_system_idref = source.distribution_system_idref.clone();
         cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
@@ -246,6 +248,10 @@ impl Equipment for HpCooler {
 
     fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
         self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        self.inner.shared_airflow_info()
     }
 
     fn last_compressor_rtf(&self) -> f64 {
@@ -473,6 +479,7 @@ pub struct GshpCooler {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    compressor_pair_id: Option<String>,
 }
 
 impl GshpCooler {
@@ -533,6 +540,7 @@ impl GshpCooler {
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
             pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            compressor_pair_id: None,
         }
     }
 
@@ -636,6 +644,8 @@ impl GshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.source_system_id = source.source_system_id.clone();
+        cfg.distribution_system_idref = source.distribution_system_idref.clone();
         cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
@@ -648,6 +658,14 @@ impl Equipment for GshpCooler {
 
     fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
         self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        self.inner.shared_airflow_info()
+    }
+
+    fn compressor_pair_id(&self) -> Option<&str> {
+        self.compressor_pair_id.as_deref()
     }
 
     fn hvac_load_fraction(&self) -> Option<f64> {
@@ -732,6 +750,7 @@ impl Equipment for GshpCooler {
         }
         let mapped = Self::typed_gshp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
+        self.compressor_pair_id = typed_hp_cfg.common.compressor_pair_id.clone();
         self.descriptor.zone = self.inner.descriptor().zone;
         self.ports = self.inner.ports().to_vec();
         // GSHP: compressor is indoors; keep the crankcase heater disabled
@@ -1059,6 +1078,7 @@ pub struct WshpCooler {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    compressor_pair_id: Option<String>,
 }
 
 impl WshpCooler {
@@ -1114,6 +1134,7 @@ impl WshpCooler {
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
             pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            compressor_pair_id: None,
         }
     }
 
@@ -1217,6 +1238,8 @@ impl WshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.source_system_id = source.source_system_id.clone();
+        cfg.distribution_system_idref = source.distribution_system_idref.clone();
         cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
@@ -1229,6 +1252,14 @@ impl Equipment for WshpCooler {
 
     fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
         self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        self.inner.shared_airflow_info()
+    }
+
+    fn compressor_pair_id(&self) -> Option<&str> {
+        self.compressor_pair_id.as_deref()
     }
 
     fn hvac_load_fraction(&self) -> Option<f64> {
@@ -1313,6 +1344,7 @@ impl Equipment for WshpCooler {
         }
         let mapped = Self::typed_wshp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
+        self.compressor_pair_id = typed_hp_cfg.common.compressor_pair_id.clone();
         self.descriptor.zone = self.inner.descriptor().zone;
         self.ports = self.inner.ports().to_vec();
         // WSHP: compressor is indoors; no crankcase heater needed.

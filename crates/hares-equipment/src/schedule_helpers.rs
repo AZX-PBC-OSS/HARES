@@ -34,6 +34,16 @@ pub(crate) fn schedule_source_column_indices(sources: &[Option<&ScheduleSource>]
         .collect()
 }
 
+/// The schedule column index a runtime source reads, when it is a column
+/// reference. Used by live roster reconciliation to find the column an
+/// already-initialized heater holds.
+pub(crate) fn schedule_source_column_index(source: Option<&ScheduleSource>) -> Option<usize> {
+    match source {
+        Some(ScheduleSource::ColumnRef { col_idx, .. }) => Some(*col_idx),
+        _ => None,
+    }
+}
+
 /// Rewrite every `ColumnRef` in `sources` to its new schedule index.
 /// Returns `false` without mutating when any requested old index is absent,
 /// so a caller can reject an unsupported relocation instead of leaving one

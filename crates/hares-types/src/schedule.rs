@@ -386,6 +386,27 @@ pub struct WetApplianceScheduleInfo {
     pub attached_hot_water_distribution: bool,
 }
 
+/// Hot-water schedule metadata a water heater carries for roster
+/// reconciliation. The values come from the equipment's own initialized
+/// configuration, so a specless trait-object heater does not have to borrow
+/// another dwelling's spec.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WaterHeaterScheduleInfo {
+    /// Canonical water-heater equipment class.
+    pub class: String,
+    /// Equipment instance name used in diagnostics.
+    pub instance_name: String,
+    /// Hot supply temperature [°C] the draw mass conversion uses.
+    pub hot_supply_temp_c: f64,
+    /// Share of the home's DHW load served by this heater.
+    pub fraction_dhw_load_served: f64,
+    /// Optional HPXML water-heating system identifier.
+    pub system_id: Option<String>,
+    /// Schedule column holding the wet-appliance appliance draw, when the
+    /// heater was initialized with a column-referenced source.
+    pub appliance_draw_column_index: Option<usize>,
+}
+
 /// One schedule-column index move applied when retained equipment rejoins a
 /// dwelling: the old index is replaced by the new index in every schedule
 /// source the equipment holds. Named fields keep the direction unambiguous.

@@ -241,6 +241,10 @@ macro_rules! delegate_equipment_body {
             self.$inner.set_shared_design_airflow_m3_s(airflow_m3_s)
         }
 
+        fn shared_airflow_info(&self) -> Option<$crate::SharedAirflowInfo> {
+            self.$inner.shared_airflow_info()
+        }
+
         fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
             self.$inner.resolved_parameters()
         }
@@ -477,6 +481,10 @@ macro_rules! delegate_equipment_body {
 
         fn wet_appliance_schedule_info(&self) -> Option<hares_types::WetApplianceScheduleInfo> {
             self.$inner.wet_appliance_schedule_info()
+        }
+
+        fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+            self.$inner.water_heater_schedule_info()
         }
 
         fn remap_schedule_columns(

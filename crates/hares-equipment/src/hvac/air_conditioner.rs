@@ -660,6 +660,10 @@ impl Equipment for AirConditioner {
         self.core.hvac.config.design_airflow_m3_s = airflow_m3_s;
     }
 
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        Some(self.core.hvac.shared_airflow_info())
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.core.hvac.hvac_load_fraction()
     }
@@ -848,6 +852,10 @@ impl Equipment for RoomAC {
 
     fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
         self.core.hvac.config.design_airflow_m3_s = airflow_m3_s;
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        Some(self.core.hvac.shared_airflow_info())
     }
 
     fn hvac_load_fraction(&self) -> Option<f64> {
@@ -1343,10 +1351,13 @@ impl CoolingCore {
             self.hvac.config.airflow_m3_s_per_w = cfg
                 .airflow_m3_s_per_w
                 .unwrap_or(super::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W);
+            let own_max_airflow_m3_s = cfg.capacity_w * self.hvac.config.airflow_m3_s_per_w;
+            self.hvac.config.configured_design_airflow_m3_s = cfg.design_airflow_m3_s;
+            self.hvac.config.own_max_airflow_m3_s = own_max_airflow_m3_s;
             self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
                 config.name.as_str(),
                 cfg.design_airflow_m3_s,
-                cfg.capacity_w * self.hvac.config.airflow_m3_s_per_w,
+                own_max_airflow_m3_s,
             )?;
             self.hvac.init_duct_distribution(
                 &crate::DuctConfig::default(),
@@ -1466,6 +1477,8 @@ impl CoolingCore {
                 .copied()
                 .fold(0.0, f64::max)
                 * self.hvac.config.airflow_m3_s_per_w;
+            self.hvac.config.configured_design_airflow_m3_s = cfg.design_airflow_m3_s;
+            self.hvac.config.own_max_airflow_m3_s = own_max_airflow_m3_s;
             self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
                 config.name.as_str(),
                 cfg.design_airflow_m3_s,

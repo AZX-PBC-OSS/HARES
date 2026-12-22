@@ -451,6 +451,32 @@ fn shared_washer_spec() -> EquipmentSpec {
     spec
 }
 
+fn typed_data_mut(
+    config: &mut hares_equipment::EquipmentConfig,
+) -> &mut serde_json::Map<String, Value> {
+    let hares_equipment::ConfigPayload::Typed {
+        data: Value::Object(data),
+        ..
+    } = &mut config.payload
+    else {
+        panic!("the equipment config is typed");
+    };
+    data
+}
+
+fn set_appliance_source(config: &mut hares_equipment::EquipmentConfig, col_idx: usize) {
+    let source = serde_json::to_value(hares_types::ScheduleSourceConfig::ColumnRef {
+        col_idx,
+        boundary: hares_types::BoundaryPolicy::Clamp,
+    })
+    .expect("the column source serializes");
+    typed_data_mut(config).insert("appliance_draw_flow_rate_source".to_string(), source);
+}
+
+fn set_compressor_pair_id(config: &mut hares_equipment::EquipmentConfig, pair_id: String) {
+    typed_data_mut(config).insert("compressor_pair_id".to_string(), json!(pair_id));
+}
+
 #[test]
 fn water_heater_replacement_preserves_shared_appliance_apportionment() {
     let (_dir, config) = shared_appliance_config();
@@ -2839,5 +2865,228 @@ fn pre_step_loop_retype_after_warmup_drops_stale_last_known_temps() {
             .iter()
             .any(|chunk| chunk[0] == f64::from(loop_id.0)),
         "re-typed loop must not retain the previous fluid's last-known temperatures"
+    );
+}
+
+#[test]
+fn specless_water_heater_reconciles_when_a_second_washer_joins() {
+    let (_dir, config) = shared_appliance_config();
+    let mut receiver = Dwelling::from_config(config).expect("receiver builds");
+    let source_values = receiver
+        .environment
+        .schedule()
+        .column_names
+        .iter()
+        .position(|name| name.starts_with("appliance_hot_water_draw"))
+        .map(|idx| receiver.environment.schedule().columns[idx].clone())
+        .expect("an appliance draw column supplies the draw shape");
+    let appliance_idx = receiver
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "specless_water_heater_appliance_draw",
+            source_values,
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("the specless heater receives its own derived source");
+    let spec = common::sample_equipment_spec(
+        "Electric Resistance Water Heater",
+        "Specless Water Heater",
+        json!({
+            "loop_id": null,
+            "avg_water_draw_l_per_day": 150.0,
+            "setpoint_c": 51.666666666666664,
+            "fraction_dhw_load_served": 1.0
+        }),
+    );
+    let mut config = spec
+        .typed_config
+        .expect("the water-heater sample carries a typed config");
+    set_appliance_source(&mut config, appliance_idx);
+    let mut equipment =
+        hares_equipment::water_heater::resistance::ResistanceWH::new(config.clone());
+    hares_equipment::Equipment::init(&mut equipment, &config, &receiver.latest_env().clone())
+        .expect("the directly constructed water heater initializes");
+    receiver
+        .add_equipment(Box::new(equipment))
+        .expect("the water heater joins without retained spec metadata");
+
+    let before = receiver.environment.schedule().columns[appliance_idx].clone();
+    let washer_shape = receiver.environment.schedule().columns
+        [receiver.environment.schedule().column_index["hot_water_clothes_washer"]]
+        .clone();
+    let dishwasher_shape = receiver.environment.schedule().columns
+        [receiver.environment.schedule().column_index["hot_water_dishwasher"]]
+        .clone();
+
+    let mut second_washer = shared_washer_spec();
+    second_washer.instance_name = Some("Second Washer".to_string());
+    second_washer
+        .parameters
+        .insert("daily_hot_water_m3".to_string(), json!(0.08));
+    receiver
+        .add_equipment_spec(second_washer)
+        .expect("a second shared washer joins");
+
+    let after = &receiver.environment.schedule().columns[appliance_idx];
+    let baseline_daily_m3 = 0.013_341_747_409_386_258;
+    let expected_scale = (baseline_daily_m3 + 0.08) / baseline_daily_m3;
+    let mut checked = 0usize;
+    for row in 0..before.len() {
+        if before.get(row) > 0.0 && washer_shape.get(row) > 0.0 && dishwasher_shape.get(row) == 0.0
+        {
+            let expected = before.get(row) * expected_scale;
+            let actual = after.get(row);
+            assert!(
+                (actual - expected).abs() <= expected.abs().max(1.0) * 1e-12,
+                "specless heater must aggregate the second washer at row {row}: before={}, expected={expected}, actual={actual}",
+                before.get(row)
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "fixture has shared washer-only draw rows");
+
+    receiver
+        .remove_equipment("Second Washer")
+        .expect("the second shared washer leaves");
+    let restored = &receiver.environment.schedule().columns[appliance_idx];
+    for (row, (actual, expected)) in restored.iter().zip(before.iter()).enumerate() {
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "specless heater must restore its pre-second-washer appliance draw at row {row}"
+        );
+    }
+}
+
+#[test]
+fn specless_forced_air_replacement_repairs_shared_airflow() {
+    let hpxml = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+    let config = base_config_with(&hpxml, Duration::hours(1), None);
+    let cooler_airflow = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().equipment_type.as_ref() == "ASHP Cooler")
+            .and_then(|eq| eq.shared_design_airflow_m3_s())
+            .expect("the paired cooler reports its shared design airflow")
+    };
+    let baseline = Dwelling::from_config(config.clone()).expect("baseline dwelling builds");
+    let pair_id = baseline
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "ASHP Cooler")
+        .and_then(|eq| eq.compressor_pair_id())
+        .expect("the fixture's cooler names its compressor pair")
+        .to_string();
+    let spec = common::sample_equipment_spec(
+        "ASHP Heater",
+        "ASHP Heater",
+        json!({
+            "heating_capacity_w": 60_000.0,
+            "fraction_heating_load_served": 1.0,
+            "compressor_pair_id": pair_id
+        }),
+    );
+    let mut unpaired_builder =
+        DwellingBlueprintBuilder::from_config(config.clone()).expect("unpaired builder");
+    unpaired_builder
+        .remove_equipment("ASHP Heater")
+        .expect("blueprint removes the heater");
+    let unpaired = unpaired_builder.build().expect("unpaired blueprint builds");
+    let standalone_airflow = cooler_airflow(&unpaired);
+    let mut paired_builder =
+        DwellingBlueprintBuilder::from_config(config.clone()).expect("paired builder");
+    paired_builder
+        .remove_equipment("ASHP Heater")
+        .expect("blueprint removes the original heater");
+    paired_builder
+        .add_equipment_spec(spec.clone())
+        .expect("blueprint accepts the paired replacement");
+    let paired = paired_builder.build().expect("paired blueprint builds");
+    let paired_airflow = cooler_airflow(&paired);
+    assert!(
+        paired_airflow > standalone_airflow,
+        "the oversized heater must raise the shared cooler airflow above its own maximum"
+    );
+
+    let mut equipment_config = spec
+        .typed_config
+        .clone()
+        .expect("the heat-pump sample carries a typed config");
+    set_compressor_pair_id(&mut equipment_config, pair_id);
+    typed_data_mut(&mut equipment_config).insert("heating_capacity_w".to_string(), json!(60_000.0));
+    typed_data_mut(&mut equipment_config).insert("zone_id".to_string(), json!(1));
+    let mut equipment = hares_equipment::EquipmentRegistry::new()
+        .create("ASHP Heater", equipment_config.clone())
+        .expect("the directly constructed heat pump is created");
+    hares_equipment::Equipment::init(
+        equipment.as_mut(),
+        &equipment_config,
+        &baseline.latest_env().clone(),
+    )
+    .expect("the directly constructed heat pump initializes");
+    let mut sole_heater_builder =
+        DwellingBlueprintBuilder::from_config(config.clone()).expect("sole-heater builder");
+    sole_heater_builder
+        .remove_equipment("ASHP Heater")
+        .expect("blueprint removes the original heater");
+    sole_heater_builder
+        .remove_equipment("ASHP Cooler")
+        .expect("blueprint removes the cooler");
+    sole_heater_builder
+        .add_equipment_spec(spec.clone())
+        .expect("blueprint accepts the sole heater");
+    let sole_heater = sole_heater_builder.build().expect("sole-heater builds");
+    let standalone_heater_airflow = sole_heater
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "ASHP Heater")
+        .and_then(|eq| eq.shared_design_airflow_m3_s())
+        .expect("the standalone heater reports its own design airflow");
+
+    let mut receiver = Dwelling::from_config(config).expect("receiver dwelling builds");
+    receiver
+        .replace_equipment("ASHP Heater", equipment)
+        .expect("a specless forced-air replacement joins");
+
+    assert_eq!(
+        cooler_airflow(&receiver).to_bits(),
+        paired_airflow.to_bits(),
+        "specless replace-in-kind must re-pair the surviving cooler: live={}, paired={paired_airflow}, standalone={standalone_airflow}",
+        cooler_airflow(&receiver)
+    );
+
+    let removed_cooler = receiver
+        .remove_equipment("ASHP Cooler")
+        .expect("the paired cooler leaves");
+    let heater_airflow = receiver
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "ASHP Heater")
+        .and_then(|eq| eq.shared_design_airflow_m3_s())
+        .expect("the surviving specless heater reports its design airflow");
+    assert_eq!(
+        heater_airflow.to_bits(),
+        standalone_heater_airflow.to_bits(),
+        "removing the cooler must revert the surviving specless heater to its own airflow: \
+         live={heater_airflow}, standalone={standalone_heater_airflow}"
+    );
+    assert_eq!(
+        removed_cooler
+            .shared_design_airflow_m3_s()
+            .expect("the removed cooler reports its airflow")
+            .to_bits(),
+        standalone_airflow.to_bits(),
+        "the removed cooler must leave with its standalone airflow"
+    );
+    receiver
+        .add_equipment(removed_cooler)
+        .expect("the detached cooler rejoins through the trait entrance");
+    assert_eq!(
+        cooler_airflow(&receiver).to_bits(),
+        paired_airflow.to_bits(),
+        "rejoining the cooler restores the shared paired airflow"
     );
 }

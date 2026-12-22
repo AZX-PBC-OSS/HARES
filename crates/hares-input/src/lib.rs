@@ -115,7 +115,8 @@ pub use schedule_resolve::check_hvac_setpoint_invariants;
 pub use schedule_resolve::parse_default_profiles_str;
 pub use schedule_resolve::{
     DefaultProfiles, DefaultScheduleProfile, load_default_profiles,
-    reconcile_live_water_heater_schedules, remap_schedule_column_indices,
+    reconcile_live_water_heater_schedule_infos, reconcile_live_water_heater_schedules,
+    remap_schedule_column_indices, water_heater_schedule_info,
 };
 pub use schedule_resolve::{
     LiveScheduleInjectionContext, ScheduleInjectionContext, inject_schedule_into_live_spec,

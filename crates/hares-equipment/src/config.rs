@@ -522,6 +522,15 @@ pub struct EquipmentConfig {
     /// sees it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hvac_is_backup: bool,
+    /// HPXML source-system identity carried outside the typed payload so
+    /// live roster pairing reads the same identity the spec carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_system_id: Option<String>,
+    /// Distribution-system identity carried outside the typed payload so
+    /// live furnace and central-AC pairing reads the same identity the spec
+    /// carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distribution_system_idref: Option<String>,
     /// HVAC controller capability metadata for this equipment instance.
     /// Carried outside the typed payload like [`Self::zip`] so that
     /// `#[serde(deny_unknown_fields)]` typed config structs never see it.
@@ -586,6 +595,8 @@ impl EquipmentConfig {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            source_system_id: None,
+            distribution_system_idref: None,
             hvac_controller: HvacControllerMetadata::default(),
             #[cfg(test)]
             test_extras: HashMap::new(),
@@ -834,6 +845,8 @@ impl EquipmentConfig {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            source_system_id: None,
+            distribution_system_idref: None,
             hvac_controller: HvacControllerMetadata::default(),
             #[cfg(test)]
             test_extras: HashMap::new(),
@@ -857,6 +870,8 @@ impl EquipmentConfig {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            source_system_id: None,
+            distribution_system_idref: None,
             hvac_controller: HvacControllerMetadata::default(),
             #[cfg(test)]
             test_extras: HashMap::new(),

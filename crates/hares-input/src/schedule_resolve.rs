@@ -19,8 +19,8 @@ use hares_physics::constants::{
 };
 use hares_physics::water_density_kg_m3;
 use hares_types::{
-    BoundaryPolicy, FuelType, HaresError, ScheduleSourceConfig, Warning, normalize_ascii,
-    parse_trimmed_f64,
+    BoundaryPolicy, FuelType, HaresError, ScheduleSourceConfig, Warning, WaterHeaterScheduleInfo,
+    normalize_ascii, parse_trimmed_f64,
 };
 use serde_json::{Map, Value};
 use tracing::warn;
@@ -813,10 +813,11 @@ pub struct LiveScheduleInjectionContext<'a> {
     pub wet_appliance_changed: bool,
     /// Zero-based roster slot the candidate's derived column names use.
     pub water_heater_slot: usize,
-    /// Surviving water-heating specs (excluding a replaced target) whose
-    /// existing `appliance_draw_flow_rate_source` columns are reconciled when
-    /// the water-heater population or a wet appliance changes.
-    pub surviving_water_heater_specs: &'a [EquipmentSpec],
+    /// Surviving water-heating schedule metadata (excluding a replaced
+    /// target) whose existing `appliance_draw_flow_rate_source` columns are
+    /// reconciled when the water-heater population or a wet appliance
+    /// changes.
+    pub surviving_water_heater_specs: &'a [WaterHeaterScheduleInfo],
 }
 
 /// Inject resolved power/event schedule metadata into equipment specs.
@@ -1686,12 +1687,58 @@ fn typed_schedule_column_index(spec: &EquipmentSpec, field: &str) -> Option<usiz
     }
 }
 
+/// The water-heater schedule metadata carried by a spec: class, hot supply
+/// temperature, DHW load share, HPXML source identity, and any existing
+/// appliance-draw column reference.
+pub fn water_heater_schedule_info(spec: &EquipmentSpec) -> WaterHeaterScheduleInfo {
+    WaterHeaterScheduleInfo {
+        class: spec.name.clone(),
+        instance_name: spec.effective_instance_name().to_string(),
+        hot_supply_temp_c: water_heater_hot_supply_temp_c(spec),
+        fraction_dhw_load_served: spec
+            .parameters
+            .get("fraction_dhw_load_served")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0),
+        system_id: spec.system_id.clone(),
+        appliance_draw_column_index: typed_schedule_column_index(
+            spec,
+            "appliance_draw_flow_rate_source",
+        ),
+    }
+}
+
 /// Recompute every listed water heater's existing appliance-draw column for
 /// the current wet-appliance roster and water-heater population. Used when a
 /// returned equipment box rejoins through the trait-object roster API and
 /// changes the hot-water population without a new spec injection.
 pub fn reconcile_live_water_heater_schedules(
     water_heater_specs: &[EquipmentSpec],
+    wet_appliance_specs: &[EquipmentSpec],
+    wh_count: usize,
+    schedule: &mut ScheduleTimeSeries,
+    upsample_factor: u32,
+    pre_period_columns: Option<&[ScheduleColumn]>,
+) -> Result<(), HaresError> {
+    let water_heaters: Vec<WaterHeaterScheduleInfo> = water_heater_specs
+        .iter()
+        .map(water_heater_schedule_info)
+        .collect();
+    reconcile_live_water_heater_schedule_infos(
+        &water_heaters,
+        wet_appliance_specs,
+        wh_count,
+        schedule,
+        upsample_factor,
+        pre_period_columns,
+    )
+}
+
+/// Recompute every listed water heater's existing appliance-draw column from
+/// equipment-owned schedule metadata, for rosters carrying specless
+/// trait-object heaters as well as spec-backed ones.
+pub fn reconcile_live_water_heater_schedule_infos(
+    water_heaters: &[WaterHeaterScheduleInfo],
     wet_appliance_specs: &[EquipmentSpec],
     wh_count: usize,
     schedule: &mut ScheduleTimeSeries,
@@ -1706,7 +1753,7 @@ pub fn reconcile_live_water_heater_schedules(
         .map(|(index, name)| (name.clone(), index))
         .collect();
     reconcile_live_water_heater_appliance_draws(
-        water_heater_specs,
+        water_heaters,
         wet_appliance_specs,
         wh_count,
         &csv_col_map,
@@ -1725,7 +1772,7 @@ pub fn reconcile_live_water_heater_schedules(
 /// shares never scale with the population. A surviving heater whose new
 /// shares contribute nothing zeroes its column rather than leaving stale draw.
 fn reconcile_live_water_heater_appliance_draws(
-    surviving_specs: &[EquipmentSpec],
+    surviving_heaters: &[WaterHeaterScheduleInfo],
     wet_appliance_specs: &[EquipmentSpec],
     wh_count: usize,
     csv_col_map: &HashMap<String, usize>,
@@ -1733,7 +1780,7 @@ fn reconcile_live_water_heater_appliance_draws(
     upsample_factor: u32,
     pre_period_columns: Option<&[ScheduleColumn]>,
 ) -> Result<(), HaresError> {
-    if surviving_specs.is_empty() {
+    if surviving_heaters.is_empty() {
         return Ok(());
     }
     let washers = WetApplianceDraw::all(wet_appliance_specs, "Clothes Washer");
@@ -1762,25 +1809,24 @@ fn reconcile_live_water_heater_appliance_draws(
     } else {
         None
     };
-    for spec in surviving_specs {
-        if !WATER_HEATER_EQUIPMENT.contains(&spec.name.as_str()) {
+    for heater in surviving_heaters {
+        if !WATER_HEATER_EQUIPMENT.contains(&heater.class.as_str()) {
             continue;
         }
-        let washer_daily_l = total_daily_l_for(&washers, spec, wh_count);
-        let dishwasher_daily_l = total_daily_l_for(&dishwashers, spec, wh_count);
-        let Some(col_idx) = typed_schedule_column_index(spec, "appliance_draw_flow_rate_source")
-        else {
+        let washer_daily_l = total_daily_l_for_for_heater(&washers, heater, wh_count);
+        let dishwasher_daily_l = total_daily_l_for_for_heater(&dishwashers, heater, wh_count);
+        let Some(col_idx) = heater.appliance_draw_column_index else {
             if washer_daily_l.is_some() || dishwasher_daily_l.is_some() {
                 return Err(HaresError::Equipment(format!(
                     "water heater '{}' has no appliance_draw_flow_rate_source column to \
                      reconcile at the prospective wet-appliance roster; the live change cannot \
                      install a new source on an already-initialized heater",
-                    spec.effective_instance_name(),
+                    heater.instance_name,
                 )));
             }
             continue;
         };
-        let rho_kg_per_l = water_density_kg_m3(water_heater_hot_supply_temp_c(spec)) / 1000.0;
+        let rho_kg_per_l = water_density_kg_m3(heater.hot_supply_temp_c) / 1000.0;
         let washer_draw = if let (Some(col_idx), Some(daily_l)) = (washer_col, washer_daily_l) {
             let source = schedule.columns[col_idx].clone();
             let mean = column_mean(pre_period_columns, col_idx, &source, upsample_factor);
@@ -1805,13 +1851,13 @@ fn reconcile_live_water_heater_appliance_draws(
             HaresError::Equipment(format!(
                 "water heater '{}': appliance_draw_flow_rate_source points at column {col_idx}, \
                  but the schedule has only {schedule_len} columns",
-                spec.effective_instance_name(),
+                heater.instance_name,
             ))
         })?;
         if column.len() != values.len() {
             return Err(HaresError::Equipment(format!(
                 "water heater '{}': appliance draw column {col_idx} has {} rows, expected {}",
-                spec.effective_instance_name(),
+                heater.instance_name,
                 column.len(),
                 values.len()
             )));
@@ -2189,8 +2235,23 @@ fn inject_water_heater_schedule_columns(
         // of the appliance's daily volume (hotwater_appliances.rb:474-487),
         // in mass at the drawn water's density (the water heater's hot
         // supply temperature), the same conversion the fixture draw runs.
-        let washer_daily_l = total_daily_l_for(washers, spec, wh_count);
-        let dishwasher_daily_l = total_daily_l_for(dishwashers, spec, wh_count);
+        let fraction_dhw_load_served = spec
+            .parameters
+            .get("fraction_dhw_load_served")
+            .and_then(Value::as_f64)
+            .unwrap_or(1.0);
+        let washer_daily_l = total_daily_l_for(
+            washers,
+            fraction_dhw_load_served,
+            spec.system_id.as_deref(),
+            wh_count,
+        );
+        let dishwasher_daily_l = total_daily_l_for(
+            dishwashers,
+            fraction_dhw_load_served,
+            spec.system_id.as_deref(),
+            wh_count,
+        );
         if washer_daily_l.is_some() || dishwasher_daily_l.is_some() {
             let washer_draw = if let (Some(col_idx), Some(daily_l)) = (washer_col, washer_daily_l) {
                 let source = schedule.columns[col_idx].clone();
@@ -2290,7 +2351,12 @@ impl WetApplianceDraw {
     /// rides its attached system alone (`None` for the others); an in-unit
     /// appliance follows the system's FractionDHWLoadServed. `None`: this
     /// system draws none of the appliance's volume.
-    fn share_for(&self, wh: &EquipmentSpec, wh_count: usize) -> Option<f64> {
+    fn share_for(
+        &self,
+        fraction_dhw_load_served: f64,
+        system_id: Option<&str>,
+        wh_count: usize,
+    ) -> Option<f64> {
         if self.daily_l <= 0.0 {
             return None;
         }
@@ -2299,20 +2365,12 @@ impl WetApplianceDraw {
                 return Some(1.0 / wh_count as f64);
             }
             let attached = self.attached_water_heating_system_id.as_deref();
-            if attached
-                .zip(wh.system_id.as_deref())
-                .is_some_and(|(a, b)| a == b)
-            {
+            if attached.zip(system_id).is_some_and(|(a, b)| a == b) {
                 return Some(1.0);
             }
             return None;
         }
-        let fraction = wh
-            .parameters
-            .get("fraction_dhw_load_served")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(1.0);
-        (fraction > 0.0).then_some(fraction)
+        (fraction_dhw_load_served > 0.0).then_some(fraction_dhw_load_served)
     }
 }
 
@@ -2322,12 +2380,13 @@ impl WetApplianceDraw {
 /// single-appliance path produced.
 fn total_daily_l_for(
     draws: &[WetApplianceDraw],
-    wh: &EquipmentSpec,
+    fraction_dhw_load_served: f64,
+    system_id: Option<&str>,
     wh_count: usize,
 ) -> Option<f64> {
     let mut total: Option<f64> = None;
     for draw in draws {
-        let Some(share) = draw.share_for(wh, wh_count) else {
+        let Some(share) = draw.share_for(fraction_dhw_load_served, system_id, wh_count) else {
             continue;
         };
         let contribution = draw.daily_l * share;
@@ -2337,6 +2396,20 @@ fn total_daily_l_for(
         });
     }
     total
+}
+
+/// The same aggregation over a heater's equipment-owned schedule metadata.
+fn total_daily_l_for_for_heater(
+    draws: &[WetApplianceDraw],
+    heater: &WaterHeaterScheduleInfo,
+    wh_count: usize,
+) -> Option<f64> {
+    total_daily_l_for(
+        draws,
+        heater.fraction_dhw_load_served,
+        heater.system_id.as_deref(),
+        wh_count,
+    )
 }
 
 /// The construction error for a schedule file without a column an appliance's
@@ -5622,8 +5695,9 @@ mod tests {
         ]);
         let washers = [shared_washer, in_unit_washer];
 
+        let survivor_info = super::water_heater_schedule_info(&survivor);
         super::reconcile_live_water_heater_appliance_draws(
-            std::slice::from_ref(&survivor),
+            std::slice::from_ref(&survivor_info),
             &washers,
             2,
             &csv_col_map,
@@ -5719,8 +5793,9 @@ mod tests {
             .map(|(index, name)| (name.clone(), index))
             .collect();
 
+        let survivor_info = super::water_heater_schedule_info(&survivor);
         let err = super::reconcile_live_water_heater_appliance_draws(
-            std::slice::from_ref(&survivor),
+            std::slice::from_ref(&survivor_info),
             std::slice::from_ref(&washer),
             1,
             &csv_col_map,

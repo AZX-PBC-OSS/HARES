@@ -2157,6 +2157,21 @@ impl Equipment for HeatPumpWH {
         parameters
     }
 
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+        Some(hares_types::WaterHeaterScheduleInfo {
+            class: "Heat Pump Water Heater".to_string(),
+            instance_name: self.descriptor.name.clone(),
+            hot_supply_temp_c: self
+                .tempering_valve_setpoint_c
+                .unwrap_or(self.configured_setpoint_c),
+            fraction_dhw_load_served: 1.0,
+            system_id: None,
+            appliance_draw_column_index: crate::schedule_helpers::schedule_source_column_index(
+                self.appliance_draw_source.as_ref(),
+            ),
+        })
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

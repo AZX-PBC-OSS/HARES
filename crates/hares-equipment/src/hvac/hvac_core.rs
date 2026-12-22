@@ -413,6 +413,17 @@ pub struct HvacConfig {
     /// `0.0` before the owning equipment init resolves it, which keeps a
     /// direct-core caller on the linear fallback.
     pub design_airflow_m3_s: f64,
+    /// The explicit `design_airflow_m3_s` configured for this unit, retained
+    /// so live roster re-pairing preserves an explicit value.
+    pub configured_design_airflow_m3_s: Option<f64>,
+    /// The unit's own maximum primary-stage airflow [m^3/s], retained so a
+    /// live roster change can revert a shared-pair value to standalone.
+    pub own_max_airflow_m3_s: f64,
+    /// HPXML source-system identity, retained for live pairing resolution.
+    pub source_system_id: Option<String>,
+    /// HPXML distribution-system identity, retained for live pairing
+    /// resolution between a furnace and a central air conditioner.
+    pub distribution_system_idref: Option<String>,
     pub duct_dse: f64,
     /// Zone where duct losses are deposited (e.g. attic, garage, basement).
     /// `None` means duct losses are unrecoverable (lost to outdoors).
@@ -791,6 +802,10 @@ impl HvacEquipment {
                 shr: 1.0,
                 fan_power_w_per_m3_s: DEFAULT_FAN_POWER_W_PER_M3_S,
                 design_airflow_m3_s: 0.0,
+                configured_design_airflow_m3_s: None,
+                own_max_airflow_m3_s: 0.0,
+                source_system_id: None,
+                distribution_system_idref: None,
                 duct_dse: 1.0,
                 duct_zone_id: None,
                 basement_heat_frac: 0.0,
@@ -972,11 +987,27 @@ impl HvacEquipment {
         self.thermostat_fsm.preview_mode_at(env, zone_temp)
     }
 
+    /// Equipment-owned metadata for shared forced-air design-airflow
+    /// resolution across a live roster.
+    #[must_use]
+    pub fn shared_airflow_info(&self) -> crate::SharedAirflowInfo {
+        crate::SharedAirflowInfo {
+            own_max_airflow_m3_s: (self.config.own_max_airflow_m3_s.is_finite()
+                && self.config.own_max_airflow_m3_s > 0.0)
+                .then_some(self.config.own_max_airflow_m3_s),
+            configured_design_airflow_m3_s: self.config.configured_design_airflow_m3_s,
+            source_system_id: self.config.source_system_id.clone(),
+            distribution_system_idref: self.config.distribution_system_idref.clone(),
+        }
+    }
+
     pub fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
         self.thermostat_fsm.clear_control_preparation();
         self.controller = config.hvac_controller;
         self.hvac_sequence_rank = config.hvac_sequence_rank;
         self.hvac_is_backup = config.hvac_is_backup;
+        self.config.source_system_id = config.source_system_id.clone();
+        self.config.distribution_system_idref = config.distribution_system_idref.clone();
         self.force_ideal_capacity = false;
         self.config.name.clone_from(&config.name);
         self.config.zone_id = Some(resolve_served_zone(config, self.config.zone_id)?);

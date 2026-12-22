@@ -619,6 +619,22 @@ fn validate_equipment_signal<E: Equipment + ?Sized>(
     PreparedControlSignal::new(signal).validate(equipment)
 }
 
+/// Equipment-owned forced-air metadata used to resolve shared blower design
+/// airflow across a live roster without a retained [`hares_input::EquipmentSpec`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedAirflowInfo {
+    /// The unit's own maximum primary-stage airflow [m^3/s], before any
+    /// shared-pair override.
+    pub own_max_airflow_m3_s: Option<f64>,
+    /// The explicit `design_airflow_m3_s` the unit was configured with,
+    /// when present.
+    pub configured_design_airflow_m3_s: Option<f64>,
+    /// HPXML source-system identity, the heat-pump pair-key fallback.
+    pub source_system_id: Option<String>,
+    /// HPXML distribution-system identity pairing a furnace and central AC.
+    pub distribution_system_idref: Option<String>,
+}
+
 /// Common interface implemented by all equipment models.
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
@@ -1069,6 +1085,13 @@ pub trait Equipment: Send + Sync {
     /// derived fan power), never resetting runtime state. The default is a
     /// no-op for equipment with no shared forced-air blower.
     fn set_shared_design_airflow_m3_s(&mut self, _airflow_m3_s: f64) {}
+
+    /// The unit's own forced-air blower metadata, when it participates in
+    /// shared design-airflow resolution. The default is `None` for equipment
+    /// without a shared forced-air blower.
+    fn shared_airflow_info(&self) -> Option<SharedAirflowInfo> {
+        None
+    }
 
     /// Supplies the paired cooling compressor's delivered runtime fraction
     /// for the current step's crankcase interlock. The heater clears this
@@ -1799,6 +1822,12 @@ pub trait Equipment: Send + Sync {
     /// one. The default is `None` for non-wet equipment; wet appliances return
     /// their config-derived values, including an explicit zero draw.
     fn wet_appliance_schedule_info(&self) -> Option<hares_types::WetApplianceScheduleInfo> {
+        None
+    }
+
+    /// Hot-water schedule metadata for a water heater, when this equipment is
+    /// one. The default is `None` for non-water-heating equipment.
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
         None
     }
 

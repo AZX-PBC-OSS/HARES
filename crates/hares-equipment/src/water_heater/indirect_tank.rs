@@ -466,6 +466,19 @@ impl Equipment for IndirectTank {
         ]
     }
 
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+        Some(hares_types::WaterHeaterScheduleInfo {
+            class: "Indirect Tank".to_string(),
+            instance_name: self.descriptor.name.clone(),
+            hot_supply_temp_c: self.hot_draw_temp_c.unwrap_or(self.configured_setpoint_c),
+            fraction_dhw_load_served: 1.0,
+            system_id: None,
+            appliance_draw_column_index: crate::schedule_helpers::schedule_source_column_index(
+                self.appliance_draw_source.as_ref(),
+            ),
+        })
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

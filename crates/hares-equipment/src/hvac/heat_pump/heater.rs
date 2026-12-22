@@ -619,6 +619,10 @@ impl Equipment for HeatPumpHeaterCore {
         self.hvac.config.design_airflow_m3_s = airflow_m3_s;
     }
 
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        Some(self.hvac.shared_airflow_info())
+    }
+
     fn crankcase_threshold_c(&self) -> Option<f64> {
         (self.crankcase_rated_w > 0.0).then_some(self.crankcase_threshold_c)
     }
@@ -1432,6 +1436,8 @@ impl HeatPumpHeaterCore {
                 0.0
             };
         }
+        self.hvac.config.configured_design_airflow_m3_s = cfg.common.design_airflow_m3_s;
+        self.hvac.config.own_max_airflow_m3_s = own_max_airflow_m3_s;
         self.hvac.config.design_airflow_m3_s =
             super::super::core_config::resolve_design_airflow_m3_s(
                 config.name.as_str(),

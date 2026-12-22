@@ -1185,6 +1185,7 @@ impl Dwelling {
                 staged_detached
                     .as_ref()
                     .map(|staged| (&staged.spec, &staged.override_root)),
+                Some(eq.as_ref()),
             )
             .map_err(|err| reject_candidate(err, eq.as_mut()))?;
         let mut joined_warnings: Vec<Warning> = Vec::new();
@@ -1535,13 +1536,9 @@ impl Dwelling {
             }
         };
         let shared_airflow =
-            self.plan_roster_shared_airflow(|candidate| candidate == name, None)?;
-        let evicted_airflow_m3_s = match self.live_equipment_specs.get(name) {
-            Some(spec) => {
-                self.standalone_shared_airflow_m3_s(spec, &self.live_override_root_for(name))?
-            }
-            None => None,
-        };
+            self.plan_roster_shared_airflow(|candidate| candidate == name, None, None)?;
+        let evicted_airflow_m3_s =
+            self.evicted_standalone_airflow_m3_s(self.equipment[pos].as_ref())?;
         super::live_spec::apply_shared_airflow_updates(
             &mut self.equipment,
             &shared_airflow.survivor_updates,
@@ -1666,6 +1663,7 @@ impl Dwelling {
             };
         let shared_airflow = self.plan_roster_shared_airflow(
             |candidate| removed_names.iter().any(|removed| removed == candidate),
+            None,
             None,
         )?;
         super::live_spec::apply_shared_airflow_updates(
@@ -1970,14 +1968,12 @@ impl Dwelling {
                         .as_ref()
                         .zip(staged.candidate_override_root.as_ref())
                 }),
+                Some(new_equipment.as_ref()),
             )
             .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
-        let evicted_airflow_m3_s = match self.live_equipment_specs.get(name) {
-            Some(spec) => self
-                .standalone_shared_airflow_m3_s(spec, &self.live_override_root_for(name))
-                .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?,
-            None => None,
-        };
+        let evicted_airflow_m3_s = self
+            .evicted_standalone_airflow_m3_s(self.equipment[pos].as_ref())
+            .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
         // The evicted equipment's deferred step warnings drain before it
         // leaves: unstamped before the first step, stamped with the step in
         // flight after. Every call into equipment code happens before the
