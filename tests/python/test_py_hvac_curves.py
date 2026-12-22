@@ -817,8 +817,9 @@ class TestTwoStageMultiResolution:
     DURATION_S = 6 * 3600
     HEATING_START = "2019-01-01T00:00:00"
     # Mid-afternoon local start keeps the 6-hour cooling window on the July
-    # design peak so the two-stage cooler reaches its high stage.
-    COOLING_START = "2019-07-15T16:00:00"
+    # design peak so the two-stage cooler reaches its high stage and lands its
+    # low stage mid-bracket at every resolution.
+    COOLING_START = "2019-07-15T14:00:00"
 
     @pytest.mark.parametrize(
         "time_res_s", [60, 900, 3600], ids=["60s", "900s", "3600s"]
