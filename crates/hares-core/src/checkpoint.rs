@@ -1060,10 +1060,9 @@ impl DwellingCheckpoint {
     }
 
     /// Initial JSON buffer capacity for [`Self::to_json_bytes`]. A typical
-    /// dwelling checkpoint is slightly over 16 KiB; starting from 32 KiB
-    /// avoids the growth reallocation and 16 KiB copy that the default
-    /// doubling Vec buffer pays just past the 16 KiB boundary.
-    const CHECKPOINT_JSON_INITIAL_CAPACITY: usize = 32 * 1024;
+    /// dwelling checkpoint is about 16.4 KiB, so 17 KiB covers it in one
+    /// allocation without reserving the full doubled 32 KiB buffer per home.
+    const CHECKPOINT_JSON_INITIAL_CAPACITY: usize = 17 * 1024;
 
     /// Validates the JSON-checked checkpoint sections (see
     /// [`Self::validate_for_json`]) and serializes the checkpoint to JSON bytes.
