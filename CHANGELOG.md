@@ -160,8 +160,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   bldg 2344 from 172 to 0 and bldg 3243 from 164 to 0 one-step dropouts) and
   26 of 38 evaluated homes improving 15-minute electric RMSE relative to the
   prior branch head, with no new systematic annual heating or cooling bias.
-  The frame and fleet golden manifests move under the port refresh and are not
-  re-captured in this change.
+  Eleven frame and fleet golden manifests are re-captured cleanly with
+  `git_dirty=false` under default and `-F dst` `compare-all`;
+  `resstock_2025_fleet` stays bitwise identical.
 
 - Fixed: the thermal step couples its state-dependent conductances exactly
   through the discrete operator, and the ideal-capacity solve nets the

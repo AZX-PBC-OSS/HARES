@@ -993,8 +993,18 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    d.solver_feedback_actor
-                        .collect_and_solve(&d.equipment, &mut d.thermal_solver);
+                    // When the natural-ventilation interlock does not consume
+                    // the solved delivery, defer the ideal-capacity solve to
+                    // the pre-thermal refresh so it runs once against the
+                    // current non-HVAC ports instead of being repeated after
+                    // independent and electrical equipment step.
+                    if nv_closes {
+                        d.solver_feedback_actor
+                            .collect_and_solve(&d.equipment, &mut d.thermal_solver);
+                    } else {
+                        d.solver_feedback_actor
+                            .collect_shares(&d.equipment, &d.thermal_solver);
+                    }
                     // One-way latch: when the open-window solve produced
                     // natural-ventilation flow and an ideal unit will deliver,
                     // close the windows once and re-solve. The latch never
@@ -1351,15 +1361,17 @@ impl StepPipeline {
     /// entry ran). Sequential HVAC groups then solve live against the
     /// refreshed background.
     fn refresh_pre_thermal_ports_and_ideal_capacities(&mut self, d: &mut Dwelling) -> Result<()> {
-        if !d
+        let changed = d
             .thermal_solver
-            .refresh_prepared_port_inputs(&d.ports, &d.latest_env)?
-        {
+            .refresh_prepared_port_inputs(&d.ports, &d.latest_env)?;
+        let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
+        if !changed && nv_closes {
             return Ok(());
         }
         d.solver_feedback_actor
             .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
-        if d.thermal_solver.natural_ventilation_closes_on_hvac()
+        if changed
+            && nv_closes
             && !d.step_close_windows_for_hvac
             && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0
             && d.solver_feedback_actor.any_indoor_hvac_will_deliver(

@@ -1926,9 +1926,26 @@ Maturin builds against the Python in the active virtualenv. Verify with
   from 164 to 0, bldg 54372 from 85 to 16, bldg 30808 from 42 to 3), improves
   26 of 38 evaluated homes' 15-minute electric RMSE relative to the prior
   branch head, and shows no new systematic annual bias (median base-to-new
-  cooling change `+0.79` percent and heating change `-1.03` percent). The
-  frame and fleet golden manifest digests move under the pre-thermal port
-  refresh and are not re-captured in this entry.
+  cooling change `+0.79` percent and heating change `-1.03` percent).
+  Eleven frame and fleet golden manifests re-captured cleanly from the
+  committed tree with `git_dirty=false` under default and `-F dst`
+  `compare-all` (`resstock_2025_fleet` stays bitwise identical): every moved
+  product digest changes, with representative metric movements
+  `consumer_shape_900s` (comfort 8655.50 to 8656.25 h, duct loss 36.1670 to
+  35.6597 kWh, cooling 3671.02 to 3670.82 kWh), `der_pv_battery_900s` (duct
+  loss -1.5127 to -1.5083 kWh), `der_pv_battery_ev_900s` (comfort 163.50 to
+  163.25 h, duct loss -2.7191 to -2.6845 kWh, cooling 30.147 to 29.935 kWh),
+  `economizer_shoulder_season` (cooling 22.641 to 22.414 kWh, heating
+  228.088 to 228.627 kWh), `fleet_mixed_offset` (comfort 163.0 to 168.0 h,
+  heating 1075.63 to 1087.85 kWh), `fleet_same_offset_300s` (comfort 46.67
+  to 46.75 h, cooling 7.619 to 7.642 kWh), `full_year_hourly` (comfort
+  8568.0 to 8593.0 h, duct loss 1687.18 to 1683.94 kWh, cooling 813.01 to
+  826.49 kWh), `leap_year_february_900s` (comfort 96.00 to 95.75 h, heating
+  198.484 to 197.687 kWh), `month_boundary_billing_3600s` (heating 747.153
+  to 747.271 kWh), `weather_wrap_900s` (heating 298.135 to 298.561 kWh), and
+  `full_year_900s_dst` under `-F dst` (comfort 8656.75 to 8602.00 h, duct
+  loss 1517.51 to 1512.73 kWh, heating 10355.03 to 10314.86 kWh, cooling
+  579.851 to 568.607 kWh).
 
 - 2026-12-21: Full-column Woodbury thermal coupling, ideal-capacity input
   netting, and floor-buoyancy late-gain repair. State-dependent airflow

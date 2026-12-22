@@ -3161,6 +3161,18 @@ fn standalone_cooling_system_leads_heating_backed_ideal_hvac_in_cooling_cascade(
 
     let mut saw_capacity_limited_cascade = false;
     for _ in 0..4 {
+        // Lower the cooling setpoint below the afternoon zone temperature so
+        // the standalone AC leaves its hysteresis deadband and calls cooling
+        // alongside the trailing Ideal HVAC.
+        let cooling_call = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: None,
+            cooling_setpoint_c: Some(21.0),
+            deadband_c: None,
+        };
+        for name in ["Air Conditioner", "Ideal HVAC"] {
+            dwelling.apply_control(name, cooling_call.clone());
+        }
+        reference.apply_control("Ideal HVAC", cooling_call);
         dwelling.step().expect("cooling step runs");
         reference.step().expect("reference cooling step runs");
         let ac_sensible = core_output(&dwelling, "Air Conditioner")

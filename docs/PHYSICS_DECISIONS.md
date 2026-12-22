@@ -6076,13 +6076,13 @@ tree the committed-fixture 3600 s versus 300 s drift measures `+0.1324`
 percent winter heating and `+0.8718` percent summer cooling
 (`tests/bestest/timestep_sweep.rs`), within the 2 percent bound, and the
 14-day BESTEST sweeps stay within the unconditional 5 percent bound (worst
-Case 640 heating drift is 3.54 percent). The twelve golden manifests from the
-earlier combined state were re-captured cleanly with `git_dirty=false`
-(movements in `docs/python.md` under "Numeric changes"; alignment record in
-`docs/alignment/DIVERGENCES.md` D-067); the later pre-thermal port refresh in
-the new section below moves their outputs again and they are not re-captured
-by this record. The ten active BESTEST cases are re-measured on the combined
-tree: Case 600 heating `5410.42` and cooling
+Case 640 heating drift is 3.54 percent). All twelve golden manifests are clean
+with `git_dirty=false` under default and `-F dst` `compare-all`; the eleven
+moved frame and fleet manifests are re-captured from the committed tree while
+`resstock_2025_fleet` stays bitwise identical (movements in `docs/python.md`
+under "Numeric changes"; alignment record in
+`docs/alignment/DIVERGENCES.md` D-067). The ten active BESTEST cases are
+re-measured on the combined tree: Case 600 heating `5410.42` and cooling
 `6064.25` kWh, Case 640 heating energy `3460.41` kWh, Case 650 cooling
 `5134.54` kWh, Case 900 heating `2349.66` and cooling `2332.23` kWh, Case
 920 heating `4236.72` and cooling `2843.15` kWh, Case 950 cooling `756.98`
@@ -6170,9 +6170,10 @@ refinement unconditionally within 5 percent of the finest limit (worst
 diagnostic only; the opt-in annual provenance test remains available with
 `cargo test --release -p hares-core --test bestest
 timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
--- --exact --ignored --nocapture`. The golden manifests moved under the
-earlier combined repairs and were recaptured then; the later pre-thermal port
-refresh moves them again and no clean-tree recapture is recorded here. Environmental, prepared, and
+-- --exact --ignored --nocapture`. The eleven moved frame and fleet golden
+manifests were re-captured cleanly from the committed tree with
+`git_dirty=false` under default and `-F dst` `compare-all`; `resstock_2025_fleet`
+stays bitwise identical. Environmental, prepared, and
 late-arrival target landing is pinned by
 `crates/hares-envelope/tests/ideal_capacity_netting.rs` (including the
 sunlit-zone snapshot restore cases), with additional delivery checks in

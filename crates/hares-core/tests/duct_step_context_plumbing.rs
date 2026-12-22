@@ -184,26 +184,45 @@ fn snapshot_events(log: &SpyLog) -> Vec<SpyEvent> {
     log.lock().expect("spy log lock").clone()
 }
 
-/// Asserts the log alternates one context delivery before each ideal
-/// evaluation pass, with no ideal pass before the first delivery, and returns
-/// the delivered contexts.
+/// Asserts every context delivery precedes its ideal evaluation pass, with no
+/// ideal pass before the first delivery and at least one ideal pass after the
+/// latest delivery, and returns the delivered contexts. A refreshed
+/// pre-thermal solve may evaluate ideal targets more than once per prepare
+/// pass, so a delivery is followed by one or more ideal evaluations before
+/// the next context delivery.
 fn assert_context_precedes_each_ideal_pass(events: &[SpyEvent]) -> Vec<DuctStepContext> {
     assert!(
-        !events.is_empty() && events.len().is_multiple_of(2),
-        "expected alternating Context/IdealTarget pairs, got {events:?}"
+        !events.is_empty(),
+        "expected context deliveries and ideal evaluations, got {events:?}"
     );
     let mut contexts = Vec::new();
-    for pair in events.as_chunks::<2>().0 {
-        match &pair[0] {
-            SpyEvent::Context(ctx) => contexts.push(*ctx),
-            other => panic!("expected a context delivery before ideal evaluation, got {other:?}"),
+    let mut ideal_since_context = false;
+    for event in events {
+        match event {
+            SpyEvent::Context(ctx) => {
+                assert!(
+                    contexts.is_empty() || ideal_since_context,
+                    "each context delivery must be followed by an ideal evaluation before the                      next context delivery, got {events:?}"
+                );
+                contexts.push(*ctx);
+                ideal_since_context = false;
+            }
+            SpyEvent::IdealTarget => {
+                assert!(
+                    !contexts.is_empty(),
+                    "an ideal evaluation must follow a context delivery, got {events:?}"
+                );
+                ideal_since_context = true;
+            }
+            SpyEvent::CallPreview => {
+                panic!("unexpected call preview in the ideal pass log: {events:?}")
+            }
         }
-        assert_eq!(
-            pair[1],
-            SpyEvent::IdealTarget,
-            "each context delivery must be followed by an ideal evaluation pass"
-        );
     }
+    assert!(
+        ideal_since_context,
+        "the latest context delivery must be followed by an ideal evaluation, got {events:?}"
+    );
     contexts
 }
 
@@ -353,7 +372,11 @@ fn open_window_latch_reprepare_delivers_context_before_ideal_evaluation() {
         log.lock().expect("spy log lock").clear();
         dwelling.step().expect("the mid-band step succeeds");
         let events = snapshot_events(&log);
-        if events.len() >= 4 {
+        let contexts = events
+            .iter()
+            .filter(|event| matches!(event, SpyEvent::Context(_)))
+            .count();
+        if contexts >= 2 {
             saw_two_prepares = Some((step, events));
             break;
         }

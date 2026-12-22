@@ -3767,12 +3767,11 @@ the references' differing scopes.
 - **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
   combined tree's 3600 s versus 300 s drift measures `+0.1324` percent winter
   heating and `+0.8718` percent summer cooling, within the 2 percent bound
-  (`tests/bestest/timestep_sweep.rs`). The twelve golden manifests were
-  re-captured cleanly at the earlier combined state with `git_dirty=false`
-  under default and `-F dst` `compare-all` (movements in `docs/python.md`
-  under "Numeric changes"); the later pre-thermal port refresh and dual-bound
-  repairs move the frame and fleet outputs again and are not re-captured by
-  this record. `solve_ideal_capacity_for_target` nets the current
+  (`tests/bestest/timestep_sweep.rs`). All twelve golden manifests are clean
+  (`git_dirty: false`) under default and `-F dst` `compare-all`; the eleven
+  moved frame and fleet manifests are re-captured cleanly from the committed
+  tree while `resstock_2025_fleet` stays bitwise identical (movements in
+  `docs/python.md` under "Numeric changes"). `solve_ideal_capacity_for_target` nets the current
   step's non-port environmental zone-column injection (window solar,
   exterior-skin share, and interior ScriptF longwave) alongside the prepare
   build's full non-HVAC port input vector (convective, radiant, and shortwave
