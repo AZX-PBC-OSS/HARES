@@ -3390,7 +3390,7 @@ impl ThermalSolver {
     /// Capture the committed state `resolve_internal` must restore when either
     /// phase fails, reusing preallocated buffers so the steady-state hot path
     /// stays allocation-free.
-    #[inline(never)]
+    #[inline(always)]
     fn capture_resolve_backup(&mut self) {
         {
             let backup = &mut self.resolve_backup;

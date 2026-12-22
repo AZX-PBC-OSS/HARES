@@ -1059,12 +1059,20 @@ impl DwellingCheckpoint {
         Ok(())
     }
 
+    /// Initial JSON buffer capacity for [`Self::to_json_bytes`]. A typical
+    /// dwelling checkpoint is slightly over 16 KiB; starting from 32 KiB
+    /// avoids the growth reallocation and 16 KiB copy that the default
+    /// doubling Vec buffer pays just past the 16 KiB boundary.
+    const CHECKPOINT_JSON_INITIAL_CAPACITY: usize = 32 * 1024;
+
     /// Validates the JSON-checked checkpoint sections (see
     /// [`Self::validate_for_json`]) and serializes the checkpoint to JSON bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, HaresError> {
         self.validate_for_json()?;
-        serde_json::to_vec(self)
-            .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))
+        let mut bytes = Vec::with_capacity(Self::CHECKPOINT_JSON_INITIAL_CAPACITY);
+        serde_json::to_writer(&mut bytes, self)
+            .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))?;
+        Ok(bytes)
     }
 
     /// Persist checkpoint atomically with SHA-256 integrity checksum.

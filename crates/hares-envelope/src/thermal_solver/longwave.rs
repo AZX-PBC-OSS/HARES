@@ -686,7 +686,7 @@ fn try_local_skin_certified_solve(
 /// for the transient hot path.
 #[cold]
 #[inline(never)]
-fn full_bracket_skin_solve(
+fn full_bracket_skin_solve<const NATURAL: bool>(
     balance: &SkinBalance,
     step: &SkinStepEnv,
     y_guess: f64,
@@ -705,7 +705,11 @@ fn full_bracket_skin_solve(
         // `safeguarded_newton_with_stats_early_certification` reads only the
         // residual at the initial bracket endpoints `skin_y_lo` / `skin_y_hi`.
         if y_bits == lo_bits || y_bits == hi_bits {
-            let point = balance.residual(y);
+            let point = if NATURAL {
+                balance.natural_residual(y)
+            } else {
+                balance.residual(y)
+            };
             return ScalarSample {
                 residual: point.residual,
                 derivative: f64::NAN,
@@ -715,6 +719,8 @@ fn full_bracket_skin_solve(
             && let Some(cached) = initial_guess_sample
         {
             cached
+        } else if NATURAL {
+            balance.natural_sample(y)
         } else {
             balance.sample(y)
         };
@@ -742,6 +748,8 @@ fn full_bracket_skin_solve(
         && b == root_bits
     {
         p
+    } else if NATURAL {
+        balance.natural_sample(outcome.root)
     } else {
         balance.sample(outcome.root)
     };
@@ -785,7 +793,7 @@ fn solve_exterior_skin(
     ) {
         return Ok(outcome);
     }
-    full_bracket_skin_solve(balance, step, y_guess, guess_sample, iterations)
+    full_bracket_skin_solve::<false>(balance, step, y_guess, guess_sample, iterations)
 }
 
 /// Cold error constructor for a non-finite wind input on the exterior
@@ -1299,7 +1307,7 @@ impl ThermalSolver {
         u: &mut DVector<f64>,
         env: &EnvironmentState,
     ) -> std::result::Result<(), HaresError> {
-        self.apply_exterior_longwave_forcing_with_wind(
+        self.apply_exterior_longwave_forcing_with_wind::<false>(
             u,
             env.weather.outdoor_temp_c,
             env.weather.sky_temp_c,
@@ -1321,7 +1329,7 @@ impl ThermalSolver {
         t_sky_raw: f64,
         solar_irradiance: &[SurfaceIrradiance],
     ) -> std::result::Result<(), HaresError> {
-        self.apply_exterior_longwave_forcing_with_wind(
+        self.apply_exterior_longwave_forcing_with_wind::<true>(
             u,
             t_ext,
             t_sky_raw,
@@ -1333,7 +1341,7 @@ impl ThermalSolver {
 
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
-    fn apply_exterior_longwave_forcing_with_wind(
+    fn apply_exterior_longwave_forcing_with_wind<const DESIGN_DAY: bool>(
         &mut self,
         u: &mut DVector<f64>,
         t_ext: f64,
@@ -1658,47 +1666,56 @@ impl ThermalSolver {
                         * (irr.direct_w_m2 + irr.diffuse_w_m2 + irr.reflected_w_m2)
                 })
                 .unwrap_or(0.0);
-            let solar_w_bits = solar_w.to_bits();
-            let t_node_bits = t_node_c.to_bits();
             let warm_surface_temp_c = self.exterior_surface_temps[i];
-            let env_key = SkinPointEnvKey {
-                air_temp_bits,
-                sky_temp_bits,
-                solar_w_bits,
-                wind_speed_bits,
-                wind_dir_bits,
-                t_node_bits,
-                warm_temp_bits: warm_surface_temp_c.to_bits(),
-            };
-            let point = match &prep.memo {
-                ExteriorSurfaceMemo::Skin(cached) if cached.env_key.matches(&env_key) => {
-                    EliminatedSkinPoint {
-                        root: cached.y,
-                        t_surface_c: cached.t_surface_c,
-                        injected_w: cached.injected_w,
-                        q_lw_w: cached.q_lw_w,
-                        derivative: cached.derivative,
-                        #[cfg(feature = "observe")]
-                        iterations: 0,
-                        #[cfg(feature = "observe")]
-                        memo_hit: true,
-                        #[cfg(feature = "observe")]
-                        used_full_bracket: false,
-                        #[cfg(feature = "observe")]
-                        bracket_width_k: cached.bracket_width_k,
-                        #[cfg(feature = "observe")]
-                        residual: cached.residual,
-                    }
-                }
-                _ => solve_eliminated_skin_miss(
+            let point = if DESIGN_DAY {
+                solve_eliminated_skin_miss_design_day(
                     info,
                     prep,
-                    &env_key,
                     &skin_step_env,
                     solar_w,
                     t_node_c,
                     warm_surface_temp_c,
-                )?,
+                )?
+            } else {
+                let env_key = SkinPointEnvKey {
+                    air_temp_bits,
+                    sky_temp_bits,
+                    solar_w_bits: solar_w.to_bits(),
+                    wind_speed_bits,
+                    wind_dir_bits,
+                    t_node_bits: t_node_c.to_bits(),
+                    warm_temp_bits: warm_surface_temp_c.to_bits(),
+                };
+                match &prep.memo {
+                    ExteriorSurfaceMemo::Skin(cached) if cached.env_key.matches(&env_key) => {
+                        EliminatedSkinPoint {
+                            root: cached.y,
+                            t_surface_c: cached.t_surface_c,
+                            injected_w: cached.injected_w,
+                            q_lw_w: cached.q_lw_w,
+                            derivative: cached.derivative,
+                            #[cfg(feature = "observe")]
+                            iterations: 0,
+                            #[cfg(feature = "observe")]
+                            memo_hit: true,
+                            #[cfg(feature = "observe")]
+                            used_full_bracket: false,
+                            #[cfg(feature = "observe")]
+                            bracket_width_k: cached.bracket_width_k,
+                            #[cfg(feature = "observe")]
+                            residual: cached.residual,
+                        }
+                    }
+                    _ => solve_eliminated_skin_miss(
+                        info,
+                        prep,
+                        &env_key,
+                        &skin_step_env,
+                        solar_w,
+                        t_node_c,
+                        warm_surface_temp_c,
+                    )?,
+                }
             };
 
             self.exterior_surface_temps[i] = point.t_surface_c;
@@ -2046,6 +2063,354 @@ impl ThermalSolver {
 #[cfg(test)]
 #[path = "../../../../tests/support/tracing_capture.rs"]
 mod tracing_capture;
+
+// Design-day exterior-skin solver additions, kept after the runtime hot path
+// so the runtime functions retain their source order and code layout.
+impl SkinBalance {
+    #[inline(always)]
+    fn natural_point<const WITH_DERIVATIVE: bool>(&self, y: f64) -> SkinBalancePoint {
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let t_surface_c = self.air_temp_c + y3;
+        let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+        let t_surface_k2 = t_surface_k * t_surface_k;
+        let q_lw_w = self.h_lwr_inj - self.e_factor * (t_surface_k2 * t_surface_k2);
+        let (slope_pos, slope_neg) = self.convection.natural_slopes();
+        let (h_w_m2_k, dh_d_delta) = if y > 0.0 {
+            let h = slope_pos * y;
+            let dh = if WITH_DERIVATIVE {
+                if h > 0.0 { slope_pos } else { f64::NAN }
+            } else {
+                0.0
+            };
+            (h, dh)
+        } else if y < 0.0 {
+            let h = slope_neg * -y;
+            let dh = if WITH_DERIVATIVE {
+                if h > 0.0 { -slope_neg } else { f64::NAN }
+            } else {
+                0.0
+            };
+            (h, dh)
+        } else {
+            (0.0, if WITH_DERIVATIVE { f64::NAN } else { 0.0 })
+        };
+        let g_live = h_w_m2_k * self.area_m2;
+        let delta_q_conv = (g_live - self.g_base) * (self.air_temp_c - t_surface_c);
+        let qd_total_w = self.solar_w + q_lw_w + delta_q_conv;
+        let residual = t_surface_c - self.t_surf_init - qd_total_w * self.rad_res_k_w;
+        let derivative = if WITH_DERIVATIVE {
+            let d_t_surface_d_y = 3.0 * y2;
+            let dq_lwr_dt = -4.0 * self.e_factor * (t_surface_k2 * t_surface_k);
+            let d_delta_q_conv_dy = self.area_m2 * dh_d_delta * (self.air_temp_c - t_surface_c)
+                - (g_live - self.g_base) * d_t_surface_d_y;
+            d_t_surface_d_y - (dq_lwr_dt * d_t_surface_d_y + d_delta_q_conv_dy) * self.rad_res_k_w
+        } else {
+            f64::NAN
+        };
+        SkinBalancePoint {
+            residual,
+            derivative,
+            q_lw_w,
+            t_surface_c,
+            qd_total_w,
+        }
+    }
+
+    #[inline(always)]
+    fn natural_residual(&self, y: f64) -> SkinBalancePoint {
+        self.natural_point::<false>(y)
+    }
+
+    #[inline(always)]
+    fn natural_sample(&self, y: f64) -> SkinBalancePoint {
+        self.natural_point::<true>(y)
+    }
+
+    #[inline(always)]
+    fn natural_only(&self) -> bool {
+        self.convection.natural_slopes_if_unforced().is_some()
+    }
+}
+
+/// Completes the interior bracket certificate for an iterate whose Newton
+/// step lies within half the tolerance. Kept out of line so the main Newton
+/// loop does not speculate the next-representable-float bracketing work on
+/// every iteration; returning `None` defers to the full-bracket kernel.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn certify_skin_solve(
+    balance: &SkinBalance,
+    step: &SkinStepEnv,
+    x: f64,
+    f_x: SkinBalancePoint,
+    updated_lo: bool,
+    lo: f64,
+    hi: f64,
+    half_tol: f64,
+    x_tol: f64,
+    iterations: u32,
+) -> Option<SkinSolveOutcome> {
+    let cert_x = if updated_lo {
+        (lo + half_tol).max(lo.next_up())
+    } else {
+        (hi - half_tol).min(hi.next_down())
+    };
+    if !(cert_x > lo && cert_x < hi) {
+        return None;
+    }
+    let f_cert = balance.natural_residual(cert_x);
+    if !f_cert.residual.is_finite() {
+        return None;
+    }
+    if f_cert.residual == 0.0 {
+        let point = balance.natural_sample(cert_x);
+        return Some(SkinSolveOutcome {
+            root: cert_x,
+            iterations,
+            bracket_width_k: 0.0,
+            residual: 0.0,
+            t_surface_c: point.t_surface_c,
+            injected_w: point.qd_total_w * balance.rad_frac,
+            q_lw_w: point.q_lw_w,
+            point,
+            #[cfg(feature = "observe")]
+            used_full_bracket: false,
+        });
+    }
+    if !bracket_straddles_zero(f_x.residual, f_cert.residual) {
+        // The full solver would enter its forced-bisection branch.
+        return None;
+    }
+    let width = if updated_lo { cert_x - x } else { x - cert_x };
+    if width > x_tol {
+        return None;
+    }
+    let choose_x = if updated_lo {
+        f_x.residual.abs() <= f_cert.residual.abs()
+    } else {
+        f_cert.residual.abs() > f_x.residual.abs()
+    };
+    let (root, point) = if choose_x {
+        (x, f_x)
+    } else {
+        (cert_x, balance.natural_sample(cert_x))
+    };
+    Some(SkinSolveOutcome {
+        root,
+        iterations,
+        bracket_width_k: width * step.skin_max_slope,
+        residual: point.residual,
+        t_surface_c: point.t_surface_c,
+        injected_w: point.qd_total_w * balance.rad_frac,
+        q_lw_w: point.q_lw_w,
+        point,
+        #[cfg(feature = "observe")]
+        used_full_bracket: false,
+    })
+}
+
+/// Early-certified Newton continuation for a warm start whose residual needs
+/// more than the two local fast-path iterations before it can certify.
+///
+/// This mirrors the full-bracket safeguarded-Newton early-certification path
+/// on the plain Newton/certification sequence, without evaluating the broad
+/// bracket endpoints. It returns `None` whenever the trajectory leaves that
+/// sequence or certification cannot close, so callers fall back to the
+/// full-bracket kernel and preserve the same result bits.
+#[inline(never)]
+fn try_local_bracketed_newton(
+    balance: &SkinBalance,
+    step: &SkinStepEnv,
+    y_guess: f64,
+) -> Option<SkinSolveOutcome> {
+    let x_tol = step.skin_x_tol_y;
+    let half_tol = 0.5 * x_tol;
+    let mut lo = step.skin_y_lo;
+    let mut hi = step.skin_y_hi;
+    if !(y_guess > lo && y_guess < hi) {
+        return None;
+    }
+    let mut x = y_guess;
+    let mut prev_step = f64::INFINITY;
+    let mut prev_prev_step = f64::INFINITY;
+    let mut slow_steps: u32 = 0;
+    let mut linear_steps: u32 = 0;
+    let mut loop_iterations = 0u32;
+    // The full kernel forces bisection after ten iterations without halving;
+    // deferring longer trajectories keeps this loop short while the fallback
+    // reproduces the full kernel exactly.
+    for _ in 0..10 {
+        loop_iterations = loop_iterations.saturating_add(1);
+        let f_x = balance.natural_sample(x);
+        if f_x.residual == 0.0 {
+            return Some(SkinSolveOutcome {
+                root: x,
+                iterations: loop_iterations,
+                bracket_width_k: 0.0,
+                residual: 0.0,
+                t_surface_c: f_x.t_surface_c,
+                injected_w: f_x.qd_total_w * balance.rad_frac,
+                q_lw_w: f_x.q_lw_w,
+                point: f_x,
+                #[cfg(feature = "observe")]
+                used_full_bracket: false,
+            });
+        }
+        let updated_lo = f_x.residual < 0.0;
+        if updated_lo {
+            lo = x;
+        } else {
+            hi = x;
+        }
+        let width = hi - lo;
+        if width <= x_tol {
+            // The full kernel would bracket these two iterates directly; leave
+            // that uncommon early stop to it.
+            return None;
+        }
+        let delta = f_x.residual / f_x.derivative;
+        if delta == 0.0 {
+            return None;
+        }
+        let abs_step = delta.abs();
+        let points_inward = if updated_lo {
+            delta <= 0.0
+        } else {
+            delta >= 0.0
+        };
+        if abs_step > 0.5 * prev_prev_step {
+            slow_steps += 1;
+        } else {
+            slow_steps = 0;
+        }
+        if abs_step > half_tol && abs_step >= 0.5 * prev_step {
+            linear_steps += 1;
+        } else {
+            linear_steps = 0;
+        }
+        if points_inward && abs_step <= half_tol {
+            return certify_skin_solve(
+                balance,
+                step,
+                x,
+                f_x,
+                updated_lo,
+                lo,
+                hi,
+                half_tol,
+                x_tol,
+                loop_iterations.saturating_add(1),
+            );
+        }
+        if slow_steps >= 3 || linear_steps >= 3 {
+            return None;
+        }
+        let newton = x - delta;
+        if !(newton > lo && newton < hi) {
+            return None;
+        }
+        prev_prev_step = prev_step;
+        prev_step = abs_step;
+        x = newton;
+    }
+    None
+}
+
+/// Solves the synthetic design-day exterior-skin balance directly through the
+/// natural-convection early-certified continuation, falling back to the same
+/// bracketed kernel when the plain Newton sequence cannot certify.
+#[inline(always)]
+fn solve_design_day_skin(
+    balance: &SkinBalance,
+    step: &SkinStepEnv,
+    y_guess: f64,
+) -> Result<SkinSolveOutcome, hares_physics::scalar_solver::ScalarSolveError> {
+    if let Some(outcome) = try_local_bracketed_newton(balance, step, y_guess) {
+        return Ok(outcome);
+    }
+    full_bracket_skin_solve::<true>(balance, step, y_guess, None, 0)
+}
+
+/// Solves one eliminated-skin surface during synthetic design-day sizing,
+/// where forced convection is absent and no per-step cache is needed.
+#[inline(never)]
+fn solve_eliminated_skin_miss_design_day(
+    info: &super::config::ExteriorSurfaceInfo,
+    prep: &mut PreparedExteriorSurface,
+    step: &SkinStepEnv,
+    solar_w: f64,
+    t_node_c: f64,
+    warm_surface_temp_c: f64,
+) -> Result<EliminatedSkinPoint, HaresError> {
+    let e_factor = prep.e_factor;
+    let air_temp_c = step.t_ext_c;
+    let h_lwr_inj = if !step.t_sky_valid {
+        e_factor * step.t_air_k4
+    } else {
+        e_factor * ((1.0 - prep.beta_f_sky) * step.t_air_k4 + prep.beta_f_sky * step.t_sky_eff_k4)
+    };
+    let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * air_temp_c;
+    let rad_res_k_w = info.rad_res_k_w;
+    let area_m2 = info.area_m2;
+    let g_base = prep.baseline_conductance_w_k;
+    let forced_smooth_h = prep.live_forced_h(step.wind_speed_m_s, step.wind_dir_deg);
+    let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
+    let delta_warm = warm_surface_temp_c - air_temp_c;
+    let y_guess = if delta_warm == 0.0 {
+        delta_warm
+    } else {
+        libm::cbrt(delta_warm)
+    };
+    let balance = SkinBalance {
+        h_lwr_inj,
+        e_factor,
+        solar_w,
+        rad_frac: info.rad_frac,
+        rad_res_k_w,
+        area_m2,
+        g_base,
+        air_temp_c,
+        t_surf_init,
+        convection,
+    };
+    let outcome = if balance.natural_only() {
+        solve_design_day_skin(&balance, step, y_guess)
+    } else {
+        solve_exterior_skin(&balance, step, y_guess, None)
+    }
+    .map_err(|err| {
+        skin_solve_failed_error(
+            info.surface_id,
+            err,
+            t_node_c,
+            air_temp_c,
+            step.wind_speed_m_s,
+            step.wind_dir_deg,
+            t_surf_init,
+            solar_w,
+            rad_res_k_w,
+            area_m2,
+        )
+    })?;
+    Ok(EliminatedSkinPoint {
+        root: outcome.root,
+        t_surface_c: outcome.t_surface_c,
+        injected_w: outcome.injected_w,
+        q_lw_w: outcome.q_lw_w,
+        derivative: outcome.point.derivative,
+        #[cfg(feature = "observe")]
+        iterations: outcome.iterations,
+        #[cfg(feature = "observe")]
+        memo_hit: false,
+        #[cfg(feature = "observe")]
+        used_full_bracket: outcome.used_full_bracket,
+        #[cfg(feature = "observe")]
+        bracket_width_k: outcome.bracket_width_k,
+        #[cfg(feature = "observe")]
+        residual: outcome.residual,
+    })
+}
 
 #[cfg(test)]
 mod tests {
