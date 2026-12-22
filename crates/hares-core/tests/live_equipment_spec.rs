@@ -3060,6 +3060,85 @@ fn specless_water_heater_rejects_a_column_from_another_schedule_layout() {
 }
 
 #[test]
+fn spec_backed_replacement_retains_specless_schedule_source_identity() {
+    let (_donor_dir, donor_config) = shared_appliance_config();
+    let (_receiver_dir, receiver_config) = shared_appliance_config();
+    let mut donor = Dwelling::from_config(donor_config).expect("donor builds");
+    let mut receiver = Dwelling::from_config(receiver_config).expect("receiver builds");
+    let source_values = donor
+        .environment
+        .schedule()
+        .column_names
+        .iter()
+        .position(|name| name.starts_with("appliance_hot_water_draw"))
+        .map(|idx| donor.environment.schedule().columns[idx].clone())
+        .expect("an appliance draw column supplies the draw shape");
+    let appliance_idx = donor
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "specless_water_heater_appliance_draw",
+            source_values,
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("the donor heater receives its derived source");
+    let equipment = initialized_specless_water_heater(
+        "Specless Water Heater",
+        appliance_idx,
+        Some(1_000),
+        &donor.latest_env().clone(),
+    );
+    donor
+        .add_equipment(Box::new(equipment))
+        .expect("the heater joins the donor");
+
+    let equipment = donor
+        .replace_equipment_spec(
+            "Specless Water Heater",
+            common::live_matrix_spec("Electric Baseboard", "Replacement Baseboard"),
+        )
+        .expect("the spec-backed replacement returns the specless heater");
+    donor
+        .add_equipment(equipment)
+        .expect("an unchanged schedule layout accepts the returned heater");
+    let equipment = donor
+        .replace_equipment_spec(
+            "Specless Water Heater",
+            common::live_matrix_spec("Electric Baseboard", "Second Replacement Baseboard"),
+        )
+        .expect("a second spec-backed replacement returns the heater again");
+
+    let schedule_len = receiver.environment.schedule().len();
+    let unrelated_idx = receiver
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "unrelated_derived_column",
+            hares_input::ScheduleColumn::constant(0.125, schedule_len),
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("the receiver has a different column in the donor's numeric slot");
+    assert_eq!(unrelated_idx, appliance_idx);
+    let before = receiver.environment.schedule().clone();
+
+    let err = receiver
+        .add_equipment(equipment)
+        .expect_err("a spec-backed replacement must retain the heater's source identity");
+    assert!(
+        err.to_string()
+            .contains("cannot rejoin with its retained schedule sources"),
+        "the rejection names the retained-source mismatch: {err}"
+    );
+    assert_eq!(receiver.environment.schedule(), &before);
+    assert!(
+        !receiver
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "Specless Water Heater")
+    );
+}
+
+#[test]
 fn specless_forced_air_replacement_repairs_shared_airflow() {
     let hpxml = project_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
     let config = base_config_with(&hpxml, Duration::hours(1), None);

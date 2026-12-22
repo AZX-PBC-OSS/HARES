@@ -450,8 +450,10 @@ struct PreparedLiveSpec {
     cooling_setpoint: Option<SetpointSource>,
     setpoints_reconciled: Option<Vec<SetpointReconciliation>>,
     /// Detached schedule ownership of the equipment this spec replaces,
-    /// attached to the returned box at commit.
-    detached_evicted: Option<DetachedScheduleAttachment>,
+    /// attached to the returned box at commit. Spec-backed evictees carry
+    /// their detached derived columns; specless evictees retain the named
+    /// source identity of every schedule column they reference.
+    detached_evicted: Option<DetachedRosterAttachment>,
     warnings: Vec<Warning>,
 }
 
@@ -1262,32 +1264,45 @@ impl Dwelling {
 
         let mut staged_schedule = self.environment.schedule().clone();
         let mut detached_evicted = None;
-        if let Some(target_name) = replace_name
-            && let Some(evicted_spec) = self.live_equipment_specs.get(target_name)
-        {
-            let mut protected: Vec<&EquipmentSpec> = self
-                .live_equipment_specs
-                .iter()
-                .filter(|(name, _)| name.as_str() != target_name)
-                .map(|(_, surviving)| surviving)
-                .collect();
-            // A candidate that explicitly reuses one of the evicted unit's
-            // derived columns keeps that column alive for its own injection.
-            protected.push(&spec);
-            let surviving_equipment: Vec<&dyn Equipment> = self
+        if let Some(target_name) = replace_name {
+            if let Some(evicted_spec) = self.live_equipment_specs.get(target_name) {
+                let mut protected: Vec<&EquipmentSpec> = self
+                    .live_equipment_specs
+                    .iter()
+                    .filter(|(name, _)| name.as_str() != target_name)
+                    .map(|(_, surviving)| surviving)
+                    .collect();
+                // A candidate that explicitly reuses one of the evicted unit's
+                // derived columns keeps that column alive for its own injection.
+                protected.push(&spec);
+                let surviving_equipment: Vec<&dyn Equipment> = self
+                    .equipment
+                    .iter()
+                    .filter(|equipment| equipment.descriptor().name != target_name)
+                    .map(AsRef::as_ref)
+                    .collect();
+                detached_evicted = Some(DetachedRosterAttachment::SpecBacked(Box::new(
+                    detach_live_spec_derived_columns_for_handoff(
+                        &mut staged_schedule,
+                        evicted_spec.clone(),
+                        self.live_override_root_for(target_name),
+                        &protected,
+                        &surviving_equipment,
+                        false,
+                    ),
+                )));
+            } else if let Some(evicted) = self
                 .equipment
                 .iter()
-                .filter(|equipment| equipment.descriptor().name != target_name)
-                .map(AsRef::as_ref)
-                .collect();
-            detached_evicted = Some(detach_live_spec_derived_columns_for_handoff(
-                &mut staged_schedule,
-                evicted_spec.clone(),
-                self.live_override_root_for(target_name),
-                &protected,
-                &surviving_equipment,
-                false,
-            ));
+                .find(|equipment| equipment.descriptor().name == target_name)
+            {
+                detached_evicted = SpeclessScheduleAttachment::capture(
+                    evicted.as_ref(),
+                    self.environment.schedule(),
+                )
+                .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?
+                .map(DetachedRosterAttachment::Specless);
+            }
         }
         // The pre-period columns are the assembly-time pre-zeroing shape; the
         // live environment schedule already carries the zeroed columns.
@@ -1930,7 +1945,7 @@ impl Dwelling {
             old.set_shared_design_airflow_m3_s(airflow_m3_s);
         }
         let old = match prepared.detached_evicted.take() {
-            Some(attachment) => attach_detached_schedule(old, attachment),
+            Some(attachment) => attach_roster_schedule(old, attachment),
             None => old,
         };
         self.hvac_stage_tables.remove(name);
