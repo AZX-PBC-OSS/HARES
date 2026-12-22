@@ -9,7 +9,9 @@ use serde::{Deserialize, Serialize};
 
 use super::config::{FilmCoefficientModel, Result, ThermalSolverError};
 use super::{ThermalSolver, validate_direct_coupling_site, validate_legacy_divisor};
-use crate::state_space::{ColumnCoupling, WoodburyScratch, ZERO_GAIN_EPSILON};
+use crate::state_space::{
+    ColumnCoupling, RCOND_THRESHOLD, StateSpaceError, WoodburyScratch, ZERO_GAIN_EPSILON,
+};
 
 /// The schema version of the serialized [`ThermalSnapshot`], independent of
 /// the dwelling checkpoint's `CHECKPOINT_VERSION`: this version tracks this
@@ -522,9 +524,82 @@ impl ThermalSolver {
             )
             .map_err(|err| invalid(err.to_string()))?;
         }
-        if !require_woodbury {
+        if !require_woodbury || couplings.is_empty() {
             // PerStepTarp selects the combined legacy diagonal operator, so
             // the column-only Woodbury system is not the one restore will use.
+            return Ok(());
+        }
+        if couplings.len() == 1 {
+            // Allocation-free scalar validation for the common single
+            // coupling case: a restore must not construct a Woodbury scratch
+            // on the heap just to reject a non-invertible or zero-gain state.
+            let coupling = couplings[0];
+            let b_eff = active_model.b_eff();
+            let b_at_site = b_eff[(coupling.state_idx, coupling.input_col)];
+            let pivot = 1.0 + coupling.conductance_w_k * b_at_site;
+            if !pivot.is_finite() {
+                return Err(invalid(format!(
+                    "last_coupling does not define an invertible Woodbury system: {}",
+                    StateSpaceError::NonFiniteCouplingMatrix {
+                        row: 0,
+                        col: 0,
+                        value: pivot,
+                    }
+                )));
+            }
+            let scale = 1.0_f64.max(pivot.abs());
+            if pivot.abs() <= RCOND_THRESHOLD * scale {
+                return Err(invalid(format!(
+                    "last_coupling does not define an invertible Woodbury system: {}",
+                    StateSpaceError::SingularCouplingMatrix { pivot, scale }
+                )));
+            }
+            let c_mat = active_model.c();
+            let d_mat = active_model.d();
+            let n = active_model.state_dim();
+            for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
+                let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
+                    continue;
+                };
+                let mut uncoupled = d_mat[(output_idx, input_idx)];
+                for i in 0..n {
+                    uncoupled += c_mat[(output_idx, i)] * b_eff[(i, input_idx)];
+                }
+                let rhs = -coupling.conductance_w_k * b_eff[(coupling.state_idx, input_idx)];
+                if !rhs.is_finite() {
+                    return Err(invalid(format!(
+                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {}",
+                        StateSpaceError::NonFiniteCouplingValue {
+                            stage: "coupling_rhs",
+                            index: 0,
+                            value: rhs,
+                        }
+                    )));
+                }
+                let dq = rhs / pivot;
+                if !dq.is_finite() {
+                    return Err(invalid(format!(
+                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {}",
+                        StateSpaceError::NonFiniteCouplingValue {
+                            stage: "dq",
+                            index: 0,
+                            value: dq,
+                        }
+                    )));
+                }
+                let mut coupled = d_mat[(output_idx, input_idx)];
+                for i in 0..n {
+                    let mut gain_i = b_eff[(i, input_idx)];
+                    gain_i += dq * b_eff[(i, coupling.input_col)];
+                    coupled += c_mat[(output_idx, i)] * gain_i;
+                }
+                if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
+                    return Err(invalid(format!(
+                        "last_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
+                         which no solve can divide by (uncoupled gain {uncoupled})"
+                    )));
+                }
+            }
             return Ok(());
         }
         let mut scratch = WoodburyScratch::new(n_states, couplings.len());
@@ -747,6 +822,10 @@ impl ThermalSolver {
         self.raw_coupling_buf.clear();
         self.coupling_is_inert = false;
         self.coupling_inputs_reusable = false;
+        // Restore runs on a clone of the live solver, whose vectors carry
+        // only their live-length capacities; reserve here, outside the timed
+        // step, so the restored solver's first build never allocates.
+        self.ensure_coupling_buffer_capacities();
         match &snap.last_diag_coupling {
             Some(diag) => {
                 self.diag_coupling_buf.clone_from(diag);

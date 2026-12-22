@@ -225,7 +225,6 @@ impl ThermalSolver {
         clippy::too_many_arguments,
         reason = "the distribution inputs are all scalar or borrowed slices; bundling them into a struct would add a one-use type"
     )]
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn distribute_transmitted_solar_pair(
         &mut self,
         u_full: &mut DVector<f64>,

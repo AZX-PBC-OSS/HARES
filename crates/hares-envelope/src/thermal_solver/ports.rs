@@ -327,6 +327,8 @@ impl ThermalSolver {
             }
             let mut air_full = 0.0;
             let mut air_non_hvac = 0.0;
+            let same_gain =
+                full_active && non_hvac_active && full_w.to_bits() == non_hvac_w.to_bits();
             if total_weight > 0.0 {
                 for (s, &w) in zone_cfg
                     .surfaces
@@ -334,19 +336,33 @@ impl ThermalSolver {
                     .zip(self.radiant_weights_buf.iter())
                 {
                     if w > 0.0 {
-                        if full_active {
+                        if same_gain {
                             let q = full_w * w / total_weight;
                             if s.input_index < u_full.len() {
-                                u_full[s.input_index] += q * s.radiation_frac;
+                                let contribution = q * s.radiation_frac;
+                                u_full[s.input_index] += contribution;
+                                if s.input_index < u_non_hvac.len() {
+                                    u_non_hvac[s.input_index] += contribution;
+                                }
                             }
-                            air_full += q * (1.0 - s.radiation_frac);
-                        }
-                        if non_hvac_active {
-                            let q = non_hvac_w * w / total_weight;
-                            if s.input_index < u_non_hvac.len() {
-                                u_non_hvac[s.input_index] += q * s.radiation_frac;
+                            let air = q * (1.0 - s.radiation_frac);
+                            air_full += air;
+                            air_non_hvac += air;
+                        } else {
+                            if full_active {
+                                let q = full_w * w / total_weight;
+                                if s.input_index < u_full.len() {
+                                    u_full[s.input_index] += q * s.radiation_frac;
+                                }
+                                air_full += q * (1.0 - s.radiation_frac);
                             }
-                            air_non_hvac += q * (1.0 - s.radiation_frac);
+                            if non_hvac_active {
+                                let q = non_hvac_w * w / total_weight;
+                                if s.input_index < u_non_hvac.len() {
+                                    u_non_hvac[s.input_index] += q * s.radiation_frac;
+                                }
+                                air_non_hvac += q * (1.0 - s.radiation_frac);
+                            }
                         }
                     }
                 }
@@ -390,6 +406,8 @@ impl ThermalSolver {
             }
             let mut air_full = 0.0;
             let mut air_non_hvac = 0.0;
+            let same_gain =
+                full_active && non_hvac_active && full_w.to_bits() == non_hvac_w.to_bits();
             if total_weight > 0.0 {
                 for (s, &w) in zone_cfg
                     .surfaces
@@ -397,23 +415,39 @@ impl ThermalSolver {
                     .zip(self.radiant_weights_buf.iter())
                 {
                     if w > 0.0 && s.input_index.is_some() {
-                        if full_active {
+                        if same_gain {
                             let q = full_w * w / total_weight;
-                            if let Some(idx) = s.input_index
-                                && idx < u_full.len()
-                            {
-                                u_full[idx] += q * s.radiation_frac;
+                            let contribution = q * s.radiation_frac;
+                            if let Some(idx) = s.input_index {
+                                if idx < u_full.len() {
+                                    u_full[idx] += contribution;
+                                }
+                                if idx < u_non_hvac.len() {
+                                    u_non_hvac[idx] += contribution;
+                                }
                             }
-                            air_full += q * (1.0 - s.radiation_frac);
-                        }
-                        if non_hvac_active {
-                            let q = non_hvac_w * w / total_weight;
-                            if let Some(idx) = s.input_index
-                                && idx < u_non_hvac.len()
-                            {
-                                u_non_hvac[idx] += q * s.radiation_frac;
+                            let air = q * (1.0 - s.radiation_frac);
+                            air_full += air;
+                            air_non_hvac += air;
+                        } else {
+                            if full_active {
+                                let q = full_w * w / total_weight;
+                                if let Some(idx) = s.input_index
+                                    && idx < u_full.len()
+                                {
+                                    u_full[idx] += q * s.radiation_frac;
+                                }
+                                air_full += q * (1.0 - s.radiation_frac);
                             }
-                            air_non_hvac += q * (1.0 - s.radiation_frac);
+                            if non_hvac_active {
+                                let q = non_hvac_w * w / total_weight;
+                                if let Some(idx) = s.input_index
+                                    && idx < u_non_hvac.len()
+                                {
+                                    u_non_hvac[idx] += q * s.radiation_frac;
+                                }
+                                air_non_hvac += q * (1.0 - s.radiation_frac);
+                            }
                         }
                     }
                 }

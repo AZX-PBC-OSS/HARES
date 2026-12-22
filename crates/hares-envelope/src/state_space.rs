@@ -5,7 +5,7 @@ use nalgebra::{Complex, DMatrix, DVector, Dyn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-const RCOND_THRESHOLD: f64 = 1.0e-12;
+pub(crate) const RCOND_THRESHOLD: f64 = 1.0e-12;
 pub const ZERO_GAIN_EPSILON: f64 = 1.0e-12;
 
 /// Discrete eigenvalue magnitude threshold for near-unity stability warning.
@@ -1684,6 +1684,105 @@ impl StateSpaceModel {
     ) -> Result<(f64, f64, f64)> {
         self.validate_coupling_scratch(scratch)?;
         let m = scratch.m;
+        if m == 1 && scratch.factorization == CouplingFactorization::Scalar {
+            let state_idx = scratch.state_indices[0];
+            let conductance = scratch.conductances[0];
+            let driving_temp = scratch.driving_temps[0];
+            let pivot = scratch.lu[0];
+            let b_col = self.b_eff.column(scratch.input_cols[0]);
+            let b_slice = b_col.as_slice();
+
+            let rhs_affine = conductance * (driving_temp - 0.0);
+            if !rhs_affine.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: 0,
+                    value: rhs_affine,
+                });
+            }
+            let q_affine = rhs_affine / pivot;
+            if !q_affine.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "q",
+                    index: 0,
+                    value: q_affine,
+                });
+            }
+            let rhs_external = -conductance * scratch.committed_b_u[state_idx];
+            if !rhs_external.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: 0,
+                    value: rhs_external,
+                });
+            }
+            let dq_external = rhs_external / pivot;
+            if !dq_external.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "dq",
+                    index: 0,
+                    value: dq_external,
+                });
+            }
+
+            let rhs_internal = -conductance * n_x[state_idx];
+            if !rhs_internal.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: 0,
+                    value: rhs_internal,
+                });
+            }
+            let dq_internal = rhs_internal / pivot;
+            if !dq_internal.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "dq",
+                    index: 0,
+                    value: dq_internal,
+                });
+            }
+
+            let mut affine_w = 0.0;
+            let mut external_w = 0.0;
+            let mut internal_w = 0.0;
+            for &(idx, c_j_k) in balance_node_terms {
+                let b_value = b_slice[idx];
+                let mut affine_value = 0.0;
+                affine_value += q_affine * b_value;
+                if !affine_value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "x_next",
+                        index: idx,
+                        value: affine_value,
+                    });
+                }
+                affine_w += c_j_k * affine_value / dt_s;
+
+                let mut external_value = scratch.committed_b_u[idx];
+                external_value += dq_external * b_value;
+                if !external_value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: idx,
+                        value: external_value,
+                    });
+                }
+                external_w += c_j_k * external_value / dt_s;
+
+                let mut internal_value = n_x[idx];
+                internal_value += dq_internal * b_value;
+                internal_value -= x_prev[idx];
+                if !internal_value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: idx,
+                        value: internal_value,
+                    });
+                }
+                internal_w += c_j_k * internal_value / dt_s;
+            }
+            return Ok((external_w, internal_w, affine_w));
+        }
 
         // Affine term h = step(0): q_h = M^-1 H T_drive, then
         // h[i] = sum_k q_h[k] * B_d[i, col_k].
@@ -1787,19 +1886,51 @@ impl StateSpaceModel {
         self.validate_output_vector(gain)?;
         let n = self.state_dim();
         let m = scratch.m;
-        for i in 0..n {
-            gain[i] = self.b_eff[(i, input_index)];
-        }
-        if m > 0 {
-            for k in 0..m {
-                let state_idx = scratch.state_indices[k];
-                let conductance = scratch.conductances[k];
-                scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
+        if m == 1 && scratch.factorization == CouplingFactorization::Scalar {
+            let input_col = self.b_eff.column(input_index);
+            let input_slice = input_col.as_slice();
+            for i in 0..n {
+                gain[i] = input_slice[i];
             }
-            scratch.solve_rhs_into_dq()?;
-            self.add_coupling_columns_into(&scratch.dq[..m], &scratch.input_cols[..m], gain);
+            let state_idx = scratch.state_indices[0];
+            let conductance = scratch.conductances[0];
+            let rhs = -conductance * input_slice[state_idx];
+            if !rhs.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: 0,
+                    value: rhs,
+                });
+            }
+            let dq = rhs / scratch.lu[0];
+            if !dq.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "dq",
+                    index: 0,
+                    value: dq,
+                });
+            }
+            let coupling_col = self.b_eff.column(scratch.input_cols[0]);
+            let coupling_slice = coupling_col.as_slice();
+            for i in 0..n {
+                gain[i] += dq * coupling_slice[i];
+            }
+            ensure_vector_finite(gain, "effective_gain_vector")?;
+        } else {
+            for i in 0..n {
+                gain[i] = self.b_eff[(i, input_index)];
+            }
+            if m > 0 {
+                for k in 0..m {
+                    let state_idx = scratch.state_indices[k];
+                    let conductance = scratch.conductances[k];
+                    scratch.rhs[k] = -conductance * self.b_eff[(state_idx, input_index)];
+                }
+                scratch.solve_rhs_into_dq()?;
+                self.add_coupling_columns_into(&scratch.dq[..m], &scratch.input_cols[..m], gain);
+            }
+            ensure_vector_finite(gain, "effective_gain_vector")?;
         }
-        ensure_vector_finite(gain, "effective_gain_vector")?;
         let mut effective_gain = self.d[(output_index, input_index)];
         for i in 0..n {
             effective_gain += self.c[(output_index, i)] * gain[i];
@@ -1909,6 +2040,43 @@ impl StateSpaceModel {
         scratch: &mut WoodburyScratch,
     ) -> Result<()> {
         let m = scratch.m;
+        if m == 1 && scratch.factorization == CouplingFactorization::Scalar {
+            let state_idx = scratch.state_indices[0];
+            let conductance = scratch.conductances[0];
+            let driving_temp = scratch.driving_temps[0];
+            let rhs = conductance * (driving_temp - scratch.x_raw[state_idx]);
+            if !rhs.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: 0,
+                    value: rhs,
+                });
+            }
+            let q = rhs / scratch.lu[0];
+            if !q.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "q",
+                    index: 0,
+                    value: q,
+                });
+            }
+            scratch.q[0] = q;
+            let b_col = self.b_eff.column(scratch.input_cols[0]);
+            let b_slice = b_col.as_slice();
+            for i in 0..self.state_dim() {
+                let mut value = scratch.x_raw[i];
+                value += q * b_slice[i];
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "x_next",
+                        index: i,
+                        value,
+                    });
+                }
+                out[i] = value;
+            }
+            return Ok(());
+        }
         if m > 0 {
             for k in 0..m {
                 let state_idx = scratch.state_indices[k];
