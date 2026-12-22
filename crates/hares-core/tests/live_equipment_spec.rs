@@ -3046,8 +3046,9 @@ fn specless_water_heater_rejects_a_column_from_another_schedule_layout() {
         .add_equipment(equipment)
         .expect_err("a donor schedule index must not rewrite an unrelated receiver column");
     assert!(
-        err.to_string().contains("schedule"),
-        "the rejection names the schedule-layout problem: {err}"
+        err.to_string()
+            .contains("cannot rejoin with its retained schedule sources"),
+        "the rejection names the retained-source mismatch: {err}"
     );
     assert_eq!(receiver.environment.schedule(), &before);
     assert!(
