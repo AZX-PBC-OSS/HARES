@@ -477,6 +477,36 @@ fn set_compressor_pair_id(config: &mut hares_equipment::EquipmentConfig, pair_id
     typed_data_mut(config).insert("compressor_pair_id".to_string(), json!(pair_id));
 }
 
+fn initialized_specless_water_heater(
+    name: &str,
+    appliance_idx: usize,
+    equipment_id: Option<u32>,
+    env: &hares_types::EnvironmentState,
+) -> hares_equipment::water_heater::resistance::ResistanceWH {
+    let spec = common::sample_equipment_spec(
+        "Electric Resistance Water Heater",
+        name,
+        json!({
+            "loop_id": null,
+            "avg_water_draw_l_per_day": 150.0,
+            "setpoint_c": 51.666666666666664,
+            "fraction_dhw_load_served": 1.0
+        }),
+    );
+    let mut config = spec
+        .typed_config
+        .expect("the water-heater sample carries a typed config");
+    set_appliance_source(&mut config, appliance_idx);
+    if let Some(id) = equipment_id {
+        typed_data_mut(&mut config).insert("equipment_id".to_string(), json!(id));
+    }
+    let mut equipment =
+        hares_equipment::water_heater::resistance::ResistanceWH::new(config.clone());
+    hares_equipment::Equipment::init(&mut equipment, &config, env)
+        .expect("the directly constructed water heater initializes");
+    equipment
+}
+
 #[test]
 fn water_heater_replacement_preserves_shared_appliance_apportionment() {
     let (_dir, config) = shared_appliance_config();
@@ -2889,24 +2919,12 @@ fn specless_water_heater_reconciles_when_a_second_washer_joins() {
             hares_input::ColumnAggregation::Mean,
         )
         .expect("the specless heater receives its own derived source");
-    let spec = common::sample_equipment_spec(
-        "Electric Resistance Water Heater",
+    let equipment = initialized_specless_water_heater(
         "Specless Water Heater",
-        json!({
-            "loop_id": null,
-            "avg_water_draw_l_per_day": 150.0,
-            "setpoint_c": 51.666666666666664,
-            "fraction_dhw_load_served": 1.0
-        }),
+        appliance_idx,
+        None,
+        &receiver.latest_env().clone(),
     );
-    let mut config = spec
-        .typed_config
-        .expect("the water-heater sample carries a typed config");
-    set_appliance_source(&mut config, appliance_idx);
-    let mut equipment =
-        hares_equipment::water_heater::resistance::ResistanceWH::new(config.clone());
-    hares_equipment::Equipment::init(&mut equipment, &config, &receiver.latest_env().clone())
-        .expect("the directly constructed water heater initializes");
     receiver
         .add_equipment(Box::new(equipment))
         .expect("the water heater joins without retained spec metadata");
@@ -2958,6 +2976,86 @@ fn specless_water_heater_reconciles_when_a_second_washer_joins() {
             "specless heater must restore its pre-second-washer appliance draw at row {row}"
         );
     }
+}
+
+#[test]
+fn specless_water_heater_rejects_a_column_from_another_schedule_layout() {
+    let (_donor_dir, donor_config) = shared_appliance_config();
+    let (_receiver_dir, receiver_config) = shared_appliance_config();
+    let mut donor = Dwelling::from_config(donor_config).expect("donor builds");
+    let mut receiver = Dwelling::from_config(receiver_config).expect("receiver builds");
+    let source_values = donor
+        .environment
+        .schedule()
+        .column_names
+        .iter()
+        .position(|name| name.starts_with("appliance_hot_water_draw"))
+        .map(|idx| donor.environment.schedule().columns[idx].clone())
+        .expect("an appliance draw column supplies the draw shape");
+    let appliance_idx = donor
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "specless_water_heater_appliance_draw",
+            source_values,
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("the donor heater receives its derived source");
+    let equipment = initialized_specless_water_heater(
+        "Specless Water Heater",
+        appliance_idx,
+        Some(1_000),
+        &donor.latest_env().clone(),
+    );
+    donor
+        .add_equipment(Box::new(equipment))
+        .expect("the heater joins the donor");
+    let equipment = donor
+        .remove_equipment("Specless Water Heater")
+        .expect("the specless heater leaves the donor");
+    donor
+        .add_equipment(equipment)
+        .expect("the same schedule layout accepts the returning heater");
+    donor
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Replacement Baseboard",
+        ))
+        .expect("the replacement joins the donor");
+    let replacement = donor
+        .remove_equipment("Replacement Baseboard")
+        .expect("the replacement leaves the donor");
+    let equipment = donor
+        .replace_equipment("Specless Water Heater", replacement)
+        .expect("replacement also retains the specless heater's source identity");
+
+    let schedule_len = receiver.environment.schedule().len();
+    let unrelated_idx = receiver
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "unrelated_derived_column",
+            hares_input::ScheduleColumn::constant(0.125, schedule_len),
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("the receiver has a different column in the donor's numeric slot");
+    assert_eq!(unrelated_idx, appliance_idx);
+    let before = receiver.environment.schedule().clone();
+
+    let err = receiver
+        .add_equipment(equipment)
+        .expect_err("a donor schedule index must not rewrite an unrelated receiver column");
+    assert!(
+        err.to_string().contains("schedule"),
+        "the rejection names the schedule-layout problem: {err}"
+    );
+    assert_eq!(receiver.environment.schedule(), &before);
+    assert!(
+        !receiver
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "Specless Water Heater")
+    );
 }
 
 #[test]

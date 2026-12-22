@@ -1085,16 +1085,24 @@ impl Dwelling {
             )));
         }
         let supplies_actors = !actors.is_empty();
-        let attachment = super::live_spec::take_detached_schedule_attachment(&mut eq)
+        let attachment = super::live_spec::take_detached_roster_attachment(&mut eq)
             .map_err(|err| reject_candidate(err, eq.as_mut()))?;
         let mut staged_detached = match attachment {
-            Some(attachment) => match super::live_spec::stage_detached_schedule(
-                self.environment.schedule(),
-                attachment,
-            ) {
-                Ok(staged) => Some(staged),
-                Err(err) => return Err(reject_candidate(err, eq.as_mut())),
-            },
+            Some(super::live_spec::DetachedRosterAttachment::SpecBacked(attachment)) => {
+                match super::live_spec::stage_detached_schedule(
+                    self.environment.schedule(),
+                    *attachment,
+                ) {
+                    Ok(staged) => Some(staged),
+                    Err(err) => return Err(reject_candidate(err, eq.as_mut())),
+                }
+            }
+            Some(super::live_spec::DetachedRosterAttachment::Specless(attachment)) => {
+                if let Err(err) = attachment.validate(eq.as_ref(), self.environment.schedule()) {
+                    return Err(reject_candidate(err, eq.as_mut()));
+                }
+                None
+            }
             None => None,
         };
         let candidate_needs_reconciliation = eq.descriptor().end_use == EndUse::WATER_HEATING
@@ -1496,6 +1504,14 @@ impl Dwelling {
             let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
             (change, plan)
         };
+        let specless_attachment = if self.live_equipment_specs.contains_key(name) {
+            None
+        } else {
+            super::live_spec::SpeclessScheduleAttachment::capture(
+                self.equipment[pos].as_ref(),
+                self.environment.schedule(),
+            )?
+        };
         let staged_removal = {
             let removed_spec = self.live_equipment_specs.get(name);
             let removed_equipment = self.equipment[pos].as_ref();
@@ -1552,14 +1568,29 @@ impl Dwelling {
         self.resolved.equipment.remove(pos);
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
-        let removed = if let Some((staged, attachment)) = staged_removal {
-            *self.environment.schedule_mut() = staged;
-            match attachment {
-                Some(attachment) => super::live_spec::attach_detached_schedule(removed, attachment),
-                None => removed,
+        let (staged, attachment) = match staged_removal {
+            Some((staged, attachment)) => {
+                let attachment = attachment
+                    .map(|attachment| {
+                        super::live_spec::DetachedRosterAttachment::SpecBacked(Box::new(attachment))
+                    })
+                    .or_else(|| {
+                        specless_attachment
+                            .map(super::live_spec::DetachedRosterAttachment::Specless)
+                    });
+                (Some(staged), attachment)
             }
-        } else {
-            removed
+            None => (
+                None,
+                specless_attachment.map(super::live_spec::DetachedRosterAttachment::Specless),
+            ),
+        };
+        if let Some(staged) = staged {
+            *self.environment.schedule_mut() = staged;
+        }
+        let removed = match attachment {
+            Some(attachment) => super::live_spec::attach_roster_schedule(removed, attachment),
+            None => removed,
         };
         self.record_replay_blocker(hares_types::ReplayBlocker::EquipmentChanged);
         Ok(removed)
@@ -1826,9 +1857,29 @@ impl Dwelling {
             });
         let (pos, next_equipment_id, change, plan) =
             planned.map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
+        let specless_evicted_attachment = if self.live_equipment_specs.contains_key(name) {
+            None
+        } else {
+            super::live_spec::SpeclessScheduleAttachment::capture(
+                self.equipment[pos].as_ref(),
+                self.environment.schedule(),
+            )
+            .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?
+        };
         let candidate_attachment =
-            match super::live_spec::take_detached_schedule_attachment(&mut new_equipment) {
-                Ok(attachment) => attachment,
+            match super::live_spec::take_detached_roster_attachment(&mut new_equipment) {
+                Ok(Some(super::live_spec::DetachedRosterAttachment::SpecBacked(attachment))) => {
+                    Some(attachment)
+                }
+                Ok(Some(super::live_spec::DetachedRosterAttachment::Specless(attachment))) => {
+                    if let Err(err) =
+                        attachment.validate(new_equipment.as_ref(), self.environment.schedule())
+                    {
+                        return Err(reject_candidate(err, new_equipment.as_mut()));
+                    }
+                    None
+                }
+                Ok(None) => None,
                 Err(err) => return Err(reject_candidate(err, new_equipment.as_mut())),
             };
         let mut staged_replace: Option<super::live_spec::StagedRosterReplace> = None;
@@ -1848,10 +1899,11 @@ impl Dwelling {
             || candidate_attachment.is_some()
             || candidate_needs_reconciliation
             || target_needs_reconciliation
+            || specless_evicted_attachment.is_some()
         {
             let mut staged = self.environment.schedule().clone();
             let target_spec = self.live_equipment_specs.get(name).cloned();
-            let target_attachment = target_spec.as_ref().map(|evicted_spec| {
+            let target_attachment = if let Some(evicted_spec) = target_spec.as_ref() {
                 let protected: Vec<&EquipmentSpec> = self
                     .live_equipment_specs
                     .iter()
@@ -1868,18 +1920,25 @@ impl Dwelling {
                 // column as its target. Protect the incoming reference too,
                 // or detaching the target would zero the replacement's input.
                 surviving_equipment.push(new_equipment.as_ref());
-                super::live_spec::detach_live_spec_derived_columns_for_handoff(
-                    &mut staged,
-                    evicted_spec.clone(),
-                    self.live_override_root_for(name),
-                    &protected,
-                    &surviving_equipment,
-                    false,
-                )
-            });
+                Some(super::live_spec::DetachedRosterAttachment::SpecBacked(
+                    Box::new(
+                        super::live_spec::detach_live_spec_derived_columns_for_handoff(
+                            &mut staged,
+                            evicted_spec.clone(),
+                            self.live_override_root_for(name),
+                            &protected,
+                            &surviving_equipment,
+                            false,
+                        ),
+                    ),
+                ))
+            } else {
+                specless_evicted_attachment
+                    .map(super::live_spec::DetachedRosterAttachment::Specless)
+            };
             let (candidate_spec, candidate_override_root, candidate_remaps, lease_guard) =
                 if let Some(attachment) = candidate_attachment {
-                    match super::live_spec::restore_detached_schedule_into(&mut staged, attachment)
+                    match super::live_spec::restore_detached_schedule_into(&mut staged, *attachment)
                     {
                         Ok(restored) => (
                             Some(restored.spec),
@@ -2019,7 +2078,7 @@ impl Dwelling {
             restored_candidate_spec = staged_replace.candidate_spec;
             restored_candidate_override_root = staged_replace.candidate_override_root;
             match staged_replace.evicted_attachment {
-                Some(attachment) => super::live_spec::attach_detached_schedule(old, attachment),
+                Some(attachment) => super::live_spec::attach_roster_schedule(old, attachment),
                 None => old,
             }
         } else {

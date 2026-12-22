@@ -105,6 +105,66 @@ pub(super) struct DetachedScheduleAttachment {
     pub(super) lease_guard: Option<ScheduleColumnLeaseGuard>,
 }
 
+/// Source-slot identities retained by a specless equipment box. Unlike a
+/// spec-backed box, it has no typed config from which to relocate detached
+/// columns, so rejoining requires the same named source at the same index.
+pub(super) struct SpeclessScheduleAttachment {
+    column_names: Vec<(usize, String)>,
+}
+
+impl SpeclessScheduleAttachment {
+    pub(super) fn capture(
+        equipment: &dyn Equipment,
+        schedule: &ScheduleTimeSeries,
+    ) -> Result<Option<Self>> {
+        let indices = equipment.schedule_column_indices();
+        if indices.is_empty() {
+            return Ok(None);
+        }
+        let mut column_names = Vec::with_capacity(indices.len());
+        for index in indices {
+            let name = schedule.column_names.get(index).cloned().ok_or_else(|| {
+                HaresError::Equipment(format!(
+                    "equipment '{}' references schedule column {index}, but the schedule has \
+                     only {} columns",
+                    equipment.descriptor().name,
+                    schedule.columns.len()
+                ))
+            })?;
+            column_names.push((index, name));
+        }
+        Ok(Some(Self { column_names }))
+    }
+
+    pub(super) fn validate(
+        self,
+        equipment: &dyn Equipment,
+        schedule: &ScheduleTimeSeries,
+    ) -> Result<()> {
+        let name = equipment.descriptor().name.clone();
+        for (index, expected) in self.column_names {
+            let actual = schedule.column_names.get(index);
+            let index_matches = actual == Some(&expected);
+            let lookup_matches = schedule.column_index.get(&expected) == Some(&index);
+            if !index_matches || !lookup_matches {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{name}' cannot rejoin with its retained schedule sources: \
+                     column {index} held '{expected}' when it left, but the destination slot \
+                     holds {:?}; reinitialize the equipment against the destination schedule",
+                    actual
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Retained schedule state carried by any trait-object roster handoff.
+pub(super) enum DetachedRosterAttachment {
+    SpecBacked(Box<DetachedScheduleAttachment>),
+    Specless(SpeclessScheduleAttachment),
+}
+
 /// Schedule-owned state staged for a detached equipment box rejoining through
 /// the trait-object entrance. `schedule` is `None` for a spec-only attachment
 /// carrying no derived columns.
@@ -121,7 +181,7 @@ pub(super) struct StagedDetachedSchedule {
 /// lease guard held until commit.
 pub(super) struct StagedRosterReplace {
     pub(super) schedule: ScheduleTimeSeries,
-    pub(super) evicted_attachment: Option<DetachedScheduleAttachment>,
+    pub(super) evicted_attachment: Option<DetachedRosterAttachment>,
     pub(super) candidate_spec: Option<EquipmentSpec>,
     pub(super) candidate_override_root: Option<Value>,
     pub(super) _lease_guard: Option<ScheduleColumnLeaseGuard>,
@@ -210,23 +270,44 @@ pub(super) fn detach_live_spec_derived_columns_for_handoff(
 
 /// Wrap a returned equipment box with its detached schedule state, reusing an
 /// existing wrapper when the box rejoins and is removed again.
-pub(super) fn attach_detached_schedule(
+fn attach_schedule_attachment(
     mut equipment: Box<dyn Equipment>,
-    attachment: DetachedScheduleAttachment,
+    attachment: Box<dyn std::any::Any + Send + Sync>,
 ) -> Box<dyn Equipment> {
     if let Some(wrapper) = equipment.as_detached_equipment_mut() {
-        wrapper.set_attachment(Box::new(attachment));
+        wrapper.set_attachment(attachment);
         equipment
     } else {
-        Box::new(DetachedEquipment::new(equipment, Box::new(attachment)))
+        Box::new(DetachedEquipment::new(equipment, attachment))
+    }
+}
+
+pub(super) fn attach_detached_schedule(
+    equipment: Box<dyn Equipment>,
+    attachment: DetachedScheduleAttachment,
+) -> Box<dyn Equipment> {
+    attach_schedule_attachment(equipment, Box::new(attachment))
+}
+
+pub(super) fn attach_roster_schedule(
+    equipment: Box<dyn Equipment>,
+    attachment: DetachedRosterAttachment,
+) -> Box<dyn Equipment> {
+    match attachment {
+        DetachedRosterAttachment::SpecBacked(attachment) => {
+            attach_detached_schedule(equipment, *attachment)
+        }
+        DetachedRosterAttachment::Specless(attachment) => {
+            attach_schedule_attachment(equipment, Box::new(attachment))
+        }
     }
 }
 
 /// Take and downcast the detached schedule attachment from a rejoining
 /// equipment box, leaving its behavior untouched if none is present.
-pub(super) fn take_detached_schedule_attachment(
+pub(super) fn take_detached_roster_attachment(
     equipment: &mut Box<dyn Equipment>,
-) -> Result<Option<DetachedScheduleAttachment>> {
+) -> Result<Option<DetachedRosterAttachment>> {
     let name = equipment.descriptor().name.clone();
     let Some(wrapper) = equipment.as_detached_equipment_mut() else {
         return Ok(None);
@@ -235,10 +316,13 @@ pub(super) fn take_detached_schedule_attachment(
         return Ok(None);
     };
     match attachment.downcast::<DetachedScheduleAttachment>() {
-        Ok(attachment) => Ok(Some(*attachment)),
-        Err(_) => Err(HaresError::Equipment(format!(
-            "equipment '{name}' carries an unrecognized retained roster attachment"
-        ))),
+        Ok(attachment) => Ok(Some(DetachedRosterAttachment::SpecBacked(attachment))),
+        Err(attachment) => match attachment.downcast::<SpeclessScheduleAttachment>() {
+            Ok(attachment) => Ok(Some(DetachedRosterAttachment::Specless(*attachment))),
+            Err(_) => Err(HaresError::Equipment(format!(
+                "equipment '{name}' carries an unrecognized retained roster attachment"
+            ))),
+        },
     }
 }
 
