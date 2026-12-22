@@ -1193,6 +1193,87 @@ fn replaced_water_heater_readded_as_trait_object_relocates_its_draw_columns() {
 }
 
 #[test]
+fn detached_hvac_setpoint_schedule_relocates_and_drives_the_returned_unit() {
+    let mut config = resstock_config();
+    config.settings.sim_config.duration = Duration::hours(1);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let schedule_len = dwelling.environment.schedule().len();
+    dwelling
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "cooling_setpoint",
+            hares_input::ScheduleColumn::constant(24.5, schedule_len),
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("the cooler has a dedicated setpoint column");
+    let spec = common::live_matrix_spec("GSHP Cooler", "Detached GSHP Cooler");
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("the spec-backed cooler joins");
+    let installed_idx = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Detached GSHP Cooler")
+        .expect("the cooler is live")
+        .schedule_column_indices();
+    assert_eq!(installed_idx.len(), 1);
+    let detached_idx = installed_idx[0];
+    let detached_name = dwelling.environment.schedule().column_names[detached_idx].clone();
+
+    let evicted = dwelling
+        .replace_equipment_spec(
+            "Detached GSHP Cooler",
+            live_power_load_spec("Replacement Lighting", 2_000.5),
+        )
+        .expect("the replacement reuses the cooler's detached slot");
+    let replacement = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Replacement Lighting")
+        .expect("the replacement load is live");
+    match replacement.expected_mean_power_w() {
+        Some(hares_equipment::ExpectedMeanPower::ScheduleColumn { col_idx, .. }) => {
+            assert_eq!(
+                col_idx, detached_idx,
+                "the replacement occupies the original setpoint slot"
+            );
+        }
+        other => panic!("the replacement load must use its schedule column, got {other:?}"),
+    }
+
+    dwelling
+        .add_equipment(evicted)
+        .expect("the returned cooler rejoins at a relocated setpoint slot");
+    let relocated_idx = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Detached GSHP Cooler")
+        .expect("the returned cooler is live")
+        .schedule_column_indices();
+    assert_eq!(relocated_idx.len(), 1);
+    assert_ne!(relocated_idx[0], detached_idx);
+    assert_eq!(
+        dwelling.environment.schedule().column_names[relocated_idx[0]],
+        detached_name
+    );
+
+    dwelling.step().expect("the relocated cooler steps");
+    let setpoints = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Detached GSHP Cooler")
+        .expect("the stepped cooler is live")
+        .thermostat_setpoint_state()
+        .expect("the cooler reports its setpoint state");
+    assert_eq!(
+        setpoints.scheduled_cooling_c,
+        Some(24.5),
+        "the returned cooler reads its restored schedule rather than the replacement's slot"
+    );
+}
+
+#[test]
 fn live_water_heater_add_remove_cycles_release_derived_schedule_slots() {
     let (_dir, config) = shared_appliance_config();
     let mut dwelling = Dwelling::from_config(config).expect("shared-appliance dwelling builds");
