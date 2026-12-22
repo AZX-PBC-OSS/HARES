@@ -620,7 +620,7 @@ fn validate_equipment_signal<E: Equipment + ?Sized>(
 }
 
 /// Equipment-owned forced-air metadata used to resolve shared blower design
-/// airflow across a live roster without a retained [`hares_input::EquipmentSpec`].
+/// airflow across a live roster without a retained equipment spec.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SharedAirflowInfo {
     /// The unit's own maximum primary-stage airflow [m^3/s], before any

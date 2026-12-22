@@ -679,6 +679,10 @@ impl Equipment for GshpCooler {
         self.compressor_pair_id.as_deref()
     }
 
+    fn cooling_min_oat_c(&self) -> Option<f64> {
+        Some(self.inner.cooling_min_oat_c())
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
     }
@@ -1282,6 +1286,10 @@ impl Equipment for WshpCooler {
 
     fn compressor_pair_id(&self) -> Option<&str> {
         self.compressor_pair_id.as_deref()
+    }
+
+    fn cooling_min_oat_c(&self) -> Option<f64> {
+        Some(self.inner.cooling_min_oat_c())
     }
 
     fn hvac_load_fraction(&self) -> Option<f64> {
@@ -4281,6 +4289,36 @@ mod tests {
         let mut wshp = WshpCooler::new(cfg.clone());
         wshp.init(&cfg, &env).expect("WSHP cooler init");
         assert_user_curves("WSHP Cooler", &wshp.inner.core.hvac);
+    }
+
+    /// A paired ground- or water-source heat pump cooler must identify itself
+    /// on the cooling axis so companion-interlock planning does not classify
+    /// its pair identity as a second heater.
+    #[test]
+    fn gshp_and_wshp_coolers_expose_pair_identity_with_a_cooling_minimum_oat() {
+        let data = serde_json::json!({
+            "zone_id": 1,
+            "cooling_capacity_w": 8_000.0,
+            "cooling_eir": 0.33,
+            "number_of_speeds": 1,
+            "compressor_pair_id": "hp-pair-1",
+            "min_oat_cooling_c": 5.0,
+        });
+        let env = cooling_env(21.0, 35.0);
+        for class in ["GSHP Cooler", "WSHP Cooler"] {
+            let cfg = typed_config(data.clone(), class);
+            let mut eq: Box<dyn Equipment> = if class == "GSHP Cooler" {
+                Box::new(GshpCooler::new(cfg.clone()))
+            } else {
+                Box::new(WshpCooler::new(cfg.clone()))
+            };
+            eq.init(&cfg, &env).expect("cooler init");
+            assert_eq!(eq.compressor_pair_id(), Some("hp-pair-1"), "{class}");
+            assert!(
+                eq.cooling_min_oat_c().is_some(),
+                "{class} must identify itself on the cooling axis"
+            );
+        }
     }
 
     /// A GSHP or WSHP cooler with no explicit curves keeps its equipment-type
