@@ -14,11 +14,12 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel, InfiltrationMethod,
-    InteriorConvectionInjection, MechanicalVentilationParams, NaturalVentilationConfig,
-    NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, MechanicalVentilationParams,
+    NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
 };
+#[cfg(debug_assertions)]
+use hares_envelope::{FilmCoefficientModel, InteriorConvectionInjection};
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
@@ -1285,6 +1286,7 @@ fn massless_window_direct_external_path_closes_energy_accounts() {
 /// Builds the two-node fixture for the coupled port-receipt oracle: zone
 /// air (state 0, input column 1) and wall mass (state 1, input column 2),
 /// both with live capacitances so the receipt sums over both state rows.
+#[cfg(debug_assertions)]
 fn build_coupled_receipt_fixture(
     config: ThermalSolverConfig,
     indoor_temp_c: f64,
@@ -1297,6 +1299,7 @@ fn build_coupled_receipt_fixture(
     (solver, model, capacitances)
 }
 
+#[cfg(debug_assertions)]
 fn port_vector_for_1000_w() -> DVector<f64> {
     let mut u_port = DVector::zeros(3);
     u_port[1] = 1_000.0;

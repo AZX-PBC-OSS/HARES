@@ -54,8 +54,8 @@ struct StrictCheck {
 }
 
 /// The five asserted metrics, all currently out of band. Every other metric
-/// of every case stays with the drift-lock harness and the bands it already
-/// runs against. Case 600 cooling has its own recorded residual analysis and
+/// of every case stays with the drift-lock checks and the bands they already
+/// run against. Case 600 cooling has its own recorded residual analysis and
 /// is not part of this selection.
 fn strict_checks() -> Vec<StrictCheck> {
     use BestestMetric::*;
