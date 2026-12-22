@@ -17123,4 +17123,80 @@ mod tests {
              {recovered_capacity_w}, expected {expected_capacity_w}"
         );
     }
+
+    /// `refresh_prepared_port_inputs` stages the floor-buoyancy update
+    /// atomically: the shared prefix is refilled from the new pre-buoyancy
+    /// vector and reused by the following solves, and a failed projection
+    /// leaves every committed field untouched.
+    #[test]
+    fn refresh_prepared_port_inputs_reuses_floor_buoyancy_prefix_and_rolls_back_on_error() {
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            discrete_floor_model(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 20.0]);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut current_ports = ports.clone();
+        current_ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.late_non_hvac_port_input_delta.fill(50.0);
+        solver.shared_prefix_fills = 0;
+        solver.solve_tail_calls = 0;
+
+        assert!(
+            solver
+                .refresh_prepared_port_inputs(&current_ports, &env)
+                .expect("the floor-buoyancy refresh succeeds")
+        );
+        assert!(
+            solver
+                .snapshot_state()
+                .late_non_hvac_port_input_delta
+                .iter()
+                .all(|&delta| delta == 0.0),
+            "the refresh must clear the stale late delta"
+        );
+        let c1 = solver.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
+        let c2 = solver.solve_ideal_capacity_for_target(ZoneId(1), 24.5);
+        assert!(c1.is_finite() && c2.is_finite());
+        assert_eq!(
+            solver.shared_prefix_fills, 0,
+            "the prefix filled by the refresh must serve the following solves"
+        );
+        assert_eq!(
+            solver.solve_tail_calls, 2,
+            "each target still runs its target-dependent tail"
+        );
+
+        let committed_snapshot = solver.snapshot_state();
+        solver.config.floor_buoyancy_surfaces[0].temp_from_state = vec![(0, 10.0)];
+        let mut failing_ports = current_ports;
+        failing_ports.thermal[0].add(500.0, 0.0, 0.0, ThermalCategory::InternalGain);
+        let err = solver
+            .refresh_prepared_port_inputs(&failing_ports, &env)
+            .expect_err("the invalid buoyancy response must fail the refresh");
+        assert!(
+            err.to_string()
+                .contains("non-positive effective resistance"),
+            "unexpected error: {err}"
+        );
+        assert_eq!(
+            solver.snapshot_state(),
+            committed_snapshot,
+            "a failed floor-buoyancy refresh must not mutate committed fields"
+        );
+    }
 }

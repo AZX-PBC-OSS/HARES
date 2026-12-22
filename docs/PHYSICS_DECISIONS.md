@@ -3475,69 +3475,42 @@ Reference: EnergyPlus `Adiabatic` (`HeatBalanceSurfaceManager.cc`), ISO
 characteristics the tests measure), and the reference tools'
 adiabatic-subsurface removal above.
 
-## The ideal controller targets the band's bounds inclusively, with the
-## sign filter carrying the band's freedom
+## The ideal controller enforces both bounds of a non-degenerate comfort band
 
-The ideal-capacity HVAC's per-step target is whichever comfort setpoint
-bounds the zone: the heating bound at or below `heating_c`, the cooling
-bound at or above `cooling_c`, and, strictly inside a non-degenerate
-band, still the heating bound, with the delivery's sign filter
-deciding. The bounds are inclusive and the middle targets the lower
-bound because a delivered step lands the zone exactly on (or, on a
-solve mismatch, a hair above) the bound it solved for: a strict,
-temperature-gated target then reads that landing as "in comfort",
-delivers nothing on the following step, and the zone air node, whose
-discharge time constant to the surface cluster is minutes against the
-hourly step, collapses onto the surfaces' colder temperature. The
-BESTEST conditioned cases ran exactly that two-step limit cycle
-(the 600's winter: the zone oscillating 20.0 → below 13 with heating on
-every other hour), an annual mean zone temperature 3-4 K under the
-declared setpoints, and heating loads 18-25 percent under the ASHRAE
-140 band floors: the ledger's under-heating class.
+The ideal-capacity HVAC's per-step target is resolved against both bounds of a
+non-degenerate comfort band. `IdealHvac::ideal_band_targets` advertises the
+heating and cooling bounds while the band is armed, and `SolverFeedbackActor`
+solves the heating bound first; when that solve is not positive it solves the
+cooling bound through the cached shared prefix and Woodbury factorization and
+delivers the cooling capacity only when the uncontrolled step would cross it.
+An in-band step that crosses neither bound resolves to zero delivery on the
+heating bound, so the band's freedom to float is preserved. A degenerate band
+(the standard's "20,20 bang-bang" clamp, Case 195) has no outside direction,
+so the signed solve delivers both ways, heating when the envelope loses and
+cooling when it gains.
 
-The inclusive cooling bound carries a `1e-9 C` round-off slack
-(`SETPOINT_BOUNDARY_TOLERANCE_C` in `ideal_hvac.rs`): once the ideal solve
-nets the late surface gains exactly, a delivered cooling step lands on
-`cooling_c` and can read a few ulps below it on the next step. Without the
-slack the pre-step comparison classified that landing as mid-band, armed
-the heating-bound target, discarded its negative solve, and let solar gain
-free-float the zone past the bound for a step (Case 600 winter peak 51.7 C
-and summer cooling drift 8.34 percent at 3600 s versus 300 s; with the
-slack the peaks stay inside the normal band and the drift returns to 1.08
-percent). The slack is many orders below any physical temperature change
-and does not alter a zone genuinely inside the band, which still targets
-the heating bound and keeps the deadband's freedom to float.
+The earlier form targeted only the heating bound from strictly inside the
+band and relied on a sign filter, later with a 1e-9 C slack at the cooling
+edge, to discard the cooling-bound solve. The strict pre-step gate produced a
+two-step limit cycle on BESTEST 600 (the zone oscillating 20.0 to below 13 C
+with heating on every other hour), an annual mean 3-4 K under the declared
+setpoints, and heating loads 18-25 percent under the ASHRAE 140 band floors.
+The single-target form still left a mid-band step that crossed the cooling
+bound uncooled until the next step. Resolving both bounds in one solve keeps
+the landing inclusive without the slack and without dropping either crossing.
 
-The corrected form is EnergyPlus's ideal-load semantics
-(EnergyPlus Engineering Reference, "Zone HVAC Ideal Loads Air System":
-the system supplies the load required to maintain the setpoint): the
-solve's capacity to land at the heating bound is positive exactly when
-the uncontrolled step would cross the bound, so a positive capacity is
-the hold and a negative one means the zone stays in the band on its own;
-the delivery drops it and the band's freedom to float (the deadband
-case's own subject: BESTEST 395's "20,27") is untouched. A degenerate
-band (the standard's "20,20 bang-bang" clamp, Case 195) has no outside
-direction: the solve's signed load delivers both ways, heating when the
-envelope loses and cooling when it gains. The sign filter follows the
-armed target's bound in EVERY thermostat mode: the FSM mode is an
-observability state in ideal mode, and a sticky Cooling mode inside its
-own hysteresis still carries the mid-band heating-bound target whose
-negative solve means the zone stays above the heating bound, never that
-the heating-bound capacity should be delivered as cooling. Without
-that reading a cooling-mode unit that settles below its setpoint
-delivers the heating bound's negative capacity as a large cooling load
-and drives the zone to the heating setpoint. The solver feedback
-re-solves every step while the target is Some (it always is, in ideal
-mode), so the armed capacity is always the step's own solve; the
-equipment's control update never gates on the armed value.
+`IdealHvac` delivers the signed capacity of the resolved bound while its
+cached target is armed and delivers zero when the target is cleared by
+forced-off, outage, unavailable-period, or control-error paths. The reported
+operating mode follows the signed delivery when nonzero, so a hysteresis-held
+opposite FSM mode cannot publish cooling under a heating mode. Dynamic-ducted
+heating holds off a step whose duct moisture exchange makes net delivered
+thermal nonpositive rather than publishing a negative heating output and
+negative equivalent-battery capacity.
 
-The alternative rejected: keeping the strict pre-step gate (the
-original form) preserves a deadband's "freedom" only by construction;
-its measured cost is the limit cycle above, and the 195/600/640/900
-heating floors it cannot reach. Source: EnergyPlus Engineering
-Reference "Zone HVAC Ideal Loads Air System"; ASHRAE 140-2017
-§5.2.3.1.2's "20,20 bang-bang" thermostat definition (Case 195),
-§5.2.3.16 (Case 395).
+Reference: EnergyPlus Engineering Reference, "Zone HVAC Ideal Loads Air
+System"; ASHRAE 140-2017 §5.2.3.1.2 (Case 195's "20,20 bang-bang" thermostat)
+and §5.2.3.16 (Case 395's "20,27" deadband).
 
 ## The synthetic fixture's declared setpoint pair reaches the thermostat
 ## verbatim
@@ -6103,18 +6076,20 @@ tree the committed-fixture 3600 s versus 300 s drift measures `+0.1324`
 percent winter heating and `+0.8718` percent summer cooling
 (`tests/bestest/timestep_sweep.rs`), within the 2 percent bound, and the
 14-day BESTEST sweeps stay within the unconditional 5 percent bound (worst
-Case 640 heating drift is 3.54 percent). All twelve golden manifests are
-re-captured cleanly with `git_dirty=false` (movements in `docs/python.md`
-under "Numeric changes"; alignment record in
-`docs/alignment/DIVERGENCES.md` D-067). The ten active BESTEST cases are
-re-measured in `tests/bestest/mod.rs`: Case 600 heating `4765.88` and
-cooling `6271.22` kWh, Case 640 heating energy `2994.21` kWh, Case 650
-cooling `5352.44` kWh, Case 900 heating `1905.05` and cooling `2744.87`
-kWh, Case 920 heating `3896.28` and cooling `2985.79` kWh, Case 950
-cooling `958.58` kWh, Case 195 heating `3800.19` and cooling `692.36` kWh,
-Case 395 heating `4515.75` and cooling `9.18` kWh, Case 600FF peak `71.67`
-C and minimum `-13.58` C, and Case 900FF peak `45.71` C and minimum
-`-0.19` C. No band was widened.
+Case 640 heating drift is 3.54 percent). The twelve golden manifests from the
+earlier combined state were re-captured cleanly with `git_dirty=false`
+(movements in `docs/python.md` under "Numeric changes"; alignment record in
+`docs/alignment/DIVERGENCES.md` D-067); the later pre-thermal port refresh in
+the new section below moves their outputs again and they are not re-captured
+by this record. The ten active BESTEST cases are re-measured on the combined
+tree: Case 600 heating `5410.42` and cooling
+`6064.25` kWh, Case 640 heating energy `3460.41` kWh, Case 650 cooling
+`5134.54` kWh, Case 900 heating `2349.66` and cooling `2332.23` kWh, Case
+920 heating `4236.72` and cooling `2843.15` kWh, Case 950 cooling `756.98`
+kWh, Case 195 heating `4359.94` and cooling `706.59` kWh, Case 395 heating
+`4935.94` and cooling `15.76` kWh, Case 600FF peak `67.15` C and minimum
+`-13.56` C, and Case 900FF peak `43.10` C and minimum `-0.12` C. No band
+was widened.
 
 ## The ideal-capacity solve nets the current step's environmental and non-HVAC port input vectors
 
@@ -6187,20 +6162,89 @@ state).
 With the combined live exterior convection, ideal-capacity netting, and
 floor-buoyancy late-gain repairs, the re-measured BESTEST rows in
 `tests/bestest/mod.rs` are the values above; Cases 195 and 395 remain
-structural zero-column-coupling controls (no active column couplings) and
-both are re-pinned on the combined tree, while no ASHRAE 140 band was widened.
+structural zero-column-coupling controls (no active column couplings), and no
+ASHRAE 140 band was widened.
 The 14-day BESTEST sweep suite (`tests/bestest/timestep_sweep.rs`) bounds every
 refinement unconditionally within 5 percent of the finest limit (worst
 3600-to-300 drift: Case 640 heating 3.54 percent) and keeps monotonicity as a
 diagnostic only; the opt-in annual provenance test remains available with
 `cargo test --release -p hares-core --test bestest
 timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
--- --exact --ignored --nocapture`. All twelve golden manifests re-capture
-cleanly from the combined tree with `git_dirty=false` (values in
-`docs/python.md` under "Numeric changes"); the alignment record is
-`docs/alignment/DIVERGENCES.md` D-067. Environmental, prepared, and
+-- --exact --ignored --nocapture`. The golden manifests moved under the
+earlier combined repairs and were recaptured then; the later pre-thermal port
+refresh moves them again and no clean-tree recapture is recorded here. Environmental, prepared, and
 late-arrival target landing is pinned by
 `crates/hares-envelope/tests/ideal_capacity_netting.rs` (including the
 sunlit-zone snapshot restore cases), with additional delivery checks in
 `crates/hares-core/tests/dr_recovery_metering.rs`,
 `tests/bestest/mod.rs`, and `tests/bestest/timestep_sweep.rs`.
+
+## The dwelling pipeline refreshes prepared non-HVAC port gains before thermal equipment
+
+`solve_ideal_capacity_for_target` reads the prepared background plus the
+previous integrate's full-column late-arrival delta, so a direct solver caller
+that deposits equipment gains between prepare and integrate still lands on
+target. In the dwelling pipeline the prepared background predates the
+`ExecutionStage::Independent` and `ExecutionStage::Electrical` equipment
+(plug loads, appliances, batteries, generators), so predicting their current
+gains from the previous step made a transient load turning off overcool the
+zone below the thermostat cut-out and drop ideal cooling for a full step.
+`ThermalSolver::refresh_prepared_port_inputs` recomputes the current non-HVAC
+port-only vector through the same injection traversal as the prepare build,
+stages the per-column delta into the prepared background (or the
+floor-buoyancy pre-transfer vector before re-running the projection), clears
+the late-arrival delta, and keeps the shared prefix and Woodbury factorization
+usable. The legacy pipeline calls it at the start of the thermal leg; the
+coordinated pipeline calls it once before the first thermal entry in
+`coordinated_ordinary_loads` and re-dispatches the re-solved ideal capacities
+through the existing reconciliation path. Sequential HVAC groups then solve
+against the refreshed background. The factory EnergyPlus Tier 1B oracle
+shows the repaired one-step cooling-dropout count on the troublesome ResStock
+homes dropping from 172 to 0 (bldg 2344), 164 to 0 (bldg 3243), 85 to 16
+(bldg 54372), and 42 to 3 (bldg 30808), with 26 of 38 evaluated homes
+improving 15-minute electric RMSE relative to the prior branch head.
+
+## The ideal controller enforces both bounds of a non-degenerate comfort band
+
+`IdealHvac` now advertises both effective comfort bounds through
+`ideal_band_targets` whenever the band is non-degenerate. `SolverFeedbackActor`
+solves the heating bound first; when that solve is not positive it solves the
+cooling bound through the cached shared prefix and Woodbury factorization and
+delivers the cooling capacity only when the uncontrolled step crosses it, so a
+zone starting inside the band can be heated or cooled by the same step instead
+of free-floating past a bound. `IdealHvac` delivers the signed capacity of
+the resolved bound while its cached target is armed and delivers zero when the
+target is cleared by forced-off, outage, unavailable-period, or control-error
+paths. The reported operating mode follows the signed delivery when nonzero,
+so a hysteresis-held opposite FSM mode cannot publish cooling under a heating
+mode. Dynamic-ducted heating holds off a step whose duct moisture exchange
+makes net delivered thermal nonpositive rather than publishing a negative
+heating output and negative equivalent-battery capacity.
+
+## BESTEST fixtures carry the gross south wall and the flat-open rural terrain
+
+ASHRAE 140 Section 7.2.1 defines the base building's gross south wall as
+21.6 m2 (8.0 m by 2.7 m), matching the north wall; the synthetic builder
+deducts attached window areas from the declared wall, so the active fixtures
+now declare the gross 21.6 m2 and the seven south-glazed cases assemble a
+9.6 m2 net opaque south wall while Cases 195, 395, and 920 carry the full
+21.6 m2 opaque wall. The same section specifies a flat, open, unobstructed
+site; the fixtures now declare `site_type = "rural"`, which flows through the
+existing HPXML `SiteType` to the rural wind profile and raises the local wind
+factor and live exterior convectance from the suburban default. On the
+combined tree the BESTEST cases re-measure at Case 600 heating 5410.42 kWh
+and cooling 6064.25 kWh, Case 640 heating energy 3460.41 kWh, Case 650
+cooling 5134.54 kWh, Case 900 heating 2349.66 kWh and cooling 2332.23 kWh,
+Case 920 heating 4236.72 kWh and cooling 2843.15 kWh, Case 950 cooling
+756.98 kWh, Case 195 heating 4359.94 kWh and cooling 706.59 kWh, Case 395
+heating 4935.94 kWh and cooling 15.76 kWh, Case 600FF peak 67.15 C and
+minimum -13.56 C, and Case 900FF peak 43.10 C and minimum -0.12 C. No ASHRAE
+140 band is widened. Case 600 and Case 900 cooling sit inside Annex B8 and
+Annex A3 Case 600 cooling is within [5000, 6830] kWh; Case 900 cooling is
+17.8 kWh below the Annex A3 floor, Case 650 and Case 950 cooling remain
+above their B8 ceilings, the windowed heating rows remain above their B8
+ceilings, and Case 900FF peak sits 0.2 C below its B8 floor. The annual
+3600/900/300 s sweeps converge within the five-percent bound for every case,
+including Case 650 (5134.54/5108.80/5120.86 kWh) and Case 950
+(756.98/749.72/750.77 kWh), and the night-ventilation schedule carries the
+standard's 1800-0700 fan window with the density-corrected 0.4731 m3/s rate.

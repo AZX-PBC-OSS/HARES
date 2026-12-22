@@ -66,43 +66,40 @@ const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-10;
 const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
-/// min C)`, printed at round-trip precision. Re-based 2026-12-19 for the
-/// full-column Woodbury coupling and 2026-12-20 for ideal-capacity
-/// environmental and non-HVAC port netting, including the full-column
-/// late-arrival port vector and the inclusive cooling-bound round-off slack:
-/// the four airflow-bearing cases moved with the restored within-step mass
-/// response, and the conditioned 600/900/395 controls moved again with the
-/// corrected delivery, netted surface gains, and boundary target. The
-/// free-float 600FF/900FF and zero-column control 195 stayed bitwise. The
-/// pins are the current production runs' bitwise output; a future physics
-/// change re-bases them with its own measured movement rather than editing
-/// an arm's delta.
+/// min C)`, printed at round-trip precision. Re-based on the combined tree
+/// after restoring the gross south wall (21.6 m² before window deduction) and
+/// the flat-open rural site terrain on every active fixture, the dual-bound
+/// ideal HVAC comfort-band solve, and the pre-thermal non-HVAC port refresh:
+/// all six controls moved with the corrected geometry and terrain and the
+/// exact setpoint landing. The pins are the current production runs' bitwise
+/// output; a future physics change re-bases them with its own measured
+/// movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4731.259338186988,
-            5941.881373988237,
-            37.06807571040534,
-            19.999999999999993,
+            5410.422523292048,
+            6064.249831745142,
+            27.00000000000002,
+            19.99999999999999,
         ),
         "900" => (
-            1949.7305210756579,
-            2521.844519735224,
-            29.361497948076263,
-            19.999999999999993,
+            2349.655290507257,
+            2332.229329385786,
+            27.000000000000014,
+            19.99999999999999,
         ),
-        "600FF" => (0.0, 0.0, 70.27307506800415, -12.785252067145564),
-        "900FF" => (0.0, 0.0, 44.74449454911138, -0.1451513774650509),
+        "600FF" => (0.0, 0.0, 67.14887235307522, -13.560203116144354),
+        "900FF" => (0.0, 0.0, 43.10439751733647, -0.12428817124674718),
         "195" => (
-            3979.9672635606526,
-            601.8191099227885,
+            4359.9412605632415,
+            706.5940166705859,
             20.00000000000001,
             19.99999999999999,
         ),
         "395" => (
-            4385.627135481703,
-            12.602706911128223,
-            27.79263007809802,
+            4935.9393531709,
+            15.758079883738505,
+            27.000000000000007,
             19.99999999999999,
         ),
         _ => panic!("no control pin for case {case_id}"),

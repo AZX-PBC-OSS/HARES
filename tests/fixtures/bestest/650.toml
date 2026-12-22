@@ -1,4 +1,6 @@
 building_id = 650
+# ASHRAE 140 Section 7.2.1: flat, open, unobstructed site (Denver airport).
+site_type = "rural"
 
 internal_gains_w = 200.0
 internal_gains_constant = true
@@ -83,7 +85,8 @@ ach = 0.5
 id = "south-wall"
 boundary_type = "Wall"
 outside_material = "wood siding"
-area_m2 = 9.6
+# Gross south wall (8.0 m x 2.7 m); attached windows deduct their areas.
+area_m2 = 21.6
 azimuth_deg = 180.0
 tilt_deg = 90.0
 solar_absorptance = 0.6

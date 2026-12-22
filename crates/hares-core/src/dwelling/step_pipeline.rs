@@ -38,6 +38,9 @@ pub(super) struct HvacInterlockSnapshot {
     pub(super) committed_mode_active: bool,
     /// The unit's ideal-capacity target at the last reconciled pass.
     pub(super) ideal_target: Option<(hares_types::ZoneId, f64)>,
+    /// The unit's dual-bound comfort band at the last reconciled pass, when
+    /// its comfort band is non-degenerate and both bounds are solver-driven.
+    pub(super) ideal_band_targets: Option<(hares_types::ZoneId, f64, f64)>,
 }
 
 /// Where the PV-time actor re-evaluation runs relative to thermal delivery.
@@ -896,6 +899,7 @@ impl StepPipeline {
                         direct_call,
                         committed_mode_active: false,
                         ideal_target: d.equipment[idx].ideal_target(),
+                        ideal_band_targets: d.equipment[idx].ideal_band_targets(),
                     });
                 }
             }
@@ -1291,12 +1295,14 @@ impl StepPipeline {
                         direct_call_2a = true;
                     }
                     let target_2a = d.equipment[idx].ideal_target();
-                    if snap.ideal_target != target_2a {
+                    let band_2a = d.equipment[idx].ideal_band_targets();
+                    if snap.ideal_target != target_2a || snap.ideal_band_targets != band_2a {
                         any_ideal_target_changed = true;
                     }
                     snap.committed_mode_active = mode_active;
                     snap.direct_call = unit_direct_call;
                     snap.ideal_target = target_2a;
+                    snap.ideal_band_targets = band_2a;
                 }
             }
         }
@@ -1330,6 +1336,68 @@ impl StepPipeline {
             self.obs_phases.post_dispatch = Some(std::mem::take(&mut self.dispatch_capture_buf));
         }
 
+        Ok(())
+    }
+
+    /// Refresh the thermal solver's prepared non-HVAC port background to the
+    /// exact current ports after non-HVAC equipment has stepped, clear the
+    /// previous step's late-arrival delta, and re-solve and re-dispatch ideal
+    /// capacities when the background changed.
+    ///
+    /// The legacy pipeline calls this at the start of the thermal leg, after
+    /// independent and electrical equipment have deposited their gains. The
+    /// coordinated pipeline calls it once before the first thermal entry in
+    /// its ordinary-loads pass (or at the end of that pass when no thermal
+    /// entry ran). Sequential HVAC groups then solve live against the
+    /// refreshed background.
+    fn refresh_pre_thermal_ports_and_ideal_capacities(&mut self, d: &mut Dwelling) -> Result<()> {
+        if !d
+            .thermal_solver
+            .refresh_prepared_port_inputs(&d.ports, &d.latest_env)?
+        {
+            return Ok(());
+        }
+        d.solver_feedback_actor
+            .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+        if d.thermal_solver.natural_ventilation_closes_on_hvac()
+            && !d.step_close_windows_for_hvac
+            && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0
+            && d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                &d.equipment,
+                &d.latest_env,
+                &d.roster.is_indoor_hvac,
+            )
+        {
+            d.step_close_windows_for_hvac = true;
+            d.step_hvac_delivery_call = true;
+            prepare_thermal_inputs_and_sync_ducts(
+                &mut d.thermal_solver,
+                &d.ports,
+                &d.latest_env,
+                &mut d.equipment,
+                AirflowControl {
+                    close_windows_for_hvac: true,
+                    hvac_delivery_call: true,
+                    actual_dehumidifier_active: None,
+                },
+            )?;
+            d.solver_feedback_actor
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+        }
+        d.actor_dispatch_buf.clear();
+        d.solver_feedback_actor
+            .decide_ideal_capacities_only(&mut d.actor_dispatch_buf);
+        if !d.actor_dispatch_buf.is_empty() {
+            for req in d.actor_dispatch_buf.drain(..) {
+                d.control_dispatcher.queue(req);
+            }
+            d.dispatch_ideal_reconciliation_pass()?;
+            for &idx in &d.roster.equipment_execution_order {
+                if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                    d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1820,11 +1888,13 @@ impl StepPipeline {
                         direct_call_pv = true;
                     }
                     let target_pv = d.equipment[idx].ideal_target();
-                    if snap.ideal_target != target_pv {
+                    let band_pv = d.equipment[idx].ideal_band_targets();
+                    if snap.ideal_target != target_pv || snap.ideal_band_targets != band_pv {
                         any_ideal_target_changed = true;
                     }
                     snap.direct_call = unit_direct_call;
                     snap.ideal_target = target_pv;
+                    snap.ideal_band_targets = band_pv;
                 }
                 let redispatched = self.reconcile_indoor_hvac_interlock(
                     d,
@@ -1876,6 +1946,7 @@ impl StepPipeline {
         // only .step() is called here. Thermal equipment commits heating/cooling
         // power to ports with full visibility of same-step PV generation and
         // storage dispatch from Phases 1–2.
+        self.refresh_pre_thermal_ports_and_ideal_capacities(d)?;
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if d.equipment[idx].descriptor().stage != ExecutionStage::Thermal {
@@ -1990,9 +2061,20 @@ impl StepPipeline {
             let dual_axis =
                 d.equipment[idx].thermostat_axes() == Some(hares_types::ThermostatAxes::Both);
             let other_axis_is_planned = d.roster.sequential_hvac.memberships(idx).len() > 1;
-            let target = d.equipment[idx]
-                .ideal_target()
-                .map(|(_, target_c)| target_c);
+            let target =
+                if let Some((_, heating_c, cooling_c)) = d.equipment[idx].ideal_band_targets() {
+                    match axis_category {
+                        ThermalCategory::HvacHeating => Some(heating_c),
+                        ThermalCategory::HvacCooling => Some(cooling_c),
+                        _ => d.equipment[idx]
+                            .ideal_target()
+                            .map(|(_, target_c)| target_c),
+                    }
+                } else {
+                    d.equipment[idx]
+                        .ideal_target()
+                        .map(|(_, target_c)| target_c)
+                };
             let request = match target {
                 Some(target_c) => {
                     if last_target != Some(target_c) {
@@ -2458,10 +2540,17 @@ impl StepPipeline {
             .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
             .map(|idx| Self::prepared_shared_dc_pv_for_step(d, idx))
             .sum();
+        let mut refreshed_before_thermal = false;
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if Self::is_deferred_site_equipment(d, idx) {
                 continue;
+            }
+            if !refreshed_before_thermal
+                && d.equipment[idx].descriptor().stage == ExecutionStage::Thermal
+            {
+                self.refresh_pre_thermal_ports_and_ideal_capacities(d)?;
+                refreshed_before_thermal = true;
             }
             if d.sequential_member_done[idx] {
                 continue;
@@ -2508,6 +2597,9 @@ impl StepPipeline {
                     ObserverBucket::Nonthermal
                 },
             )?;
+        }
+        if !refreshed_before_thermal {
+            self.refresh_pre_thermal_ports_and_ideal_capacities(d)?;
         }
         Ok(())
     }

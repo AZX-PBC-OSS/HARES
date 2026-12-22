@@ -465,6 +465,19 @@ fn annual_bestest_energy_and_peak_temperature_converge_over_the_sweep() {
             1.0,
         );
     }
+    for fixture in ["650", "950"] {
+        let template = template_toml(fixture);
+        let mut cooling = [0.0_f64; 3];
+        for (i, dt) in [3600_u64, 900, 300].iter().enumerate() {
+            let response = run_window_for_duration(&template, ANNUAL_START, ANNUAL_DURATION_S, *dt);
+            cooling[i] = response.cooling_kwh;
+        }
+        assert_converges(
+            &format!("case {fixture} annual cooling energy"),
+            &cooling,
+            1.0,
+        );
+    }
     for fixture in ["600ff", "900ff"] {
         let template = template_toml(fixture);
         let mut peak = [0.0_f64; 3];

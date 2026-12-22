@@ -253,8 +253,35 @@ pub fn build(hpxml: &str, outdoor_c: f64) -> (tempfile::TempDir, Dwelling) {
 /// [`build`] at an explicit timestep, for a case that spans several
 /// integration resolutions.
 pub fn build_at(hpxml: &str, outdoor_c: f64, time_res: Duration) -> (tempfile::TempDir, Dwelling) {
-    let (dir, config) = dwelling_config(hpxml, outdoor_c, DefaultsOverrides::new(), None, time_res)
-        .expect("the config builds");
+    let (dir, config) = dwelling_config(
+        hpxml,
+        outdoor_c,
+        DefaultsOverrides::new(),
+        None,
+        time_res,
+        None,
+    )
+    .expect("the config builds");
+    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    (dir, dwelling)
+}
+
+/// [`build`] with a declared site export limit, selecting the coordinated
+/// site pipeline for a case that exercises coordinated load ordering.
+pub fn build_with_export_limit(
+    hpxml: &str,
+    outdoor_c: f64,
+    site_export_limit_w: f64,
+) -> (tempfile::TempDir, Dwelling) {
+    let (dir, config) = dwelling_config(
+        hpxml,
+        outdoor_c,
+        DefaultsOverrides::new(),
+        None,
+        Duration::minutes(15),
+        Some(site_export_limit_w),
+    )
+    .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
     (dir, dwelling)
 }
@@ -284,6 +311,7 @@ pub fn build_with_overrides_at(
         DefaultsOverrides::new(),
         Some(overrides),
         time_res,
+        None,
     )
     .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
@@ -299,6 +327,7 @@ pub fn build_error(hpxml: &str, outdoor_c: f64) -> hares_types::HaresError {
         DefaultsOverrides::new(),
         None,
         Duration::minutes(15),
+        None,
     )
     .expect("the config builds");
     match Dwelling::from_config(config) {
@@ -320,6 +349,7 @@ pub fn build_with_defaults(
         defaults_files,
         None,
         Duration::minutes(15),
+        None,
     )
     .expect("the config builds");
     let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
@@ -334,6 +364,7 @@ fn dwelling_config(
     defaults_files: DefaultsOverrides,
     overrides: Option<serde_json::Value>,
     time_res: Duration,
+    site_export_limit_w: Option<f64>,
 ) -> Result<(tempfile::TempDir, DwellingConfig), hares_types::HaresError> {
     let dir = tempfile::tempdir().map_err(|err| hares_types::HaresError::Io(err.to_string()))?;
     let hpxml_path = write_file(dir.path(), "home.xml", hpxml);
@@ -354,7 +385,10 @@ fn dwelling_config(
                     hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
                 metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
                 daylight_saving: hares_input::DaylightSavingMode::default(),
-                grid: Default::default(),
+                grid: hares_input::GridServiceConfig {
+                    site_export_limit_w,
+                    ..Default::default()
+                },
                 max_memory_rows: None,
                 scenario_seed: None,
                 schedule_diversity: Default::default(),

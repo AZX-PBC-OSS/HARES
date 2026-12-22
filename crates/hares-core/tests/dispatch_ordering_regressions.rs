@@ -1169,3 +1169,313 @@ fn broadcast_active_dr_skips_not_addressable_unit_and_keeps_later_comfort_contro
         "the later lower-priority comfort control still applies to the skipped unit"
     );
 }
+
+/// Minimal `ExecutionStage::Independent` internal-gain equipment matching the
+/// execution stage of ResStock appliances, lighting, and plug loads.
+struct TransientIndependentGain {
+    descriptor: EquipmentDescriptor,
+    ports: Vec<PortDeclaration>,
+    telemetry: Telemetry,
+    core_output: CoreOutput,
+    zone: hares_types::ZoneId,
+    /// Sensible watts deposited on each step index (0 W beyond the slice).
+    schedule_w: Vec<f64>,
+    step_index: usize,
+}
+
+impl TransientIndependentGain {
+    fn new(name: &str, zone: hares_types::ZoneId, schedule_w: Vec<f64>) -> Self {
+        let descriptor = EquipmentDescriptor {
+            id: EquipmentId(0x7099),
+            name: name.to_string(),
+            end_use: EndUse::OTHER,
+            equipment_type: Cow::Borrowed("TransientAppliance"),
+            zone: Some(zone),
+            fuel: FuelType::Electric,
+            stage: ExecutionStage::Independent,
+            control_capabilities: ControlCapabilities::empty(),
+            core_capabilities: CoreCapabilities::empty(),
+            telemetry_fields: Vec::new(),
+            zone_type: None,
+        };
+        Self {
+            descriptor,
+            ports: vec![PortDeclaration::thermal(zone)],
+            telemetry: Telemetry::default(),
+            core_output: CoreOutput::default(),
+            zone,
+            schedule_w,
+            step_index: 0,
+        }
+    }
+
+    fn with_end_use(mut self, end_use: EndUse) -> Self {
+        self.descriptor.end_use = end_use;
+        self
+    }
+}
+
+impl Equipment for TransientIndependentGain {
+    fn descriptor(&self) -> &EquipmentDescriptor {
+        &self.descriptor
+    }
+
+    fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+        Vec::new()
+    }
+
+    fn rename(&mut self, name: String) {
+        self.descriptor.name = name;
+    }
+
+    fn set_equipment_id(&mut self, id: EquipmentId) -> hares_equipment::Result<()> {
+        hares_equipment::apply_identity_write(self.is_initialized(), &mut self.descriptor, id)
+    }
+
+    fn ports(&self) -> &[PortDeclaration] {
+        &self.ports
+    }
+
+    fn init(
+        &mut self,
+        _config: &EquipmentConfig,
+        _env: &EnvironmentState,
+    ) -> hares_equipment::Result<()> {
+        Ok(())
+    }
+
+    fn update_control(&mut self, _env: &EnvironmentState) -> OperatingMode {
+        OperatingMode::On
+    }
+
+    fn step(
+        &mut self,
+        _env: &EnvironmentState,
+        _dt: Duration,
+        ports: &mut PortSlots,
+    ) -> hares_equipment::Result<()> {
+        let total_w = self.schedule_w.get(self.step_index).copied().unwrap_or(0.0);
+        self.step_index += 1;
+        if total_w != 0.0 {
+            // OpenStudio-HPXML residential appliance split: 40% convective, 60% radiant.
+            ports.accumulate(&PortContribution::Thermal {
+                zone: self.zone,
+                category: hares_types::ThermalCategory::InternalGain,
+                sensible_gain_w: total_w * 0.4,
+                latent_gain_w: 0.0,
+                radiant_gain_w: total_w * 0.6,
+            })?;
+        }
+        Ok(())
+    }
+
+    fn reset_stochastic_state(&mut self) {
+        self.step_index = 0;
+    }
+
+    fn telemetry(&self) -> &Telemetry {
+        &self.telemetry
+    }
+
+    fn core_output(&self) -> &CoreOutput {
+        &self.core_output
+    }
+
+    fn save_state(&self) -> hares_equipment::Result<Vec<u8>> {
+        Ok(Vec::new())
+    }
+
+    fn load_state(&mut self, _state: &[u8]) -> hares_equipment::Result<()> {
+        Ok(())
+    }
+
+    fn apply_signal(&mut self, _signal: &ControlSignal) -> hares_equipment::Result<()> {
+        Ok(())
+    }
+
+    fn set_site_export_allowances(
+        &mut self,
+        _allowances: hares_equipment::EquipmentSiteExportAllowances,
+    ) -> hares_equipment::Result<()> {
+        Ok(())
+    }
+}
+
+/// A transient `ExecutionStage::Independent` appliance load turning off during
+/// steady hot weather must not cause the ideal-capacity cooling solve to
+/// overcool past the thermostat cut-out and drop cooling to zero on the next
+/// step.
+#[test]
+fn transient_independent_load_dropoff_does_not_cause_ideal_cooling_dropout() {
+    let cooling_setpoint_f = 75.0;
+    let cooling_setpoint_c = (cooling_setpoint_f - 32.0) * 5.0 / 9.0;
+    let ac = r#"<CoolingSystem>
+        <SystemIdentifier id="AC1"/>
+        <CoolingSystemType>central air conditioner</CoolingSystemType>
+        <CoolingSystemFuel>electricity</CoolingSystemFuel>
+        <CoolingCapacity>36000</CoolingCapacity>
+        <CompressorType>single stage</CompressorType>
+        <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+        <AnnualCoolingEfficiency><Units>SEER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+    </CoolingSystem>"#;
+    let hpxml =
+        hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(ac, 68.0, cooling_setpoint_f));
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 38.0);
+
+    // Steady baseline for 12 steps (3 h), then a +2000 W transient appliance
+    // gain (40% convective / 60% radiant, matching OpenStudio-HPXML appliances)
+    // for 2 steps (steps 12..14), then back to 0 W while outdoor weather stays
+    // at 38 C.
+    let mut schedule_w = vec![0.0; 12];
+    schedule_w.extend_from_slice(&[2000.0, 2000.0]);
+    dwelling
+        .add_equipment(Box::new(TransientIndependentGain::new(
+            "transient-appliance",
+            hares_types::ZoneId(1),
+            schedule_w,
+        )))
+        .expect("transient appliance registers");
+
+    let mut trace = Vec::new();
+    for step_idx in 0..17 {
+        let step = dwelling.step().expect("step runs");
+        let t_zone = step.zone_temperatures_c[0].1;
+        trace.push((step_idx, t_zone, step.hvac_cooling_w));
+    }
+
+    // Confirm steady cooling was active before the transient pulse.
+    assert!(
+        trace[11].2 > 500.0,
+        "expected steady cooling before pulse, trace={trace:?}"
+    );
+
+    // Across the drop-off step (14) and the following step (15), cooling must
+    // stay active under continuous 38 C outdoor heat and hold the zone within
+    // 0.5 K of the 23.89 C cooling setpoint rather than overcooling into a
+    // zero-cooling dropout and temperature spike.
+    for &(step_idx, t_zone, cooling_w) in &trace[14..=16] {
+        assert!(
+            cooling_w > 500.0,
+            "step {step_idx}: ideal cooling dropped out to {cooling_w:.1} W \
+             (T={t_zone:.3} C, setpoint={cooling_setpoint_c:.3} C); trace={trace:?}"
+        );
+        assert!(
+            (t_zone - cooling_setpoint_c).abs() <= 0.5,
+            "step {step_idx}: zone temperature {t_zone:.3} C drifted more than 0.5 K \
+             from cooling setpoint {cooling_setpoint_c:.3} C (cool={cooling_w:.1} W); \
+             trace={trace:?}"
+        );
+    }
+}
+
+/// Two central air conditioners each serving half the cooling load, so the
+/// roster freezes a sequential cooling group with both real members.
+fn two_cooling_systems_hpxml() -> String {
+    let cooling = |id: &str| {
+        format!(
+            r#"<CoolingSystem>
+                 <SystemIdentifier id="{id}"/>
+                 <CoolingSystemType>central air conditioner</CoolingSystemType>
+                 <CoolingSystemFuel>electricity</CoolingSystemFuel>
+                 <CoolingCapacity>36000</CoolingCapacity>
+                 <CompressorType>single stage</CompressorType>
+                 <FractionCoolLoadServed>0.5</FractionCoolLoadServed>
+                 <AnnualCoolingEfficiency><Units>SEER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+               </CoolingSystem>"#
+        )
+    };
+    hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(
+        &format!(
+            "<PrimarySystems><PrimaryCoolingSystem idref=\"CoolingSystem1\"/></PrimarySystems>{}{}",
+            cooling("CoolingSystem1"),
+            cooling("CoolingSystem2")
+        ),
+        68.0,
+        75.0,
+    ))
+}
+
+fn run_coordinated_transient_dropoff(hpxml: &str, gain_end_use: EndUse, label: &str) {
+    let cooling_setpoint_f = 75.0;
+    let cooling_setpoint_c = (cooling_setpoint_f - 32.0) * 5.0 / 9.0;
+    let (_dir, mut dwelling) = hvac_assembled::build_with_export_limit(hpxml, 38.0, 0.0);
+    let mut schedule_w = vec![0.0; 12];
+    schedule_w.extend_from_slice(&[2000.0, 2000.0]);
+    let mut equipment = TransientIndependentGain::new(
+        "transient-coordinated-gain",
+        hares_types::ZoneId(1),
+        schedule_w,
+    );
+    if gain_end_use == EndUse::GENERATOR {
+        equipment = equipment.with_end_use(EndUse::GENERATOR);
+    }
+    dwelling
+        .add_equipment(Box::new(equipment))
+        .expect("transient equipment registers");
+
+    let mut trace = Vec::new();
+    for step_idx in 0..17 {
+        let step = dwelling.step().expect("step runs");
+        trace.push((step_idx, step.zone_temperatures_c[0].1, step.hvac_cooling_w));
+    }
+    assert!(
+        trace[11].2 > 500.0,
+        "{label}: expected steady cooling before pulse, trace={trace:?}"
+    );
+    for &(step_idx, t_zone, cooling_w) in &trace[14..=16] {
+        assert!(
+            cooling_w > 500.0,
+            "{label}: step {step_idx}: cooling dropped out to {cooling_w:.1} W \
+             (T={t_zone:.3} C, setpoint={cooling_setpoint_c:.3} C); trace={trace:?}"
+        );
+        assert!(
+            (t_zone - cooling_setpoint_c).abs() <= 0.5,
+            "{label}: step {step_idx}: zone temperature {t_zone:.3} C drifted more than \
+             0.5 K from cooling setpoint {cooling_setpoint_c:.3} C; trace={trace:?}"
+        );
+    }
+}
+
+/// In the coordinated pipeline, a transient Independent load turning off must
+/// not overcool past the thermostat cut-out and drop cooling on the next step.
+#[test]
+fn coordinated_independent_load_dropoff_does_not_cause_ideal_cooling_dropout() {
+    let ac = r#"<CoolingSystem>
+        <SystemIdentifier id="AC1"/>
+        <CoolingSystemType>central air conditioner</CoolingSystemType>
+        <CoolingSystemFuel>electricity</CoolingSystemFuel>
+        <CoolingCapacity>36000</CoolingCapacity>
+        <CompressorType>single stage</CompressorType>
+        <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+        <AnnualCoolingEfficiency><Units>SEER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+    </CoolingSystem>"#;
+    let hpxml = hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(ac, 68.0, 75.0));
+    run_coordinated_transient_dropoff(&hpxml, EndUse::OTHER, "coordinated ordinary thermal");
+}
+
+/// The sequential HVAC group path in the coordinated pipeline shares the same
+/// pre-thermal refresh: a transient Independent load turning off must not drop
+/// cooling for the grouped members.
+#[test]
+fn coordinated_sequential_hvac_load_dropoff_does_not_cause_cooling_dropout() {
+    let hpxml = two_cooling_systems_hpxml();
+    run_coordinated_transient_dropoff(&hpxml, EndUse::OTHER, "coordinated sequential HVAC");
+}
+
+/// A deferred coordinated source's thermal gain (a generator's waste heat)
+/// turning off must not leave a stale late-arrival delta that overcools the
+/// zone and drops cooling on the next step.
+#[test]
+fn coordinated_generator_gain_dropoff_does_not_cause_ideal_cooling_dropout() {
+    let ac = r#"<CoolingSystem>
+        <SystemIdentifier id="AC1"/>
+        <CoolingSystemType>central air conditioner</CoolingSystemType>
+        <CoolingSystemFuel>electricity</CoolingSystemFuel>
+        <CoolingCapacity>36000</CoolingCapacity>
+        <CompressorType>single stage</CompressorType>
+        <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+        <AnnualCoolingEfficiency><Units>SEER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+    </CoolingSystem>"#;
+    let hpxml = hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(ac, 68.0, 75.0));
+    run_coordinated_transient_dropoff(&hpxml, EndUse::GENERATOR, "coordinated deferred source");
+}

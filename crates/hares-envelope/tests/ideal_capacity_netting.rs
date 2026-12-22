@@ -646,3 +646,122 @@ fn failed_integrate_and_prepare_roll_back_committed_state() {
         "a failed prepare must preserve the checkpointed interior LWR warm starts"
     );
 }
+
+/// The refresh is a no-op before a prepared build and when the ports carry
+/// the same non-HVAC vector the prepare already committed.
+#[test]
+fn refresh_prepared_port_inputs_is_a_no_op_when_unprepared_or_unchanged() {
+    let fixture = NettingFixture::new();
+    let mut solver = fixture.solver();
+    let env_sunny = fixture.sunny_env();
+    let ports = base_ports(500.0, 200.0, 100.0);
+
+    assert!(
+        !solver
+            .refresh_prepared_port_inputs(&ports, &env_sunny)
+            .expect("an unprepared refresh is a no-op"),
+        "an unprepared solver has no prepared background to refresh"
+    );
+    solver.prepare_inputs(&ports, &env_sunny).unwrap();
+    let prepared_snapshot = solver.snapshot_state();
+    assert!(
+        !solver
+            .refresh_prepared_port_inputs(&ports, &env_sunny)
+            .expect("an unchanged refresh is a no-op"),
+        "matching current ports with no late delta must not refresh"
+    );
+    assert_eq!(solver.snapshot_state(), prepared_snapshot);
+}
+
+/// A post-prepare refresh replaces the prepared non-HVAC background with the
+/// exact current convective, radiant, and shortwave gains, lands the ideal
+/// solve on target, and leaves no late-arrival delta after the integrate.
+#[test]
+fn refresh_prepared_port_inputs_nets_current_gains_and_clears_the_late_delta() {
+    let fixture = NettingFixture::new();
+    let mut solver = fixture.solver();
+    let env_sunny = fixture.sunny_env();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    warm_and_measure_sunlit(&fixture, &mut solver, &env_sunny, &mut out);
+
+    let prepared_ports = base_ports(100.0, 50.0, 25.0);
+    solver.prepare_inputs(&prepared_ports, &env_sunny).unwrap();
+    let current_ports = base_ports(900.0, 350.0, 180.0);
+    assert!(
+        solver
+            .refresh_prepared_port_inputs(&current_ports, &env_sunny)
+            .expect("the refresh succeeds"),
+        "changed post-prepare gains must refresh"
+    );
+    let mut delivery_ports = current_ports;
+    let (capacity_w, actual_c) = solve_deliver_and_measure_single_zone(
+        &mut solver,
+        &mut delivery_ports,
+        &env_sunny,
+        &mut out,
+        TARGET_C,
+    );
+    assert!(capacity_w.is_finite());
+    assert!(
+        (actual_c - TARGET_C).abs() < 1e-6,
+        "the refreshed solve must net the exact current gains: target={TARGET_C}, \
+         actual={actual_c}, capacity={capacity_w}"
+    );
+    assert!(
+        solver
+            .snapshot_state()
+            .late_non_hvac_port_input_delta
+            .iter()
+            .all(|&delta| delta == 0.0),
+        "the refreshed baseline must leave no late-arrival delta after integrate"
+    );
+}
+
+/// A stale late-arrival delta from the previous step's equipment must be
+/// cleared by the refresh even when the current ports equal the prepared
+/// ones, so the ideal solve no longer predicts the dropped gain.
+#[test]
+fn refresh_prepared_port_inputs_clears_a_stale_late_gain_delta() {
+    let fixture = NettingFixture::new();
+    let mut solver = fixture.solver();
+    let env_sunny = fixture.sunny_env();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+    let (pre_prepare_ports, _late_ports) =
+        advance_to_late_gain_prepare(&fixture, &mut solver, &env_sunny, &mut out);
+    assert!(
+        solver
+            .snapshot_state()
+            .late_non_hvac_port_input_delta
+            .iter()
+            .any(|&delta| delta != 0.0),
+        "the fixture must establish a nonzero late delta"
+    );
+    assert!(
+        solver
+            .refresh_prepared_port_inputs(&pre_prepare_ports, &env_sunny)
+            .expect("the refresh succeeds"),
+        "a nonzero late delta alone must trigger the refresh"
+    );
+    assert!(
+        solver
+            .snapshot_state()
+            .late_non_hvac_port_input_delta
+            .iter()
+            .all(|&delta| delta == 0.0),
+        "the refresh must clear the stale late delta"
+    );
+    let mut delivery_ports = pre_prepare_ports;
+    let (capacity_w, actual_c) = solve_deliver_and_measure_single_zone(
+        &mut solver,
+        &mut delivery_ports,
+        &env_sunny,
+        &mut out,
+        TARGET_C,
+    );
+    assert!(capacity_w.is_finite());
+    assert!(
+        (actual_c - TARGET_C).abs() < 1e-6,
+        "the refreshed solve must not predict the dropped late gain: target={TARGET_C}, \
+         actual={actual_c}, capacity={capacity_w}"
+    );
+}

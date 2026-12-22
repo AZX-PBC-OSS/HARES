@@ -57,6 +57,13 @@ pub(crate) struct SyntheticTomlConfig {
     /// assembly, provenance and resolved read-back exactly.
     #[serde(default)]
     pub(crate) natural_ventilation: Option<SyntheticNaturalVentilationConfig>,
+    /// Terrain class of the building's surroundings, deserialised straight
+    /// into the HPXML [`hares_input::hpxml::SiteType`]. Absent keeps the
+    /// solver's suburban default (OpenStudio-HPXML's missing-field
+    /// default); ASHRAE 140's BESTEST fixtures declare `rural` for the
+    /// standard's flat-open Denver airport site.
+    #[serde(default)]
+    pub(crate) site_type: Option<hares_input::hpxml::SiteType>,
     #[serde(default)]
     pub(crate) internal_gains_w: Option<f64>,
     #[serde(default)]
@@ -1803,7 +1810,7 @@ pub(crate) fn build_synthetic_building(
     let building = Building {
         site: Site {
             elevation_m: Some(1609.0),
-            site_type: None,
+            site_type: config.site_type,
             shielding_of_home: None,
             latitude_deg: Some(39.76),
             longitude_deg: Some(-104.86),
@@ -6588,6 +6595,73 @@ fraction_operable = {fraction_operable}
         assert!(
             err.to_string().contains("height_m"),
             "the error names the field: {err}"
+        );
+    }
+
+    /// The optional `site_type` deserialises straight into the HPXML enum,
+    /// fails closed on an unknown value, and drives the assembled building's
+    /// terrain class; an omitted field keeps the suburban default.
+    #[test]
+    fn synthetic_site_type_deserializes_and_sets_terrain() {
+        use hares_physics::infiltration::TerrainClass;
+
+        let body = |site_type: &str| {
+            format!(
+                r#"
+{site_type}
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+"#
+            )
+        };
+
+        for (field, expected, terrain) in [
+            (
+                "site_type = \"rural\"",
+                Some(hares_input::hpxml::SiteType::Rural),
+                TerrainClass::Rural,
+            ),
+            (
+                "site_type = \"suburban\"",
+                Some(hares_input::hpxml::SiteType::Suburban),
+                TerrainClass::Suburban,
+            ),
+            (
+                "site_type = \"urban\"",
+                Some(hares_input::hpxml::SiteType::Urban),
+                TerrainClass::Urban,
+            ),
+            ("", None, TerrainClass::Suburban),
+        ] {
+            let config: SyntheticTomlConfig = toml::from_str(&body(field)).expect("parse");
+            assert_eq!(config.site_type, expected, "{field}");
+            let building = build_synthetic_building(&config, None, None, None)
+                .expect("build synthetic building");
+            assert_eq!(building.site.site_type, expected, "{field}");
+            assert_eq!(
+                crate::dwelling::conversions::site_type_to_terrain(
+                    building.site.site_type.as_ref()
+                ),
+                terrain,
+                "{field}"
+            );
+        }
+
+        let err = toml::from_str::<SyntheticTomlConfig>(&body("site_type = \"coastal\""))
+            .expect_err("an unknown site_type must fail at parse time");
+        assert!(
+            err.to_string().contains("coastal") || err.to_string().contains("unknown variant"),
+            "the parse error must name the rejected site type: {err}"
         );
     }
 }

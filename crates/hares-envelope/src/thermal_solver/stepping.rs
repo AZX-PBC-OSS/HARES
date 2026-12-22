@@ -11,7 +11,6 @@
 //! All methods operate on pre-allocated buffers owned by `ThermalSolver` -- zero per-step heap
 //! allocation.
 
-#[cfg(any(test, debug_assertions))]
 use chrono::Datelike as _;
 use hares_physics::film_coefficients::tarp_h_natural_with_abs_cos;
 use hares_physics::scalar_solver::{ScalarSample, ScalarSolveError, safeguarded_newton};
@@ -30,7 +29,6 @@ use super::ThermalInputPhase;
 use super::ThermalSolver;
 use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, ThermalSolverError};
 use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
-#[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
 use crate::boundary_rc::depth_mm_key;
 use crate::state_space::ScalarSolveTarget;
@@ -2365,6 +2363,137 @@ impl ThermalSolver {
             self.component_gains.natural_ventilation_w = c.q_natural_vent_w;
             self.component_gains.combined_airflow_sensible_w = c.q_sensible_diagnostic_w;
         }
+    }
+
+    /// Refresh the prepared step's non-HVAC port background to the exact
+    /// current ports and clear the previous step's late-arrival delta.
+    ///
+    /// The dwelling pipeline calls this after `ExecutionStage::Independent`
+    /// and `ExecutionStage::Electrical` equipment have deposited their
+    /// current-step gains and before thermal equipment solves ideal
+    /// capacities. The prepare build happened before those equipment stepped,
+    /// so without this refresh the ideal solve would predict their gains from
+    /// the previous step's `late_non_hvac_port_input_delta`; when a transient
+    /// load turns off, that stale subtraction overcools the zone past the
+    /// thermostat cut-out and drops cooling for a full step.
+    ///
+    /// Returns `Ok(false)` when the solver is not in the prepared phase or the
+    /// current non-HVAC port vector already matches the prepared one with no
+    /// late delta to clear. Otherwise the prepared background and port share
+    /// are updated atomically and `Ok(true)` signals the caller to re-collect
+    /// ideal capacities. The shared solve prefix is kept on the floor-buoyancy
+    /// path when the vector changed (it was just refilled from the new
+    /// pre-buoyancy vector), and invalidated otherwise; the cached `N·x`, the
+    /// airflow and environment captures, and the Woodbury factorization stay
+    /// intact.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] from the floor-buoyancy projection when the refreshed
+    /// pre-buoyancy vector has no valid transfer; no committed field is
+    /// mutated in that case.
+    pub fn refresh_prepared_port_inputs(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+    ) -> std::result::Result<bool, HaresError> {
+        if self.input_phase != ThermalInputPhase::Prepared {
+            return Ok(false);
+        }
+        // Recompute the current non-HVAC port-only vector through the same
+        // traversal `build_input_vector` owns. The full-vector target is a
+        // throwaway: the shared helper requires it to keep the port injection
+        // arithmetic and distribution weights identical to the prepare build.
+        let mut new_non_hvac = std::mem::take(&mut self.non_hvac_port_input_buf);
+        new_non_hvac.fill(0.0);
+        let mut scratch_u = std::mem::take(&mut self.ideal_background_buf);
+        scratch_u.fill(0.0);
+        let shortwave_is_winter = resnet_is_winter(env.current_time.month());
+        self.apply_port_inputs_and_non_hvac(
+            &mut scratch_u,
+            &mut new_non_hvac,
+            ports,
+            shortwave_is_winter,
+        );
+        self.ideal_background_buf = scratch_u;
+        self.non_hvac_port_input_buf = new_non_hvac;
+
+        let ports_changed = self
+            .non_hvac_port_input_buf
+            .iter()
+            .zip(self.non_hvac_port_input_w.iter())
+            .any(|(&new, &old)| new != old);
+        let had_late_delta = self
+            .late_non_hvac_port_input_delta
+            .iter()
+            .any(|&delta| delta != 0.0);
+        if !ports_changed && !had_late_delta {
+            return Ok(false);
+        }
+
+        if self.config.floor_buoyancy_surfaces.is_empty() {
+            for i in 0..self.last_u.len() {
+                self.last_u[i] += self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+            }
+            self.non_hvac_port_input_w
+                .copy_from(&self.non_hvac_port_input_buf);
+            self.late_non_hvac_port_input_delta.fill(0.0);
+            self.shared_prefix_valid = false;
+            return Ok(true);
+        }
+
+        if !ports_changed {
+            self.late_non_hvac_port_input_delta.fill(0.0);
+            self.shared_prefix_valid = false;
+            return Ok(true);
+        }
+
+        // Stage the updated pre-buoyancy vector in the spare full-size buffer
+        // so no committed field changes until the projection succeeds.
+        self.ideal_background_buf
+            .copy_from(&self.floor_buoyancy_pre_u);
+        for i in 0..self.ideal_background_buf.len() {
+            self.ideal_background_buf[i] +=
+                self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+        }
+        let token = ActiveModelToken(self.active_flow_model);
+        {
+            let model = match self.active_flow_model {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            if self.n_x_valid && self.n_x_model == token {
+                model.fill_shared_prefix_from_nx(
+                    &self.ideal_background_buf,
+                    &mut self.solve_scratch,
+                );
+            } else {
+                model.fill_shared_prefix(
+                    &self.x,
+                    &self.ideal_background_buf,
+                    &mut self.solve_scratch,
+                );
+                self.n_x_valid = true;
+                self.n_x_model = token;
+            }
+        }
+        let mut staged_u = std::mem::take(&mut self.u_buf);
+        staged_u.copy_from(&self.ideal_background_buf);
+        if let Err(err) = self.apply_floor_buoyancy_forcing_from_rhs(&mut staged_u) {
+            staged_u.copy_from(&self.last_u);
+            self.u_buf = staged_u;
+            self.shared_prefix_valid = false;
+            return Err(err);
+        }
+        self.u_buf = staged_u;
+        self.floor_buoyancy_pre_u
+            .copy_from(&self.ideal_background_buf);
+        self.last_u.copy_from(&self.u_buf);
+        self.non_hvac_port_input_w
+            .copy_from(&self.non_hvac_port_input_buf);
+        self.late_non_hvac_port_input_delta.fill(0.0);
+        self.shared_prefix_valid = true;
+        Ok(true)
     }
 
     /// Phase 2: rebuild u from post-dispatch ports, rebuild coupling, run ZOH integration.

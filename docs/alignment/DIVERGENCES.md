@@ -3767,29 +3767,32 @@ the references' differing scopes.
 - **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
   combined tree's 3600 s versus 300 s drift measures `+0.1324` percent winter
   heating and `+0.8718` percent summer cooling, within the 2 percent bound
-  (`tests/bestest/timestep_sweep.rs`). All twelve golden manifests re-capture
-  cleanly with `git_dirty=false` under default and `-F dst` `compare-all`;
-  every product digest moves, the eleven dwelling and fleet manifests move
-  aggregate metrics, and `resstock_2025_fleet` moves its aggregate and homes
-  products without per-home metric rows (movements in `docs/python.md` under
-  "Numeric changes"). `solve_ideal_capacity_for_target` nets the current
+  (`tests/bestest/timestep_sweep.rs`). The twelve golden manifests were
+  re-captured cleanly at the earlier combined state with `git_dirty=false`
+  under default and `-F dst` `compare-all` (movements in `docs/python.md`
+  under "Numeric changes"); the later pre-thermal port refresh and dual-bound
+  repairs move the frame and fleet outputs again and are not re-captured by
+  this record. `solve_ideal_capacity_for_target` nets the current
   step's non-port environmental zone-column injection (window solar,
   exterior-skin share, and interior ScriptF longwave) alongside the prepare
   build's full non-HVAC port input vector (convective, radiant, and shortwave
   port contributions across every input column, less the HVAC categories) and
   the previous integrate's full-column late-arrival delta; floor-buoyancy
-  capacity folds read the prepared-plus-late background, and the ideal
-  controller's inclusive cooling bound carries a `1e-9 C` round-off slack.
-  The ten active BESTEST cases are re-pinned and re-measured in
-  `tests/bestest/mod.rs`: Case 600 heating `4765.88` and cooling `6271.22`
-  kWh, Case 640 heating energy `2994.21` kWh, Case 650 cooling `5352.44`
-  kWh, Case 900 heating `1905.05` and cooling `2744.87` kWh, Case 920
-  heating `3896.28` and cooling `2985.79` kWh, Case 950 cooling `958.58`
-  kWh, Case 195 heating `3800.19` and cooling `692.36` kWh, Case 395 heating
-  `4515.75` and cooling `9.18` kWh, Case 600FF peak `71.67` C and minimum
-  `-13.58` C, and Case 900FF peak `45.71` C and minimum `-0.19` C. Cases 195
-  and 395 remain structural zero-column-coupling controls, and no ASHRAE 140
-  band was widened. The prepare non-HVAC port input vector, the full-column
+  capacity folds read the prepared-plus-late background. The dwelling
+  pipeline refreshes the prepared non-HVAC port background to the current
+  ports before thermal equipment runs and clears the stale late-arrival
+  delta (direct solver callers retain the delta path), and the ideal
+  controller resolves both comfort bounds through the dual-bound band solve.
+  The ten active BESTEST cases are re-measured on the combined tree after
+  the gross 21.6 m2 south wall and rural terrain fixture corrections: Case
+  600 heating `5410.42` and cooling `6064.25` kWh, Case 640 heating energy
+  `3460.41` kWh, Case 650 cooling `5134.54` kWh, Case 900 heating `2349.66`
+  and cooling `2332.23` kWh, Case 920 heating `4236.72` and cooling
+  `2843.15` kWh, Case 950 cooling `756.98` kWh, Case 195 heating `4359.94`
+  and cooling `706.59` kWh, Case 395 heating `4935.94` and cooling `15.76`
+  kWh, Case 600FF peak `67.15` C and minimum `-13.56` C, and Case 900FF peak
+  `43.10` C and minimum `-0.12` C. Cases 195 and 395 remain structural
+  zero-column-coupling controls, and no ASHRAE 140 band was widened. The prepare non-HVAC port input vector, the full-column
   late-arrival delta (including late radiant and shortwave surface
   injections), the per-zone non-port environmental zone-column injection, and
   the explicit three-phase input state (unprepared, prepared, or integrated)
@@ -3812,7 +3815,7 @@ the references' differing scopes.
   late-arrival port injections including radiant and shortwave surface
   shares, and sunlit-zone snapshot restore),
   `crates/hares-envelope/tests/design_day_autosizing.rs`,
-  `crates/hares-equipment/src/hvac/ideal_hvac.rs` (inclusive
-  cooling-bound landing), `crates/hares-core/tests/dr_recovery_metering.rs`,
+  `crates/hares-equipment/src/hvac/ideal_hvac.rs` (dual-bound comfort-band
+  landing), `crates/hares-core/tests/dr_recovery_metering.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).

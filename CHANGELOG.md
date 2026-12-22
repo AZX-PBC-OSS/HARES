@@ -129,6 +129,40 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   validate the decoded controller, band, hysteresis and any duration before
   mutating any field.
 
+- Fixed: pre-thermal non-HVAC port refresh, dual-bound ideal comfort control,
+  BESTEST gross wall and terrain geometry, and the transient load-drop-off
+  cooling dropout. The dwelling pipeline now refreshes the solver's prepared
+  non-HVAC port background to the exact current ports after independent and
+  electrical equipment step, clears the previous step's late-arrival delta,
+  and re-solves and re-dispatches ideal capacities before thermal equipment
+  runs in both the legacy and coordinated pipelines; a transient appliance
+  turning off no longer overcools the zone past the thermostat cut-out and
+  drops cooling for a full step. A direct solver caller that does not run the
+  refresh keeps the late-arrival netting path. `IdealHvac` resolves both
+  bounds of a non-degenerate comfort band in one solve, delivering the signed
+  capacity of the bound the uncontrolled step would cross, reports the
+  operating mode matching the signed delivery, and dynamic-ducted heating
+  holds off a step whose duct latent exchange outweighs its sensible
+  delivery instead of publishing a negative heating output. The ten active
+  BESTEST fixtures declare the gross 21.6 m2 south wall (leaving 9.6 m2 net
+  opaque wall after the 12.0 m2 of south windows) and the flat-open rural
+  site terrain the standard specifies, and `SyntheticTomlConfig` accepts an
+  optional `site_type` selecting the terrain class. The combined tree
+  re-measures Case 600 cooling 6064.25 kWh and Case 900 cooling 2332.23 kWh
+  inside their Annex B8 bands, Case 650 cooling 5134.54 kWh and Case 950
+  cooling 756.98 kWh above their ceilings, Case 600 heating 5410.42 kWh,
+  Case 640 heating energy 3460.41 kWh, Case 900 heating 2349.66 kWh, Case 920
+  heating 4236.72 kWh, Case 195 heating 4359.94 kWh, Case 395 heating
+  4935.94 kWh and cooling 15.76 kWh, Case 600FF peak 67.15 C and minimum
+  -13.56 C, and Case 900FF peak 43.10 C and minimum -0.12 C. The rebuilt
+  42-home EnergyPlus Tier 1B oracle shows the transient cooling-dropout
+  explosion across the evaluated ResStock homes eliminated (for example
+  bldg 2344 from 172 to 0 and bldg 3243 from 164 to 0 one-step dropouts) and
+  26 of 38 evaluated homes improving 15-minute electric RMSE relative to the
+  prior branch head, with no new systematic annual heating or cooling bias.
+  The frame and fleet golden manifests move under the port refresh and are not
+  re-captured in this change.
+
 - Fixed: the thermal step couples its state-dependent conductances exactly
   through the discrete operator, and the ideal-capacity solve nets the
   current step's non-port environmental zone-column injection. Infiltration,
@@ -152,11 +186,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   delta including late radiant and shortwave surface injections), so sunlit
   conditioned zones and prepared or late equipment gain ramps land on their
   target (the 14-day BESTEST sweeps stay within the unconditional 5 percent
-  bound; worst Case 640 heating drift is 3.54 percent). The ideal controller's
-  inclusive cooling bound also carries a
-  `1e-9 C` round-off slack so a step that lands on the bound does not read a
-  few ulps below it and fall into the mid-band heating target, which discarded
-  the cooling and let solar gains free-float past the bound. The factorization
+  bound; worst Case 640 heating drift is 3.54 percent). The ideal controller
+  resolves both comfort bounds through the dual-bound band solve so a mid-band
+  step crossing either bound delivers the matching signed capacity instead of
+  free-floating past it. The factorization
   is pivoted LU without a Cholesky assumption and fails closed on singular or
   non-finite coupling records, including at snapshot restore; the DC-gain
   autosizers propagate numerical failures as the typed

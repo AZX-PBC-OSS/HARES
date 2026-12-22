@@ -22853,9 +22853,10 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: a day's temperature residual lies in (0.4, 0.5], so the looser
-    /// tolerance stops one day earlier. The measured day counts are pinned
-    /// exactly for the full-column Woodbury operator.
+    /// 900FF: after the gross south wall and rural terrain fixture
+    /// corrections its day-temperature residual separates at 0.2 C versus
+    /// 0.1 C, so the looser tolerance stops two days earlier. The measured
+    /// day counts are pinned exactly for the combined operator.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -22886,18 +22887,18 @@ latent_gain_fraction = 0.08
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        let days_at_05 = bestest_days(0.5);
-        let days_at_04 = bestest_days(0.4);
+        let days_at_02 = bestest_days(0.2);
+        let days_at_01 = bestest_days(0.1);
         assert_eq!(
-            days_at_05, 7,
-            "the temperature tolerance 0.5 accepts the day-7 residuals"
+            days_at_02, 9,
+            "the temperature tolerance 0.2 accepts the day-9 residuals"
         );
         assert_eq!(
-            days_at_04, 8,
-            "the default 0.4 rejects the day-7 residuals and runs one more day"
+            days_at_01, 11,
+            "the tighter 0.1 tolerance rejects the day-9 residuals and runs two more days"
         );
         assert!(
-            days_at_05 < days_at_04,
+            days_at_02 < days_at_01,
             "the looser tolerance stops earlier"
         );
     }

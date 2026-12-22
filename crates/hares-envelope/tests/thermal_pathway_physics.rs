@@ -2420,3 +2420,79 @@ fn multi_slab_floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise
          capacity={restored_capacity_w}"
     );
 }
+
+/// Refreshing the prepared ports on a floor-buoyancy solver stages the updated
+/// pre-buoyancy vector and recomputes the upward projection atomically: the
+/// refreshed solve matches a restored snapshot bit for bit, lands the zone on
+/// target after integrating the refreshed non-HVAC gains, and leaves no late
+/// delta for the next step.
+#[test]
+fn floor_buoyancy_refresh_prepared_port_inputs_lands_on_target_and_restores_bitwise() {
+    for ventilation_flow_m3_s in [0.0, 0.05] {
+        let (mut solver, env, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+        solver.set_ventilation_flow(ventilation_flow_m3_s).unwrap();
+
+        let pre_prepare_ports = {
+            let mut ports = common::radiant_ports(1200.0);
+            ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+            ports
+        };
+        let mut refreshed_ports = pre_prepare_ports.clone();
+        refreshed_ports.thermal[0].add(
+            300.0,
+            800.0,
+            0.0,
+            hares_types::ThermalCategory::InternalGain,
+        );
+
+        solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+        assert!(
+            solver
+                .refresh_prepared_port_inputs(&refreshed_ports, &env)
+                .expect("the floor-buoyancy refresh succeeds"),
+            "changed post-prepare gains must refresh"
+        );
+        let snapshot = solver.snapshot_state();
+        let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        restored.restore_state(&snapshot).unwrap();
+
+        let target_c = 22.0;
+        let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+        let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+        assert!(
+            live_capacity_w.is_finite() && live_capacity_w < 0.0,
+            "the warm slab zone must require cooling, got {live_capacity_w} W"
+        );
+        assert_eq!(
+            live_capacity_w.to_bits(),
+            restored_capacity_w.to_bits(),
+            "the refreshed floor-buoyancy snapshot must solve identically on restore: \
+             live={live_capacity_w} W, restored={restored_capacity_w} W"
+        );
+
+        let mut delivery_ports = refreshed_ports;
+        delivery_ports.thermal[0].add(
+            live_capacity_w,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::HvacCooling,
+        );
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        solver.integrate(&delivery_ports, &env, &mut out).unwrap();
+        let actual_c = zone_temp(&out);
+        assert!(
+            (actual_c - target_c).abs() < 1e-9,
+            "the refreshed floor-buoyancy solve must land on target: flow={ventilation_flow_m3_s}, \
+             target={target_c}, actual={actual_c}, capacity={live_capacity_w}"
+        );
+        assert!(
+            solver
+                .snapshot_state()
+                .late_non_hvac_port_input_delta
+                .iter()
+                .all(|&delta| delta == 0.0),
+            "the refreshed baseline must leave no late delta after integrate"
+        );
+    }
+}

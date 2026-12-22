@@ -1884,6 +1884,52 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-22: Pre-thermal non-HVAC port refresh, dual-bound ideal HVAC
+  control, and BESTEST gross south-wall and rural-terrain geometry. The
+  dwelling pipeline refreshes the thermal solver's prepared non-HVAC port
+  background to the current ports after independent and electrical equipment
+  step, clears the stale late-arrival delta, and re-solves and re-dispatches
+  ideal capacities before thermal equipment runs in both the legacy and
+  coordinated pipelines, so a transient appliance turning off does not
+  overcool past the thermostat cut-out and drop cooling for a step. `IdealHvac`
+  resolves both bounds of a non-degenerate comfort band in one solve and
+  delivers the signed capacity of the bound the step would cross, reports the
+  operating mode matching the signed capacity, and dynamic-ducted heating
+  holds off a net-negative-latent tiny request instead of publishing a
+  negative heating output. The active BESTEST fixtures declare the gross
+  21.6 m2 south wall (9.6 m2 net opaque south wall after the 12.0 m2 of south
+  windows) and the flat-open rural site terrain. Re-measured on the combined
+  tree: Case 600 heating `5410.42` and cooling `6064.25` kWh, Case 640
+  heating energy `3460.41` kWh, Case 650 cooling `5134.54` kWh, Case 900
+  heating `2349.66` and cooling `2332.23` kWh, Case 920 heating `4236.72`
+  and cooling `2843.15` kWh, Case 950 cooling `756.98` kWh, Case 195 heating
+  `4359.94` and cooling `706.59` kWh, Case 395 heating `4935.94` and cooling
+  `15.76` kWh, Case 600FF peak `67.15` C and minimum `-13.56` C, and Case
+  900FF peak `43.10` C and minimum `-0.12` C. Case 600 and Case 900 cooling
+  sit inside Annex B8; Case 650 and Case 950 cooling remain above their B8
+  ceilings, the heating rows remain above their B8 ceilings, and Case 900FF
+  peak sits just below its B8 floor; no band was widened. The annual
+  3600/900/300 s sweeps converge within bound on all cases (Case 600 heating
+  `5410.42`/`5397.22`/`5406.93` kWh, cooling `6064.25`/`6081.30`/`6106.72`
+  kWh; Case 900 heating `2349.66`/`2321.36`/`2317.99` kWh, cooling
+  `2332.23`/`2329.53`/`2337.22` kWh; Case 650 cooling
+  `5134.54`/`5108.80`/`5120.86` kWh; Case 950 cooling
+  `756.98`/`749.72`/`750.77` kWh). Annex A3 re-measures Case 600 February 1
+  RMSE `0.3538` kWh and July 14 RMSE `0.2143` kWh, Case 640 February 1 RMSE
+  `0.4030` kWh, Case 900 February 1 RMSE `0.3382` kWh and July 14 RMSE
+  `0.1376` kWh, Case 640 - Case 600 heating `-1950.01` kWh, Case 900
+  heating `2349.66` kWh and cooling `2332.23` kWh, Case 920 - Case 900
+  heating `1887.07` kWh and cooling `510.92` kWh, Case 950 - Case 900
+  cooling `-1575.25` kWh, and Case 650 - Case 600 cooling `-929.71` kWh.
+  The rebuilt 42-home EnergyPlus Tier 1B oracle eliminates the one-step
+  cooling-dropout explosion (for example bldg 2344 from 172 to 0, bldg 3243
+  from 164 to 0, bldg 54372 from 85 to 16, bldg 30808 from 42 to 3), improves
+  26 of 38 evaluated homes' 15-minute electric RMSE relative to the prior
+  branch head, and shows no new systematic annual bias (median base-to-new
+  cooling change `+0.79` percent and heating change `-1.03` percent). The
+  frame and fleet golden manifest digests move under the pre-thermal port
+  refresh and are not re-captured in this entry.
+
 - 2026-12-21: Full-column Woodbury thermal coupling, ideal-capacity input
   netting, and floor-buoyancy late-gain repair. State-dependent airflow
   conductances (infiltration, natural ventilation, and the scheduled-flow

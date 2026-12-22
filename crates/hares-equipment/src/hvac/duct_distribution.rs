@@ -1172,6 +1172,17 @@ fn duct_conditions_from_env(
     })
 }
 
+/// Whether a dynamic-heating forward result has no net heating delivery: the
+/// airstream serves no sensible heat, or the latent moisture exchange removes
+/// at least as much energy as the sensible delivery adds. A heating unit must
+/// hold such a step off rather than publish a negative heating output.
+pub(crate) fn dynamic_heating_delivery_holds_off(
+    served_sensible_w: f64,
+    served_latent_w: f64,
+) -> bool {
+    served_sensible_w <= 0.0 || served_sensible_w + served_latent_w <= 0.0
+}
+
 /// Evaluate the dynamic stage for a step's final committed airstream output
 /// (after voltage, availability, and curtailment response). Average heat is
 /// already availability-scaled; on-cycle heat is recovered by removing that
@@ -1206,8 +1217,12 @@ pub(crate) fn evaluate_dynamic_step_delivery(
         on_cycle_sensible_w: full_on_sensible_w,
     };
     let forward = stage.forward(conditions, Some(context), &operation)?;
-    let held_off =
-        energized_plr <= 0.0 || (airstream_sensible_w > 0.0 && forward.served_sensible_w <= 0.0);
+    let held_off = energized_plr <= 0.0
+        || (airstream_sensible_w > 0.0
+            && dynamic_heating_delivery_holds_off(
+                forward.served_sensible_w,
+                forward.served_latent_w,
+            ));
     let delivery = if held_off {
         DynamicDuctDelivery {
             held_off: true,
@@ -2588,5 +2603,19 @@ mod tests {
                 ref other => panic!("{label}: expected Tier 3 static split, got {other:?}"),
             }
         }
+    }
+    /// A dynamic-heating forward result whose latent moisture exchange
+    /// outweighs its sensible delivery has no net heating and must hold off;
+    /// a positive net delivery or one with no sensible output keeps its state.
+    #[test]
+    fn dynamic_heating_delivery_holds_off_net_negative_forward_results() {
+        use super::dynamic_heating_delivery_holds_off;
+
+        assert!(dynamic_heating_delivery_holds_off(0.787, -4.797));
+        assert!(dynamic_heating_delivery_holds_off(0.0, 0.0));
+        assert!(dynamic_heating_delivery_holds_off(-1.0, 5.0));
+        assert!(dynamic_heating_delivery_holds_off(500.0, -500.0));
+        assert!(!dynamic_heating_delivery_holds_off(500.0, 100.0));
+        assert!(!dynamic_heating_delivery_holds_off(500.0, -100.0));
     }
 }

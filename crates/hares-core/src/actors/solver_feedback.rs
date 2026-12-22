@@ -100,8 +100,32 @@ impl SolverFeedbackActor {
     ) {
         self.pending.clear();
         for (idx, eq) in equipment.iter().enumerate() {
-            if let Some((zone, target_c)) = eq.ideal_target() {
-                let solved_capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
+            let resolved = if let Some((zone, heating_c, cooling_c)) = eq.ideal_band_targets() {
+                // Dual-bound comfort band: try the heating bound first. A
+                // positive solve lands the zone at heating_c; otherwise solve
+                // the cooling bound through the cached shared prefix and
+                // Woodbury factorization, and deliver its negative capacity
+                // only when the uncontrolled step would cross cooling_c. An
+                // in-band release resolves to zero delivery on the heating
+                // bound.
+                let q_heat = solver.solve_ideal_capacity_for_target(zone, heating_c);
+                if q_heat > 0.0 {
+                    Some((heating_c, q_heat, zone))
+                } else {
+                    let q_cool = solver.solve_ideal_capacity_for_target(zone, cooling_c);
+                    if q_cool < 0.0 {
+                        Some((cooling_c, q_cool, zone))
+                    } else {
+                        Some((heating_c, 0.0, zone))
+                    }
+                }
+            } else {
+                eq.ideal_target().map(|(zone, target_c)| {
+                    let solved_capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
+                    (target_c, solved_capacity_w, zone)
+                })
+            };
+            if let Some((target_c, solved_capacity_w, zone)) = resolved {
                 // A sequential group member is evaluated against its own
                 // active-axis share of the real load, not the whole solved
                 // load or its share on the other axis. The signed solve

@@ -213,8 +213,8 @@ pub fn core_reference_bands(case_id: &str) -> Vec<ReferenceBand> {
         // the fan's 1703.16 m3/h = 0.4731 m3/s, ON from 1800 to 0700 per
         // 5.2.2.1.5.1.1/5.2.2.1.5.2) carries both cases against their bands.
         // On the combined live exterior convection, dynamic-duct, and
-        // full-column Woodbury physics their cooling loads (Case 650 5352.44
-        // kWh, Case 950 958.58 kWh) sit above their ceilings and are pinned
+        // combined geometry and terrain their cooling loads (Case 650 5134.54
+        // kWh, Case 950 756.98 kWh) sit above their ceilings and are pinned
         // as measured drift baselines. Widening or ignoring the bands is
         // forbidden.
         "650" => vec![

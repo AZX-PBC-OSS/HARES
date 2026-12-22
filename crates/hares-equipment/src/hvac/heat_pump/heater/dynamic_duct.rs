@@ -15,7 +15,7 @@ use crate::hvac::{
     HvacEquipment, SpeedControlMode, SpeedSelection,
     duct_distribution::{
         DynamicDuctBase, DynamicDuctDelivery, DynamicDuctResolution, derivative_extrema,
-        dynamic_delivery_from_forward,
+        dynamic_delivery_from_forward, dynamic_heating_delivery_holds_off,
     },
 };
 /// PLR/RTF airstream model for a heat-pump heater stage, including sensible
@@ -1117,7 +1117,14 @@ impl HeatPumpHeaterCore {
                         on_cycle_sensible_w: step.on_cycle_sensible_w,
                     };
                     let forward = stage.forward(conditions, Some(context), &operation)?;
-                    let held_off = forward.served_sensible_w <= 0.0;
+                    // A heating step whose duct moisture exchange outweighs
+                    // the sensible heat it delivers has no net heating output;
+                    // hold it off rather than publish a negative heating
+                    // thermal output and negative EBM capacity.
+                    let held_off = dynamic_heating_delivery_holds_off(
+                        forward.served_sensible_w,
+                        forward.served_latent_w,
+                    );
                     let delivery = if held_off {
                         DynamicDuctDelivery {
                             held_off: true,
