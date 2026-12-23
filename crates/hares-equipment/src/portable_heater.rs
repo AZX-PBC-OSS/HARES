@@ -603,6 +603,13 @@ impl Equipment for PortableHeater {
                 decoded.operating_mode, decoded.last_electric_w
             )));
         }
+        if decoded.operating_mode == OperatingMode::Off && decoded.last_reactive_var != 0.0 {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: PortableHeater checkpoint operating_mode Off contradicts \
+                 last_reactive_var {}",
+                decoded.last_reactive_var
+            )));
+        }
 
         self.thermostat_on = decoded.thermostat_on;
         self.load_fraction = decoded.load_fraction;
@@ -1472,6 +1479,25 @@ mod tests {
             .load_state(&mismatched_blob)
             .expect_err("mode/power mismatch rejected");
         assert!(err.to_string().contains("contradicts"), "{err}");
+
+        let reactive_idle = PortableHeaterState {
+            thermostat_on: false,
+            load_fraction: 1.0,
+            power_limit_w: None,
+            mode_override: None,
+            power_setpoint_override: None,
+            operating_mode: OperatingMode::Off,
+            last_electric_w: 0.0,
+            last_reactive_var: 25.0,
+            last_nominal_draw_w: None,
+        };
+        let reactive_idle_blob =
+            try_save_versioned(&reactive_idle, 1, "PortableHeater").expect("blob builds");
+        let err = heater
+            .load_state(&reactive_idle_blob)
+            .expect_err("an idle heater cannot publish a reactive flow");
+        assert!(err.to_string().contains("reactive"), "{err}");
+        assert_eq!(heater.save_state().expect("state unchanged"), saved);
 
         // The real struct is also loadable by load_versioned with the
         // expected version.

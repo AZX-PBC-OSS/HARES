@@ -32,9 +32,10 @@
 //! does not observe CC-CV taper, thermal derating, or BMS charge termination.
 //! All driver behavioral decisions -- plug-in, range anxiety, charging strategy
 //! -- operate on `perceived_soc()` which returns `estimated_soc`. The ground-truth
-//! `actual_soc()` reads `equipment_core` and exists for reconciliation,
-//! observability, and diagnostics; the `soc` telemetry channel reports it
-//! directly. The divergence is bounded and conservative:
+//! `actual_soc()` reads `equipment_core` (falling back to the equipment's
+//! published `soc` telemetry before the first core snapshot) and exists for
+//! reconciliation, observability, and diagnostics; the `soc` telemetry channel
+//! reports it directly. The divergence is bounded and conservative:
 //! the actor overestimates discharge and underestimates charge, causing it to
 //! over-charge rather than strand the driver.
 
@@ -777,7 +778,7 @@ impl EvDriverActor {
             &out[before_out..]
         );
         // SOC channel: report the equipment's ground-truth SOC whenever the
-        // equipment core is observable. `estimated_soc` is the driver's
+        // equipment state is observable. `estimated_soc` is the driver's
         // behavioral belief — reconciled only at observation events
         // (arrival, departure, connection change, day start) and can sit far
         // from truth across a multi-hour charging span, which made this channel
@@ -1107,16 +1108,25 @@ impl EvDriverActor {
         self.estimated_soc
     }
 
-    /// Read the ground-truth SOC from typed equipment core output.
+    /// Read the ground-truth SOC from typed equipment core output, falling
+    /// back to the equipment's published `soc` telemetry when the core
+    /// snapshot has no entry yet (the assembly's first step and a joining
+    /// unit before its first snapshot).
     ///
     /// Returns `None` when the equipment is not registered (e.g. test scenarios).
     /// For behavioral decisions use `perceived_soc()`. This function exists for
     /// reconciliation, observability, and diagnostics — never for driver logic.
     fn actual_soc(&self, env: &EnvironmentState) -> Option<f64> {
-        self.equipment_id
-            .and_then(|id| env.equipment_core.get(&id))
+        let equipment_id = self.equipment_id?;
+        env.equipment_core
+            .get(&equipment_id)
             .and_then(|co| co.state.soc)
             .map(|soc| soc.get())
+            .or_else(|| {
+                env.equipment_telemetry
+                    .get(self.target_name())
+                    .and_then(|telemetry| telemetry.get(tk::SOC))
+            })
     }
 
     /// Reconcile estimated_soc to actual equipment SOC.

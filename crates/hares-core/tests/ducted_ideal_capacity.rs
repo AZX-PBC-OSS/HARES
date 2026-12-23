@@ -1313,10 +1313,12 @@ fn live_duct_sealing_activates_dynamic_humidity_ports_monotonically() {
             DuctSealingUpdate {
                 supply_leakage_frac: Some(0.05),
                 return_leakage_frac: Some(0.03),
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
                 ..DuctSealingUpdate::default()
             },
         )
-        .expect("supplying the leakage fractions activates the dynamic model");
+        .expect("leakage and insulation updates activate the dynamic model");
     assert_eq!(dse, 1.0);
     let readback = dwelling
         .duct_distribution("Furnace")
@@ -1324,6 +1326,18 @@ fn live_duct_sealing_activates_dynamic_humidity_ports_monotonically() {
         .expect("the furnace carries a duct distribution");
     assert_eq!(readback.mode, DuctDistributionMode::Dynamic);
     assert!(readback.fallback_served_fraction.is_some());
+    assert_eq!(readback.supply_r_m2_k_w, 4.0);
+    assert_eq!(readback.return_r_m2_k_w, 2.0);
+    assert_eq!(
+        readback.supply_ua_w_k, 5.0,
+        "activating dynamic ducts and adding insulation in one update must \
+         recompute supply UA from the new R-value"
+    );
+    assert_eq!(
+        readback.return_ua_w_k, 5.0,
+        "activating dynamic ducts and adding insulation in one update must \
+         recompute return UA from the new R-value"
+    );
 
     for zone in [SERVED_ZONE, DUCT_ZONE] {
         assert!(

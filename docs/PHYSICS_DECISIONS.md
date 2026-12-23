@@ -6308,9 +6308,11 @@ Each domain keeps its own first-law or physical contract:
   `min_on_time_s`, `min_off_time_s`, and thermostat band; an incompatible
   runtime band or setpoint gap below the replacement's minimum fails closed.
 
-Built-in battery-management and EV-driver actors are rebuilt from the
-replacement equipment on either policy; only under `Preserve` do they take over
-the evicted actor state. Global `CHECKPOINT_VERSION` (`40`),
+When a replacement changes an actor seed, the affected built-in battery-management
+and EV-driver actors are rebuilt from the replacement equipment on either policy;
+only under `Preserve` do they take over the evicted actor state. An unchanged seed
+with a surviving actor target keeps the existing actor under either policy. Global
+`CHECKPOINT_VERSION` (`40`),
 `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`9`),
 and the HARESFS envelope version stay unchanged.
 

@@ -1594,7 +1594,7 @@ fn the_portable_heater_step_allocates_nothing_in_steady_state() {
 }
 
 /// A steady-state step carrying a sealed dynamic-duct heat pump, a Preserved
-/// battery swap, and a live portable heater allocates nothing: every PR-2 hot
+/// battery swap, and a live portable heater allocates nothing: every new hot
 /// path runs together on the production step pipeline.
 #[test]
 fn the_sealed_dynamic_duct_preserved_battery_and_portable_heater_step_allocates_nothing_in_steady_state()

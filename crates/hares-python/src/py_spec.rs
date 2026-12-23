@@ -103,7 +103,7 @@ pub(crate) fn blueprint_equipment_spec_from_py(
 ) -> PyResult<EquipmentSpec> {
     try_equipment_spec_from_py(obj, building)?.ok_or_else(|| {
         PyValueError::new_err(
-            "equipment must be a typed HVAC, water heater, or appliance config object",
+            "equipment must be a typed HVAC, water heater, appliance, or portable-heater config object",
         )
     })
 }

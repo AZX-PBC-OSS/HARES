@@ -800,6 +800,27 @@ impl DuctDistributionSnapshot {
                 DuctDistributionState::Dynamic { geometry, fallback }
             }
         };
+        // A resolved loss needs somewhere to go. Valid captures always carry
+        // a distinct modeled duct zone for dynamic geometry and for a static
+        // split with a positive duct-loss fraction. Reject a hand-edited
+        // snapshot that would otherwise make the thermal writer drop that
+        // loss silently.
+        let has_distinct_duct_zone = config
+            .duct_zone_id
+            .map(ZoneId)
+            .is_some_and(|zone| zone != served_zone);
+        let invalid_loss_routing = match &distribution {
+            DuctDistributionState::Static {
+                duct_loss_fraction, ..
+            } => *duct_loss_fraction > 0.0 && !has_distinct_duct_zone,
+            DuctDistributionState::Dynamic { .. } => !has_distinct_duct_zone,
+            DuctDistributionState::Legacy => false,
+        };
+        if invalid_loss_routing {
+            return Err(HaresError::Equipment(
+                "duct snapshot resolved loss routing requires a distinct duct zone".to_string(),
+            ));
+        }
         if self.sealing_supported
             && (matches!(distribution, DuctDistributionState::Legacy) || inputs.is_none())
         {
@@ -1080,34 +1101,6 @@ impl HvacEquipment {
             ))
         })?;
         let mut candidate = self.duct_config.clone();
-        let is_dynamic = matches!(
-            self.duct_distribution,
-            DuctDistributionState::Dynamic { .. }
-        );
-        if let Some(new_r) = update.supply_r_m2_k_w {
-            if is_dynamic && let Some(old_ua) = candidate.duct_supply_ua_w_k {
-                candidate.duct_supply_ua_w_k = Some(recompute_duct_ua(
-                    "supply",
-                    old_ua,
-                    candidate.duct_supply_r_m2_k_w,
-                    candidate.duct_supply_area_m2,
-                    new_r,
-                )?);
-            }
-            candidate.duct_supply_r_m2_k_w = Some(new_r);
-        }
-        if let Some(new_r) = update.return_r_m2_k_w {
-            if is_dynamic && let Some(old_ua) = candidate.duct_return_ua_w_k {
-                candidate.duct_return_ua_w_k = Some(recompute_duct_ua(
-                    "return",
-                    old_ua,
-                    candidate.duct_return_r_m2_k_w,
-                    candidate.duct_return_area_m2,
-                    new_r,
-                )?);
-            }
-            candidate.duct_return_r_m2_k_w = Some(new_r);
-        }
         if let Some(value) = update.supply_leakage_frac {
             candidate.duct_supply_leakage_frac = Some(value);
         }
@@ -1119,6 +1112,46 @@ impl HvacEquipment {
                 DuctSeason::Heating => candidate.dse_heat = Some(value),
                 DuctSeason::Cooling => candidate.dse_cool = Some(value),
             }
+        }
+        // Mode activation and insulation are one candidate transition: an
+        // update that both completes dynamic geometry and changes R-values
+        // must recompute UA for the dynamic unit it creates, not only for a
+        // unit that was already dynamic before the call. Check geometry
+        // directly so a static fallback cannot reject the candidate before
+        // the new insulation is considered.
+        let served_zone = self.config.served_zone()?;
+        let explicit_dse = match inputs.season {
+            DuctSeason::Heating => candidate.dse_heat,
+            DuctSeason::Cooling => candidate.dse_cool,
+        }
+        .is_some();
+        let candidate_is_dynamic = !explicit_dse
+            && candidate.duct_zone_id.map(ZoneId) != Some(served_zone)
+            && candidate.duct_zone_id.is_some()
+            && dynamic_geometry_from_config(&candidate, &inputs)?.is_some();
+        if let Some(new_r) = update.supply_r_m2_k_w {
+            if candidate_is_dynamic && let Some(old_ua) = candidate.duct_supply_ua_w_k {
+                candidate.duct_supply_ua_w_k = Some(recompute_duct_ua(
+                    "supply",
+                    old_ua,
+                    candidate.duct_supply_r_m2_k_w,
+                    candidate.duct_supply_area_m2,
+                    new_r,
+                )?);
+            }
+            candidate.duct_supply_r_m2_k_w = Some(new_r);
+        }
+        if let Some(new_r) = update.return_r_m2_k_w {
+            if candidate_is_dynamic && let Some(old_ua) = candidate.duct_return_ua_w_k {
+                candidate.duct_return_ua_w_k = Some(recompute_duct_ua(
+                    "return",
+                    old_ua,
+                    candidate.duct_return_r_m2_k_w,
+                    candidate.duct_return_area_m2,
+                    new_r,
+                )?);
+            }
+            candidate.duct_return_r_m2_k_w = Some(new_r);
         }
         candidate.validate(&self.config.name)?;
         let state = self.resolve_duct_distribution_state(&candidate, &inputs)?;
@@ -3394,6 +3427,50 @@ mod tests {
         assert!(dynamic_cooling_delivery_holds_off(-500.0, 500.0));
         assert!(!dynamic_cooling_delivery_holds_off(-500.0, -100.0));
         assert!(!dynamic_cooling_delivery_holds_off(-500.0, 100.0));
+    }
+
+    #[test]
+    fn snapshot_rejects_loss_routing_without_a_distinct_duct_zone() {
+        let mut static_hvac = make_hvac();
+        static_hvac
+            .init_duct_distribution(
+                &static_duct_config(Some(2)),
+                &distribution_inputs(10_000.0, 0.47),
+            )
+            .unwrap();
+        let static_snapshot = static_hvac.duct_snapshot();
+        let DuctDistributionStateSnapshot::Static {
+            duct_loss_fraction, ..
+        } = static_snapshot.distribution
+        else {
+            panic!("the static fixture captures a static distribution");
+        };
+        assert!(duct_loss_fraction > 0.0);
+        for invalid_zone in [None, Some(1)] {
+            let mut snapshot = static_snapshot.clone();
+            snapshot.config.duct_zone_id = invalid_zone;
+            let Err(err) = snapshot.into_validated("static furnace", Some(ZoneId(1))) else {
+                panic!("a static loss without a distinct duct zone must be rejected");
+            };
+            assert!(err.to_string().contains("duct zone"), "{err}");
+        }
+
+        let mut dynamic_hvac = make_hvac();
+        dynamic_hvac
+            .init_duct_distribution(
+                &complete_duct_config(Some(2)),
+                &distribution_inputs(10_000.0, 0.47),
+            )
+            .unwrap();
+        let dynamic_snapshot = dynamic_hvac.duct_snapshot();
+        for invalid_zone in [None, Some(1)] {
+            let mut snapshot = dynamic_snapshot.clone();
+            snapshot.config.duct_zone_id = invalid_zone;
+            let Err(err) = snapshot.into_validated("dynamic furnace", Some(ZoneId(1))) else {
+                panic!("dynamic geometry without a distinct duct zone must be rejected");
+            };
+            assert!(err.to_string().contains("duct zone"), "{err}");
+        }
     }
 
     #[test]

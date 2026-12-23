@@ -2329,7 +2329,7 @@ impl PyDwelling {
 
     /// Add a typed equipment config object to the live roster.
     ///
-    /// Any typed HVAC, water heater, or appliance config object lowers
+    /// Any typed HVAC, water heater, appliance, or portable-heater config object lowers
     /// through the same spec-backed pipeline `DwellingBlueprint.add_equipment`
     /// uses (DX resolution, autosizing, fluid loop allocation, schedule
     /// injection, and atomic roster commit). `Battery`, `PV`, `EV`, and
@@ -2387,7 +2387,7 @@ impl PyDwelling {
 
     /// Replace equipment by name with a new typed equipment config object.
     ///
-    /// Every typed HVAC, water heater, and appliance config object lowers
+    /// Every typed HVAC, water heater, appliance, or portable-heater config object lowers
     /// through the same spec-backed pipeline as `add_equipment`; `Battery`,
     /// `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment` use their own
     /// construction and host-equipment paths.

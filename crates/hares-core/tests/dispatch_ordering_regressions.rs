@@ -419,9 +419,9 @@ fn equipment_core_reflects_current_step_after_dispatch() {
 }
 
 // ---------------------------------------------------------------------------
-// `latest_env.equipment_telemetry` is populated each step so downstream
-// consumers (Python bindings, actors on the next step) can read per-equipment
-// telemetry.
+// `latest_env.equipment_telemetry` is seeded for joining equipment and
+// refreshed each step so downstream consumers (Python bindings, actors on the
+// next step) can read per-equipment telemetry.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -429,13 +429,25 @@ fn equipment_telemetry_populated_for_every_equipment_after_step() {
     let stub_name = "pv_stub_telemetry";
     let base_kw = 3.0;
     let mut dwelling = build_dwelling("step_equipment_telemetry_snapshot");
+    assert!(
+        dwelling.latest_env().equipment_telemetry.is_empty(),
+        "a dwelling with no equipment has no telemetry snapshot"
+    );
     dwelling
         .add_equipment(Box::new(StubPowerEquipment::new(stub_name, base_kw)))
         .expect("add_equipment must succeed");
 
-    assert!(
-        dwelling.latest_env().equipment_telemetry.is_empty(),
-        "pre-step telemetry map must start empty"
+    // A joining unit's current telemetry is visible before the first step,
+    // so an actor can observe its equipment when it joins the roster.
+    let joining = dwelling
+        .latest_env()
+        .equipment_telemetry
+        .get(stub_name)
+        .expect("joining equipment telemetry must be seeded on add");
+    assert_eq!(
+        joining,
+        dwelling.equipment()[0].telemetry(),
+        "seeded telemetry must mirror the joining equipment"
     );
 
     dwelling.step().expect("step must succeed");

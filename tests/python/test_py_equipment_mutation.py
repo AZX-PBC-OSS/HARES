@@ -3913,6 +3913,27 @@ def test_replace_appliance_preserve_rejects_cross_appliance_mismatch_atomically(
     assert "Clothes Dryer" in dryer_dw.equipment_names()
 
 
+def test_live_portable_heater_preserves_configured_electrical_bus():
+    dw = make_dwelling(duration_s=600, time_res_s=60, metrics=False, verbosity=-1)
+    dw.clear_equipment()
+    dw.add_equipment(
+        hares.PortableHeater(
+            "Portable Heater",
+            rated_power_w=1500.0,
+            initial_on=True,
+            zone_id=1,
+            electrical_bus_id=1,
+        )
+    )
+
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    assert heater.electrical_bus_id == 1
+    assert [bus["bus_id"] for bus in dw.latest_env()["grid_buses"]] == [0, 1]
+    dw.step()
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    assert heater.core_output.electric_w == pytest.approx(1500.0)
+
+
 def test_live_portable_heater_first_law_controls_replace_and_checkpoint():
     dw = make_dwelling(duration_s=6 * 3600, time_res_s=900, metrics=False, verbosity=-1)
     dw.clear_equipment()

@@ -25,9 +25,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   carries its thermostat setpoints and setpoint schedules while resetting its
   equipment-local cycle, defrost, startup, and lockout timers, and a cooking
   range or clothes dryer carries its active cycle clock proportionally with
-  the donor's random-stream position and event-schedule cursors. Built-in
-  battery-management and EV-driver actors take over only under `Preserve`,
-  mid-run new EVs seed their fresh driver from the joining equipment, and
+  the donor's random-stream position and event-schedule cursors. During equipment
+  replacement, changed seeds rebuild built-in battery-management and EV-driver
+  actors on either policy, but those actors take over only under `Preserve`; an
+  unchanged seed with a surviving target keeps the existing actor under either
+  policy. Mid-run new EVs seed their fresh driver from the joining equipment, and
   unsupported, cross-domain, invalid, chemistry-change, infeasible-SOC,
   latched-trip, or incompatible-setpoint replacements fail closed with the
   dwelling unchanged. The default `Fresh` path matches the prior replacement

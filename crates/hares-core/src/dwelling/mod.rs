@@ -22499,6 +22499,18 @@ latent_gain_fraction = 0.08
         ev.init(&config, &env).expect("init EV");
         dwelling.add_equipment(ev).expect("add the away EV");
 
+        let actor = dwelling
+            .actors
+            .iter_mut()
+            .find(|actor| actor.name() == "EvDriver:AwayEV")
+            .expect("the away EV has a fresh built-in driver");
+        let mut requests = Vec::new();
+        actor.decide(&dwelling.latest_env, &mut requests);
+        assert!(
+            requests.is_empty(),
+            "the first decision must not fabricate a home connection or charge: {requests:?}"
+        );
+
         dwelling
             .step()
             .expect("the away EV's first step must not issue an invalid home transition");

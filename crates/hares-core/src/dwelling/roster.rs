@@ -349,6 +349,9 @@ pub(super) struct RosterPlan {
     /// The current core output of each equipment the environment snapshot
     /// has no entry for yet (equipment joining the dwelling).
     joining_core_outputs: Vec<(EquipmentId, CoreOutput)>,
+    /// The current telemetry of each equipment the environment snapshot has
+    /// no entry for yet, so actors can observe a joining unit on its first step.
+    joining_telemetry: Vec<(String, Telemetry)>,
     zones: ZoneColumnCaches,
     output: OutputCachesPlan,
     /// The catalogue built from the prospective roster's declarations.
@@ -2562,6 +2565,16 @@ impl Dwelling {
             .filter(|(id, _)| !self.latest_env.equipment_core.contains_key(id))
             .map(|(id, eq)| (id, eq.core_output().clone()))
             .collect();
+        let joining_telemetry = equipment
+            .iter()
+            .filter(|eq| {
+                !self
+                    .latest_env
+                    .equipment_telemetry
+                    .contains_key(&eq.descriptor().name)
+            })
+            .map(|eq| (eq.descriptor().name.clone(), eq.telemetry().clone()))
+            .collect();
 
         // The invariant-read caches are aligned to the equipment-vector order
         // `check_step_invariants` scans, not to the stage-rank execution order.
@@ -2607,6 +2620,7 @@ impl Dwelling {
                 .collect(),
             equipment_ids: equipment.iter().map(|eq| eq.descriptor().id).collect(),
             joining_core_outputs,
+            joining_telemetry,
             zones,
             output,
             catalogue,
@@ -3097,6 +3111,9 @@ impl Dwelling {
         self.latest_env
             .equipment_core
             .extend(plan.joining_core_outputs);
+        self.latest_env
+            .equipment_telemetry
+            .extend(plan.joining_telemetry);
         self.solver_feedback_actor
             .set_dispatch_targets(plan.dispatch_targets);
         self.environment

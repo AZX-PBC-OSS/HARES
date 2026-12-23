@@ -67,7 +67,16 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
         // output, so restore the matching mode, operational channels, and
         // flows together instead of silently changing the saved checkpoint.
         // State-derived channels stay refreshed from the transferred pack.
-        battery.mode = state.checkpoint.mode;
+        // A disconnected checkpoint normalizes an active mode to Standby,
+        // while the donor's last published output can still carry active
+        // discharge until the next step. Continuity has that output, so keep
+        // the mode, telemetry, and flows on the same published state rather
+        // than the normalized checkpoint-only mode.
+        battery.mode = state
+            .core_output
+            .state
+            .operating_mode
+            .unwrap_or(state.checkpoint.mode);
         for key in [
             hares_types::telemetry_keys::ACTIVE_POWER_KW,
             hares_types::telemetry_keys::OHMIC_LOSS_W,
@@ -228,6 +237,64 @@ mod tests {
                 .expect("cycle count")
                 .to_bits(),
             donor.rainflow.total_cycles().to_bits()
+        );
+    }
+
+    #[test]
+    fn same_capacity_disconnect_preserves_matching_mode_and_output() {
+        use std::time::Duration;
+
+        use hares_types::{ControlSignal, ElectricPower, OperatingMode, PortSlots};
+
+        let env = warm_env();
+        let config = capacity_config(10.0, 0.5);
+        let mut donor = battery(config.clone(), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -1_200.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("discharge setpoint accepted");
+        donor
+            .step(&env, Duration::from_secs(900), &mut PortSlots::default())
+            .expect("the donor publishes an active discharge step");
+        assert_eq!(
+            donor.core_output().state.operating_mode,
+            Some(OperatingMode::Discharging)
+        );
+        assert!(matches!(
+            donor.core_output().flows.electric_w,
+            Some(ElectricPower::Bidirectional(power_w)) if power_w < 0.0
+        ));
+        donor
+            .apply_control(&ControlSignal::GridConnect { connected: false })
+            .expect("the caller disconnects before the next step");
+
+        let mut replacement = battery(config, &env);
+        let state = donor
+            .capture_continuity_state()
+            .expect("battery captures continuity state");
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity preserve applies");
+
+        assert_eq!(
+            replacement.core_output().state.operating_mode,
+            donor.core_output().state.operating_mode
+        );
+        assert_eq!(
+            replacement.telemetry.get(tk::OPERATING_MODE),
+            donor.telemetry.get(tk::OPERATING_MODE)
+        );
+        assert_eq!(
+            replacement.telemetry.get(tk::ACTIVE_POWER_KW),
+            donor.telemetry.get(tk::ACTIVE_POWER_KW)
+        );
+        assert_eq!(
+            replacement.save_state().expect("replacement checkpoint"),
+            donor.save_state().expect("donor checkpoint")
         );
     }
 
