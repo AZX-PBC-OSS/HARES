@@ -700,7 +700,7 @@ impl Equipment for AirConditioner {
     }
 
     fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.core.hvac.duct_readback())
+        self.core.hvac.duct_distribution()
     }
 
     fn prepare_duct_sealing_update(
@@ -946,7 +946,7 @@ impl Equipment for RoomAC {
     }
 
     fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.core.hvac.duct_readback())
+        self.core.hvac.duct_distribution()
     }
 
     fn prepare_duct_sealing_update(
@@ -1452,6 +1452,15 @@ impl CoolingCore {
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
         self.ctrl_load_fraction = 1.0;
+        self.ctrl_duty_cycle = 1.0;
+        self.ctrl_power_limit_w = f64::INFINITY;
+        self.ctrl_mode_override = None;
+        self.dr_setpoint_offset_c = 0.0;
+        self.dr_load_fraction = 1.0;
+        self.dr_duty_cycle = 1.0;
+        self.dr_duration_remaining_s = None;
+        self.dr_level = DRLevel::Normal;
+        self.telemetry.unregister(tk::SHR);
         self.clear_ideal_stage_cache();
         super::continuity::publish_continuity_core_output(
             &self.descriptor,

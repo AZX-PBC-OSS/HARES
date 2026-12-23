@@ -2,12 +2,14 @@
 //!
 //! Under `StateTransferPolicy::Preserve`, a same-capacity, same-chemistry swap
 //! carries the donor's validated checkpoint bit-stably when the hardware
-//! and DER configuration also match; otherwise the replacement's hardware
-//! policy reconciles those fields explicitly. A pack whose rated capacity
-//! changed carries the donor's stored joules plus the configured initial charge of the
-//! added capacity, anchored to a fresh degradation state, and fails closed
-//! when the resulting SOC is non-finite or outside the
-//! replacement's bounds.
+//! and DER configuration also match; otherwise the replacement's configured
+//! connection limits, inverter rating, and DER profile/rating reconcile those
+//! fields explicitly. The donor or conserved SOC must be finite and inside the
+//! replacement's `[min_soc, max_soc]` window in both capacity branches. A pack
+//! whose rated capacity changed carries the donor's stored joules plus the
+//! configured initial charge of the added capacity, anchored to a fresh
+//! degradation state, and fails closed when the resulting SOC is non-finite or
+//! outside the replacement's bounds.
 
 use hares_types::{BatteryChemistry, CoreOutput, HaresError, Telemetry};
 
@@ -27,6 +29,10 @@ pub struct BatteryContinuityState {
     /// Typed donor configuration used to prove that published output belongs
     /// to the replacement's hardware and topology.
     pub(super) hardware_config: Option<Box<BatteryConfig>>,
+    /// The donor DER controller's live rating, which is not serialized in the
+    /// controller snapshot but is needed to reconcile its run state onto a
+    /// differently rated replacement.
+    pub(super) der_rating: Option<crate::der1547::DerRating>,
     /// Step-published output needed to keep an active donor's checkpoint
     /// mode and its flows consistent across an identical pack swap.
     pub(super) core_output: CoreOutput,
@@ -43,6 +49,10 @@ pub(super) fn capture(battery: &Battery) -> EquipmentContinuityState {
         chemistry: battery.chemistry,
         checkpoint: battery.checkpoint(),
         hardware_config: battery.hardware_config.clone().map(Box::new),
+        der_rating: battery
+            .der1547
+            .as_ref()
+            .map(|controller| controller.rating()),
         core_output: battery.core_output.clone(),
         telemetry: Box::new(battery.telemetry.clone()),
     })
@@ -60,8 +70,6 @@ fn output_hardware_config_matches(donor: &BatteryConfig, replacement: &BatteryCo
         config.equipment_id = None;
         config.initial_soc = None;
         config.initial_cell_temp_c = None;
-        config.import_limit_w = None;
-        config.export_limit_w = None;
         config.power_factor = None;
         config.inverter_capacity_va = None;
         config.der_1547 = None;
@@ -85,6 +93,7 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
         )));
     }
     if battery.capacity_j_rated == state.rated_capacity_j {
+        validate_replacement_soc(owner, battery, state.checkpoint.soc, "donor battery SOC")?;
         let mut checkpoint = state.checkpoint.clone();
         let der_layer_unchanged = match (&state.checkpoint.der1547, &battery.der1547) {
             (Some(donor), Some(replacement)) => {
@@ -94,7 +103,7 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
             _ => false,
         };
         let (inverter_unchanged, der_carried_with_same_inverter) =
-            reconcile_der_and_inverter(battery, &mut checkpoint)?;
+            reconcile_replacement_hardware(battery, state.der_rating, &mut checkpoint)?;
         battery.apply_checkpoint(checkpoint)?;
         let output_hardware_unchanged = inverter_unchanged
             && der_layer_unchanged
@@ -152,17 +161,43 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
     apply_changed_capacity(battery, state)
 }
 
-/// Reconciles the donor's DER 1547 layer and inverter apparent-power rating
-/// against the replacement hardware, mirroring the EV continuity contract.
+/// Validates a battery SOC against the replacement's finite
+/// `[min_soc, max_soc]` window before any continuity mutation.
+fn validate_replacement_soc(
+    owner: &str,
+    battery: &Battery,
+    soc: f64,
+    context: &str,
+) -> crate::Result<()> {
+    if !soc.is_finite() {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: {context} is a non-finite SOC {soc}; refusing to clamp stored energy"
+        )));
+    }
+    if !(battery.min_soc..=battery.max_soc).contains(&soc) {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: {context} {soc} lies outside the replacement's [{}, {}] SOC bounds; \
+             refusing to clamp stored energy",
+            battery.min_soc, battery.max_soc
+        )));
+    }
+    Ok(())
+}
+
+/// Reconciles the donor's connection limits, DER 1547 layer, and inverter
+/// apparent-power rating against the replacement hardware, mirroring the EV
+/// continuity contract.
 ///
-/// The replacement's configured inverter rating always wins, a replacement
-/// with a DER layer keeps its own configured controller when the donor had
-/// none, and a latched donor trip can never be dropped. Returns whether the
-/// inverter rating is unchanged and whether the donor's DER layer is also
+/// The replacement's configured connection limits and inverter rating always
+/// win, a replacement with a DER layer keeps its own configured profile and
+/// rating when the donor had one (or installs its controller when the donor
+/// had none), and a latched donor trip can never be dropped. Returns whether
+/// the inverter rating is unchanged and whether the donor's DER layer is also
 /// unchanged. The caller combines those with the typed hardware/topology
 /// configuration before restoring transient output or normalized DER telemetry.
-fn reconcile_der_and_inverter(
+fn reconcile_replacement_hardware(
     battery: &Battery,
+    donor_der_rating: Option<crate::der1547::DerRating>,
     checkpoint: &mut BatteryCheckpoint,
 ) -> crate::Result<(bool, bool)> {
     let owner = battery.descriptor.name.as_str();
@@ -177,6 +212,8 @@ fn reconcile_der_and_inverter(
              layer that holds it"
         )));
     }
+    checkpoint.import_limit_w = battery.import_limit_w;
+    checkpoint.export_limit_w = battery.export_limit_w;
     let inverter_unchanged = checkpoint.inverter_capacity_va == battery.inverter_capacity_va;
     checkpoint.inverter_capacity_va = battery.inverter_capacity_va;
     let donor_volt_var = checkpoint
@@ -186,7 +223,9 @@ fn reconcile_der_and_inverter(
     let der_carried_with_same_inverter =
         inverter_unchanged && checkpoint.der1547.is_some() && battery.der1547.is_some();
     checkpoint.der1547 = match (checkpoint.der1547.take(), battery.der1547.as_ref()) {
-        (Some(snapshot), Some(_)) => Some(snapshot),
+        (Some(snapshot), Some(controller)) => {
+            Some(controller.reconcile_snapshot(snapshot, donor_der_rating, owner)?)
+        }
         (Some(_), None) => None,
         (None, Some(controller)) => Some(controller.snapshot()),
         (None, None) => None,
@@ -224,24 +263,15 @@ fn apply_changed_capacity(
     let initial_soc = battery.configured_initial_soc.unwrap_or(0.5);
     let added_j = initial_soc * (new_nominal_j - old_nominal_j).max(0.0);
     let raw_soc = (stored_j + added_j) / new_nominal_j;
-    if !raw_soc.is_finite() {
-        return Err(HaresError::Equipment(format!(
-            "{owner}: battery continuity produced a non-finite SOC {raw_soc} for the \
-             replacement's {new_nominal_j} J nominal capacity"
-        )));
-    }
-    if !(battery.min_soc..=battery.max_soc).contains(&raw_soc) {
-        return Err(HaresError::Equipment(format!(
-            "{owner}: conserved battery SOC {raw_soc} (stored {stored_j} J + added \
-             {added_j} J over {new_nominal_j} J nominal) lies outside the replacement's \
-             [{}, {}] SOC bounds; refusing to clamp stored energy",
-            battery.min_soc, battery.max_soc
-        )));
-    }
+    let context = format!(
+        "battery continuity SOC from stored {stored_j} J + added {added_j} J over \
+         {new_nominal_j} J nominal"
+    );
+    validate_replacement_soc(owner, battery, raw_soc, &context)?;
 
     let mut checkpoint = state.checkpoint.clone();
     checkpoint.soc = raw_soc;
-    reconcile_der_and_inverter(battery, &mut checkpoint)?;
+    reconcile_replacement_hardware(battery, state.der_rating, &mut checkpoint)?;
     checkpoint.cell_temp_c = if battery.initial_cell_temp_configured {
         battery.cell_temp_c
     } else {
@@ -1164,6 +1194,255 @@ mod tests {
             replacement.inverter_capacity_va.to_bits(),
             6000.0_f64.to_bits(),
             "the replacement's configured inverter rating wins over the donor's"
+        );
+    }
+
+    #[test]
+    fn preserve_keeps_replacement_configured_import_and_export_limits() {
+        let env = base_env();
+        let make_cfg = |capacity_kwh: f64, initial_soc: f64, import_w: f64, export_w: f64| {
+            let mut typed = continuity_config(capacity_kwh, None, None, None)
+                .typed::<crate::BatteryConfig>()
+                .expect("BatteryConfig");
+            typed.initial_soc = Some(initial_soc);
+            typed.standby_power_w = Some(0.0);
+            typed.import_limit_w = Some(import_w);
+            typed.export_limit_w = Some(export_w);
+            EquipmentConfig::from_typed("B".to_string(), "Battery".to_string(), typed)
+                .expect("typed battery config")
+        };
+
+        let mut donor = battery(make_cfg(10.0, 0.6, 1000.0, 2000.0), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -3000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("donor discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        let donor_w = donor
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .unwrap_or(0.0)
+            .abs();
+        assert!(
+            (donor_w - 2000.0).abs() < 50.0,
+            "precondition: donor clamped to its 2 kW export limit, got {donor_w} W"
+        );
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+
+        for (label, capacity_kwh) in [("same-capacity", 10.0), ("changed-capacity", 15.0)] {
+            let mut replacement = battery(make_cfg(capacity_kwh, 0.3, 400.0, 500.0), &env);
+            replacement
+                .apply_continuity_state(&state)
+                .expect("preserve applies");
+            assert_eq!(
+                replacement.telemetry().get(tk::ACTIVE_POWER_KW),
+                Some(0.0),
+                "{label}: a connection-limit change must keep restore-instant output idle"
+            );
+            replacement
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: -3000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .expect("replacement discharge setpoint");
+            step_battery(&mut replacement, &env, 1.0, 60);
+            let replacement_w = replacement
+                .telemetry()
+                .get(tk::ACTIVE_POWER_KW)
+                .unwrap_or(0.0)
+                .abs();
+            assert!(
+                (450.0..=520.0).contains(&replacement_w),
+                "{label}: replacement configured a 500 W export limit but discharged at \
+                 {replacement_w} W"
+            );
+
+            replacement
+                .apply_control(&ControlSignal::PowerSetpoint {
+                    active_power_w: 3000.0,
+                    reactive_power_var: None,
+                    min_soc: None,
+                    max_soc: None,
+                })
+                .expect("replacement charge setpoint");
+            step_battery(&mut replacement, &env, 1.0, 60);
+            let charge_w = replacement
+                .telemetry()
+                .get(tk::ACTIVE_POWER_KW)
+                .unwrap_or(0.0);
+            assert!(
+                (350.0..=420.0).contains(&charge_w),
+                "{label}: replacement configured a 400 W import limit but charged at {charge_w} W"
+            );
+        }
+    }
+
+    #[test]
+    fn preserve_keeps_replacement_configured_der_profile() {
+        let env = base_env();
+        let cat1 = crate::der1547::Der1547Settings {
+            category: Some(crate::der1547::Der1547Category::CatI),
+            grid_code: None,
+            overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
+        };
+        let donor = battery(
+            continuity_config(10.0, Some(der1547_settings(false)), None, None),
+            &env,
+        );
+        let mut replacement = battery(continuity_config(10.0, Some(cat1), None, None), &env);
+        assert_eq!(
+            replacement
+                .resolved_der()
+                .expect("replacement DER")
+                .grid_code,
+            crate::GridCode::Ieee1547CatI,
+            "precondition: replacement configures Cat I"
+        );
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        if replacement.apply_continuity_state(&state).is_ok() {
+            assert_eq!(
+                replacement
+                    .resolved_der()
+                    .expect("replacement DER")
+                    .grid_code,
+                crate::GridCode::Ieee1547CatI,
+                "replacement's configured Cat I DER profile must not be overwritten by donor Cat II"
+            );
+        }
+    }
+
+    #[test]
+    fn same_capacity_preserve_rejects_soc_outside_replacement_bounds() {
+        let env = base_env();
+        let make_window_cfg = |initial_soc: f64, min_soc: f64, max_soc: f64| {
+            let mut typed = continuity_config(10.0, None, None, None)
+                .typed::<crate::BatteryConfig>()
+                .expect("BatteryConfig");
+            typed.initial_soc = Some(initial_soc);
+            typed.min_soc = Some(min_soc);
+            typed.max_soc = Some(max_soc);
+            typed.standby_power_w = Some(0.0);
+            EquipmentConfig::from_typed("B".to_string(), "Battery".to_string(), typed)
+                .expect("typed battery config")
+        };
+
+        let donor = battery(make_window_cfg(0.9, 0.0, 1.0), &env);
+        let mut replacement = battery(make_window_cfg(0.2, 0.1, 0.5), &env);
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let result = replacement.apply_continuity_state(&state);
+        assert!(
+            result.is_err(),
+            "donor SOC 0.9 is outside the replacement's [0.1, 0.5] window; Preserve accepted it \
+             with SOC {:?}",
+            replacement.telemetry().get(tk::SOC)
+        );
+    }
+
+    #[test]
+    fn same_capacity_preserve_rejects_non_finite_donor_soc() {
+        let env = base_env();
+        let donor = battery(capacity_config(10.0, 0.6), &env);
+        let mut replacement = battery(capacity_config(10.0, 0.3), &env);
+        let before = replacement.save_state().expect("checkpoint before");
+        let EquipmentContinuityState::Battery(mut state) = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity")
+        else {
+            panic!("battery captures a battery state");
+        };
+        state.checkpoint.soc = f64::NAN;
+        let err = replacement
+            .apply_continuity_state(&EquipmentContinuityState::Battery(state))
+            .expect_err("a non-finite donor SOC must fail closed");
+        assert!(err.to_string().contains("non-finite"), "{err}");
+        assert_eq!(replacement.save_state().expect("checkpoint after"), before);
+    }
+
+    fn cat1_settings() -> crate::der1547::Der1547Settings {
+        crate::der1547::Der1547Settings {
+            category: Some(crate::der1547::Der1547Category::CatI),
+            grid_code: None,
+            overrides: None,
+            volt_var: None,
+            volt_watt: None,
+            priority: None,
+        }
+    }
+
+    #[test]
+    fn latched_der_1547_trip_survives_a_battery_profile_change() {
+        let env = base_env();
+        let donor = tripped_donor(&env);
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(
+            continuity_config(10.0, Some(cat1_settings()), None, None),
+            &env,
+        );
+        replacement
+            .apply_continuity_state(&state)
+            .expect("a tripped pack can adopt a different configured profile");
+        assert_eq!(
+            replacement
+                .resolved_der()
+                .expect("replacement DER")
+                .grid_code,
+            crate::GridCode::Ieee1547CatI,
+            "the replacement's configured profile wins"
+        );
+        assert_eq!(
+            replacement.telemetry().get(tk::DER1547_TRIPPED),
+            Some(1.0),
+            "the latched trip survives the profile change"
+        );
+    }
+
+    #[test]
+    fn volt_var_authority_change_across_profiles_refreshes_battery_q_source() {
+        let env = base_env();
+        let mut donor = battery(
+            continuity_config(10.0, Some(der1547_settings(true)), None, None),
+            &env,
+        );
+        step_battery(&mut donor, &env, 0.9, 60);
+        assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(4.0));
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(
+            continuity_config(10.0, Some(cat1_settings()), None, None),
+            &env,
+        );
+        replacement
+            .apply_continuity_state(&state)
+            .expect("the profile change with a Volt-VAR authority drop applies");
+        assert_eq!(
+            replacement
+                .resolved_der()
+                .expect("replacement DER")
+                .grid_code,
+            crate::GridCode::Ieee1547CatI
+        );
+        assert_eq!(
+            replacement.telemetry().get(tk::Q_SOURCE),
+            Some(0.0),
+            "dropping Volt-VAR refreshes the published reactive source"
         );
     }
 }

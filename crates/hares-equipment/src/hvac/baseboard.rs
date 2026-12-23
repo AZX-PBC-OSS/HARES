@@ -215,10 +215,6 @@ impl Equipment for ElectricBaseboard {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
-    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.hvac.duct_readback())
-    }
-
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -518,6 +514,9 @@ impl Equipment for ElectricBaseboard {
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
         super::continuity::publish_continuity_core_output(
             &self.descriptor,
             &mut self.core_output,
@@ -1955,6 +1954,19 @@ mod tests {
         crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
             &mut eq,
             "electric baseboard",
+        );
+    }
+
+    #[test]
+    fn ductless_baseboard_reports_none_duct_distribution() {
+        let cfg = config(3_000.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env(18.0)).unwrap();
+        assert!(!eq.supports_duct_sealing());
+        assert_eq!(
+            eq.duct_distribution(),
+            None,
+            "a ductless baseboard has no duct distribution and must return None"
         );
     }
 }

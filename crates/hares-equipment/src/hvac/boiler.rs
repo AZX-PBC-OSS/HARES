@@ -395,10 +395,6 @@ impl Equipment for ElectricBoiler {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
-    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.hvac.duct_readback())
-    }
-
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -873,6 +869,10 @@ impl Equipment for ElectricBoiler {
         self.run_time_s = 0.0;
         self.use_ideal = false;
         self.last_nominal_draw_w = None;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        self.fluid_payload_seen = false;
         super::continuity::publish_continuity_core_output(
             &self.descriptor,
             &mut self.core_output,
@@ -1270,10 +1270,6 @@ impl Equipment for GasBoiler {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
-    }
-
-    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.hvac.duct_readback())
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -1756,6 +1752,10 @@ impl Equipment for GasBoiler {
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        self.fluid_payload_seen = false;
         super::continuity::publish_continuity_core_output(
             &self.descriptor,
             &mut self.core_output,

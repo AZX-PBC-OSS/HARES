@@ -1731,6 +1731,28 @@ mod tests {
     }
 
     #[test]
+    fn validate_zip_load_rejects_nonzero_reactive_sum_at_unity_power_factor() {
+        let zip = ZipLoad::reactive_only(0.3, 0.3, 0.3, 1.0);
+        let err =
+            validate_zip_load(&zip).expect_err("a malformed unity-pf reactive sum is rejected");
+        assert!(
+            err.contains("zq + iq + pq"),
+            "the error must name the reactive sum, got: {err}"
+        );
+    }
+
+    #[test]
+    fn validate_zip_load_rejects_zero_reactive_sum_when_pf_is_not_unity() {
+        let zip = ZipLoad::reactive_only(0.0, 0.0, 0.0, 0.9);
+        let err =
+            validate_zip_load(&zip).expect_err("a zero reactive sum at a non-unity pf is rejected");
+        assert!(
+            err.contains("zq + iq + pq"),
+            "the error must name the reactive sum, got: {err}"
+        );
+    }
+
+    #[test]
     fn validate_zip_load_ignores_reactive_sum_with_pf_zero_sentinel() {
         let zip = ZipLoad::reactive_only(0.3, 0.3, 0.3, 0.0);
         validate_zip_load(&zip).expect("the pf=0 sentinel skips the reactive sum");

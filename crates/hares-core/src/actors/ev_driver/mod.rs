@@ -674,17 +674,26 @@ impl EvDriverActor {
         equipment: &dyn Equipment,
         env: &EnvironmentState,
     ) {
+        let observed_connection = equipment.telemetry().get(tk::CONNECTION_STATE);
+        self.current_day_ordinal = civil_day_ordinal(env);
+        self.todays_event = None;
+        self.phase = DriverPhase::HomePluggedIn;
+        self.reconcile_home_connection_phase(observed_connection, env);
+        self.sync_soc_from_equipment(equipment);
+    }
+
+    /// Re-seeds the driver's SOC belief from the live equipment without
+    /// disturbing any other taken-over state (RNG stream, schedule position,
+    /// phase, latches, or telemetry). Used after a live replacement takes
+    /// over the actor so a capacity-changing `Preserve` swap's conserved SOC
+    /// is what the driver gates on.
+    pub(crate) fn sync_soc_from_equipment(&mut self, equipment: &dyn Equipment) {
         let observed_soc = equipment
             .core_output()
             .state
             .soc
             .map(|soc| soc.get())
             .or_else(|| equipment.telemetry().get(tk::SOC));
-        let observed_connection = equipment.telemetry().get(tk::CONNECTION_STATE);
-        self.current_day_ordinal = civil_day_ordinal(env);
-        self.todays_event = None;
-        self.phase = DriverPhase::HomePluggedIn;
-        self.reconcile_home_connection_phase(observed_connection, env);
         if let Some(soc) = observed_soc
             && soc.is_finite()
         {
@@ -10526,6 +10535,49 @@ mod tests {
             Some(1.0),
             "one uncoverable trip must count as exactly one cancellation, even when a \
              second step lands inside the departure-minute window"
+        );
+    }
+
+    #[test]
+    fn tariff_rebuild_takeover_keeps_the_predecessor_soc_belief() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let (donor, equipment) =
+            make_seeded_ev_driver(ChargingStrategy::Immediate { target_soc: 1.0 }, 0.3);
+        let name = equipment.descriptor().name.clone();
+        let mut id_by_name = HashMap::new();
+        id_by_name.insert(name, EquipmentId(1));
+        let rng = seed_from_u64(42);
+        let predecessors = [donor.as_ref()];
+        let rebuilt = crate::dwelling::build_actors_from_seeds(
+            std::slice::from_ref(&equipment),
+            &[],
+            crate::dwelling::ActorPricing {
+                has_tariff: true,
+                price_schedule: Some(Arc::from(vec![0.10; 96])),
+                steps_per_day: 96,
+            },
+            &id_by_name,
+            &mut crate::dwelling::ActorSeedState {
+                rng: &rng,
+                next_stream: 0,
+                rebuilt: &predecessors,
+                mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
+            },
+        )
+        .expect("the tariff rebuild constructs the driver");
+        assert_eq!(rebuilt.len(), 1);
+        let snapshot: EvDriverSnapshot =
+            postcard::from_bytes(&rebuilt[0].save_state().expect("rebuilt actor saves state"))
+                .expect("rebuilt actor snapshot decodes");
+        assert!(
+            (snapshot.estimated_soc - 1.0).abs() < 1e-12,
+            "a tariff rebuild (no replaced equipment) must keep the predecessor's SOC belief, \
+             got {}",
+            snapshot.estimated_soc
         );
     }
 }

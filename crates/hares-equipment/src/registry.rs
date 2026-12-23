@@ -791,11 +791,14 @@ pub fn unavailable_period_rows(class: &str) -> &'static [UnavailableRow] {
         "Gas Grill" => rows!("fuel_loads_grill", VACANCY_OR_OUTAGE),
         "Gas Fireplace" => rows!("fuel_loads_fireplace", VACANCY_OR_OUTAGE),
         "Gas Lighting" => rows!("fuel_loads_lighting", VACANCY_OR_OUTAGE),
+        // A portable heater is setpoint-driven space heating and answers the
+        // space-heating row like central heating equipment.
+        "Portable Heater" => rows!("space_heating", OUTAGE_OR_NO_HEATING),
         // PV and generators are in no row and keep running; a protocol
         // bridge is not an end use; the remaining loads' columns are no
         // rows of the table.
         "PV" | "Gas Generator" | "Gas Fuel Cell" | "Protocol Bridge" | "EventBasedLoad"
-        | "Microwave" | "Basement Lighting" | "Portable Heater" => NONE,
+        | "Microwave" | "Basement Lighting" => NONE,
         _ => NONE,
     }
 }

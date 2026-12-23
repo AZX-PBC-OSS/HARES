@@ -2041,40 +2041,65 @@ impl Dwelling {
                     new_equipment.as_mut(),
                     policy,
                 )?;
-                Ok((pos, next_equipment_id))
+                Ok((
+                    pos,
+                    next_equipment_id,
+                    donor_axes,
+                    hvac_preserve_overwrites_all_candidate_axes,
+                ))
             })
-            .and_then(|(pos, next_equipment_id)| {
-                let seed_unchanged = self.equipment[pos].actor_seed() == new_equipment.actor_seed();
-                let mut equipment = self.equipment_refs();
-                equipment[pos] = new_equipment.as_ref();
-                let mut change = self.equipment_change_actors(&equipment, |a| {
-                    seed_unchanged
-                        || !self.auto_registered_actor_names.contains(a.name())
-                        || !a
-                            .dispatch_targets()
-                            .iter()
-                            .any(|t| matches!(&t.target, DispatchTarget::ByName(n) if **n == *name))
-                });
-                let rebuilt = super::state_transfer::rebuilt_actor_predecessors(
-                    &self.actors,
-                    &change.keep,
-                    &self.auto_registered_actor_names,
-                    policy,
-                );
-                self.seed_built_in_actors(
-                    &mut change,
-                    std::slice::from_ref(&new_equipment),
-                    self.tariff_evaluator.as_ref(),
-                    &rebuilt,
-                    Some(name),
-                    self.equipment[pos].actor_seed(),
-                )?;
-                let plan =
-                    self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
-                Ok((pos, next_equipment_id, change, plan))
-            });
-        let (pos, next_equipment_id, change, plan) =
-            planned.map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
+            .and_then(
+                |(
+                    pos,
+                    next_equipment_id,
+                    donor_axes,
+                    hvac_preserve_overwrites_all_candidate_axes,
+                )| {
+                    let seed_unchanged =
+                        self.equipment[pos].actor_seed() == new_equipment.actor_seed();
+                    let mut equipment = self.equipment_refs();
+                    equipment[pos] = new_equipment.as_ref();
+                    let mut change = self.equipment_change_actors(&equipment, |a| {
+                        seed_unchanged
+                            || !self.auto_registered_actor_names.contains(a.name())
+                            || !a.dispatch_targets().iter().any(
+                                |t| matches!(&t.target, DispatchTarget::ByName(n) if **n == *name),
+                            )
+                    });
+                    let rebuilt = super::state_transfer::rebuilt_actor_predecessors(
+                        &self.actors,
+                        &change.keep,
+                        &self.auto_registered_actor_names,
+                        policy,
+                    );
+                    self.seed_built_in_actors(
+                        &mut change,
+                        std::slice::from_ref(&new_equipment),
+                        self.tariff_evaluator.as_ref(),
+                        &rebuilt,
+                        Some(name),
+                        self.equipment[pos].actor_seed(),
+                    )?;
+                    let plan =
+                        self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
+                    Ok((
+                        pos,
+                        next_equipment_id,
+                        donor_axes,
+                        hvac_preserve_overwrites_all_candidate_axes,
+                        change,
+                        plan,
+                    ))
+                },
+            );
+        let (
+            pos,
+            next_equipment_id,
+            donor_axes,
+            hvac_preserve_overwrites_all_candidate_axes,
+            change,
+            plan,
+        ) = planned.map_err(|err| reject_candidate(err, new_equipment.as_mut()))?;
         let specless_evicted_attachment = if self.live_equipment_specs.contains_key(name) {
             None
         } else {
@@ -2084,12 +2109,6 @@ impl Dwelling {
             )
             .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?
         };
-        let donor_axes = self.equipment[pos].thermostat_axes();
-        let candidate_axes = new_equipment.thermostat_axes();
-        let hvac_preserve_overwrites_all_candidate_axes = policy == StateTransferPolicy::Preserve
-            && donor_axes
-                .zip(candidate_axes)
-                .is_some_and(|(donor, candidate)| hvac_preserve_overwrites_all(donor, candidate));
         let mut staged_replace: Option<super::live_spec::StagedRosterReplace> = None;
         let candidate_needs_reconciliation = new_equipment.descriptor().end_use
             == EndUse::WATER_HEATING
@@ -2354,20 +2373,14 @@ impl Dwelling {
         // resolved provenance reports those same sources even when the
         // replacement takes a new name. An axis the donor does not serve
         // keeps the replacement's own resolved provenance.
-        if policy == StateTransferPolicy::Preserve
-            && let Some(replacement_axes) = self.equipment[pos].thermostat_axes()
-            && let Some(previous) = self.resolved.equipment.get(pos)
-        {
-            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Heating))
-                && replacement_axes.serves(hares_types::ThermostatAxis::Heating)
-            {
-                entry.heating_setpoint = previous.heating_setpoint.clone();
-            }
-            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Cooling))
-                && replacement_axes.serves(hares_types::ThermostatAxis::Cooling)
-            {
-                entry.cooling_setpoint = previous.cooling_setpoint.clone();
-            }
+        if let Some(previous) = self.resolved.equipment.get(pos) {
+            super::state_transfer::apply_preserved_hvac_provenance(
+                &mut entry,
+                previous,
+                donor_axes,
+                self.equipment[pos].thermostat_axes(),
+                policy,
+            );
         }
         self.resolved.equipment[pos] = entry;
         self.commit_actor_change(change);

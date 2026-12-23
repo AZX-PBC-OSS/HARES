@@ -252,7 +252,6 @@ fn every_class_declares_its_unavailable_rows() {
         "EventBasedLoad",
         "Microwave",
         "Basement Lighting",
-        "Portable Heater",
     ];
     for class in hares_equipment::CANONICAL_EQUIPMENT_NAMES {
         let rows = hares_equipment::unavailable_period_rows(class);

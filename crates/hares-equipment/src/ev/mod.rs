@@ -146,6 +146,9 @@ pub struct Ev {
     der_active_rating_w: f64,
     /// The nominal frequency of the service the dwelling is connected to.
     service_nominal_freq_hz: f64,
+    /// The typed configuration retained so a later continuity capture can
+    /// prove that published output belongs to the same EVSE and pack hardware.
+    hardware_config: Option<EvConfig>,
     /// The live inverter priority a runtime `InverterPriorityMode` pinned,
     /// if any. `None` keeps the priority the live `der_1547` profile
     /// resolves.
@@ -649,6 +652,7 @@ impl Ev {
             q_source: 0.0,
             der_active_rating_w: DEFAULT_V2G_MAX_DISCHARGE_W.max(DEFAULT_V2L_MAX_DISCHARGE_W),
             service_nominal_freq_hz: 60.0,
+            hardware_config: None,
             inverter_priority_override: None,
             reactive_mode: ReactiveControlMode::Automatic,
             reactive_online: false,
@@ -988,6 +992,7 @@ impl Ev {
         self.refresh_usable_capacity();
         self.telemetry = default_telemetry(self.charging_level);
         self.core_output = CoreOutput::default();
+        self.hardware_config = Some(c.clone());
         self.write_telemetry();
 
         Ok(())

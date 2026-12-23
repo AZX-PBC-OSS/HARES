@@ -349,7 +349,7 @@ impl Equipment for ElectricFurnace {
     }
 
     fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.hvac.duct_readback())
+        self.hvac.duct_distribution()
     }
 
     fn prepare_duct_sealing_update(
@@ -969,6 +969,9 @@ impl Equipment for ElectricFurnace {
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.last_nominal_draw_w = None;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
         super::continuity::publish_continuity_core_output(
             &self.descriptor,
             &mut self.core_output,
@@ -1394,7 +1397,7 @@ impl Equipment for GasFurnace {
     }
 
     fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.hvac.duct_readback())
+        self.hvac.duct_distribution()
     }
 
     fn prepare_duct_sealing_update(
@@ -2019,6 +2022,9 @@ impl Equipment for GasFurnace {
         self.use_ideal = false;
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
         super::continuity::publish_continuity_core_output(
             &self.descriptor,
             &mut self.core_output,
@@ -6898,5 +6904,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn furnace_checkpoint_restore_preserves_mode_duration_and_min_on_blocking() {
+        use super::ThermostatMode;
+
+        fn with_min_cycle_times(mut cfg: EquipmentConfig) -> EquipmentConfig {
+            cfg.test_extras_mut()
+                .insert("min_on_time_s".into(), 120.0.into());
+            cfg.test_extras_mut()
+                .insert("min_off_time_s".into(), 180.0.into());
+            cfg
+        }
+        fn step_once(eq: &mut dyn Equipment, env: &EnvironmentState) {
+            eq.update_control(env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(env, Duration::from_secs(60), &mut ports)
+                .expect("furnace steps");
+        }
+
+        macro_rules! check_furnace {
+            ($ty:ty, $class:literal, $base_cfg:expr) => {{
+                let cfg = with_min_cycle_times($base_cfg);
+                let neutral = env(21.0);
+                let t0 = neutral.current_time;
+                let mut continuous = <$ty>::new(cfg.clone());
+                continuous.init(&cfg, &neutral).expect("furnace inits");
+                step_once(&mut continuous, &neutral);
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Deadband,
+                    "{}: precondition: neutral zone holds Deadband",
+                    $class
+                );
+
+                let mut cold = env(15.0);
+                cold.current_time = t0 + ChronoDuration::seconds(60);
+                step_once(&mut continuous, &cold);
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Heating,
+                    "{}: precondition: the cold zone starts a heating run",
+                    $class
+                );
+                let checkpoint = continuous.save_state().expect("checkpoint");
+
+                let mut restored = <$ty>::new(cfg.clone());
+                restored
+                    .init(&cfg, &neutral)
+                    .expect("restored furnace inits");
+                restored
+                    .load_state(&checkpoint)
+                    .expect("checkpoint restores");
+
+                let mut blocked = env(25.0);
+                blocked.current_time = t0 + ChronoDuration::seconds(120);
+                step_once(&mut continuous, &blocked);
+                step_once(&mut restored, &blocked);
+                for (label, eq) in [("continuous", &continuous), ("restored", &restored)] {
+                    assert_eq!(
+                        eq.hvac.thermostat_fsm.mode,
+                        ThermostatMode::Heating,
+                        "{}: {label} must hold Heating inside min_on_time_s",
+                        $class
+                    );
+                    assert_eq!(
+                        eq.telemetry().get(tk::MODE_DURATION_S),
+                        Some(60.0),
+                        "{}: {label} MODE_DURATION_S must count from the original mode start",
+                        $class
+                    );
+                }
+
+                let mut released = env(25.0);
+                released.current_time = t0 + ChronoDuration::seconds(180);
+                step_once(&mut continuous, &released);
+                step_once(&mut restored, &released);
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode, restored.hvac.thermostat_fsm.mode,
+                    "{}: restored and continuous modes agree once min_on_time_s elapses",
+                    $class
+                );
+                assert_eq!(
+                    continuous.telemetry().get(tk::MODE_DURATION_S),
+                    restored.telemetry().get(tk::MODE_DURATION_S),
+                    "{}: restored and continuous MODE_DURATION_S agree after release",
+                    $class
+                );
+                assert_eq!(
+                    restored.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Deadband,
+                    "{}: release turns the warm zone's heating off",
+                    $class
+                );
+            }};
+        }
+
+        check_furnace!(
+            ElectricFurnace,
+            "Electric Furnace",
+            ef_config(10_000.0, 1.0)
+        );
+        check_furnace!(GasFurnace, "Gas Furnace", gf_config(10_000.0, 0.8));
     }
 }

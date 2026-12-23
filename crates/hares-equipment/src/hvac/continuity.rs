@@ -34,7 +34,8 @@ use crate::{EquipmentContinuityState, HvacEquipment};
 /// The replacement keeps its own configured thermostat band, cycle-time
 /// bounds (`min_on_time_s`, `min_off_time_s`), capacity ladder, duct
 /// configuration, and equipment identity; only the live thermostat state
-/// transfers.
+/// transfers, while the replacement's equipment-local timers, sticky
+/// control/DR state, and operational telemetry reset to fresh baselines.
 #[derive(Clone, Debug)]
 pub struct HvacContinuityState {
     /// The thermostat axes the donor serves.
@@ -209,10 +210,51 @@ pub(super) fn publish_continuity_core_output(
     output.performance = CorePerformance::default();
 }
 
+/// The fresh baseline a continuable telemetry channel resets to on a reused
+/// replacement candidate, or `None` for channels that carry static
+/// configuration, provenance, or observe-gated diagnostics and must stay
+/// untouched.
+fn continuity_telemetry_baseline(key: &str) -> Option<f64> {
+    if matches!(
+        key,
+        tk::BOILER_CP_USED_J_KG_K
+            | tk::HP_LOCKOUT_TEMP_C
+            | tk::ER_LOCKOUT_TEMP_C
+            | tk::ER_SETPOINT_OFFSET_C
+            | tk::ER_HARD_LOCKOUT_TIME_S
+            | tk::ER_SOFT_LOCKOUT_TIME_S
+            | tk::BACKUP_CAPACITY_W
+            | tk::BACKUP_EIR
+            | tk::MIN_COMPRESSOR_FRACTION
+            | tk::BIQUADRATIC_CURVE_SOURCE
+            | "rated_shr"
+            | "rated_latent_w"
+    ) || key.starts_with("cooler_shr_stage_")
+        || key.starts_with("cooler_ao_stage_")
+    {
+        return None;
+    }
+    Some(match key {
+        tk::PART_LOAD_FACTOR
+        | tk::STARTUP_MULTIPLIER
+        | tk::DEFROST_CAPACITY_MULTIPLIER
+        | tk::MAX_CAPACITY_FRACTION => 1.0,
+        _ => 0.0,
+    })
+}
+
 /// Publishes the transferred thermostat state and reset elapsed timers into
-/// the replacement's immediate telemetry snapshot, leaving keys the owning
-/// class does not declare untouched. Every written value is finite.
+/// the replacement's immediate telemetry snapshot, resetting every operational
+/// channel a reused candidate still carries from its prior run while preserving
+/// static configuration, provenance, and observe-gated diagnostics. Every
+/// written value is finite.
 pub(super) fn publish_continuity_telemetry(telemetry: &mut Telemetry, fsm: &ThermostatFsm) {
+    let present: Vec<String> = telemetry.keys().map(str::to_owned).collect();
+    for key in present {
+        if let Some(value) = continuity_telemetry_baseline(&key) {
+            telemetry.set(&key, value);
+        }
+    }
     let effective = fsm.effective_setpoints();
     let scheduled = fsm
         .static_setpoints

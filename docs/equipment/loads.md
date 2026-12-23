@@ -186,7 +186,8 @@ setpoints, and never contributes to seasonal HVAC COP or HSPF denominators.
   `zone_id` (optional when the dwelling zone map resolves the instance; every
   heater must resolve to a zone). Missing rated power, invalid values, and
   non-finite values fail at init.
-- **Control precedence**: dead bus (`0 W`), sticky `ModeOverride::Off`,
+- **Control precedence**: dead bus or space-heating unavailable period
+  (`Power Outage` / `No Space Heating`) (`0 W`), sticky `ModeOverride::Off`,
   one-shot `PowerSetpoint` capped by rated power and the current limit,
   sticky `ModeOverride(Heating | On)`, local thermostat with symmetric
   hysteresis, then the `initial_on` latch. Sticky `LoadFraction` scales the

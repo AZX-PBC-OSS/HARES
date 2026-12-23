@@ -2022,21 +2022,14 @@ impl Dwelling {
         // resolved provenance reports those same sources rather than the
         // incoming spec's shadowed ones. An axis the donor does not serve
         // keeps the incoming spec's own provenance.
-        let donor_axes = self.equipment[pos].thermostat_axes();
-        if policy == StateTransferPolicy::Preserve
-            && let Some(replacement_axes) = prepared.equipment.thermostat_axes()
-            && let Some(previous) = self.resolved.equipment.get(pos)
-        {
-            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Heating))
-                && replacement_axes.serves(hares_types::ThermostatAxis::Heating)
-            {
-                entry.heating_setpoint = previous.heating_setpoint.clone();
-            }
-            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Cooling))
-                && replacement_axes.serves(hares_types::ThermostatAxis::Cooling)
-            {
-                entry.cooling_setpoint = previous.cooling_setpoint.clone();
-            }
+        if let Some(previous) = self.resolved.equipment.get(pos) {
+            super::state_transfer::apply_preserved_hvac_provenance(
+                &mut entry,
+                previous,
+                self.equipment[pos].thermostat_axes(),
+                prepared.equipment.thermostat_axes(),
+                policy,
+            );
         }
 
         self.next_equipment_id = prepared.next_equipment_id;

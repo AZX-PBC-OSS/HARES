@@ -8492,6 +8492,12 @@ pub(crate) fn build_actors_from_seeds(
                 }
                 if let Some(predecessor) = predecessor {
                     actor.take_over(*predecessor, strategy_unchanged)?;
+                    if seed_state.replaced_equipment_name.is_some()
+                        && let Some(equipment) =
+                            equipment.iter().find(|eq| eq.descriptor().name == name)
+                    {
+                        actor.sync_soc_from_equipment(equipment.as_ref());
+                    }
                 } else if let Some(env) = seed_state.mid_run_environment
                     && let Some(equipment) =
                         equipment.iter().find(|eq| eq.descriptor().name == name)

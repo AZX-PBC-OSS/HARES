@@ -267,11 +267,14 @@ impl PortableHeater {
     }
 
     /// The step's un-scaled base draw and whether it is a voltage-invariant
-    /// commanded setpoint. Precedence: dead bus, sticky Off, one-shot
+    /// commanded setpoint. Precedence: dead bus or space-heating unavailable
+    /// period (`Power Outage` / `No Space Heating`), sticky Off, one-shot
     /// `PowerSetpoint`, sticky `ModeOverride(Heating | On)`, local
     /// thermostat or `initial_on`.
     fn control_base_power(&self, env: &EnvironmentState) -> (f64, bool) {
-        if !env.grid.bus_energized(self.electrical_bus_id()) {
+        if !env.grid.bus_energized(self.electrical_bus_id())
+            || env.unavailable_periods.zeroes_space_heating()
+        {
             return (0.0, true);
         }
         if self.mode_override == Some(OperatingMode::Off) {
@@ -1622,5 +1625,72 @@ mod tests {
             .expect("measured off step");
         let after = hares_types::alloc_count::thread_allocations().unwrap();
         assert_eq!(after - before, 0, "off transition step allocated");
+    }
+
+    #[test]
+    fn unavailable_periods_zero_portable_heater_output() {
+        let step_with_periods = |periods: hares_types::UnavailablePeriodState| {
+            let cfg = base_config(&[(KEY_RADIANT_FRACTION, 0.25)], &[(KEY_INITIAL_ON, true)]);
+            let mut heater = initialize(&cfg);
+            let mut env = default_env();
+            let mut ports = PortSlots::from_declarations(heater.ports());
+            heater.update_control(&env);
+            heater
+                .step(&env, Duration::from_secs(60), &mut ports)
+                .expect("baseline step");
+            let baseline_thermal = ports.thermal.first().expect("zone thermal accumulator");
+            assert_eq!(
+                (
+                    heater.telemetry().get(tk::ELECTRIC_KW),
+                    baseline_thermal.sensible_gain_w,
+                    baseline_thermal.radiant_gain_w,
+                    heater.telemetry().get(tk::OPERATING_MODE),
+                ),
+                (
+                    Some(1500.0),
+                    1125.0,
+                    375.0,
+                    Some(OperatingMode::Heating.as_code())
+                ),
+                "precondition: the heater publishes live electric and thermal output"
+            );
+
+            env.unavailable_periods = periods;
+            ports.zero();
+            heater.update_control(&env);
+            heater
+                .step(&env, Duration::from_secs(60), &mut ports)
+                .expect("unavailable-period step");
+            let thermal = ports.thermal.first().expect("zone thermal accumulator");
+            (
+                heater
+                    .telemetry()
+                    .get(tk::ELECTRIC_KW)
+                    .expect("electric draw published"),
+                thermal.sensible_gain_w,
+                thermal.radiant_gain_w,
+                heater.telemetry().get(tk::OPERATING_MODE),
+            )
+        };
+
+        let outage = hares_types::UnavailablePeriodState {
+            power_outage: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            step_with_periods(outage),
+            (0.0, 0.0, 0.0, Some(OperatingMode::Off.as_code())),
+            "an HPXML Power Outage must zero electric, sensible, and radiant output and turn Off"
+        );
+
+        let no_heat = hares_types::UnavailablePeriodState {
+            no_space_heating: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            step_with_periods(no_heat),
+            (0.0, 0.0, 0.0, Some(OperatingMode::Off.as_code())),
+            "an HPXML No Space Heating period must zero all heat output and turn Off"
+        );
     }
 }

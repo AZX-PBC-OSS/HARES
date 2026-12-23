@@ -617,7 +617,7 @@ impl Equipment for HeatPumpHeaterCore {
     }
 
     fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
-        Some(self.hvac.duct_readback())
+        self.hvac.duct_distribution()
     }
 
     fn prepare_duct_sealing_update(
@@ -922,6 +922,14 @@ impl Equipment for HeatPumpHeaterCore {
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
+        self.ctrl_duty_cycle = 1.0;
+        self.ctrl_power_limit_w = f64::INFINITY;
+        self.ctrl_mode_override = None;
+        self.dr_setpoint_offset_c = 0.0;
+        self.dr_load_fraction = 1.0;
+        self.dr_duty_cycle = 1.0;
+        self.dr_duration_remaining_s = None;
+        self.dr_level = DRLevel::Normal;
         self.last_nominal_draw_w = None;
         super::super::continuity::publish_continuity_core_output(
             &self.descriptor,

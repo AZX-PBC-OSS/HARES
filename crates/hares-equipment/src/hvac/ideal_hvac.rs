@@ -124,6 +124,10 @@ pub struct IdealHvac {
     ideal_capacity_degraded: bool,
     current_target_c: f64,
     ideal_capacity_mode: IdealCapacityMode,
+    /// The configured init-time ideal-capacity mode a reused candidate
+    /// returns to under `Preserve`, clearing any runtime
+    /// `IdealCapacityModeOverride`.
+    configured_ideal_capacity_mode: IdealCapacityMode,
     /// Signed coil capacity delivered by the last completed step after the
     /// armed-target gate, net-sensible inversion, minimum-capacity clamping, and bus
     /// availability [W]. Persisted so restore republishes the source step's
@@ -319,6 +323,7 @@ impl IdealHvac {
             ideal_capacity_degraded: false,
             current_target_c: 20.0,
             ideal_capacity_mode: IdealCapacityMode::default(),
+            configured_ideal_capacity_mode: IdealCapacityMode::default(),
             last_delivered_capacity_w: 0.0,
             last_fan_heat_w: 0.0,
             last_operating_mode: OperatingMode::Off,
@@ -386,6 +391,7 @@ impl IdealHvac {
 
     pub fn with_ideal_capacity_mode(mut self, mode: IdealCapacityMode) -> Self {
         self.ideal_capacity_mode = mode;
+        self.configured_ideal_capacity_mode = mode;
         self
     }
 
@@ -1146,6 +1152,7 @@ impl Equipment for IdealHvac {
                 IdealCapacityModeConfig::Off => IdealCapacityMode::Off,
                 IdealCapacityModeConfig::Auto => IdealCapacityMode::Auto,
             };
+            self.configured_ideal_capacity_mode = self.ideal_capacity_mode;
         }
         if let Some(source) = heating_source {
             self.thermostat_fsm.heating_setpoint_source = Some(source);
@@ -1262,6 +1269,7 @@ impl Equipment for IdealHvac {
                     )));
                 }
             };
+            self.configured_ideal_capacity_mode = self.ideal_capacity_mode;
         }
         // Load biquadratic curves from raw config extras (overrides typed config
         // if both are present). Parse errors propagate via ? matching hvac_core.rs:415-422
@@ -1593,6 +1601,7 @@ impl Equipment for IdealHvac {
         self.mode_override_off_this_step = false;
         self.control_forced_off = false;
         self.force_ideal_capacity = false;
+        self.ideal_capacity_mode = self.configured_ideal_capacity_mode;
         let _ = self.control_error.take();
         self.thermostat_fsm.clear_control_preparation();
         super::continuity::publish_continuity_core_output(
@@ -1610,6 +1619,16 @@ impl Equipment for IdealHvac {
         }
         if self.telemetry.contains_key(tk::IDEAL_CAPACITY_DEGRADED) {
             self.telemetry.set(tk::IDEAL_CAPACITY_DEGRADED, 0.0);
+        }
+        for (key, value) in [
+            (tk::CAP_RATIO, 1.0),
+            (tk::EIR_RATIO, 1.0),
+            (tk::HVAC_HEATING_CAPACITY_W, 0.0),
+            (tk::HVAC_COOLING_CAPACITY_W, 0.0),
+        ] {
+            if self.telemetry.contains_key(key) {
+                self.telemetry.set(key, value);
+            }
         }
         Ok(())
     }
@@ -6941,6 +6960,54 @@ mod tests {
                 .telemetry()
                 .get(hares_types::telemetry_keys::CURRENT_TARGET_C),
             Some(21.0)
+        );
+    }
+
+    #[test]
+    fn hvac_continuity_restores_configured_ideal_capacity_mode_and_ratios() {
+        use hares_types::telemetry_keys as tk;
+
+        let cfg = ideal_config("IH mode", 20.0, 24.0);
+        let environment = env(18.0, 60, 0);
+        let mut donor = IdealHvac::new(cfg.clone());
+        donor.init(&cfg, &environment).unwrap();
+        let state = donor
+            .capture_continuity_state()
+            .expect("the ideal unit captures continuity");
+
+        let mut reused = IdealHvac::new(cfg.clone());
+        reused.init(&cfg, &environment).unwrap();
+        reused
+            .apply_control(&ControlSignal::IdealCapacityModeOverride {
+                mode: hares_types::IdealCapacityMode::Off,
+            })
+            .expect("runtime mode override applies");
+        assert_eq!(
+            reused.ideal_capacity_mode,
+            hares_types::IdealCapacityMode::Off
+        );
+        reused.telemetry.set(tk::CAP_RATIO, 0.4);
+        reused.telemetry.set(tk::EIR_RATIO, 0.4);
+        reused.telemetry.set(tk::HVAC_HEATING_CAPACITY_W, 500.0);
+        reused.telemetry.set(tk::HVAC_COOLING_CAPACITY_W, 500.0);
+
+        reused
+            .apply_continuity_state(&state)
+            .expect("compatible ideal continuity applies");
+        assert_eq!(
+            reused.ideal_capacity_mode,
+            hares_types::IdealCapacityMode::On,
+            "Preserve must clear a runtime mode override back to the configured mode"
+        );
+        assert_eq!(reused.telemetry().get(tk::CAP_RATIO), Some(1.0));
+        assert_eq!(reused.telemetry().get(tk::EIR_RATIO), Some(1.0));
+        assert_eq!(
+            reused.telemetry().get(tk::HVAC_HEATING_CAPACITY_W),
+            Some(0.0)
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::HVAC_COOLING_CAPACITY_W),
+            Some(0.0)
         );
     }
 }

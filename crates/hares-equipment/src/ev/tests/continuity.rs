@@ -436,3 +436,195 @@ fn unlatched_donor_der_layer_is_dropped_when_the_replacement_configures_none() {
         "the replacement's unconfigured DER layer must not be resurrected from the donor"
     );
 }
+
+#[test]
+fn ev_preserve_keeps_replacement_configured_der_profile() {
+    let env = sample_env();
+    let cat1 = Der1547Settings {
+        category: Some(Der1547Category::CatI),
+        grid_code: None,
+        overrides: None,
+        volt_var: None,
+        volt_watt: None,
+        priority: None,
+    };
+    let (donor, _) = ev_with_config(ev_config_with_der(Some(cat2_settings())), &env);
+    let (mut replacement, _) = ev_with_config(ev_config_with_der(Some(cat1)), &env);
+    assert_eq!(
+        replacement
+            .resolved_der()
+            .expect("replacement DER")
+            .grid_code,
+        crate::GridCode::Ieee1547CatI,
+        "precondition: replacement configures Cat I"
+    );
+    let state = donor.capture_continuity_state().expect("captured");
+    if replacement.apply_continuity_state(&state).is_ok() {
+        assert_eq!(
+            replacement
+                .resolved_der()
+                .expect("replacement DER")
+                .grid_code,
+            crate::GridCode::Ieee1547CatI,
+            "replacement's configured Cat I EV DER profile must not be overwritten by donor Cat II"
+        );
+    }
+}
+
+#[test]
+fn ev_preserve_resets_transient_flow_when_evse_hardware_changes() {
+    let env = sample_env();
+    let mut donor_cfg = l2_config();
+    donor_cfg.initial_soc = Some(0.5);
+    donor_cfg.battery_temp_c = Some(20.0);
+    let (mut donor, _) = ev_with_config(donor_cfg, &env);
+    let donor_w = step_ev(&mut donor, &env, 1.0, 900);
+    assert!(
+        donor_w > 5000.0,
+        "precondition: donor L2 charging near rating, got {donor_w} W"
+    );
+
+    let (mut replacement, _) = ev_with_config(l1_config(), &env);
+    let state = donor.capture_continuity_state().expect("captured");
+    replacement
+        .apply_continuity_state(&state)
+        .expect("preserve applies");
+    assert_eq!(
+        replacement.telemetry().get(tk::ACTIVE_POWER_KW),
+        Some(0.0),
+        "an EVSE hardware change must reset donor transient flow to checkpoint-idle"
+    );
+}
+
+fn cat1_settings() -> Der1547Settings {
+    Der1547Settings {
+        category: Some(Der1547Category::CatI),
+        grid_code: None,
+        overrides: None,
+        volt_var: None,
+        volt_watt: None,
+        priority: None,
+    }
+}
+
+fn v2l_config() -> EvConfig {
+    EvConfig {
+        capacity_j: 60.0 * 3.6e6,
+        charging_level: Some("L2".to_string()),
+        max_charging_power_w: 7200.0,
+        charger_capacity_va: Some(7200.0),
+        initial_soc: Some(0.8),
+        battery_temp_c: Some(20.0),
+        heater_power_w: Some(0.0),
+        v2l_enabled: Some(true),
+        v2l_soc_reserve: Some(0.2),
+        v2l_max_discharge_w: Some(3000.0),
+        ..minimal_ev_config()
+    }
+}
+
+#[test]
+fn ev_preserve_reconciles_a_latched_der_trip_across_a_profile_change() {
+    let env = sample_env();
+    let donor = tripped_donor_ev(&env);
+    let state = donor.capture_continuity_state().expect("captured");
+    let (mut replacement, _) = ev_with_config(ev_config_with_der(Some(cat1_settings())), &env);
+    replacement
+        .apply_continuity_state(&state)
+        .expect("a tripped EV can adopt a different configured profile");
+    assert_eq!(
+        replacement
+            .resolved_der()
+            .expect("replacement DER")
+            .grid_code,
+        crate::GridCode::Ieee1547CatI,
+        "the replacement's configured profile wins"
+    );
+    assert_eq!(
+        replacement.telemetry().get(tk::DER1547_TRIPPED),
+        Some(1.0),
+        "the latched trip survives the profile change"
+    );
+}
+
+#[test]
+fn ev_volt_var_authority_change_across_profiles_refreshes_q_source() {
+    let env = sample_env();
+    let (mut donor, _) = ev_with_config(ev_config_with_der(Some(cat2_volt_var_settings())), &env);
+    step_ev(&mut donor, &env, 1.0, 60);
+    assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(4.0));
+    let state = donor.capture_continuity_state().expect("captured");
+    let (mut replacement, _) = ev_with_config(ev_config_with_der(Some(cat1_settings())), &env);
+    replacement
+        .apply_continuity_state(&state)
+        .expect("the profile change with a Volt-VAR authority drop applies");
+    assert_eq!(
+        replacement
+            .resolved_der()
+            .expect("replacement DER")
+            .grid_code,
+        crate::GridCode::Ieee1547CatI
+    );
+    assert_eq!(
+        replacement.telemetry().get(tk::Q_SOURCE),
+        Some(0.0),
+        "dropping Volt-VAR refreshes the published reactive source"
+    );
+}
+
+#[test]
+fn ev_preserve_clears_v2l_island_capability_when_hardware_changes() {
+    let env = sample_env();
+    let (mut donor, _) = ev_with_config(v2l_config(), &env);
+    donor
+        .apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: -2000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("V2L discharge setpoint");
+    step_ev(&mut donor, &env, 1.0, 60);
+    assert!(donor.v2l_active, "precondition: donor V2L is dispatching");
+    assert!(
+        donor.v2l_power_w > 1000.0,
+        "precondition: donor V2L delivered {}, expected >1000 W",
+        donor.v2l_power_w
+    );
+    assert!(donor.island_source_available());
+    let state = donor.capture_continuity_state().expect("captured");
+
+    let non_v2l = EvConfig {
+        v2l_enabled: Some(false),
+        ..v2l_config()
+    };
+    let (mut replacement, _) = ev_with_config(non_v2l, &env);
+    replacement
+        .apply_continuity_state(&state)
+        .expect("preserve onto a non-V2L replacement applies");
+    assert!(!replacement.v2l_active);
+    assert_eq!(replacement.v2l_power_w, 0.0);
+    assert_eq!(replacement.telemetry().get(tk::V2L_ACTIVE), Some(0.0));
+    assert_eq!(replacement.telemetry().get(tk::V2L_POWER_KW), Some(0.0));
+    assert!(
+        !replacement.island_source_available(),
+        "a non-V2L replacement must not claim the donor's islanding delivery"
+    );
+
+    let (mut changed_evse, _) = ev_with_config(l1_config(), &env);
+    changed_evse
+        .apply_continuity_state(&state)
+        .expect("preserve onto a changed EVSE applies");
+    assert!(!changed_evse.v2l_active);
+    assert_eq!(changed_evse.v2l_power_w, 0.0);
+    assert!(!changed_evse.island_source_available());
+
+    let (mut identical, _) = ev_with_config(v2l_config(), &env);
+    identical
+        .apply_continuity_state(&state)
+        .expect("identical-hardware preserve applies");
+    assert!(identical.v2l_active, "identical hardware keeps live V2L");
+    assert!(identical.v2l_power_w > 1000.0);
+    assert_eq!(identical.telemetry().get(tk::V2L_ACTIVE), Some(1.0));
+    assert!(identical.island_source_available());
+}

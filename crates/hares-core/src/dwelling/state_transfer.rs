@@ -11,9 +11,10 @@
 use std::collections::HashSet;
 
 use hares_equipment::{Equipment, StateTransferPolicy};
-use hares_types::HaresError;
+use hares_types::{HaresError, ThermostatAxes, ThermostatAxis};
 
 use crate::Actor;
+use crate::resolved::ResolvedEquipment;
 
 use super::Result;
 
@@ -49,6 +50,35 @@ pub(super) fn transfer_continuity_state(
             replacement.descriptor().name
         ))
     })
+}
+
+/// Copies the donor's resolved heating/cooling setpoint provenance onto
+/// `entry` on the axes `donor_axes` and `replacement_axes` both serve under
+/// [`StateTransferPolicy::Preserve`]. An axis either side does not serve
+/// keeps the replacement's own resolved provenance.
+pub(super) fn apply_preserved_hvac_provenance(
+    entry: &mut ResolvedEquipment,
+    previous: &ResolvedEquipment,
+    donor_axes: Option<ThermostatAxes>,
+    replacement_axes: Option<ThermostatAxes>,
+    policy: StateTransferPolicy,
+) {
+    if policy != StateTransferPolicy::Preserve {
+        return;
+    }
+    let (Some(donor_axes), Some(replacement_axes)) = (donor_axes, replacement_axes) else {
+        return;
+    };
+    if donor_axes.serves(ThermostatAxis::Heating)
+        && replacement_axes.serves(ThermostatAxis::Heating)
+    {
+        entry.heating_setpoint = previous.heating_setpoint.clone();
+    }
+    if donor_axes.serves(ThermostatAxis::Cooling)
+        && replacement_axes.serves(ThermostatAxis::Cooling)
+    {
+        entry.cooling_setpoint = previous.cooling_setpoint.clone();
+    }
 }
 
 /// The outgoing auto-registered built-in actors whose state a rebuilt actor

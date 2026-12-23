@@ -547,17 +547,22 @@ Every typed equipment config class can enter a roster from Python:
   storage water heater replacement carries the volume-weighted mean tank
   temperature and draw-schedule positions, a battery carries its stored energy
   and pack state (conserving joules across a capacity change with a fresh
-  degradation anchor, adopting the replacement's configured inverter rating,
-  reconciling its DER 1547 layer, and restarting transient output after a
-  hardware or DER configuration change), an EV carries its pack and DER state
-  while adopting the replacement charger hardware, and an HVAC unit carries
+  degradation anchor, adopting the replacement's configured connection limits,
+  inverter rating, and DER 1547 profile/rating, reconciling its DER 1547 run
+  state, and restarting transient output after a hardware or DER configuration
+  change), an EV carries its pack and DER state while adopting the replacement
+  charger hardware (resetting transient flow and V2L dispatch state when the
+  EVSE or pack hardware changes, and re-seeding the built-in driver's SOC
+  belief from the replacement's conserved SOC), and an HVAC unit carries
   its live thermostat setpoints and setpoint schedules on the axes both units
   serve (a single-axis replacement reconciles its unserved static partner
   setpoint to the required gap; a dual-axis replacement fails closed on a
   narrow merged pair) while resetting its equipment-local cycle, defrost,
-  startup, and lockout timers and preserving the replacement's configured
-  `min_on_time_s` and `min_off_time_s`. Thermal
-  and humidity solver state is never perturbed by the replacement. A cooking
+  startup, and lockout timers, sticky control/demand-response state, external
+  capacity-fraction cap, disabled-speed state, and stale operational telemetry,
+  and preserving the replacement's configured `min_on_time_s` and
+  `min_off_time_s`. Thermal and humidity solver state is never perturbed by
+  the replacement. A cooking
   range or clothes dryer carries its active cycle clock proportionally onto the
   replacement phase duration, preserving its stochastic random-stream position
   and event-schedule cursors. An unsupported, cross-domain, or cross-appliance

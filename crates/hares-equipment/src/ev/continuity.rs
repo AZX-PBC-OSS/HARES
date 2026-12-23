@@ -5,16 +5,20 @@
 //! The transfer fails closed on a chemistry change, on an infeasible SOC, or
 //! when the replacement would drop the grid-code layer holding a latched DER
 //! 1547 trip. The replacement's own EVSE hardware fields always come from its
-//! config; only the live vehicle state transfers.
+//! config, and a donor DER run state is reconciled onto the replacement's
+//! configured profile and rating. When the EVSE or pack hardware changes, the
+//! donor's transient flow and V2L dispatch state reset to checkpoint-idle.
 
-use hares_types::{BatteryChemistry, HaresError};
+use hares_types::{BatteryChemistry, ChargingLevel, HaresError, OperatingMode};
 
 use crate::battery::degradation::{DegradationState, RainflowCounter};
+use crate::der1547::DerRating;
 use crate::der1547_voltage::reactive_q_source_code;
 use crate::{Equipment, EquipmentContinuityState};
 
 use super::Ev;
 use super::checkpoint::EvCheckpoint;
+use super::config::EvConfig;
 
 /// The validated continuity state of an electric vehicle.
 #[derive(Clone, Debug, PartialEq)]
@@ -25,6 +29,16 @@ pub struct EvContinuityState {
     /// its stored energy.
     pub(super) nominal_capacity_j: f64,
     pub(super) checkpoint: EvCheckpoint,
+    /// Typed donor configuration used to prove that published output belongs
+    /// to the replacement's EVSE and pack hardware.
+    pub(super) hardware_config: Option<Box<EvConfig>>,
+    /// The donor's parsed charging level, compared alongside the normalized
+    /// hardware config so equivalent level spellings still match.
+    pub(super) charging_level: ChargingLevel,
+    /// The donor DER controller's live rating, which is not serialized in the
+    /// controller snapshot but is needed to reconcile its run state onto a
+    /// differently rated replacement.
+    pub(super) der_rating: Option<DerRating>,
 }
 
 /// Captures the vehicle's live checkpoint and the capacity/chemistry identity
@@ -35,17 +49,51 @@ pub(super) fn capture(ev: &Ev) -> EquipmentContinuityState {
         rated_capacity_j: ev.battery_capacity_j_rated,
         nominal_capacity_j: ev.degradation_adjusted_capacity_j(),
         checkpoint: ev.checkpoint(),
+        hardware_config: ev.hardware_config.clone().map(Box::new),
+        charging_level: ev.charging_level,
+        der_rating: ev.der1547.as_ref().map(|controller| controller.rating()),
     })
+}
+
+/// Whether the donor's published output can describe the replacement.
+/// Replacement identity and preserved initial/live control fields do not
+/// affect that judgement; the parsed charging level and the independently
+/// checked hardware ratings (`charger_capacity_va`, `der_1547`) participate
+/// separately. Every other typed field participates, so newly added hardware
+/// fields fail closed by default instead of silently joining an incomplete
+/// compatibility checklist.
+fn output_hardware_config_matches(donor: &EvConfig, replacement: &EvConfig) -> bool {
+    let mut donor = donor.clone();
+    let mut replacement = replacement.clone();
+    for config in [&mut donor, &mut replacement] {
+        config.equipment_id = None;
+        config.charging_level = None;
+        config.initial_soc = None;
+        config.battery_temp_c = None;
+        config.initial_connection_state = None;
+        config.charging_strategy = None;
+        config.plug_in_policy = None;
+        config.driver_mode = None;
+        config.ready_soc = None;
+        config.power_limit_w = None;
+        config.power_factor = None;
+        config.charger_capacity_va = None;
+        config.der_1547 = None;
+    }
+    donor == replacement
 }
 
 /// Applies captured EV continuity to an initialized replacement.
 ///
-/// The checkpoint's live vehicle state transfers verbatim when the pack
-/// capacity is unchanged. A changed pack capacity conserves stored energy and
-/// anchors fresh degradation. The replacement's own EVSE hardware fields
-/// (charging level, ratings, V2G/V2L configuration, and charger apparent
-/// rating) always come from the replacement config, and a latched DER 1547
-/// trip can never be removed.
+/// The checkpoint's live vehicle state transfers when the pack capacity is
+/// unchanged, with transient flow and V2L dispatch state reset to
+/// checkpoint-idle when the EVSE or pack hardware differs. A changed pack
+/// capacity conserves stored energy and anchors fresh degradation. The
+/// replacement's own EVSE hardware fields (charging level, ratings, V2G/V2L
+/// configuration, and charger apparent rating) always come from the
+/// replacement config, its DER run state is reconciled onto the replacement's
+/// configured profile and rating, and a latched DER 1547 trip can never be
+/// removed.
 pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Result<()> {
     let EquipmentContinuityState::Ev(state) = state else {
         return Err(crate::continuity::continuity_mismatch_error(
@@ -60,8 +108,15 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
             state.chemistry, ev.chemistry
         )));
     }
+    let capacity_unchanged = state.rated_capacity_j == ev.battery_capacity_j_rated;
+    let charger_unchanged = state.checkpoint.charger_capacity_va == ev.charger_capacity_va;
+    let der_layer_unchanged = match (&state.checkpoint.der1547, &ev.der1547) {
+        (Some(donor), Some(replacement)) => donor.settings.to_settings() == *replacement.settings(),
+        (None, None) => true,
+        _ => false,
+    };
     let mut checkpoint = state.checkpoint.clone();
-    if state.rated_capacity_j != ev.battery_capacity_j_rated {
+    if !capacity_unchanged {
         let stored_j = state.checkpoint.soc * state.nominal_capacity_j;
         let new_nominal_j = ev.battery_capacity_j_rated;
         let raw_soc = stored_j / new_nominal_j;
@@ -114,8 +169,10 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
         .der1547
         .as_ref()
         .is_some_and(|snapshot| snapshot.settings.to_settings().volt_var.is_some());
-    checkpoint.der1547 = match (checkpoint.der1547, ev.der1547.as_ref()) {
-        (Some(snapshot), Some(_)) => Some(snapshot),
+    checkpoint.der1547 = match (checkpoint.der1547.take(), ev.der1547.as_ref()) {
+        (Some(snapshot), Some(controller)) => {
+            Some(controller.reconcile_snapshot(snapshot, state.der_rating, owner)?)
+        }
         (Some(_), None) => None,
         (None, Some(controller)) => Some(controller.snapshot()),
         (None, None) => None,
@@ -133,6 +190,31 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
             checkpoint.power_factor,
             replacement_volt_var,
         );
+    }
+    let output_hardware_unchanged = capacity_unchanged
+        && charger_unchanged
+        && der_layer_unchanged
+        && state.charging_level == ev.charging_level
+        && match (
+            state.hardware_config.as_deref(),
+            ev.hardware_config.as_ref(),
+        ) {
+            (Some(donor), Some(replacement)) => output_hardware_config_matches(donor, replacement),
+            _ => false,
+        };
+    if !output_hardware_unchanged {
+        // The donor's transient output belongs to different EVSE or pack
+        // hardware, so keep only the checkpoint-idle flow and let the first
+        // replacement step derive its own under the replacement's config.
+        // `reactive_online` and the reconciled `q_source` stay coherent so
+        // apply_checkpoint's reactive-source validation holds.
+        checkpoint.active_power_w = 0.0;
+        checkpoint.reactive_power_var = 0.0;
+        checkpoint.heater_draw_w = 0.0;
+        checkpoint.v2l_active = false;
+        checkpoint.v2l_power_w = 0.0;
+        checkpoint.away_charge_actual_w = 0.0;
+        checkpoint.last_mode = OperatingMode::Off;
     }
     ev.apply_checkpoint(checkpoint)
 }

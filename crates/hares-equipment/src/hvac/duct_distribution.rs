@@ -926,7 +926,8 @@ impl HvacEquipment {
 
     /// Marks a ductless HVAC unit (Room AC, mini-split) as rejecting live
     /// duct-sealing updates while keeping its resolved unity distribution for
-    /// read-back and checkpoint round-tripping.
+    /// physics and checkpoint round-tripping; [`Self::duct_distribution`]
+    /// reports `None` on read-back.
     pub(crate) fn disable_duct_sealing(&mut self) {
         self.duct_sealing_supported = false;
     }
@@ -1078,6 +1079,14 @@ impl HvacEquipment {
         self.readback_for(&self.duct_config, &self.duct_distribution)
     }
 
+    /// The equipment-facing duct distribution read-back: `None` for a
+    /// ductless unit that does not support live duct sealing, keeping the
+    /// `duct_distribution().is_some() == supports_duct_sealing()` invariant.
+    #[must_use]
+    pub(crate) fn duct_distribution(&self) -> Option<ResolvedDuctDistribution> {
+        self.duct_sealing_supported.then(|| self.duct_readback())
+    }
+
     fn plan_duct_sealing_update(
         &self,
         update: DuctSealingUpdate,
@@ -1191,6 +1200,15 @@ impl HvacEquipment {
         &self,
         snapshot: DuctDistributionSnapshot,
     ) -> crate::Result<ValidatedDuctSnapshot> {
+        if snapshot.sealing_supported != self.duct_sealing_supported {
+            return Err(with_duct_context(
+                HaresError::Equipment(format!(
+                    "duct snapshot sealing support {} does not match the live equipment's {}",
+                    snapshot.sealing_supported, self.duct_sealing_supported
+                )),
+                &self.config.name,
+            ));
+        }
         snapshot
             .into_validated(&self.config.name, self.config.zone_id)
             .map_err(|err| with_duct_context(err, &self.config.name))
@@ -1659,22 +1677,21 @@ impl HvacEquipment {
 }
 
 /// Asserts the ductless contract shared by HVAC equipment that models no
-/// duct distribution: no live duct-sealing support, a preserved unity
-/// read-back, and fail-closed validation/application.
+/// duct distribution: no live duct-sealing support, a `None` read-back, and
+/// fail-closed validation/application.
 #[cfg(test)]
 pub(crate) fn assert_duct_sealing_unsupported(equipment: &mut dyn crate::Equipment, label: &str) {
     assert!(
         !equipment.supports_duct_sealing(),
         "{label}: a ductless unit must reject live duct sealing"
     );
-    let before = equipment
-        .duct_distribution()
-        .unwrap_or_else(|| panic!("{label}: a ductless unit keeps its unity read-back"));
-    assert_eq!(
-        before.effective_duct_dse.to_bits(),
-        1.0_f64.to_bits(),
-        "{label}: a ductless unit reads back unity distribution"
+    assert!(
+        equipment.duct_distribution().is_none(),
+        "{label}: a ductless unit has no duct distribution and must read back None"
     );
+    let before = equipment
+        .save_state()
+        .expect("a ductless unit checkpoints before a rejected update");
     let update = DuctSealingUpdate {
         supply_leakage_frac: Some(0.05),
         ..DuctSealingUpdate::default()
@@ -1697,10 +1714,18 @@ pub(crate) fn assert_duct_sealing_unsupported(equipment: &mut dyn crate::Equipme
             .contains("no duct distribution to update"),
         "{label}: application rejection names the missing duct distribution: {apply_err}"
     );
-    let after = equipment
-        .duct_distribution()
-        .expect("a rejected ductless update preserves the read-back");
-    assert_eq!(after, before, "{label}: a rejected update mutates nothing");
+    assert!(
+        equipment.duct_distribution().is_none(),
+        "{label}: a rejected ductless update preserves the None read-back"
+    );
+    assert_eq!(
+        equipment
+            .save_state()
+            .expect("a ductless unit checkpoints after a rejected update"),
+        before,
+        "{label}: a rejected update preserves the internal distribution used by physics and \
+         checkpointing"
+    );
 }
 
 /// Evaluate a prepared stage at an explicit part-load ratio with a model.
@@ -3628,5 +3653,87 @@ mod tests {
              combined activation (got {}, expected {})",
             two_step_rb.return_ua_w_k, combined_rb.return_ua_w_k
         );
+    }
+
+    #[test]
+    fn duct_snapshot_restore_cannot_override_live_sealing_capability() {
+        // Ductless unit (resolved unity distribution with duct sealing disabled)
+        // must never gain live duct-sealing support from a persisted snapshot.
+        let mut ductless = make_hvac();
+        ductless
+            .init_duct_distribution(&DuctConfig::default(), &distribution_inputs(10_000.0, 0.47))
+            .expect("ductless unity init");
+        ductless.disable_duct_sealing();
+        assert!(!ductless.supports_duct_sealing());
+        let ductless_before = ductless.duct_snapshot();
+
+        let mut forged_enable = ductless_before.clone();
+        forged_enable.sealing_supported = true;
+        let err = ductless
+            .validate_duct_snapshot(forged_enable)
+            .err()
+            .expect("a forged sealing-supported snapshot must fail closed");
+        assert!(
+            err.to_string().contains("sealing support"),
+            "rejection names the capability mismatch: {err}"
+        );
+        assert_eq!(
+            ductless.duct_snapshot(),
+            ductless_before,
+            "a rejected snapshot leaves the ductless unit untouched"
+        );
+
+        // Ducted unit must never lose live duct-sealing support from a persisted
+        // snapshot declaring sealing_supported=false.
+        let mut ducted = make_hvac();
+        ducted
+            .init_duct_distribution(&DuctConfig::default(), &distribution_inputs(10_000.0, 0.47))
+            .expect("ducted init");
+        assert!(ducted.supports_duct_sealing());
+        let ducted_before = ducted.duct_snapshot();
+
+        let mut forged_disable = ducted_before.clone();
+        forged_disable.sealing_supported = false;
+        let err = ducted
+            .validate_duct_snapshot(forged_disable)
+            .err()
+            .expect("a forged sealing-unsupported snapshot must fail closed");
+        assert!(
+            err.to_string().contains("sealing support"),
+            "rejection names the capability mismatch: {err}"
+        );
+        assert_eq!(
+            ducted.duct_snapshot(),
+            ducted_before,
+            "a rejected snapshot leaves the ducted unit untouched"
+        );
+    }
+
+    #[test]
+    fn duct_snapshot_restore_round_trips_a_matching_capability() {
+        let mut ductless = make_hvac();
+        ductless
+            .init_duct_distribution(&DuctConfig::default(), &distribution_inputs(10_000.0, 0.47))
+            .expect("ductless unity init");
+        ductless.disable_duct_sealing();
+        let ductless_snapshot = ductless.duct_snapshot();
+        let validated = ductless
+            .validate_duct_snapshot(ductless_snapshot.clone())
+            .expect("a matching ductless snapshot validates");
+        ductless.commit_duct_snapshot(validated);
+        assert_eq!(ductless.duct_snapshot(), ductless_snapshot);
+        assert!(!ductless.supports_duct_sealing());
+
+        let mut ducted = make_hvac();
+        ducted
+            .init_duct_distribution(&DuctConfig::default(), &distribution_inputs(10_000.0, 0.47))
+            .expect("ducted init");
+        let ducted_snapshot = ducted.duct_snapshot();
+        let validated = ducted
+            .validate_duct_snapshot(ducted_snapshot.clone())
+            .expect("a matching ducted snapshot validates");
+        ducted.commit_duct_snapshot(validated);
+        assert_eq!(ducted.duct_snapshot(), ducted_snapshot);
+        assert!(ducted.supports_duct_sealing());
     }
 }

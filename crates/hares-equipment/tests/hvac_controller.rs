@@ -20,7 +20,7 @@ use hares_equipment::{
 };
 use hares_types::{
     ControlCapabilities, ControlSignal, DRLevel, EnvironmentState, HaresError, OperatingMode,
-    PortSlots,
+    PortSlots, telemetry_keys as tk,
 };
 
 #[derive(Clone, Copy)]
@@ -723,6 +723,203 @@ fn thermostat_hvac_classes_capture_and_apply_hvac_continuity_immediately() {
                 && err.to_string().contains("does not support"),
             "{}: cross-domain rejection names the domain: {err}",
             spec.class
+        );
+    }
+}
+
+#[test]
+fn preserved_hvac_reused_candidate_resets_sticky_mode_override() {
+    let registry = EquipmentRegistry::new();
+    let mut failures = Vec::new();
+    for (class, cooling_unit) in [
+        ("Electric Furnace", false),
+        ("Electric Baseboard", false),
+        ("Electric Boiler", false),
+        ("Air Conditioner", true),
+        ("ASHP Heater", false),
+    ] {
+        let env = hvac_env(if cooling_unit { 29.0 } else { 15.0 }, cooling_unit);
+        let cfg = hvac_config(class, HvacControllerMetadata::default());
+
+        let mut donor = init_unit(&registry, class, &cfg, &env);
+        donor.update_control(&env);
+        step_unit(donor.as_mut(), &env, 60);
+        let state = donor
+            .capture_continuity_state()
+            .unwrap_or_else(|| panic!("{class}: donor must capture continuity"));
+
+        let mut fresh = init_unit(&registry, class, &cfg, &env);
+        fresh
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: fresh preserve failed: {err}"));
+        fresh.update_control(&env);
+        let mut fresh_ports = PortSlots::from_declarations(fresh.ports());
+        fresh
+            .step(&env, Duration::from_secs(60), &mut fresh_ports)
+            .unwrap_or_else(|err| panic!("{class}: fresh step failed: {err}"));
+        let fresh_gain = fresh_ports.thermal[0].sensible_gain_w.abs();
+        assert!(
+            fresh_gain > 100.0,
+            "{class}: precondition: fresh Preserve replacement must deliver thermal output, got {fresh_gain} W"
+        );
+
+        let mut reused = init_unit(&registry, class, &cfg, &env);
+        reused
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            })
+            .unwrap_or_else(|err| panic!("{class}: mode override failed: {err}"));
+        reused.update_control(&env);
+        let mut prior_ports = PortSlots::from_declarations(reused.ports());
+        reused
+            .step(&env, Duration::from_secs(60), &mut prior_ports)
+            .unwrap_or_else(|err| panic!("{class}: prior step failed: {err}"));
+        assert_eq!(
+            prior_ports.thermal[0].sensible_gain_w, 0.0,
+            "{class}: precondition: sticky ModeOverride::Off holds prior run off"
+        );
+
+        reused
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: reused preserve failed: {err}"));
+        reused.update_control(&env);
+        let mut reused_ports = PortSlots::from_declarations(reused.ports());
+        reused
+            .step(&env, Duration::from_secs(60), &mut reused_ports)
+            .unwrap_or_else(|err| panic!("{class}: reused step failed: {err}"));
+        let reused_gain = reused_ports.thermal[0].sensible_gain_w.abs();
+        if reused_gain <= 100.0 {
+            failures.push(format!("{class}: delivered {reused_gain} W"));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "preserved replacements must clear sticky ModeOverride::Off from prior run: {}",
+        failures.join("; ")
+    );
+}
+
+#[test]
+fn preserved_hvac_reused_candidate_resets_controls_dr_and_telemetry() {
+    let registry = EquipmentRegistry::new();
+    for (class, cooling_unit) in [("Air Conditioner", true), ("ASHP Heater", false)] {
+        let env = hvac_env(if cooling_unit { 29.0 } else { 15.0 }, cooling_unit);
+        let cfg = hvac_config(class, HvacControllerMetadata::default());
+
+        let mut donor = init_unit(&registry, class, &cfg, &env);
+        donor.update_control(&env);
+        step_unit(donor.as_mut(), &env, 60);
+        assert!(
+            donor.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0) > 0.0,
+            "{class}: precondition: donor step publishes a live draw"
+        );
+        let state = donor
+            .capture_continuity_state()
+            .unwrap_or_else(|| panic!("{class}: donor must capture continuity"));
+
+        let mut fresh = init_unit(&registry, class, &cfg, &env);
+        fresh
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: fresh preserve failed: {err}"));
+        fresh.update_control(&env);
+        let mut fresh_ports = PortSlots::from_declarations(fresh.ports());
+        fresh
+            .step(&env, Duration::from_secs(60), &mut fresh_ports)
+            .unwrap_or_else(|err| panic!("{class}: fresh step failed: {err}"));
+        let fresh_gain = fresh_ports.thermal[0].sensible_gain_w.abs();
+        assert!(
+            fresh_gain > 100.0,
+            "{class}: precondition: fresh Preserve replacement delivers output, got {fresh_gain} W"
+        );
+
+        let mut reused = init_unit(&registry, class, &cfg, &env);
+        for (label, signal) in [
+            (
+                "ModeOverride::Off",
+                ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                },
+            ),
+            (
+                "DutyCycle",
+                ControlSignal::DutyCycle {
+                    on_fraction: 0.2,
+                    period_s: Some(600.0),
+                    component: None,
+                },
+            ),
+            (
+                "PowerLimit",
+                ControlSignal::PowerLimit {
+                    max_power_w: 10.0,
+                    ramp_rate_w_per_s: None,
+                },
+            ),
+            (
+                "MaxCapacityFraction",
+                ControlSignal::MaxCapacityFraction { fraction: 0.1 },
+            ),
+            (
+                "DemandResponse",
+                ControlSignal::DemandResponse {
+                    level: DRLevel::Critical,
+                    duration_s: None,
+                },
+            ),
+        ] {
+            reused
+                .apply_control(&signal)
+                .unwrap_or_else(|err| panic!("{class}: prior-run {label} failed: {err}"));
+        }
+        reused.update_control(&env);
+        step_unit(reused.as_mut(), &env, 60);
+
+        reused
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: reused preserve failed: {err}"));
+        assert_eq!(
+            reused.telemetry().get(tk::ELECTRIC_KW),
+            Some(0.0),
+            "{class}: stale electric draw must clear on reuse"
+        );
+        if cooling_unit {
+            assert_eq!(
+                reused.telemetry().get(tk::SENSIBLE_COOLING_W),
+                Some(0.0),
+                "{class}: stale sensible cooling must clear on reuse"
+            );
+            assert_eq!(
+                reused.telemetry().get(tk::SHR),
+                None,
+                "{class}: a never-cooled reused candidate must not retain SHR"
+            );
+        } else {
+            assert_eq!(
+                reused.telemetry().get(tk::THERMAL_OUTPUT_W),
+                Some(0.0),
+                "{class}: stale thermal output must clear on reuse"
+            );
+        }
+        assert_eq!(
+            reused.telemetry().get(tk::COP),
+            Some(0.0),
+            "{class}: stale COP must clear on reuse"
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::MAX_CAPACITY_FRACTION),
+            Some(1.0),
+            "{class}: capacity-fraction cap must reset to its fresh baseline"
+        );
+
+        reused.update_control(&env);
+        let mut reused_ports = PortSlots::from_declarations(reused.ports());
+        reused
+            .step(&env, Duration::from_secs(60), &mut reused_ports)
+            .unwrap_or_else(|err| panic!("{class}: reused step failed: {err}"));
+        let reused_gain = reused_ports.thermal[0].sensible_gain_w.abs();
+        assert!(
+            reused_gain > fresh_gain * 0.5,
+            "{class}: reused candidate delivered {reused_gain} W after reset vs fresh {fresh_gain} W"
         );
     }
 }

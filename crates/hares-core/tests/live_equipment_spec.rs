@@ -5048,6 +5048,14 @@ fn dwelling_with_derived_cooling_setpoint(target: &str) -> Dwelling {
 fn hvac_preserve_through_trait_entrance_retains_schedule_column() {
     let target = "Trait Preserved Schedule Cooler";
     let mut dwelling = dwelling_with_derived_cooling_setpoint(target);
+    let donor_provenance = dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == target)
+        .expect("donor resolved entry")
+        .cooling_setpoint
+        .clone();
     let config = specless_hvac_config("Air Conditioner", target, &[]);
     let mut replacement = hares_equipment::EquipmentRegistry::new()
         .create("Air Conditioner", config.clone())
@@ -5057,6 +5065,17 @@ fn hvac_preserve_through_trait_entrance_retains_schedule_column() {
     dwelling
         .replace_equipment_with_options(target, replacement, StateTransferPolicy::Preserve)
         .expect("the trait entrance preserves the donor schedule");
+
+    let preserved_entry = dwelling
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == target)
+        .expect("preserved resolved entry");
+    assert_eq!(
+        preserved_entry.cooling_setpoint, donor_provenance,
+        "trait-entrance Preserve must carry the donor's cooling setpoint provenance"
+    );
 
     dwelling
         .step()
@@ -6519,5 +6538,125 @@ fn preserve_renamed_ev_and_battery_replacements_retain_built_in_actor_state() {
     assert_eq!(
         bms_actor_after, &bms_actor_before,
         "a renamed Preserve Battery replacement must take over the evicted BMS actor's state"
+    );
+}
+
+#[test]
+fn ev_driver_preserve_capacity_change_uses_conserved_soc() {
+    let ev_spec = |name: &str, capacity_j: f64, initial_soc: f64| {
+        let mut spec = common::live_matrix_spec("EV", name);
+        for (key, value) in [
+            ("capacity_j", json!(capacity_j)),
+            ("initial_soc", json!(initial_soc)),
+            ("battery_temp_c", json!(20.0)),
+            ("heater_power_w", json!(0.0)),
+            (
+                "charging_strategy",
+                json!(r#"{"LowSoc":{"threshold":0.5,"target_soc":0.9}}"#),
+            ),
+        ] {
+            spec.typed_overrides.insert(key.into(), value);
+        }
+        spec
+    };
+
+    let config = base_config_with(&base_fixture(), Duration::hours(2), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let donor_capacity = 30.0 * 3.6e6;
+    dwelling
+        .add_equipment_spec(ev_spec("EV1", donor_capacity, 0.7))
+        .expect("donor EV joins");
+    dwelling.step().expect("donor EV steps");
+
+    dwelling
+        .replace_equipment_spec_with_options(
+            "EV1",
+            ev_spec("EV1", 2.0 * donor_capacity, 0.9),
+            StateTransferPolicy::Preserve,
+        )
+        .expect("preserve capacity-changing replacement");
+
+    let soc_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "EV1")
+        .expect("replacement EV present")
+        .telemetry()
+        .get(tk::SOC)
+        .expect("replacement SOC");
+    assert!(
+        (soc_after - 0.35).abs() < 1e-6,
+        "precondition: stored energy conserved to ~0.35, got {soc_after}"
+    );
+
+    dwelling.step().expect("post-replacement step");
+    let power_kw = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "EV1")
+        .expect("replacement EV present")
+        .telemetry()
+        .get(tk::ACTIVE_POWER_KW);
+    let snap = dwelling.telemetry().expect("telemetry");
+    let actor = snap
+        .actor_telemetry
+        .get("EvDriver:EV1")
+        .expect("EV driver telemetry");
+    assert_eq!(
+        actor.get("soc_gate_charging_allowed"),
+        Some(&1.0),
+        "conserved SOC 0.35 is below the 0.5 LowSoc gate and must allow charging"
+    );
+    assert!(
+        power_kw.unwrap_or(0.0) > 0.0,
+        "the replacement EV at conserved SOC 0.35 must charge; got {power_kw:?} kW"
+    );
+}
+
+#[test]
+fn ev_driver_renamed_preserve_capacity_change_uses_conserved_soc() {
+    let ev_spec = |name: &str, capacity_j: f64, initial_soc: f64| {
+        let mut spec = common::live_matrix_spec("EV", name);
+        for (key, value) in [
+            ("capacity_j", json!(capacity_j)),
+            ("initial_soc", json!(initial_soc)),
+            ("battery_temp_c", json!(20.0)),
+            ("heater_power_w", json!(0.0)),
+            (
+                "charging_strategy",
+                json!(r#"{"LowSoc":{"threshold":0.5,"target_soc":0.9}}"#),
+            ),
+        ] {
+            spec.typed_overrides.insert(key.into(), value);
+        }
+        spec
+    };
+
+    let config = base_config_with(&base_fixture(), Duration::hours(2), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let donor_capacity = 30.0 * 3.6e6;
+    dwelling
+        .add_equipment_spec(ev_spec("EV1", donor_capacity, 0.7))
+        .expect("donor EV joins");
+    dwelling.step().expect("donor EV steps");
+
+    dwelling
+        .replace_equipment_spec_with_options(
+            "EV1",
+            ev_spec("EV2", 2.0 * donor_capacity, 0.9),
+            StateTransferPolicy::Preserve,
+        )
+        .expect("renamed preserve capacity-changing replacement");
+
+    dwelling.step().expect("post-replacement step");
+    let snap = dwelling.telemetry().expect("telemetry");
+    let actor = snap
+        .actor_telemetry
+        .get("EvDriver:EV2")
+        .expect("renamed EV driver telemetry");
+    assert_eq!(
+        actor.get("soc_gate_charging_allowed"),
+        Some(&1.0),
+        "a renamed capacity-changing Preserve swap must re-seed the driver from conserved SOC"
     );
 }

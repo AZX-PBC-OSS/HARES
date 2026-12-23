@@ -681,13 +681,15 @@ impl HvacEquipment {
         self.control_forced_off = false;
     }
 
-    /// Resets every elapsed equipment-local timer and transient step marker on
-    /// a replacement that received preserved thermostat continuity.
+    /// Resets every elapsed equipment-local timer, shared control baseline
+    /// (capacity fraction, speed disables, ideal-capacity override), and
+    /// transient step marker on a replacement that received preserved
+    /// thermostat continuity.
     ///
     /// Configured values (the startup Cd, speed-staging bounds, and thermostat
     /// `min_on_time_s` / `min_off_time_s`) stay on the replacement; only
-    /// elapsed counters and previous-step state reset to the freshly
-    /// initialized baseline.
+    /// elapsed counters, shared control state, and previous-step state reset
+    /// to the freshly initialized baseline.
     pub(crate) fn reset_continuity_timers(&mut self) {
         self.runtime.duty_cycle = 0.0;
         self.runtime.plf_state = 1.0;
@@ -702,6 +704,9 @@ impl HvacEquipment {
         self.runtime.non_hvac_input_w = 0.0;
         self.runtime.heating_capacity_fractions.clear();
         self.runtime.cooling_capacity_fractions.clear();
+        self.control.max_capacity_fraction = 1.0;
+        self.set_disabled_speeds(&[]);
+        self.force_ideal_capacity = false;
         self.control_forced_off = false;
         self.clear_control_preparation();
         self.clear_duct_step_context();

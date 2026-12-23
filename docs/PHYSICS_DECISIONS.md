@@ -1571,7 +1571,8 @@ unmodified schedule, as in an OpenStudio-HPXML export.
 
 The setpoint-driven end uses gate at the equipment through the step's
 flags, beside `bus_energized`: space heating and cooling duty forced to
-0 with the thermostat setpoints unchanged (`resources/hvac.rb:42-71`,
+0 with the thermostat setpoints unchanged (including the Portable Heater,
+which answers the `space_heating` row) (`resources/hvac.rb:42-71`,
 `schedules.rb:1438-1441, 1455`); the water heater's control setpoint
 held at 2 C for the step, freeze protection and not off, so standby
 losses continue (`schedules.rb:673-676, 1452-1454`,
@@ -6283,15 +6284,17 @@ Each domain keeps its own first-law or physical contract:
   water heater keeps its host-zone evaporator cooling coupling.
 - A battery replacement at the same capacity and chemistry preserves the
   donor checkpoint's SOC, degradation, rainflow, and cell temperature
-  (bit-stably when the hardware and DER configuration also match). The
-  replacement's configured inverter rating always wins and its DER 1547 layer
-  is reconciled like an EV's: a layer both units configure carries the donor's
-  live run state, a donor without a layer keeps the replacement's configured
-  controller, an untripped donor layer is dropped when the replacement
-  configures none, and removing a latched trip fails closed. A hardware or DER
-  configuration change keeps checkpoint-idle transient output until the next
-  step rather than publishing donor flows under the wrong configuration. A
-  capacity change initializes
+  (bit-stably when the hardware and DER configuration also match). The donor
+  SOC must be finite and within the replacement's `[min_soc, max_soc]` window;
+  an out-of-window or non-finite SOC fails closed. The replacement's configured
+  import/export connection limits, inverter rating, and DER 1547 profile and
+  rating always win; a layer both units configure carries the donor's live run
+  state reconciled onto the replacement profile and rating, a donor without a
+  layer keeps the replacement's configured controller, an untripped donor
+  layer is dropped when the replacement configures none, and removing a
+  latched trip fails closed. A hardware or DER configuration change keeps
+  checkpoint-idle transient output until the next step rather than publishing
+  donor flows under the wrong configuration. A capacity change initializes
   a fresh degradation anchor and sets
   `E_old = soc_old * E_nom_old`,
   `E_added = s_init * max(E_nom_new - E_nom_old, 0)`, where `s_init` is the
@@ -6299,11 +6302,16 @@ Each domain keeps its own first-law or physical contract:
   `s_raw = (E_old + E_added) / E_nom_new`; a non-finite or out-of-bounds
   `s_raw` fails closed instead of silently creating or destroying energy.
 - An EVSE upgrade carries the `EvCheckpoint` and the built-in
-  `EvDriverActor` state while taking charger hardware from the replacement
-  config. A chemistry change, infeasible SOC bounds, or removal of a latched
-  DER 1547 trip fails closed. A fresh EV added mid-run seeds its driver's
-  estimated SOC from the joining equipment, anchors the civil day with no
-  same-day phantom trip, and reconciles the observed home connection state.
+  `EvDriverActor` state while taking charger and EVSE hardware from the
+  replacement config. The replacement's configured DER 1547 profile and rating
+  win (the donor run state is reconciled onto them), and a chemistry change,
+  infeasible SOC bounds, or removal of a latched DER 1547 trip fails closed. A
+  change in EVSE or pack hardware resets transient flow and V2L dispatch state
+  to checkpoint-idle so the replacement never claims the donor's delivery. A
+  fresh EV added mid-run seeds its driver's estimated SOC from the joining
+  equipment, anchors the civil day with no same-day phantom trip, and
+  reconciles the observed home connection state; a live replacement takeover
+  re-seeds the driver's SOC belief from the replacement's conserved SOC.
 - A cooking range or clothes dryer carries its active cycle phase and
   remaining or elapsed clock proportionally onto the replacement phase
   duration: exact seconds when durations match, the donor phase fraction
@@ -6314,10 +6322,12 @@ Each domain keeps its own first-law or physical contract:
   the axes both donor and replacement serve; an axis the donor does not serve
   keeps the replacement's configured state. The thermal and humidity solver
   vectors stay untouched and the replacement resets its elapsed
-  anti-short-cycle, defrost, startup, speed-staging, and lockout timers and
-  starts in `Deadband`. The replacement keeps its own configured
-  `min_on_time_s`, `min_off_time_s`, and thermostat band; an incompatible
-  runtime band, or a gap below the replacement's minimum that a single-axis
+  anti-short-cycle, defrost, startup, speed-staging, and lockout timers, its
+  sticky control/demand-response state, external capacity-fraction cap,
+  disabled-speed state, and stale operational telemetry, and starts in
+  `Deadband`. The replacement keeps its own configured `min_on_time_s`,
+  `min_off_time_s`, and thermostat band; an incompatible runtime band, or a
+  gap below the replacement's minimum that a single-axis
   replacement cannot close by reconciling its unserved static partner axis,
   fails closed. A dual-axis replacement fails closed on a narrow merged pair.
 
@@ -6374,6 +6384,12 @@ with the cooler wrappers forwarding the air-conditioner version, and restore
 rebuilds the extended ports in the zero-allocation commit path. A restored
 dynamic unit starts without a prepared duct context until the next prepare.
 
+Ductless units report `None` from the equipment `duct_distribution` read-back
+while retaining their internal unity distribution for physics and
+checkpointing. A restored duct snapshot must declare the same live
+`sealing_supported` capability the unit derives; a mismatch fails closed
+before mutation.
+
 Pinning tests: `crates/hares-types/src/duct_sealing.rs`,
 `crates/hares-equipment/src/hvac/duct_distribution.rs`,
 `crates/hares-core/src/dwelling/duct_sealing.rs`,
@@ -6400,7 +6416,8 @@ deadband values at initialization. It delivers unity Joule heating
 (`Q_sensible == P_elec`, latent zero) split by `radiant_fraction` into
 convective and radiant gains.
 
-Control precedence is deterministic: dead bus to `0 W`, sticky
+Control precedence is deterministic: dead bus or a space-heating unavailable
+period (`Power Outage` / `No Space Heating`) to `0 W`, sticky
 `ModeOverride::Off`, one-shot `PowerSetpoint` capped by rated power and the
 current limit, sticky `ModeOverride(Heating | On)`, optional local thermostat
 hysteresis on `local_setpoint_c` and `deadband_c`, then the `initial_on`
