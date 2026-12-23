@@ -872,8 +872,10 @@ def test_portable_heater_is_pure_resistive_v_squared():
         heater = next(
             eq for eq in dwelling.equipment() if eq.name == "Portable Heater"
         )
+        electric_w = heater.core_output.electric_w
+        assert electric_w is not None
         return (
-            heater.core_output.electric_w,
+            electric_w,
             heater.telemetry()["total_sensible_gain_w"],
         )
 

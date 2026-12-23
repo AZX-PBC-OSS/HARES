@@ -22474,6 +22474,75 @@ latent_gain_fraction = 0.08
         );
     }
 
+    /// A fresh always-plug-in driver must not teleport an away-connected EV
+    /// into a home session on its first production step.
+    #[test]
+    fn state_transfer_mid_run_away_ev_stays_off_site_under_always_plug_in() {
+        let mut dwelling = dwelling_at_900s();
+        net_power_w(&mut dwelling, 40);
+        let env = dwelling.latest_env.clone();
+        let config: hares_equipment::EvConfig = serde_json::from_value(serde_json::json!({
+            "capacity_j": 216000000.0,
+            "charging_level": "L2",
+            "max_charging_power_w": 7200.0,
+            "initial_soc": 0.41,
+            "initial_connection_state": "AwayPluggedIn",
+            "battery_temp_c": 20.0,
+            "heater_power_w": 0.0,
+        }))
+        .expect("EvConfig");
+        let config = EquipmentConfig::from_typed("AwayEV".to_string(), "EV".to_string(), config)
+            .expect("typed EV config");
+        let mut ev = EquipmentRegistry::new()
+            .create("EV", config.clone())
+            .expect("create EV");
+        ev.init(&config, &env).expect("init EV");
+        dwelling.add_equipment(ev).expect("add the away EV");
+
+        dwelling
+            .step()
+            .expect("the away EV's first step must not issue an invalid home transition");
+        let equipment = dwelling
+            .equipment
+            .iter()
+            .find(|equipment| equipment.descriptor().name == "AwayEV")
+            .expect("the away EV stays live");
+        assert_eq!(
+            equipment.telemetry().get(tk::CONNECTION_STATE),
+            Some(1.0),
+            "the vehicle remains in its observed away-connected state"
+        );
+        assert_eq!(
+            equipment.core_output().flows.electric_w,
+            Some(hares_types::ElectricPower::Bidirectional(0.0)),
+            "no fictitious residential charging load appears"
+        );
+
+        dwelling
+            .apply_control_validated(
+                "AwayEV",
+                ControlSignal::EvPlugIn {
+                    state: hares_types::EvConnectionState::Disconnected,
+                },
+                None,
+            )
+            .expect("the caller ends the away session");
+        dwelling.step().expect("the away session disconnects");
+        dwelling
+            .step()
+            .expect("a disconnected vehicle can reconnect to the home charger");
+        let equipment = dwelling
+            .equipment
+            .iter()
+            .find(|equipment| equipment.descriptor().name == "AwayEV")
+            .expect("the returning EV stays live");
+        assert_eq!(
+            equipment.telemetry().get(tk::CONNECTION_STATE),
+            Some(0.0),
+            "the always-plug-in driver reconnects only after the away session ends"
+        );
+    }
+
     /// An actor bound to `Target` that sends a power setpoint while
     /// declaring no capabilities, from `decide` or from `adjust_for_pv`,
     /// to `Target` or, when `to_other` is set, to another equipment.

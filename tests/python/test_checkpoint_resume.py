@@ -804,3 +804,65 @@ class TestDuctSealingCheckpointResume:
 
         for _ in range(3):
             assert restored.step() == source.step()
+
+
+    def test_preserved_hvac_swap_then_seal_all_resumes_bitwise(self):
+        from conftest import make_dwelling
+
+        import hares
+
+        def furnace_telemetry(dw):
+            return next(eq for eq in dw.equipment() if eq.name == "Gas Furnace").telemetry()
+
+        def build_swapped():
+            dw = make_dwelling(duration_s=6 * 3600, time_res_s=900, metrics=False, verbosity=-1)
+            dw.apply_control(
+                "Gas Furnace",
+                hares.ControlSignal.thermal_setpoint(heat_c=21.5, cool_c=25.0, deadband_c=0.5),
+            )
+            dw.step()
+            dw.replace_equipment(
+                "Gas Furnace",
+                hares.ElectricFurnace(
+                    "Gas Furnace",
+                    capacity_w=50_000.0,
+                    eir=1.0,
+                    zone_id=1,
+                    heating_setpoint_c=19.0,
+                    cooling_setpoint_c=35.0,
+                ),
+                transfer_state=True,
+            )
+            preserved = furnace_telemetry(dw)
+            assert preserved["heating_setpoint_c"] == pytest.approx(21.5, abs=1e-9)
+            assert preserved["runtime_heating_setpoint_c"] == pytest.approx(
+                21.5, abs=1e-9
+            )
+            return dw
+
+        source = build_swapped()
+        ducted = [
+            name
+            for name in source.equipment_names()
+            if source.duct_distribution(name) is not None
+        ]
+        assert "Air Conditioner" in ducted
+        changed = source.seal_all_ducts(dse=0.8)
+        assert changed >= 1
+        readbacks = {name: source.duct_distribution(name) for name in ducted}
+        air_conditioner = readbacks["Air Conditioner"]
+        assert air_conditioner is not None
+        assert air_conditioner["effective_duct_dse"] == pytest.approx(0.8)
+        for _ in range(2):
+            source.step()
+        state = bytes(source.save_state())
+
+        restored = build_swapped()
+        restored.load_state(state)
+        for name, distribution in readbacks.items():
+            assert restored.duct_distribution(name) == distribution, name
+        assert furnace_telemetry(restored)["runtime_heating_setpoint_c"] == pytest.approx(
+            21.5, abs=1e-9
+        )
+        for _ in range(3):
+            assert restored.step() == source.step()

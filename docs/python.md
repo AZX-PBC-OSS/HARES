@@ -2213,6 +2213,23 @@ Maturin builds against the Python in the active virtualenv. Verify with
   exponential-backward-Euler operator", "The ideal-capacity solve nets the
   current step's environmental and non-HVAC port input vectors", and
   `docs/alignment/DIVERGENCES.md` D-067.
+
+- 2026-12-22: First-law equipment state continuity, live duct sealing, and
+  `PortableHeater`. No numeric output, frame, metric, resolved parameter, or
+  health value moved. All twelve golden manifests were re-captured cleanly on
+  the final source revision (`git_dirty: false`) with bitwise-identical
+  payloads because the defaults tree gained the `[portable_heater]` ZIP row
+  and therefore a new provenance digest: `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst` (under `-F dst`),
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`. `CHECKPOINT_VERSION` stays `40`,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `9`, and
+  `HARESFS\0 ENVELOPE_VERSION` stays `3`; the furnace,
+  air-conditioner, and heater per-equipment checkpoints advance to `6`, `9`,
+  and `10`, and `PortableHeater` starts at version `1`.
 - 2026-12-21: Live equipment spec roster and additive resolved-parameter
   read-back. Gas, electric-resistance, and heat-pump storage water heaters now
   publish the configured `ua_w_per_k` and, when set, `jacket_r_value_m2_k_w`

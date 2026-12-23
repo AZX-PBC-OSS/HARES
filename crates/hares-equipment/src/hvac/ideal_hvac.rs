@@ -1587,6 +1587,11 @@ impl Equipment for IdealHvac {
         self.force_ideal_capacity = false;
         let _ = self.control_error.take();
         self.thermostat_fsm.clear_control_preparation();
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.current_target_c),
+        );
         super::continuity::publish_continuity_telemetry(&mut self.telemetry, &self.thermostat_fsm);
         if self.telemetry.contains_key(tk::CURRENT_TARGET_C) {
             self.telemetry

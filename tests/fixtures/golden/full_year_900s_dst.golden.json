@@ -4,8 +4,8 @@
     "dst"
   ],
   "defaults_dir": "python/hares/defaults",
-  "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "9b65f6b42785d4408c5914ef86d59366bf3c4c6a",
+  "defaults_digest": "de5a52bc3e625e65dc5d05c455e6c0bbf1a16c718e9d7722762899eda77547ae",
+  "git_head": "620811ae7742dbf40209a44215394b5d6f352216",
   "git_dirty": false,
   "metrics": [
     {

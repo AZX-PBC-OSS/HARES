@@ -1158,6 +1158,14 @@ impl EvDriverActor {
         self.reconcile_home_connection_phase(observed, env);
     }
 
+    /// Whether the equipment currently reports an off-site charging session.
+    fn observed_away(&self, env: &EnvironmentState) -> bool {
+        env.equipment_telemetry
+            .get(self.target_name())
+            .and_then(|telemetry| telemetry.get(tk::CONNECTION_STATE))
+            .is_some_and(|state| state == 1.0)
+    }
+
     /// Applies an observed connection-state code to the home phase.
     fn reconcile_home_connection_phase(&mut self, observed: Option<f64>, env: &EnvironmentState) {
         if !matches!(
@@ -1168,7 +1176,10 @@ impl EvDriverActor {
         }
         let observed_phase = match observed {
             Some(0.0) => DriverPhase::HomePluggedIn,
-            Some(2.0) => DriverPhase::HomeUnplugged,
+            // An away session has no home connection either. Do not invent an
+            // Away plan for a fresh driver, or a home session for an EV whose
+            // equipment says it is elsewhere.
+            Some(1.0 | 2.0) => DriverPhase::HomeUnplugged,
             _ => return,
         };
         if self.phase != observed_phase {
@@ -1833,6 +1844,13 @@ impl Actor for EvDriverActor {
         // plan regardless of `todays_event`; only the home arm consults it.
         match self.phase {
             DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged => {
+                // A freshly joined away EV has no trip plan that can bring it
+                // home. Hold all home-phase charging, departure, and
+                // cancellation recovery until the equipment reports a return.
+                if self.observed_away(env) {
+                    self.populate_telemetry(env, before_out, out);
+                    return;
+                }
                 let Some(event) = self.todays_event else {
                     // A non-driving day still charges: route through the same
                     // `evaluate_charging` the driving-day path uses, so the
@@ -10250,6 +10268,68 @@ mod tests {
         assert!(
             matches!(actor.phase, DriverPhase::HomeUnplugged),
             "the observed disconnected state holds until the next scheduled plug-in"
+        );
+    }
+
+    #[test]
+    fn initialize_from_equipment_does_not_invent_a_home_session_for_an_away_ev() {
+        let mut env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.41, "AwayPluggedIn");
+        env.equipment_telemetry
+            .insert("EV1".to_string(), equipment.telemetry().clone());
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+
+        actor.initialize_from_equipment(&equipment, &env);
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "an EV joining away from home must not start in a fictitious home-connected phase"
+        );
+        assert!(actor.todays_event.is_none());
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. }
+                    | ControlSignal::EvAwayCharge { .. }
+                    | ControlSignal::EvPlugIn { .. }
+                    | ControlSignal::PowerSetpoint { .. }
+                    | ControlSignal::SOCTarget { .. }
+            )),
+            "the away EV must not receive a fabricated home charge or trip, got {out:?}"
+        );
+
+        let mut next_day = env_at_day_minute_temp(2, 8 * 60, 10.0);
+        next_day
+            .equipment_telemetry
+            .insert("EV1".to_string(), equipment.telemetry().clone());
+        out.clear();
+        actor.decide(&next_day, &mut out);
+        let mut next_minute = env_at_day_minute_temp(2, 8 * 60 + 1, 10.0);
+        next_minute
+            .equipment_telemetry
+            .insert("EV1".to_string(), equipment.telemetry().clone());
+        out.clear();
+        actor.decide(&next_minute, &mut out);
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. }
+                    | ControlSignal::EvAwayCharge { .. }
+                    | ControlSignal::EvPlugIn { .. }
+                    | ControlSignal::PowerSetpoint { .. }
+                    | ControlSignal::SOCTarget { .. }
+            )),
+            "an EV still away the next day must not depart or charge from home, got {out:?}"
+        );
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "the driver waits for an observed return instead of inventing a trip"
         );
     }
 

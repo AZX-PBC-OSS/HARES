@@ -651,6 +651,8 @@ fn thermostat_hvac_classes_capture_and_apply_hvac_continuity_immediately() {
         });
 
         let mut replacement = init_unit(&registry, spec.class, &cfg, &env);
+        replacement.update_control(&env);
+        step_unit(replacement.as_mut(), &env, 900);
         replacement
             .apply_continuity_state(&state)
             .unwrap_or_else(|err| {
@@ -660,11 +662,43 @@ fn thermostat_hvac_classes_capture_and_apply_hvac_continuity_immediately() {
                 )
             });
         assert_eq!(
+            replacement.core_output().state.operating_mode,
+            Some(OperatingMode::Off),
+            "{}: a previously running replacement publishes the reset immediate mode",
+            spec.class
+        );
+        hares_types::validate_core_contract(
+            replacement.descriptor(),
+            replacement.core_output(),
+            &mut Vec::new(),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{}: reset immediate core output violates its contract: {err}",
+                spec.class
+            )
+        });
+        assert_eq!(
             replacement.thermostat_setpoint_state(),
             Some(donor_setpoints),
             "{}: setpoints and event band transfer",
             spec.class
         );
+        let mut fresh_replacement = init_unit(&registry, spec.class, &cfg, &env);
+        fresh_replacement
+            .apply_continuity_state(&state)
+            .expect("continuity also applies to a freshly initialized replacement");
+        hares_types::validate_core_contract(
+            fresh_replacement.descriptor(),
+            fresh_replacement.core_output(),
+            &mut Vec::new(),
+        )
+        .unwrap_or_else(|err| {
+            panic!(
+                "{}: fresh replacement's reset core output violates its contract: {err}",
+                spec.class
+            )
+        });
         for (key, value) in replacement.telemetry().iter() {
             assert!(
                 value.is_finite(),

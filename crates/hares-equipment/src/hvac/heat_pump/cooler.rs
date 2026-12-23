@@ -1155,6 +1155,11 @@ impl Equipment for GshpCooler {
     ) -> crate::Result<()> {
         self.inner.apply_continuity_state(state)?;
         self.last_nominal_draw_w = None;
+        super::super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.inner.core.hvac.effective_setpoints().cooling_c),
+        );
         Ok(())
     }
 }
@@ -1773,6 +1778,11 @@ impl Equipment for WshpCooler {
     ) -> crate::Result<()> {
         self.inner.apply_continuity_state(state)?;
         self.last_nominal_draw_w = None;
+        super::super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.inner.core.hvac.effective_setpoints().cooling_c),
+        );
         Ok(())
     }
 }

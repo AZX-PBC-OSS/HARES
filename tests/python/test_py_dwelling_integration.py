@@ -2425,3 +2425,278 @@ class TestNaturalVentilationModes:
         result = dw.simulate()
         table = result.reports[0].table()
         assert observe_col not in table.columns
+
+
+class TestAssembledLiveRetrofits:
+    """Combined mid-run state-preserving retrofits beside central HVAC, open
+    operable windows, a mid-run EV and portable heater, and evolving metrics."""
+
+    @staticmethod
+    def _active_range(name: str, fuel_type):
+        from hares import CookingRange
+
+        return CookingRange(
+            name,
+            fuel_type=fuel_type,
+            active_power_w=1_500.0,
+            active_duration_s=12.0 * 3600.0,
+            cooldown_duration_s=900.0,
+            sensible_gain_fraction=0.0,
+            latent_gain_fraction=0.0,
+        )
+
+    @staticmethod
+    def _active_dryer(name: str, fuel_type):
+        from hares import ClothesDryer
+
+        return ClothesDryer(
+            name,
+            fuel_type=fuel_type,
+            active_power_w=2_500.0,
+            active_duration_s=12.0 * 3600.0,
+            sensible_gain_fraction=0.0,
+            latent_gain_fraction=0.0,
+        )
+
+    @staticmethod
+    def _activate(dw, name: str):
+        from hares import ControlSignal, OperatingMode
+
+        dw.apply_control(name, ControlSignal.mode_override(OperatingMode.On))
+        dw.step()
+        dw.apply_control(name, ControlSignal.mode_override_release())
+        dw.step()
+
+    def test_preserved_retrofits_portable_heater_windows_and_evolving_metrics(self):
+        from conftest import reports_for
+
+        import hares
+        from hares import (
+            EV,
+            Battery,
+            ChargingLevel,
+            EvDriverMode,
+            FuelType,
+            HeatPumpWH,
+            PortableHeater,
+            SimulationConfig,
+        )
+
+        cfg = SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=12 * 3600,
+            time_res=900,
+            master_seed=0,
+            metrics=True,
+            reports=reports_for(8),
+            warmup=None,
+        )
+        dw = make_dwelling(
+            sim_config=cfg,
+            natural_ventilation=NaturalVentilationConfig(
+                mode="forced_open", open_fraction=1.0, close_on_hvac=False
+            ),
+        )
+
+        range_name = "Cooking Range"
+        dryer_name = "Clothes Dryer"
+        dw.replace_equipment(
+            range_name, self._active_range(range_name, FuelType.Gas)
+        )
+        self._activate(dw, range_name)
+        dw.replace_equipment(
+            dryer_name, self._active_dryer(dryer_name, FuelType.Gas)
+        )
+        self._activate(dw, dryer_name)
+
+        water_heater = next(
+            eq.name for eq in dw.equipment() if eq.descriptor.end_use == hares.EndUse.WATER_HEATING
+        )
+        battery_capacity_j = 10.0 * 3.6e6
+        ev_capacity_j = 60.0 * 3.6e6
+        dw.add_battery(
+            Battery(
+                "Assembled Battery",
+                capacity_j=battery_capacity_j,
+                initial_soc=0.6,
+                bms_mode="Manual",
+                standby_power_w=0.0,
+                self_discharge_pct_per_day=0.0,
+            )
+        )
+        dw.add_ev(
+            EV(
+                "Assembled EV",
+                capacity_j=ev_capacity_j,
+                max_charging_power_w=1_800.0,
+                charging_level=ChargingLevel.L1,
+                charger_capacity_va=1_800.0,
+                initial_soc=0.35,
+                battery_temp_c=20.0,
+                heater_power_w=0.0,
+                driver_mode=EvDriverMode.Manual,
+            )
+        )
+        for _ in range(2):
+            dw.step()
+
+        water_heater_donor = _equipment_telemetry(dw, water_heater)["tank_avg_temp_c"]
+        battery_donor = _equipment_telemetry(dw, "Assembled Battery")
+        ev_donor = _equipment_telemetry(dw, "Assembled EV")
+        range_state = _equipment_telemetry(dw, range_name)["state"]
+        dryer_phase = _equipment_telemetry(dw, dryer_name)["cycle_phase"]
+        assert range_state == 1.0
+        assert dryer_phase > 0.0
+        battery_energy_donor = battery_donor["soc"] * battery_capacity_j
+
+        dw.replace_equipment(
+            water_heater,
+            HeatPumpWH(
+                water_heater,
+                autosize=True,
+                cop=2.5,
+                setpoint_c=45.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+            transfer_state=True,
+        )
+        assert _equipment_telemetry(dw, water_heater)["tank_avg_temp_c"] == pytest.approx(
+            water_heater_donor, abs=1e-12
+        )
+
+        expanded_capacity_j = 15.0 * 3.6e6
+        dw.replace_equipment(
+            "Assembled Battery",
+            Battery(
+                "Assembled Battery",
+                capacity_j=expanded_capacity_j,
+                initial_soc=0.4,
+                bms_mode="Manual",
+            ),
+            transfer_state=True,
+        )
+        expected_soc = (
+            battery_energy_donor + 0.4 * (expanded_capacity_j - battery_capacity_j)
+        ) / expanded_capacity_j
+        battery_after = _equipment_telemetry(dw, "Assembled Battery")
+        assert battery_after["soc"] == pytest.approx(expected_soc, rel=1e-12, abs=1e-12)
+        assert battery_after["capacity_fade_pct"] == 0.0
+
+        dw.replace_equipment(
+            "Assembled EV",
+            EV(
+                "Assembled EV",
+                capacity_j=ev_capacity_j,
+                max_charging_power_w=7_200.0,
+                charging_level=ChargingLevel.L2,
+                charger_capacity_va=7_200.0,
+                initial_soc=0.9,
+                battery_temp_c=5.0,
+                heater_power_w=0.0,
+                driver_mode=EvDriverMode.Manual,
+            ),
+            transfer_state=True,
+        )
+        ev_after = _equipment_telemetry(dw, "Assembled EV")
+        assert ev_after["soc"] == ev_donor["soc"]
+        assert ev_after["battery_temp_c"] == ev_donor["battery_temp_c"]
+
+        dw.replace_equipment(
+            range_name,
+            self._active_range(range_name, FuelType.Electric),
+            transfer_state=True,
+        )
+        assert _equipment_telemetry(dw, range_name)["state"] == range_state
+        dw.replace_equipment(
+            dryer_name,
+            self._active_dryer(dryer_name, FuelType.Electric),
+            transfer_state=True,
+        )
+        assert _equipment_telemetry(dw, dryer_name)["cycle_phase"] == dryer_phase
+
+        dw.add_ev(
+            EV(
+                "Joining EV",
+                capacity_j=ev_capacity_j,
+                initial_soc=0.5,
+                charging_level=ChargingLevel.L2,
+                max_charging_power_w=7_200.0,
+                charger_capacity_va=7_200.0,
+                battery_temp_c=20.0,
+                heater_power_w=0.0,
+            )
+        )
+        dw.add_equipment(
+            PortableHeater(
+                "Assembled Portable",
+                rated_power_w=1_500.0,
+                radiant_fraction=0.25,
+                initial_on=True,
+                zone_id=1,
+            )
+        )
+        furnace = next(
+            eq.name
+            for eq in dw.equipment()
+            if eq.descriptor.end_use == hares.EndUse.HVAC_HEATING
+            and eq.descriptor.equipment_type == "Gas Furnace"
+        )
+        dw.apply_control(
+            furnace, hares.ControlSignal.thermal_setpoint(heat_c=22.0, cool_c=30.0)
+        )
+
+        saw_hvac_heat = False
+        for _ in range(3):
+            step = dw.step()
+            saw_hvac_heat = saw_hvac_heat or step["hvac_heating_w"] > 0.0
+            heater = next(
+                eq for eq in dw.equipment() if eq.name == "Assembled Portable"
+            )
+            assert heater.core_output.electric_w == pytest.approx(1_500.0)
+            assert heater.core_output.operating_mode == "Heating"
+        assert saw_hvac_heat, "central HVAC runs beside the portable heater"
+        assert "Joining EV" in dw.equipment_names()
+
+        result = dw.simulate()
+        table = result.reports[0].table()
+        assert "Portable Heater Electric Power (kW)" not in table.columns, (
+            "the report schema stays frozen at step zero while the roster evolves"
+        )
+        nv_gain = table["Natural Ventilation Heat Gain - Indoor (W)"].to_list()
+        plug_loads = table["Plug Loads End Use Electric Power (kW)"].to_list()
+        hvac_electric = table["HVAC Heating End Use Electric Power (kW)"].to_list()
+        hvac_delivered = table["HVAC Heating Delivered (W)"].to_list()
+        # Six production steps ran before the portable heater joined: two for
+        # each active appliance setup and two for the joining battery and EV.
+        joined_after_step = 6
+        active_rows = [
+            i
+            for i, value in enumerate(plug_loads)
+            if i >= joined_after_step and value >= 1.5 - 1e-9
+        ]
+        assert active_rows, "the portable heater's 1.5 kW load reaches plug loads"
+        assert any(abs(nv_gain[i]) > 0.0 for i in active_rows), (
+            "operable windows stay open while the portable heater runs"
+        )
+        assert any(value > 0.0 for value in hvac_delivered)
+
+        metrics = result.metrics
+        assert metrics is not None, "metrics=True records the run metrics"
+        per_end_use = metrics.total_energy_kwh.per_end_use
+        for end_use in ("battery", "ev", "plug_loads", "hvac_heating"):
+            assert end_use in per_end_use, f"evolved metrics carry {end_use}: {per_end_use}"
+        per_end_use_sum = sum(per_end_use.values())
+        net = metrics.total_energy_kwh.net_energy_kwh
+        assert per_end_use_sum == pytest.approx(net, rel=1e-9, abs=1e-9)
+        portable_kwh_floor = len(active_rows) * 1.5 * (900.0 / 3600.0)
+        assert per_end_use["plug_loads"] >= portable_kwh_floor - 1e-9
+
+        hvac_electric_kwh = sum(hvac_electric) * (900.0 / 3600.0)
+        hvac_delivered_kwh = sum(hvac_delivered) * (900.0 / 3600.0) / 1_000.0
+        if hvac_electric_kwh > 0.0:
+            assert metrics.efficiency.hvac_heating_cop == pytest.approx(
+                hvac_delivered_kwh / hvac_electric_kwh, rel=1e-9, abs=1e-12
+            )
+        else:
+            assert metrics.efficiency.hvac_heating_cop is None

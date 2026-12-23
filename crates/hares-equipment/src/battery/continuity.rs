@@ -86,8 +86,6 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
             battery.mode.as_code(),
         );
         battery.core_output.clone_from(&state.core_output);
-        battery.capacity_j = battery.capacity_j_nominal
-            * battery.capacity_derate_model.evaluate(battery.cell_temp_c);
         return Ok(());
     }
     apply_changed_capacity(battery, state)
@@ -241,7 +239,7 @@ mod tests {
         donor.degradation.capacity_fade = 0.5;
         donor.capacity_j_nominal = donor.capacity_j_rated * 0.5;
         donor.soc = 0.5;
-        donor.cell_temp_c = 31.25;
+        donor.cell_temp_c = 5.0;
 
         let mut replacement = battery(capacity_config(15.0, 0.5), &env);
         assert_eq!(replacement.configured_initial_soc, Some(0.5));
@@ -276,7 +274,7 @@ mod tests {
         );
         assert_eq!(
             replacement.cell_temp_c.to_bits(),
-            31.25_f64.to_bits(),
+            5.0_f64.to_bits(),
             "unset replacement cell temperature keeps the donor pack temperature"
         );
         assert_eq!(
@@ -285,7 +283,17 @@ mod tests {
                 .get(tk::CELL_TEMP_C)
                 .expect("cell temp telemetry")
                 .to_bits(),
-            31.25_f64.to_bits()
+            5.0_f64.to_bits()
+        );
+        let reported_capacity = replacement
+            .resolved_parameters()
+            .into_iter()
+            .find(|parameter| parameter.name == "energy_capacity_j")
+            .expect("battery reports its temperature-derated capacity");
+        assert_eq!(
+            reported_capacity.value.to_bits(),
+            (new_nominal * replacement.capacity_derate_model.evaluate(5.0)).to_bits(),
+            "the immediate read-back uses the preserved cell temperature"
         );
         assert_eq!(
             replacement

@@ -17,7 +17,8 @@
 //! must satisfy the thermostat plausibility band.
 
 use hares_types::{
-    EquipmentDescriptor, OperatingMode, ScheduleSource, Telemetry, telemetry_keys as tk,
+    CoreCapabilities, CoreOutput, CorePerformance, CoreState, ElectricPower, EquipmentDescriptor,
+    FuelPower, OperatingMode, ScheduleSource, Telemetry, telemetry_keys as tk,
 };
 
 use crate::hvac::thermostat::{
@@ -127,6 +128,50 @@ pub(super) fn apply_thermostat(
     candidate.apply_preserved_continuity(state)?;
     *fsm = candidate;
     Ok(())
+}
+
+/// Publishes the reset immediate core output without changing each flow's
+/// declared shape: every present channel reports zero in its existing sign
+/// convention, the mode is Off, and the transferred active setpoint remains
+/// available to readers that require it. This also clears stale output when a
+/// detached, previously running candidate is reused for a Preserve swap.
+pub(super) fn publish_continuity_core_output(
+    descriptor: &EquipmentDescriptor,
+    output: &mut CoreOutput,
+    setpoint_c: Option<f64>,
+) {
+    let capabilities = descriptor.core_capabilities;
+    let mut flows = output.flows.none_delivered();
+    if capabilities.contains(CoreCapabilities::ELECTRIC) && flows.electric_w.is_none() {
+        flows.electric_w = Some(ElectricPower::Consumption(0.0));
+    }
+    if capabilities.contains(CoreCapabilities::REACTIVE) && flows.reactive_power_var.is_none() {
+        flows.reactive_power_var = Some(0.0);
+    }
+    if capabilities.contains(CoreCapabilities::FUEL) && flows.fuel_w.is_none() {
+        flows.fuel_w = Some(FuelPower {
+            fuel_type: descriptor.fuel,
+            consumption_w: 0.0,
+        });
+    }
+    if capabilities.contains(CoreCapabilities::THERMAL) && flows.thermal_output_w.is_none() {
+        flows.thermal_output_w = Some(0.0);
+    }
+    output.flows = flows;
+    output.state = CoreState {
+        operating_mode: capabilities
+            .contains(CoreCapabilities::HAS_MODE)
+            .then_some(OperatingMode::Off),
+        soc: None,
+        speed_index: capabilities
+            .contains(CoreCapabilities::HAS_SPEED)
+            .then_some(0),
+        setpoint_c: capabilities
+            .contains(CoreCapabilities::HAS_SETPOINT)
+            .then_some(setpoint_c)
+            .flatten(),
+    };
+    output.performance = CorePerformance::default();
 }
 
 /// Publishes the transferred thermostat state and reset elapsed timers into

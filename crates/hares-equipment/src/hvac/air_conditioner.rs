@@ -1445,6 +1445,11 @@ impl CoolingCore {
         self.step_cooling_call = false;
         self.ctrl_load_fraction = 1.0;
         self.clear_ideal_stage_cache();
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().cooling_c),
+        );
         super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
             &self.hvac.thermostat_fsm,

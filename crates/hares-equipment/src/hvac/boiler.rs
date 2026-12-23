@@ -865,6 +865,11 @@ impl Equipment for ElectricBoiler {
         self.run_time_s = 0.0;
         self.use_ideal = false;
         self.last_nominal_draw_w = None;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
         super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
             &self.hvac.thermostat_fsm,
@@ -1735,6 +1740,11 @@ impl Equipment for GasBoiler {
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
         super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
             &self.hvac.thermostat_fsm,

@@ -22,6 +22,11 @@
 
 use hares_core::{Dwelling, DwellingCheckpoint, WarmupOutcome};
 use hares_equipment::ev::catalog::EvArchetypeId;
+use hares_equipment::{
+    DuctConfig, ElectricFurnaceConfig, Equipment, EquipmentConfig, EquipmentRegistry,
+    HvacSetpointConfig, StateTransferPolicy,
+};
+use hares_types::{DuctDistributionMode, DuctSealingUpdate, telemetry_keys as tk};
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
 
@@ -508,5 +513,160 @@ fn warmup_day_count_neutrality_holds_with_the_ev_drivers_noisy_sources() {
         "production telemetry must be bit-identical whatever the warm-up \
          day count was: a difference is stochastic state the warm-up \
          carried into production"
+    );
+}
+
+/// A controlled electrical furnace with zero served fraction, so its power
+/// never couples to the warm-up's thermal initial condition while its
+/// Preserve state and live duct distribution remain observable.
+fn continuity_furnace_config(setpoint_c: f64, dse: f64) -> (EquipmentConfig, String) {
+    let name = "Continuity Furnace".to_string();
+    let config = EquipmentConfig::from_typed(
+        name.clone(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
+            zone_id: Some(1),
+            capacity_w: 50_000.0,
+            eir: 1.0,
+            fraction_load_served: Some(0.0),
+            fan_power_w: Some(0.0),
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(setpoint_c),
+                cooling_setpoint_c: Some(35.0),
+                ..Default::default()
+            },
+            ducts: DuctConfig {
+                dse_heat: Some(dse),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the continuity furnace config builds");
+    (config, name)
+}
+
+fn add_continuity_furnace(dwelling: &mut Dwelling, config: &EquipmentConfig) {
+    let mut furnace = EquipmentRegistry::new()
+        .create("Electric Furnace", config.clone())
+        .expect("the continuity furnace creates");
+    furnace
+        .init(config, dwelling.latest_env())
+        .expect("the continuity furnace initializes");
+    dwelling
+        .add_equipment(furnace)
+        .expect("the continuity furnace joins");
+}
+
+fn continuity_equipment<'a>(dwelling: &'a Dwelling, name: &str) -> &'a dyn Equipment {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .map(Box::as_ref)
+        .unwrap_or_else(|| panic!("equipment '{name}' is live"))
+}
+
+/// A caller-driven warm-up runs on a dwelling whose furnace was replaced
+/// under Preserve with a different configured setpoint and whose ducts were
+/// then sealed live. Warm-up leaves the preserved setpoint and sealed duct
+/// state intact, production telemetry stays bit-identical across warm-up day
+/// counts, and the stochastic event-load stream is neither reset nor leaked
+/// into by the continuity or sealing operations.
+#[test]
+fn caller_driven_warmup_preserves_sealed_continuity_state_and_stochastic_neutrality() {
+    let run = |min_days: u32| {
+        let toml = neutrality_toml(min_days, min_days).replace(
+            &format!("warmup = {{ min_days = {min_days}, max_days = {min_days} }}"),
+            "warmup = \"disabled\"",
+        );
+        let tmp = write_toml(&toml);
+        let mut dwelling = Dwelling::from_toml_config(tmp.path()).expect("the dwelling builds");
+
+        let (donor_config, name) = continuity_furnace_config(21.0, 0.6);
+        add_continuity_furnace(&mut dwelling, &donor_config);
+
+        let (replacement_config, _) = continuity_furnace_config(19.0, 0.6);
+        let mut replacement = EquipmentRegistry::new()
+            .create("Electric Furnace", replacement_config.clone())
+            .expect("the replacement furnace creates");
+        replacement
+            .init(&replacement_config, dwelling.latest_env())
+            .expect("the replacement furnace initializes");
+        dwelling
+            .replace_equipment_with_options(&name, replacement, StateTransferPolicy::Preserve)
+            .expect("the Preserve furnace swap succeeds");
+        let preserved = continuity_equipment(&dwelling, &name)
+            .telemetry()
+            .get(tk::HEATING_SETPOINT_C)
+            .expect("the replacement publishes its effective heating setpoint");
+        assert_eq!(preserved.to_bits(), 21.0_f64.to_bits());
+        let sealed = dwelling
+            .update_duct_sealing(
+                &name,
+                DuctSealingUpdate {
+                    dse: Some(0.85),
+                    ..DuctSealingUpdate::default()
+                },
+            )
+            .expect("the pre-warm-up duct sealing update applies");
+        assert_eq!(sealed, 0.85);
+
+        let returned_days = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                min_days,
+                max_days: min_days,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect("the caller-driven warm-up runs");
+        assert_eq!(
+            returned_days, min_days,
+            "the forced warm-up day count must be exact for this comparison"
+        );
+        let furnace = continuity_equipment(&dwelling, &name);
+        assert_eq!(
+            furnace
+                .telemetry()
+                .get(tk::HEATING_SETPOINT_C)
+                .expect("the preserved setpoint survives warm-up")
+                .to_bits(),
+            21.0_f64.to_bits(),
+            "warm-up must not lose the preserved thermostat state"
+        );
+        let readback = dwelling
+            .duct_distribution(&name)
+            .expect("duct read-back succeeds")
+            .expect("the furnace exposes a duct distribution");
+        assert_eq!(readback.mode, DuctDistributionMode::Static);
+        assert_eq!(readback.effective_duct_dse.to_bits(), 0.85_f64.to_bits());
+
+        let steps = (86_400 / 900) * 2;
+        let bits: Vec<Vec<u64>> = (0..steps).map(|_| step_bits(&mut dwelling)).collect();
+        let stochastic = dwelling
+            .equipment()
+            .iter()
+            .find_map(|eq| eq.rng_stream_state())
+            .expect("the synthetic event load carries a stochastic stream");
+        (
+            bits,
+            (stochastic.seed, stochastic.stream, stochastic.word_pos),
+        )
+    };
+
+    let (bits_two, stream_two) = run(2);
+    let (bits_four, stream_four) = run(4);
+    assert_eq!(
+        bits_two, bits_four,
+        "production telemetry must be bit-identical whatever the warm-up day count was"
+    );
+    assert_eq!(
+        stream_two, stream_four,
+        "the stochastic stream position must be independent of warm-up day count"
+    );
+    assert!(
+        stream_two.2 > 0,
+        "the production run must have advanced the stochastic stream"
     );
 }

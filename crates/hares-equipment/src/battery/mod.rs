@@ -3537,9 +3537,13 @@ impl Battery {
         self.power_attribution = None;
         self.site_export_allowances = EquipmentSiteExportAllowances::default();
 
-        // Recompute capacity_kwh_nominal from rated capacity and restored SOH.
+        // Recompute capacity_kwh_nominal from rated capacity and restored SOH,
+        // then apply the restored cell temperature to the live derated capacity
+        // so immediate resolved-parameter read-back is self-consistent.
         let soh = 1.0 - self.degradation.capacity_fade_fraction();
         self.capacity_j_nominal = self.capacity_j_rated * soh;
+        self.capacity_j =
+            self.capacity_j_nominal * self.capacity_derate_model.evaluate(self.cell_temp_c);
 
         // The checkpoint does not carry the step's power — the Battery's
         // power is control-state-dependent (self-consumption follows the

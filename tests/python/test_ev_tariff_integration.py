@@ -8,7 +8,7 @@ import polars as pl
 import pytest
 from conftest import as_float, make_dwelling
 
-from hares import ReportSpec, SimulationConfig
+from hares import Dwelling, ReportSpec, SimulationConfig
 
 
 def _frame_report(verbosity: int) -> list[ReportSpec]:
@@ -1025,7 +1025,7 @@ class TestEvContinuityAndMidRunInitialization:
     def test_replace_ev_l1_to_l2_takes_over_driver_only_with_transfer_state(self):
         from hares import EV, EvDriverMode
 
-        def built() -> object:
+        def built() -> Dwelling:
             dw = make_dwelling(
                 duration_s=2 * 86400, time_res_s=900, seed=42, verbosity=0, metrics=False
             )

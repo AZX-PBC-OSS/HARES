@@ -6258,3 +6258,154 @@ ceilings, and Case 900FF peak sits 0.2 C below its B8 floor. The annual
 including Case 650 (5134.54/5108.80/5120.86 kWh) and Case 950
 (756.98/749.72/750.77 kWh), and the night-ventilation schedule carries the
 standard's 1800-0700 fan window with the density-corrected 0.4731 m3/s rate.
+
+---
+
+## Replacement state continuity is opt-in and fails closed at domain boundaries
+
+`StateTransferPolicy::Fresh` is the default replacement contract and leaves
+the replacement's freshly initialized state untouched. Under
+`StateTransferPolicy::Preserve` (Rust) or `replace_equipment(...,
+transfer_state=True)` (Python), the donor's typed continuity state is
+captured, validated, and applied to the initialized replacement before any
+roster, schedule, actor, identity, or warning state commits, so a rejected
+transfer leaves the dwelling bitwise unchanged.
+
+Each domain keeps its own first-law or physical contract:
+
+- A storage water heater carries the volume-weighted mean tank temperature and
+  draw, mains, and appliance schedule-source positions. The mean must be
+  finite and within `[0, 100)` C; every replacement node is initialized
+  verbatim to that mean, eliminating the cold-start recovery spike. When the
+  carried temperature exceeds the replacement's high limit, a structured
+  warning names the unit and the replacement's own high-limit cutout holds
+  heating off without clamping stored thermal energy. A garage-sited heat pump
+  water heater keeps its host-zone evaporator cooling coupling.
+- A battery replacement at the same capacity and chemistry loads the donor
+  `BatteryCheckpoint` bit-stably, preserving SOC, degradation, rainflow,
+  cell temperature, and DER 1547 state. A capacity change initializes a fresh
+  degradation anchor and sets `E_old = soc_old * E_nom_old`,
+  `E_added = s_init * max(E_nom_new - E_nom_old, 0)`, where `s_init` is the
+  replacement config's initial SOC (0.5 when omitted), and
+  `s_raw = (E_old + E_added) / E_nom_new`; a non-finite or out-of-bounds
+  `s_raw` fails closed instead of silently creating or destroying energy.
+- An EVSE upgrade carries the `EvCheckpoint` and the built-in
+  `EvDriverActor` state while taking charger hardware from the replacement
+  config. A chemistry change, infeasible SOC bounds, or removal of a latched
+  DER 1547 trip fails closed. A fresh EV added mid-run seeds its driver's
+  estimated SOC from the joining equipment, anchors the civil day with no
+  same-day phantom trip, and reconciles the observed home connection state.
+- A cooking range or clothes dryer carries its active cycle phase and
+  remaining or elapsed clock proportionally onto the replacement phase
+  duration: exact seconds when durations match, the donor phase fraction
+  otherwise. Its random-stream identity and position and both schedule-source
+  cursors transfer, and a cross-family appliance swap fails closed.
+- An HVAC replacement carries the donor's static, scheduled, and runtime
+  setpoints and setpoint schedule sources, while the thermal and humidity
+  solver vectors stay untouched and the replacement resets its elapsed
+  anti-short-cycle, defrost, startup, speed-staging, and lockout timers and
+  starts in `Deadband`. The replacement keeps its own configured
+  `min_on_time_s`, `min_off_time_s`, and thermostat band; an incompatible
+  runtime band or setpoint gap below the replacement's minimum fails closed.
+
+Built-in battery-management and EV-driver actors are rebuilt from the
+replacement equipment on either policy; only under `Preserve` do they take over
+the evicted actor state. Global `CHECKPOINT_VERSION` (`40`),
+`THERMAL_SNAPSHOT_SCHEMA_VERSION` (`9`),
+and the HARESFS envelope version stay unchanged.
+
+Pinning tests: `crates/hares-equipment/tests/water_heater_tests.rs`,
+`crates/hares-equipment/src/battery/continuity.rs`,
+`crates/hares-equipment/src/ev/tests/continuity.rs`,
+`crates/hares-equipment/src/hvac/continuity.rs`,
+`crates/hares-equipment/src/event_load/continuity.rs`,
+`crates/hares-core/src/dwelling/state_transfer.rs`, and the assembled
+Dwelling tests in `crates/hares-core/tests/live_equipment_spec.rs`,
+`crates/hares-core/tests/der_1547_end_to_end.rs`,
+`crates/hares-core/tests/warmup_stochastic_neutrality.rs`,
+`tests/python/test_py_equipment_mutation.py`, and
+`tests/python/test_py_dwelling_integration.py`.
+
+## Live duct sealing mutates the resolved duct distribution with monotonic ports
+
+A `DuctSealingUpdate` carries optional supply and return leakage fractions,
+supply and return nominal R-values, and a direct-DSE override. An empty update,
+a non-finite value, leakage outside `[0.0, 1.0)`, an R-value at or below zero,
+or a DSE outside `(0.0, 1.0]` fails closed before any unit mutates.
+`Dwelling::update_duct_sealing` returns the unit's `effective_duct_dse()`
+verbatim: the static split's served fraction for direct-DSE and static ASHRAE
+152 units, `1.0` for a live dynamic-duct unit, and the legacy effective DSE
+for a legacy unit. The `ResolvedDuctDistribution` and
+`DuctDistributionDict` read-back exposes the mode, effective
+DSE, split fractions, leakage, R-values, conductances, and the dynamic
+ASHRAE 152 fallback served fraction, which stays `None` when unrepresentable
+and is never masked to `1.0`.
+
+Live updates run through the shared two-phase prepare, backup, apply, and
+rollback path: every target is validated and resolved read-only first, no-op
+targets are filtered, and `Dwelling::seal_all_ducts` applies the update to
+every ducted unit atomically and reports how many changed. On a dynamic-duct
+unit an R-value update recomputes the duct conductance from the updated
+insulation while retaining the implied film-resistance delta; an unchanged
+R-value preserves the exact prior UA, a zero prior UA stays zero, and an
+undetermined finite positive conductance fails closed. Updated leakage or
+geometry can activate the live coupled model or a duct-loss share, extending
+the dwelling's thermal and humidity port layout monotonically without
+reordering existing slots. Furnace, air-conditioner, and heater checkpoints
+persist a postcard-safe duct snapshot at per-equipment versions 6, 9, and 10,
+with the cooler wrappers forwarding the air-conditioner version, and restore
+rebuilds the extended ports in the zero-allocation commit path. A restored
+dynamic unit starts without a prepared duct context until the next prepare.
+
+Pinning tests: `crates/hares-types/src/duct_sealing.rs`,
+`crates/hares-equipment/src/hvac/duct_distribution.rs`,
+`crates/hares-core/src/dwelling/duct_sealing.rs`,
+`crates/hares-core/tests/ducted_ideal_capacity.rs`,
+`crates/hares-core/tests/checkpoint_resume.rs`,
+`crates/hares-core/tests/checkpoint_restore_alloc.rs`,
+`crates/hares-core/tests/warmup_stochastic_neutrality.rs`,
+`crates/hares-core/tests/whole_step_allocation.rs`,
+`tests/python/test_py_dwelling.py`, and
+`tests/python/test_checkpoint_resume.py`.
+
+## Portable heaters are resistive plug loads, not central HVAC
+
+The dedicated `"Portable Heater"` class models a plug-in resistance heater as
+a `PLUG_LOADS` internal gain with fixed `ExecutionStage::Independent`,
+`ThermalCategory::InternalGain`, `CoreCapabilities::ELECTRIC | REACTIVE |
+HAS_MODE`, and `ControlCapabilities::POWER_SETPOINT | POWER_LIMIT |
+LOAD_FRACTION | MODE_OVERRIDE`. It resolves the pure-resistance ZIP row
+(`zp = 1.0`, unity power factor, zero reactive coefficients) from the shared
+ZIP defaults, scales rated and thermostat-driven draws by `V^2`, keeps a
+one-shot `PowerSetpoint` voltage-invariant, requires finite positive
+`rated_power_w`, and rejects invalid `radiant_fraction`, setpoint, or
+deadband values at initialization. It delivers unity Joule heating
+(`Q_sensible == P_elec`, latent zero) split by `radiant_fraction` into
+convective and radiant gains.
+
+Control precedence is deterministic: dead bus to `0 W`, sticky
+`ModeOverride::Off`, one-shot `PowerSetpoint` capped by rated power and the
+current limit, sticky `ModeOverride(Heating | On)`, optional local thermostat
+hysteresis on `local_setpoint_c` and `deadband_c`, then the `initial_on`
+latch. Sticky `LoadFraction` composes on the rated and thermostat paths and
+sticky `PowerLimit` applies immediately without ramp delay. The heater
+declares no `THERMAL` or `THERMAL_SETPOINT` capability and no thermostat
+axes, so it never enters `SequentialHvacPlan`, the operable-window HVAC
+interlock, central heating setpoints, or the seasonal HVAC COP and HSPF
+denominators; its electric input books under plug loads and its heat under
+internal gains. `PortableHeaterState` version 1 is postcard-safe with
+explicit fields and no serde defaults, load validates every field before
+assignment, and steady-state stepping uses dense telemetry slot caches with
+zero heap allocations.
+
+Pinning tests: `crates/hares-equipment/src/portable_heater.rs`,
+`crates/hares-physics/src/zip.rs`,
+`crates/hares-equipment/tests/lifecycle.rs`,
+`crates/hares-core/tests/live_equipment_spec.rs`,
+`crates/hares-core/tests/companion_interlock.rs`,
+`crates/hares-core/tests/natural_ventilation_stack.rs`,
+`crates/hares-core/tests/end_use_rollup.rs`,
+`crates/hares-core/tests/whole_step_allocation.rs`,
+`tests/python/test_equipment_zip_voltage_response.py`,
+`tests/python/test_py_equipment_mutation.py`, and
+`tests/python/test_py_dwelling_integration.py`.

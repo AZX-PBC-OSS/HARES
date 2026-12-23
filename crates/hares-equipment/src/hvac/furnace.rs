@@ -961,6 +961,11 @@ impl Equipment for ElectricFurnace {
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.last_nominal_draw_w = None;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
         super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
             &self.hvac.thermostat_fsm,
@@ -1992,6 +1997,11 @@ impl Equipment for GasFurnace {
         self.use_ideal = false;
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
         super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
             &self.hvac.thermostat_fsm,

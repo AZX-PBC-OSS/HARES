@@ -13,6 +13,7 @@ from hares import (
     BmsScheduleWindow,
     ChargingStrategy,
     DepartureConstraint,
+    Dwelling,
     GridExportRule,
     StormWatchTrigger,
 )
@@ -434,7 +435,7 @@ def test_replace_battery_takes_over_bms_state_only_with_transfer_state() -> None
         }
     }
 
-    def built() -> object:
+    def built() -> Dwelling:
         dwelling = make_dwelling(
             duration_s=7200, time_res_s=900, metrics=False, verbosity=-1
         )

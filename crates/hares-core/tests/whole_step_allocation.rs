@@ -1592,3 +1592,132 @@ fn the_portable_heater_step_allocates_nothing_in_steady_state() {
         after - before,
     );
 }
+
+/// A steady-state step carrying a sealed dynamic-duct heat pump, a Preserved
+/// battery swap, and a live portable heater allocates nothing: every PR-2 hot
+/// path runs together on the production step pipeline.
+#[test]
+fn the_sealed_dynamic_duct_preserved_battery_and_portable_heater_step_allocates_nothing_in_steady_state()
+ {
+    use hares_equipment::battery::Battery;
+    use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig, StateTransferPolicy};
+    use hares_types::{DuctDistributionMode, DuctSealingUpdate};
+
+    let geometry = ducted_hpxml::DuctGeometry::first();
+    let hpxml = ducted_hpxml::synthetic_hpxml(&geometry, ducted_hpxml::cold_snap_heat_pump_plant());
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, -30.0);
+
+    let ducted = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| {
+            eq.descriptor().end_use == EndUse::HVAC_HEATING && eq.duct_distribution().is_some()
+        })
+        .expect("the synthetic heat pump exposes a duct distribution")
+        .descriptor()
+        .name
+        .clone();
+    dwelling
+        .update_duct_sealing(
+            &ducted,
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.02),
+                return_leakage_frac: Some(0.01),
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("the live duct sealing update applies");
+    let readback = dwelling
+        .duct_distribution(&ducted)
+        .expect("duct read-back succeeds")
+        .expect("the heat pump exposes a duct distribution");
+    assert_eq!(readback.mode, DuctDistributionMode::Dynamic);
+
+    let env = dwelling.latest_env().clone();
+    let make_battery = |config: &BatteryConfig| {
+        let config = EquipmentConfig::from_typed(
+            "Allocation Battery".to_string(),
+            "Battery".to_string(),
+            config.clone(),
+        )
+        .expect("battery config");
+        let mut battery = Battery::new(config.clone());
+        battery.init(&config, &env).expect("battery init");
+        battery
+    };
+    let donor = common::default_test_battery_config();
+    dwelling
+        .add_equipment(Box::new(make_battery(&donor)))
+        .expect("the battery donor joins");
+    let replacement = BatteryConfig {
+        capacity_j: 15.0 * 3.6e6,
+        ..common::default_test_battery_config()
+    };
+    dwelling
+        .replace_equipment_with_options(
+            "Allocation Battery",
+            Box::new(make_battery(&replacement)),
+            StateTransferPolicy::Preserve,
+        )
+        .expect("the battery Preserve swap succeeds");
+
+    let mut spec =
+        common::sample_equipment_spec("Portable Heater", "Portable Heater", serde_json::json!({}));
+    spec.parameters
+        .insert("initial_on".into(), serde_json::json!(true));
+    spec.parameters
+        .insert("rated_power_w".into(), serde_json::json!(1500.0));
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("portable heater adds");
+
+    let mut step_result = StepResult::default();
+    step_n(
+        &mut dwelling,
+        &mut step_result,
+        8,
+        "sealed duct, preserved battery, and portable heater warm-in",
+    );
+    let heater = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Portable Heater")
+        .expect("portable heater is live");
+    assert!(
+        heater
+            .core_output()
+            .flows
+            .electric_w
+            .is_some_and(|power| power.net_consumption_w() > 1400.0),
+        "the asserted window must carry the portable heater running"
+    );
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let mut active_duct_steps = 0usize;
+    for step in 0..32 {
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("combined asserted step {step} must succeed: {err:?}"));
+        if hvac_assembled::hvac_telemetry(&dwelling, &EndUse::HVAC_HEATING, tk::DUCT_INFILTRATION_W)
+            .unwrap_or(0.0)
+            .abs()
+            > 1e-9
+        {
+            active_duct_steps += 1;
+        }
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert!(
+        active_duct_steps > 0,
+        "the asserted window must execute the sealed dynamic duct model"
+    );
+    assert_eq!(
+        after - before,
+        0,
+        "the combined sealed-duct, preserved-battery, and portable-heater step allocated {} \
+         times over 32 steady-state steps",
+        after - before,
+    );
+}
