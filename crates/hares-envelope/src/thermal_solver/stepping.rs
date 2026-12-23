@@ -1983,32 +1983,62 @@ impl ThermalSolver {
                 if !(g_zone.is_finite() && g_zone > 0.0) {
                     return (total, false);
                 }
-                if !self.diag_coupling_buf.is_empty() && coupled {
-                    if self.floor_buoyancy_d_agg.len() != n_states {
-                        self.floor_buoyancy_d_agg.resize(n_states, 0.0);
+                if !self.floor_buoyancy_single_response_valid {
+                    #[cfg(test)]
+                    {
+                        self.floor_buoyancy_single_response_misses += 1;
                     }
-                    self.floor_buoyancy_d_agg
-                        .copy_from_slice(self.solve_scratch.d_agg().as_slice());
+                    if !self.diag_coupling_buf.is_empty() && coupled {
+                        if self.floor_buoyancy_d_agg.len() != n_states {
+                            self.floor_buoyancy_d_agg.resize(n_states, 0.0);
+                        }
+                        self.floor_buoyancy_d_agg
+                            .copy_from_slice(self.solve_scratch.d_agg().as_slice());
+                    }
+                    if self.floor_buoyancy_transfer_response(0).is_err() {
+                        return (total, false);
+                    }
+                    self.floor_buoyancy_single_response_valid = true;
+                    self.floor_buoyancy_single_fold_valid = false;
                 }
-                if self.floor_buoyancy_transfer_response(0).is_err() {
-                    return (total, false);
+                let fold_key = (zone_row, zone_col, self.solve_scratch.gain_cache_key());
+                let fold_cached = self.floor_buoyancy_single_fold_valid
+                    && self.floor_buoyancy_single_fold_zone_row == fold_key.0
+                    && self.floor_buoyancy_single_fold_zone_col == fold_key.1
+                    && self.floor_buoyancy_single_fold_gain_key == fold_key.2;
+                if !fold_cached {
+                    #[cfg(test)]
+                    {
+                        self.floor_buoyancy_single_fold_misses += 1;
+                    }
+                    let surface = &self.config.floor_buoyancy_surfaces[0];
+                    let mut r_eff = surface.r_th_k_w;
+                    for &(row, weight) in &surface.temp_from_state {
+                        r_eff -= weight * self.floor_buoyancy_response_buf[row];
+                    }
+                    r_eff += self.floor_buoyancy_response_buf[zone_row];
+                    if !(r_eff.is_finite() && r_eff > 0.0) {
+                        self.floor_buoyancy_single_fold_valid = false;
+                        return (total, false);
+                    }
+                    let beta = self.floor_buoyancy_response_buf[zone_row] / g_zone;
+                    let r_eff_fold = r_eff + alpha * beta;
+                    if r_eff_fold.is_finite() && r_eff_fold > 0.0 {
+                        self.floor_buoyancy_single_fold_valid = true;
+                        self.floor_buoyancy_single_fold_zone_row = fold_key.0;
+                        self.floor_buoyancy_single_fold_zone_col = fold_key.1;
+                        self.floor_buoyancy_single_fold_gain_key = fold_key.2;
+                        self.floor_buoyancy_single_fold_beta = beta;
+                        self.floor_buoyancy_single_fold_r_eff = r_eff_fold;
+                    } else {
+                        self.floor_buoyancy_single_fold_valid = false;
+                    }
                 }
-                let surface = &self.config.floor_buoyancy_surfaces[0];
-                let mut r_eff = surface.r_th_k_w;
-                for &(row, weight) in &surface.temp_from_state {
-                    r_eff -= weight * self.floor_buoyancy_response_buf[row];
-                }
-                r_eff += self.floor_buoyancy_response_buf[zone_row];
-                if !(r_eff.is_finite() && r_eff > 0.0) {
-                    return (total, false);
-                }
-
-                let beta = self.floor_buoyancy_response_buf[zone_row] / g_zone;
-                let r_eff_fold = r_eff + alpha * beta;
-                if r_eff_fold.is_finite() && r_eff_fold > 0.0 {
+                if self.floor_buoyancy_single_fold_valid {
+                    let surface = &self.config.floor_buoyancy_surfaces[0];
                     let Ok((y, x)) = solve_floor_buoyancy(
                         x0_total,
-                        r_eff_fold * surface.area_m2,
+                        self.floor_buoyancy_single_fold_r_eff * surface.area_m2,
                         surface.c_up_w_m2_k43,
                         surface.h_static_w_m2_k,
                     ) else {
@@ -2018,7 +2048,7 @@ impl ThermalSolver {
                     let q = (delta_h * surface.area_m2 * x).max(0.0);
                     self.floor_buoyancy_flux_buf.clear();
                     self.floor_buoyancy_flux_buf.push(q);
-                    return (total - beta * q, true);
+                    return (total - self.floor_buoyancy_single_fold_beta * q, true);
                 }
             }
         }

@@ -576,6 +576,26 @@ pub struct ThermalSolver {
     /// Reusable coupled response of an equal-and-opposite surface-to-zone
     /// transfer under the active coupling factorization.
     floor_buoyancy_response_buf: DVector<f64>,
+    /// Whether `floor_buoyancy_response_buf` holds the single surface's
+    /// response for the current prepare/integrate step's model and coupling.
+    floor_buoyancy_single_response_valid: bool,
+    /// Whether the single-surface fixed-point coefficients below are cached
+    /// for the current step and gain target key.
+    floor_buoyancy_single_fold_valid: bool,
+    /// Zone state row / sensible input column and gain key the cached
+    /// single-surface fold coefficients were computed for.
+    floor_buoyancy_single_fold_zone_row: usize,
+    floor_buoyancy_single_fold_zone_col: usize,
+    floor_buoyancy_single_fold_gain_key: Option<crate::state_space::TailGainKey>,
+    /// Cached single-surface fold coefficients `beta` and `r_eff_fold`.
+    floor_buoyancy_single_fold_beta: f64,
+    floor_buoyancy_single_fold_r_eff: f64,
+    /// Test-visible counts of single-surface buoyancy response and fold
+    /// coefficient recomputations (cache misses).
+    #[cfg(test)]
+    floor_buoyancy_single_response_misses: usize,
+    #[cfg(test)]
+    floor_buoyancy_single_fold_misses: usize,
     /// Prior-step zone-air temperatures [°C] used to emit telemetry about the
     /// LWR zone temperature lag (the last committed value from a completed step).
     prev_zone_temps_c: HashMap<ZoneId, f64>,
@@ -2616,6 +2636,17 @@ impl ThermalSolver {
             floor_buoyancy_base_next_ref: DVector::zeros(n_states),
             floor_buoyancy_zone_gain: vec![0.0f64; n_states],
             floor_buoyancy_response_buf: DVector::zeros(n_states),
+            floor_buoyancy_single_response_valid: false,
+            floor_buoyancy_single_fold_valid: false,
+            floor_buoyancy_single_fold_zone_row: 0,
+            floor_buoyancy_single_fold_zone_col: 0,
+            floor_buoyancy_single_fold_gain_key: None,
+            floor_buoyancy_single_fold_beta: 0.0,
+            floor_buoyancy_single_fold_r_eff: 0.0,
+            #[cfg(test)]
+            floor_buoyancy_single_response_misses: 0,
+            #[cfg(test)]
+            floor_buoyancy_single_fold_misses: 0,
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
             prepared_solar_zones,
@@ -2790,6 +2821,7 @@ impl ThermalSolver {
         self.shared_prefix_valid = false;
         self.n_x_valid = false;
         self.solve_scratch.invalidate_prefix();
+        self.invalidate_floor_buoyancy_solve_cache();
     }
 
     /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
@@ -2800,6 +2832,7 @@ impl ThermalSolver {
     fn invalidate_solve_prefix(&mut self) {
         self.shared_prefix_valid = false;
         self.solve_scratch.invalidate_prefix();
+        self.invalidate_floor_buoyancy_solve_cache();
     }
 
     /// Clears the cached `N·x` after the step's state swap: the next step's
@@ -2813,6 +2846,16 @@ impl ThermalSolver {
     fn invalidate_woodbury_factorization(&mut self) {
         self.woodbury_factorized_model = None;
         self.woodbury_scratch.invalidate_factorization();
+        self.invalidate_floor_buoyancy_solve_cache();
+    }
+
+    /// Clears the same-step single-surface buoyancy response and fold
+    /// coefficients whenever the active model, state, or coupling operator
+    /// can change.
+    fn invalidate_floor_buoyancy_solve_cache(&mut self) {
+        self.floor_buoyancy_single_response_valid = false;
+        self.floor_buoyancy_single_fold_valid = false;
+        self.floor_buoyancy_single_fold_gain_key = None;
     }
 
     /// Factors `coupling_buf` or `last_coupling` into the Woodbury scratch
@@ -17191,6 +17234,74 @@ mod tests {
         assert_eq!(
             solver.solve_tail_calls, 2,
             "each target still runs its target-dependent tail"
+        );
+    }
+
+    /// Two ideal-capacity solves in one prepared step with a refreshed
+    /// background reuse the target-independent scalar-tail gain and
+    /// single-surface floor-buoyancy response/fold coefficients, and the
+    /// reused result is bitwise identical to clearing the caches and
+    /// recomputing them.
+    #[test]
+    fn refreshed_ideal_solve_reuses_same_step_tail_and_floor_cache_bitwise() {
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            discrete_floor_model(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 20.0]);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut current_ports = ports.clone();
+        current_ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
+        solver.prepare_inputs(&ports, &env).unwrap();
+
+        assert!(solver.refresh_prepared_port_inputs(&current_ports, &env));
+        let first = solver.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
+        assert!(first.is_finite());
+
+        current_ports.thermal[0].add(50.0, 0.0, 0.0, ThermalCategory::InternalGain);
+        assert!(solver.refresh_prepared_port_inputs(&current_ports, &env));
+        let gain_hits_before = solver.solve_scratch.gain_cache_hits();
+        let response_misses_before = solver.floor_buoyancy_single_response_misses;
+        let fold_misses_before = solver.floor_buoyancy_single_fold_misses;
+
+        let reused = solver.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
+        assert_eq!(
+            solver.solve_scratch.gain_cache_hits(),
+            gain_hits_before + 1,
+            "the second solve must reuse the cached scalar-tail gain"
+        );
+        assert_eq!(
+            solver.floor_buoyancy_single_response_misses, response_misses_before,
+            "the second solve must reuse the cached single-surface response"
+        );
+        assert_eq!(
+            solver.floor_buoyancy_single_fold_misses, fold_misses_before,
+            "the second solve must reuse the cached single-surface fold coefficients"
+        );
+
+        let mut reference = solver.clone();
+        reference.shared_prefix_valid = false;
+        reference.solve_scratch.invalidate_prefix();
+        reference.invalidate_floor_buoyancy_solve_cache();
+        let recomputed = reference.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
+        assert_eq!(
+            reused.to_bits(),
+            recomputed.to_bits(),
+            "cached same-step reuse must be bitwise identical to recomputation: reused \
+             {reused}, recomputed {recomputed}"
         );
     }
 

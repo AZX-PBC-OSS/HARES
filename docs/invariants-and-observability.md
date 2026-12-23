@@ -280,9 +280,9 @@ the starting conditions before equipment runs.
 Captured after control dispatch and updated by later ideal-capacity
 reconciliation before thermal delivery. `signals` records every dispatched
 control signal in dispatch order with its target, priority, and delivery
-outcome, including any earlier ideal-capacity solve and the pre-thermal
-refresh. `same_tier_conflicts` records same-priority requests whose outcome
-depends on their FIFO order.
+outcome, including any earlier ideal-capacity solve when the interlock runs
+one and the pre-thermal refresh. `same_tier_conflicts` records same-priority
+requests whose outcome depends on their FIFO order.
 
 #### EquipmentPhaseCapture
 

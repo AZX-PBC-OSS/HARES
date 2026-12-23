@@ -6211,7 +6211,19 @@ current pre-thermal gains; the coordinated pipeline clears the stale late
 delta because its deferred source and storage gains are not thermal-stage
 loads. Sequential HVAC groups then solve against the refreshed background.
 Observer dispatch captures include the pre-thermal refreshed ideal-capacity
-signals alongside any earlier solve. The
+signals alongside any earlier solve. The legacy Step 1e ideal-capacity solve
+runs only when open operable windows have nonzero prepared natural-ventilation
+flow, since otherwise the HVAC interlock cannot close anything; the
+pre-thermal refresh always runs its deferred ideal-capacity pass when the
+scheduled phase left that solve for later. Repeated ideal-capacity solves in
+one prepared step reuse the target-independent scalar-tail gain and
+effective-gain and the single-surface floor-buoyancy transfer response and
+fold coefficients through a cache invalidated on prepare, integrate, active
+model, or coupling changes; the reused values are bitwise identical to
+recomputation. The heat-pump heater's post-dispatch staging refresh advances
+the compressor availability hysteresis that the no-call committing pass
+skips, so a late ideal request stages against the same availability state as
+one arriving before control dispatch. The
 42-home EnergyPlus Tier 1B oracle
 shows the repaired one-step cooling-dropout count on the troublesome ResStock
 homes dropping from 172 to 0 (bldg 2344), 164 to 0 (bldg 3243), 85 to 16

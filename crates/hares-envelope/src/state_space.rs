@@ -302,6 +302,30 @@ pub struct SolveScratch {
     gain: DVector<f64>,
     /// Receives the aggregated diagonal damping per state index.
     d_agg: DVector<f64>,
+    /// Target and coupling mode of the cached `gain`/effective-gain pair, or
+    /// `None` when no same-step target-independent tail result is cached.
+    gain_cache_key: Option<TailGainKey>,
+    /// Cached effective gain paired with `gain_cache_key`.
+    gain_cache_effective_gain: f64,
+    /// Test-visible count of same-step scalar-tail gain cache hits.
+    #[cfg(test)]
+    gain_cache_hits: usize,
+}
+
+/// Target key for the same-step scalar-tail gain/effective-gain reuse.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TailGainKey {
+    pub(crate) output_index: usize,
+    pub(crate) input_index: usize,
+    pub(crate) mode: TailGainMode,
+}
+
+/// Which coupling operator produced a cached scalar-tail gain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TailGainMode {
+    Uncoupled,
+    IdentityCoupled,
+    ColumnCoupled,
 }
 
 impl SolveScratch {
@@ -316,6 +340,10 @@ impl SolveScratch {
             tail_rhs: DVector::zeros(state_dim),
             gain: DVector::zeros(state_dim),
             d_agg: DVector::zeros(state_dim),
+            gain_cache_key: None,
+            gain_cache_effective_gain: 0.0,
+            #[cfg(test)]
+            gain_cache_hits: 0,
         }
     }
 
@@ -357,9 +385,43 @@ impl SolveScratch {
         &self.d_agg
     }
 
-    /// Marks the shared prefix as stale so a tail cannot read old buffers.
+    /// The cached effective gain for `key`, when the gain column already in
+    /// `gain` was computed for the same target and coupling mode this step.
+    pub(crate) fn cached_effective_gain(&mut self, key: TailGainKey) -> Option<f64> {
+        let hit = self.gain_cache_key == Some(key);
+        #[cfg(test)]
+        if hit {
+            self.gain_cache_hits += 1;
+        }
+        hit.then_some(self.gain_cache_effective_gain)
+    }
+
+    /// Test-visible count of same-step scalar-tail gain cache hits.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn gain_cache_hits(&self) -> usize {
+        self.gain_cache_hits
+    }
+
+    /// Records a freshly computed gain column and effective gain under `key`.
+    pub(crate) fn record_effective_gain(&mut self, key: TailGainKey, effective_gain: f64) {
+        self.gain_cache_key = Some(key);
+        self.gain_cache_effective_gain = effective_gain;
+    }
+
+    /// The key of the cached gain column, if any, so downstream coefficients
+    /// derived from the same target can key their own same-step reuse.
+    #[must_use]
+    pub(crate) fn gain_cache_key(&self) -> Option<TailGainKey> {
+        self.gain_cache_key
+    }
+
+    /// Marks the shared prefix and any same-step tail gain cache as stale so a
+    /// tail cannot read old buffers.
     pub(crate) fn invalidate_prefix(&mut self) {
         self.prefix_input_dim = None;
+        self.gain_cache_key = None;
+        self.gain_cache_effective_gain = 0.0;
     }
 }
 
@@ -1372,13 +1434,24 @@ impl StateSpaceModel {
         }
         ensure_vector_finite(&scratch.tail_rhs, "x_next_fixed")?;
 
-        let effective_gain = self.identity_coupled_effective_gain(
-            target.output_index,
-            target.input_index,
-            &scratch.d_agg,
-            &mut scratch.gain,
-        );
-        ensure_vector_finite(&scratch.gain, "gain")?;
+        let gain_key = TailGainKey {
+            output_index: target.output_index,
+            input_index: target.input_index,
+            mode: TailGainMode::IdentityCoupled,
+        };
+        let effective_gain = if let Some(cached) = scratch.cached_effective_gain(gain_key) {
+            cached
+        } else {
+            let effective_gain = self.identity_coupled_effective_gain(
+                target.output_index,
+                target.input_index,
+                &scratch.d_agg,
+                &mut scratch.gain,
+            );
+            ensure_vector_finite(&scratch.gain, "gain")?;
+            scratch.record_effective_gain(gain_key, effective_gain);
+            effective_gain
+        };
 
         let c_row = self.c.row(target.output_index);
         let d_row = self.d.row(target.output_index);
@@ -1981,24 +2054,6 @@ impl StateSpaceModel {
             ensure_vector_finite(&solve.tail_rhs, "x_next_fixed")?;
         }
 
-        for i in 0..n {
-            solve.gain[i] = self.b_eff[(i, target.input_index)];
-        }
-        if m > 0 {
-            for k in 0..m {
-                let state_idx = scratch.state_indices[k];
-                let conductance = scratch.conductances[k];
-                scratch.rhs[k] = -conductance * self.b_eff[(state_idx, target.input_index)];
-            }
-            scratch.solve_rhs_into_dq()?;
-            self.add_coupling_columns_into(
-                &scratch.dq[..m],
-                &scratch.input_cols[..m],
-                &mut solve.gain,
-            );
-        }
-        ensure_vector_finite(&solve.gain, "gain")?;
-
         let mut y_fixed = 0.0;
         for i in 0..n {
             y_fixed += self.c[(target.output_index, i)] * solve.tail_rhs[i];
@@ -2009,10 +2064,38 @@ impl StateSpaceModel {
         }
         y_fixed += du - self.d[(target.output_index, target.input_index)] * u_i_original;
 
-        let mut effective_gain = self.d[(target.output_index, target.input_index)];
-        for i in 0..n {
-            effective_gain += self.c[(target.output_index, i)] * solve.gain[i];
-        }
+        let gain_key = TailGainKey {
+            output_index: target.output_index,
+            input_index: target.input_index,
+            mode: TailGainMode::ColumnCoupled,
+        };
+        let effective_gain = if let Some(cached) = solve.cached_effective_gain(gain_key) {
+            cached
+        } else {
+            for i in 0..n {
+                solve.gain[i] = self.b_eff[(i, target.input_index)];
+            }
+            if m > 0 {
+                for k in 0..m {
+                    let state_idx = scratch.state_indices[k];
+                    let conductance = scratch.conductances[k];
+                    scratch.rhs[k] = -conductance * self.b_eff[(state_idx, target.input_index)];
+                }
+                scratch.solve_rhs_into_dq()?;
+                self.add_coupling_columns_into(
+                    &scratch.dq[..m],
+                    &scratch.input_cols[..m],
+                    &mut solve.gain,
+                );
+            }
+            ensure_vector_finite(&solve.gain, "gain")?;
+            let mut effective_gain = self.d[(target.output_index, target.input_index)];
+            for i in 0..n {
+                effective_gain += self.c[(target.output_index, i)] * solve.gain[i];
+            }
+            solve.record_effective_gain(gain_key, effective_gain);
+            effective_gain
+        };
         Self::finish_scalar_tail(target, y_fixed, effective_gain)
     }
 
@@ -2280,7 +2363,18 @@ impl StateSpaceModel {
         let y_fixed =
             (c_row * &scratch.tail_rhs)[0] + (d_row * u)[0] - d_row[input_index] * u_i_original;
 
-        let effective_gain = (c_row * g)[0] + self.d[(output_index, input_index)];
+        let gain_key = TailGainKey {
+            output_index,
+            input_index,
+            mode: TailGainMode::Uncoupled,
+        };
+        let effective_gain = if let Some(cached) = scratch.cached_effective_gain(gain_key) {
+            cached
+        } else {
+            let effective_gain = (c_row * g)[0] + self.d[(output_index, input_index)];
+            scratch.record_effective_gain(gain_key, effective_gain);
+            effective_gain
+        };
         Self::finish_scalar_tail(target, y_fixed, effective_gain)
     }
 

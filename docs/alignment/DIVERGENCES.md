@@ -3783,7 +3783,13 @@ the references' differing scopes.
   previous thermal-stage late-arrival estimate while the coordinated
   pipeline clears the stale late delta (direct solver callers retain the
   delta path), and the ideal controller resolves both comfort bounds through
-  the dual-bound band solve.
+  the dual-bound band solve. Legacy Step 1e solves the interlock delivery
+  predicate only when open-window natural-ventilation flow is nonzero;
+  otherwise the refresh performs the deferred capacity solve, and same-step
+  repeated solves reuse target-independent scalar-tail gain and
+  single-surface floor-buoyancy response/fold coefficients by exact cache.
+  The heater staging refresh advances compressor availability hysteresis
+  before staging a late ideal request.
   The ten active BESTEST cases are re-measured on the combined tree after
   the gross 21.6 m2 south wall and rural terrain fixture corrections: Case
   600 heating `5410.42` and cooling `6064.25` kWh, Case 640 heating energy

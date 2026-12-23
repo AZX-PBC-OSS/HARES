@@ -351,6 +351,10 @@ pub(super) struct StepPipeline {
     /// The step's interval, read once in the environment leg and handed
     /// to the equipment steps and the solvers.
     dt: StdDuration,
+    /// Whether the scheduled actor pass left the ideal-capacity solve for the
+    /// pre-thermal refresh. When true the refresh cannot skip its capacity
+    /// pass just because the prepared port background is unchanged.
+    ideal_capacity_solve_deferred: bool,
 }
 
 impl StepPipeline {
@@ -1005,17 +1009,23 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    // When the natural-ventilation interlock does not consume
-                    // the solved delivery, defer the ideal-capacity solve to
-                    // the pre-thermal refresh so it runs once against the
-                    // current non-HVAC ports instead of being repeated after
-                    // independent and electrical equipment step.
-                    if nv_closes {
+                    // The natural-ventilation interlock consumes the solved
+                    // delivery only when windows are open and the prepared
+                    // airflow is nonzero; otherwise defer the ideal-capacity
+                    // solve to the pre-thermal refresh so it runs once against
+                    // the current non-HVAC ports instead of being repeated
+                    // after independent and electrical equipment step.
+                    let interlock_consumes_solve = nv_closes
+                        && !close_windows
+                        && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0;
+                    if interlock_consumes_solve {
                         d.solver_feedback_actor
                             .collect_and_solve(&d.equipment, &mut d.thermal_solver);
+                        self.ideal_capacity_solve_deferred = false;
                     } else {
                         d.solver_feedback_actor
                             .collect_shares(&d.equipment, &d.thermal_solver);
+                        self.ideal_capacity_solve_deferred = true;
                     }
                     // One-way latch: when the open-window solve produced
                     // natural-ventilation flow and an ideal unit will deliver,
@@ -1389,7 +1399,7 @@ impl StepPipeline {
                 .refresh_prepared_port_inputs(&d.ports, &d.latest_env),
         };
         let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
-        if !changed && nv_closes {
+        if !changed && nv_closes && !self.ideal_capacity_solve_deferred {
             return Ok(());
         }
         d.solver_feedback_actor

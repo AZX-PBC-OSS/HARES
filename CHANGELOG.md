@@ -139,7 +139,19 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   estimate while the coordinated pipeline clears the stale late delta, so a
   transient appliance turning off no longer overcools the zone past the
   thermostat cut-out and drops cooling for a full step without dropping duct
-  and water-heater jacket losses from the legacy ideal solve. Observer
+  and water-heater jacket losses from the legacy ideal solve. The legacy
+  Step 1e ideal-capacity solve runs only when the natural-ventilation
+  interlock can consume it (open windows with nonzero prepared flow);
+  otherwise that solve is deferred to the pre-thermal refresh, which runs
+  its deferred capacity pass even when the prepared background is unchanged.
+  Both ideal-capacity solves in one prepared step reuse the target-independent
+  scalar-tail gain/effective-gain and single-surface floor-buoyancy
+  response/fold coefficients through a same-step cache invalidated on prepare,
+  integrate, model, or coupling changes, and the heat-pump heater's
+  post-dispatch staging refresh advances the compressor availability
+  hysteresis that the no-call committing pass skips so a late ideal request
+  stages against the same availability state as one arriving before control
+  dispatch. Observer
   dispatch captures include the pre-thermal refreshed ideal-capacity signals
   alongside any earlier solve. A
   direct solver caller that does not run the refresh keeps the late-arrival
