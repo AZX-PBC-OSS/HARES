@@ -1009,15 +1009,15 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    // The natural-ventilation interlock consumes the solved
-                    // delivery only when windows are open and the prepared
-                    // airflow is nonzero; otherwise defer the ideal-capacity
-                    // solve to the pre-thermal refresh so it runs once against
-                    // the current non-HVAC ports instead of being repeated
-                    // after independent and electrical equipment step.
+                    // The legacy early solve runs when the predictive interlock
+                    // already closed the windows or when open windows have
+                    // nonzero prepared airflow (the interlock delivery latch).
+                    // Only an open-window zero-flow step defers the solve to
+                    // the pre-thermal refresh so it runs once against the
+                    // current non-HVAC ports.
                     let interlock_consumes_solve = nv_closes
-                        && !close_windows
-                        && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0;
+                        && (close_windows
+                            || d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0);
                     if interlock_consumes_solve {
                         d.solver_feedback_actor
                             .collect_and_solve(&d.equipment, &mut d.thermal_solver);

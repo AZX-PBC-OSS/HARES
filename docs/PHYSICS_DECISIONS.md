@@ -6212,10 +6212,11 @@ delta because its deferred source and storage gains are not thermal-stage
 loads. Sequential HVAC groups then solve against the refreshed background.
 Observer dispatch captures include the pre-thermal refreshed ideal-capacity
 signals alongside any earlier solve. The legacy Step 1e ideal-capacity solve
-runs only when open operable windows have nonzero prepared natural-ventilation
-flow, since otherwise the HVAC interlock cannot close anything; the
-pre-thermal refresh always runs its deferred ideal-capacity pass when the
-scheduled phase left that solve for later. Repeated ideal-capacity solves in
+runs when the predictive interlock already closed the windows or when open
+operable windows have nonzero prepared natural-ventilation flow; only an
+open-window zero-flow step defers that solve, and the pre-thermal refresh
+always runs its deferred ideal-capacity pass when the scheduled phase left it
+for later. Repeated ideal-capacity solves in
 one prepared step reuse the target-independent scalar-tail gain and
 effective-gain and the single-surface floor-buoyancy transfer response and
 fold coefficients through a cache invalidated on prepare, integrate, active
