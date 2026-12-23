@@ -1537,3 +1537,58 @@ fn the_dynamic_furnace_and_ventilation_preview_step_allocates_nothing_in_steady_
         after - before,
     );
 }
+
+/// A dwelling carrying a live portable resistance heater running at rated
+/// power steps allocation-free in steady state: the equipment's telemetry
+/// caches and port accumulation allocate nothing per step.
+#[test]
+fn the_portable_heater_step_allocates_nothing_in_steady_state() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let toml_path = dir.path().join("portable-heater-alloc.toml");
+    common::write_synthetic_dwelling_toml(&toml_path, 9413, 12000, None);
+    let mut dwelling = Dwelling::from_toml_config(&toml_path).expect("build dwelling");
+    let mut spec =
+        common::sample_equipment_spec("Portable Heater", "Portable Heater", serde_json::json!({}));
+    spec.parameters
+        .insert("initial_on".into(), serde_json::json!(true));
+    spec.parameters
+        .insert("rated_power_w".into(), serde_json::json!(1500.0));
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("portable heater adds");
+    let mut step_result = StepResult::default();
+    step_n(
+        &mut dwelling,
+        &mut step_result,
+        5,
+        "portable heater warm-in",
+    );
+    let heater = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Portable Heater")
+        .expect("portable heater is live");
+    assert!(
+        heater
+            .core_output()
+            .flows
+            .electric_w
+            .is_some_and(|power| power.net_consumption_w() > 1400.0),
+        "the asserted window must carry the heater running"
+    );
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(
+        &mut dwelling,
+        &mut step_result,
+        96,
+        "portable heater asserted",
+    );
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the portable heater step allocated {} times over the 96 asserted steps",
+        after - before,
+    );
+}

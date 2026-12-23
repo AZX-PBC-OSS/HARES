@@ -315,7 +315,7 @@ Detailed per-equipment documentation covering internal physics models, port inte
 | Water Heater (resistance, gas, HPWH, tankless) | [Water Heater](equipment/water-heater.md) |
 | EV Charger (archetypes, V2L, charging curves) | [EV Charger](equipment/ev.md) |
 | Generator / Fuel Cell (CHP, ramp control) | [Generator](equipment/generator.md) |
-| Scheduled Load, Event-Driven Load | [Loads](equipment/loads.md) |
+| Scheduled Load, Event-Driven Load, Portable Heater | [Loads](equipment/loads.md) |
 | Control System, OpenADR/DR, OCHRE compat | [Control System](equipment/control-system.md) |
 | Envelope: HPXML -> RC network -> state-space | [Envelope Construction](equipment/envelope-construction.md) |
 

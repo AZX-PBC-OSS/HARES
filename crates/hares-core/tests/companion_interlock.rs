@@ -1177,3 +1177,65 @@ fn same_zone_pairs_route_independently_under_the_sequential_plan() {
         "Heater B must follow only Cooler B's delivered rtf: expected {expected}, got {heater_b_crankcase}"
     );
 }
+
+/// A portable resistance heater joins a roster carrying an overlapping
+/// crankcase/cooling pair without joining the pair, the sequential-allocation
+/// membership, or the companion interlock: its own draw stays under Plug
+/// Loads while the paired crankcase still follows the cooler's runtime.
+#[test]
+fn portable_heater_does_not_join_an_overlapping_companion_pair() {
+    let (_dir, mut dwelling) = synthetic_interlock_dwelling(5.0);
+    try_add_programmatic_heater(
+        &mut dwelling,
+        programmatic_heater_config("Paired Heater", Some("pair-portable"), 10.0, Some(0.5)),
+    )
+    .expect("the paired heater joins");
+    try_add_programmatic_cooler(
+        &mut dwelling,
+        programmatic_cooler_config("Paired Cooler", Some("pair-portable"), 0.0, Some(0.5)),
+    )
+    .expect("the paired cooler joins");
+
+    let mut spec =
+        common::sample_equipment_spec("Portable Heater", "Portable Heater", serde_json::json!({}));
+    spec.parameters
+        .insert("initial_on".into(), serde_json::json!(true));
+    spec.parameters
+        .insert("rated_power_w".into(), serde_json::json!(1500.0));
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("the portable heater joins the paired roster");
+
+    let portable = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Portable Heater")
+        .expect("portable heater is live");
+    assert!(portable.hvac_load_fraction().is_none());
+    assert!(portable.compressor_pair_id().is_none());
+    assert!(portable.cooling_min_oat_c().is_none());
+    assert!(portable.crankcase_threshold_c().is_none());
+    assert_eq!(portable.descriptor().end_use, EndUse::PLUG_LOADS);
+
+    force_cooling_call(&mut dwelling, "Paired Cooler", "Paired Heater", 0.0, 0.0);
+    dwelling
+        .step()
+        .expect("the paired roster with a portable heater steps");
+
+    let cooler_rtf = dwelling_equipment_telemetry(&dwelling, "Paired Cooler", tk::RUNTIME_FRACTION);
+    assert!(
+        cooler_rtf > 0.0,
+        "the paired cooler still runs with the portable heater on the roster"
+    );
+    let crankcase = dwelling_equipment_telemetry(&dwelling, "Paired Heater", tk::CRANKCASE_KW);
+    let expected = 50.0 * (1.0 - cooler_rtf);
+    assert!(
+        (crankcase - expected).abs() < 1e-6,
+        "the paired crankcase still follows only its cooler: expected {expected}, got {crankcase}"
+    );
+    assert_eq!(
+        dwelling_equipment_telemetry(&dwelling, "Portable Heater", tk::ELECTRIC_KW),
+        1500.0,
+        "the portable heater still draws its rated element alongside the pair"
+    );
+}

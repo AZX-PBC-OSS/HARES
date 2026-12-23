@@ -20,7 +20,8 @@ use crate::py_hvac::{
     mshp_cooler_spec_from_py, mshp_heater_spec_from_py, room_ac_spec_from_py,
 };
 use crate::py_loads::{
-    PyClothesDryer, PyCookingRange, clothes_dryer_spec_from_py, cooking_range_spec_from_py,
+    PyClothesDryer, PyCookingRange, PyPortableHeater, clothes_dryer_spec_from_py,
+    cooking_range_spec_from_py, portable_heater_spec_from_py,
 };
 use crate::py_water_heater::{
     PyElectricResistanceWH, PyGasWaterHeater, PyHeatPumpWH, PyIndirectTank, PyTanklessWaterHeater,
@@ -82,6 +83,8 @@ pub(crate) fn try_equipment_spec_from_py(
         (cooking_range_spec_from_py(&range, building)?, true)
     } else if let Ok(dryer) = obj.extract::<PyRef<'_, PyClothesDryer>>() {
         (clothes_dryer_spec_from_py(&dryer, building)?, true)
+    } else if let Ok(heater) = obj.extract::<PyRef<'_, PyPortableHeater>>() {
+        (portable_heater_spec_from_py(&heater)?, true)
     } else {
         return Ok(None);
     };

@@ -349,6 +349,35 @@ fn lifecycle_scheduled_load() {
     assert_equipment_lifecycle(eq.as_mut(), &env, valid, invalid);
 }
 
+/// PortableHeater with a 1.5 kW rated element.
+/// Valid signal: PowerSetpoint (commands the element on for the step).
+/// Invalid signal: ThermalSetpoint (not in capabilities).
+#[test]
+fn lifecycle_portable_heater() {
+    let registry = EquipmentRegistry::new();
+    let cfg = config_for_class("Portable Heater");
+
+    let mut eq = registry
+        .create("Portable Heater", cfg.clone())
+        .expect("registry must create Portable Heater");
+    let env = env_for_class("Portable Heater");
+    eq.init(&cfg, &env).expect("init must succeed");
+
+    let valid = ControlSignal::PowerSetpoint {
+        active_power_w: 1_500.0,
+        reactive_power_var: None,
+        min_soc: None,
+        max_soc: None,
+    };
+    let invalid = ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(21.0),
+        cooling_setpoint_c: None,
+        deadband_c: None,
+    };
+
+    assert_equipment_lifecycle(eq.as_mut(), &env, valid, invalid);
+}
+
 // ---------------------------------------------------------------------------
 // Stage 2: Battery
 // ---------------------------------------------------------------------------
@@ -701,6 +730,17 @@ fn typed_config_for_class(class: &str) -> EquipmentConfig {
                 fraction_load_served: None,
                 setpoint: HvacSetpointConfig::default(),
             },
+        ),
+        "Portable Heater" => config_mixed(
+            class,
+            class,
+            &[
+                ("zone_id", 1.0),
+                ("rated_power_w", 1_500.0),
+                ("radiant_fraction", 0.0),
+                ("deadband_c", 1.0),
+            ],
+            &[],
         ),
         "Gas Boiler" => typed_alias_config(
             class,
@@ -2433,6 +2473,7 @@ fn required_read_back(class: &str) -> Option<&'static [&'static str]> {
         "EV" | "Electric Vehicle" => Some(&["battery_capacity_j", "max_charging_power_w"]),
         // The generators: the rated output the dispatch commits.
         "Gas Generator" | "Gas Fuel Cell" => Some(&["rated_power_w"]),
+        "Portable Heater" => Some(&["rated_power_w", "radiant_fraction"]),
         // The scheduled loads: the usage multiplier scales their schedule.
         // "Scheduled EV" is one of them (its physics is the charging
         // schedule, not a pack model), so it requires the multiplier, not

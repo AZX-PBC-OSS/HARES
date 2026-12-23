@@ -311,7 +311,11 @@ pub fn validate_zip_load(zip: &ZipLoad) -> Result<(), String> {
             zip.zp, zip.ip, zip.pp
         ));
     }
-    if zip.pf != 0.0 {
+    // A unity-power-factor row with all-zero reactive coefficients has an
+    // identically zero reactive side: tan(acos(1)) is zero, so the reactive
+    // polynomial never contributes and the zero-coefficient row is valid.
+    let unity_pf_zero_reactive = zip.pf == 1.0 && zip.zq == 0.0 && zip.iq == 0.0 && zip.pq == 0.0;
+    if zip.pf != 0.0 && !unity_pf_zero_reactive {
         let reactive_sum = zip.zq + zip.iq + zip.pq;
         if (reactive_sum - ZIP_SUM_TARGET).abs() > ZIP_SUM_TOLERANCE {
             return Err(format!(
@@ -598,6 +602,7 @@ pub const ZIP_CLASS_NAMES: &[&str] = &[
     "Electric Baseboard",
     "Electric Furnace",
     "Electric Boiler",
+    "Portable Heater",
     "Air Conditioner",
     "ASHP Cooler",
     "MSHP Cooler",
@@ -812,6 +817,18 @@ pub fn zip_defaults_for_class(class_name: &str) -> Option<ZipLoad> {
         pq: 0.0,
         pf: 1.0,
     };
+    // Portable plug-in resistance heater: pure impedance element with unity
+    // power factor and no reactive component.
+    const PORTABLE_HEATER: ZipLoad = ZipLoad {
+        zp: 1.0,
+        ip: 0.0,
+        pp: 0.0,
+        v0: 1.0,
+        zq: 0.0,
+        iq: 0.0,
+        pq: 0.0,
+        pf: 1.0,
+    };
     // Electric Resistance Water Heater — constant impedance (OCHRE CSV row 17)
     const RESISTANCE_WATER_HEATER: ZipLoad = ZipLoad {
         zp: 1.0,
@@ -895,6 +912,7 @@ pub fn zip_defaults_for_class(class_name: &str) -> Option<ZipLoad> {
         // compressor motor class as air-source heat pumps (pf 0.84).
         "GSHP Heater" | "WSHP Heater" => Some(HVAC_HEAT_PUMP),
         "Electric Baseboard" | "Electric Furnace" | "Electric Boiler" => Some(RESISTANCE),
+        "Portable Heater" => Some(PORTABLE_HEATER),
         "Air Conditioner" | "ASHP Cooler" | "MSHP Cooler" | "Room AC" => Some(HVAC_COOLING),
         // HARES extension: ground/water-source cooling is the same compressor
         // motor class as air-source cooling equipment (pf 0.96).

@@ -200,6 +200,8 @@ pub const CANONICAL_EQUIPMENT_NAMES: &[&str] = &[
     "Exterior Lighting",
     "Basement Lighting",
     "Garage Lighting",
+    // Dedicated plug loads
+    "Portable Heater",
     // Event-based loads
     "EventBasedLoad",
     "Clothes Washer",
@@ -236,6 +238,7 @@ impl EquipmentRegistry {
             errors: HashMap::new(),
         };
         crate::scheduled_load::register_with_registry(&mut registry);
+        crate::portable_heater::register_with_registry(&mut registry);
         crate::hvac::furnace::register_with_registry(&mut registry);
         crate::hvac::baseboard::register_with_registry(&mut registry);
         crate::hvac::boiler::register_with_registry(&mut registry);
@@ -655,6 +658,7 @@ pub fn config_type_for_class(class: &str) -> Option<&'static str> {
         }
         "EventBasedLoad" | "Cooking Range" | "Microwave" => Some("EventBasedLoad"),
         "Clothes Washer" | "Dishwasher" | "Clothes Dryer" => Some("WetAppliance"),
+        "Portable Heater" => Some("PortableHeater"),
         "Lighting" | "Plug Loads" | "Other" | "Refrigerator" | "Freezer" | "MELs" | "TV"
         | "Well Pump" | "Pool Pump" | "Pool Heater" | "Spa Pump" | "Spa Heater" | "Gas Grill"
         | "Gas Fireplace" | "Gas Lighting" | "Ceiling Fan" | "Indoor Lighting"
@@ -791,7 +795,7 @@ pub fn unavailable_period_rows(class: &str) -> &'static [UnavailableRow] {
         // bridge is not an end use; the remaining loads' columns are no
         // rows of the table.
         "PV" | "Gas Generator" | "Gas Fuel Cell" | "Protocol Bridge" | "EventBasedLoad"
-        | "Microwave" | "Basement Lighting" => NONE,
+        | "Microwave" | "Basement Lighting" | "Portable Heater" => NONE,
         _ => NONE,
     }
 }

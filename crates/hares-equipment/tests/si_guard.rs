@@ -671,6 +671,9 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/pv/tests/optics_bifacial.rs",
     "crates/hares-equipment/src/pv/tests/voltage_response.rs",
     "crates/hares-equipment/src/scheduled_load.rs",
+    // The portable heater writes the shared reporting-key telemetry names
+    // (ELECTRIC_KW, REACTIVE_POWER_KVAR) through cache fields mirroring them.
+    "crates/hares-equipment/src/portable_heater.rs",
     "crates/hares-equipment/src/ventilation.rs",
     "crates/hares-equipment/src/water_heater/gas.rs",
     "crates/hares-equipment/src/water_heater/heat_pump_wh.rs",

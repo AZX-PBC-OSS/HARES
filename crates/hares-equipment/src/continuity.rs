@@ -137,9 +137,9 @@ pub struct EventBasedLoadContinuityState {
     pub equipment_class: String,
     /// The donor's phase at replacement time.
     pub phase: EventBasedLoadPhase,
-    /// Duration of the donor's current phase [s]; zero while `Idle`.
+    /// Duration of the donor's current phase `[s]`; zero while `Idle`.
     pub phase_duration_s: f64,
-    /// Seconds remaining in the donor's current phase [s]; zero while `Idle`.
+    /// Seconds remaining in the donor's current phase `[s]`; zero while `Idle`.
     pub remaining_phase_s: f64,
     /// Whether the donor's active clock belongs to deterministic schedule
     /// replay rather than the stochastic fallback's configured phase.
@@ -174,9 +174,9 @@ pub struct WetApplianceContinuityState {
     pub active: bool,
     /// Index of the donor's current cycle phase; zero while inactive.
     pub phase_index: usize,
-    /// Duration of the donor's current phase [s]; zero while inactive.
+    /// Duration of the donor's current phase `[s]`; zero while inactive.
     pub phase_duration_s: f64,
-    /// Seconds elapsed in the donor's current phase [s]; zero while inactive.
+    /// Seconds elapsed in the donor's current phase `[s]`; zero while inactive.
     pub elapsed_in_phase_s: f64,
     /// The donor's stochastic stream identity.
     pub rng_stream: RngStream,

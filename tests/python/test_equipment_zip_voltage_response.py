@@ -850,3 +850,57 @@ class TestZipClassOverrides:
         assert via_constructor.equipment_zip("Indoor Lighting") == via_method.equipment_zip(
             "Indoor Lighting"
         )
+
+
+def test_portable_heater_is_pure_resistive_v_squared():
+    import hares
+
+    def heater_power_at(voltage_pu: float) -> tuple[float, float]:
+        dwelling = make_dwelling(duration_s=600, time_res_s=60)
+        dwelling.clear_equipment()
+        dwelling.add_equipment(
+            hares.PortableHeater(
+                "Portable Heater",
+                rated_power_w=1500.0,
+                radiant_fraction=0.25,
+                initial_on=True,
+                zone_id=1,
+            )
+        )
+        dwelling.set_grid_voltage(voltage_pu)
+        dwelling.step()
+        heater = next(
+            eq for eq in dwelling.equipment() if eq.name == "Portable Heater"
+        )
+        return (
+            heater.core_output.electric_w,
+            heater.telemetry()["total_sensible_gain_w"],
+        )
+
+    dwelling = make_dwelling(duration_s=600, time_res_s=60)
+    dwelling.clear_equipment()
+    dwelling.add_equipment(
+        hares.PortableHeater(
+            "Portable Heater", rated_power_w=1500.0, zone_id=1
+        )
+    )
+    row = dwelling.equipment_zip("Portable Heater")
+    assert row == {
+        "zp": 1.0,
+        "ip": 0.0,
+        "pp": 0.0,
+        "zq": 0.0,
+        "iq": 0.0,
+        "pq": 0.0,
+        "pf": 1.0,
+        "v0": 1.0,
+        "real_power_zip_applies": True,
+    }
+
+    nominal_power, nominal_sensible = heater_power_at(1.0)
+    assert nominal_power == pytest.approx(1500.0, rel=1e-12)
+    assert nominal_sensible == pytest.approx(nominal_power, rel=1e-12)
+    for voltage_pu in (0.9, 0.7, 0.5):
+        power, sensible = heater_power_at(voltage_pu)
+        assert power == pytest.approx(1500.0 * voltage_pu * voltage_pu, rel=1e-12)
+        assert sensible == pytest.approx(power, rel=1e-12)

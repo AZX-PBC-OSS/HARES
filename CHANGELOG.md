@@ -13,6 +13,18 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: dedicated `PortableHeater` equipment and the registered `"Portable
+  Heater"` equipment spec. The plug-in resistance heater applies a pure
+  impedance voltage-squared response, converts all served electric input to
+  convective and radiant internal gains, and supports local thermostat,
+  one-shot power-setpoint, sticky mode, load-fraction, and immediate
+  power-limit control with deterministic precedence. It remains outside
+  central HVAC planning, operable-window interlocks, and seasonal HVAC
+  efficiency accounting, books energy under plug loads, and has a versioned
+  equipment checkpoint. Python blueprint and live add/replace accept the
+  typed wrapper. Global checkpoint, thermal snapshot, and filesystem envelope
+  versions are unchanged.
+
 - Added: unified typed equipment lowering and transactional live roster
   mutation. `BlueprintEquipmentInput` and `EquipmentInput` accept every typed
   HVAC, water-heater, and appliance config wrapper, and

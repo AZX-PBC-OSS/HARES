@@ -2447,6 +2447,15 @@ def _appliance_cases() -> list[
                 annual_electric_j=200.0 * 3.6e6,
             ),
         ),
+        (
+            "PortableHeater",
+            lambda n: hares.PortableHeater(
+                n,
+                rated_power_w=1500.0,
+                radiant_fraction=0.25,
+                zone_id=1,
+            ),
+        ),
     ]
 
 
@@ -3902,3 +3911,149 @@ def test_replace_appliance_preserve_rejects_cross_appliance_mismatch_atomically(
     assert dryer_dw.save_state() == dryer_before
     assert dryer_dw.resolved_model() == dryer_model
     assert "Clothes Dryer" in dryer_dw.equipment_names()
+
+
+def test_live_portable_heater_first_law_controls_replace_and_checkpoint():
+    dw = make_dwelling(duration_s=6 * 3600, time_res_s=900, metrics=False, verbosity=-1)
+    dw.clear_equipment()
+    dw.add_equipment(
+        hares.PortableHeater(
+            "Portable Heater",
+            rated_power_w=1500.0,
+            radiant_fraction=0.25,
+            initial_on=True,
+            zone_id=1,
+        )
+    )
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    descriptor = heater.descriptor
+    assert descriptor.end_use == hares.EndUse.PLUG_LOADS
+    assert descriptor.stage == hares.ExecutionStage.Independent
+    assert hares.CoreCapabilities.THERMAL not in descriptor.core_capabilities
+    assert hares.ControlCapabilities.THERMAL_SETPOINT not in descriptor.control_capabilities
+    assert hares.ControlCapabilities.POWER_SETPOINT in descriptor.control_capabilities
+    assert hares.ControlCapabilities.POWER_LIMIT in descriptor.control_capabilities
+    assert hares.ControlCapabilities.LOAD_FRACTION in descriptor.control_capabilities
+    assert hares.ControlCapabilities.MODE_OVERRIDE in descriptor.control_capabilities
+    assert dw.thermostat_axes("Portable Heater") is None
+    assert dw.usage_group_targets("@plug_loads") == []
+    assert dw.equipment_zip("Portable Heater") == {
+        "zp": 1.0,
+        "ip": 0.0,
+        "pp": 0.0,
+        "zq": 0.0,
+        "iq": 0.0,
+        "pq": 0.0,
+        "pf": 1.0,
+        "v0": 1.0,
+        "real_power_zip_applies": True,
+    }
+
+    step = dw.step()
+    assert step["net_electric_power_w"] == pytest.approx(1500.0, abs=1e-6)
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    assert heater.core_output.electric_w == pytest.approx(1500.0)
+    assert heater.core_output.reactive_power_var == 0.0
+    assert heater.core_output.operating_mode == "Heating"
+    assert heater.core_output.thermal_output_w is None
+    telemetry = heater.telemetry()
+    assert telemetry["total_sensible_gain_w"] == pytest.approx(1500.0)
+    assert telemetry["latent_gain_w"] == 0.0
+    assert not dw.validate_control(
+        "Portable Heater", hares.ControlSignal.thermal_setpoint(heat_c=21.0)
+    )
+    assert not dw.validate_control(
+        "Portable Heater", hares.ControlSignal.mode_override(hares.Mode.Standby)
+    )
+    assert dw.validate_control(
+        "Portable Heater", hares.ControlSignal.mode_override(hares.Mode.Heating)
+    )
+
+    dw.apply_control(
+        "Portable Heater", hares.ControlSignal.mode_override(hares.Mode.Off)
+    )
+    dw.step()
+    assert (
+        next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+        .core_output.electric_w
+        == 0.0
+    )
+    dw.apply_control(
+        "Portable Heater", hares.ControlSignal.mode_override_release()
+    )
+    dw.apply_control(
+        "Portable Heater", hares.ControlSignal.load_fraction(0.5)
+    )
+    dw.apply_control(
+        "Portable Heater",
+        hares.ControlSignal.power_limit(max_power_w=600.0),
+    )
+    dw.step()
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    assert heater.core_output.electric_w == pytest.approx(600.0)
+    dw.apply_control(
+        "Portable Heater",
+        hares.ControlSignal.power_setpoint(active_power_w=800.0),
+    )
+    dw.step()
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    assert heater.core_output.electric_w == pytest.approx(600.0)
+
+    dw.replace_equipment(
+        "Portable Heater",
+        hares.PortableHeater(
+            "Portable Heater",
+            rated_power_w=1000.0,
+            initial_on=True,
+            zone_id=1,
+        ),
+    )
+    dw.apply_control(
+        "Portable Heater", hares.ControlSignal.load_fraction(0.8)
+    )
+    dw.step()
+    heater = next(eq for eq in dw.equipment() if eq.name == "Portable Heater")
+    assert heater.core_output.electric_w == pytest.approx(800.0)
+
+    before_preserve = dw.save_state()
+    with pytest.raises(HaresEquipmentError, match="continuity"):
+        dw.replace_equipment(
+            "Portable Heater",
+            hares.PortableHeater(
+                "Portable Heater",
+                rated_power_w=900.0,
+                initial_on=True,
+                zone_id=1,
+            ),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before_preserve
+
+    saved = dw.save_state()
+    restored = make_dwelling(
+        duration_s=6 * 3600, time_res_s=900, metrics=False, verbosity=-1
+    )
+    restored.clear_equipment()
+    restored.add_equipment(
+        hares.PortableHeater(
+            "Portable Heater",
+            rated_power_w=1500.0,
+            radiant_fraction=0.25,
+            initial_on=True,
+            zone_id=1,
+        )
+    )
+    restored.replace_equipment(
+        "Portable Heater",
+        hares.PortableHeater(
+            "Portable Heater",
+            rated_power_w=1000.0,
+            initial_on=True,
+            zone_id=1,
+        ),
+    )
+    restored.load_state(saved)
+    expected_step = dw.step()
+    restored_step = restored.step()
+    assert restored_step == expected_step
+    assert json.loads(restored.save_state()) == json.loads(dw.save_state())

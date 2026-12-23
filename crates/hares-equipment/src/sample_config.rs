@@ -99,6 +99,15 @@ pub fn sample_config_for_class(class: &str) -> Option<EquipmentConfig> {
                 setpoint: HvacSetpointConfig::default(),
             },
         ),
+        "Portable Heater" => {
+            let mut raw: HashMap<String, ConfigValue> = HashMap::new();
+            raw.insert("zone_id".to_string(), ConfigValue::Float(1.0));
+            raw.insert("rated_power_w".to_string(), ConfigValue::Float(1_500.0));
+            raw.insert("radiant_fraction".to_string(), ConfigValue::Float(0.0));
+            raw.insert("deadband_c".to_string(), ConfigValue::Float(1.0));
+            raw.insert("initial_on".to_string(), ConfigValue::Bool(false));
+            EquipmentConfig::raw(class.to_string(), class.to_string(), raw)
+        }
         "Gas Boiler" => typed_alias_config(
             class,
             GasBoilerConfig {

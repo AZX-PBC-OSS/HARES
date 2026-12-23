@@ -31,6 +31,7 @@ pub mod inverter_limit;
 pub(crate) mod load_zone;
 pub mod ndinterp;
 pub(crate) mod pack_electrical;
+pub mod portable_heater;
 pub mod protocol_bridge;
 pub mod pv;
 pub mod raw_params;

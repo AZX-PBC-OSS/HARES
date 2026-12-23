@@ -24,7 +24,7 @@ The real and reactive polynomials each normalise to sum ≈1.0 so that the model
 | Field | Meaning |
 |-------|---------|
 | `zp`, `ip`, `pp` | Real-power Z/I/P fractions (must sum to ≈1.0) |
-| `zq`, `iq`, `pq` | Reactive-power Z/I/P fractions (must sum to ≈1.0 if pf ≠ 0) |
+| `zq`, `iq`, `pq` | Reactive-power Z/I/P fractions (must sum to ≈1.0 if pf ≠ 0, except the all-zero reactive row at pf = 1.0 where tan(acos(1)) is identically zero) |
 | `pf` | Power-factor magnitude; `0.0` = sentinel "no reactive" |
 | `v0` | Reference voltage [pu], default 1.0 |
 
@@ -94,6 +94,7 @@ Every class name and coefficient set below is verified in `crates/hares-physics/
 | GSHP/WSHP Cooler | 0.96 | 12.53 | −21.11 | 9.58 | HARES extension: same compressor class as ASHP |
 | Dehumidifier | 0.96 | 12.53 | −21.11 | 9.58 | HARES extension: cooling compressor behaviour |
 | Electric Baseboard/Furnace/Boiler | 1.0 | 0.15 | 0.86 | −0.01 | RESISTANCE row (Bokhari et al. 2014) |
+| Portable Heater | 1.0 | 0.0 | 0.0 | 0.0 | Pure resistance, unity pf (zero reactive polynomial) |
 | Gas Furnace | 0.87 | 0.50 | 0.62 | −0.12 | HARES extension: blower fan motor |
 | Gas Boiler | 0.84 | 14.78 | −23.71 | 9.93 | HARES extension: circulation pump motor |
 | Gas Water Heater | 0.87 | 0.50 | 0.62 | −0.12 | HARES extension: draft-inducer fan motor |
@@ -124,6 +125,7 @@ The real-power polynomial (`zp`, `ip`, `pp`) is also defined per class in the so
 | Tankless WH | 1.0 | No | Control electronics only |
 | Ideal HVAC | 1.0 | No | Q=Some(0.0) |
 | Electric Baseboard | 1.0 | No | Q=Some(0.0) |
+| Portable Heater | 1.0 | No | Q=Some(0.0), pure resistance |
 | ScheduledLoad/EventLoad | Per-class | No | Full ZIP with byte-identical arithmetic |
 | PV | 1.0 (configurable) | **Yes** | ReactiveSetpoint, PowerFactorSetpoint, PowerSetpoint-Q |
 | Battery | 1.0 (configurable) | **Yes** | ReactiveSetpoint, PowerFactorSetpoint, PowerSetpoint-Q; kVA clamp |

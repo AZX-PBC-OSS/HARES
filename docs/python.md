@@ -568,21 +568,23 @@ HVAC configs (`GasFurnace`, `ElectricFurnace`, `AirConditioner`, `RoomAC`,
 `GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`),
 all five water heaters (`GasWaterHeater`, `ElectricResistanceWH`,
 `HeatPumpWH`, `TanklessWaterHeater`, `IndirectTank`), both appliance configs
-(`CookingRange`, `ClothesDryer`), and for live mutations also `Battery`, `PV`,
-`EV`, `ProtocolBridge`, and `CustomEquipment`. The specialized `add_battery`,
-`add_pv`, `add_ev`, `add_ev_with_driver`, `add_protocol_bridge`, and
-`add_custom_equipment` methods keep their existing signatures and paths.
+(`CookingRange`, `ClothesDryer`), the plug-in `PortableHeater`, and for live
+mutations also `Battery`, `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment`.
+The specialized `add_battery`, `add_pv`, `add_ev`, `add_ev_with_driver`,
+`add_protocol_bridge`, and `add_custom_equipment` methods keep their existing
+signatures and paths.
 
-A typed HVAC, water-heater, or appliance config lowers through the shared spec
-pipeline in both entry points: defaults and DX resolution, `autosize=True`
-capacity and tank sizing, live fluid-loop allocation (an `IndirectTank` is
-coupled to a declared boiler fluid loop and never invents one), and schedule
-injection. `Battery`, `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment` keep
-their specialized construction and host-equipment paths. Each accepted live mutation
-refreshes `Dwelling.resolved_model()` (including `hvac_controller`, `der_1547`,
-and `inverter_capacity_va`), `Dwelling.hvac_stage_table()`, and the live port
-table; a rejected mutation leaves the dwelling unchanged. A mid-run change may
-introduce a new `Thermal`, `Humidity` (including dynamic-duct heating), or
+A typed HVAC, water-heater, appliance, or portable-heater config lowers through
+the shared spec pipeline in both entry points: defaults and DX resolution,
+`autosize=True` capacity and tank sizing, live fluid-loop allocation (an
+`IndirectTank` is coupled to a declared boiler fluid loop and never invents
+one), and schedule injection. `Battery`, `PV`, `EV`, `ProtocolBridge`, and
+`CustomEquipment` keep
+their specialized construction and host-equipment paths. Each accepted live
+mutation refreshes `Dwelling.resolved_model()` (including `hvac_controller`,
+`der_1547`, and `inverter_capacity_va`), `Dwelling.hvac_stage_table()`, and
+the live port table; a rejected mutation leaves the dwelling unchanged. A
+mid-run change may introduce a new `Thermal`, `Humidity` (including dynamic-duct heating), or
 non-conflicting `Fluid` port, and introduces a new end use while the active
 report schema stays frozen and `RunMetrics` end-use accounting evolves.
 Removing or replacing equipment invalidates observation plans compiled
@@ -606,9 +608,17 @@ geometry and circulation-pump parameters. `CookingRange` accepts gas,
 electric, and induction declarations (`fuel_type`, `is_induction`), and
 `ClothesDryer` accepts gas and electric/heat-pump declarations (`fuel_type`,
 `vented`, `combined_energy_factor`); both accept annual energy, power/timing,
-and gain overrides. The physics is described in
-[equipment/hvac.md](equipment/hvac.md) and
-[equipment/water-heater.md](equipment/water-heater.md).
+and gain overrides. `PortableHeater` takes a required positive finite
+`rated_power_w` plus optional `radiant_fraction` (default `0.0`, in `[0, 1]`),
+`local_setpoint_c`, `deadband_c` (default `1.0`), `initial_on` (default
+`false`), `zone_id`, and `electrical_bus_id`; it models a plug-in resistance
+heater as a `PLUG_LOADS` internal gain with a pure-resistance `V^2` ZIP row,
+unity Joule heating split into convective and radiant gains, and no central
+HVAC, window-interlock, or seasonal COP participation. Its replacement is
+`Fresh` only: `replace_equipment(..., transfer_state=True)` fails closed. The
+physics is described in [equipment/hvac.md](equipment/hvac.md),
+[equipment/water-heater.md](equipment/water-heater.md), and
+[equipment/loads.md](equipment/loads.md).
 
 ## DER grid codes and live updates
 

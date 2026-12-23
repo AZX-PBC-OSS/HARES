@@ -99,6 +99,7 @@ from ._hares import (
     ParsedWeather,
     PeakPowerKw,
     PlugInPolicy,
+    PortableHeater,
     PortDeclaration,
     PortDirection,
     PortType,
@@ -235,6 +236,7 @@ type BlueprintEquipmentInput = (
     | IndirectTank
     | CookingRange
     | ClothesDryer
+    | PortableHeater
 )
 
 type EquipmentInput = (
@@ -379,6 +381,7 @@ __all__ = [
     "PortDeclaration",
     "PortDirection",
     "PortType",
+    "PortableHeater",
     "PriceSignalView",
     "Priority",
     "ProtocolBridge",

@@ -150,6 +150,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_hvac::PyRoomAC>()?;
     m.add_class::<py_loads::PyCookingRange>()?;
     m.add_class::<py_loads::PyClothesDryer>()?;
+    m.add_class::<py_loads::PyPortableHeater>()?;
     m.add_class::<PyBattery>()?;
     m.add_class::<py_blueprint::PyDwellingBlueprint>()?;
     m.add_class::<py_blueprint::PyDwellingBlueprintRef>()?;

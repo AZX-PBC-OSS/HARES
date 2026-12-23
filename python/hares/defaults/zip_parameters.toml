@@ -53,6 +53,15 @@ iq = 0.86
 pq = -0.01
 pf = 1.0
 
+[portable_heater]
+zp = 1.0
+ip = 0.0
+pp = 0.0
+zq = 0.0
+iq = 0.0
+pq = 0.0
+pf = 1.0
+
 [air_conditioner]
 zp = 1.60
 ip = -2.69

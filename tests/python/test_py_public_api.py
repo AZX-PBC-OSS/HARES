@@ -73,6 +73,7 @@ class TestAllConsistency:
             hares.IndirectTank,
             hares.CookingRange,
             hares.ClothesDryer,
+            hares.PortableHeater,
         }
         assert blueprint == expected_blueprint
 
@@ -2013,3 +2014,43 @@ class TestInternationalSurface:
 
     def test_required_service_ampacity_is_callable(self) -> None:
         assert callable(hares.required_service_ampacity)
+
+
+def test_portable_heater_handle_and_constructor_validation() -> None:
+    heater = hares.PortableHeater(
+        "Portable",
+        1500.0,
+        radiant_fraction=0.25,
+        local_setpoint_c=20.0,
+        deadband_c=1.5,
+        initial_on=True,
+        zone_id=1,
+    )
+    assert_type(heater, hares.PortableHeater)
+    assert_type(heater.name, str)
+    assert_type(heater.rated_power_w, float)
+    assert_type(heater.radiant_fraction, float)
+    assert_type(heater.local_setpoint_c, float | None)
+    assert_type(heater.deadband_c, float)
+    assert_type(heater.initial_on, bool)
+    assert_type(heater.zone_id, int | None)
+    assert_type(heater.electrical_bus_id, int | None)
+    assert heater.name == "Portable"
+    assert heater.rated_power_w == 1500.0
+    assert heater.radiant_fraction == 0.25
+    assert heater.local_setpoint_c == 20.0
+    assert heater.deadband_c == 1.5
+    assert heater.initial_on is True
+    assert heater.zone_id == 1
+    assert heater.electrical_bus_id is None
+    assert "PortableHeater" in repr(heater)
+
+    for bad_power in (0.0, -100.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="rated_power_w"):
+            hares.PortableHeater("Bad", bad_power)
+    with pytest.raises(ValueError, match="radiant_fraction"):
+        hares.PortableHeater("Bad", 1500.0, radiant_fraction=1.5)
+    with pytest.raises(ValueError, match="deadband_c"):
+        hares.PortableHeater("Bad", 1500.0, deadband_c=0.0)
+    with pytest.raises(ValueError, match="local_setpoint_c"):
+        hares.PortableHeater("Bad", 1500.0, local_setpoint_c=float("nan"))

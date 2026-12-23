@@ -22,6 +22,8 @@ use arrow::record_batch::RecordBatch;
 use hares_core::{Dwelling, DwellingConfig, RunResult};
 use hares_equipment::Equipment;
 
+mod common;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -1289,5 +1291,87 @@ fn observation_end_use_rollup_conserves_the_hybrid_split() {
     assert!(
         saw_battery_charge,
         "the hybrid must book solar charging to the Battery leg"
+    );
+}
+
+/// A live Portable Heater books its electric input and internal-gain heat
+/// under `PLUG_LOADS`, leaving the HVAC seasonal-efficiency electric and
+/// delivered-heat denominators unchanged.
+#[test]
+fn portable_heater_books_plug_loads_and_leaves_hvac_denominators_unchanged() {
+    let overrides = serde_json::json!({
+        "Gas Furnace": {"fraction_load_served": 0.0},
+        "Air Conditioner": {"fraction_load_served": 0.0},
+    });
+    let mut dwelling = build_dwelling_with_overrides("base.xml", overrides, true, "verbosity = 8");
+    let mut spec =
+        common::sample_equipment_spec("Portable Heater", "Portable Heater", serde_json::json!({}));
+    spec.parameters
+        .insert("initial_on".into(), serde_json::json!(true));
+    spec.parameters
+        .insert("rated_power_w".into(), serde_json::json!(1500.0));
+    spec.parameters
+        .insert("radiant_fraction".into(), serde_json::json!(0.25));
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("portable heater adds live");
+
+    let result = dwelling
+        .simulate()
+        .expect("the portable-heater run completes");
+    let columns = report_columns(&result);
+    let column = |name: &str| -> Vec<f64> {
+        columns
+            .iter()
+            .find(|(column_name, _)| column_name == name)
+            .unwrap_or_else(|| panic!("the schema carries '{name}'"))
+            .1
+            .clone()
+    };
+    let portable = column("Portable Heater Electric Power (kW)");
+    let plug_loads = column("Plug Loads End Use Electric Power (kW)");
+    let hvac_electric = column("HVAC Heating End Use Electric Power (kW)");
+    let hvac_delivered = column("HVAC Heating Delivered (W)");
+
+    let mut active_rows = 0usize;
+    for row in 0..portable.len() {
+        assert_eq!(
+            portable[row], 1.5,
+            "row {row}: the 1.5 kW element draws its rated power at nominal voltage"
+        );
+        assert!(
+            plug_loads[row] >= portable[row] - 1e-9,
+            "row {row}: the Plug Loads aggregate includes the portable heater"
+        );
+        assert_eq!(
+            hvac_electric[row], 0.0,
+            "row {row}: the portable heater is not HVAC electric input"
+        );
+        assert_eq!(
+            hvac_delivered[row], 0.0,
+            "row {row}: the portable heater internal gain is not HVAC delivered heat"
+        );
+        active_rows += 1;
+    }
+    assert!(active_rows > 0, "the run carries rows");
+
+    let metrics = result.metrics.as_ref().expect("metrics requested");
+    let plug_energy = metrics
+        .total_energy_kwh
+        .per_end_use
+        .get("plug_loads")
+        .copied()
+        .unwrap_or(0.0);
+    assert!(
+        plug_energy > 0.0,
+        "the portable heater's energy books under Plug Loads: {plug_energy}"
+    );
+    assert!(
+        metrics.efficiency.hvac_heating_cop.is_none(),
+        "portable heater heat must not populate the HVAC heating COP numerator"
+    );
+    assert!(
+        metrics.efficiency.hvac_cooling_cop.is_none(),
+        "portable heater input must not populate an HVAC cooling denominator"
     );
 }
