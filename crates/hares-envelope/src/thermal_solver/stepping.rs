@@ -2269,6 +2269,7 @@ impl ThermalSolver {
             Some(diag) => self.diag_coupling_buf.clone_from(diag),
             None => self.diag_coupling_buf.clear(),
         }
+        self.invalidate_shared_prefix();
         self.invalidate_woodbury_factorization();
     }
 

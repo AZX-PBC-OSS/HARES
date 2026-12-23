@@ -318,6 +318,9 @@ pub(crate) struct TailGainKey {
     pub(crate) output_index: usize,
     pub(crate) input_index: usize,
     pub(crate) mode: TailGainMode,
+    /// Coupling-operator generation this gain was computed against; changes
+    /// on every factorization or coupling invalidation.
+    pub(crate) coupling_generation: u64,
 }
 
 /// Which coupling operator produced a cached scalar-tail gain.
@@ -326,6 +329,20 @@ pub(crate) enum TailGainMode {
     Uncoupled,
     IdentityCoupled,
     ColumnCoupled,
+}
+
+/// Order-sensitive fingerprint of an identity/legacy coupling slice's
+/// state indices and damping coefficients; driving temperatures only affect
+/// the tail RHS, not the cached gain vector or effective gain.
+fn identity_coupling_generation(couplings: &[(usize, f64, f64)]) -> u64 {
+    let mut generation = 0xcbf2_9ce4_8422_2325_u64;
+    for &(idx, damping, _) in couplings {
+        for word in [idx as u64, damping.to_bits()] {
+            generation ^= word;
+            generation = generation.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+    }
+    generation
 }
 
 impl SolveScratch {
@@ -416,12 +433,18 @@ impl SolveScratch {
         self.gain_cache_key
     }
 
+    /// Clears the same-step scalar-tail gain/effective-gain cache because the
+    /// coupling operator or model it was computed against changed.
+    pub(crate) fn invalidate_gain_cache(&mut self) {
+        self.gain_cache_key = None;
+        self.gain_cache_effective_gain = 0.0;
+    }
+
     /// Marks the shared prefix and any same-step tail gain cache as stale so a
     /// tail cannot read old buffers.
     pub(crate) fn invalidate_prefix(&mut self) {
         self.prefix_input_dim = None;
-        self.gain_cache_key = None;
-        self.gain_cache_effective_gain = 0.0;
+        self.invalidate_gain_cache();
     }
 }
 
@@ -482,6 +505,9 @@ pub struct WoodburyScratch {
     /// Dedicated committed `q` isolated from trial solves.
     committed_q: Vec<f64>,
     committed_m: usize,
+    /// Monotonic generation incremented whenever the active factorization is
+    /// invalidated or replaced, so callers can key coupling-dependent caches.
+    coupling_generation: u64,
 }
 
 impl WoodburyScratch {
@@ -510,6 +536,7 @@ impl WoodburyScratch {
             committed_b_u: DVector::zeros(state_dim),
             committed_q: vec![0.0; max_couplings],
             committed_m: 0,
+            coupling_generation: 0,
         }
     }
 
@@ -565,6 +592,14 @@ impl WoodburyScratch {
         self.input_cols.clear();
         self.conductances.clear();
         self.driving_temps.clear();
+        self.coupling_generation = self.coupling_generation.wrapping_add(1);
+    }
+
+    /// Generation of the active coupling factorization, incremented on every
+    /// factorization attempt and invalidation.
+    #[must_use]
+    pub(crate) fn coupling_generation(&self) -> u64 {
+        self.coupling_generation
     }
 
     /// Whether this scratch holds a valid factorization for exactly
@@ -1385,6 +1420,7 @@ impl StateSpaceModel {
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
         self.validate_scalar_solve_inputs(x, u, scratch)?;
+        scratch.invalidate_gain_cache();
         self.fill_shared_prefix(x, u, scratch);
         self.solve_identity_coupled_tail(x, u, target, couplings, scratch)
     }
@@ -1438,6 +1474,7 @@ impl StateSpaceModel {
             output_index: target.output_index,
             input_index: target.input_index,
             mode: TailGainMode::IdentityCoupled,
+            coupling_generation: identity_coupling_generation(couplings),
         };
         let effective_gain = if let Some(cached) = scratch.cached_effective_gain(gain_key) {
             cached
@@ -2068,6 +2105,7 @@ impl StateSpaceModel {
             output_index: target.output_index,
             input_index: target.input_index,
             mode: TailGainMode::ColumnCoupled,
+            coupling_generation: scratch.coupling_generation(),
         };
         let effective_gain = if let Some(cached) = solve.cached_effective_gain(gain_key) {
             cached
@@ -2112,6 +2150,7 @@ impl StateSpaceModel {
         scratch: &mut WoodburyScratch,
     ) -> Result<f64> {
         self.validate_scalar_solve_inputs(x, u, solve)?;
+        solve.invalidate_gain_cache();
         self.factor_column_couplings(couplings, scratch)?;
         self.fill_shared_prefix(x, u, solve);
         self.solve_column_coupled_tail(u, target, solve, scratch)
@@ -2367,6 +2406,7 @@ impl StateSpaceModel {
             output_index,
             input_index,
             mode: TailGainMode::Uncoupled,
+            coupling_generation: 0,
         };
         let effective_gain = if let Some(cached) = scratch.cached_effective_gain(gain_key) {
             cached
@@ -2498,6 +2538,7 @@ impl StateSpaceModel {
         scratch: &mut SolveScratch,
     ) -> Result<f64> {
         self.validate_scalar_solve_inputs(x, u, scratch)?;
+        scratch.invalidate_gain_cache();
         self.fill_shared_prefix(x, u, scratch);
         self.solve_uncoupled_tail(x, u, y_target, output_index, input_index, scratch)
     }

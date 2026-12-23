@@ -2846,6 +2846,7 @@ impl ThermalSolver {
     fn invalidate_woodbury_factorization(&mut self) {
         self.woodbury_factorized_model = None;
         self.woodbury_scratch.invalidate_factorization();
+        self.solve_scratch.invalidate_gain_cache();
         self.invalidate_floor_buoyancy_solve_cache();
     }
 
@@ -2882,6 +2883,8 @@ impl ThermalSolver {
             }
         }
         self.woodbury_factorized_model = None;
+        self.solve_scratch.invalidate_gain_cache();
+        self.invalidate_floor_buoyancy_solve_cache();
         #[cfg(test)]
         {
             self.woodbury_factorizations += 1;
