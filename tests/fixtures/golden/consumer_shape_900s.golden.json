@@ -3,8 +3,8 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "c6d170d27f19b2b69c989d41afa7c065952082d192412e9e9ceb600482797d71",
-  "git_head": "785f3bbd44d8ee06b3497573257c3618e94f8966",
-  "git_dirty": true,
+  "git_head": "0847993f7ee3810a52308265fd84b17a7432d410",
+  "git_dirty": false,
   "metrics": [
     {
       "comfort_hours": {

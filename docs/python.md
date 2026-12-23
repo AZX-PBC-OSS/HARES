@@ -1952,11 +1952,13 @@ Maturin builds against the Python in the active virtualenv. Verify with
   leakage adds positive latent heat. Ideal reachability searches lower
   admissible operating points when the maximum-sensible point is
   latent-dominated and certifies the selected point through the committing
-  control and duct composition. Re-captured `consumer_shape_900s`: the first
-  changed step now runs the air conditioner at `0.7221498205857758 kW` instead
-  of holding it off, annual cooling delivery is `3677.2552065204304 kWh`
-  instead of `3670.823396158762 kWh`, unmet load is `101.75 h` instead of
-  `103.75 h`, and comfort time is `8658.25 h` instead of `8656.25 h`.
+  control and duct composition. `consumer_shape_900s` was re-captured cleanly
+  from the committed tree at `0847993f7` with `git_dirty=false`; the first
+  changed step now runs the air conditioner at `0.7221498205857758 kW`
+  instead of holding it off, annual cooling delivery is
+  `3677.2552065204304 kWh` instead of `3670.823396158762 kWh`, unmet load is
+  `101.75 h` instead of `103.75 h`, and comfort time is `8658.25 h` instead of
+  `8656.25 h`.
 - 2026-12-22: Pre-thermal non-HVAC port refresh, dual-bound ideal HVAC
   control, and BESTEST gross south-wall and rural-terrain geometry. The
   dwelling pipeline refreshes the thermal solver's prepared non-HVAC port
