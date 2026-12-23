@@ -994,8 +994,9 @@ impl StepPipeline {
 
                     // Step 1e: collect ideal targets and solve capacities.
                     // When the natural-ventilation interlock does not consume
-                    // the solved delivery, defer the ideal-capacity solve to
-                    // the pre-thermal refresh so it runs once against the
+                    // the solved delivery and the roster can deposit non-HVAC
+                    // port gains after prepare, defer the ideal-capacity solve
+                    // to the pre-thermal refresh so it runs once against the
                     // current non-HVAC ports instead of being repeated after
                     // independent and electrical equipment step.
                     if nv_closes {
@@ -1349,6 +1350,12 @@ impl StepPipeline {
         Ok(())
     }
 
+    fn has_non_hvac_equipment(d: &Dwelling) -> bool {
+        d.equipment
+            .iter()
+            .any(|equipment| !equipment.descriptor().end_use.is_hvac())
+    }
+
     /// Refresh the thermal solver's prepared non-HVAC port background to the
     /// exact current ports after non-HVAC equipment has stepped, clear the
     /// previous step's late-arrival delta, and re-solve and re-dispatch ideal
@@ -1404,9 +1411,11 @@ impl StepPipeline {
                 d.control_dispatcher.queue(req);
             }
             d.dispatch_ideal_reconciliation_pass()?;
-            for &idx in &d.roster.equipment_execution_order {
-                if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
-                    d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+            if Self::has_non_hvac_equipment(d) {
+                for &idx in &d.roster.equipment_execution_order {
+                    if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                        d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+                    }
                 }
             }
         }
