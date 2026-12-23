@@ -839,6 +839,65 @@ print(dw.telemetry().dr_non_addressable_signals)
 print(dw.telemetry().equipment()["remote_dr_addressable"])
 ```
 
+## Live duct sealing
+
+Ducted HVAC units (furnaces, central air conditioners, and heat-pump heaters
+and coolers) expose their live duct distribution and accept mid-simulation
+duct-sealing updates without replacing equipment. `Dwelling.duct_distribution(name)`
+returns a `DuctDistributionDict` for an HVAC unit with a duct distribution and
+`None` for equipment without one; an unknown name raises `HaresEquipmentError`:
+
+```python
+distribution: DuctDistributionDict | None = dw.duct_distribution("Gas Furnace")
+assert distribution is not None
+distribution = {
+    "mode": "static",                   # "static", "dynamic", or "legacy"
+    "effective_duct_dse": 0.8,
+    "served_fraction": 0.8,
+    "duct_loss_fraction": 0.0,
+    "supply_leakage_frac": 0.04,
+    "return_leakage_frac": 0.02,
+    "supply_r_m2_k_w": 1.0,
+    "return_r_m2_k_w": 1.0,
+    "supply_ua_w_k": 20.0,
+    "return_ua_w_k": 10.0,
+    "fallback_served_fraction": None,   # dynamic ASHRAE 152 fallback, None when unrepresentable
+}
+```
+
+`DuctDistributionDict` and `DuctDistributionModeName` are exported from
+`hares`. `update_duct_sealing(name, ...)` updates one unit's live duct
+configuration atomically and returns its effective distribution system
+efficiency verbatim: the static split's `served_fraction` for direct-DSE and
+static ASHRAE 152 units, `1.0` for a live dynamic-duct unit, and the legacy
+effective DSE for a legacy unit. `seal_all_ducts(...)` applies the same update
+to every ducted HVAC unit atomically and returns how many changed:
+
+```python
+dse: float = dw.update_duct_sealing(
+    "Gas Furnace",
+    supply_leakage_frac=0.04,
+    return_leakage_frac=0.02,
+    supply_r_m2_k_w=3.0,
+    return_r_m2_k_w=3.0,
+    dse=0.85,
+)
+changed: int = dw.seal_all_ducts(dse=0.85)
+```
+
+Omitted keywords leave the corresponding field unchanged; an empty update, a
+non-finite or out-of-range value (leakage outside `[0, 1)`, R-value `<= 0`,
+`dse` outside `(0, 1]`), an unknown name, or a non-ducted or non-HVAC target
+raises `HaresEquipmentError` without mutating the dwelling. Numeric keywords
+reject Python `bool` with `TypeError`. A valid update that changes nothing
+returns the current DSE or `0` without recording a replay blocker; an
+effective change records the equipment-changed replay blocker. On a dynamic
+duct unit an R-value update also recomputes the matching duct conductance UA
+from the updated insulation so losses drop immediately. Sealing or unsealing
+extends the live thermal and humidity port layout monotonically when a
+dynamic model or duct-loss share declares new zones, and a checkpoint restore
+rebuilds those ports so the restored dwelling resumes bit-identically.
+
 ## Natural ventilation
 
 Operable windows carry a validated control policy: the frozen

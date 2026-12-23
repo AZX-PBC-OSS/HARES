@@ -25,7 +25,7 @@ use hares_equipment::{
     HeatPumpCommonConfig, HeatPumpHeaterConfig, HvacSetpointConfig,
 };
 use hares_types::telemetry_keys as tk;
-use hares_types::{EndUse, OperatingMode, ZoneId};
+use hares_types::{DuctDistributionMode, DuctSealingUpdate, EndUse, OperatingMode, ZoneId};
 
 #[path = "../../../tests/support/hvac_assembled.rs"]
 mod hvac_assembled;
@@ -693,13 +693,14 @@ fn dynamic_step_snapshot(dwelling: &Dwelling, name: &str) -> Vec<u64> {
 }
 
 /// Dynamic heating checkpoints resume bitwise on the first post-restore step,
-/// with every checkpoint version unchanged.
+/// with the global checkpoint version unchanged and the furnace's duct-state
+/// version advanced.
 #[test]
 fn dynamic_ducted_heating_checkpoints_resume_bitwise() {
     assert_eq!(hares_core::CHECKPOINT_VERSION, 40);
     assert_eq!(
         <hares_equipment::hvac::furnace::ElectricFurnace as Equipment>::checkpoint_version(),
-        5
+        6
     );
 
     for (label, add) in [
@@ -1026,5 +1027,453 @@ fn synthetic_hpxml_dynamic_duct_checkpoint_parity() {
                 geometry.name
             );
         }
+    }
+}
+
+/// A ducted electric furnace whose dynamic geometry is complete except for
+/// its leakage fractions: init resolves the Tier 3 static split (no humidity
+/// ports), and a live sealing update supplying both leakage fractions
+/// activates the dynamic coupled model and its humidity ports.
+fn add_latent_dynamic_ducted_furnace(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
+            zone_id: Some(SERVED_ZONE.0),
+            capacity_w,
+            eir: 1.0,
+            fraction_load_served: Some(1.0),
+            fan_power_w: Some(300.0),
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(HEATING_SETPOINT_C),
+                cooling_setpoint_c: Some(35.0),
+                ..Default::default()
+            },
+            ducts: DuctConfig {
+                duct_zone_id: Some(DUCT_ZONE.0),
+                duct_zone_type: Some("attic_vented".to_string()),
+                duct_house_volume_m3: Some(500.0),
+                duct_supply_ua_w_k: Some(30.0),
+                duct_return_ua_w_k: Some(12.0),
+                duct_supply_area_m2: Some(20.0),
+                duct_return_area_m2: Some(10.0),
+                duct_supply_r_m2_k_w: Some(1.0),
+                duct_return_r_m2_k_w: Some(1.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the latent dynamic ducted electric furnace config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Furnace", config.clone())
+        .expect("the latent dynamic ducted electric furnace creates");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the latent dynamic ducted electric furnace initializes");
+    dwelling
+        .add_equipment(equipment)
+        .expect("the latent dynamic ducted electric furnace joins the roster");
+}
+
+#[test]
+fn live_duct_sealing_reduces_direct_dse_losses_and_reflects_readback() {
+    let mut base = ducted_host();
+    add_ducted_furnace(&mut base, "Furnace", 1.0, 0.60, 50_000.0);
+    let mut sealed = ducted_host();
+    add_ducted_furnace(&mut sealed, "Furnace", 1.0, 0.60, 50_000.0);
+    base.step().expect("the base dwelling steps");
+    sealed.step().expect("the sealed dwelling steps");
+    let before = sealed
+        .duct_distribution("Furnace")
+        .expect("the read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(before.mode, DuctDistributionMode::Static);
+    assert!((before.effective_duct_dse - 0.60).abs() < 1e-12);
+    assert_eq!(before.fallback_served_fraction, None);
+
+    let updated_dse = sealed
+        .update_duct_sealing(
+            "Furnace",
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.04),
+                return_leakage_frac: Some(0.02),
+                dse: Some(0.85),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("the live sealing update applies");
+    assert!((updated_dse - 0.85).abs() < 1e-12);
+    let readback = sealed
+        .duct_distribution("Furnace")
+        .expect("read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(readback.mode, DuctDistributionMode::Static);
+    assert!((readback.effective_duct_dse - 0.85).abs() < 1e-12);
+    assert!((readback.served_fraction - 0.85).abs() < 1e-12);
+    assert_eq!(readback.duct_loss_fraction, 0.0);
+    assert_eq!(readback.supply_leakage_frac, 0.04);
+    assert_eq!(readback.return_leakage_frac, 0.02);
+    assert_eq!(readback.fallback_served_fraction, None);
+
+    base.step().expect("the base dwelling steps");
+    sealed.step().expect("the sealed dwelling steps");
+    let base_electric = electric_w(&base, "Furnace");
+    let sealed_electric = electric_w(&sealed, "Furnace");
+    let base_loss = telemetry(&base, "Furnace", tk::DUCT_LOSS_W);
+    let sealed_loss = telemetry(&sealed, "Furnace", tk::DUCT_LOSS_W);
+    assert!(
+        sealed_electric < base_electric,
+        "sealing a direct-DSE unit must reduce gross output for the same served load: \
+         sealed={sealed_electric} W, base={base_electric} W"
+    );
+    assert!(
+        sealed_loss < base_loss,
+        "sealing a direct-DSE unit must reduce the discarded duct share: \
+         sealed={sealed_loss} W, base={base_loss} W"
+    );
+}
+
+#[test]
+fn live_duct_sealing_reduces_static_ashrae_losses_and_reflects_readback() {
+    let mut base = ducted_host();
+    add_already_modeled_ducted_furnace(&mut base, "Furnace", 50_000.0);
+    let mut sealed = ducted_host();
+    add_already_modeled_ducted_furnace(&mut sealed, "Furnace", 50_000.0);
+    base.step().expect("the base dwelling steps");
+    sealed.step().expect("the sealed dwelling steps");
+    let before = sealed
+        .duct_distribution("Furnace")
+        .expect("the read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(before.mode, DuctDistributionMode::Static);
+    assert!(before.served_fraction > 0.0 && before.served_fraction < 1.0);
+    assert!(before.duct_loss_fraction > 0.0);
+
+    let dse = sealed
+        .update_duct_sealing(
+            "Furnace",
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.02),
+                return_leakage_frac: Some(0.01),
+                supply_r_m2_k_w: Some(3.0),
+                return_r_m2_k_w: Some(3.0),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("the live sealing update applies");
+    let readback = sealed
+        .duct_distribution("Furnace")
+        .expect("read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(readback.mode, DuctDistributionMode::Static);
+    assert!((readback.effective_duct_dse - dse).abs() < 1e-12);
+    assert!((readback.effective_duct_dse - readback.served_fraction).abs() < 1e-12);
+    assert!(
+        readback.served_fraction > before.served_fraction,
+        "sealing must raise the static ASHRAE served fraction"
+    );
+    assert_eq!(readback.supply_leakage_frac, 0.02);
+    assert_eq!(readback.return_leakage_frac, 0.01);
+    assert_eq!(readback.supply_r_m2_k_w, 3.0);
+    assert_eq!(readback.return_r_m2_k_w, 3.0);
+    assert_eq!(readback.fallback_served_fraction, None);
+
+    base.step().expect("the base dwelling steps");
+    sealed.step().expect("the sealed dwelling steps");
+    let base_loss = base.thermal_solver().component_gains().duct_loss_w.abs();
+    let sealed_loss = sealed.thermal_solver().component_gains().duct_loss_w.abs();
+    assert!(
+        sealed_loss < base_loss,
+        "sealing a static ASHRAE unit must reduce the duct-zone loss: \
+         sealed={sealed_loss} W, base={base_loss} W"
+    );
+}
+
+#[test]
+fn live_duct_sealing_reduces_dynamic_duct_losses_and_updates_ua_from_resistance() {
+    let mut base = ducted_host();
+    add_dynamic_ducted_furnace(&mut base, "Furnace", 50_000.0);
+    let mut sealed = ducted_host();
+    add_dynamic_ducted_furnace(&mut sealed, "Furnace", 50_000.0);
+    base.step().expect("the base dwelling steps");
+    sealed.step().expect("the sealed dwelling steps");
+    let before = sealed
+        .duct_distribution("Furnace")
+        .expect("the read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(before.mode, DuctDistributionMode::Dynamic);
+    assert_eq!(before.effective_duct_dse, 1.0);
+    assert!(before.fallback_served_fraction.is_some());
+    assert_eq!(before.supply_ua_w_k, 30.0);
+
+    let dse = sealed
+        .update_duct_sealing(
+            "Furnace",
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.02),
+                return_leakage_frac: Some(0.01),
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("the live sealing update applies");
+    assert_eq!(dse, 1.0);
+    let readback = sealed
+        .duct_distribution("Furnace")
+        .expect("read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(readback.mode, DuctDistributionMode::Dynamic);
+    assert_eq!(readback.effective_duct_dse, 1.0);
+    assert_eq!(readback.served_fraction, 1.0);
+    assert_eq!(readback.duct_loss_fraction, 0.0);
+    assert_eq!(readback.supply_leakage_frac, 0.02);
+    assert_eq!(readback.return_leakage_frac, 0.01);
+    assert_eq!(readback.supply_r_m2_k_w, 4.0);
+    assert_eq!(readback.return_r_m2_k_w, 2.0);
+    assert!(
+        (readback.supply_ua_w_k - 5.0).abs() < 1e-12,
+        "supply UA must drop from 30 W/K to area/R = 5 W/K, got {}",
+        readback.supply_ua_w_k
+    );
+    assert!(
+        (readback.return_ua_w_k - 5.0).abs() < 1e-12,
+        "return UA must drop from 12 W/K to area/R = 5 W/K, got {}",
+        readback.return_ua_w_k
+    );
+    assert!(readback.fallback_served_fraction.is_some());
+
+    base.step().expect("the base dwelling steps");
+    sealed.step().expect("the sealed dwelling steps");
+    let base_loss = base.thermal_solver().component_gains().duct_loss_w.abs();
+    let sealed_loss = sealed.thermal_solver().component_gains().duct_loss_w.abs();
+    let base_infiltration = telemetry(&base, "Furnace", tk::DUCT_INFILTRATION_W).abs();
+    let sealed_infiltration = telemetry(&sealed, "Furnace", tk::DUCT_INFILTRATION_W).abs();
+    assert!(
+        sealed_loss < base_loss,
+        "sealing a dynamic-duct unit must reduce the duct-zone loss: \
+         sealed={sealed_loss} W, base={base_loss} W"
+    );
+    assert!(
+        sealed_infiltration < base_infiltration,
+        "sealing a dynamic-duct unit must reduce duct leakage infiltration: \
+         sealed={sealed_infiltration} W, base={base_infiltration} W"
+    );
+}
+
+fn heating_only_synthetic_host() -> (tempfile::TempDir, Dwelling) {
+    let geometry = DuctGeometry::first();
+    let plant = r#"<HVACPlant>
+      <PrimarySystems>
+        <PrimaryHeatingSystem idref="HeatingSystem1"/>
+      </PrimarySystems>
+      <HeatingSystem>
+        <SystemIdentifier id="HeatingSystem1"/>
+        <DistributionSystem idref="HVACDistribution1"/>
+        <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+        <HeatingSystemFuel>electricity</HeatingSystemFuel>
+        <HeatingCapacity>36000.0</HeatingCapacity>
+        <AnnualHeatingEfficiency>
+          <Units>Percent</Units>
+          <Value>1.0</Value>
+        </AnnualHeatingEfficiency>
+        <FractionHeatLoadServed>1.0</FractionHeatLoadServed>
+      </HeatingSystem>
+    </HVACPlant>"#;
+    let distribution = geometry.hvac_distribution_xml(Some(0.10), Some(0.05));
+    let hpxml = geometry.building_hpxml(&ducted_hpxml::hvac_body(plant, &distribution));
+    let (dir, mut dwelling) = synthetic_document_dwelling(geometry.name, &hpxml, 0.0);
+    dwelling
+        .remove_equipment_by_end_use(&[EndUse::HVAC_HEATING, EndUse::HVAC_COOLING])
+        .expect("the synthetic heating plant leaves the roster");
+    (dir, dwelling)
+}
+
+#[test]
+fn live_duct_sealing_activates_dynamic_humidity_ports_monotonically() {
+    let (_dir, mut dwelling) = heating_only_synthetic_host();
+    add_latent_dynamic_ducted_furnace(&mut dwelling, "Furnace", 50_000.0);
+    let before = dwelling
+        .duct_distribution("Furnace")
+        .expect("read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(before.mode, DuctDistributionMode::Static);
+    assert!(
+        !dwelling.ports.humidity.iter().any(|h| h.zone == DUCT_ZONE),
+        "the static split declares no duct-zone humidity slot"
+    );
+    let thermal_before: Vec<_> = dwelling.ports.thermal.iter().map(|t| t.zone).collect();
+
+    let dse = dwelling
+        .update_duct_sealing(
+            "Furnace",
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.05),
+                return_leakage_frac: Some(0.03),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("supplying the leakage fractions activates the dynamic model");
+    assert_eq!(dse, 1.0);
+    let readback = dwelling
+        .duct_distribution("Furnace")
+        .expect("read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(readback.mode, DuctDistributionMode::Dynamic);
+    assert!(readback.fallback_served_fraction.is_some());
+
+    for zone in [SERVED_ZONE, DUCT_ZONE] {
+        assert!(
+            dwelling.ports.humidity.iter().any(|h| h.zone == zone),
+            "the dynamic model must declare a humidity slot for {zone:?}"
+        );
+        assert!(
+            dwelling.ports.thermal.iter().any(|t| t.zone == zone),
+            "the dynamic model must declare a thermal slot for {zone:?}"
+        );
+    }
+    let thermal_after: Vec<_> = dwelling.ports.thermal.iter().map(|t| t.zone).collect();
+    assert_eq!(
+        &thermal_after[..thermal_before.len()],
+        thermal_before.as_slice(),
+        "existing thermal slots keep their order and values"
+    );
+}
+
+#[test]
+fn live_duct_sealing_activated_dynamic_ports_rebuild_after_checkpoint_restore() {
+    let (_source_dir, mut source) = heating_only_synthetic_host();
+    add_latent_dynamic_ducted_furnace(&mut source, "Furnace", 50_000.0);
+    source.step().expect("the source pre-seal step");
+    source
+        .update_duct_sealing(
+            "Furnace",
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.05),
+                return_leakage_frac: Some(0.03),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("the source activates the dynamic model");
+    for zone in [SERVED_ZONE, DUCT_ZONE] {
+        assert!(source.ports.humidity.iter().any(|h| h.zone == zone));
+    }
+    let readback = source
+        .duct_distribution("Furnace")
+        .expect("read-back succeeds")
+        .expect("the furnace carries a duct distribution");
+    assert_eq!(readback.mode, DuctDistributionMode::Dynamic);
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+    let (_target_dir, mut restored) = heating_only_synthetic_host();
+    add_latent_dynamic_ducted_furnace(&mut restored, "Furnace", 50_000.0);
+    assert!(
+        !restored.ports.humidity.iter().any(|h| h.zone == DUCT_ZONE),
+        "the target starts without the dynamic humidity slots"
+    );
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("checkpoint restores into the fresh latent-dynamic dwelling");
+    for zone in [SERVED_ZONE, DUCT_ZONE] {
+        assert!(
+            restored.ports.humidity.iter().any(|h| h.zone == zone),
+            "the restore must rebuild the humidity slot for {zone:?}"
+        );
+    }
+    assert_eq!(
+        restored
+            .duct_distribution("Furnace")
+            .expect("read-back succeeds"),
+        Some(readback)
+    );
+    source.step().expect("continuous post-restore step");
+    restored.step().expect("resumed post-restore step");
+    assert_eq!(
+        dynamic_step_snapshot(&source, "Furnace"),
+        dynamic_step_snapshot(&restored, "Furnace"),
+        "post-restore dynamic duct stepping must match the continuous run bitwise"
+    );
+}
+
+#[test]
+fn live_duct_sealed_checkpoint_resumes_bit_identically_across_tiers() {
+    for (label, add) in [
+        (
+            "direct",
+            (|d: &mut Dwelling| add_ducted_furnace(d, "Furnace", 1.0, 0.60, 50_000.0))
+                as fn(&mut Dwelling),
+        ),
+        (
+            "static",
+            (|d: &mut Dwelling| add_already_modeled_ducted_furnace(d, "Furnace", 50_000.0))
+                as fn(&mut Dwelling),
+        ),
+        (
+            "dynamic",
+            (|d: &mut Dwelling| add_dynamic_ducted_furnace(d, "Furnace", 50_000.0))
+                as fn(&mut Dwelling),
+        ),
+    ] {
+        let update = match label {
+            "direct" => DuctSealingUpdate {
+                dse: Some(0.85),
+                ..DuctSealingUpdate::default()
+            },
+            "static" => DuctSealingUpdate {
+                supply_leakage_frac: Some(0.02),
+                return_leakage_frac: Some(0.01),
+                supply_r_m2_k_w: Some(3.0),
+                return_r_m2_k_w: Some(3.0),
+                ..DuctSealingUpdate::default()
+            },
+            _ => DuctSealingUpdate {
+                supply_leakage_frac: Some(0.02),
+                return_leakage_frac: Some(0.01),
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
+                ..DuctSealingUpdate::default()
+            },
+        };
+        let mut continuous = ducted_host();
+        add(&mut continuous);
+        continuous.step().expect("continuous pre-seal step");
+        continuous
+            .update_duct_sealing("Furnace", update)
+            .expect("the continuous run seals");
+        let readback = continuous
+            .duct_distribution("Furnace")
+            .expect("read-back succeeds")
+            .expect("the furnace carries a duct distribution");
+
+        let mut interrupted = ducted_host();
+        add(&mut interrupted);
+        interrupted.step().expect("interrupted pre-seal step");
+        interrupted
+            .update_duct_sealing("Furnace", update)
+            .expect("the interrupted run seals");
+        let checkpoint = interrupted.save_checkpoint().expect("checkpoint saves");
+        let mut resumed = ducted_host();
+        add(&mut resumed);
+        resumed
+            .load_checkpoint(checkpoint)
+            .expect("checkpoint restores into a fresh dwelling");
+        assert_eq!(
+            resumed
+                .duct_distribution("Furnace")
+                .expect("read-back succeeds"),
+            Some(readback),
+            "{label}: restored duct state must match the sealed source exactly"
+        );
+
+        continuous.step().expect("continuous post-restore step");
+        resumed.step().expect("resumed post-restore step");
+        assert_eq!(
+            dynamic_step_snapshot(&continuous, "Furnace"),
+            dynamic_step_snapshot(&resumed, "Furnace"),
+            "{label}: post-restore stepping must match the continuous sealed run bitwise"
+        );
     }
 }

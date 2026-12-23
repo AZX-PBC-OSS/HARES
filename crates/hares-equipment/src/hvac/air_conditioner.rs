@@ -73,7 +73,9 @@ use dynamic_cooling::{
 };
 
 use super::default_curves::BiquadraticCurveSource;
-use super::duct_distribution::{DuctDistributionState, DynamicDuctDelivery};
+use super::duct_distribution::{
+    DuctDistributionSnapshot, DuctDistributionState, DynamicDuctDelivery,
+};
 use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::hvac_core::{BiquadraticStageEvaluation, MAX_SPEEDS};
 use super::ideal_cooling::{
@@ -355,6 +357,7 @@ struct AirConditionerState {
     // --- Thermostat short-cycle protection (survives warmup restart) ---
     min_on_time_s: f64,
     min_off_time_s: f64,
+    duct: DuctDistributionSnapshot,
 }
 
 // Version 2: dropped the redundant `operating_mode_code` field (telemetry mode
@@ -377,7 +380,9 @@ struct AirConditionerState {
 // Version 8: added the controller snapshot (metadata plus configured
 // hysteresis) beside the runtime event band; restore validates it with the
 // band and the demand-response timer before mutating any state.
-const AC_CHECKPOINT_VERSION: u32 = 8;
+// Version 9: added the postcard-safe duct-distribution snapshot beside the
+// runtime state; a v8 blob is refused.
+const AC_CHECKPOINT_VERSION: u32 = 9;
 
 /// The economizer's resolved declaration: the config's damper and changeover
 /// with the damper's minimum flow clamped to its limit (the clamp counted at
@@ -690,6 +695,36 @@ impl Equipment for AirConditioner {
         self.core.apply_hvac_controller(update)
     }
 
+    fn supports_duct_sealing(&self) -> bool {
+        self.core.hvac.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        Some(self.core.hvac.duct_readback())
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.core.hvac.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.core.hvac.apply_duct_sealing_update(update)?;
+        if changed {
+            // Central and room air conditioners always declare humidity ports:
+            // both write latent coil moisture on every served cooling step.
+            self.core
+                .hvac
+                .rebuild_thermal_ports(&mut self.core.ports, true);
+        }
+        Ok(changed)
+    }
+
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.core.hvac.hvac_sequence_rank()
     }
@@ -904,6 +939,36 @@ impl Equipment for RoomAC {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         self.core.apply_hvac_controller(update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.core.hvac.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        Some(self.core.hvac.duct_readback())
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.core.hvac.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.core.hvac.apply_duct_sealing_update(update)?;
+        if changed {
+            // Central and room air conditioners always declare humidity ports:
+            // both write latent coil moisture on every served cooling step.
+            self.core
+                .hvac
+                .rebuild_thermal_ports(&mut self.core.ports, true);
+        }
+        Ok(changed)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1456,6 +1521,7 @@ impl CoolingCore {
                     is_heat_pump: false,
                 },
             )?;
+            self.hvac.disable_duct_sealing();
             let default_shr = super::hvac_core::derive_default_shr(
                 Some(self.hvac.config.airflow_m3_s_per_w),
                 Some(cfg.capacity_w),
@@ -1586,6 +1652,9 @@ impl CoolingCore {
                     is_heat_pump: false,
                 },
             )?;
+            if cfg.system_type.as_deref() == Some("mini-split") {
+                self.hvac.disable_duct_sealing();
+            }
 
             // Fan-specific power is normalized to the primary-stage maximum
             // airflow, sized after the stage table above is final: OCHRE's
@@ -4544,6 +4613,7 @@ impl CoolingCore {
                 time_at_current_speed_s: self.hvac.runtime.time_at_current_speed_s,
                 min_on_time_s: self.hvac.thermostat_fsm.min_on_time_s,
                 min_off_time_s: self.hvac.thermostat_fsm.min_off_time_s,
+                duct: self.hvac.duct_snapshot(),
             },
             AC_CHECKPOINT_VERSION,
             "AirConditioner",
@@ -4577,6 +4647,7 @@ impl CoolingCore {
             "AirConditioner",
             self.descriptor.id,
         )?;
+        let duct = self.hvac.validate_duct_snapshot(decoded.duct)?;
         decoded
             .controller
             .metadata()
@@ -4607,6 +4678,8 @@ impl CoolingCore {
         self.hvac.clear_control_preparation();
         self.hvac.clear_duct_step_context();
         let _ = self.hvac.take_control_error();
+        self.hvac.commit_duct_snapshot(duct);
+        self.hvac.rebuild_thermal_ports(&mut self.ports, true);
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -12450,10 +12523,10 @@ mod tests {
         );
     }
     #[test]
-    fn checkpoint_version_is_pinned_at_eight() {
-        assert_eq!(<AirConditioner as Equipment>::checkpoint_version(), 8);
-        assert_eq!(<RoomAC as Equipment>::checkpoint_version(), 8);
-        assert_eq!(AC_CHECKPOINT_VERSION, 8);
+    fn checkpoint_version_is_pinned_at_nine() {
+        assert_eq!(<AirConditioner as Equipment>::checkpoint_version(), 9);
+        assert_eq!(<RoomAC as Equipment>::checkpoint_version(), 9);
+        assert_eq!(AC_CHECKPOINT_VERSION, 9);
     }
 
     fn corrupt_ac_checkpoint(
@@ -14800,10 +14873,12 @@ mod ideal_capacity_tests {
             eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
             (eq, ports)
         };
-        let (unity, unity_ports) = run(ducted_ideal_ac_config(1.0));
-        let (unducted, unducted_ports) = run(ducted_ideal_ac_config_with(1.0, |typed| {
+        let unity_cfg = ducted_ideal_ac_config(1.0);
+        let unducted_cfg = ducted_ideal_ac_config_with(1.0, |typed| {
             typed.duct = DuctConfig::default();
-        }));
+        });
+        let (unity, unity_ports) = run(unity_cfg.clone());
+        let (unducted, unducted_ports) = run(unducted_cfg.clone());
 
         assert!(
             (served_zone_sensible_w(&unity_ports, ZoneId(1)) + REQUEST_W).abs() < 1e-6,
@@ -14817,7 +14892,21 @@ mod ideal_capacity_tests {
         assert_eq!(unity.telemetry(), unducted.telemetry());
         assert_eq!(unity.core_output(), unducted.core_output());
         assert_eq!(unity_ports, unducted_ports);
-        assert_eq!(unity.save_state().unwrap(), unducted.save_state().unwrap());
+        // The persisted duct snapshot carries each unit's live duct config, so
+        // the unity-DSE and unducted blobs differ only in that configuration;
+        // restoring each blob must reproduce identical published state.
+        let restore = |cfg: &EquipmentConfig, blob: &[u8]| {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(cfg, &env).unwrap();
+            eq.load_state(blob).unwrap();
+            (eq.telemetry().clone(), eq.core_output().clone())
+        };
+        let unity_state = unity.save_state().unwrap();
+        let unducted_state = unducted.save_state().unwrap();
+        assert_eq!(
+            restore(&unity_cfg, &unity_state),
+            restore(&unducted_cfg, &unducted_state)
+        );
     }
 
     /// When the inverted request exceeds the coil's nameplate, both speed

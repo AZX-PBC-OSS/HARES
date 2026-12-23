@@ -644,6 +644,18 @@ pub struct HvacEquipment {
     pub(crate) duct_step_context_received: bool,
     /// Resolved duct distribution tier and dynamic model state.
     pub(crate) duct_distribution: super::duct_distribution::DuctDistributionState,
+    /// The live duct configuration retained from initialization so both live
+    /// duct-sealing updates and checkpoint snapshots resolve from one source
+    /// of truth.
+    pub(crate) duct_config: super::core_config::DuctConfig,
+    /// The design inputs the duct distribution was initialized with, retained
+    /// to recompute static ASHRAE 152 splits and dynamic geometry on a live
+    /// update. `None` for equipment whose init never resolved ducts.
+    pub(crate) duct_inputs: Option<super::duct_distribution::DuctDistributionInputs>,
+    /// Whether this unit accepts live duct-sealing updates. Ductless units
+    /// (Room AC, mini-splits, and non-duct-distribution HVAC classes) reject
+    /// them fail-closed.
+    pub(crate) duct_sealing_supported: bool,
     /// One-shot diagnostic latch for the unknown-direction static fallback.
     pub(crate) dynamic_duct_direction_warned: OneShotFlag,
 }
@@ -930,6 +942,9 @@ impl HvacEquipment {
             duct_step_context: hares_physics::duct_model::DuctStepContext::default(),
             duct_step_context_received: false,
             duct_distribution: super::duct_distribution::DuctDistributionState::Legacy,
+            duct_config: super::core_config::DuctConfig::default(),
+            duct_inputs: None,
+            duct_sealing_supported: false,
             dynamic_duct_direction_warned: OneShotFlag::new(),
         }
     }

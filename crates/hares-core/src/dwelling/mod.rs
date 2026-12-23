@@ -7,6 +7,7 @@ mod checkpointing;
 mod companion_interlock;
 mod controller;
 mod design_airflow;
+mod duct_sealing;
 pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
 mod dispatcher;

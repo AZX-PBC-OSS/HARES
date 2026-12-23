@@ -395,6 +395,10 @@ impl Equipment for ElectricBoiler {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        Some(self.hvac.duct_readback())
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }
@@ -1253,6 +1257,10 @@ impl Equipment for GasBoiler {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        Some(self.hvac.duct_readback())
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {

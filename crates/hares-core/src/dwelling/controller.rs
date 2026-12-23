@@ -198,7 +198,7 @@ impl Dwelling {
         }
     }
 
-    fn equipment_position(&self, name: &str) -> Result<usize> {
+    pub(super) fn equipment_position(&self, name: &str) -> Result<usize> {
         self.equipment
             .iter()
             .position(|eq| eq.descriptor().name == name)

@@ -180,6 +180,8 @@ from ._hares_types import (
     Der1547Overrides,
     Der1547Settings,
     DroopPowerReferenceName,
+    DuctDistributionDict,
+    DuctDistributionModeName,
     ElectricalService,
     ElectricalServiceName,
     ElectricalStandardName,
@@ -289,6 +291,8 @@ __all__ = [
     "Destination",
     "DispatchRequest",
     "DroopPowerReferenceName",
+    "DuctDistributionDict",
+    "DuctDistributionModeName",
     "DutyCycleComponent",
     # Core simulation
     "Dwelling",

@@ -238,6 +238,32 @@ impl Equipment for HpCooler {
         self.inner.apply_hvac_controller(update)
     }
 
+    fn supports_duct_sealing(&self) -> bool {
+        self.inner.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.inner.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.inner.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.inner.apply_duct_sealing(update)?;
+        if changed {
+            self.ports = self.inner.ports().to_vec();
+        }
+        Ok(changed)
+    }
+
     fn compressor_pair_id(&self) -> Option<&str> {
         self.compressor_pair_id.as_deref()
     }
@@ -411,11 +437,17 @@ impl Equipment for HpCooler {
     }
 
     fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
-        self.inner.rollback_state(state)
+        let status = self.inner.rollback_state(state);
+        if !matches!(status, crate::ComponentRollback::Corrupted(_)) {
+            self.ports = self.inner.ports().to_vec();
+        }
+        status
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
-        self.inner.load_state(state)
+        self.inner.load_state(state)?;
+        self.ports = self.inner.ports().to_vec();
+        Ok(())
     }
 
     fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
@@ -715,6 +747,32 @@ impl Equipment for GshpCooler {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         self.inner.apply_hvac_controller(update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.inner.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.inner.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.inner.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.inner.apply_duct_sealing(update)?;
+        if changed {
+            self.ports = self.inner.ports().to_vec();
+        }
+        Ok(changed)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1018,6 +1076,9 @@ impl Equipment for GshpCooler {
             )));
         };
         let status = self.inner.rollback_state(&wrapper.inner);
+        if !matches!(status, crate::ComponentRollback::Corrupted(_)) {
+            self.ports = self.inner.ports().to_vec();
+        }
         if matches!(status, crate::ComponentRollback::Restored) {
             self.core_output.clone_from(&wrapper.core_output);
             self.last_nominal_draw_w = wrapper.last_nominal_draw_w;
@@ -1027,6 +1088,7 @@ impl Equipment for GshpCooler {
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.inner.load_state(state)?;
+        self.ports = self.inner.ports().to_vec();
         // The outer unit publishes its own `core_output` (folded with the
         // loop-pump contribution in step), so the restore must rebuild it,
         // not only the inner's. The pump's contribution depends on live
@@ -1339,6 +1401,32 @@ impl Equipment for WshpCooler {
         self.inner.apply_hvac_controller(update)
     }
 
+    fn supports_duct_sealing(&self) -> bool {
+        self.inner.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.inner.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.inner.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.inner.apply_duct_sealing(update)?;
+        if changed {
+            self.ports = self.inner.ports().to_vec();
+        }
+        Ok(changed)
+    }
+
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.inner.hvac_sequence_rank()
     }
@@ -1611,6 +1699,9 @@ impl Equipment for WshpCooler {
             )));
         };
         let status = self.inner.rollback_state(&wrapper.inner);
+        if !matches!(status, crate::ComponentRollback::Corrupted(_)) {
+            self.ports = self.inner.ports().to_vec();
+        }
         if matches!(status, crate::ComponentRollback::Restored) {
             self.core_output.clone_from(&wrapper.core_output);
             self.last_nominal_draw_w = wrapper.last_nominal_draw_w;
@@ -1620,6 +1711,7 @@ impl Equipment for WshpCooler {
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.inner.load_state(state)?;
+        self.ports = self.inner.ports().to_vec();
         // Same outer-field rebuild as the ground-source cooler: the unit
         // publishes its own `core_output` (pump-folded in step), so the
         // restore rebuilds it from the inner's restored, contract-valid
@@ -4531,10 +4623,10 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_version_is_pinned_at_eight() {
-        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 8);
-        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 8);
-        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 8);
+    fn checkpoint_version_is_pinned_at_nine() {
+        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 9);
+        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 9);
+        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 9);
         let environment = cooling_env(26.0, 35.0);
         for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
             let cfg = cooler_config_with_controller(class, HvacControllerMetadata::default());
@@ -4543,8 +4635,8 @@ mod tests {
             let blob = eq.save_state().unwrap();
             assert_eq!(
                 u32::from_le_bytes(blob[..4].try_into().unwrap()),
-                8,
-                "{class}: checkpoint blob header must match AC version 8"
+                9,
+                "{class}: checkpoint blob header must match AC version 9"
             );
         }
     }

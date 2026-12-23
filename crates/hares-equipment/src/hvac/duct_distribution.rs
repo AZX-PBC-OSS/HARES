@@ -9,8 +9,10 @@ use hares_physics::duct_model::{
     DuctStepContext, LinearAirstreamModel, PreparedDuctStage,
 };
 use hares_types::{
-    HaresError, PortContribution, PortDeclaration, PortSlots, ThermalCategory, ZoneId,
+    DuctDistributionMode, DuctSealingUpdate, HaresError, PortContribution, PortDeclaration,
+    PortSlots, ResolvedDuctDistribution, ThermalCategory, ZoneId,
 };
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use super::core_config::DuctConfig;
@@ -27,7 +29,7 @@ const DEFAULT_DUCT_LATITUDE_DEG: f64 = 40.0;
 const DEFAULT_DUCT_LONGITUDE_DEG: f64 = -100.0;
 
 /// Which season's duct distribution is being initialized.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum DuctSeason {
     Heating,
     Cooling,
@@ -140,6 +142,7 @@ impl DuctStageGeometry {
 
 /// Inputs the shared duct distribution initializer needs from the equipment's
 /// resolved capacity and airflow.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct DuctDistributionInputs {
     pub season: DuctSeason,
     pub capacity_w: f64,
@@ -352,6 +355,526 @@ fn dynamic_geometry_from_config(
     Ok(Some(geometry))
 }
 
+/// Serializable snapshot of [`DuctConfig`] with explicit postcard-safe fields
+/// and no serde defaults or skip attributes.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DuctConfigSnapshot {
+    pub(crate) dse_heat: Option<f64>,
+    pub(crate) dse_cool: Option<f64>,
+    pub(crate) airflow_m3_s_per_w: Option<f64>,
+    pub(crate) duct_zone_id: Option<u16>,
+    pub(crate) duct_house_volume_m3: Option<f64>,
+    pub(crate) duct_supply_leakage_frac: Option<f64>,
+    pub(crate) duct_supply_area_m2: Option<f64>,
+    pub(crate) duct_supply_r_m2_k_w: Option<f64>,
+    pub(crate) duct_supply_ua_w_k: Option<f64>,
+    pub(crate) duct_return_leakage_frac: Option<f64>,
+    pub(crate) duct_return_area_m2: Option<f64>,
+    pub(crate) duct_return_r_m2_k_w: Option<f64>,
+    pub(crate) duct_return_ua_w_k: Option<f64>,
+    pub(crate) duct_zone_type: Option<String>,
+    pub(crate) duct_latitude_deg: Option<f64>,
+    pub(crate) duct_longitude_deg: Option<f64>,
+}
+
+impl DuctConfigSnapshot {
+    fn capture(config: &DuctConfig) -> Self {
+        Self {
+            dse_heat: config.dse_heat,
+            dse_cool: config.dse_cool,
+            airflow_m3_s_per_w: config.airflow_m3_s_per_w,
+            duct_zone_id: config.duct_zone_id,
+            duct_house_volume_m3: config.duct_house_volume_m3,
+            duct_supply_leakage_frac: config.duct_supply_leakage_frac,
+            duct_supply_area_m2: config.duct_supply_area_m2,
+            duct_supply_r_m2_k_w: config.duct_supply_r_m2_k_w,
+            duct_supply_ua_w_k: config.duct_supply_ua_w_k,
+            duct_return_leakage_frac: config.duct_return_leakage_frac,
+            duct_return_area_m2: config.duct_return_area_m2,
+            duct_return_r_m2_k_w: config.duct_return_r_m2_k_w,
+            duct_return_ua_w_k: config.duct_return_ua_w_k,
+            duct_zone_type: config.duct_zone_type.clone(),
+            duct_latitude_deg: config.duct_latitude_deg,
+            duct_longitude_deg: config.duct_longitude_deg,
+        }
+    }
+
+    fn into_config(self) -> DuctConfig {
+        DuctConfig {
+            dse_heat: self.dse_heat,
+            dse_cool: self.dse_cool,
+            airflow_m3_s_per_w: self.airflow_m3_s_per_w,
+            duct_zone_id: self.duct_zone_id,
+            duct_house_volume_m3: self.duct_house_volume_m3,
+            duct_supply_leakage_frac: self.duct_supply_leakage_frac,
+            duct_supply_area_m2: self.duct_supply_area_m2,
+            duct_supply_r_m2_k_w: self.duct_supply_r_m2_k_w,
+            duct_supply_ua_w_k: self.duct_supply_ua_w_k,
+            duct_return_leakage_frac: self.duct_return_leakage_frac,
+            duct_return_area_m2: self.duct_return_area_m2,
+            duct_return_r_m2_k_w: self.duct_return_r_m2_k_w,
+            duct_return_ua_w_k: self.duct_return_ua_w_k,
+            duct_zone_type: self.duct_zone_type,
+            duct_latitude_deg: self.duct_latitude_deg,
+            duct_longitude_deg: self.duct_longitude_deg,
+        }
+    }
+}
+
+/// Serializable snapshot of [`DuctDistributionInputs`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DuctDistributionInputsSnapshot {
+    pub(crate) season: DuctSeason,
+    pub(crate) capacity_w: f64,
+    pub(crate) fan_flow_m3_s: f64,
+    pub(crate) n_speeds: u8,
+    pub(crate) capacity_low_w: Option<f64>,
+    pub(crate) fan_flow_low_m3_s: Option<f64>,
+    pub(crate) is_heat_pump: bool,
+}
+
+impl DuctDistributionInputsSnapshot {
+    fn capture(inputs: &DuctDistributionInputs) -> Self {
+        Self {
+            season: inputs.season,
+            capacity_w: inputs.capacity_w,
+            fan_flow_m3_s: inputs.fan_flow_m3_s,
+            n_speeds: inputs.n_speeds,
+            capacity_low_w: inputs.capacity_low_w,
+            fan_flow_low_m3_s: inputs.fan_flow_low_m3_s,
+            is_heat_pump: inputs.is_heat_pump,
+        }
+    }
+
+    fn into_inputs(self) -> DuctDistributionInputs {
+        DuctDistributionInputs {
+            season: self.season,
+            capacity_w: self.capacity_w,
+            fan_flow_m3_s: self.fan_flow_m3_s,
+            n_speeds: self.n_speeds,
+            capacity_low_w: self.capacity_low_w,
+            fan_flow_low_m3_s: self.fan_flow_low_m3_s,
+            is_heat_pump: self.is_heat_pump,
+        }
+    }
+}
+
+/// Serializable snapshot of [`DuctStageGeometry`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DuctGeometrySnapshot {
+    pub(crate) supply_ua_w_k: f64,
+    pub(crate) return_ua_w_k: f64,
+    pub(crate) supply_leakage_frac: f64,
+    pub(crate) return_leakage_frac: f64,
+    pub(crate) interzone_mixing_kg_s: f64,
+    pub(crate) reference_capacity_w: f64,
+    pub(crate) reference_fan_flow_m3_s: f64,
+}
+
+impl DuctGeometrySnapshot {
+    fn capture(geometry: &DuctStageGeometry) -> Self {
+        Self {
+            supply_ua_w_k: geometry.supply_ua_w_k,
+            return_ua_w_k: geometry.return_ua_w_k,
+            supply_leakage_frac: geometry.supply_leakage_frac,
+            return_leakage_frac: geometry.return_leakage_frac,
+            interzone_mixing_kg_s: geometry.interzone_mixing_kg_s,
+            reference_capacity_w: geometry.reference_capacity_w,
+            reference_fan_flow_m3_s: geometry.reference_fan_flow_m3_s,
+        }
+    }
+
+    fn into_geometry(self) -> DuctStageGeometry {
+        DuctStageGeometry {
+            supply_ua_w_k: self.supply_ua_w_k,
+            return_ua_w_k: self.return_ua_w_k,
+            supply_leakage_frac: self.supply_leakage_frac,
+            return_leakage_frac: self.return_leakage_frac,
+            interzone_mixing_kg_s: self.interzone_mixing_kg_s,
+            reference_capacity_w: self.reference_capacity_w,
+            reference_fan_flow_m3_s: self.reference_fan_flow_m3_s,
+        }
+    }
+}
+
+/// Serializable snapshot of a resolved [`StaticSplit`].
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct StaticSplitSnapshot {
+    pub(crate) served_fraction: f64,
+    pub(crate) duct_loss_fraction: f64,
+}
+
+/// The typed category of a persisted dynamic-duct static-fallback error.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum DuctFallbackErrorKind {
+    Physics,
+    Equipment,
+}
+
+/// Serializable mirror of a dynamic unit's `Result<StaticSplit, HaresError>`
+/// fallback without serializing `Result` or a live error value.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) enum DuctFallbackSnapshot {
+    Ok(StaticSplitSnapshot),
+    Err {
+        kind: DuctFallbackErrorKind,
+        message: String,
+    },
+}
+
+/// Serializable snapshot of [`DuctDistributionState`].
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) enum DuctDistributionStateSnapshot {
+    #[default]
+    Legacy,
+    Static {
+        served_fraction: f64,
+        duct_loss_fraction: f64,
+    },
+    Dynamic {
+        geometry: DuctGeometrySnapshot,
+        fallback: DuctFallbackSnapshot,
+    },
+}
+
+/// The full postcard-safe duct-distribution checkpoint payload embedded in the
+/// per-equipment HVAC blobs.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct DuctDistributionSnapshot {
+    pub(crate) distribution: DuctDistributionStateSnapshot,
+    pub(crate) config: DuctConfigSnapshot,
+    pub(crate) inputs: Option<DuctDistributionInputsSnapshot>,
+    pub(crate) sealing_supported: bool,
+}
+
+fn with_duct_context(err: HaresError, equipment_name: &str) -> HaresError {
+    match err {
+        HaresError::Equipment(message) if !message.starts_with(equipment_name) => {
+            HaresError::Equipment(format!("{equipment_name}: {message}"))
+        }
+        HaresError::Physics(message) => HaresError::Physics(format!("{equipment_name}: {message}")),
+        other => other,
+    }
+}
+
+impl DuctDistributionSnapshot {
+    fn capture(hvac: &HvacEquipment) -> Self {
+        let distribution = match &hvac.duct_distribution {
+            DuctDistributionState::Legacy => DuctDistributionStateSnapshot::Legacy,
+            DuctDistributionState::Static {
+                served_fraction,
+                duct_loss_fraction,
+            } => DuctDistributionStateSnapshot::Static {
+                served_fraction: *served_fraction,
+                duct_loss_fraction: *duct_loss_fraction,
+            },
+            DuctDistributionState::Dynamic { geometry, fallback } => {
+                DuctDistributionStateSnapshot::Dynamic {
+                    geometry: DuctGeometrySnapshot::capture(geometry),
+                    fallback: match fallback {
+                        Ok(split) => DuctFallbackSnapshot::Ok(StaticSplitSnapshot {
+                            served_fraction: split.served_fraction,
+                            duct_loss_fraction: split.duct_loss_fraction,
+                        }),
+                        Err(err) => {
+                            let (kind, message) = match err {
+                                HaresError::Physics(message) => {
+                                    (DuctFallbackErrorKind::Physics, message.clone())
+                                }
+                                HaresError::Equipment(message) => {
+                                    (DuctFallbackErrorKind::Equipment, message.clone())
+                                }
+                                other => (DuctFallbackErrorKind::Equipment, other.to_string()),
+                            };
+                            DuctFallbackSnapshot::Err { kind, message }
+                        }
+                    },
+                }
+            }
+        };
+        Self {
+            distribution,
+            config: DuctConfigSnapshot::capture(&hvac.duct_config),
+            inputs: hvac
+                .duct_inputs
+                .as_ref()
+                .map(DuctDistributionInputsSnapshot::capture),
+            sealing_supported: hvac.duct_sealing_supported,
+        }
+    }
+}
+
+/// A checkpoint duct snapshot whose every fallible check has passed, ready for
+/// infallible commit into the live HVAC equipment.
+pub(crate) struct ValidatedDuctSnapshot {
+    distribution: DuctDistributionState,
+    config: DuctConfig,
+    inputs: Option<DuctDistributionInputs>,
+    sealing_supported: bool,
+    served_zone: ZoneId,
+}
+
+fn require_finite(name: &str, value: f64) -> crate::Result<()> {
+    if !value.is_finite() {
+        return Err(HaresError::Equipment(format!(
+            "duct snapshot {name} must be finite, got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_fraction(name: &str, value: f64) -> crate::Result<()> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        return Err(HaresError::Equipment(format!(
+            "duct snapshot {name} must be finite and in [0.0, 1.0], got {value}"
+        )));
+    }
+    Ok(())
+}
+
+fn require_leakage(name: &str, value: f64) -> crate::Result<()> {
+    if !value.is_finite() || !(0.0..1.0).contains(&value) {
+        return Err(HaresError::Equipment(format!(
+            "duct snapshot {name} must be finite and in [0.0, 1.0), got {value}"
+        )));
+    }
+    Ok(())
+}
+
+impl DuctDistributionSnapshot {
+    fn into_validated(
+        self,
+        config_name: &str,
+        served_zone: Option<ZoneId>,
+    ) -> crate::Result<ValidatedDuctSnapshot> {
+        let served_zone = served_zone.ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "{config_name}: cannot restore a duct snapshot without a resolved served zone"
+            ))
+        })?;
+        let config = self.config.into_config();
+        config.validate(config_name)?;
+        for (name, value) in [
+            ("dse_heat", config.dse_heat),
+            ("dse_cool", config.dse_cool),
+            ("airflow_m3_s_per_w", config.airflow_m3_s_per_w),
+            ("duct_house_volume_m3", config.duct_house_volume_m3),
+            ("duct_supply_area_m2", config.duct_supply_area_m2),
+            ("duct_supply_r_m2_k_w", config.duct_supply_r_m2_k_w),
+            ("duct_return_area_m2", config.duct_return_area_m2),
+            ("duct_return_r_m2_k_w", config.duct_return_r_m2_k_w),
+        ] {
+            if let Some(value) = value {
+                require_finite(name, value)?;
+            }
+        }
+        for (name, value) in [
+            ("duct_supply_leakage_frac", config.duct_supply_leakage_frac),
+            ("duct_return_leakage_frac", config.duct_return_leakage_frac),
+        ] {
+            if let Some(value) = value {
+                require_leakage(name, value)?;
+            }
+        }
+        for (name, value) in [
+            ("duct_supply_area_m2", config.duct_supply_area_m2),
+            ("duct_supply_r_m2_k_w", config.duct_supply_r_m2_k_w),
+            ("duct_return_area_m2", config.duct_return_area_m2),
+            ("duct_return_r_m2_k_w", config.duct_return_r_m2_k_w),
+        ] {
+            if let Some(value) = value
+                && value < 0.0
+            {
+                return Err(HaresError::Equipment(format!(
+                    "duct snapshot {name} must be non-negative, got {value}"
+                )));
+            }
+        }
+        if let Some(volume) = config.duct_house_volume_m3
+            && volume <= 0.0
+        {
+            return Err(HaresError::Equipment(format!(
+                "duct snapshot duct_house_volume_m3 must be positive, got {volume}"
+            )));
+        }
+        let inputs = match self.inputs {
+            Some(inputs) => {
+                require_finite("inputs.capacity_w", inputs.capacity_w)?;
+                require_finite("inputs.fan_flow_m3_s", inputs.fan_flow_m3_s)?;
+                if inputs.capacity_w < 0.0 {
+                    return Err(HaresError::Equipment(format!(
+                        "duct snapshot inputs.capacity_w must be non-negative, got {}",
+                        inputs.capacity_w
+                    )));
+                }
+                if inputs.fan_flow_m3_s < 0.0 {
+                    return Err(HaresError::Equipment(format!(
+                        "duct snapshot inputs.fan_flow_m3_s must be non-negative, got {}",
+                        inputs.fan_flow_m3_s
+                    )));
+                }
+                if let Some(value) = inputs.capacity_low_w {
+                    require_finite("inputs.capacity_low_w", value)?;
+                }
+                if let Some(value) = inputs.fan_flow_low_m3_s {
+                    require_finite("inputs.fan_flow_low_m3_s", value)?;
+                }
+                Some(inputs.into_inputs())
+            }
+            None => None,
+        };
+        let distribution = match self.distribution {
+            DuctDistributionStateSnapshot::Legacy => DuctDistributionState::Legacy,
+            DuctDistributionStateSnapshot::Static {
+                served_fraction,
+                duct_loss_fraction,
+            } => {
+                require_fraction("served_fraction", served_fraction)?;
+                require_fraction("duct_loss_fraction", duct_loss_fraction)?;
+                if served_fraction + duct_loss_fraction > 1.0 + 1e-12 {
+                    return Err(HaresError::Equipment(format!(
+                        "duct snapshot served_fraction + duct_loss_fraction must not exceed \
+                         1.0, got {served_fraction} + {duct_loss_fraction}"
+                    )));
+                }
+                DuctDistributionState::Static {
+                    served_fraction,
+                    duct_loss_fraction,
+                }
+            }
+            DuctDistributionStateSnapshot::Dynamic { geometry, fallback } => {
+                for (name, value) in [
+                    ("geometry.supply_ua_w_k", geometry.supply_ua_w_k),
+                    ("geometry.return_ua_w_k", geometry.return_ua_w_k),
+                    (
+                        "geometry.interzone_mixing_kg_s",
+                        geometry.interzone_mixing_kg_s,
+                    ),
+                    (
+                        "geometry.reference_capacity_w",
+                        geometry.reference_capacity_w,
+                    ),
+                    (
+                        "geometry.reference_fan_flow_m3_s",
+                        geometry.reference_fan_flow_m3_s,
+                    ),
+                ] {
+                    require_finite(name, value)?;
+                }
+                if geometry.supply_ua_w_k < 0.0
+                    || geometry.return_ua_w_k < 0.0
+                    || geometry.interzone_mixing_kg_s < 0.0
+                    || geometry.reference_capacity_w < 0.0
+                    || geometry.reference_fan_flow_m3_s <= 0.0
+                {
+                    return Err(HaresError::Equipment(
+                        "duct snapshot dynamic geometry carries an out-of-range magnitude"
+                            .to_string(),
+                    ));
+                }
+                require_leakage("geometry.supply_leakage_frac", geometry.supply_leakage_frac)?;
+                require_leakage("geometry.return_leakage_frac", geometry.return_leakage_frac)?;
+                let geometry = geometry.into_geometry();
+                geometry.prepare_for_capacity(geometry.reference_capacity_w)?;
+                let fallback = match fallback {
+                    DuctFallbackSnapshot::Ok(split) => {
+                        require_fraction("fallback.served_fraction", split.served_fraction)?;
+                        require_fraction("fallback.duct_loss_fraction", split.duct_loss_fraction)?;
+                        if split.served_fraction + split.duct_loss_fraction > 1.0 + 1e-12 {
+                            return Err(HaresError::Equipment(format!(
+                                "duct snapshot fallback served_fraction + duct_loss_fraction \
+                                 must not exceed 1.0, got {} + {}",
+                                split.served_fraction, split.duct_loss_fraction
+                            )));
+                        }
+                        Ok(StaticSplit {
+                            served_fraction: split.served_fraction,
+                            duct_loss_fraction: split.duct_loss_fraction,
+                        })
+                    }
+                    DuctFallbackSnapshot::Err { kind, message } => Err(match kind {
+                        DuctFallbackErrorKind::Physics => HaresError::Physics(message),
+                        DuctFallbackErrorKind::Equipment => HaresError::Equipment(message),
+                    }),
+                };
+                DuctDistributionState::Dynamic { geometry, fallback }
+            }
+        };
+        if self.sealing_supported
+            && (matches!(distribution, DuctDistributionState::Legacy) || inputs.is_none())
+        {
+            return Err(HaresError::Equipment(
+                "duct snapshot declares live duct-sealing support without a resolved \
+                 distribution and design inputs"
+                    .to_string(),
+            ));
+        }
+        if !matches!(distribution, DuctDistributionState::Legacy) && inputs.is_none() {
+            return Err(HaresError::Equipment(
+                "duct snapshot carries a resolved distribution without its design inputs"
+                    .to_string(),
+            ));
+        }
+        Ok(ValidatedDuctSnapshot {
+            distribution,
+            config,
+            inputs,
+            sealing_supported: self.sealing_supported,
+            served_zone,
+        })
+    }
+}
+
+fn recompute_duct_ua(
+    side: &str,
+    old_ua: f64,
+    old_r: Option<f64>,
+    area: Option<f64>,
+    new_r: f64,
+) -> crate::Result<f64> {
+    if !old_ua.is_finite() || old_ua < 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "cannot recompute {side} duct UA from R-value {new_r}: prior UA \
+             {old_ua} is not finite and non-negative"
+        )));
+    }
+    if old_ua == 0.0 {
+        // A zero prior conductance is already the perfectly insulated limit;
+        // keep it at zero rather than inventing a positive loss.
+        return Ok(0.0);
+    }
+    if old_r == Some(new_r) {
+        return Ok(old_ua);
+    }
+    if let Some(area) = area
+        && area.is_finite()
+        && area > 0.0
+    {
+        let film_delta = (area / old_ua - old_r.unwrap_or(0.0)).max(0.0);
+        let resistance = new_r + film_delta;
+        if resistance.is_finite() && resistance > 0.0 {
+            let ua = area / resistance;
+            if ua.is_finite() && ua > 0.0 {
+                return Ok(ua);
+            }
+        }
+    }
+    if let Some(old_r) = old_r
+        && old_r.is_finite()
+        && old_r > 0.0
+    {
+        let ua = old_ua * (old_r / new_r);
+        if ua.is_finite() && ua > 0.0 {
+            return Ok(ua);
+        }
+    }
+    Err(HaresError::Equipment(format!(
+        "cannot recompute {side} duct UA from R-value {new_r}: prior UA {old_ua}, \
+         prior R {old_r:?}, and area {area:?} do not determine a finite positive \
+         conductance"
+    )))
+}
+
 impl HvacEquipment {
     /// Shared four-tier duct distribution initializer.
     ///
@@ -368,10 +891,38 @@ impl HvacEquipment {
         duct: &DuctConfig,
         inputs: &DuctDistributionInputs,
     ) -> crate::Result<()> {
+        let state = self.resolve_duct_distribution_state(duct, inputs)?;
+        self.duct_config = duct.clone();
+        self.duct_inputs = Some(*inputs);
+        self.duct_sealing_supported = true;
+        self.duct_step_context_received = false;
+        self.commit_duct_distribution_config();
+        self.commit_duct_distribution_state(state);
+        self.config.zone_heat_fractions =
+            self.compute_zone_heat_fractions(self.config.served_zone()?);
+        Ok(())
+    }
+
+    /// Marks a ductless HVAC unit (Room AC, mini-split) as rejecting live
+    /// duct-sealing updates while keeping its resolved unity distribution for
+    /// read-back and checkpoint round-tripping.
+    pub(crate) fn disable_duct_sealing(&mut self) {
+        self.duct_sealing_supported = false;
+    }
+
+    /// Whether this unit accepts live duct-sealing updates.
+    #[must_use]
+    pub(crate) fn supports_duct_sealing(&self) -> bool {
+        self.duct_sealing_supported
+    }
+
+    fn resolve_duct_distribution_state(
+        &self,
+        duct: &DuctConfig,
+        inputs: &DuctDistributionInputs,
+    ) -> crate::Result<DuctDistributionState> {
         let served_zone = self.config.served_zone()?;
         let duct_zone = duct.duct_zone_id.map(ZoneId);
-        self.config.duct_zone_id = duct_zone;
-        self.duct_step_context_received = false;
         let explicit_dse = match inputs.season {
             DuctSeason::Heating => duct.dse_heat,
             DuctSeason::Cooling => duct.dse_cool,
@@ -419,7 +970,14 @@ impl HvacEquipment {
                 duct_loss_fraction: 0.0,
             }
         };
+        Ok(state)
+    }
 
+    fn commit_duct_distribution_config(&mut self) {
+        self.config.duct_zone_id = self.duct_config.duct_zone_id.map(ZoneId);
+    }
+
+    fn commit_duct_distribution_state(&mut self, state: DuctDistributionState) {
         self.config.duct_dse = match &state {
             DuctDistributionState::Static {
                 served_fraction, ..
@@ -428,8 +986,204 @@ impl HvacEquipment {
             DuctDistributionState::Legacy => self.config.duct_dse,
         };
         self.duct_distribution = state;
-        self.update_zone_heat_fractions()?;
-        Ok(())
+    }
+
+    fn readback_for(
+        &self,
+        duct_config: &DuctConfig,
+        state: &DuctDistributionState,
+    ) -> ResolvedDuctDistribution {
+        let effective = match state {
+            DuctDistributionState::Static {
+                served_fraction, ..
+            } => *served_fraction,
+            DuctDistributionState::Dynamic { .. } => 1.0,
+            DuctDistributionState::Legacy => self.effective_duct_dse(),
+        };
+        let (served_fraction, duct_loss_fraction, fallback_served_fraction) = match state {
+            DuctDistributionState::Legacy => {
+                let duct_zone = duct_config.duct_zone_id.map(ZoneId);
+                let duct_loss = if duct_zone.is_some_and(|zone| Some(zone) != self.config.zone_id) {
+                    (1.0 - effective).max(0.0)
+                } else {
+                    0.0
+                };
+                (effective, duct_loss, None)
+            }
+            DuctDistributionState::Static {
+                served_fraction,
+                duct_loss_fraction,
+            } => (*served_fraction, *duct_loss_fraction, None),
+            DuctDistributionState::Dynamic { fallback, .. } => (
+                1.0,
+                0.0,
+                match fallback {
+                    Ok(split) => Some(split.served_fraction),
+                    Err(_) => None,
+                },
+            ),
+        };
+        let (supply_ua_w_k, return_ua_w_k) = match state {
+            DuctDistributionState::Dynamic { geometry, .. } => {
+                (geometry.supply_ua_w_k, geometry.return_ua_w_k)
+            }
+            _ => (
+                duct_config.duct_supply_ua_w_k.unwrap_or(0.0),
+                duct_config.duct_return_ua_w_k.unwrap_or(0.0),
+            ),
+        };
+        ResolvedDuctDistribution {
+            mode: match state {
+                DuctDistributionState::Legacy => DuctDistributionMode::Legacy,
+                DuctDistributionState::Static { .. } => DuctDistributionMode::Static,
+                DuctDistributionState::Dynamic { .. } => DuctDistributionMode::Dynamic,
+            },
+            effective_duct_dse: effective,
+            served_fraction,
+            duct_loss_fraction,
+            supply_leakage_frac: duct_config.duct_supply_leakage_frac.unwrap_or(0.0),
+            return_leakage_frac: duct_config.duct_return_leakage_frac.unwrap_or(0.0),
+            supply_r_m2_k_w: duct_config.duct_supply_r_m2_k_w.unwrap_or(0.0),
+            return_r_m2_k_w: duct_config.duct_return_r_m2_k_w.unwrap_or(0.0),
+            supply_ua_w_k,
+            return_ua_w_k,
+            fallback_served_fraction,
+        }
+    }
+
+    /// The full resolved duct distribution read-back for this unit.
+    #[must_use]
+    pub(crate) fn duct_readback(&self) -> ResolvedDuctDistribution {
+        self.readback_for(&self.duct_config, &self.duct_distribution)
+    }
+
+    fn plan_duct_sealing_update(
+        &self,
+        update: DuctSealingUpdate,
+    ) -> crate::Result<(
+        DuctConfig,
+        DuctDistributionInputs,
+        DuctDistributionState,
+        ResolvedDuctDistribution,
+    )> {
+        update.validate()?;
+        if !self.duct_sealing_supported {
+            return Err(HaresError::Equipment(format!(
+                "{}: this equipment has no duct distribution to update",
+                self.config.name
+            )));
+        }
+        let inputs = self.duct_inputs.ok_or_else(|| {
+            HaresError::Equipment(format!(
+                "{}: no retained duct design inputs to resolve a duct sealing update",
+                self.config.name
+            ))
+        })?;
+        let mut candidate = self.duct_config.clone();
+        let is_dynamic = matches!(
+            self.duct_distribution,
+            DuctDistributionState::Dynamic { .. }
+        );
+        if let Some(new_r) = update.supply_r_m2_k_w {
+            if is_dynamic && let Some(old_ua) = candidate.duct_supply_ua_w_k {
+                candidate.duct_supply_ua_w_k = Some(recompute_duct_ua(
+                    "supply",
+                    old_ua,
+                    candidate.duct_supply_r_m2_k_w,
+                    candidate.duct_supply_area_m2,
+                    new_r,
+                )?);
+            }
+            candidate.duct_supply_r_m2_k_w = Some(new_r);
+        }
+        if let Some(new_r) = update.return_r_m2_k_w {
+            if is_dynamic && let Some(old_ua) = candidate.duct_return_ua_w_k {
+                candidate.duct_return_ua_w_k = Some(recompute_duct_ua(
+                    "return",
+                    old_ua,
+                    candidate.duct_return_r_m2_k_w,
+                    candidate.duct_return_area_m2,
+                    new_r,
+                )?);
+            }
+            candidate.duct_return_r_m2_k_w = Some(new_r);
+        }
+        if let Some(value) = update.supply_leakage_frac {
+            candidate.duct_supply_leakage_frac = Some(value);
+        }
+        if let Some(value) = update.return_leakage_frac {
+            candidate.duct_return_leakage_frac = Some(value);
+        }
+        if let Some(value) = update.dse {
+            match inputs.season {
+                DuctSeason::Heating => candidate.dse_heat = Some(value),
+                DuctSeason::Cooling => candidate.dse_cool = Some(value),
+            }
+        }
+        candidate.validate(&self.config.name)?;
+        let state = self.resolve_duct_distribution_state(&candidate, &inputs)?;
+        let readback = self.readback_for(&candidate, &state);
+        Ok((candidate, inputs, state, readback))
+    }
+
+    /// Validates a live duct-sealing update without mutating any state and
+    /// returns the resolved distribution it produces.
+    pub(crate) fn prepare_duct_sealing_update(
+        &self,
+        update: DuctSealingUpdate,
+    ) -> crate::Result<ResolvedDuctDistribution> {
+        self.plan_duct_sealing_update(update)
+            .map(|planned| planned.3)
+            .map_err(|err| with_duct_context(err, &self.config.name))
+    }
+
+    /// Applies a live duct-sealing update atomically. Returns whether the
+    /// distribution state changed; the owning equipment rebuilds its thermal
+    /// and humidity port declarations with its own humidity-port policy.
+    pub(crate) fn apply_duct_sealing_update(
+        &mut self,
+        update: DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let (candidate, _inputs, state, readback) = self
+            .plan_duct_sealing_update(update)
+            .map_err(|err| with_duct_context(err, &self.config.name))?;
+        if readback == self.duct_readback() {
+            return Ok(false);
+        }
+        let served_zone = self.config.served_zone()?;
+        self.duct_config = candidate;
+        self.commit_duct_distribution_config();
+        self.commit_duct_distribution_state(state);
+        self.config.zone_heat_fractions = self.compute_zone_heat_fractions(served_zone);
+        Ok(true)
+    }
+
+    /// Captures the postcard-safe duct-distribution checkpoint snapshot.
+    #[must_use]
+    pub(crate) fn duct_snapshot(&self) -> DuctDistributionSnapshot {
+        DuctDistributionSnapshot::capture(self)
+    }
+
+    /// Validates a decoded duct snapshot against this unit's resolved served
+    /// zone and config name before any restore mutation.
+    pub(crate) fn validate_duct_snapshot(
+        &self,
+        snapshot: DuctDistributionSnapshot,
+    ) -> crate::Result<ValidatedDuctSnapshot> {
+        snapshot
+            .into_validated(&self.config.name, self.config.zone_id)
+            .map_err(|err| with_duct_context(err, &self.config.name))
+    }
+
+    /// Commits a validated duct snapshot infallibly.
+    pub(crate) fn commit_duct_snapshot(&mut self, validated: ValidatedDuctSnapshot) {
+        self.duct_config = validated.config;
+        self.duct_inputs = validated.inputs;
+        self.duct_sealing_supported = validated.sealing_supported;
+        self.duct_step_context_received = false;
+        self.commit_duct_distribution_config();
+        self.commit_duct_distribution_state(validated.distribution);
+        self.config.zone_heat_fractions = self.compute_zone_heat_fractions(validated.served_zone);
     }
 
     /// Whether this unit uses the live coupled dynamic duct model.
@@ -655,6 +1409,13 @@ impl HvacEquipment {
                  treating as DSE=1.0 (losses stay in conditioned space)"
             );
         }
+        self.config.zone_heat_fractions = self.compute_zone_heat_fractions(served_zone);
+        Ok(())
+    }
+
+    /// Computes the deduplicated `(zone, fraction)` routing for a resolved
+    /// served zone without mutating the equipment.
+    fn compute_zone_heat_fractions(&self, served_zone: ZoneId) -> Vec<(ZoneId, f64)> {
         let served_basis = match &self.duct_distribution {
             // The legacy fraction list also carries its duct share, appended
             // below after the served and basement entries.
@@ -667,15 +1428,13 @@ impl HvacEquipment {
         let basement_frac = self.config.basement_heat_frac.clamp(0.0, 1.0);
 
         let conditioned_frac = served_basis * (1.0 - basement_frac);
-        self.config.zone_heat_fractions = vec![(served_zone, conditioned_frac)];
+        let mut fractions = vec![(served_zone, conditioned_frac)];
 
         if basement_frac > 0.0
             && let Some(basement_zone) = self.config.basement_zone_id
             && basement_zone != served_zone
         {
-            self.config
-                .zone_heat_fractions
-                .push((basement_zone, served_basis * basement_frac));
+            fractions.push((basement_zone, served_basis * basement_frac));
         }
 
         if matches!(self.duct_distribution, DuctDistributionState::Legacy)
@@ -683,33 +1442,23 @@ impl HvacEquipment {
             && let Some(duct_zone) = self.config.duct_zone_id
             && duct_zone != served_zone
         {
-            self.config
-                .zone_heat_fractions
-                .push((duct_zone, 1.0 - served_basis));
+            fractions.push((duct_zone, 1.0 - served_basis));
         }
 
         // Deduplicate zone entries when basement_zone == duct_zone: merge by
         // summing fractions so downstream code sees exactly one entry per zone.
-        self.deduplicate_zone_heat_fractions();
-        Ok(())
-    }
-
-    /// Merge zone_heat_fractions entries with the same ZoneId by summing their
-    /// fractions. Preserves order of first occurrence.
-    fn deduplicate_zone_heat_fractions(&mut self) {
-        if self.config.zone_heat_fractions.len() <= 1 {
-            return;
+        if fractions.len() <= 1 {
+            return fractions;
         }
-        let mut merged: Vec<(ZoneId, f64)> =
-            Vec::with_capacity(self.config.zone_heat_fractions.len());
-        for &(zone, frac) in &self.config.zone_heat_fractions {
+        let mut merged: Vec<(ZoneId, f64)> = Vec::with_capacity(fractions.len());
+        for &(zone, frac) in &fractions {
             if let Some(entry) = merged.iter_mut().find(|(z, _)| *z == zone) {
                 entry.1 += frac;
             } else {
                 merged.push((zone, frac));
             }
         }
-        self.config.zone_heat_fractions = merged;
+        merged
     }
 
     /// Whether the assembled routing delivers any of this unit's thermal
@@ -2019,7 +2768,8 @@ mod tests {
     }
     use super::super::core_config::DuctConfig;
     use super::{
-        DuctDistributionInputs, DuctDistributionState, DuctSeason, DynamicDuctResolution,
+        DuctDistributionInputs, DuctDistributionState, DuctDistributionStateSnapshot,
+        DuctFallbackSnapshot, DuctSeason, DynamicDuctResolution, StaticSplitSnapshot,
         calculate_duct_distribution, parse_ashrae152_zone_type,
     };
     use chrono::TimeZone;
@@ -2644,5 +3394,58 @@ mod tests {
         assert!(dynamic_cooling_delivery_holds_off(-500.0, 500.0));
         assert!(!dynamic_cooling_delivery_holds_off(-500.0, -100.0));
         assert!(!dynamic_cooling_delivery_holds_off(-500.0, 100.0));
+    }
+
+    #[test]
+    fn snapshot_rejects_dynamic_fallback_shares_above_gross_output() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &complete_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        let mut snapshot = hvac.duct_snapshot();
+        let DuctDistributionStateSnapshot::Dynamic { fallback, .. } = &mut snapshot.distribution
+        else {
+            panic!("the complete fixture captures dynamic geometry");
+        };
+        *fallback = DuctFallbackSnapshot::Ok(StaticSplitSnapshot {
+            served_fraction: 0.8,
+            duct_loss_fraction: 0.5,
+        });
+
+        let Err(err) = snapshot.into_validated("dynamic furnace", Some(ZoneId(1))) else {
+            panic!("fallback shares above gross output must be rejected");
+        };
+        assert!(err.to_string().contains("must not exceed 1.0"), "{err}");
+    }
+
+    #[test]
+    fn recompute_duct_ua_preserves_exact_prior_and_implied_film_delta() {
+        assert_eq!(
+            super::recompute_duct_ua("supply", 25.0, Some(1.0), Some(20.0), 1.0).unwrap(),
+            25.0,
+            "an unchanged R-value keeps the exact prior UA"
+        );
+        let with_film =
+            super::recompute_duct_ua("supply", 20.0, Some(0.5), Some(20.0), 1.5).unwrap();
+        assert!(
+            (with_film - 10.0).abs() < 1e-12,
+            "area=20, old_ua=20, old_r=0.5 implies film=0.5 and new_ua=20/(1.5+0.5)=10, got {with_film}"
+        );
+        let scaled_no_area =
+            super::recompute_duct_ua("return", 12.0, Some(2.0), None, 4.0).unwrap();
+        assert!(
+            (scaled_no_area - 6.0).abs() < 1e-12,
+            "without area the UA scales by old_r/new_r, got {scaled_no_area}"
+        );
+        assert_eq!(
+            super::recompute_duct_ua("supply", 0.0, Some(1.0), Some(20.0), 2.0).unwrap(),
+            0.0,
+            "a zero prior conductance stays at zero"
+        );
+        let err = super::recompute_duct_ua("supply", f64::NAN, Some(1.0), Some(20.0), 2.0)
+            .expect_err("a non-finite prior UA fails closed");
+        assert!(err.to_string().contains("supply duct UA"), "{err}");
     }
 }

@@ -862,6 +862,17 @@ no modeled duct zone rather than attributing combined losses to the first
 zone. The resolved geometry and site coordinates survive autosizing through
 the `duct_keys` allowlist.
 
+Live duct sealing is available through `Dwelling::update_duct_sealing` and
+`Dwelling::seal_all_ducts` in Rust and the matching Python methods. The update
+validates every supplied leakage, R-value, and direct-DSE field before any
+unit mutates, applies fleet changes atomically, and returns the resolved
+effective DSE for one unit or the changed-unit count for a fleet.
+`Dwelling::duct_distribution` reads back the resolved mode, split, leakage,
+R-values, conductance, and optional dynamic-fallback served fraction. On a
+dynamic unit, an R-value update also recomputes the corresponding conductance
+so the new insulation takes effect on subsequent steps. Ductless Room AC and
+mini-split units keep their resolved read-back but reject sealing updates.
+
 The thermal solver prepares a `Copy` `DuctStepContext` (fan-off infiltration,
 directional mechanical supply and exhaust flows, and the config-only
 mechanical direction) and the step pipeline pushes it to every equipment
@@ -871,8 +882,12 @@ context until the next prepare. The internal `duct_infiltration_w` telemetry
 channel reports the served-zone duct-driven infiltration load, and
 `duct_loss_w` reports pre-duct airstream output minus net conditioned delivery
 (including duct-induced infiltration and interzone mixing), while
-`duct_infiltration_w` separately reports the infiltration component. Checkpoint
-and thermal snapshot formats are unchanged. The physics rationale and the
+`duct_infiltration_w` separately reports the infiltration component. The
+global checkpoint and thermal snapshot formats are unchanged. Furnace,
+air-conditioner, and heat-pump-heater checkpoints persist the live duct
+snapshot at per-equipment versions 6, 9, and 10 respectively, with the
+air-conditioner version forwarded by heat-pump coolers; earlier per-equipment
+blobs are refused. The physics rationale and the
 intentional divergences from OCHRE and the EnergyPlus EMS `@Abs(Qducts)`
 shortcut are recorded in
 [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and

@@ -48,6 +48,12 @@ from ._hares_types import (
     DroopPowerReferenceName as DroopPowerReferenceName,
 )
 from ._hares_types import (
+    DuctDistributionDict as DuctDistributionDict,
+)
+from ._hares_types import (
+    DuctDistributionModeName as DuctDistributionModeName,
+)
+from ._hares_types import (
     ElectricalService as ElectricalService,
 )
 from ._hares_types import (
@@ -5748,6 +5754,43 @@ class Dwelling:
         atomically, returning how many changed. Every target is validated
         read-only before any unit mutates, so a rejection leaves all units
         untouched."""
+        ...
+    def duct_distribution(self, name: str) -> DuctDistributionDict | None:
+        """The full resolved duct distribution of the named HVAC unit, or
+        ``None`` when the equipment is not an HVAC unit with a duct
+        distribution. Raises ``HaresEquipmentError`` for an unknown equipment
+        name."""
+        ...
+    def update_duct_sealing(
+        self,
+        name: str,
+        *,
+        supply_leakage_frac: float | None = None,
+        return_leakage_frac: float | None = None,
+        supply_r_m2_k_w: float | None = None,
+        return_r_m2_k_w: float | None = None,
+        dse: float | None = None,
+    ) -> float:
+        """Update the named ducted HVAC unit's live duct distribution
+        atomically, returning its effective distribution system efficiency
+        after the update. Omitted keywords leave the corresponding field
+        unchanged; an empty update, a non-finite or out-of-range value, an
+        unknown name, a non-ducted or non-HVAC target, or a bool numeric
+        argument raises without mutating the dwelling."""
+        ...
+    def seal_all_ducts(
+        self,
+        *,
+        supply_leakage_frac: float | None = None,
+        return_leakage_frac: float | None = None,
+        supply_r_m2_k_w: float | None = None,
+        return_r_m2_k_w: float | None = None,
+        dse: float | None = None,
+    ) -> int:
+        """Update every ducted HVAC unit's live duct distribution atomically,
+        returning how many changed. Every target is validated read-only before
+        any unit mutates, so a rejection leaves all units and the port-slot
+        layout untouched. A bool numeric argument raises ``TypeError``."""
         ...
     @overload
     def update_der(self, name: str, *, inverter_capacity_va: float) -> bool:

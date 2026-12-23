@@ -142,8 +142,9 @@ pub use generator::GeneratorEfficiencyCurvePoint;
 pub use hares_types::Telemetry;
 pub use hares_types::{CoreFlows, CoreOutput, CorePerformance, CoreState};
 pub use hares_types::{
-    HvacControllerConnectivity, HvacControllerMetadata, HvacControllerSnapshot,
-    HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability, ResolvedHvacController,
+    DuctDistributionMode, DuctSealingUpdate, HvacControllerConnectivity, HvacControllerMetadata,
+    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability,
+    ResolvedDuctDistribution, ResolvedHvacController,
 };
 pub use hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
@@ -1209,6 +1210,47 @@ pub trait Equipment: Send + Sync {
     fn apply_hvac_controller(&mut self, _update: HvacControllerUpdate) -> Result<bool> {
         Err(hares_types::HaresError::Control(format!(
             "{}: this equipment has no HVAC controller to update",
+            self.descriptor().name
+        )))
+    }
+
+    /// Whether this equipment accepts live duct-sealing updates.
+    ///
+    /// The default is `false` for equipment that models no duct distribution.
+    fn supports_duct_sealing(&self) -> bool {
+        false
+    }
+
+    /// The full resolved duct distribution read back for this HVAC unit, or
+    /// `None` for equipment that models no duct distribution.
+    fn duct_distribution(&self) -> Option<ResolvedDuctDistribution> {
+        None
+    }
+
+    /// Validates a live duct-sealing update without mutating any state,
+    /// returning the resolved distribution the update produces.
+    ///
+    /// The default fails closed for equipment that has no duct distribution to
+    /// update.
+    fn prepare_duct_sealing_update(
+        &self,
+        _update: DuctSealingUpdate,
+    ) -> Result<ResolvedDuctDistribution> {
+        Err(hares_types::HaresError::Equipment(format!(
+            "{}: this equipment has no duct distribution to update",
+            self.descriptor().name
+        )))
+    }
+
+    /// Commits a previously validated live duct-sealing update and returns
+    /// whether the duct distribution state changed.
+    ///
+    /// Implementations rebuild this unit's thermal and humidity port
+    /// declarations when the resolved distribution changes so the dwelling can
+    /// extend its port-slot layout monotonically.
+    fn apply_duct_sealing(&mut self, _update: DuctSealingUpdate) -> Result<bool> {
+        Err(hares_types::HaresError::Equipment(format!(
+            "{}: this equipment has no duct distribution to update",
             self.descriptor().name
         )))
     }

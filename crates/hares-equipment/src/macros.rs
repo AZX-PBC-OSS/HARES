@@ -136,6 +136,28 @@ macro_rules! delegate_equipment_body {
             self.$inner.apply_hvac_controller(update)
         }
 
+        fn supports_duct_sealing(&self) -> bool {
+            self.$inner.supports_duct_sealing()
+        }
+
+        fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+            self.$inner.duct_distribution()
+        }
+
+        fn prepare_duct_sealing_update(
+            &self,
+            update: hares_types::DuctSealingUpdate,
+        ) -> $crate::Result<hares_types::ResolvedDuctDistribution> {
+            self.$inner.prepare_duct_sealing_update(update)
+        }
+
+        fn apply_duct_sealing(
+            &mut self,
+            update: hares_types::DuctSealingUpdate,
+        ) -> $crate::Result<bool> {
+            self.$inner.apply_duct_sealing(update)
+        }
+
         fn take_health_counts(&mut self) -> hares_types::EquipmentHealthCounts {
             self.$inner.take_health_counts()
         }

@@ -215,6 +215,10 @@ impl Equipment for ElectricBaseboard {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
     }
 
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        Some(self.hvac.duct_readback())
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

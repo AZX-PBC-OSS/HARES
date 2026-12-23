@@ -768,3 +768,39 @@ class TestLiveRosterCheckpointRoundTrip:
         with pytest.raises(HaresConfigError, match="equipment id mismatch"):
             divergent.load_state(checkpoint)
         assert divergent.resolved_model() == before
+
+
+class TestDuctSealingCheckpointResume:
+    def _dwelling(self):
+        from conftest import make_dwelling
+
+        return make_dwelling(duration_s=900, time_res_s=60)
+
+    def test_sealed_duct_state_survives_checkpoint_and_resumes_bitwise(self):
+        source = self._dwelling()
+        source.step()
+        source.update_duct_sealing(
+            "Gas Furnace",
+            supply_leakage_frac=0.04,
+            return_leakage_frac=0.02,
+            dse=0.8,
+        )
+        source.update_duct_sealing(
+            "Air Conditioner",
+            supply_leakage_frac=0.02,
+            return_leakage_frac=0.01,
+            dse=0.85,
+        )
+        readbacks = {
+            name: source.duct_distribution(name)
+            for name in ("Gas Furnace", "Air Conditioner")
+        }
+        state = bytes(source.save_state())
+
+        restored = self._dwelling()
+        restored.load_state(state)
+        for name, distribution in readbacks.items():
+            assert restored.duct_distribution(name) == distribution, name
+
+        for _ in range(3):
+            assert restored.step() == source.step()

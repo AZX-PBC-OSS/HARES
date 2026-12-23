@@ -11,7 +11,7 @@ use hares_input::Destination;
 use hares_output::{MetricsCalculator, StreamingRecorder};
 use hares_types::{
     BusId, CoreOutput, ElectricalService, ElectricalSummary, EnvironmentState, EquipmentId,
-    GridState, HaresError, OperatingMode, PriceSignal, ReplayBlocker, Telemetry, ZoneId,
+    GridState, HaresError, OperatingMode, PortSlots, PriceSignal, ReplayBlocker, Telemetry, ZoneId,
 };
 use rand::SeedableRng;
 use rand_chacha::ChaCha8Rng;
@@ -47,6 +47,16 @@ struct PreparedRuntimeState {
     warned_empty_backed_buses: Vec<BusId>,
     observation_warn_once: ObservationWarnOnce,
     replay_blockers: Vec<ReplayBlocker>,
+}
+
+/// The pre-extended live port buffers staged in Phase 1 for a restore whose
+/// loaded equipment declares new thermal, humidity, or fluid ports. Phase 2
+/// installs them by move so the restore commit stays allocation-free.
+struct PreparedPortExtension {
+    ports: PortSlots,
+    rollback_ports: PortSlots,
+    #[cfg(feature = "observe")]
+    port_snapshot_buf: PortSlots,
 }
 
 /// A dwelling restore prepared but not yet committed: every fallible step
@@ -98,6 +108,10 @@ pub struct PreparedDwellingRestore {
     /// equipment call. Empty when the restore leaves every equipment's live
     /// metadata unchanged.
     resolved_equipment_live: Vec<(usize, crate::resolved::ResolvedEquipmentLive)>,
+    /// The pre-extended live port buffers when the loaded equipment declares
+    /// port slots the pre-restore layout lacked; `None` when the layout is
+    /// already complete.
+    port_extension: Option<PreparedPortExtension>,
 }
 
 type Result<T> = std::result::Result<T, HaresError>;
@@ -703,6 +717,54 @@ impl Dwelling {
                 captured.differs_from(current).then_some((idx, captured))
             })
             .collect();
+        // The loaded equipment may declare thermal or humidity ports its
+        // pre-restore config did not (a restored sealed or dynamic-duct
+        // unit). Plan the append-only extension, stage the extended buffer
+        // clones, and rebuild the restored fluid solver's loop wiring now
+        // while a failure can still roll the component state back, so the
+        // Phase-2 commit installs everything by move without allocating.
+        let planned_ports = match self.plan_ports_from_live_equipment() {
+            Ok((extension, live_fluid_loop_types)) => {
+                if extension.is_empty() {
+                    Ok(None)
+                } else {
+                    let mut ports = self.ports.clone();
+                    extension.apply_to(&mut ports);
+                    let mut rollback_ports = self.rollback_ports.clone();
+                    extension.apply_to(&mut rollback_ports);
+                    #[cfg(feature = "observe")]
+                    let port_snapshot_buf = {
+                        let mut snapshot = self.port_snapshot_buf.clone();
+                        extension.apply_to(&mut snapshot);
+                        snapshot
+                    };
+                    fluid_solver.install_loop_types(live_fluid_loop_types);
+                    Ok(Some(PreparedPortExtension {
+                        ports,
+                        rollback_ports,
+                        #[cfg(feature = "observe")]
+                        port_snapshot_buf,
+                    }))
+                }
+            }
+            Err(err) => Err(err),
+        };
+        let port_extension = match planned_ports {
+            Ok(planned) => planned,
+            Err(err) => {
+                let actors: Vec<&[u8]> = saved_actors.iter().map(Vec::as_slice).collect();
+                let rollback_errors = self.rollback_component_blobs(&saved_equipment, &actors);
+                self.rng = saved_rng;
+                if !rollback_errors.is_empty() {
+                    return Err(self.latch_corrupted(format!(
+                        "checkpoint port planning failed ({err}), and reloading the previous \
+                         equipment and actor state also failed ({})",
+                        rollback_errors.join("; ")
+                    )));
+                }
+                return Err(err);
+            }
+        };
         Ok(PreparedDwellingRestore {
             env,
             thermal_solver,
@@ -732,6 +794,7 @@ impl Dwelling {
             saved_actors,
             saved_rng,
             resolved_equipment_live,
+            port_extension,
         })
     }
 
@@ -771,6 +834,7 @@ impl Dwelling {
             saved_actors: _,
             saved_rng: _,
             resolved_equipment_live,
+            port_extension,
         } = prepared;
         self.consecutive_step_failures = consecutive_step_failures;
         self.latest_env = env;
@@ -825,13 +889,26 @@ impl Dwelling {
         // checkpoint stays finished forever, every step a typed error and
         // finish() handing back the pre-restore result.
         self.run_result = None;
-        if self.terminal_error.take().is_some() {
-            self.ports.zero();
-        }
         // The runtime sidecar restores exactly, the restore itself recorded
         // as a replay blocker (composed in Phase 1): the snapshot's blockers
         // plus this one, the same set a single-dwelling restore carries.
         self.install_prepared_runtime(runtime);
+        // Install the pre-extended port-slot layout for restored sealed or
+        // dynamic-duct units whose equipment declarations now require
+        // thermal or humidity accumulators the pre-restore layout lacked.
+        if let Some(port_extension) = port_extension {
+            self.ports = port_extension.ports;
+            self.rollback_ports = port_extension.rollback_ports;
+            #[cfg(feature = "observe")]
+            {
+                self.port_snapshot_buf = port_extension.port_snapshot_buf;
+            }
+        }
+        // Clear partial ports only after installing the staged layout so an
+        // extension cannot reintroduce values from the failed attempt.
+        if self.terminal_error.take().is_some() {
+            self.ports.zero();
+        }
         // Assign any live DER or HVAC controller metadata that changed in
         // Phase 1; the resolved model's parameters and the rest of its
         // equipment entries stay untouched, and the loop moves and assigns

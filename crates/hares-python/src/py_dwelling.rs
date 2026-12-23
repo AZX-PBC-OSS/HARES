@@ -16,8 +16,8 @@ use hares_equipment::{
 };
 use hares_types::panic_hook::{self, PanicHookGuard};
 use hares_types::{
-    BatteryChemistry, EnvironmentState, EvConnectionState, HaresError, HvacControllerUpdate,
-    SurfaceIrradiance,
+    BatteryChemistry, DuctSealingUpdate, EnvironmentState, EvConnectionState, HaresError,
+    HvacControllerUpdate, SurfaceIrradiance,
 };
 use pyo3::exceptions::{PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -1906,6 +1906,76 @@ impl PyDwelling {
         )?;
         let mut dwelling = self.acquire()?;
         self.map_nonterminal(|| dwelling.update_all_hvac_controllers(update))
+    }
+
+    /// The full resolved duct distribution of the named HVAC unit, or
+    /// ``None`` when the equipment is not an HVAC unit with a duct
+    /// distribution. Raises ``HaresEquipmentError`` for an unknown equipment
+    /// name.
+    pub fn duct_distribution(&self, py: Python<'_>, name: &str) -> PyResult<Py<PyAny>> {
+        let dwelling = self.acquire()?;
+        match self.map_nonterminal(|| dwelling.duct_distribution(name))? {
+            Some(distribution) => Ok(crate::utils::resolved_duct_distribution_to_py(
+                py,
+                &distribution,
+            )?
+            .into_any()
+            .unbind()),
+            None => Ok(py.None()),
+        }
+    }
+
+    /// Update the named ducted HVAC unit's live duct distribution atomically,
+    /// returning its effective distribution system efficiency after the
+    /// update. Omitted keywords leave the corresponding field unchanged; an
+    /// empty update, a non-finite or out-of-range value, an unknown name, a
+    /// non-ducted or non-HVAC target, or a bool numeric argument raises
+    /// without mutating the dwelling.
+    #[pyo3(signature = (name, *, supply_leakage_frac=None, return_leakage_frac=None, supply_r_m2_k_w=None, return_r_m2_k_w=None, dse=None))]
+    pub fn update_duct_sealing(
+        &self,
+        name: String,
+        supply_leakage_frac: Option<&Bound<'_, PyAny>>,
+        return_leakage_frac: Option<&Bound<'_, PyAny>>,
+        supply_r_m2_k_w: Option<&Bound<'_, PyAny>>,
+        return_r_m2_k_w: Option<&Bound<'_, PyAny>>,
+        dse: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<f64> {
+        let update = duct_sealing_update_from_py(
+            "update_duct_sealing",
+            supply_leakage_frac,
+            return_leakage_frac,
+            supply_r_m2_k_w,
+            return_r_m2_k_w,
+            dse,
+        )?;
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.update_duct_sealing(&name, update))
+    }
+
+    /// Update every ducted HVAC unit's live duct distribution atomically,
+    /// returning how many changed. Every target is validated read-only before
+    /// any unit mutates, so a rejection leaves all units and the port-slot
+    /// layout untouched. A bool numeric argument raises ``TypeError``.
+    #[pyo3(signature = (*, supply_leakage_frac=None, return_leakage_frac=None, supply_r_m2_k_w=None, return_r_m2_k_w=None, dse=None))]
+    pub fn seal_all_ducts(
+        &self,
+        supply_leakage_frac: Option<&Bound<'_, PyAny>>,
+        return_leakage_frac: Option<&Bound<'_, PyAny>>,
+        supply_r_m2_k_w: Option<&Bound<'_, PyAny>>,
+        return_r_m2_k_w: Option<&Bound<'_, PyAny>>,
+        dse: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<usize> {
+        let update = duct_sealing_update_from_py(
+            "seal_all_ducts",
+            supply_leakage_frac,
+            return_leakage_frac,
+            supply_r_m2_k_w,
+            return_r_m2_k_w,
+            dse,
+        )?;
+        let mut dwelling = self.acquire()?;
+        self.map_nonterminal(|| dwelling.seal_all_ducts(update))
     }
 
     #[getter]
@@ -3978,6 +4048,65 @@ fn hvac_controller_update_from_py(
             method,
             "remote_dr_addressable",
         )?,
+    })
+}
+
+/// Extract one optional duct-sealing numeric keyword. Python `bool` is
+/// rejected explicitly before numeric extraction so `True`/`False` never
+/// coerce to 1.0/0.0, and `None` or omission leaves the field unchanged.
+fn optional_duct_sealing_number(
+    value: Option<&Bound<'_, PyAny>>,
+    method: &str,
+    argument: &str,
+) -> PyResult<Option<f64>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "Dwelling.{method}() {argument} must be a number, got bool"
+        )));
+    }
+    value.extract::<f64>().map(Some).map_err(|_| {
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyTypeError::new_err(format!(
+            "Dwelling.{method}() {argument} must be a number, got {type_name}"
+        ))
+    })
+}
+
+/// Convert the keyword-only duct-sealing update arguments into the typed
+/// domain update. Every numeric argument fails with `TypeError` at the
+/// boundary rather than accepting a coerced value.
+fn duct_sealing_update_from_py(
+    method: &str,
+    supply_leakage_frac: Option<&Bound<'_, PyAny>>,
+    return_leakage_frac: Option<&Bound<'_, PyAny>>,
+    supply_r_m2_k_w: Option<&Bound<'_, PyAny>>,
+    return_r_m2_k_w: Option<&Bound<'_, PyAny>>,
+    dse: Option<&Bound<'_, PyAny>>,
+) -> PyResult<DuctSealingUpdate> {
+    Ok(DuctSealingUpdate {
+        supply_leakage_frac: optional_duct_sealing_number(
+            supply_leakage_frac,
+            method,
+            "supply_leakage_frac",
+        )?,
+        return_leakage_frac: optional_duct_sealing_number(
+            return_leakage_frac,
+            method,
+            "return_leakage_frac",
+        )?,
+        supply_r_m2_k_w: optional_duct_sealing_number(supply_r_m2_k_w, method, "supply_r_m2_k_w")?,
+        return_r_m2_k_w: optional_duct_sealing_number(return_r_m2_k_w, method, "return_r_m2_k_w")?,
+        dse: optional_duct_sealing_number(dse, method, "dse")?,
     })
 }
 

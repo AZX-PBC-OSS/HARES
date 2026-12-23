@@ -768,7 +768,7 @@ fn static_fallback_latent_delivery_conserves_duct_zone_moisture() {
 fn dynamic_cooling_checkpoint_round_trip_matches_continuous_step() {
     assert_eq!(
         super::super::AC_CHECKPOINT_VERSION,
-        8,
+        9,
         "dynamic cooling must keep the AC checkpoint version"
     );
     let cfg = dynamic_ac_config_with(|_| {});
@@ -982,6 +982,90 @@ fn dynamic_geometry_defers_static_fallback_failure_until_the_fallback_is_used() 
         .resolve_dynamic_duct_base(&env)
         .expect_err("an invalid static fallback must still fail when Unknown direction selects it");
     assert!(err.to_string().contains("DSE_no_regain"), "{err}");
+}
+
+#[test]
+fn dynamic_duct_live_update_succeeds_with_unrepresentable_static_fallback() {
+    let cfg = stage_ladder_config(
+        crate::hvac::speed_control::SpeedControlMode::VariableSpeedIdeal,
+        &[1_000.0, 8_000.0],
+        &[0.75; 2],
+        2_250.0,
+    );
+    let mut typed = cfg.typed::<CentralAirConditionerConfig>().unwrap();
+    typed.duct.duct_supply_leakage_frac = Some(0.60);
+    typed.duct.duct_return_leakage_frac = Some(0.03);
+    typed.duct.duct_supply_ua_w_k = Some(0.0);
+    typed.duct.duct_return_ua_w_k = Some(0.0);
+    let cfg = EquipmentConfig::from_typed(
+        "dynamic extreme stage ladder AC".to_string(),
+        "Air Conditioner".to_string(),
+        typed,
+    )
+    .unwrap();
+    let env = dynamic_env();
+    let mut eq = AirConditioner::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    assert!(eq.core.hvac.dynamic_ducts_active());
+    let before = eq
+        .duct_distribution()
+        .expect("the air conditioner exposes its duct distribution");
+    assert_eq!(before.mode, hares_types::DuctDistributionMode::Dynamic);
+    assert_eq!(before.effective_duct_dse, 1.0);
+    assert_eq!(
+        before.fallback_served_fraction, None,
+        "the unrepresentable static fallback must never be masked to 1.0"
+    );
+
+    let update = hares_types::DuctSealingUpdate {
+        return_leakage_frac: Some(0.02),
+        ..hares_types::DuctSealingUpdate::default()
+    };
+    let candidate = eq
+        .prepare_duct_sealing_update(update)
+        .expect("the dynamic update prepares cleanly despite the fallback error");
+    assert_eq!(candidate.effective_duct_dse, 1.0);
+    assert_eq!(candidate.fallback_served_fraction, None);
+    assert!(
+        eq.apply_duct_sealing(update)
+            .expect("the dynamic update applies cleanly"),
+        "the leakage update changes the dynamic geometry"
+    );
+    let after = eq.duct_distribution().unwrap();
+    assert_eq!(after.mode, hares_types::DuctDistributionMode::Dynamic);
+    assert_eq!(after.effective_duct_dse, 1.0);
+    assert_eq!(after.fallback_served_fraction, None);
+    assert_eq!(after.return_leakage_frac, 0.02);
+
+    eq.set_duct_step_context(DuctStepContext::default());
+    let before_restore_err = eq
+        .core
+        .hvac
+        .resolve_dynamic_duct_base(&env)
+        .expect_err("the source fallback must fail when selected");
+    let blob = eq.save_state().unwrap();
+    let mut restored = AirConditioner::new(cfg.clone());
+    restored.init(&cfg, &env).unwrap();
+    restored.load_state(&blob).unwrap();
+    let restored_readback = restored.duct_distribution().unwrap();
+    assert_eq!(
+        restored_readback.mode,
+        hares_types::DuctDistributionMode::Dynamic
+    );
+    assert_eq!(restored_readback.effective_duct_dse, 1.0);
+    assert_eq!(restored_readback.fallback_served_fraction, None);
+    restored.set_duct_step_context(DuctStepContext::default());
+    let err = restored
+        .core
+        .hvac
+        .resolve_dynamic_duct_base(&env)
+        .expect_err("the restored unrepresentable fallback must still fail when selected");
+    assert!(err.to_string().contains("DSE_no_regain"), "{err}");
+    assert_eq!(
+        err.to_string(),
+        before_restore_err.to_string(),
+        "checkpoint restore must preserve the fallback error without adding another display prefix"
+    );
 }
 
 #[test]

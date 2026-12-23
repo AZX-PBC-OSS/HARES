@@ -331,6 +331,34 @@ class TestTypedHandles:
         assert_type(count, int)
         assert count == 2
 
+    def test_duct_distribution_typed_dict_handle(self) -> None:
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling(duration_s=300, time_res_s=60)
+        distribution = dwelling.duct_distribution("Gas Furnace")
+        assert_type(distribution, hares.DuctDistributionDict | None)
+        assert distribution is not None
+        assert_type(distribution["mode"], hares.DuctDistributionModeName)
+        for key in (
+            "effective_duct_dse",
+            "served_fraction",
+            "duct_loss_fraction",
+            "supply_leakage_frac",
+            "return_leakage_frac",
+            "supply_r_m2_k_w",
+            "return_r_m2_k_w",
+            "supply_ua_w_k",
+            "return_ua_w_k",
+        ):
+            assert_type(distribution[key], float)
+        assert_type(distribution["fallback_served_fraction"], float | None)
+        assert dwelling.duct_distribution("Electric Resistance Water Heater") is None
+        dse = dwelling.update_duct_sealing("Gas Furnace", dse=0.8)
+        assert_type(dse, float)
+        assert dse == 0.8
+        count = dwelling.seal_all_ducts(dse=0.8)
+        assert_type(count, int)
+
     def test_resolved_electrical_service_typed_dict_handle(self) -> None:
         service: hares.ResolvedElectricalServiceDict = {
             "phase": "split_phase",
@@ -472,6 +500,9 @@ class TestDwellingInterface:
             "hvac_controller",
             "update_hvac_controller",
             "update_all_hvac_controllers",
+            "duct_distribution",
+            "update_duct_sealing",
+            "seal_all_ducts",
             "queue_end_use_control",
             "validate_control",
             "reset_with_seed",

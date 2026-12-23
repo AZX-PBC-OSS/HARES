@@ -29,7 +29,9 @@ use super::super::{
         ASHP_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W,
         DEFAULT_MSHP_CRANKCASE_HEATER_W, MSHP_CRANKCASE_HEATER_THRESHOLD_C, crankcase_power_w,
     },
-    duct_distribution::{DuctDistributionInputs, DuctSeason, DynamicDuctResolution},
+    duct_distribution::{
+        DuctDistributionInputs, DuctDistributionSnapshot, DuctSeason, DynamicDuctResolution,
+    },
     helpers::{
         HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
         outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
@@ -417,6 +419,7 @@ struct HeaterState {
     // --- Thermostat short-cycle protection (survives warmup restart) ---
     min_on_time_s: f64,
     min_off_time_s: f64,
+    duct: DuctDistributionSnapshot,
 }
 
 // Version 2: dropped the redundant `operating_mode_code` field (telemetry mode
@@ -437,7 +440,9 @@ struct HeaterState {
 // Version 9: added the controller snapshot (metadata plus configured
 // hysteresis) beside the runtime event band; restore validates it with the
 // band and the demand-response timer before mutating any state.
-const HEATER_CHECKPOINT_VERSION: u32 = 9;
+// Version 10: added the postcard-safe duct-distribution snapshot beside the
+// runtime state; a v9 blob is refused.
+const HEATER_CHECKPOINT_VERSION: u32 = 10;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
@@ -605,6 +610,34 @@ impl Equipment for HeatPumpHeaterCore {
             .control_capabilities
             .contains(ControlCapabilities::DEMAND_RESPONSE);
         self.hvac.apply_hvac_controller(update, supports_remote_dr)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.hvac.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        Some(self.hvac.duct_readback())
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.hvac.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.hvac.apply_duct_sealing_update(update)?;
+        if changed {
+            let needs_humidity = self.hvac.dynamic_ducts_active();
+            self.hvac
+                .rebuild_thermal_ports(&mut self.ports, needs_humidity);
+        }
+        Ok(changed)
     }
 
     fn compressor_pair_id(&self) -> Option<&str> {
@@ -5115,6 +5148,7 @@ impl HeatPumpHeaterCore {
                 time_at_current_speed_s: self.hvac.runtime.time_at_current_speed_s,
                 min_on_time_s: self.hvac.thermostat_fsm.min_on_time_s,
                 min_off_time_s: self.hvac.thermostat_fsm.min_off_time_s,
+                duct: self.hvac.duct_snapshot(),
             },
             HEATER_CHECKPOINT_VERSION,
             "Heater",
@@ -5128,6 +5162,7 @@ impl HeatPumpHeaterCore {
             "Heater",
             self.descriptor.id,
         )?;
+        let duct = self.hvac.validate_duct_snapshot(decoded.duct)?;
         if !decoded.plf_state.is_finite() || decoded.plf_state <= 0.0 {
             return Err(HaresError::Equipment(format!(
                 "Heater {:?} checkpoint has invalid plf_state {}; expected finite value > 0",
@@ -5172,6 +5207,10 @@ impl HeatPumpHeaterCore {
         self.crankcase_heater_w = 0.0;
         self.companion_compressor_rtf = 0.0;
         let _ = self.hvac.take_control_error();
+        self.hvac.commit_duct_snapshot(duct);
+        let needs_humidity = self.hvac.dynamic_ducts_active();
+        self.hvac
+            .rebuild_thermal_ports(&mut self.ports, needs_humidity);
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
@@ -15217,11 +15256,11 @@ mod tests {
         );
     }
     #[test]
-    fn checkpoint_version_is_pinned_at_nine() {
-        assert_eq!(HEATER_CHECKPOINT_VERSION, 9);
+    fn checkpoint_version_is_pinned_at_ten() {
+        assert_eq!(HEATER_CHECKPOINT_VERSION, 10);
         assert_eq!(
             <super::HeatPumpHeaterCore as Equipment>::checkpoint_version(),
-            9
+            10
         );
         for (class, version) in [
             (
@@ -15241,7 +15280,7 @@ mod tests {
                 <super::WshpHeater as Equipment>::checkpoint_version(),
             ),
         ] {
-            assert_eq!(version, 9, "{class}: wrapper checkpoint version");
+            assert_eq!(version, 10, "{class}: wrapper checkpoint version");
         }
         for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
             let cfg = heater_class_config(class, HvacControllerMetadata::default());
@@ -15250,7 +15289,7 @@ mod tests {
             let blob = eq.save_state().unwrap();
             assert_eq!(
                 u32::from_le_bytes(blob[..4].try_into().unwrap()),
-                9,
+                10,
                 "{class}"
             );
         }
