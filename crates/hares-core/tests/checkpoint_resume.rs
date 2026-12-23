@@ -12,6 +12,9 @@
 
 mod common;
 
+#[path = "../../../tests/support/latent_dynamic_furnace.rs"]
+mod latent_dynamic_furnace_fixture;
+
 use common::assert_step_bitwise;
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -22,10 +25,7 @@ use arrow::array::{Array, Float64Array, TimestampMillisecondArray};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, RunResult};
-use hares_equipment::{
-    DuctConfig, ElectricFurnaceConfig, Equipment, EquipmentConfig, EquipmentRegistry,
-    HvacSetpointConfig, StateTransferPolicy,
-};
+use hares_equipment::{Equipment, StateTransferPolicy};
 use hares_input::{
     Destination, Frequency, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
 };
@@ -938,45 +938,14 @@ fn latent_dynamic_furnace(
     name: &str,
     duct_zone: ZoneId,
 ) -> Box<dyn Equipment> {
-    let config = EquipmentConfig::from_typed(
-        name.to_string(),
-        "Electric Furnace".to_string(),
-        ElectricFurnaceConfig {
-            design_airflow_m3_s: None,
-            zone_id: Some(1),
-            capacity_w: 50_000.0,
-            eir: 1.0,
-            fraction_load_served: Some(1.0),
-            fan_power_w: Some(300.0),
-            number_of_speeds: 1,
-            setpoint: HvacSetpointConfig {
-                heating_setpoint_c: Some(19.0),
-                cooling_setpoint_c: Some(35.0),
-                ..Default::default()
-            },
-            ducts: DuctConfig {
-                duct_zone_id: Some(duct_zone.0),
-                duct_zone_type: Some("attic_vented".to_string()),
-                duct_house_volume_m3: Some(500.0),
-                duct_supply_ua_w_k: Some(30.0),
-                duct_return_ua_w_k: Some(12.0),
-                duct_supply_area_m2: Some(20.0),
-                duct_return_area_m2: Some(10.0),
-                duct_supply_r_m2_k_w: Some(1.0),
-                duct_return_r_m2_k_w: Some(1.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
+    latent_dynamic_furnace_fixture::latent_dynamic_electric_furnace(
+        name,
+        ZoneId(1),
+        duct_zone,
+        50_000.0,
+        19.0,
+        dwelling.latest_env(),
     )
-    .expect("the replacement furnace config builds");
-    let mut equipment = EquipmentRegistry::new()
-        .create("Electric Furnace", config.clone())
-        .expect("the replacement furnace creates");
-    equipment
-        .init(&config, dwelling.latest_env())
-        .expect("the replacement furnace initializes");
-    equipment
 }
 
 /// A base dwelling whose gas furnace was replaced mid-run under Preserve

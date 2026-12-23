@@ -6281,10 +6281,19 @@ Each domain keeps its own first-law or physical contract:
   warning names the unit and the replacement's own high-limit cutout holds
   heating off without clamping stored thermal energy. A garage-sited heat pump
   water heater keeps its host-zone evaporator cooling coupling.
-- A battery replacement at the same capacity and chemistry loads the donor
-  `BatteryCheckpoint` bit-stably, preserving SOC, degradation, rainflow,
-  cell temperature, and DER 1547 state. A capacity change initializes a fresh
-  degradation anchor and sets `E_old = soc_old * E_nom_old`,
+- A battery replacement at the same capacity and chemistry preserves the
+  donor checkpoint's SOC, degradation, rainflow, and cell temperature
+  (bit-stably when the hardware and DER configuration also match). The
+  replacement's configured inverter rating always wins and its DER 1547 layer
+  is reconciled like an EV's: a layer both units configure carries the donor's
+  live run state, a donor without a layer keeps the replacement's configured
+  controller, an untripped donor layer is dropped when the replacement
+  configures none, and removing a latched trip fails closed. A hardware or DER
+  configuration change keeps checkpoint-idle transient output until the next
+  step rather than publishing donor flows under the wrong configuration. A
+  capacity change initializes
+  a fresh degradation anchor and sets
+  `E_old = soc_old * E_nom_old`,
   `E_added = s_init * max(E_nom_new - E_nom_old, 0)`, where `s_init` is the
   replacement config's initial SOC (0.5 when omitted), and
   `s_raw = (E_old + E_added) / E_nom_new`; a non-finite or out-of-bounds
@@ -6301,12 +6310,16 @@ Each domain keeps its own first-law or physical contract:
   otherwise. Its random-stream identity and position and both schedule-source
   cursors transfer, and a cross-family appliance swap fails closed.
 - An HVAC replacement carries the donor's static, scheduled, and runtime
-  setpoints and setpoint schedule sources, while the thermal and humidity
-  solver vectors stay untouched and the replacement resets its elapsed
+  setpoints, setpoint schedule sources, and resolved setpoint provenance on
+  the axes both donor and replacement serve; an axis the donor does not serve
+  keeps the replacement's configured state. The thermal and humidity solver
+  vectors stay untouched and the replacement resets its elapsed
   anti-short-cycle, defrost, startup, speed-staging, and lockout timers and
   starts in `Deadband`. The replacement keeps its own configured
   `min_on_time_s`, `min_off_time_s`, and thermostat band; an incompatible
-  runtime band or setpoint gap below the replacement's minimum fails closed.
+  runtime band, or a gap below the replacement's minimum that a single-axis
+  replacement cannot close by reconciling its unserved static partner axis,
+  fails closed. A dual-axis replacement fails closed on a narrow merged pair.
 
 When a replacement changes an actor seed, the affected built-in battery-management
 and EV-driver actors are rebuilt from the replacement equipment on either policy;
@@ -6346,11 +6359,13 @@ and is never masked to `1.0`.
 Live updates run through the shared two-phase prepare, backup, apply, and
 rollback path: every target is validated and resolved read-only first, no-op
 targets are filtered, and `Dwelling::seal_all_ducts` applies the update to
-every ducted unit atomically and reports how many changed. On a dynamic-duct
-unit an R-value update recomputes the duct conductance from the updated
-insulation while retaining the implied film-resistance delta; an unchanged
-R-value preserves the exact prior UA, a zero prior UA stays zero, and an
-undetermined finite positive conductance fails closed. Updated leakage or
+every ducted unit atomically and reports how many changed. On a unit carrying
+a retained duct conductance (including a latent-dynamic unit still on the
+static tier) an R-value update recomputes the duct conductance
+from the updated insulation while retaining the implied film-resistance delta,
+so the result is independent of update order; an unchanged R-value preserves
+the exact prior UA, a zero prior UA stays zero, and an undetermined finite
+positive conductance fails closed. Updated leakage or
 geometry can activate the live coupled model or a duct-loss share, extending
 the dwelling's thermal and humidity port layout monotonically without
 reordering existing slots. Furnace, air-conditioner, and heater checkpoints

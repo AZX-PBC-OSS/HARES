@@ -747,8 +747,10 @@ Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 Every thermostat-owning HVAC class supports `StateTransferPolicy::Preserve`
 (Rust) and `replace_equipment(..., transfer_state=True)` (Python). A
 replacement carries the donor's live thermostat setpoints, scheduled and
-runtime setpoint tiers, and setpoint schedules with their mutable positions
-across the swap. The replacement keeps its own configured thermostat band,
+runtime setpoint tiers, setpoint schedules with their mutable positions, and
+resolved setpoint provenance on the axes both donor and replacement serve; an
+axis the donor does not serve keeps the replacement's configured setpoint
+state. The replacement keeps its own configured thermostat band,
 `min_on_time_s`, and `min_off_time_s`; its elapsed anti-short-cycle, defrost,
 startup, speed-staging, and electric-resistance lockout timers reset to the
 freshly initialized baseline, its thermostat mode starts in `Deadband`, and
@@ -756,7 +758,9 @@ its immediate telemetry snapshot is finite. Thermal solver state and humidity
 ratios belong to the dwelling solvers and are unchanged by the replacement.
 A transferred runtime event band must fit the replacement thermostat's
 `ThermostatBandClass`, and the preserved setpoint pair must satisfy the
-replacement's required minimum gap; incompatible state fails closed before the
+replacement's required minimum gap: a single-axis replacement reconciles its
+unserved static partner axis to that gap, while a dual-axis replacement fails
+closed on a narrow merged pair. Incompatible state fails closed before the
 roster commits, leaving the dwelling bitwise unchanged.
 
 ---
@@ -868,10 +872,12 @@ validates every supplied leakage, R-value, and direct-DSE field before any
 unit mutates, applies fleet changes atomically, and returns the resolved
 effective DSE for one unit or the changed-unit count for a fleet.
 `Dwelling::duct_distribution` reads back the resolved mode, split, leakage,
-R-values, conductance, and optional dynamic-fallback served fraction. On a
-dynamic unit, an R-value update also recomputes the corresponding conductance
-so the new insulation takes effect on subsequent steps. Ductless Room AC and
-mini-split units keep their resolved read-back but reject sealing updates.
+R-values, conductance, and optional dynamic-fallback served fraction. On any
+unit carrying a retained duct conductance (including a latent-dynamic unit
+still on the static tier), an R-value update recomputes that conductance so
+the new insulation takes effect independently of whether leakage activation
+arrives in the same or a later update. Ductless Room AC and mini-split units
+keep their resolved read-back but reject sealing updates.
 
 The thermal solver prepares a `Copy` `DuctStepContext` (fan-off infiltration,
 directional mechanical supply and exhaust flows, and the config-only

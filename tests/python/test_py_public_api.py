@@ -2054,3 +2054,15 @@ def test_portable_heater_handle_and_constructor_validation() -> None:
         hares.PortableHeater("Bad", 1500.0, deadband_c=0.0)
     with pytest.raises(ValueError, match="local_setpoint_c"):
         hares.PortableHeater("Bad", 1500.0, local_setpoint_c=float("nan"))
+
+
+def test_portable_heater_rejects_bool_for_numeric_keywords() -> None:
+    for flag in (True, False):
+        with pytest.raises(TypeError, match="rated_power_w"):
+            hares.PortableHeater("Bad", flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="radiant_fraction"):
+            hares.PortableHeater("Bad", 1500.0, radiant_fraction=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="local_setpoint_c"):
+            hares.PortableHeater("Bad", 1500.0, local_setpoint_c=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="deadband_c"):
+            hares.PortableHeater("Bad", 1500.0, deadband_c=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check

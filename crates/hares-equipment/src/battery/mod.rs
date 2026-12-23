@@ -444,6 +444,10 @@ pub struct Battery {
     core_output: CoreOutput,
 
     // Static config
+    /// Typed hardware/topology configuration retained for continuity's
+    /// output-compatibility check. Initial identity/state fields are ignored
+    /// there; every hardware field remains part of the contract.
+    hardware_config: Option<BatteryConfig>,
     capacity_j: f64,
     max_charge_w: f64,
     /// Rated pack capacity from config (immutable). Used as baseline for SOH scaling.
@@ -734,6 +738,7 @@ impl Battery {
             ports,
             telemetry: default_telemetry(),
             core_output: CoreOutput::default(),
+            hardware_config: None,
             capacity_j: DEFAULT_CAPACITY_J,
             max_charge_w: DEFAULT_MAX_CHARGE_W,
             capacity_j_rated: DEFAULT_CAPACITY_J,
@@ -1811,6 +1816,7 @@ impl Battery {
         self.prepared_pv_availability_w = None;
         self.power_attribution = None;
         self.site_export_allowances = EquipmentSiteExportAllowances::default();
+        self.hardware_config = Some(c.clone());
 
         Ok(())
     }
@@ -11046,7 +11052,7 @@ mod tests {
     }
 
     /// The 5 kW DC-coupled PV array the hybrid battery tests share.
-    fn hybrid_dc_pv() -> crate::pv::config::DcPvConfig {
+    pub(super) fn hybrid_dc_pv() -> crate::pv::config::DcPvConfig {
         crate::pv::config::DcPvConfig {
             capacity_w: 5_000.0,
             tilt_deg: Some(30.0),
@@ -11071,7 +11077,7 @@ mod tests {
     /// battery initializes against the same geometry the config declares.
     /// Tests that isolate the pack from PV set `prepared_harvest_w` to zero
     /// before stepping.
-    fn env_with_pv_surface(dc_pv: &crate::pv::config::DcPvConfig) -> EnvironmentState {
+    pub(super) fn env_with_pv_surface(dc_pv: &crate::pv::config::DcPvConfig) -> EnvironmentState {
         let orientation = dc_pv
             .as_harvest_spec()
             .irradiance_orientations("Test Battery")

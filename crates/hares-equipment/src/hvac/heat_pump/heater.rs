@@ -883,14 +883,22 @@ impl Equipment for HeatPumpHeaterCore {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.cycle_on_steps = 0;
@@ -15436,6 +15444,17 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn mini_split_heat_pump_heater_rejects_live_duct_sealing() {
+        let cfg = heater_config_with(|typed| typed.common.is_mini_split = true);
+        let mut eq = MinisplitHeater::new(cfg.clone());
+        eq.init(&cfg, &env(18.0, 5.0, 0.004)).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "mini-split heat pump heater",
+        );
     }
 }
 

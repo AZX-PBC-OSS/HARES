@@ -947,14 +947,22 @@ impl Equipment for ElectricFurnace {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
@@ -1984,14 +1992,22 @@ impl Equipment for GasFurnace {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;

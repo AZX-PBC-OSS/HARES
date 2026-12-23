@@ -2,8 +2,9 @@
 
 use hares_input::EquipmentSpec;
 use hares_types::FuelType;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 use serde_json::{Map, json};
 
 use crate::py_enums::PyFuelType;
@@ -426,6 +427,47 @@ pub struct PyPortableHeater {
     pub zone_id: Option<u16>,
 }
 
+fn extract_portable_heater_f64(arg: &str, obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "PortableHeater: {arg} must be a number, got bool"
+        )));
+    }
+    obj.extract::<f64>().map_err(|_| {
+        let type_name = obj
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyTypeError::new_err(format!(
+            "PortableHeater: {arg} must be a number, got {type_name}"
+        ))
+    })
+}
+
+fn extract_portable_heater_opt_f64(arg: &str, obj: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    extract_portable_heater_f64(arg, obj).map(Some)
+}
+
+fn extract_rated_power_w(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_portable_heater_f64("rated_power_w", obj)
+}
+
+fn extract_radiant_fraction(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_portable_heater_f64("radiant_fraction", obj)
+}
+
+fn extract_local_setpoint_c(obj: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    extract_portable_heater_opt_f64("local_setpoint_c", obj)
+}
+
+fn extract_deadband_c(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_portable_heater_f64("deadband_c", obj)
+}
+
 #[pymethods]
 impl PyPortableHeater {
     #[new]
@@ -434,10 +476,10 @@ impl PyPortableHeater {
     #[allow(clippy::too_many_arguments)]
     fn new(
         name: String,
-        rated_power_w: f64,
-        radiant_fraction: f64,
-        local_setpoint_c: Option<f64>,
-        deadband_c: f64,
+        #[pyo3(from_py_with = extract_rated_power_w)] rated_power_w: f64,
+        #[pyo3(from_py_with = extract_radiant_fraction)] radiant_fraction: f64,
+        #[pyo3(from_py_with = extract_local_setpoint_c)] local_setpoint_c: Option<f64>,
+        #[pyo3(from_py_with = extract_deadband_c)] deadband_c: f64,
         initial_on: bool,
         zone_id: Option<u16>,
         electrical_bus_id: Option<u16>,

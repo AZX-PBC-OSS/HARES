@@ -4859,6 +4859,124 @@ mod tests {
         }
     }
 
+    fn port_zone_pairs(eq: &dyn Equipment) -> Vec<String> {
+        let mut pairs: Vec<_> = eq
+            .ports()
+            .iter()
+            .map(|p| format!("{:?}:{:?}", p.port_type, p.zone))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn cooler_wrapper_ports_follow_duct_sealing_updates_and_restores() {
+        use hares_types::{DuctDistributionMode, DuctSealingUpdate, PortType};
+
+        let env = dynamic_cooling_env();
+        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let mut latent = dynamic_duct_config(Some(2), None);
+            latent.duct_supply_leakage_frac = None;
+            latent.duct_return_leakage_frac = None;
+            let cfg = dynamic_cooler_config(class, latent);
+            let mut eq = cooler_for_class(class, &cfg);
+            eq.init(&cfg, &env).unwrap();
+            let initial_ports = port_zone_pairs(&*eq);
+            let duct_humidity = format!("{:?}:{:?}", PortType::Humidity, Some(ZoneId(2)));
+            let served_humidity = format!("{:?}:{:?}", PortType::Humidity, Some(ZoneId(1)));
+            assert!(
+                initial_ports.contains(&duct_humidity),
+                "{class}: the static duct zone declares its humidity port"
+            );
+            let blob = eq.save_state().unwrap();
+            let rollback = eq.save_rollback_state().unwrap();
+
+            assert!(
+                eq.apply_duct_sealing(DuctSealingUpdate {
+                    supply_leakage_frac: Some(0.05),
+                    return_leakage_frac: Some(0.03),
+                    ..DuctSealingUpdate::default()
+                })
+                .unwrap(),
+                "{class}: completing dynamic geometry applies"
+            );
+            assert_eq!(
+                eq.duct_distribution().unwrap().mode,
+                DuctDistributionMode::Dynamic,
+                "{class}: leakage activation moves the unit to dynamic ducts"
+            );
+
+            assert!(
+                eq.apply_duct_sealing(DuctSealingUpdate {
+                    dse: Some(1.0),
+                    ..DuctSealingUpdate::default()
+                })
+                .unwrap(),
+                "{class}: an explicit DSE update applies"
+            );
+            assert_eq!(
+                eq.duct_distribution().unwrap().mode,
+                DuctDistributionMode::Static,
+                "{class}: an explicit DSE update leaves dynamic ducts"
+            );
+            let dropped_ports = port_zone_pairs(&*eq);
+            assert!(
+                !dropped_ports.contains(&duct_humidity),
+                "{class}: the outer ports must follow a duct-zone port drop; got {dropped_ports:?}"
+            );
+            assert!(
+                dropped_ports.contains(&served_humidity),
+                "{class}: the served zone keeps its humidity port"
+            );
+
+            eq.load_state(&blob).unwrap();
+            assert_eq!(
+                port_zone_pairs(&*eq),
+                initial_ports,
+                "{class}: load_state must resync the outer ports"
+            );
+
+            eq.apply_duct_sealing(DuctSealingUpdate {
+                dse: Some(1.0),
+                ..DuctSealingUpdate::default()
+            })
+            .unwrap();
+            assert!(!port_zone_pairs(&*eq).contains(&duct_humidity));
+            assert!(
+                matches!(
+                    eq.rollback_state(&rollback),
+                    crate::ComponentRollback::Restored
+                ),
+                "{class}: rollback restores the pre-update snapshot"
+            );
+            assert_eq!(
+                port_zone_pairs(&*eq),
+                initial_ports,
+                "{class}: rollback_state must resync the outer ports"
+            );
+        }
+    }
+
+    #[test]
+    fn mini_split_cooler_rejects_live_duct_sealing() {
+        let mut typed = dynamic_cooler_config("MSHP Cooler", dynamic_duct_config(Some(2), None))
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        let cfg = EquipmentConfig::from_typed(
+            "MSHP Cooler".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        eq.init(&cfg, &dynamic_cooling_env()).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "mini-split heat pump cooler",
+        );
+    }
+
     fn cooler_config_with_controller(
         class: &str,
         metadata: HvacControllerMetadata,

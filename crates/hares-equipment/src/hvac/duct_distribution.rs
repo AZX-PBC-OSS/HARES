@@ -1113,24 +1113,12 @@ impl HvacEquipment {
                 DuctSeason::Cooling => candidate.dse_cool = Some(value),
             }
         }
-        // Mode activation and insulation are one candidate transition: an
-        // update that both completes dynamic geometry and changes R-values
-        // must recompute UA for the dynamic unit it creates, not only for a
-        // unit that was already dynamic before the call. Check geometry
-        // directly so a static fallback cannot reject the candidate before
-        // the new insulation is considered.
-        let served_zone = self.config.served_zone()?;
-        let explicit_dse = match inputs.season {
-            DuctSeason::Heating => candidate.dse_heat,
-            DuctSeason::Cooling => candidate.dse_cool,
-        }
-        .is_some();
-        let candidate_is_dynamic = !explicit_dse
-            && candidate.duct_zone_id.map(ZoneId) != Some(served_zone)
-            && candidate.duct_zone_id.is_some()
-            && dynamic_geometry_from_config(&candidate, &inputs)?.is_some();
+        // A unit with a retained UA recomputes it on every R-value change so
+        // the result is independent of update order: an R-value update on a
+        // latent-dynamic unit (geometry complete, leakage not yet configured)
+        // must leave UA consistent with the new R before leakage activation.
         if let Some(new_r) = update.supply_r_m2_k_w {
-            if candidate_is_dynamic && let Some(old_ua) = candidate.duct_supply_ua_w_k {
+            if let Some(old_ua) = candidate.duct_supply_ua_w_k {
                 candidate.duct_supply_ua_w_k = Some(recompute_duct_ua(
                     "supply",
                     old_ua,
@@ -1142,7 +1130,7 @@ impl HvacEquipment {
             candidate.duct_supply_r_m2_k_w = Some(new_r);
         }
         if let Some(new_r) = update.return_r_m2_k_w {
-            if candidate_is_dynamic && let Some(old_ua) = candidate.duct_return_ua_w_k {
+            if let Some(old_ua) = candidate.duct_return_ua_w_k {
                 candidate.duct_return_ua_w_k = Some(recompute_duct_ua(
                     "return",
                     old_ua,
@@ -1668,6 +1656,51 @@ impl HvacEquipment {
             add_zone(duct_zone, ports);
         }
     }
+}
+
+/// Asserts the ductless contract shared by HVAC equipment that models no
+/// duct distribution: no live duct-sealing support, a preserved unity
+/// read-back, and fail-closed validation/application.
+#[cfg(test)]
+pub(crate) fn assert_duct_sealing_unsupported(equipment: &mut dyn crate::Equipment, label: &str) {
+    assert!(
+        !equipment.supports_duct_sealing(),
+        "{label}: a ductless unit must reject live duct sealing"
+    );
+    let before = equipment
+        .duct_distribution()
+        .unwrap_or_else(|| panic!("{label}: a ductless unit keeps its unity read-back"));
+    assert_eq!(
+        before.effective_duct_dse.to_bits(),
+        1.0_f64.to_bits(),
+        "{label}: a ductless unit reads back unity distribution"
+    );
+    let update = DuctSealingUpdate {
+        supply_leakage_frac: Some(0.05),
+        ..DuctSealingUpdate::default()
+    };
+    let prepare_err = equipment
+        .prepare_duct_sealing_update(update)
+        .expect_err("a ductless unit rejects duct-sealing validation");
+    assert!(
+        prepare_err
+            .to_string()
+            .contains("no duct distribution to update"),
+        "{label}: validation rejection names the missing duct distribution: {prepare_err}"
+    );
+    let apply_err = equipment
+        .apply_duct_sealing(update)
+        .expect_err("a ductless unit rejects duct-sealing application");
+    assert!(
+        apply_err
+            .to_string()
+            .contains("no duct distribution to update"),
+        "{label}: application rejection names the missing duct distribution: {apply_err}"
+    );
+    let after = equipment
+        .duct_distribution()
+        .expect("a rejected ductless update preserves the read-back");
+    assert_eq!(after, before, "{label}: a rejected update mutates nothing");
 }
 
 /// Evaluate a prepared stage at an explicit part-load ratio with a model.
@@ -3524,5 +3557,76 @@ mod tests {
         let err = super::recompute_duct_ua("supply", f64::NAN, Some(1.0), Some(20.0), 2.0)
             .expect_err("a non-finite prior UA fails closed");
         assert!(err.to_string().contains("supply duct UA"), "{err}");
+    }
+
+    #[test]
+    fn two_step_r_then_leakage_activation_matches_combined_dynamic_ua() {
+        let latent_dynamic_ducts = || DuctConfig {
+            duct_zone_id: Some(2),
+            duct_zone_type: Some("attic_vented".to_string()),
+            duct_house_volume_m3: Some(500.0),
+            duct_supply_ua_w_k: Some(30.0),
+            duct_return_ua_w_k: Some(12.0),
+            duct_supply_area_m2: Some(20.0),
+            duct_return_area_m2: Some(10.0),
+            duct_supply_r_m2_k_w: Some(1.0),
+            duct_return_r_m2_k_w: Some(1.0),
+            ..DuctConfig::default()
+        };
+
+        let mut combined = make_hvac();
+        combined
+            .init_duct_distribution(&latent_dynamic_ducts(), &distribution_inputs(50_000.0, 1.0))
+            .expect("combined latent-dynamic init");
+        assert_eq!(
+            combined.duct_readback().mode,
+            crate::DuctDistributionMode::Static
+        );
+        combined
+            .apply_duct_sealing_update(crate::DuctSealingUpdate {
+                supply_leakage_frac: Some(0.05),
+                return_leakage_frac: Some(0.03),
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
+                ..crate::DuctSealingUpdate::default()
+            })
+            .expect("combined update applies");
+
+        let mut two_step = make_hvac();
+        two_step
+            .init_duct_distribution(&latent_dynamic_ducts(), &distribution_inputs(50_000.0, 1.0))
+            .expect("two-step latent-dynamic init");
+        two_step
+            .apply_duct_sealing_update(crate::DuctSealingUpdate {
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
+                ..crate::DuctSealingUpdate::default()
+            })
+            .expect("R-only update applies");
+        two_step
+            .apply_duct_sealing_update(crate::DuctSealingUpdate {
+                supply_leakage_frac: Some(0.05),
+                return_leakage_frac: Some(0.03),
+                ..crate::DuctSealingUpdate::default()
+            })
+            .expect("leakage activation applies");
+
+        let combined_rb = combined.duct_readback();
+        let two_step_rb = two_step.duct_readback();
+        assert_eq!(combined_rb.mode, crate::DuctDistributionMode::Dynamic);
+        assert_eq!(two_step_rb.mode, crate::DuctDistributionMode::Dynamic);
+        assert_eq!(combined_rb.supply_ua_w_k, 5.0);
+        assert_eq!(
+            two_step_rb.supply_ua_w_k, combined_rb.supply_ua_w_k,
+            "two-step R-then-leakage activation must recompute dynamic supply UA to match \
+             combined activation (got {}, expected {})",
+            two_step_rb.supply_ua_w_k, combined_rb.supply_ua_w_k
+        );
+        assert_eq!(
+            two_step_rb.return_ua_w_k, combined_rb.return_ua_w_k,
+            "two-step R-then-leakage activation must recompute dynamic return UA to match \
+             combined activation (got {}, expected {})",
+            two_step_rb.return_ua_w_k, combined_rb.return_ua_w_k
+        );
     }
 }

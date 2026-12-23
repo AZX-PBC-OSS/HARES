@@ -4,9 +4,11 @@
 //! air-conditioner, heat-pump and cooler families, and [`IdealHvac`]) shares
 //! one typed continuity contract: the live thermostat setpoints, resolved
 //! schedule values, and setpoint schedule sources with their mutable positions
-//! transfer verbatim, while every equipment-local elapsed timer
-//! (anti-short-cycle, defrost, startup, lockout, speed staging) and the
-//! thermostat mode reset to the freshly initialized state. Solver state lives
+//! transfer verbatim on the axes both donor and replacement serve, while an
+//! axis the donor does not serve keeps the replacement's configured state.
+//! Every equipment-local elapsed timer (anti-short-cycle, defrost, startup,
+//! lockout, speed staging) and the thermostat mode reset to the freshly
+//! initialized state. Solver state lives
 //! in the thermal and humidity solvers owned by the dwelling, so replacement
 //! never touches it.
 //!
@@ -18,7 +20,8 @@
 
 use hares_types::{
     CoreCapabilities, CoreOutput, CorePerformance, CoreState, ElectricPower, EquipmentDescriptor,
-    FuelPower, OperatingMode, ScheduleSource, Telemetry, telemetry_keys as tk,
+    FuelPower, OperatingMode, ScheduleSource, Telemetry, ThermostatAxes, ThermostatAxis,
+    telemetry_keys as tk,
 };
 
 use crate::hvac::thermostat::{
@@ -34,6 +37,8 @@ use crate::{EquipmentContinuityState, HvacEquipment};
 /// transfers.
 #[derive(Clone, Debug)]
 pub struct HvacContinuityState {
+    /// The thermostat axes the donor serves.
+    pub served_axes: ThermostatAxes,
     /// The live static setpoint pair.
     pub static_setpoints: ThermalSetpoints,
     /// The resolved schedule setpoint pair at replacement time, when the donor
@@ -50,9 +55,23 @@ pub struct HvacContinuityState {
     pub cooling_setpoint_source: Option<ScheduleSource>,
 }
 
+impl HvacContinuityState {
+    /// The donor axes whose thermostat state transfers to a replacement whose
+    /// thermostat serves `replacement_axes`: the intersection of the two.
+    pub(super) fn transferred_axes(&self, replacement_axes: ThermostatAxes) -> (bool, bool) {
+        (
+            self.served_axes.serves(ThermostatAxis::Heating)
+                && replacement_axes.serves(ThermostatAxis::Heating),
+            self.served_axes.serves(ThermostatAxis::Cooling)
+                && replacement_axes.serves(ThermostatAxis::Cooling),
+        )
+    }
+}
+
 impl PartialEq for HvacContinuityState {
     fn eq(&self, other: &Self) -> bool {
-        self.static_setpoints == other.static_setpoints
+        self.served_axes == other.served_axes
+            && self.static_setpoints == other.static_setpoints
             && self.schedule_setpoints == other.schedule_setpoints
             && self.runtime_setpoints == other.runtime_setpoints
             && schedule_sources_equal(
@@ -88,8 +107,12 @@ fn schedule_sources_equal(a: Option<&ScheduleSource>, b: Option<&ScheduleSource>
 
 /// Captures a thermostat's live setpoints, resolved schedule values, and
 /// schedule sources with their mutable positions.
-pub(super) fn capture(fsm: &ThermostatFsm) -> EquipmentContinuityState {
+pub(super) fn capture(
+    fsm: &ThermostatFsm,
+    served_axes: ThermostatAxes,
+) -> EquipmentContinuityState {
     EquipmentContinuityState::Hvac(HvacContinuityState {
+        served_axes,
         static_setpoints: fsm.static_setpoints,
         schedule_setpoints: fsm.schedule_setpoints,
         runtime_setpoints: fsm.runtime_setpoints,
@@ -104,8 +127,14 @@ pub(super) fn apply(
     hvac: &mut HvacEquipment,
     state: &EquipmentContinuityState,
     descriptor: &EquipmentDescriptor,
+    replacement_axes: ThermostatAxes,
 ) -> crate::Result<()> {
-    apply_thermostat(&mut hvac.thermostat_fsm, state, descriptor)?;
+    apply_thermostat(
+        &mut hvac.thermostat_fsm,
+        state,
+        descriptor,
+        replacement_axes,
+    )?;
     hvac.reset_continuity_timers();
     Ok(())
 }
@@ -116,16 +145,22 @@ pub(super) fn apply_thermostat(
     fsm: &mut ThermostatFsm,
     state: &EquipmentContinuityState,
     descriptor: &EquipmentDescriptor,
+    replacement_axes: ThermostatAxes,
 ) -> crate::Result<()> {
     let EquipmentContinuityState::Hvac(state) = state else {
         return Err(crate::continuity::continuity_mismatch_error(
             descriptor, state,
         ));
     };
+    let (transfer_heating, transfer_cooling) = state.transferred_axes(replacement_axes);
     let mut candidate = fsm.clone();
-    candidate.heating_setpoint_source = state.heating_setpoint_source.clone();
-    candidate.cooling_setpoint_source = state.cooling_setpoint_source.clone();
-    candidate.apply_preserved_continuity(state)?;
+    if transfer_heating {
+        candidate.heating_setpoint_source = state.heating_setpoint_source.clone();
+    }
+    if transfer_cooling {
+        candidate.cooling_setpoint_source = state.cooling_setpoint_source.clone();
+    }
+    candidate.apply_preserved_continuity(state, replacement_axes)?;
     *fsm = candidate;
     Ok(())
 }
@@ -227,7 +262,8 @@ mod tests {
     };
 
     use hares_types::{
-        EnvironmentState, GridState, UnavailablePeriodState, WeatherState, ZoneId, ZoneState,
+        EnvironmentState, GridState, ThermostatAxes, ThermostatAxis, UnavailablePeriodState,
+        WeatherState, ZoneId, ZoneState,
     };
 
     use super::{HvacContinuityState, apply_thermostat, capture, publish_continuity_telemetry};
@@ -327,6 +363,7 @@ mod tests {
 
     fn hvac_state(runtime_setpoints: Option<RuntimeSetpointOverride>) -> EquipmentContinuityState {
         EquipmentContinuityState::Hvac(HvacContinuityState {
+            served_axes: ThermostatAxes::Both,
             static_setpoints: ThermalSetpoints {
                 heating_c: 21.0,
                 cooling_c: 26.0,
@@ -355,8 +392,13 @@ mod tests {
             cooling_c: None,
             deadband_c: Some(0.5),
         }));
-        apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
-            .expect("compatible state applies");
+        apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::Both,
+        )
+        .expect("compatible state applies");
 
         assert_eq!(replacement.mode, ThermostatMode::Deadband);
         assert_eq!(replacement.mode_start_at, None);
@@ -391,6 +433,96 @@ mod tests {
     }
 
     #[test]
+    fn hvac_continuity_reconciles_the_unserved_partner_for_a_single_axis_replacement() {
+        let mut replacement = fsm();
+        let state = EquipmentContinuityState::Hvac(HvacContinuityState {
+            served_axes: ThermostatAxes::One(ThermostatAxis::Heating),
+            static_setpoints: ThermalSetpoints {
+                heating_c: 25.0,
+                cooling_c: 24.0,
+            },
+            schedule_setpoints: None,
+            runtime_setpoints: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        });
+        apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::One(ThermostatAxis::Heating),
+        )
+        .expect("a heating-only replacement reconciles its unserved cooling partner");
+        assert_eq!(replacement.effective_setpoints().heating_c, 25.0);
+        assert_eq!(
+            replacement.effective_setpoints().cooling_c,
+            25.0,
+            "the unserved default cooling partner moves to the configured minimum separation"
+        );
+    }
+
+    #[test]
+    fn hvac_continuity_reconciles_the_unserved_partner_against_the_effective_setpoint() {
+        let mut replacement = fsm();
+        let state = EquipmentContinuityState::Hvac(HvacContinuityState {
+            served_axes: ThermostatAxes::One(ThermostatAxis::Heating),
+            static_setpoints: ThermalSetpoints {
+                heating_c: 20.0,
+                cooling_c: 24.0,
+            },
+            schedule_setpoints: Some(ScheduleSetpoints {
+                heating_c: Some(25.0),
+                cooling_c: None,
+                no_space_heating: false,
+                no_space_cooling: false,
+            }),
+            runtime_setpoints: None,
+            heating_setpoint_source: Some(ScheduleSource::Constant(25.0)),
+            cooling_setpoint_source: None,
+        });
+
+        apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::One(ThermostatAxis::Heating),
+        )
+        .expect("the unserved partner reconciles against the scheduled heating setpoint");
+
+        assert_eq!(replacement.effective_setpoints().heating_c, 25.0);
+        assert_eq!(replacement.effective_setpoints().cooling_c, 25.0);
+
+        let mut replacement = fsm();
+        let state = EquipmentContinuityState::Hvac(HvacContinuityState {
+            served_axes: ThermostatAxes::One(ThermostatAxis::Cooling),
+            static_setpoints: ThermalSetpoints {
+                heating_c: 20.0,
+                cooling_c: 24.0,
+            },
+            schedule_setpoints: Some(ScheduleSetpoints {
+                heating_c: None,
+                cooling_c: Some(19.0),
+                no_space_heating: false,
+                no_space_cooling: false,
+            }),
+            runtime_setpoints: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: Some(ScheduleSource::Constant(19.0)),
+        });
+
+        apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::One(ThermostatAxis::Cooling),
+        )
+        .expect("the unserved partner reconciles against the scheduled cooling setpoint");
+
+        assert_eq!(replacement.effective_setpoints().heating_c, 19.0);
+        assert_eq!(replacement.effective_setpoints().cooling_c, 19.0);
+    }
+
+    #[test]
     fn hvac_continuity_rejects_event_band_outside_replacement_band_class() {
         let mut replacement = fsm();
         let state = hvac_state(Some(RuntimeSetpointOverride {
@@ -399,8 +531,13 @@ mod tests {
             deadband_c: Some(0.0),
         }));
         let before = replacement.clone();
-        let err = apply_thermostat(&mut replacement, &state, &descriptor("Cycling"))
-            .expect_err("an ideal-only zero event band cannot apply to a cycling thermostat");
+        let err = apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Cycling"),
+            ThermostatAxes::Both,
+        )
+        .expect_err("an ideal-only zero event band cannot apply to a cycling thermostat");
         assert!(
             matches!(err, HaresError::ThermostatBand { .. }),
             "unexpected error variant: {err:?}"
@@ -424,7 +561,13 @@ mod tests {
         };
         hvac.heating_setpoint_source = Some(ScheduleSource::Constant(21.0));
         assert!(
-            apply_thermostat(&mut replacement, &state, &descriptor("Replacement")).is_ok(),
+            apply_thermostat(
+                &mut replacement,
+                &state,
+                &descriptor("Replacement"),
+                ThermostatAxes::Both
+            )
+            .is_ok(),
             "union of heating and cooling schedule presence is compatible for stateless sources"
         );
         assert_eq!(replacement.effective_setpoints().heating_c, 24.0);
@@ -444,8 +587,13 @@ mod tests {
             deadband_c: None,
         }));
         let before = replacement.clone();
-        let err = apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
-            .expect_err("a 0.5 C runtime gap is below the replacement's 1.6 C minimum");
+        let err = apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::Both,
+        )
+        .expect_err("a 0.5 C runtime gap is below the replacement's 1.6 C minimum");
         assert!(
             err.to_string().contains("gap"),
             "rejection names the setpoint gap: {err}"
@@ -464,7 +612,7 @@ mod tests {
             cursor: 2,
             boundary: hares_types::BoundaryPolicy::Clamp,
         });
-        let state = capture(&donor);
+        let state = capture(&donor, ThermostatAxes::Both);
         let EquipmentContinuityState::Hvac(ref hvac) = state else {
             unreachable!()
         };
@@ -475,8 +623,13 @@ mod tests {
 
         let mut replacement = fsm();
         replacement.heating_setpoint_source = Some(hares_types::ScheduleSource::Constant(18.0));
-        apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
-            .expect("the donor schedule source applies");
+        apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::Both,
+        )
+        .expect("the donor schedule source applies");
         match &replacement.heating_setpoint_source {
             Some(hares_types::ScheduleSource::Shared {
                 data,
@@ -532,10 +685,15 @@ mod tests {
             donor
                 .resolve_profile_setpoints(&env)
                 .expect("the donor advances its schedules before capture");
-            let state = capture(&donor);
+            let state = capture(&donor, ThermostatAxes::Both);
             let mut replacement = fsm();
-            apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
-                .expect("stateful schedules apply");
+            apply_thermostat(
+                &mut replacement,
+                &state,
+                &descriptor("Replacement"),
+                ThermostatAxes::Both,
+            )
+            .expect("stateful schedules apply");
 
             env.current_time += chrono::Duration::seconds(60);
             donor
@@ -549,7 +707,10 @@ mod tests {
                 replacement.schedule_setpoints, donor.schedule_setpoints,
                 "the replacement's next draws continue the donor's RNG streams exactly"
             );
-            assert_eq!(capture(&replacement), capture(&donor));
+            assert_eq!(
+                capture(&replacement, ThermostatAxes::Both),
+                capture(&donor, ThermostatAxes::Both)
+            );
         }
     }
 
@@ -558,6 +719,7 @@ mod tests {
         let mut replacement = fsm();
         let before = replacement.clone();
         let state = EquipmentContinuityState::Hvac(HvacContinuityState {
+            served_axes: ThermostatAxes::Both,
             static_setpoints: ThermalSetpoints {
                 heating_c: 20.0,
                 cooling_c: 24.0,
@@ -567,8 +729,13 @@ mod tests {
             heating_setpoint_source: Some(hares_types::ScheduleSource::Constant(f64::NAN)),
             cooling_setpoint_source: None,
         });
-        let err = apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
-            .expect_err("a non-finite schedule literal must fail closed");
+        let err = apply_thermostat(
+            &mut replacement,
+            &state,
+            &descriptor("Replacement"),
+            ThermostatAxes::Both,
+        )
+        .expect_err("a non-finite schedule literal must fail closed");
         assert!(
             err.to_string().contains("heating setpoint"),
             "rejection names the offending schedule literal: {err}"

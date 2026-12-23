@@ -1558,14 +1558,22 @@ impl Equipment for IdealHvac {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.thermostat_fsm,
+            hares_types::ThermostatAxes::Both,
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply_thermostat(&mut self.thermostat_fsm, state, &self.descriptor)?;
+        super::continuity::apply_thermostat(
+            &mut self.thermostat_fsm,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::Both,
+        )?;
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_degraded = false;
         let preserved = self.thermostat_fsm.effective_setpoints();

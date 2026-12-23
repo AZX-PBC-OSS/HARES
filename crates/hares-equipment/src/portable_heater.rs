@@ -1117,6 +1117,51 @@ mod tests {
     }
 
     #[test]
+    fn power_setpoint_clamps_to_rated_and_zeroes_on_a_dead_bus() {
+        let config = base_config(&[], &[]);
+        let over_rated_w = 5_000.0;
+
+        let mut nominal = initialize(&config);
+        nominal
+            .apply_control(&hares_types::ControlSignal::PowerSetpoint {
+                active_power_w: over_rated_w,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("setpoint accepted");
+        let ports = step_into(&mut nominal, &env_with(21.0, 1.0));
+        assert_eq!(
+            electric_port_w(&ports),
+            1500.0,
+            "a PowerSetpoint above rated power clamps to the rated draw"
+        );
+        let (convective_w, radiant_w, _) = thermal_gain_w(&ports);
+        assert_eq!(convective_w + radiant_w, 1500.0);
+
+        let mut dead = initialize(&config);
+        dead.apply_control(&hares_types::ControlSignal::PowerSetpoint {
+            active_power_w: 1500.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("setpoint accepted");
+        let ports = step_into(&mut dead, &env_with(21.0, 0.0));
+        assert_eq!(
+            electric_port_w(&ports),
+            0.0,
+            "a PowerSetpoint on a dead bus draws nothing"
+        );
+        assert_eq!(thermal_gain_w(&ports), (0.0, 0.0, 0.0));
+        assert_eq!(
+            dead.core_output().state.operating_mode,
+            Some(OperatingMode::Off)
+        );
+        assert_eq!(dead.telemetry().get(tk::ELECTRIC_KW), Some(0.0));
+    }
+
+    #[test]
     fn control_precedence_ladder() {
         let base = base_config(&[], &[]);
         let mut idle = initialize(&base);

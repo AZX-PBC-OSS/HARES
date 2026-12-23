@@ -4972,8 +4972,8 @@ fn hvac_preserve_rejects_runtime_setpoint_gap_below_replacement_band_atomically(
         .apply_control_validated(
             &target,
             ControlSignal::ThermalSetpoint {
-                heating_setpoint_c: Some(21.0),
-                cooling_setpoint_c: Some(22.0),
+                heating_setpoint_c: Some(23.0),
+                cooling_setpoint_c: None,
                 deadband_c: None,
             },
             None,
@@ -5122,6 +5122,118 @@ fn hvac_preserve_specless_detached_candidate_ignores_its_obsolete_schedule_layou
             .schedule()
             .is_managed_derived_column(preserved_idx),
         "bulk removal retires a specless preserved candidate's actual donor source"
+    );
+}
+
+#[test]
+fn hvac_preserve_partial_overlap_detached_candidate_keeps_both_schedules() {
+    let config = base_config_with(&base_fixture(), Duration::hours(2), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let n_steps = dwelling.environment.schedule().len();
+    // Heating column first so it holds the lower free slot the donor's
+    // cooling column later reuses.
+    let heating_idx = dwelling
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "heating_setpoint",
+            hares_input::ScheduleColumn::constant(18.0, n_steps),
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("candidate heating column");
+    let cooling_idx = dwelling
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "cooling_setpoint",
+            hares_input::ScheduleColumn::constant(23.0, n_steps),
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("candidate cooling column");
+    assert_ne!(cooling_idx, heating_idx);
+
+    let mut candidate_spec = common::live_matrix_spec("Ideal HVAC", "Cross Axis Candidate");
+    let data = typed_data_mut(
+        candidate_spec
+            .typed_config
+            .as_mut()
+            .expect("the Ideal HVAC spec is typed"),
+    );
+    let setpoint = data
+        .entry("setpoint".to_string())
+        .or_insert_with(|| json!({}))
+        .as_object_mut()
+        .expect("the setpoint block is an object");
+    for (key, col_idx) in [
+        ("heating_setpoint_source", heating_idx),
+        ("cooling_setpoint_source", cooling_idx),
+    ] {
+        setpoint.insert(
+            key.to_string(),
+            serde_json::to_value(ScheduleSourceConfig::ColumnRef {
+                col_idx,
+                boundary: hares_types::BoundaryPolicy::Clamp,
+            })
+            .expect("the column source serializes"),
+        );
+    }
+    dwelling
+        .add_equipment_spec(candidate_spec)
+        .expect("the dual-axis candidate joins");
+    dwelling
+        .step()
+        .expect("the candidate resolves its schedules");
+
+    let detached = dwelling
+        .replace_equipment_spec(
+            "Cross Axis Candidate",
+            live_power_load_spec("Placeholder Load", 1_500.0),
+        )
+        .expect("the candidate detaches with both setpoint columns");
+
+    // The donor's cooling column reuses the candidate's old heating slot, so
+    // the returning candidate's heating column must relocate and be remapped.
+    let donor_cooling_idx = dwelling
+        .environment
+        .schedule_mut()
+        .append_derived_column_lazy(
+            "cooling_setpoint",
+            hares_input::ScheduleColumn::constant(25.0, n_steps),
+            hares_input::ColumnAggregation::Mean,
+        )
+        .expect("donor cooling column");
+    assert_eq!(
+        donor_cooling_idx, heating_idx,
+        "the donor column must occupy the candidate's old heating slot"
+    );
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("GSHP Cooler", "Cross Axis Donor"))
+        .expect("the cooling-only donor joins");
+    dwelling.step().expect("the donor resolves its schedule");
+    assert_eq!(
+        equipment_by_name(&dwelling, "Cross Axis Donor")
+            .thermostat_setpoint_state()
+            .and_then(|state| state.scheduled_cooling_c),
+        Some(25.0)
+    );
+
+    dwelling
+        .replace_equipment_with_options("Cross Axis Donor", detached, StateTransferPolicy::Preserve)
+        .expect("the detached dual-axis candidate accepts the cooling-only donor's continuity");
+    dwelling.step().expect("the preserved candidate steps");
+
+    let setpoints = equipment_by_name(&dwelling, "Cross Axis Candidate")
+        .thermostat_setpoint_state()
+        .expect("the candidate reports its setpoint state");
+    assert_eq!(
+        setpoints.scheduled_heating_c,
+        Some(18.0),
+        "the candidate must keep reading its restored heating schedule column"
+    );
+    assert_eq!(
+        setpoints.scheduled_cooling_c,
+        Some(25.0),
+        "the candidate must read the donor's transferred cooling schedule column"
     );
 }
 
@@ -6168,4 +6280,244 @@ fn portable_heater_live_add_replace_checkpoint_and_preserve_contracts() {
             "restored portable-heater dwelling diverges at step {step_index}"
         );
     }
+}
+
+#[test]
+fn ev_preserve_replacement_changing_charging_strategy_succeeds() {
+    let low_soc = serde_json::to_string(&json!({
+        "LowSoc": { "threshold": 0.6, "target_soc": 0.9 }
+    }))
+    .expect("LowSoc JSON");
+    let immediate = serde_json::to_string(&json!({
+        "Immediate": { "target_soc": 0.9 }
+    }))
+    .expect("Immediate JSON");
+    let quick = serde_json::to_string(&json!({
+        "QuickThenWait": { "partial_soc": 0.8 }
+    }))
+    .expect("QuickThenWait JSON");
+
+    let make_ev = |dwelling: &Dwelling, strategy: &str, initial_soc: f64| -> Box<dyn Equipment> {
+        let cfg: hares_equipment::ev::EvConfig = serde_json::from_value(json!({
+            "capacity_j": 60.0 * 3.6e6,
+            "max_charging_power_w": 7200.0,
+            "initial_soc": initial_soc,
+            "charging_strategy": strategy,
+        }))
+        .expect("EvConfig from JSON");
+        let eq_cfg =
+            hares_equipment::EquipmentConfig::from_typed("EV1".to_string(), "EV".to_string(), cfg)
+                .expect("typed EV config");
+        let mut ev = hares_equipment::ev::Ev::new(eq_cfg.clone());
+        ev.init(&eq_cfg, dwelling.latest_env()).expect("EV init");
+        Box::new(ev)
+    };
+
+    for (donor, replacement, initial_soc, expected_gate) in [
+        (&low_soc, &immediate, 0.5, None),
+        (&immediate, &low_soc, 0.5, None),
+        // Both strategies have one gate, but the donor's closed 0.6 gate
+        // must not hold the replacement inside its 0.75..0.8 hysteresis band.
+        (&low_soc, &quick, 0.77, Some(1.0)),
+    ] {
+        let config = base_config_with(&base_fixture(), Duration::hours(2), None);
+        let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+        dwelling
+            .add_equipment(make_ev(&dwelling, donor, initial_soc))
+            .expect("donor EV joins");
+        dwelling.step().expect("EV steps");
+
+        let replacement = make_ev(&dwelling, replacement, initial_soc);
+        let result = dwelling.replace_equipment_with_options(
+            "EV1",
+            replacement,
+            StateTransferPolicy::Preserve,
+        );
+        assert!(
+            result.is_ok(),
+            "Preserve EV replacement changing strategy must succeed in both gate-count \
+             directions, got: {:?}",
+            result.err().map(|e| e.to_string())
+        );
+        if let Some(expected) = expected_gate {
+            let snapshot = dwelling.telemetry().expect("telemetry after replacement");
+            assert_eq!(
+                snapshot
+                    .actor_telemetry
+                    .get("EvDriver:EV1")
+                    .and_then(|telemetry| telemetry.get("soc_gate_charging_allowed")),
+                Some(&expected),
+                "a same-gate-count strategy change must initialize the replacement's gate"
+            );
+        }
+    }
+}
+
+#[test]
+fn hvac_preserve_cooling_only_donor_keeps_replacement_heating_schedule_and_provenance() {
+    let make_hvac_dwelling = || {
+        let config = base_config_with(&base_fixture(), Duration::hours(2), None);
+        let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+        let n_steps = dwelling.environment.schedule().len();
+        dwelling
+            .environment
+            .schedule_mut()
+            .append_derived_column_lazy(
+                "heating_setpoint",
+                hares_input::ScheduleColumn::constant(18.0, n_steps),
+                hares_input::ColumnAggregation::Mean,
+            )
+            .expect("heating setpoint column");
+        dwelling
+            .add_equipment_spec(common::live_matrix_spec(
+                "Air Conditioner",
+                "CrossAxis HVAC",
+            ))
+            .expect("donor AC joins");
+        dwelling.step().expect("donor AC steps");
+        dwelling
+    };
+
+    let mut fresh = make_hvac_dwelling();
+    let mut preserved = make_hvac_dwelling();
+
+    fresh
+        .replace_equipment_spec_with_options(
+            "CrossAxis HVAC",
+            common::live_matrix_spec("ASHP Heater", "CrossAxis HVAC"),
+            StateTransferPolicy::Fresh,
+        )
+        .expect("fresh replacement");
+    fresh.step().expect("fresh replacement steps");
+    let fresh_heat = equipment_by_name(&fresh, "CrossAxis HVAC")
+        .thermostat_setpoint_state()
+        .and_then(|state| state.scheduled_heating_c);
+
+    preserved
+        .replace_equipment_spec_with_options(
+            "CrossAxis HVAC",
+            common::live_matrix_spec("ASHP Heater", "CrossAxis HVAC"),
+            StateTransferPolicy::Preserve,
+        )
+        .expect("preserve replacement");
+    preserved.step().expect("preserved replacement steps");
+    let preserved_heat = equipment_by_name(&preserved, "CrossAxis HVAC")
+        .thermostat_setpoint_state()
+        .and_then(|state| state.scheduled_heating_c);
+
+    assert_eq!(
+        preserved_heat, fresh_heat,
+        "a cooling-only donor has no heating schedule state to give; the replacement's own \
+         configured heating setpoint schedule must survive (Fresh {fresh_heat:?}, Preserve \
+         {preserved_heat:?})"
+    );
+
+    let fresh_entry = fresh
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == "CrossAxis HVAC")
+        .expect("fresh resolved entry");
+    let preserved_entry = preserved
+        .resolved_model()
+        .equipment
+        .iter()
+        .find(|entry| entry.name == "CrossAxis HVAC")
+        .expect("preserved resolved entry");
+    assert_eq!(
+        preserved_entry.heating_setpoint, fresh_entry.heating_setpoint,
+        "resolved provenance must report the replacement's live heating setpoint source"
+    );
+}
+
+#[test]
+fn preserve_renamed_ev_and_battery_replacements_retain_built_in_actor_state() {
+    let config = base_config_with(&base_fixture(), Duration::hours(2), None);
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let ev_spec = |name: &str| {
+        let mut spec = common::live_matrix_spec("EV", name);
+        spec.typed_overrides
+            .insert("capacity_j".into(), json!(60.0 * 3.6e6));
+        spec.typed_overrides
+            .insert("max_charging_power_w".into(), json!(7200.0));
+        spec.typed_overrides
+            .insert("initial_soc".into(), json!(0.5));
+        spec
+    };
+    let bms_mode = serde_json::to_string(&json!({
+        "SelfConsumption": {
+            "min_soc": 0.1,
+            "max_soc": 1.0,
+            "solar_only_charging": false
+        }
+    }))
+    .expect("SelfConsumption JSON");
+    let bms_battery_spec = |name: &str| {
+        battery_spec(
+            name,
+            &[
+                ("capacity_j", json!(10.0 * 3.6e6)),
+                ("initial_soc", json!(0.6)),
+                ("bms_mode", json!(bms_mode)),
+                ("min_dwell_steps", json!(4)),
+            ],
+        )
+    };
+
+    dwelling
+        .add_equipment_spec(ev_spec("Donor EV"))
+        .expect("EV joins");
+    dwelling
+        .add_equipment_spec(bms_battery_spec("Donor Bat"))
+        .expect("Battery joins");
+    dwelling.step().expect("donor actors step");
+
+    let snapshot_before = dwelling.telemetry().expect("telemetry before");
+    let ev_actor_before = snapshot_before
+        .actor_telemetry
+        .get("EvDriver:Donor EV")
+        .expect("donor EV actor telemetry")
+        .clone();
+    let bms_actor_before = snapshot_before
+        .actor_telemetry
+        .get("BatteryManagementActor:Donor Bat")
+        .expect("donor BMS actor telemetry")
+        .clone();
+    assert!(
+        bms_actor_before.contains_key("bms_action"),
+        "precondition: donor BMS recorded a live action before replacement"
+    );
+
+    dwelling
+        .replace_equipment_spec_with_options(
+            "Donor EV",
+            ev_spec("Renamed EV"),
+            StateTransferPolicy::Preserve,
+        )
+        .expect("Preserve rename of EV succeeds");
+    dwelling
+        .replace_equipment_spec_with_options(
+            "Donor Bat",
+            bms_battery_spec("Renamed Bat"),
+            StateTransferPolicy::Preserve,
+        )
+        .expect("Preserve rename of Battery succeeds");
+
+    let snapshot_after = dwelling.telemetry().expect("telemetry after");
+    let ev_actor_after = snapshot_after
+        .actor_telemetry
+        .get("EvDriver:Renamed EV")
+        .expect("renamed EV actor telemetry");
+    let bms_actor_after = snapshot_after
+        .actor_telemetry
+        .get("BatteryManagementActor:Renamed Bat")
+        .expect("renamed BMS actor telemetry");
+    assert_eq!(
+        ev_actor_after, &ev_actor_before,
+        "a renamed Preserve EV replacement must take over the evicted EvDriver actor's state"
+    );
+    assert_eq!(
+        bms_actor_after, &bms_actor_before,
+        "a renamed Preserve Battery replacement must take over the evicted BMS actor's state"
+    );
 }

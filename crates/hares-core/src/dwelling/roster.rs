@@ -28,8 +28,8 @@ use hares_tariff::{ElectricTariff, TariffEvaluator};
 use hares_types::{
     AmbientLocation, BusId, CoreOutput, CustomAccumulator, EndUse, EquipmentId, ExecutionStage,
     FluidType, HaresError, HumidityAccumulator, LoopId, PortDeclaration, PortSlotExtension,
-    PortSlots, Telemetry, TelemetrySlotCache, ThermalAccumulator, Warning, ZoneId,
-    telemetry_keys as tk,
+    PortSlots, ScheduleSource, Telemetry, TelemetrySlotCache, ThermalAccumulator, ThermostatAxes,
+    ThermostatAxis, Warning, ZoneId, telemetry_keys as tk,
 };
 
 use crate::Actor;
@@ -431,6 +431,56 @@ impl ActorRosterChange {
     }
 }
 
+/// Whether Preserve overwrites every candidate thermostat axis: the donor
+/// serves each axis the candidate serves.
+fn hvac_preserve_overwrites_all(
+    donor_axes: ThermostatAxes,
+    candidate_axes: ThermostatAxes,
+) -> bool {
+    [ThermostatAxis::Heating, ThermostatAxis::Cooling]
+        .into_iter()
+        .all(|axis| !candidate_axes.serves(axis) || donor_axes.serves(axis))
+}
+
+/// The candidate's setpoint schedule column indices that Preserve overwrites,
+/// excluding columns still referenced by an axis Preserve keeps from the
+/// candidate.
+fn hvac_overwritten_candidate_column_indices(
+    equipment: &dyn Equipment,
+    donor_axes: Option<ThermostatAxes>,
+    candidate_axes: Option<ThermostatAxes>,
+) -> Vec<usize> {
+    let (Some(donor_axes), Some(candidate_axes)) = (donor_axes, candidate_axes) else {
+        return Vec::new();
+    };
+    let Some(hares_equipment::EquipmentContinuityState::Hvac(state)) =
+        equipment.capture_continuity_state()
+    else {
+        return Vec::new();
+    };
+    let transferred = |axis: ThermostatAxis| donor_axes.serves(axis) && candidate_axes.serves(axis);
+    let column_index = |source: Option<&ScheduleSource>| match source {
+        Some(ScheduleSource::ColumnRef { col_idx, .. }) => Some(*col_idx),
+        _ => None,
+    };
+    let heating = column_index(state.heating_setpoint_source.as_ref());
+    let cooling = column_index(state.cooling_setpoint_source.as_ref());
+    match (
+        transferred(ThermostatAxis::Heating),
+        transferred(ThermostatAxis::Cooling),
+    ) {
+        (true, false) => heating
+            .filter(|index| cooling != Some(*index))
+            .into_iter()
+            .collect(),
+        (false, true) => cooling
+            .filter(|index| heating != Some(*index))
+            .into_iter()
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
 /// The error every rejected add or replace returns: the reason, with the
 /// warnings the rejected candidate raised during its own `init` (possibly
 /// none). The candidate never joined the dwelling, so its warnings belong
@@ -785,15 +835,17 @@ impl Dwelling {
     }
 
     /// Adds to `change` the built-in actors the actor seeds of `equipment`
-    /// build, priced by `tariff`. A seed whose actor name the changed
-    /// roster already carries builds nothing; a driver rebuilt under the
-    /// name of one of `rebuilt` takes over its state.
+    /// build, priced by `tariff`. A seed whose actor name the changed roster
+    /// already carries builds nothing; a driver rebuilt from a predecessor in
+    /// `rebuilt` takes over its state.
     pub(super) fn seed_built_in_actors(
         &self,
         change: &mut ActorRosterChange,
         equipment: &[Box<dyn Equipment>],
         tariff: Option<&TariffEvaluator>,
         rebuilt: &[&dyn Actor],
+        replaced_equipment_name: Option<&str>,
+        replaced_equipment_seed: Option<hares_equipment::ActorSeed>,
     ) -> Result<()> {
         let interval_secs = self.clock.time_res.num_seconds() as u32;
         assert!(
@@ -808,6 +860,8 @@ impl Dwelling {
             next_stream: change.next_ev_driver_stream,
             rebuilt,
             mid_run_environment: (self.clock.current_step > 0).then_some(&self.latest_env),
+            replaced_equipment_name,
+            replaced_equipment_seed,
         };
         let built_in = build_actors_from_seeds(
             equipment,
@@ -898,7 +952,7 @@ impl Dwelling {
             .filter_map(|(actor, &keep)| (!keep).then_some(actor.as_ref()))
             .collect();
         let mut change = self.actor_change(keep);
-        self.seed_built_in_actors(&mut change, &self.equipment, tariff, &rebuilt)?;
+        self.seed_built_in_actors(&mut change, &self.equipment, tariff, &rebuilt, None, None)?;
         Ok(change)
     }
 
@@ -1106,7 +1160,8 @@ impl Dwelling {
                 }
             }
             Some(super::live_spec::DetachedRosterAttachment::Specless(attachment)) => {
-                if let Err(err) = attachment.validate(eq.as_ref(), self.environment.schedule()) {
+                if let Err(err) = attachment.validate(eq.as_ref(), self.environment.schedule(), &[])
+                {
                     return Err(reject_candidate(err, eq.as_mut()));
                 }
                 None
@@ -1173,6 +1228,8 @@ impl Dwelling {
                     std::slice::from_ref(&eq),
                     self.tariff_evaluator.as_ref(),
                     &[],
+                    None,
+                    None,
                 )?;
                 self.ensure_actor_rng_pairs_free(&change.supplied, &change.built_in)?;
                 let plan =
@@ -1892,25 +1949,92 @@ impl Dwelling {
                 new_equipment.descriptor().name
             )));
         }
-        // HVAC continuity replaces a detached candidate's schedule sources,
-        // so the candidate attachment's old column remaps do not apply to the
-        // donor sources installed below.
-        let preserve_hvac_continuity = policy == StateTransferPolicy::Preserve
-            && self
-                .equipment
-                .iter()
-                .find(|equipment| equipment.descriptor().name == name)
-                .is_some_and(|equipment| equipment.thermostat_axes().is_some());
+        let mut post_transfer_candidate_attachment =
+            None::<super::live_spec::DetachedRosterAttachment>;
+        let mut pre_staged_schedule = None::<hares_input::ScheduleTimeSeries>;
+        let mut pre_staged_candidate = None::<super::live_spec::RestoredDetachedSchedule>;
         let planned = self
             .equipment
             .iter()
             .position(|e| e.descriptor().name == name)
             .ok_or_else(|| HaresError::Dwelling(format!("equipment '{name}' not found")))
             .and_then(|pos| {
+                let donor_axes = self.equipment[pos].thermostat_axes();
+                let candidate_axes = new_equipment.thermostat_axes();
+                let hvac_preserve_overwrites_all_candidate_axes = policy
+                    == StateTransferPolicy::Preserve
+                    && donor_axes
+                        .zip(candidate_axes)
+                        .is_some_and(|(donor, candidate)| {
+                            hvac_preserve_overwrites_all(donor, candidate)
+                        });
+                let hvac_partial_preserve = policy == StateTransferPolicy::Preserve
+                    && donor_axes.is_some()
+                    && candidate_axes.is_some()
+                    && !hvac_preserve_overwrites_all_candidate_axes;
                 let next_equipment_id =
                     self.validate_replacement_equipment(&mut new_equipment, name, pos)?;
                 if initialize {
                     self.initialize_host_equipment(new_equipment.as_mut(), Some(name))?;
+                }
+                // Take the candidate's retained schedule attachment before
+                // continuity runs: a partial-overlap HVAC Preserve must
+                // restore and remap the candidate's untransferred columns
+                // before continuity installs the donor sources.
+                let candidate_attachment =
+                    super::live_spec::take_detached_roster_attachment(&mut new_equipment)?;
+                match candidate_attachment {
+                    Some(super::live_spec::DetachedRosterAttachment::SpecBacked(attachment))
+                        if hvac_partial_preserve =>
+                    {
+                        let mut staged = self.environment.schedule().clone();
+                        let restored = super::live_spec::restore_detached_schedule_into(
+                            &mut staged,
+                            *attachment,
+                        )?;
+                        if !restored.remaps.is_empty() {
+                            match new_equipment.remap_schedule_columns(&restored.remaps) {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    return Err(HaresError::Equipment(format!(
+                                        "equipment '{}' cannot relocate schedule column references \
+                                         for its restored derived schedule data",
+                                        new_equipment.descriptor().name
+                                    )));
+                                }
+                                Err(err) => return Err(err),
+                            }
+                        }
+                        pre_staged_schedule = Some(staged);
+                        pre_staged_candidate = Some(restored);
+                    }
+                    Some(super::live_spec::DetachedRosterAttachment::SpecBacked(attachment)) => {
+                        post_transfer_candidate_attachment = Some(
+                            super::live_spec::DetachedRosterAttachment::SpecBacked(attachment),
+                        );
+                    }
+                    Some(super::live_spec::DetachedRosterAttachment::Specless(attachment))
+                        if !hvac_preserve_overwrites_all_candidate_axes =>
+                    {
+                        let ignored = if hvac_partial_preserve {
+                            hvac_overwritten_candidate_column_indices(
+                                new_equipment.as_ref(),
+                                donor_axes,
+                                candidate_axes,
+                            )
+                        } else {
+                            Vec::new()
+                        };
+                        attachment.validate(
+                            new_equipment.as_ref(),
+                            self.environment.schedule(),
+                            &ignored,
+                        )?;
+                    }
+                    // Full-overwrite HVAC Preserve replaces every candidate
+                    // source, so its obsolete attachment imposes no layout
+                    // requirement.
+                    Some(super::live_spec::DetachedRosterAttachment::Specless(_)) | None => {}
                 }
                 super::state_transfer::transfer_continuity_state(
                     self.equipment[pos].as_ref(),
@@ -1942,6 +2066,8 @@ impl Dwelling {
                     std::slice::from_ref(&new_equipment),
                     self.tariff_evaluator.as_ref(),
                     &rebuilt,
+                    Some(name),
+                    self.equipment[pos].actor_seed(),
                 )?;
                 let plan =
                     self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
@@ -1958,26 +2084,12 @@ impl Dwelling {
             )
             .map_err(|err| reject_candidate(err, new_equipment.as_mut()))?
         };
-        let candidate_attachment =
-            match super::live_spec::take_detached_roster_attachment(&mut new_equipment) {
-                Ok(Some(super::live_spec::DetachedRosterAttachment::SpecBacked(attachment))) => {
-                    Some(attachment)
-                }
-                Ok(Some(super::live_spec::DetachedRosterAttachment::Specless(attachment))) => {
-                    // HVAC Preserve has already replaced the candidate's old
-                    // sources with the current donor's, so that obsolete
-                    // attachment imposes no destination-layout requirement.
-                    if !preserve_hvac_continuity
-                        && let Err(err) =
-                            attachment.validate(new_equipment.as_ref(), self.environment.schedule())
-                    {
-                        return Err(reject_candidate(err, new_equipment.as_mut()));
-                    }
-                    None
-                }
-                Ok(None) => None,
-                Err(err) => return Err(reject_candidate(err, new_equipment.as_mut())),
-            };
+        let donor_axes = self.equipment[pos].thermostat_axes();
+        let candidate_axes = new_equipment.thermostat_axes();
+        let hvac_preserve_overwrites_all_candidate_axes = policy == StateTransferPolicy::Preserve
+            && donor_axes
+                .zip(candidate_axes)
+                .is_some_and(|(donor, candidate)| hvac_preserve_overwrites_all(donor, candidate));
         let mut staged_replace: Option<super::live_spec::StagedRosterReplace> = None;
         let candidate_needs_reconciliation = new_equipment.descriptor().end_use
             == EndUse::WATER_HEATING
@@ -1992,12 +2104,15 @@ impl Dwelling {
             )
             || super::live_spec::is_wet_appliance_name(&self.equipment[pos].descriptor().name);
         if self.live_equipment_specs.contains_key(name)
-            || candidate_attachment.is_some()
+            || post_transfer_candidate_attachment.is_some()
+            || pre_staged_schedule.is_some()
             || candidate_needs_reconciliation
             || target_needs_reconciliation
             || specless_evicted_attachment.is_some()
         {
-            let mut staged = self.environment.schedule().clone();
+            let mut staged = pre_staged_schedule
+                .take()
+                .unwrap_or_else(|| self.environment.schedule().clone());
             let target_spec = self.live_equipment_specs.get(name).cloned();
             let target_attachment = if let Some(evicted_spec) = target_spec.as_ref() {
                 let protected: Vec<&EquipmentSpec> = self
@@ -2009,16 +2124,14 @@ impl Dwelling {
                 let mut surviving_equipment: Vec<&dyn Equipment> = self
                     .equipment
                     .iter()
-                    .filter(|equipment| {
-                        preserve_hvac_continuity || equipment.descriptor().name != name
-                    })
+                    .filter(|equipment| equipment.descriptor().name != name)
                     .map(AsRef::as_ref)
                     .collect();
                 // A plain trait-object replacement may read the same derived
                 // column as its target. Protect the incoming reference too,
                 // or detaching the target would zero the replacement's input.
-                // HVAC Preserve also protects the donor's actual references,
-                // which continuity has already installed on the candidate.
+                // After continuity, the candidate's own references are every
+                // transferred donor column and any retained candidate column.
                 surviving_equipment.push(new_equipment.as_ref());
                 Some(super::live_spec::DetachedRosterAttachment::SpecBacked(
                     Box::new(
@@ -2038,7 +2151,17 @@ impl Dwelling {
                     .map(super::live_spec::DetachedRosterAttachment::Specless)
             };
             let (candidate_spec, candidate_override_root, candidate_remaps, lease_guard) =
-                if let Some(attachment) = candidate_attachment {
+                if let Some(restored) = pre_staged_candidate.take() {
+                    (
+                        Some(restored.spec),
+                        Some(restored.override_root),
+                        Vec::new(),
+                        restored.lease_guard,
+                    )
+                } else if let Some(super::live_spec::DetachedRosterAttachment::SpecBacked(
+                    attachment,
+                )) = post_transfer_candidate_attachment.take()
+                {
                     match super::live_spec::restore_detached_schedule_into(&mut staged, *attachment)
                     {
                         Ok(restored) => (
@@ -2054,7 +2177,7 @@ impl Dwelling {
                 } else {
                     (None, None, Vec::new(), None)
                 };
-            if !preserve_hvac_continuity && !candidate_remaps.is_empty() {
+            if !hvac_preserve_overwrites_all_candidate_axes && !candidate_remaps.is_empty() {
                 match new_equipment.remap_schedule_columns(&candidate_remaps) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -2227,16 +2350,22 @@ impl Dwelling {
             ),
         };
         // Preserved HVAC continuity carries the donor's live setpoint schedule
-        // sources onto the replacement, so the resolved provenance reports
-        // those same sources even when the replacement takes a new name.
+        // sources on the axes both donor and replacement serve, so the
+        // resolved provenance reports those same sources even when the
+        // replacement takes a new name. An axis the donor does not serve
+        // keeps the replacement's own resolved provenance.
         if policy == StateTransferPolicy::Preserve
-            && let Some(axes) = self.equipment[pos].thermostat_axes()
+            && let Some(replacement_axes) = self.equipment[pos].thermostat_axes()
             && let Some(previous) = self.resolved.equipment.get(pos)
         {
-            if axes.serves(hares_types::ThermostatAxis::Heating) {
+            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Heating))
+                && replacement_axes.serves(hares_types::ThermostatAxis::Heating)
+            {
                 entry.heating_setpoint = previous.heating_setpoint.clone();
             }
-            if axes.serves(hares_types::ThermostatAxis::Cooling) {
+            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Cooling))
+                && replacement_axes.serves(hares_types::ThermostatAxis::Cooling)
+            {
                 entry.cooling_setpoint = previous.cooling_setpoint.clone();
             }
         }

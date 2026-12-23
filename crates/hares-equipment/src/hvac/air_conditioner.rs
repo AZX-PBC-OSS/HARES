@@ -1415,14 +1415,22 @@ impl CoolingCore {
     }
 
     pub(super) fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Cooling),
+        ))
     }
 
     pub(super) fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Cooling),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.cycle_on_steps = 0;
@@ -12656,6 +12664,26 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn ductless_air_conditioner_classes_reject_live_duct_sealing() {
+        let environment = env(25.0, 0.008, 20.0, 30.0);
+        let cfg = room_ac_config();
+        let mut room = RoomAC::new(cfg.clone());
+        room.init(&cfg, &environment).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut room,
+            "room air conditioner",
+        );
+
+        let cfg = ac_config_with(|typed| typed.system_type = Some("mini-split".to_string()));
+        let mut mini = AirConditioner::new(cfg.clone());
+        mini.init(&cfg, &environment).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut mini,
+            "mini-split air conditioner",
+        );
     }
 }
 

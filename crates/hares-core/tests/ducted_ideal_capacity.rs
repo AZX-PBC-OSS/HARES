@@ -33,6 +33,9 @@ mod hvac_assembled;
 #[path = "../../../tests/support/ducted_hpxml.rs"]
 mod ducted_hpxml;
 
+#[path = "../../../tests/support/latent_dynamic_furnace.rs"]
+mod latent_dynamic_furnace_fixture;
+
 use ducted_hpxml::DuctGeometry;
 
 /// The served zone the sample home conditions.
@@ -1035,44 +1038,14 @@ fn synthetic_hpxml_dynamic_duct_checkpoint_parity() {
 /// ports), and a live sealing update supplying both leakage fractions
 /// activates the dynamic coupled model and its humidity ports.
 fn add_latent_dynamic_ducted_furnace(dwelling: &mut Dwelling, name: &str, capacity_w: f64) {
-    let config = EquipmentConfig::from_typed(
-        name.to_string(),
-        "Electric Furnace".to_string(),
-        ElectricFurnaceConfig {
-            design_airflow_m3_s: None,
-            zone_id: Some(SERVED_ZONE.0),
-            capacity_w,
-            eir: 1.0,
-            fraction_load_served: Some(1.0),
-            fan_power_w: Some(300.0),
-            number_of_speeds: 1,
-            setpoint: HvacSetpointConfig {
-                heating_setpoint_c: Some(HEATING_SETPOINT_C),
-                cooling_setpoint_c: Some(35.0),
-                ..Default::default()
-            },
-            ducts: DuctConfig {
-                duct_zone_id: Some(DUCT_ZONE.0),
-                duct_zone_type: Some("attic_vented".to_string()),
-                duct_house_volume_m3: Some(500.0),
-                duct_supply_ua_w_k: Some(30.0),
-                duct_return_ua_w_k: Some(12.0),
-                duct_supply_area_m2: Some(20.0),
-                duct_return_area_m2: Some(10.0),
-                duct_supply_r_m2_k_w: Some(1.0),
-                duct_return_r_m2_k_w: Some(1.0),
-                ..Default::default()
-            },
-            ..Default::default()
-        },
-    )
-    .expect("the latent dynamic ducted electric furnace config builds");
-    let mut equipment = EquipmentRegistry::new()
-        .create("Electric Furnace", config.clone())
-        .expect("the latent dynamic ducted electric furnace creates");
-    equipment
-        .init(&config, dwelling.latest_env())
-        .expect("the latent dynamic ducted electric furnace initializes");
+    let equipment = latent_dynamic_furnace_fixture::latent_dynamic_electric_furnace(
+        name,
+        SERVED_ZONE,
+        DUCT_ZONE,
+        capacity_w,
+        HEATING_SETPOINT_C,
+        dwelling.latest_env(),
+    );
     dwelling
         .add_equipment(equipment)
         .expect("the latent dynamic ducted electric furnace joins the roster");

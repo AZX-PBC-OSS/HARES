@@ -1,18 +1,21 @@
 //! Stationary battery first-law continuity capture and application.
 //!
 //! Under `StateTransferPolicy::Preserve`, a same-capacity, same-chemistry swap
-//! carries the donor's validated checkpoint bit-stably. A pack whose rated
-//! capacity changed carries the donor's stored joules plus the configured
-//! initial charge of the added capacity, anchored to a fresh degradation
-//! state, and fails closed when the resulting SOC is non-finite or outside the
+//! carries the donor's validated checkpoint bit-stably when the hardware
+//! and DER configuration also match; otherwise the replacement's hardware
+//! policy reconciles those fields explicitly. A pack whose rated capacity
+//! changed carries the donor's stored joules plus the configured initial charge of the
+//! added capacity, anchored to a fresh degradation state, and fails closed
+//! when the resulting SOC is non-finite or outside the
 //! replacement's bounds.
 
 use hares_types::{BatteryChemistry, CoreOutput, HaresError, Telemetry};
 
+use crate::der1547_voltage::reactive_q_source_code;
 use crate::{Equipment, EquipmentContinuityState};
 
 use super::degradation::{DegradationState, RainflowCounter};
-use super::{Battery, BatteryCheckpoint};
+use super::{Battery, BatteryCheckpoint, BatteryConfig};
 
 /// The validated continuity state of a stationary battery.
 #[derive(Clone, Debug, PartialEq)]
@@ -21,10 +24,14 @@ pub struct BatteryContinuityState {
     pub(super) nominal_capacity_j: f64,
     pub(super) chemistry: BatteryChemistry,
     pub(super) checkpoint: BatteryCheckpoint,
+    /// Typed donor configuration used to prove that published output belongs
+    /// to the replacement's hardware and topology.
+    pub(super) hardware_config: Option<Box<BatteryConfig>>,
     /// Step-published output needed to keep an active donor's checkpoint
     /// mode and its flows consistent across an identical pack swap.
     pub(super) core_output: CoreOutput,
-    pub(super) telemetry: Telemetry,
+    /// Published channels, boxed to keep the continuity enum compact.
+    pub(super) telemetry: Box<Telemetry>,
 }
 
 /// Captures the battery's live checkpoint and the capacity/chemistry identity
@@ -35,9 +42,31 @@ pub(super) fn capture(battery: &Battery) -> EquipmentContinuityState {
         nominal_capacity_j: battery.capacity_j_nominal,
         chemistry: battery.chemistry,
         checkpoint: battery.checkpoint(),
+        hardware_config: battery.hardware_config.clone().map(Box::new),
         core_output: battery.core_output.clone(),
-        telemetry: battery.telemetry.clone(),
+        telemetry: Box::new(battery.telemetry.clone()),
     })
+}
+
+/// Whether the donor's published output can describe the replacement.
+/// Replacement identity and preserved initial/live control fields do not
+/// affect that judgement. Every other typed field participates, so newly added
+/// hardware or topology fields fail closed by default instead of silently
+/// joining an incomplete compatibility checklist.
+fn output_hardware_config_matches(donor: &BatteryConfig, replacement: &BatteryConfig) -> bool {
+    let mut donor = donor.clone();
+    let mut replacement = replacement.clone();
+    for config in [&mut donor, &mut replacement] {
+        config.equipment_id = None;
+        config.initial_soc = None;
+        config.initial_cell_temp_c = None;
+        config.import_limit_w = None;
+        config.export_limit_w = None;
+        config.power_factor = None;
+        config.inverter_capacity_va = None;
+        config.der_1547 = None;
+    }
+    donor == replacement
 }
 
 /// Applies captured battery continuity to an initialized replacement.
@@ -57,47 +86,126 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
     }
     if battery.capacity_j_rated == state.rated_capacity_j {
         let mut checkpoint = state.checkpoint.clone();
-        checkpoint.inverter_capacity_va = checkpoint
-            .inverter_capacity_va
-            .max(battery.inverter_capacity_va)
-            .max(battery.der_active_rating_w);
+        let der_layer_unchanged = match (&state.checkpoint.der1547, &battery.der1547) {
+            (Some(donor), Some(replacement)) => {
+                donor.settings.to_settings() == *replacement.settings()
+            }
+            (None, None) => true,
+            _ => false,
+        };
+        let (inverter_unchanged, der_carried_with_same_inverter) =
+            reconcile_der_and_inverter(battery, &mut checkpoint)?;
         battery.apply_checkpoint(checkpoint)?;
-        // Checkpoint restore deliberately idles active modes because it does
-        // not carry Battery's flows. Continuity has the donor's published
-        // output, so restore the matching mode, operational channels, and
-        // flows together instead of silently changing the saved checkpoint.
-        // State-derived channels stay refreshed from the transferred pack.
-        // A disconnected checkpoint normalizes an active mode to Standby,
-        // while the donor's last published output can still carry active
-        // discharge until the next step. Continuity has that output, so keep
-        // the mode, telemetry, and flows on the same published state rather
-        // than the normalized checkpoint-only mode.
-        battery.mode = state
-            .core_output
-            .state
-            .operating_mode
-            .unwrap_or(state.checkpoint.mode);
-        for key in [
-            hares_types::telemetry_keys::ACTIVE_POWER_KW,
-            hares_types::telemetry_keys::OHMIC_LOSS_W,
-            hares_types::telemetry_keys::TERMINAL_VOLTAGE_V,
-            hares_types::telemetry_keys::CURRENT_A,
-            hares_types::telemetry_keys::REACTIVE_POWER_KVAR,
-            hares_types::telemetry_keys::DER1547_VV_Q_PU,
-            hares_types::telemetry_keys::DER1547_VW_LIMIT_PU,
-        ] {
-            if let Some(value) = state.telemetry.get(key) {
-                battery.telemetry.set(key, value);
+        let output_hardware_unchanged = inverter_unchanged
+            && der_layer_unchanged
+            && match (
+                state.hardware_config.as_deref(),
+                battery.hardware_config.as_ref(),
+            ) {
+                (Some(donor), Some(replacement)) => {
+                    output_hardware_config_matches(donor, replacement)
+                }
+                _ => false,
+            };
+        if output_hardware_unchanged {
+            // The donor's published output belongs to the same hardware, so
+            // restore its matching mode, operational channels, and flows
+            // together. A hardware change instead keeps the
+            // checkpoint-idle transient output and recomputes it on the next
+            // step under the replacement's configuration.
+            battery.mode = state
+                .core_output
+                .state
+                .operating_mode
+                .unwrap_or(state.checkpoint.mode);
+            for key in [
+                hares_types::telemetry_keys::ACTIVE_POWER_KW,
+                hares_types::telemetry_keys::OHMIC_LOSS_W,
+                hares_types::telemetry_keys::TERMINAL_VOLTAGE_V,
+                hares_types::telemetry_keys::CURRENT_A,
+                hares_types::telemetry_keys::REACTIVE_POWER_KVAR,
+            ] {
+                if let Some(value) = state.telemetry.get(key) {
+                    battery.telemetry.set(key, value);
+                }
+            }
+            battery.core_output.clone_from(&state.core_output);
+        }
+        // Restore DER responses only alongside the donor output they produced
+        // and while the layer and both per-unit ratings are unchanged.
+        if output_hardware_unchanged && der_carried_with_same_inverter {
+            for key in [
+                hares_types::telemetry_keys::DER1547_VV_Q_PU,
+                hares_types::telemetry_keys::DER1547_VW_LIMIT_PU,
+            ] {
+                if let Some(value) = state.telemetry.get(key) {
+                    battery.telemetry.set(key, value);
+                }
             }
         }
         battery.telemetry.set(
             hares_types::telemetry_keys::OPERATING_MODE,
             battery.mode.as_code(),
         );
-        battery.core_output.clone_from(&state.core_output);
         return Ok(());
     }
     apply_changed_capacity(battery, state)
+}
+
+/// Reconciles the donor's DER 1547 layer and inverter apparent-power rating
+/// against the replacement hardware, mirroring the EV continuity contract.
+///
+/// The replacement's configured inverter rating always wins, a replacement
+/// with a DER layer keeps its own configured controller when the donor had
+/// none, and a latched donor trip can never be dropped. Returns whether the
+/// inverter rating is unchanged and whether the donor's DER layer is also
+/// unchanged. The caller combines those with the typed hardware/topology
+/// configuration before restoring transient output or normalized DER telemetry.
+fn reconcile_der_and_inverter(
+    battery: &Battery,
+    checkpoint: &mut BatteryCheckpoint,
+) -> crate::Result<(bool, bool)> {
+    let owner = battery.descriptor.name.as_str();
+    let donor_tripped = checkpoint
+        .der1547
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.state.tripped);
+    if donor_tripped && battery.der1547.is_none() {
+        return Err(HaresError::Equipment(format!(
+            "{owner}: battery continuity cannot remove a latched der_1547 trip: the \
+             inverter is tripped and the replacement does not configure the der_1547 \
+             layer that holds it"
+        )));
+    }
+    let inverter_unchanged = checkpoint.inverter_capacity_va == battery.inverter_capacity_va;
+    checkpoint.inverter_capacity_va = battery.inverter_capacity_va;
+    let donor_volt_var = checkpoint
+        .der1547
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.settings.to_settings().volt_var.is_some());
+    let der_carried_with_same_inverter =
+        inverter_unchanged && checkpoint.der1547.is_some() && battery.der1547.is_some();
+    checkpoint.der1547 = match (checkpoint.der1547.take(), battery.der1547.as_ref()) {
+        (Some(snapshot), Some(_)) => Some(snapshot),
+        (Some(_), None) => None,
+        (None, Some(controller)) => Some(controller.snapshot()),
+        (None, None) => None,
+    };
+    let replacement_volt_var = checkpoint
+        .der1547
+        .as_ref()
+        .is_some_and(|snapshot| snapshot.settings.to_settings().volt_var.is_some());
+    if checkpoint.reactive_online && donor_volt_var != replacement_volt_var {
+        // Match a live DER reconfiguration: adding or removing the Volt-VAR
+        // authority refreshes the source published by the surviving mode.
+        checkpoint.q_source = reactive_q_source_code(
+            checkpoint.reactive_mode,
+            checkpoint.q_setpoint_source,
+            checkpoint.power_factor,
+            replacement_volt_var,
+        );
+    }
+    Ok((inverter_unchanged, der_carried_with_same_inverter))
 }
 
 /// The capacity-changed transfer: conserve the donor's stored joules, add the
@@ -133,10 +241,7 @@ fn apply_changed_capacity(
 
     let mut checkpoint = state.checkpoint.clone();
     checkpoint.soc = raw_soc;
-    checkpoint.inverter_capacity_va = checkpoint
-        .inverter_capacity_va
-        .max(battery.inverter_capacity_va)
-        .max(battery.der_active_rating_w);
+    reconcile_der_and_inverter(battery, &mut checkpoint)?;
     checkpoint.cell_temp_c = if battery.initial_cell_temp_configured {
         battery.cell_temp_c
     } else {
@@ -152,13 +257,109 @@ fn apply_changed_capacity(
 
 #[cfg(test)]
 mod tests {
+    use std::time::Duration;
+
     use hares_types::telemetry_keys as tk;
+    use hares_types::{ControlSignal, EnvironmentState, PortSlots};
 
     use super::*;
-    use crate::battery::tests::{base_env, battery_config, typed_battery_config, warm_env};
+    use crate::battery::tests::{
+        base_env, battery_config, env_with_pv_surface, hybrid_dc_pv, typed_battery_config, warm_env,
+    };
     use crate::{Equipment, EquipmentConfig};
 
     const JOULES_PER_KILOWATT_HOUR: f64 = 3.6e6;
+
+    fn der1547_settings(volt_var: bool) -> crate::der1547::Der1547Settings {
+        crate::der1547::Der1547Settings {
+            category: Some(crate::der1547::Der1547Category::CatII),
+            grid_code: None,
+            overrides: None,
+            volt_var: volt_var.then(Default::default),
+            volt_watt: None,
+            priority: None,
+        }
+    }
+
+    fn continuity_config(
+        capacity_kwh: f64,
+        der_1547: Option<crate::der1547::Der1547Settings>,
+        inverter_capacity_va: Option<f64>,
+        power_factor: Option<f64>,
+    ) -> EquipmentConfig {
+        let mut cfg: crate::BatteryConfig = serde_json::from_value(serde_json::json!({
+            "capacity_j": capacity_kwh * JOULES_PER_KILOWATT_HOUR,
+            "max_charge_w": 5000.0,
+            "max_discharge_w": 5000.0,
+            "initial_soc": 0.5,
+            "standby_power_w": 10.0,
+        }))
+        .expect("BatteryConfig");
+        cfg.der_1547 = der_1547;
+        cfg.inverter_capacity_va = inverter_capacity_va;
+        cfg.power_factor = power_factor;
+        EquipmentConfig::from_typed("B".to_string(), "Battery".to_string(), cfg)
+            .expect("typed battery config")
+    }
+
+    fn with_power_ratings(
+        config: EquipmentConfig,
+        max_charge_w: f64,
+        max_discharge_w: f64,
+    ) -> EquipmentConfig {
+        let mut typed = config
+            .typed::<crate::BatteryConfig>()
+            .expect("BatteryConfig");
+        typed.max_charge_w = max_charge_w;
+        typed.max_discharge_w = max_discharge_w;
+        EquipmentConfig::from_typed("B".to_string(), "Battery".to_string(), typed)
+            .expect("typed battery config")
+    }
+
+    fn hybrid_continuity_config(
+        dc_pv: &crate::pv::config::DcPvConfig,
+        inverter_ac_limit_w: f64,
+    ) -> EquipmentConfig {
+        let mut typed = continuity_config(10.0, None, Some(8000.0), None)
+            .typed::<crate::BatteryConfig>()
+            .expect("BatteryConfig");
+        typed.dc_pv = Some(dc_pv.clone());
+        typed.inverter_ac_limit_w = Some(inverter_ac_limit_w);
+        EquipmentConfig::from_typed("B".to_string(), "Battery".to_string(), typed)
+            .expect("typed hybrid battery config")
+    }
+
+    fn step_battery(battery: &mut Battery, env: &EnvironmentState, voltage_pu: f64, dt_s: u64) {
+        let mut stepped = env.clone();
+        stepped.grid.voltage_pu = voltage_pu;
+        let mut ports = PortSlots::default();
+        battery
+            .step(&stepped, Duration::from_secs(dt_s), &mut ports)
+            .expect("battery steps");
+    }
+
+    fn tripped_donor(env: &EnvironmentState) -> Battery {
+        let mut donor = battery(
+            continuity_config(10.0, Some(der1547_settings(false)), None, None),
+            env,
+        );
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -3000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("discharge setpoint");
+        step_battery(&mut donor, env, 1.0, 60);
+        step_battery(&mut donor, env, 0.6, 60);
+        assert_eq!(
+            donor.telemetry().get(tk::DER1547_TRIPPED),
+            Some(1.0),
+            "the sustained sag trips the DER 1547 layer"
+        );
+        donor
+    }
 
     fn battery(config: EquipmentConfig, env: &hares_types::EnvironmentState) -> Battery {
         let mut battery = Battery::new(config.clone());
@@ -521,6 +722,448 @@ mod tests {
         assert!(
             err.to_string().contains("does not support water heater"),
             "{err}"
+        );
+    }
+
+    #[test]
+    fn preserve_keeps_replacements_configured_der_1547_layer() {
+        let env = base_env();
+        let donor_cfg = typed_battery_config(None, None);
+        let donor = battery(donor_cfg, &env);
+        assert!(
+            donor.resolved_der().is_none(),
+            "precondition: donor configures no DER 1547 layer"
+        );
+
+        let mut replacement = battery(
+            continuity_config(10.0, Some(der1547_settings(false)), None, None),
+            &env,
+        );
+        assert!(
+            replacement.resolved_der().is_some(),
+            "precondition: replacement init built its configured DER 1547 layer"
+        );
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity same-chemistry preserve applies");
+
+        assert!(
+            replacement.resolved_der().is_some(),
+            "the replacement's configured DER 1547 layer must survive a Preserve swap"
+        );
+    }
+
+    #[test]
+    fn latched_der_1547_trip_cannot_be_removed_by_a_battery_replacement() {
+        let env = base_env();
+        let donor = tripped_donor(&env);
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+
+        let mut dropping = battery(continuity_config(10.0, None, None, None), &env);
+        let before = dropping.save_state().expect("checkpoint before");
+        let err = dropping
+            .apply_continuity_state(&state)
+            .expect_err("dropping the tripped DER layer fails closed");
+        let text = err.to_string();
+        assert!(
+            text.contains("der_1547") && text.contains("tripped"),
+            "rejection names the latched DER layer: {text}"
+        );
+        assert_eq!(dropping.save_state().expect("checkpoint after"), before);
+
+        let mut retaining = battery(
+            continuity_config(10.0, Some(der1547_settings(false)), None, None),
+            &env,
+        );
+        retaining
+            .apply_continuity_state(&state)
+            .expect("a replacement that keeps the DER layer preserves the trip");
+        assert_eq!(
+            retaining.telemetry().get(tk::DER1547_TRIPPED),
+            Some(1.0),
+            "the latched trip survives the replacement"
+        );
+    }
+
+    #[test]
+    fn untripped_der_layer_can_be_dropped_after_reactive_operation() {
+        let env = base_env();
+        let mut donor = battery(
+            continuity_config(10.0, Some(der1547_settings(true)), None, None),
+            &env,
+        );
+        step_battery(&mut donor, &env, 0.9, 60);
+        assert_eq!(
+            donor.telemetry().get(tk::Q_SOURCE),
+            Some(4.0),
+            "precondition: the donor stepped with its Volt-VAR authority online"
+        );
+        let donor_vv_q = donor.telemetry().get(tk::DER1547_VV_Q_PU);
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(continuity_config(10.0, None, None, None), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("an untripped DER layer can be dropped after reactive operation");
+
+        assert!(replacement.resolved_der().is_none());
+        assert_eq!(
+            replacement.telemetry().get(tk::Q_SOURCE),
+            Some(0.0),
+            "removing Volt-VAR restores the unity-power-factor source"
+        );
+        assert!(
+            donor_vv_q != Some(0.0),
+            "precondition: donor Volt-VAR telemetry was live"
+        );
+        assert_eq!(
+            replacement.telemetry().get(tk::DER1547_VV_Q_PU),
+            Some(0.0),
+            "dropping the DER layer must not keep the donor's Volt-VAR telemetry"
+        );
+    }
+
+    #[test]
+    fn volt_var_layer_can_be_added_after_reactive_operation() {
+        let env = base_env();
+        let mut donor = battery(continuity_config(10.0, None, None, Some(0.9)), &env);
+        step_battery(&mut donor, &env, 1.0, 60);
+        assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(2.0));
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(
+            continuity_config(10.0, Some(der1547_settings(true)), None, None),
+            &env,
+        );
+        replacement
+            .apply_continuity_state(&state)
+            .expect("a replacement can add an untripped Volt-VAR layer");
+        assert!(replacement.resolved_der().is_some());
+        assert_eq!(replacement.telemetry().get(tk::Q_SOURCE), Some(4.0));
+    }
+
+    #[test]
+    fn same_capacity_preserve_adopts_the_replacements_inverter_rating() {
+        let env = base_env();
+        let donor = battery(continuity_config(10.0, None, Some(8000.0), None), &env);
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(continuity_config(10.0, None, Some(6000.0), None), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity preserve applies");
+        assert_eq!(
+            replacement.inverter_capacity_va.to_bits(),
+            6000.0_f64.to_bits(),
+            "the replacement's configured inverter rating wins over the donor's"
+        );
+    }
+
+    #[test]
+    fn smaller_inverter_preserve_starts_with_idle_transient_output() {
+        let env = base_env();
+        let mut donor = battery(continuity_config(10.0, None, Some(8000.0), Some(0.9)), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -5000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        let donor_apparent_va = donor
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .expect("donor active power")
+            .hypot(
+                donor
+                    .telemetry()
+                    .get(tk::REACTIVE_POWER_KVAR)
+                    .expect("donor reactive power"),
+            );
+        assert!(
+            donor_apparent_va > 5000.0,
+            "precondition: the donor's active output exceeds the replacement's 5000 VA rating"
+        );
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(continuity_config(10.0, None, Some(5000.0), Some(0.9)), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity preserve with a smaller inverter applies");
+
+        assert_eq!(replacement.inverter_capacity_va, 5000.0);
+        assert_eq!(replacement.telemetry().get(tk::ACTIVE_POWER_KW), Some(0.0));
+        assert_eq!(
+            replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+            Some(0.0)
+        );
+        assert_eq!(
+            replacement.core_output().state.operating_mode,
+            Some(hares_types::OperatingMode::Standby),
+            "the replacement starts from checkpoint-idle transient output"
+        );
+
+        step_battery(&mut replacement, &env, 1.0, 60);
+        let replacement_apparent_va = replacement
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .expect("replacement active power")
+            .hypot(
+                replacement
+                    .telemetry()
+                    .get(tk::REACTIVE_POWER_KVAR)
+                    .expect("replacement reactive power"),
+            );
+        assert!(
+            replacement_apparent_va <= 5_010.000_001,
+            "the first replacement step respects its 5000 VA inverter plus the 10 W standby load, got {replacement_apparent_va} VA"
+        );
+        assert_eq!(
+            replacement.core_output().state.operating_mode,
+            Some(hares_types::OperatingMode::Discharging),
+            "the preserved discharge setpoint resumes under the replacement's own rating"
+        );
+    }
+
+    #[test]
+    fn smaller_discharge_rating_with_the_same_inverter_starts_idle() {
+        let env = base_env();
+        let mut donor = battery(continuity_config(10.0, None, Some(8000.0), None), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -5000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        assert!(donor.telemetry().get(tk::ACTIVE_POWER_KW) < Some(-4000.0));
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let replacement_config = with_power_ratings(
+            continuity_config(10.0, None, Some(8000.0), None),
+            5000.0,
+            3000.0,
+        );
+        let mut replacement = battery(replacement_config, &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity preserve with a smaller discharge rating applies");
+
+        assert_eq!(replacement.inverter_capacity_va, 8000.0);
+        assert_eq!(
+            replacement.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(0.0),
+            "the donor's 5 kW discharge cannot describe a replacement limited to 3 kW"
+        );
+        assert_eq!(
+            replacement.core_output().state.operating_mode,
+            Some(hares_types::OperatingMode::Standby)
+        );
+    }
+
+    #[test]
+    fn smaller_hybrid_ac_rating_with_the_same_apparent_rating_starts_idle() {
+        let dc_pv = hybrid_dc_pv();
+        let env = env_with_pv_surface(&dc_pv);
+        let mut donor = battery(hybrid_continuity_config(&dc_pv, 5000.0), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -5000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        assert!(donor.telemetry().get(tk::ACTIVE_POWER_KW) < Some(-4000.0));
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(hybrid_continuity_config(&dc_pv, 3000.0), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity hybrid preserve with a smaller AC rating applies");
+
+        assert_eq!(replacement.inverter_capacity_va, 8000.0);
+        assert_eq!(replacement.max_charge_w, 5000.0);
+        assert_eq!(replacement.max_discharge_w, 5000.0);
+        assert_eq!(
+            replacement.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(0.0),
+            "the donor's 5 kW output cannot describe a hybrid inverter limited to 3 kW"
+        );
+        assert_eq!(
+            replacement.core_output().state.operating_mode,
+            Some(hares_types::OperatingMode::Standby)
+        );
+    }
+
+    #[test]
+    fn changed_hybrid_array_starts_with_idle_output() {
+        let dc_pv = hybrid_dc_pv();
+        let env = env_with_pv_surface(&dc_pv);
+        let mut donor = battery(hybrid_continuity_config(&dc_pv, 5000.0), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -5000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        let donor_output = donor.telemetry().get(tk::ACTIVE_POWER_KW);
+        assert!(donor_output < Some(-4000.0));
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+
+        let mut identical = battery(hybrid_continuity_config(&dc_pv, 5000.0), &env);
+        identical
+            .apply_continuity_state(&state)
+            .expect("identical hybrid preserve applies");
+        assert_eq!(
+            identical.telemetry().get(tk::ACTIVE_POWER_KW),
+            donor_output,
+            "an identical hybrid keeps its published output"
+        );
+
+        let mut changed_array = dc_pv.clone();
+        changed_array.capacity_w = 6000.0;
+        let mut replacement = battery(hybrid_continuity_config(&changed_array, 5000.0), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("hybrid preserve with a different array applies");
+        assert_eq!(
+            replacement.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(0.0),
+            "the donor array's output cannot describe the replacement array"
+        );
+        assert_eq!(
+            replacement.core_output().state.operating_mode,
+            Some(hares_types::OperatingMode::Standby)
+        );
+    }
+
+    #[test]
+    fn active_rating_change_does_not_restore_donor_der_response_telemetry() {
+        let env = base_env();
+        let mut settings = der1547_settings(true);
+        settings.volt_watt = Some(Default::default());
+        let mut donor = battery(
+            continuity_config(10.0, Some(settings.clone()), Some(8000.0), None),
+            &env,
+        );
+        step_battery(&mut donor, &env, 0.9, 60);
+        assert_ne!(donor.telemetry().get(tk::DER1547_VW_LIMIT_PU), Some(0.0));
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let replacement_config = with_power_ratings(
+            continuity_config(10.0, Some(settings), Some(8000.0), None),
+            3000.0,
+            3000.0,
+        );
+        let mut replacement = battery(replacement_config, &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity preserve with a smaller active-power rating applies");
+
+        assert_eq!(replacement.inverter_capacity_va, 8000.0);
+        assert_eq!(
+            replacement.telemetry().get(tk::DER1547_VV_Q_PU),
+            Some(0.0),
+            "the response stays idle with the replacement's transient output"
+        );
+        assert_eq!(
+            replacement.telemetry().get(tk::DER1547_VW_LIMIT_PU),
+            Some(0.0),
+            "a response normalized by the donor's active-power rating cannot describe the replacement"
+        );
+    }
+
+    #[test]
+    fn inverter_change_does_not_restore_donor_der_response_telemetry() {
+        let env = base_env();
+        let mut donor = battery(
+            continuity_config(10.0, Some(der1547_settings(true)), Some(5000.0), None),
+            &env,
+        );
+        step_battery(&mut donor, &env, 0.9, 60);
+        assert_ne!(
+            donor.telemetry().get(tk::DER1547_VV_Q_PU),
+            Some(0.0),
+            "precondition: the donor publishes a live Volt-VAR response"
+        );
+
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut same_rating = battery(
+            continuity_config(10.0, Some(der1547_settings(true)), Some(5000.0), None),
+            &env,
+        );
+        same_rating
+            .apply_continuity_state(&state)
+            .expect("same-capacity same-rating preserve applies");
+        assert_eq!(
+            same_rating.telemetry().get(tk::DER1547_VV_Q_PU),
+            donor.telemetry().get(tk::DER1547_VV_Q_PU),
+            "an in-kind inverter keeps the donor's live DER telemetry"
+        );
+
+        let mut replacement = battery(
+            continuity_config(10.0, Some(der1547_settings(true)), Some(8000.0), None),
+            &env,
+        );
+        replacement
+            .apply_continuity_state(&state)
+            .expect("same-capacity preserve with a new inverter rating applies");
+
+        assert_eq!(replacement.inverter_capacity_va, 8000.0);
+        assert_eq!(
+            replacement.telemetry().get(tk::DER1547_VV_Q_PU),
+            Some(0.0),
+            "a response normalized by the donor's 5000 VA rating cannot describe the 8000 VA replacement"
+        );
+    }
+
+    #[test]
+    fn changed_capacity_preserve_adopts_the_replacements_inverter_rating() {
+        let env = base_env();
+        let donor = battery(continuity_config(10.0, None, Some(8000.0), None), &env);
+        let state = donor
+            .capture_continuity_state()
+            .expect("donor captures continuity");
+        let mut replacement = battery(continuity_config(15.0, None, Some(6000.0), None), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("changed-capacity preserve applies");
+        assert_eq!(
+            replacement.inverter_capacity_va.to_bits(),
+            6000.0_f64.to_bits(),
+            "the replacement's configured inverter rating wins over the donor's"
         );
     }
 }

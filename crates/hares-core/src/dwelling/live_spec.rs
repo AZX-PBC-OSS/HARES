@@ -145,9 +145,13 @@ impl SpeclessScheduleAttachment {
         self,
         equipment: &dyn Equipment,
         schedule: &ScheduleTimeSeries,
+        ignored_indices: &[usize],
     ) -> Result<()> {
         let name = equipment.descriptor().name.clone();
         for (index, expected) in self.column_names {
+            if ignored_indices.contains(&index) {
+                continue;
+            }
             let actual = schedule.column_names.get(index);
             let index_matches = actual == Some(&expected);
             let lookup_matches = schedule.column_index.get(&expected) == Some(&index);
@@ -1842,6 +1846,8 @@ impl Dwelling {
             std::slice::from_ref(&prepared.equipment),
             self.tariff_evaluator.as_ref(),
             &[],
+            None,
+            None,
         )?;
         self.check_actor_change_rng_pairs(&change)?;
         let mut equipment = self.equipment_refs();
@@ -1938,6 +1944,8 @@ impl Dwelling {
             std::slice::from_ref(&prepared.equipment),
             self.tariff_evaluator.as_ref(),
             &rebuilt,
+            Some(name),
+            self.equipment[pos].actor_seed(),
         )?;
         let plan = self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
         Ok((change, plan))
@@ -2010,16 +2018,23 @@ impl Dwelling {
             prepared.cooling_setpoint,
         );
         // Preserved HVAC continuity carries the donor's live setpoint schedule
-        // sources onto the replacement, so the resolved provenance reports
-        // those same sources rather than the incoming spec's shadowed ones.
+        // sources on the axes both donor and replacement serve, so the
+        // resolved provenance reports those same sources rather than the
+        // incoming spec's shadowed ones. An axis the donor does not serve
+        // keeps the incoming spec's own provenance.
+        let donor_axes = self.equipment[pos].thermostat_axes();
         if policy == StateTransferPolicy::Preserve
-            && let Some(axes) = prepared.equipment.thermostat_axes()
+            && let Some(replacement_axes) = prepared.equipment.thermostat_axes()
             && let Some(previous) = self.resolved.equipment.get(pos)
         {
-            if axes.serves(hares_types::ThermostatAxis::Heating) {
+            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Heating))
+                && replacement_axes.serves(hares_types::ThermostatAxis::Heating)
+            {
                 entry.heating_setpoint = previous.heating_setpoint.clone();
             }
-            if axes.serves(hares_types::ThermostatAxis::Cooling) {
+            if donor_axes.is_some_and(|axes| axes.serves(hares_types::ThermostatAxis::Cooling))
+                && replacement_axes.serves(hares_types::ThermostatAxis::Cooling)
+            {
                 entry.cooling_setpoint = previous.cooling_setpoint.clone();
             }
         }

@@ -8261,28 +8261,36 @@ pub(crate) struct ActorSeedState<'a> {
     /// Offset of the next unused stream in the range reserved for built-in
     /// EV drivers (see [`crate::rng::ev_driver_stream`]).
     pub(crate) next_stream: u64,
-    /// Live built-in actors being rebuilt with new prices. An actor built
-    /// under one of their names takes over that actor's decision state
-    /// and telemetry (an EV driver its RNG stream and position too, using
-    /// no new stream), so a rebuild never replays draws or restarts a
-    /// timer; see the actors' `take_over`.
+    /// Live built-in actors being rebuilt with new prices or replaced with
+    /// their equipment. A successor matched by actor name, or by evicted
+    /// equipment identity on a rename, takes over that actor's decision state
+    /// and telemetry (an EV driver its RNG stream and position too, using no
+    /// new stream), so a rebuild never replays draws or restarts a timer; see
+    /// the actors' `take_over`.
     pub(crate) rebuilt: &'a [&'a dyn Actor],
     /// The live environment when a roster change happens after the first
     /// step. A fresh EV driver built mid-run seeds itself from the live
     /// equipment and the current civil day instead of inventing a same-day
     /// commute from an unrolled driver. `None` before the first step.
     pub(crate) mid_run_environment: Option<&'a EnvironmentState>,
+    /// The evicted equipment's name for a Preserve replacement, so a renamed
+    /// replacement matches its predecessor built-in actor by equipment rather
+    /// than by the replacement's new actor name.
+    pub(crate) replaced_equipment_name: Option<&'a str>,
+    /// The evicted equipment's actor seed, used to distinguish an in-kind
+    /// strategy rebuild from a strategy change whose latches are incompatible.
+    pub(crate) replaced_equipment_seed: Option<ActorSeed>,
 }
 
 /// Build actor instances from equipment seeds.
 ///
 /// Pure function for testability -- takes equipment, existing actors and
 /// the tariff inputs, and returns new built-in actors. A seed whose actor
-/// name an existing actor holds builds nothing. An actor rebuilt under the
-/// name of one of `seed_state.rebuilt` takes over its state, except a
-/// battery management actor's price-derived cache, which it recomputes
-/// from its own prices. Each EV driver that takes over nothing gets the
-/// next unused driver stream.
+/// name an existing actor holds builds nothing. An actor rebuilt from a
+/// predecessor in `seed_state.rebuilt` takes over its state, except a battery
+/// management actor's price-derived cache, which it recomputes from its own
+/// prices. Each EV driver that takes over nothing gets the next unused
+/// driver stream.
 /// `pub(crate)` so integration tests outside this module can exercise the
 /// real seed → actor construction path (e.g. the EV driver's actor/equipment
 /// contract tests) rather than re-deriving the arm's wiring by hand.
@@ -8372,8 +8380,12 @@ pub(crate) fn build_actors_from_seeds(
                     },
                 );
                 let mut actor = actor;
-                if let Some(predecessor) =
-                    seed_state.rebuilt.iter().find(|a| a.name() == actor_name)
+                let lookup_name = seed_state.replaced_equipment_name.unwrap_or(name.as_str());
+                let predecessor_name = format!("BatteryManagementActor:{lookup_name}");
+                if let Some(predecessor) = seed_state
+                    .rebuilt
+                    .iter()
+                    .find(|a| a.name() == predecessor_name)
                 {
                     actor.take_over(*predecessor)?;
                 }
@@ -8417,7 +8429,12 @@ pub(crate) fn build_actors_from_seeds(
                     }
                 }
 
-                let predecessor = seed_state.rebuilt.iter().find(|a| a.name() == actor_name);
+                let lookup_name = seed_state.replaced_equipment_name.unwrap_or(name.as_str());
+                let predecessor_name = format!("EvDriver:{lookup_name}");
+                let predecessor = seed_state
+                    .rebuilt
+                    .iter()
+                    .find(|a| a.name() == predecessor_name);
                 let ev_seed = match predecessor {
                     // Replaced below by the predecessor's own RNG state.
                     Some(_) => seed_state.rng.clone(),
@@ -8434,6 +8451,13 @@ pub(crate) fn build_actors_from_seeds(
                         seed_state.next_stream += 1;
                         sub
                     }
+                };
+                let strategy_unchanged = match &seed_state.replaced_equipment_seed {
+                    Some(ActorSeed::Ev {
+                        strategy: previous, ..
+                    }) => previous == &strategy,
+                    Some(_) => false,
+                    None => true,
                 };
                 let mut actor = EvDriverActor::new(
                     &format!("EvDriver:{name}"),
@@ -8467,7 +8491,7 @@ pub(crate) fn build_actors_from_seeds(
                     actor = actor.with_price_schedule(Arc::clone(prices), steps_per_day);
                 }
                 if let Some(predecessor) = predecessor {
-                    actor.take_over(*predecessor)?;
+                    actor.take_over(*predecessor, strategy_unchanged)?;
                 } else if let Some(env) = seed_state.mid_run_environment
                     && let Some(equipment) =
                         equipment.iter().find(|eq| eq.descriptor().name == name)
@@ -13366,6 +13390,8 @@ occupancy = 1.0
                 next_stream: 0,
                 rebuilt: &[],
                 mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
             },
         )
         .expect("build the built-in actors")
@@ -13477,6 +13503,8 @@ occupancy = 1.0
                 next_stream: 0,
                 rebuilt: &[],
                 mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
             },
         )
         .expect("build the built-in actors");
@@ -13554,6 +13582,8 @@ occupancy = 1.0
                 next_stream: 0,
                 rebuilt: &predecessors,
                 mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
             },
         )
         .expect("rebuild the built-in driver");

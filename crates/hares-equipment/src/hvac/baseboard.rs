@@ -499,14 +499,22 @@ impl Equipment for ElectricBaseboard {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
@@ -1937,5 +1945,16 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn electric_baseboard_rejects_live_duct_sealing() {
+        let cfg = config(3_000.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env(18.0)).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "electric baseboard",
+        );
     }
 }

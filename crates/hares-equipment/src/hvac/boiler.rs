@@ -853,14 +853,22 @@ impl Equipment for ElectricBoiler {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
@@ -1729,14 +1737,22 @@ impl Equipment for GasBoiler {
     }
 
     fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
-        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
     }
 
     fn apply_continuity_state(
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
         self.operating_mode = OperatingMode::Off;
         self.run_time_s = 0.0;
         self.use_ideal = false;
@@ -5163,5 +5179,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn boilers_reject_live_duct_sealing() {
+        let environment = env(20.0);
+        let cfg = eb_config(5_000.0, 1.0);
+        let mut electric = ElectricBoiler::new(cfg.clone());
+        electric.init(&cfg, &environment).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut electric,
+            "electric boiler",
+        );
+
+        let cfg = gb_config(5_000.0, 0.9);
+        let mut gas = GasBoiler::new(cfg.clone());
+        gas.init(&cfg, &environment).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(&mut gas, "gas boiler");
     }
 }

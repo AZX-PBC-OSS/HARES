@@ -3580,8 +3580,9 @@ def test_replace_hvac_preserve_transfers_thermostat_state_and_resets_timers():
     preserved = _equipment_telemetry(dw, target)
     assert preserved["heating_setpoint_c"] == pytest.approx(21.0, abs=1e-9)
     assert preserved["runtime_heating_setpoint_c"] == pytest.approx(21.0, abs=1e-9)
-    assert preserved["cooling_setpoint_c"] == pytest.approx(
-        donor["cooling_setpoint_c"], abs=1e-9
+    assert preserved["cooling_setpoint_c"] == pytest.approx(24.0, abs=1e-9), (
+        "the heating-only donor does not transfer its runtime cooling partner; "
+        "the replacement keeps its configured cooling setpoint"
     )
     for key in (
         "min_on_time_s",

@@ -547,11 +547,16 @@ Every typed equipment config class can enter a roster from Python:
   storage water heater replacement carries the volume-weighted mean tank
   temperature and draw-schedule positions, a battery carries its stored energy
   and pack state (conserving joules across a capacity change with a fresh
-  degradation anchor), an EV carries its pack and DER state while adopting
-  the replacement charger hardware, and an HVAC unit carries its live
-  thermostat setpoints and setpoint schedules while resetting its
-  equipment-local cycle, defrost, startup, and lockout timers and preserving
-  the replacement's configured `min_on_time_s` and `min_off_time_s`. Thermal
+  degradation anchor, adopting the replacement's configured inverter rating,
+  reconciling its DER 1547 layer, and restarting transient output after a
+  hardware or DER configuration change), an EV carries its pack and DER state
+  while adopting the replacement charger hardware, and an HVAC unit carries
+  its live thermostat setpoints and setpoint schedules on the axes both units
+  serve (a single-axis replacement reconciles its unserved static partner
+  setpoint to the required gap; a dual-axis replacement fails closed on a
+  narrow merged pair) while resetting its equipment-local cycle, defrost,
+  startup, and lockout timers and preserving the replacement's configured
+  `min_on_time_s` and `min_off_time_s`. Thermal
   and humidity solver state is never perturbed by the replacement. A cooking
   range or clothes dryer carries its active cycle clock proportionally onto the
   replacement phase duration, preserving its stochastic random-stream position
@@ -611,7 +616,9 @@ electric, and induction declarations (`fuel_type`, `is_induction`), and
 and gain overrides. `PortableHeater` takes a required positive finite
 `rated_power_w` plus optional `radiant_fraction` (default `0.0`, in `[0, 1]`),
 `local_setpoint_c`, `deadband_c` (default `1.0`), `initial_on` (default
-`false`), `zone_id`, and `electrical_bus_id`; it models a plug-in resistance
+`false`), `zone_id`, and `electrical_bus_id`; `rated_power_w`,
+`radiant_fraction`, `local_setpoint_c`, and `deadband_c` reject Python `bool`
+with `TypeError`; it models a plug-in resistance
 heater as a `PLUG_LOADS` internal gain with a pure-resistance `V^2` ZIP row,
 unity Joule heating split into convective and radiant gains, and no central
 HVAC, window-interlock, or seasonal COP participation. Its replacement is
@@ -901,9 +908,11 @@ non-finite or out-of-range value (leakage outside `[0, 1)`, R-value `<= 0`,
 raises `HaresEquipmentError` without mutating the dwelling. Numeric keywords
 reject Python `bool` with `TypeError`. A valid update that changes nothing
 returns the current DSE or `0` without recording a replay blocker; an
-effective change records the equipment-changed replay blocker. On a dynamic
-duct unit an R-value update also recomputes the matching duct conductance UA
-from the updated insulation so losses drop immediately. Sealing or unsealing
+effective change records the equipment-changed replay blocker. On any unit
+carrying a retained duct conductance, including a latent-dynamic unit still on
+the static tier, an R-value update recomputes the matching conductance UA from
+the updated insulation, independently of whether leakage activation arrives in
+the same or a later update. Sealing or unsealing
 extends the live thermal and humidity port layout monotonically when a
 dynamic model or duct-loss share declares new zones, and a checkpoint restore
 rebuilds those ports so the restored dwelling resumes bit-identically.
@@ -2216,10 +2225,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 - 2026-12-22: First-law equipment state continuity, live duct sealing, and
   `PortableHeater`. No numeric output, frame, metric, resolved parameter, or
-  health value moved. All twelve golden manifests were re-captured cleanly on
-  the final source revision (`git_dirty: false`) with bitwise-identical
-  payloads because the defaults tree gained the `[portable_heater]` ZIP row
-  and therefore a new provenance digest: `consumer_shape_900s`,
+  health value moved. All twelve golden manifests were re-captured cleanly
+  (`git_dirty: false`) at commit `620811ae7` with bitwise-identical payloads
+  because the defaults tree gained the `[portable_heater]` ZIP row and
+  therefore a new provenance digest, and were verified after the subsequent
+  changes with `frame_golden -- compare-all` under both the default lane and
+  `-F dst`: `consumer_shape_900s`,
   `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
   `economizer_shoulder_season`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `full_year_900s_dst` (under `-F dst`),

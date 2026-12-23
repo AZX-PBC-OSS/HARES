@@ -72,7 +72,7 @@ fn hvac_continuity_resets_heat_pump_timers_and_keeps_configured_bounds() {
     assert_eq!(fsm.min_off_time_s, 180.0);
     assert_eq!(fsm.thermostat.hysteresis_c, 1.0);
     assert_eq!(fsm.effective_setpoints().heating_c, 21.0);
-    assert_eq!(fsm.effective_setpoints().cooling_c, 25.0);
+    assert_eq!(fsm.effective_setpoints().cooling_c, 26.0);
     assert_eq!(replacement.core.hvac.runtime.duty_cycle, 0.0);
     assert_eq!(replacement.core.hvac.runtime.plf_state, 1.0);
     assert_eq!(

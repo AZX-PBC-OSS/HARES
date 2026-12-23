@@ -526,6 +526,13 @@ struct EvDriverTelemetryCache {
 
 use efficiency::temp_efficiency_multiplier;
 
+/// How a restored driver snapshot treats its strategy-owned gate latches.
+enum GateLatchRestore {
+    Checkpoint,
+    UnchangedStrategy,
+    ChangedStrategy,
+}
+
 impl EvDriverActor {
     /// The declared telemetry: the driver's state of charge, the dispatch
     /// phase code, charging power, plug state and the strategy's gates.
@@ -562,14 +569,95 @@ impl EvDriverActor {
     ];
 
     /// Builds a driver actor with its own RNG stream.
-    /// Takes over the decision state (its RNG stream and position, the
-    /// strategy's gate latches and the sticky health failure included)
-    /// and telemetry of the driver this one is rebuilt to replace with new
-    /// prices.
-    pub(crate) fn take_over(&mut self, predecessor: &dyn Actor) -> Result<(), HaresError> {
-        self.load_state(&predecessor.save_state()?)?;
+    /// Takes over the strategy-independent decision state (its RNG stream and
+    /// position and the sticky health failure included) and telemetry of the
+    /// driver this one is rebuilt to replace. An unchanged strategy carries
+    /// its gate latches; any strategy change keeps the replacement's fresh
+    /// latch and publishes that latch in telemetry.
+    pub(crate) fn take_over(
+        &mut self,
+        predecessor: &dyn Actor,
+        strategy_unchanged: bool,
+    ) -> Result<(), HaresError> {
+        let blob = predecessor.save_state()?;
+        // A live replacement may change charging strategy. Only an unchanged
+        // strategy has compatible hysteresis thresholds and may carry latches.
+        self.restore_snapshot(
+            &blob,
+            if strategy_unchanged {
+                GateLatchRestore::UnchangedStrategy
+            } else {
+                GateLatchRestore::ChangedStrategy
+            },
+        )?;
         if let Some(telemetry) = predecessor.telemetry() {
             self.telemetry.clone_from(telemetry);
+        }
+        // Only V2H/V2G can dispatch a discharge floor. A takeover into any
+        // other strategy must not publish the predecessor's stale floor.
+        if !matches!(
+            &self.strategy,
+            ChargingStrategy::V2H { .. } | ChargingStrategy::V2G { .. }
+        ) {
+            self.telemetry.set("discharge_min_soc", 0.0);
+        }
+        // Publish the gate that remains after takeover, never the donor's
+        // incompatible latch after a strategy change.
+        self.telemetry.set(
+            "soc_gate_charging_allowed",
+            f64::from(self.composer.soc_gate_charging_allowed()),
+        );
+        Ok(())
+    }
+
+    /// Restores a driver snapshot. Checkpoint restore enforces the saved gate
+    /// shape strictly. Live takeover carries latches only for an unchanged
+    /// strategy; a strategy change keeps the replacement's fresh latches.
+    fn restore_snapshot(
+        &mut self,
+        data: &[u8],
+        gate_restore: GateLatchRestore,
+    ) -> Result<(), HaresError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let snap: EvDriverSnapshot = postcard::from_bytes(data)
+            .map_err(|e| HaresError::Io(format!("EvDriverActor load_state: {e}")))?;
+        self.estimated_soc = snap.estimated_soc;
+        self.current_day_ordinal = snap.current_day_ordinal;
+        self.todays_event = snap.todays_event;
+        self.phase = snap.phase;
+        let mut rng = ChaCha8Rng::from_seed(snap.rng_seed);
+        rng.set_stream(snap.rng_stream);
+        rng.set_word_pos(snap.rng_word_pos);
+        self.rng = rng;
+        self.needs_away_charge = snap.needs_away_charge;
+        self.drive_cancelled = snap.drive_cancelled;
+        let restore_gates = match gate_restore {
+            GateLatchRestore::Checkpoint => true,
+            GateLatchRestore::UnchangedStrategy => {
+                snap.gate_latches.len() == self.composer.gate_count()
+            }
+            GateLatchRestore::ChangedStrategy => false,
+        };
+        if restore_gates {
+            self.composer.restore_gate_latches(&snap.gate_latches)?;
+        }
+        self.health_error = snap.health_error;
+        self.composer.restore_carried_state(snap.composer_carried);
+        self.daily_drive_distance_m
+            .restore_state(&snap.sources.miles)?;
+        self.departure_time.restore_state(&snap.sources.departure)?;
+        self.trip_duration.restore_state(&snap.sources.duration)?;
+        match (&mut self.arrival_time, snap.sources.arrival) {
+            (Some(source), Some(saved)) => source.restore_state(&saved)?,
+            (None, None) => {}
+            (live, saved) => {
+                return Err(HaresError::Io(format!(
+                    "EvDriverActor load_state: the arrival source and its snapshot disagree \
+                     (live {live:?}, snapshot {saved:?})"
+                )));
+            }
         }
         Ok(())
     }
@@ -2211,39 +2299,7 @@ impl Actor for EvDriverActor {
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), HaresError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snap: EvDriverSnapshot = postcard::from_bytes(data)
-            .map_err(|e| HaresError::Io(format!("EvDriverActor load_state: {e}")))?;
-        self.estimated_soc = snap.estimated_soc;
-        self.current_day_ordinal = snap.current_day_ordinal;
-        self.todays_event = snap.todays_event;
-        self.phase = snap.phase;
-        let mut rng = ChaCha8Rng::from_seed(snap.rng_seed);
-        rng.set_stream(snap.rng_stream);
-        rng.set_word_pos(snap.rng_word_pos);
-        self.rng = rng;
-        self.needs_away_charge = snap.needs_away_charge;
-        self.drive_cancelled = snap.drive_cancelled;
-        self.composer.restore_gate_latches(&snap.gate_latches)?;
-        self.health_error = snap.health_error;
-        self.composer.restore_carried_state(snap.composer_carried);
-        self.daily_drive_distance_m
-            .restore_state(&snap.sources.miles)?;
-        self.departure_time.restore_state(&snap.sources.departure)?;
-        self.trip_duration.restore_state(&snap.sources.duration)?;
-        match (&mut self.arrival_time, snap.sources.arrival) {
-            (Some(source), Some(saved)) => source.restore_state(&saved)?,
-            (None, None) => {}
-            (live, saved) => {
-                return Err(HaresError::Io(format!(
-                    "EvDriverActor load_state: the arrival source and its snapshot disagree \
-                     (live {live:?}, snapshot {saved:?})"
-                )));
-            }
-        }
-        Ok(())
+        self.restore_snapshot(data, GateLatchRestore::Checkpoint)
     }
 
     /// v2: `DriverPhase::Driving`/`Away` carry the departed day's `DayEvent`
@@ -4751,7 +4807,7 @@ mod tests {
         assert!(!continuous.composer.soc_gate_charging_allowed());
 
         let mut rebuilt = make_actor(strategy.clone(), PlugInPolicy::Always, 42);
-        rebuilt.take_over(&continuous).expect("take over");
+        rebuilt.take_over(&continuous, true).expect("take over");
         let mut restored = make_actor(strategy, PlugInPolicy::Always, 42);
         restored
             .load_state(&continuous.save_state().expect("save"))
@@ -4772,6 +4828,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn take_over_across_a_strategy_change_refreshes_gate_telemetry() {
+        let mut donor = make_actor(
+            ChargingStrategy::QuickThenWait { partial_soc: 0.8 },
+            PlugInPolicy::Always,
+            42,
+        );
+        gate_decision(&mut donor, 0.85);
+        assert_eq!(donor.telemetry.get("soc_gate_charging_allowed"), Some(0.0));
+
+        let mut replacement = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        replacement.take_over(&donor, false).expect("take over");
+
+        assert!(replacement.composer.soc_gate_charging_allowed());
+        assert_eq!(
+            replacement.telemetry.get("soc_gate_charging_allowed"),
+            Some(1.0),
+            "telemetry must reflect the replacement strategy's fresh gate, not the donor's closed gate"
+        );
+    }
+
+    #[test]
+    fn take_over_to_a_non_discharge_strategy_clears_the_donor_discharge_floor() {
+        let mut donor = make_plugged_in_actor(
+            ChargingStrategy::V2H {
+                discharge_threshold_soc: 0.5,
+                min_soc: 0.2,
+            },
+            0.7,
+        );
+        let mut env = env_at_minute(19 * 60);
+        env.electrical = ElectricalSummary {
+            pv_generation_w: 1000.0,
+            base_load_w: 4000.0,
+            ..Default::default()
+        };
+        plugged_in_step_with_env(&mut donor, &env);
+        assert_eq!(donor.telemetry.get("discharge_min_soc"), Some(0.2));
+
+        let mut same_strategy = make_actor(
+            ChargingStrategy::V2H {
+                discharge_threshold_soc: 0.5,
+                min_soc: 0.2,
+            },
+            PlugInPolicy::Always,
+            42,
+        );
+        same_strategy.take_over(&donor, true).expect("take over");
+        assert_eq!(
+            same_strategy.telemetry.get("discharge_min_soc"),
+            Some(0.2),
+            "an in-kind takeover keeps the live discharge-floor telemetry"
+        );
+
+        let mut replacement = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        replacement.take_over(&donor, false).expect("take over");
+
+        assert_eq!(
+            replacement.telemetry.get("discharge_min_soc"),
+            Some(0.0),
+            "Immediate cannot dispatch a discharge floor, so it must not publish the donor's V2H floor"
+        );
+    }
+
     /// A driver whose estimate failed stays unhealthy when it is rebuilt:
     /// the health latch is decision state too.
     #[test]
@@ -4787,7 +4915,7 @@ mod tests {
         );
 
         let mut rebuilt = make_actor(strategy, PlugInPolicy::Always, 42);
-        rebuilt.take_over(&failed).expect("take over");
+        rebuilt.take_over(&failed, true).expect("take over");
 
         assert!(!rebuilt.healthy());
     }
@@ -9251,6 +9379,8 @@ mod tests {
                 next_stream: 0,
                 rebuilt: &[],
                 mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
             },
         )
         .expect("build the driver");
@@ -9260,6 +9390,28 @@ mod tests {
             "the seeded EV must produce exactly one driver actor"
         );
         (actors.pop().expect("exactly one actor"), equipment)
+    }
+
+    #[test]
+    fn checkpoint_restore_rejects_a_charging_strategy_gate_mismatch() {
+        let (donor, _) = make_seeded_ev_driver(
+            ChargingStrategy::LowSoc {
+                threshold: 0.4,
+                target_soc: 0.8,
+            },
+            0.5,
+        );
+        let blob = donor.save_state().expect("the donor driver saves");
+
+        let (mut immediate, _) =
+            make_seeded_ev_driver(ChargingStrategy::Immediate { target_soc: 0.9 }, 0.5);
+        let err = immediate
+            .load_state(&blob)
+            .expect_err("checkpoint restore must keep the gate-count contract strict");
+        assert!(
+            err.to_string().contains("latches"),
+            "rejection names the gate-count mismatch: {err}"
+        );
     }
 
     /// Step a seeded actor/equipment pair through `days` simulated days at
