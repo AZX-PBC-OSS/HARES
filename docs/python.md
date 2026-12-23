@@ -1947,6 +1947,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-23: Dynamic-ducted cooling now holds off only when sensible or net
+  total enthalpy delivery is non-cooling, rather than whenever humid duct
+  leakage adds positive latent heat. Ideal reachability searches lower
+  admissible operating points when the maximum-sensible point is
+  latent-dominated and certifies the selected point through the committing
+  control and duct composition. Re-captured `consumer_shape_900s`: the first
+  changed step now runs the air conditioner at `0.7221498205857758 kW` instead
+  of holding it off, annual cooling delivery is `3677.2552065204304 kWh`
+  instead of `3670.823396158762 kWh`, unmet load is `101.75 h` instead of
+  `103.75 h`, and comfort time is `8658.25 h` instead of `8656.25 h`.
 - 2026-12-22: Pre-thermal non-HVAC port refresh, dual-bound ideal HVAC
   control, and BESTEST gross south-wall and rural-terrain geometry. The
   dwelling pipeline refreshes the thermal solver's prepared non-HVAC port

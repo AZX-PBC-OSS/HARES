@@ -412,6 +412,57 @@ impl PreparedDuctStage {
         Ok(self.forward_with_coefficients(conditions, context, operation, &coefficients))
     }
 
+    /// Build the served sensible-plus-latent enthalpy response for a cycling
+    /// model whose airstream total is supplied directly in watts.
+    ///
+    /// The returned response has unit airstream scale; the runtime and
+    /// infiltration coefficients compose duct conduction, interzone mixing,
+    /// and duct-imbalance outdoor infiltration sensible and latent enthalpy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaresError::Physics`] for invalid conditions or context.
+    pub fn net_total_response(
+        &self,
+        conditions: &DuctConditions,
+        context: &DuctStepContext,
+    ) -> Result<DuctSensibleResponse, HaresError> {
+        validate_conditions(conditions)?;
+        let context = validate_context(Some(context))?;
+        let coefficients = self.coefficients(conditions, 0.0)?;
+        let cp = CP_DRY_AIR_J_KG_K;
+        let latent_heat = LATENT_HEAT_VAPORISATION_0C_J_KG;
+        let stage = &self.stage;
+        let delta = conditions.duct_zone_temp_c - conditions.zone_temp_c;
+        let mixing_total_w_per_runtime = stage.interzone_mixing_kg_s
+            * (cp * delta
+                + latent_heat
+                    * (conditions.duct_zone_humidity_ratio - conditions.zone_humidity_ratio));
+        let infiltration_total_w_per_m3_s = conditions.outdoor_air_density_kg_m3
+            * (cp * (conditions.outdoor_temp_c - conditions.zone_temp_c)
+                + latent_heat
+                    * (conditions.outdoor_humidity_ratio - conditions.zone_humidity_ratio));
+        Ok(DuctSensibleResponse {
+            airstream_scale: 1.0,
+            runtime_coefficient: coefficients.conduction_w + mixing_total_w_per_runtime,
+            infiltration_coefficient: infiltration_total_w_per_m3_s,
+            raw_infiltration_m3_s: context.raw_infiltration_m3_s,
+            baseline_supply_m3_s: context.mechanical_supply_m3_s,
+            baseline_exhaust_m3_s: context.mechanical_exhaust_m3_s,
+            duct_imbalance_m3_s: (stage.supply_leakage_frac - stage.return_leakage_frac).abs()
+                * stage.mass_flow_kg_s
+                / conditions.outdoor_air_density_kg_m3,
+            duct_imbalance_adds_to_supply: stage.return_leakage_frac > stage.supply_leakage_frac,
+        })
+    }
+
+    /// Scale a model's full-on sensible and latent airstream heat to the
+    /// served-zone airstream.
+    #[must_use]
+    pub fn airstream_scales(&self) -> (f64, f64) {
+        (self.k, 1.0 - self.stage.supply_leakage_frac)
+    }
+
     /// Solve the ideal-mode duct inverse for a signed served-zone net sensible
     /// request.
     ///
@@ -2430,6 +2481,49 @@ mod tests {
             "duct-zone latent mismatch: {} vs {expected_duct_latent_total}",
             result.duct_zone_latent_w
         );
+    }
+
+    #[test]
+    fn net_total_response_reconstructs_forward_enthalpy_across_imbalance_regimes() {
+        let conditions = hot_duct_zone_conditions();
+        let runtime = 0.6;
+        let sensible_on = -5_000.0;
+        let latent_on = -200.0;
+        for (name, context, supply_leakage_frac, return_leakage_frac) in imbalance_cases() {
+            let prepared = DuctStage {
+                supply_leakage_frac,
+                return_leakage_frac,
+                interzone_mixing_kg_s: 0.015,
+                ..base_stage()
+            }
+            .prepare()
+            .unwrap();
+            let forward = prepared
+                .forward(
+                    &conditions,
+                    Some(&context),
+                    &operation(
+                        runtime,
+                        runtime,
+                        sensible_on,
+                        runtime * sensible_on,
+                        runtime * latent_on,
+                    ),
+                )
+                .unwrap();
+            let response = prepared.net_total_response(&conditions, &context).unwrap();
+            let (sensible_scale, latent_scale) = prepared.airstream_scales();
+            let airstream_total =
+                sensible_scale * runtime * sensible_on + latent_scale * runtime * latent_on;
+            let reconstructed = response.airstream_scale * airstream_total
+                + runtime * response.runtime_coefficient
+                + response.infiltration_coefficient * response.delta_q(runtime);
+            let actual = forward.served_sensible_w + forward.served_latent_w;
+            assert!(
+                (reconstructed - actual).abs() < 1e-9,
+                "{name}: reconstructed {reconstructed} W must equal forward total {actual} W"
+            );
+        }
     }
 
     #[test]

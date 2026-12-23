@@ -67,15 +67,18 @@ use super::crankcase::{
     DEFAULT_CRANKCASE_HEATER_THRESHOLD_C, DEFAULT_CRANKCASE_HEATER_W, crankcase_power_w,
 };
 mod dynamic_cooling;
-use dynamic_cooling::{StaticDuctFallback, evaluate_dynamic_ideal_cooling};
+use dynamic_cooling::{
+    DynamicReachabilityInputs, StaticDuctFallback, evaluate_dynamic_ideal_cooling,
+    find_dynamic_net_cooling_solution,
+};
 
 use super::default_curves::BiquadraticCurveSource;
 use super::duct_distribution::{DuctDistributionState, DynamicDuctDelivery};
 use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::hvac_core::{BiquadraticStageEvaluation, MAX_SPEEDS};
 use super::ideal_cooling::{
-    IdealCoolingInputs, IdealCoolingMode, IdealCoolingOutcome, IdealCoolingStage,
-    solve_ideal_cooling,
+    IdealCoolingInputs, IdealCoolingMode, IdealCoolingOutcome, IdealCoolingSolution,
+    IdealCoolingStage, solve_ideal_cooling,
 };
 use super::latent_degradation::compute_coil_ao_by_stage;
 use super::speed_control::{SpeedSelection, interpolate_speed_stages};
@@ -2414,8 +2417,9 @@ impl CoolingCore {
                 );
 
         // Dynamic ducted cooling evaluates the coupled forward model on the
-        // final committed airstream. A sensible- or latent-inverted step holds
-        // the coil and fan off instead of flipping the cooling category's sign.
+        // final committed airstream. A step with no sensible cooling or no net
+        // total cooling holds the coil and fan off instead of flipping the
+        // cooling category's sign.
         let static_fallback_delivery = |served_fraction, duct_loss_fraction| {
             let airstream_sensible_w = -served_sensible_w - served_econ_credit_w + served_fan_w;
             let airstream_latent_w = -served_latent_w;
@@ -2492,8 +2496,10 @@ impl CoolingCore {
                             let attempted =
                                 airstream_sensible_w != 0.0 || airstream_latent_w != 0.0;
                             if attempted
-                                && (forward.served_sensible_w >= 0.0
-                                    || forward.served_latent_w > 0.0)
+                                && super::duct_distribution::dynamic_cooling_delivery_holds_off(
+                                    forward.served_sensible_w,
+                                    forward.served_latent_w,
+                                )
                             {
                                 dynamic_delivery = Some(DynamicDuctDelivery {
                                     held_off: true,
@@ -2993,7 +2999,11 @@ impl CoolingCore {
                 fuel_w: None,
                 thermal_output_w: Some(delivered_thermal_w),
                 sensible_cooling_w: Some(-post_dse_sensible_w),
-                latent_cooling_w: Some(-post_dse_latent_w),
+                latent_cooling_w: Some(if post_dse_latent_w < 0.0 {
+                    0.0
+                } else {
+                    -post_dse_latent_w
+                }),
             },
             state: CoreState {
                 operating_mode: Some(self.operating_mode),
@@ -3315,14 +3325,7 @@ impl CoolingCore {
             conditions.damper_position_fraction,
         );
         let startup_multiplier = self.preview_startup_multiplier(dt_min);
-        let speed_control_mode = self.hvac.config.speed_control_mode;
-        let mode = if speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
-            IdealCoolingMode::VariableSpeed
-        } else if speed_control_mode.is_discrete_multi_stage() && conditions.num_speeds > 1 {
-            IdealCoolingMode::Discrete
-        } else {
-            IdealCoolingMode::SingleSpeed
-        };
+        let mode = self.ideal_cooling_mode(conditions.num_speeds);
         let request_w = match preview {
             IdealCoolingPreview::Reachability => 0.0,
             IdealCoolingPreview::Request { pre_dse_w } => pre_dse_w,
@@ -3355,6 +3358,50 @@ impl CoolingCore {
             ),
         };
         Ok((zone_wb_c, eval, outcome, fallback))
+    }
+
+    fn ideal_cooling_mode(&self, num_speeds: usize) -> IdealCoolingMode {
+        let speed_control_mode = self.hvac.config.speed_control_mode;
+        if speed_control_mode == SpeedControlMode::VariableSpeedIdeal {
+            IdealCoolingMode::VariableSpeed
+        } else if speed_control_mode.is_discrete_multi_stage() && num_speeds > 1 {
+            IdealCoolingMode::Discrete
+        } else {
+            IdealCoolingMode::SingleSpeed
+        }
+    }
+
+    /// Find a dynamic-duct operating point that delivers both sensible and net
+    /// total cooling, for reachability when the maximum-sensible point is
+    /// latent-dominated.
+    fn resolve_dynamic_net_cooling_solution(
+        &self,
+        env: &EnvironmentState,
+        dt_min: f64,
+        damper_position_fraction: f64,
+    ) -> crate::Result<Option<IdealCoolingSolution>> {
+        let zone_id = self.hvac.config.served_zone()?;
+        let zone = lookup_zone(env, zone_id)?;
+        let num_speeds = self.hvac.config.cooling_capacities_w.len().max(1);
+        let source_temp_c = self.source_temp.compute(env);
+        let (_zone_wb_c, eval) =
+            self.cached_ideal_cooling_stages(env, zone_id, zone, num_speeds, source_temp_c)?;
+        let (economizer_credit_w, oa_fan_power_w) =
+            self.ideal_full_on_economizer_terms(zone, env, damper_position_fraction);
+        let startup_multiplier = self.preview_startup_multiplier(dt_min);
+        let mode = self.ideal_cooling_mode(num_speeds);
+        find_dynamic_net_cooling_solution(
+            self,
+            env,
+            DynamicReachabilityInputs {
+                eval: &eval,
+                mode,
+                startup_multiplier,
+                economizer_credit_w,
+                oa_fan_power_w,
+                max_capacity_fraction: self.hvac.control.max_capacity_fraction,
+            },
+        )
     }
 
     /// Evaluate one ideal cooling preview without mutating runtime state. An
@@ -3402,13 +3449,37 @@ impl CoolingCore {
     fn ideal_cooling_reachable(&self, env: &EnvironmentState) -> bool {
         if self.hvac.dynamic_ducts_active() {
             let dt_min = env.time_step_secs() / 60.0;
-            return self
+            let damper_position_fraction = self.ideal_preview_damper_position(env);
+            if self
                 .resolve_coil_capacity_point_for_request(
                     env,
                     dt_min,
                     dynamic_cooling::REACHABILITY_REQUEST_W,
                     true,
-                    self.ideal_preview_damper_position(env),
+                    damper_position_fraction,
+                    None,
+                )
+                .ok()
+                .is_some_and(|point| {
+                    (point.steady_capacity_w > 0.0 || point.ideal_max_capacity_w > 0.0)
+                        && self.dynamic_coil_point_delivers(env, &point, dt_min)
+                })
+            {
+                return true;
+            }
+            let Ok(Some(candidate)) =
+                self.resolve_dynamic_net_cooling_solution(env, dt_min, damper_position_fraction)
+            else {
+                return false;
+            };
+            return self
+                .resolve_coil_capacity_point_for_request(
+                    env,
+                    dt_min,
+                    -candidate.net_sensible_w,
+                    true,
+                    damper_position_fraction,
+                    Some(candidate),
                 )
                 .ok()
                 .is_some_and(|point| {
@@ -3438,6 +3509,7 @@ impl CoolingCore {
                     solved_capacity_w,
                     true,
                     self.ideal_preview_damper_position(env),
+                    None,
                 )
                 .ok()
                 .is_some_and(|point| {
@@ -3570,6 +3642,7 @@ impl CoolingCore {
             self.ideal_capacity_w,
             self.ideal_capacity_signal_arrived,
             self.damper_position_fraction,
+            None,
         )
     }
 
@@ -3580,6 +3653,7 @@ impl CoolingCore {
         ideal_capacity_w: f64,
         ideal_capacity_signal_arrived: bool,
         damper_position_fraction: f64,
+        forced_ideal_solution: Option<IdealCoolingSolution>,
     ) -> crate::Result<CoilCapacityPoint> {
         let zone_id = self.hvac.config.served_zone()?;
         let zone = lookup_zone(env, zone_id)?;
@@ -3687,6 +3761,10 @@ impl CoolingCore {
                     pre_dse_w: -pre_dse_ideal_net_sensible_w,
                 },
             )?;
+            let outcome = forced_ideal_solution.map_or(outcome, |solution| IdealCoolingOutcome {
+                solution: Some(solution),
+                max_net_sensible_w: solution.net_sensible_w.max(0.0),
+            });
             ideal_eval = Some(eval);
             ideal_outcome = Some(outcome);
             ideal_duct_fallback = fallback;
@@ -4941,7 +5019,10 @@ impl CoolingCore {
                 stage
                     .forward(&conditions, Some(&context), &operation)
                     .is_ok_and(|forward| {
-                        forward.served_sensible_w < 0.0 && forward.served_latent_w <= 0.0
+                        !super::duct_distribution::dynamic_cooling_delivery_holds_off(
+                            forward.served_sensible_w,
+                            forward.served_latent_w,
+                        )
                     })
             }
         }

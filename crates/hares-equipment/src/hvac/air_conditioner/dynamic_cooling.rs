@@ -8,8 +8,9 @@
 //! power from the cached stage evaluation.
 
 use hares_physics::duct_model::{
-    DuctAirstreamModel, DuctOperation, DuctSensibleResponse, find_lowest_partition_root,
-    plf_sensible_critical_points, sort_and_dedup,
+    DuctAirstreamModel, DuctConditions, DuctForwardResult, DuctOperation, DuctSensibleResponse,
+    DuctStepContext, PreparedDuctStage, find_lowest_partition_root, plf_sensible_critical_points,
+    sort_and_dedup,
 };
 use hares_types::{EnvironmentState, HaresError};
 
@@ -20,7 +21,9 @@ use super::super::ideal_cooling::{
     solve_ideal_cooling,
 };
 use super::{CoolingCore, IdealStageEvaluation};
-use crate::hvac::duct_distribution::{DynamicDuctBase, DynamicDuctModel, derivative_extrema};
+use crate::hvac::duct_distribution::{
+    DynamicDuctBase, DynamicDuctModel, derivative_extrema, dynamic_cooling_delivery_holds_off,
+};
 
 /// Signed request magnitude used for reachability previews: far below any
 /// physical cooling delivery so `invert_ideal` returns the reachable extreme
@@ -208,6 +211,49 @@ impl<'a> CoolingCycleModel<'a> {
         let shr = self.stage.shr.clamp(0.0, 1.0);
         -pre_slope + (1.0 - shr) * coil_slope + self.stage.blower_fan_w + self.oa_fan_full_w
     }
+
+    fn airstream_latent_plr_slope_at(&self, mid: f64) -> f64 {
+        let pre_mid = (self.capacity_slope * mid)
+            .min(self.capacity_ceiling)
+            .max(0.0);
+        let pre_slope = if self.capacity_slope * mid <= self.capacity_ceiling {
+            self.capacity_slope
+        } else {
+            0.0
+        };
+        let econ_mid = self.economizer_full_w * mid;
+        let coil_slope = if pre_mid > econ_mid {
+            pre_slope - self.economizer_full_w
+        } else {
+            0.0
+        };
+        -(1.0 - self.stage.shr.clamp(0.0, 1.0)) * coil_slope
+    }
+
+    fn sensible_segment(&self, mid: f64) -> (f64, f64) {
+        (self.airstream_plr_slope_at(mid), 0.0)
+    }
+
+    fn latent_segment(&self, mid: f64) -> (f64, f64) {
+        (self.airstream_latent_plr_slope_at(mid), 0.0)
+    }
+
+    fn forward_at(
+        &self,
+        prepared: &PreparedDuctStage,
+        conditions: &DuctConditions,
+        context: &DuctStepContext,
+        plr: f64,
+    ) -> Result<DuctForwardResult, HaresError> {
+        let operation = DuctOperation {
+            part_load_ratio: plr,
+            runtime_fraction: self.runtime_fraction_at(plr),
+            airstream_sensible_w: self.average_sensible_at(plr),
+            airstream_latent_w: self.average_latent_at(plr),
+            on_cycle_sensible_w: self.average_sensible_at(1.0),
+        };
+        prepared.forward(conditions, Some(context), &operation)
+    }
 }
 
 impl DuctAirstreamModel for CoolingCycleModel<'_> {
@@ -280,16 +326,28 @@ struct BracketSearchOutcome {
     max_sensible_w: f64,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct NetCoolingCandidate {
+    solution: IdealCoolingSolution,
+    binding_w: f64,
+}
+
+fn cooling_binding_w(forward: &DuctForwardResult) -> f64 {
+    forward
+        .served_sensible_w
+        .max(forward.served_sensible_w + forward.served_latent_w)
+}
+
 impl BracketEvaluator<'_> {
     fn stage_at(&self, frac: f64) -> CoolingStage {
         bracket_stage_at(self.blend, self.eval, self.lo, frac)
     }
 
-    fn evaluate_net_sensible(&self, frac: f64) -> Result<f64, HaresError> {
+    fn evaluate_forward(&self, frac: f64) -> Result<Option<DuctForwardResult>, HaresError> {
         let f = frac.clamp(0.0, 1.0);
         let stage = self.stage_at(f);
         if stage.flow_m3_s <= 0.0 || stage.capacity_w <= 0.0 {
-            return Ok(0.0);
+            return Ok(None);
         }
         let prepared = self.model.geometry.prepare_for_flow_m3_s(stage.flow_m3_s)?;
         let pre_startup_capacity = stage.capacity_w.min(self.cap_pre_startup).max(0.0);
@@ -328,7 +386,13 @@ impl BracketEvaluator<'_> {
                 Some(&self.model.context),
                 &operation,
             )
-            .map(|forward| forward.served_sensible_w)
+            .map(Some)
+    }
+
+    fn evaluate_net_sensible(&self, frac: f64) -> Result<f64, HaresError> {
+        Ok(self
+            .evaluate_forward(frac)?
+            .map_or(0.0, |forward| forward.served_sensible_w))
     }
 
     fn solution_at(&self, frac: f64, net_sensible_w: f64) -> IdealCoolingSolution {
@@ -446,6 +510,50 @@ impl BracketEvaluator<'_> {
             total += 1;
         }
         Ok(sort_and_dedup(&mut points[..total]))
+    }
+
+    fn net_cooling_candidate(&self) -> Result<Option<NetCoolingCandidate>, HaresError> {
+        let (mut points, count) = self.base_partition();
+        let mut extrema = [0.0_f64; MAX_CRITICAL_POINTS];
+        let extrema_count = derivative_extrema(
+            |f| {
+                self.evaluate_forward(f)
+                    .map(|forward| forward.map_or(0.0, |forward| cooling_binding_w(&forward)))
+            },
+            &points[..count],
+            &mut extrema,
+        )?;
+        let mut total = count;
+        for &point in extrema[..extrema_count].iter() {
+            if total >= points.len() {
+                return Err(HaresError::Physics(
+                    "cooling bracket reachability exceeded partition buffer capacity".to_string(),
+                ));
+            }
+            points[total] = point;
+            total += 1;
+        }
+        let count = sort_and_dedup(&mut points[..total]);
+        let mut best: Option<NetCoolingCandidate> = None;
+        for &point in &points[..count] {
+            let Some(forward) = self.evaluate_forward(point)? else {
+                continue;
+            };
+            if dynamic_cooling_delivery_holds_off(
+                forward.served_sensible_w,
+                forward.served_latent_w,
+            ) {
+                continue;
+            }
+            let binding_w = cooling_binding_w(&forward);
+            if best.is_none_or(|current| binding_w < current.binding_w) {
+                best = Some(NetCoolingCandidate {
+                    solution: self.solution_at(point, forward.served_sensible_w),
+                    binding_w,
+                });
+            }
+        }
+        Ok(best)
     }
 
     fn search(&self, request_w: Option<f64>) -> Result<BracketSearchOutcome, HaresError> {
@@ -620,6 +728,122 @@ impl CoolingCore {
         })
     }
 
+    fn solve_cycle_net_cooling_candidate(
+        &self,
+        model: &DynamicDuctModel,
+        params: CycleSolveParams,
+    ) -> Result<Option<NetCoolingCandidate>, HaresError> {
+        let CycleSolveParams {
+            stage,
+            stage_index,
+            startup,
+            capacity_ceiling,
+            economizer_full_w,
+            oa_fan_full_w,
+        } = params;
+        if stage.flow_m3_s <= 0.0 || stage.capacity_w <= 0.0 {
+            return Ok(None);
+        }
+        let prepared = model.geometry.prepare_for_flow_m3_s(stage.flow_m3_s)?;
+        let cycle_model = CoolingCycleModel::new(
+            &self.hvac,
+            stage,
+            stage_index,
+            startup,
+            capacity_ceiling,
+            economizer_full_w,
+            oa_fan_full_w,
+        );
+        let (mut breakpoints, breakpoint_count) = cycle_model.breakpoints();
+        breakpoints[..breakpoint_count].sort_unstable_by(f64::total_cmp);
+        let mut critical = [0.0_f64; MAX_CRITICAL_POINTS];
+        let plf_coefficients = self.hvac.resolved_plf_coefficients(stage_index);
+        let (plf_min, plf_max) = self.hvac.resolved_plf_bounds(stage_index);
+        let total_response = prepared.net_total_response(&model.conditions, &model.context)?;
+        let (sensible_scale, latent_scale) = prepared.airstream_scales();
+        let total_segment = |mid: f64| {
+            let (sensible_plr, sensible_runtime) = cycle_model.sensible_segment(mid);
+            let (latent_plr, latent_runtime) = cycle_model.latent_segment(mid);
+            (
+                sensible_scale * sensible_plr + latent_scale * latent_plr,
+                sensible_scale * sensible_runtime + latent_scale * latent_runtime,
+            )
+        };
+        let critical_count = plf_sensible_critical_points(
+            &total_response,
+            plf_coefficients,
+            plf_min,
+            plf_max,
+            &breakpoints[..breakpoint_count],
+            &total_segment,
+            &mut critical,
+        )?;
+        let mut points = [0.0_f64; MAX_PARTITION_POINTS];
+        points[0] = 0.0;
+        points[1] = 1.0;
+        let mut count = 2usize;
+        for &point in breakpoints[..breakpoint_count]
+            .iter()
+            .chain(critical[..critical_count].iter())
+        {
+            if point.is_finite() && point > 0.0 && point < 1.0 && count < MAX_PARTITION_POINTS {
+                points[count] = point;
+                count += 1;
+            }
+        }
+        let count = sort_and_dedup(&mut points[..count]);
+        let mut constrained = [0.0_f64; MAX_CRITICAL_POINTS];
+        let constrained_count = derivative_extrema(
+            |plr| {
+                cycle_model
+                    .forward_at(&prepared, &model.conditions, &model.context, plr)
+                    .map(|forward| cooling_binding_w(&forward))
+            },
+            &points[..count],
+            &mut constrained,
+        )?;
+        let mut best: Option<NetCoolingCandidate> = None;
+        {
+            let mut consider = |plr: f64| -> Result<(), HaresError> {
+                let forward =
+                    cycle_model.forward_at(&prepared, &model.conditions, &model.context, plr)?;
+                if dynamic_cooling_delivery_holds_off(
+                    forward.served_sensible_w,
+                    forward.served_latent_w,
+                ) {
+                    return Ok(());
+                }
+                let binding_w = cooling_binding_w(&forward);
+                if best.is_none_or(|current| binding_w < current.binding_w) {
+                    let t_pre = cycle_model.pre_startup_coil_capacity_w(plr);
+                    best = Some(NetCoolingCandidate {
+                        solution: IdealCoolingSolution {
+                            speed_index: 0,
+                            speed_frac: 0.0,
+                            part_load_ratio: plr,
+                            total_before_startup_w: if startup > 0.0 {
+                                t_pre / startup
+                            } else {
+                                0.0
+                            },
+                            blower_full_on_w: stage.blower_fan_w,
+                            net_sensible_w: (-forward.served_sensible_w).max(0.0),
+                        },
+                        binding_w,
+                    });
+                }
+                Ok(())
+            };
+            for &plr in &points[..count] {
+                consider(plr)?;
+            }
+            for &plr in &constrained[..constrained_count] {
+                consider(plr)?;
+            }
+        }
+        Ok(best)
+    }
+
     fn solve_cycle_saturation_solution(
         &self,
         model: &DynamicDuctModel,
@@ -689,6 +913,101 @@ pub(super) struct DynamicCoolingInputs<'a> {
     pub economizer_credit_w: f64,
     pub oa_fan_power_w: f64,
     pub max_capacity_fraction: f64,
+}
+
+/// Inputs to the dynamic-ducted net-cooling reachability search.
+pub(super) struct DynamicReachabilityInputs<'a> {
+    pub eval: &'a IdealStageEvaluation,
+    pub mode: IdealCoolingMode,
+    pub startup_multiplier: f64,
+    pub economizer_credit_w: f64,
+    pub oa_fan_power_w: f64,
+    pub max_capacity_fraction: f64,
+}
+
+/// Find an admissible operating point whose served sensible and total enthalpy
+/// delivery are both cooling under the live dynamic duct model.
+///
+/// Returns `None` when dynamic ducts are inactive, the inputs are invalid, or
+/// no candidate operating point delivers net cooling. Static fallback is left
+/// to the caller's existing sensible reachability path.
+pub(super) fn find_dynamic_net_cooling_solution(
+    core: &CoolingCore,
+    env: &EnvironmentState,
+    inputs: DynamicReachabilityInputs<'_>,
+) -> Result<Option<IdealCoolingSolution>, HaresError> {
+    let DynamicReachabilityInputs {
+        eval,
+        mode,
+        startup_multiplier,
+        economizer_credit_w,
+        oa_fan_power_w,
+        max_capacity_fraction,
+    } = inputs;
+    if !core.hvac.dynamic_ducts_active() {
+        return Ok(None);
+    }
+    let DynamicDuctBase::Dynamic(model) = core.hvac.resolve_dynamic_duct_base(env)? else {
+        return Ok(None);
+    };
+    let invalid_bounds = !(max_capacity_fraction.is_finite()
+        && max_capacity_fraction >= 0.0
+        && startup_multiplier.is_finite()
+        && startup_multiplier >= 0.0
+        && economizer_credit_w.is_finite()
+        && oa_fan_power_w.is_finite());
+    if eval.count == 0 || invalid_bounds {
+        return Ok(None);
+    }
+    let stage0 = stage_at(eval, 0);
+    let cap_pre_startup = eval.max_capacity_w * max_capacity_fraction;
+    let multi = matches!(
+        mode,
+        IdealCoolingMode::VariableSpeed | IdealCoolingMode::Discrete
+    ) && eval.count > 1;
+    let cycle_ceiling = if multi {
+        startup_multiplier * cap_pre_startup
+    } else {
+        stage0.capacity_w * max_capacity_fraction
+    };
+    let cycle_params = CycleSolveParams {
+        stage: stage0,
+        stage_index: 0,
+        startup: startup_multiplier,
+        capacity_ceiling: cycle_ceiling,
+        economizer_full_w: economizer_credit_w,
+        oa_fan_full_w: oa_fan_power_w,
+    };
+    let mut best = core.solve_cycle_net_cooling_candidate(&model, cycle_params)?;
+    if !multi {
+        return Ok(best.map(|candidate| candidate.solution));
+    }
+    let blend = match mode {
+        IdealCoolingMode::VariableSpeed => BracketBlend::IntensiveShr,
+        IdealCoolingMode::Discrete => BracketBlend::CapacityWeightedShr,
+        IdealCoolingMode::SingleSpeed => unreachable!(),
+    };
+    let forced_unity_plf = mode == IdealCoolingMode::Discrete;
+    for lo in 0..eval.count - 1 {
+        let evaluator = BracketEvaluator {
+            hvac: &core.hvac,
+            model,
+            eval,
+            lo,
+            blend,
+            startup: startup_multiplier,
+            cap_pre_startup,
+            economizer_full_w: economizer_credit_w,
+            oa_fan_full_w: oa_fan_power_w,
+            forced_unity_plf,
+        };
+        if let Some(candidate) = evaluator.net_cooling_candidate()?
+            && best.is_none_or(|current| candidate.binding_w < current.binding_w)
+        {
+            best = Some(candidate);
+        }
+    }
+    Ok(best.map(|candidate| candidate.solution))
 }
 
 /// Solve a dynamic-ducted cooling request against the live duct model.
