@@ -5,7 +5,9 @@
 //! one typed continuity contract: the live thermostat setpoints, resolved
 //! schedule values, and setpoint schedule sources with their mutable positions
 //! transfer verbatim on the axes both donor and replacement serve, while an
-//! axis the donor does not serve keeps the replacement's configured state.
+//! axis the donor does not serve keeps the replacement's configured
+//! static/schedule state and resets its runtime override to `None` (the
+//! replacement's configured state).
 //! Every equipment-local elapsed timer (anti-short-cycle, defrost, startup,
 //! lockout, speed staging) and the thermostat mode reset to the freshly
 //! initialized state. Solver state lives
@@ -227,6 +229,7 @@ fn continuity_telemetry_baseline(key: &str) -> Option<f64> {
             | tk::BACKUP_EIR
             | tk::MIN_COMPRESSOR_FRACTION
             | tk::BIQUADRATIC_CURVE_SOURCE
+            | tk::SUPPLY_AIR_TEMP_C
             | "rated_shr"
             | "rated_latent_w"
     ) || key.starts_with("cooler_shr_stage_")
@@ -803,6 +806,7 @@ mod tests {
             (tk::BACKUP_EIR, 1.0),
             (tk::MIN_COMPRESSOR_FRACTION, 0.2),
             (tk::BIQUADRATIC_CURVE_SOURCE, 1.0),
+            (tk::SUPPLY_AIR_TEMP_C, 48.9),
             ("rated_shr", 0.75),
             ("rated_latent_w", 2_000.0),
             ("cooler_shr_stage_0", 0.8),

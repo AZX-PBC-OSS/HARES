@@ -816,6 +816,8 @@ fn preserved_hvac_keeps_static_provenance_telemetry_across_reuse() {
     let cases: &[(&str, &[&str])] = &[
         ("Gas Boiler", &[tk::BOILER_CP_USED_J_KG_K]),
         ("Electric Boiler", &[tk::BOILER_CP_USED_J_KG_K]),
+        ("Electric Furnace", &[tk::SUPPLY_AIR_TEMP_C]),
+        ("Gas Furnace", &[tk::SUPPLY_AIR_TEMP_C]),
         ("ASHP Heater", heat_pump_keys),
         ("MSHP Heater", heat_pump_keys),
     ];
@@ -1140,4 +1142,107 @@ fn preserved_hvac_reused_candidate_clears_prior_runtime_setpoint_and_deadband() 
         Some(0.0),
         "stale unserved-axis cooling runtime override must be cleared"
     );
+
+    // The shared runtime merge must clear stale overrides and event deadbands
+    // on both axes of a dual-axis candidate and on a cooling-axis candidate.
+    for (class, cooling_probe) in [
+        ("Ideal HVAC", false),
+        ("Ideal HVAC", true),
+        ("Air Conditioner", true),
+    ] {
+        let cfg = hvac_config(class, HvacControllerMetadata::default());
+        let neutral_env = hvac_env(if cooling_probe { 24.0 } else { 20.0 }, cooling_probe);
+        let donor = init_unit(&registry, class, &cfg, &neutral_env);
+        let donor_sp = donor
+            .thermostat_setpoint_state()
+            .unwrap_or_else(|| panic!("{class}: exposes thermostat setpoints"));
+        let donor_heating_c = donor_sp.effective_heating_c().unwrap_or(20.0);
+        let donor_cooling_c = donor_sp.effective_cooling_c().unwrap_or(24.0);
+        let axis_setpoint_c = if cooling_probe {
+            donor_cooling_c
+        } else {
+            donor_heating_c
+        };
+        let state = donor
+            .capture_continuity_state()
+            .unwrap_or_else(|| panic!("{class}: donor captures continuity"));
+
+        let stale_band_c = 3.0;
+        let probe_temp_c = if cooling_probe {
+            axis_setpoint_c + 1.6
+        } else {
+            axis_setpoint_c - 1.6
+        };
+        let probe_env = hvac_env(probe_temp_c, cooling_probe);
+
+        let mut fresh = init_unit(&registry, class, &cfg, &probe_env);
+        fresh
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: fresh preserve applies: {err}"));
+        fresh.update_control(&probe_env);
+        let mut fresh_ports = PortSlots::from_declarations(fresh.ports());
+        fresh
+            .step(&probe_env, Duration::from_secs(60), &mut fresh_ports)
+            .unwrap_or_else(|err| panic!("{class}: fresh probe step: {err}"));
+        let fresh_gain = fresh_ports.thermal[0].sensible_gain_w;
+        if cooling_probe {
+            assert!(
+                fresh_gain < -100.0,
+                "{class}: precondition: fresh candidate must cool at {probe_temp_c} C vs {axis_setpoint_c} C setpoint, got {fresh_gain} W"
+            );
+        } else {
+            assert!(
+                fresh_gain > 100.0,
+                "{class}: precondition: fresh candidate must heat at {probe_temp_c} C vs {axis_setpoint_c} C setpoint, got {fresh_gain} W"
+            );
+        }
+
+        let mut reused = init_unit(&registry, class, &cfg, &probe_env);
+        reused
+            .apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(donor_heating_c + 4.0),
+                cooling_setpoint_c: Some(donor_cooling_c + 4.0),
+                deadband_c: Some(stale_band_c),
+            })
+            .unwrap_or_else(|err| panic!("{class}: prior runtime setpoint override: {err}"));
+        reused.update_control(&probe_env);
+        step_unit(reused.as_mut(), &probe_env, 60);
+
+        reused
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: reused preserve must succeed: {err}"));
+        for key in [
+            tk::RUNTIME_HEATING_SETPOINT_C,
+            tk::RUNTIME_COOLING_SETPOINT_C,
+        ] {
+            assert_eq!(
+                reused.telemetry().get(key),
+                Some(0.0),
+                "{class}: stale runtime override telemetry {key} must clear on preserve"
+            );
+        }
+        assert_eq!(
+            reused.thermostat_setpoint_state(),
+            fresh.thermostat_setpoint_state(),
+            "{class}: reused candidate thermostat state must match fresh candidate after preserve"
+        );
+
+        reused.update_control(&probe_env);
+        let mut reused_ports = PortSlots::from_declarations(reused.ports());
+        reused
+            .step(&probe_env, Duration::from_secs(60), &mut reused_ports)
+            .unwrap_or_else(|err| panic!("{class}: reused probe step: {err}"));
+        let reused_gain = reused_ports.thermal[0].sensible_gain_w;
+        if cooling_probe {
+            assert!(
+                reused_gain < -100.0,
+                "{class}: reused candidate must cool instead of suppressing under a stale {stale_band_c} C deadband; got {reused_gain} W"
+            );
+        } else {
+            assert!(
+                reused_gain > 100.0,
+                "{class}: reused candidate must heat instead of suppressing under a stale {stale_band_c} C deadband; got {reused_gain} W"
+            );
+        }
+    }
 }

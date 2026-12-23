@@ -1275,6 +1275,46 @@ mod tests {
             "reused candidate must match fresh baseline power without stale LoadFraction/UsageMultiplier/PowerSetpoint"
         );
 
+        // A reused candidate carrying a prior EventDelay must not delay the
+        // first event start from an idle donor state.
+        let ready_cfg = event_config("Range", 3_600.0, 900.0, 1.0);
+        let ready_donor = init_event(&ready_cfg, &env);
+        let ready_state = ready_donor
+            .capture_continuity_state()
+            .expect("idle ready donor captures continuity");
+        let mut fresh_ready = init_event(&ready_cfg, &env);
+        fresh_ready
+            .apply_continuity_state(&ready_state)
+            .expect("fresh ready preserve applies");
+        step_event(&mut fresh_ready, &env);
+        let fresh_ready_power = fresh_ready
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .expect("fresh ready active power");
+        assert!(
+            fresh_ready_power > 0.5,
+            "precondition: the idle donor state starts an event on the next step, got {fresh_ready_power} kW"
+        );
+
+        let mut delayed_reused = init_event(&ready_cfg, &env);
+        delayed_reused
+            .apply_control(&hares_types::ControlSignal::EventDelay { delay_s: 600.0 })
+            .expect("event delay");
+        delayed_reused
+            .apply_continuity_state(&ready_state)
+            .expect("delayed reused preserve applies");
+        step_event(&mut delayed_reused, &env);
+        assert_eq!(
+            delayed_reused.telemetry().get(tk::STATE),
+            Some(1.0),
+            "reused candidate must start the next event instead of honoring a stale EventDelay"
+        );
+        assert_eq!(
+            delayed_reused.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(fresh_ready_power),
+            "reused candidate must match fresh baseline power on next-step event start"
+        );
+
         // Idle donor onto previously active candidate: immediate telemetry and
         // core_output must clear stale live draw.
         let idle_cfg = event_config("Range", 3_600.0, 900.0, 0.0);

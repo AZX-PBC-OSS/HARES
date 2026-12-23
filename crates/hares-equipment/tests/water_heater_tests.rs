@@ -23,9 +23,9 @@ use hares_physics::constants::CP_LIQUID_WATER_J_KG_K;
 use hares_physics::water_density_kg_m3;
 use hares_types::{
     BoundaryPolicy, ControlCapabilities, ControlSignal, DayFilter, DistributionKind, DomainUpdate,
-    EnvironmentState, FuelType, GridState, OperatingMode, PortSlots, SCHEDULE_DOMAIN_ID,
-    ScheduleSourceConfig, TimeWindow, UsageGroup, WeatherState, ZoneId, ZoneState,
-    telemetry_keys as tk,
+    DutyCycleComponent, EnvironmentState, FuelType, GridState, OperatingMode, PortSlots,
+    SCHEDULE_DOMAIN_ID, ScheduleSourceConfig, TimeWindow, UsageGroup, WeatherState, ZoneId,
+    ZoneState, telemetry_keys as tk,
 };
 
 // ── Shared test helpers ──────────────────────────────────────────────────────
@@ -3047,6 +3047,25 @@ fn reused_water_heater_candidate_resets_prior_controls_and_output_on_preserve() 
             reused.apply_control(&signal).unwrap_or_else(|err| {
                 panic!("{}: prior control {signal:?} failed: {err}", kind.label())
             });
+        }
+        if kind == WhKind::HeatPump {
+            for component in [
+                DutyCycleComponent::Compressor,
+                DutyCycleComponent::BackupElement,
+            ] {
+                reused
+                    .apply_control(&ControlSignal::DutyCycle {
+                        on_fraction: 0.2,
+                        period_s: Some(600.0),
+                        component: Some(component),
+                    })
+                    .unwrap_or_else(|err| {
+                        panic!(
+                            "{}: prior component duty cycle {component:?} failed: {err}",
+                            kind.label()
+                        )
+                    });
+            }
         }
 
         reused

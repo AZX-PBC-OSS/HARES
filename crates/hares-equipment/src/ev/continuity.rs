@@ -6,8 +6,9 @@
 //! when the replacement would drop the grid-code layer holding a latched DER
 //! 1547 trip. The replacement's own EVSE hardware fields always come from its
 //! config, and a donor DER run state is reconciled onto the replacement's
-//! configured profile and rating. When the EVSE or pack hardware changes, the
-//! donor's transient flow and V2L dispatch state reset to checkpoint-idle.
+//! configured profile and rating. When the EVSE or pack hardware, configured
+//! power-factor authority, or DER layer/profile differs, the donor's transient
+//! flow and V2L dispatch state reset to checkpoint-idle.
 
 use hares_types::{BatteryChemistry, ChargingLevel, HaresError, OperatingMode};
 
@@ -87,8 +88,9 @@ fn output_hardware_config_matches(donor: &EvConfig, replacement: &EvConfig) -> b
 ///
 /// The checkpoint's live vehicle state transfers when the pack capacity is
 /// unchanged, with transient flow and V2L dispatch state reset to
-/// checkpoint-idle when the EVSE or pack hardware differs. A changed pack
-/// capacity conserves stored energy and anchors fresh degradation. The
+/// checkpoint-idle when the EVSE or pack hardware, configured power-factor
+/// authority, or DER layer/profile differs. A changed pack capacity conserves
+/// stored energy and anchors fresh degradation. The
 /// replacement's own EVSE hardware fields (charging level, ratings, V2G/V2L
 /// configuration, and charger apparent rating) always come from the
 /// replacement config, its DER run state is reconciled onto the replacement's
@@ -213,8 +215,9 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
         };
     if !output_hardware_unchanged {
         // The donor's transient output belongs to different EVSE or pack
-        // hardware, so keep only the checkpoint-idle flow and let the first
-        // replacement step derive its own under the replacement's config.
+        // hardware, power-factor authority, or DER configuration, so keep only
+        // the checkpoint-idle flow and let the first replacement step derive
+        // its own under the replacement's config.
         // `reactive_online` and the reconciled `q_source` stay coherent so
         // apply_checkpoint's reactive-source validation holds.
         checkpoint.active_power_w = 0.0;

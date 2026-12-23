@@ -341,8 +341,16 @@ impl Equipment for HpCooler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed_hp_cfg =
+        let mut typed_hp_cfg =
             require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "Heat Pump Cooler")?;
+        // The constructor class is authoritative for mini-split semantics: a
+        // class-constructed MSHP cooler may carry a typed config whose
+        // `is_mini_split` is still at its serde default of false. Normalize it
+        // before validation and mapping so validation, speed derivation, stage
+        // tables and SHRs, and the generated fallback share one predicate.
+        if self.is_mshp {
+            typed_hp_cfg.common.is_mini_split = true;
+        }
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
         // An air-source or mini-split heat pump has no circulation pump: a
@@ -2510,6 +2518,94 @@ mod tests {
         eq.step(&env, Duration::from_secs(60), &mut ports)
             .expect("the four-stage fallback cooler steps");
         assert!(ports.thermal[0].sensible_gain_w < 0.0);
+    }
+
+    /// The MSHP class flag is authoritative over a typed config's
+    /// serde-default `is_mini_split = false`: explicit stage tables, stage SHRs,
+    /// and the generated four-stage fallback all derive from the class.
+    #[test]
+    fn mshp_cooler_class_flag_drives_stage_derivation_and_stage_shrs() {
+        let env = cooling_env(28.0, 35.0);
+        let mut zone_map = hares_types::ZoneMap::new();
+        zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+
+        let mut explicit_typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        explicit_typed.common.is_mini_split = false;
+        explicit_typed.common.stage_cooling_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        explicit_typed.common.stage_cooling_eirs = Some(vec![0.35, 0.33]);
+        explicit_typed.stage_shrs = Some(vec![0.78, 0.72]);
+        let mut explicit_cfg = EquipmentConfig::from_typed(
+            "mshp_class_two_stage".to_string(),
+            "MSHP Cooler".to_string(),
+            explicit_typed,
+        )
+        .unwrap();
+        explicit_cfg.zone_map = Some(zone_map.clone());
+
+        // Exercise the registry-resolved MSHP Cooler constructor as well as the
+        // direct wrapper below.
+        let registry = EquipmentRegistry::new();
+        let mut registered = registry
+            .create("MSHP Cooler", explicit_cfg.clone())
+            .expect("registry creates MSHP Cooler");
+        registered
+            .init(&explicit_cfg, &env)
+            .expect("class-constructed MSHP Cooler accepts explicit stages with flag false");
+
+        let mut explicit = HpCooler::mshp_cooler(explicit_cfg.clone());
+        explicit
+            .init(&explicit_cfg, &env)
+            .expect("explicit two-stage class MSHP cooler initializes");
+        assert_eq!(
+            explicit.inner.core.hvac.config.cooling_capacities_w.len(),
+            2
+        );
+        assert_eq!(
+            explicit.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal
+        );
+        assert_eq!(explicit.inner.core.stage_shrs, vec![0.78, 0.72]);
+
+        let mut fallback_typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        fallback_typed.common.is_mini_split = false;
+        fallback_typed.common.stage_cooling_capacities_w = None;
+        fallback_typed.common.stage_cooling_eirs = None;
+        fallback_typed.stage_shrs = Some(vec![0.90, 0.85, 0.80, 0.75]);
+        let mut fallback_cfg = EquipmentConfig::from_typed(
+            "mshp_class_four_stage".to_string(),
+            "MSHP Cooler".to_string(),
+            fallback_typed,
+        )
+        .unwrap();
+        fallback_cfg.zone_map = Some(zone_map);
+
+        let mut fallback = HpCooler::mshp_cooler(fallback_cfg.clone());
+        fallback
+            .init(&fallback_cfg, &env)
+            .expect("class-constructed no-table MSHP Cooler builds the four-stage fallback");
+        assert_eq!(
+            fallback.inner.core.hvac.config.cooling_capacities_w,
+            vec![
+                8_000.0 * 0.48889,
+                8_000.0 * 0.66667,
+                8_000.0 * 0.84444,
+                8_000.0 * 1.2,
+            ],
+            "the fallback ladder must stay the four-stage mini-split ladder"
+        );
+        assert_eq!(
+            fallback.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal
+        );
+        assert_eq!(
+            fallback.inner.core.stage_shrs,
+            vec![0.90, 0.85, 0.80, 0.75],
+            "stage SHRs must match the generated four-stage fallback"
+        );
     }
 
     /// A single-stage mini-split cooler stays single-speed without expanding

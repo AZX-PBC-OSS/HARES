@@ -191,6 +191,8 @@ fn validate_replacement_soc(
 struct HardwareReconciliation {
     inverter_unchanged: bool,
     power_factor_unchanged: bool,
+    /// Both DER layers are present and the inverter rating is unchanged; the
+    /// caller separately gates DER profile equality with `der_layer_unchanged`.
     der_carried_with_same_inverter: bool,
 }
 
@@ -204,9 +206,11 @@ struct HardwareReconciliation {
 /// configured profile and rating when the donor had one (or installs its
 /// controller when the donor had none), and a latched donor trip can never be
 /// dropped. Returns whether the inverter rating and effective power-factor
-/// authority are unchanged and whether the donor's DER layer is also unchanged.
-/// The caller combines those with the typed hardware/topology configuration
-/// before restoring transient output or normalized DER telemetry.
+/// authority are unchanged, plus `der_carried_with_same_inverter`, which is
+/// true when both DER layers are present and the inverter rating is unchanged.
+/// The caller still gates DER profile equality with `der_layer_unchanged`
+/// before combining these with the typed hardware/topology configuration to
+/// restore transient output or normalized DER telemetry.
 fn reconcile_replacement_hardware(
     battery: &Battery,
     donor_der_rating: Option<crate::der1547::DerRating>,
@@ -1609,6 +1613,47 @@ mod tests {
         assert!(
             released_q.abs() < 1e-6,
             "releasing reactive mode must restore replacement configured unity PF; got {released_q} kvar"
+        );
+
+        // The changed-capacity branch owns its own reconciliation call site and
+        // must preserve a live PowerFactorSetpoint override the same way.
+        let mut changed_live = battery(continuity_config(15.0, None, None, Some(1.0)), &env);
+        changed_live
+            .apply_continuity_state(&live_state)
+            .expect("changed-capacity preserve keeps live PowerFactorSetpoint override");
+        assert_eq!(
+            changed_live.telemetry().get(tk::Q_SOURCE),
+            Some(2.0),
+            "a live PF override keeps its reactive source across changed capacity"
+        );
+        changed_live
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("changed-capacity live-override discharge");
+        step_battery(&mut changed_live, &env, 1.0, 60);
+        let changed_live_q = changed_live
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("changed-capacity live override Q");
+        assert!(
+            changed_live_q.abs() > 0.5,
+            "transferred live PowerFactorSetpoint(0.85) must stay active across changed capacity; got {changed_live_q} kvar"
+        );
+        changed_live
+            .apply_control(&ControlSignal::ReactiveModeRelease)
+            .expect("changed-capacity release reactive mode");
+        step_battery(&mut changed_live, &env, 1.0, 60);
+        let changed_released_q = changed_live
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("changed-capacity released Q");
+        assert!(
+            changed_released_q.abs() < 1e-6,
+            "releasing reactive mode after changed capacity must restore configured unity PF; got {changed_released_q} kvar"
         );
 
         // Defaulted and explicit unity configuration have identical effective
