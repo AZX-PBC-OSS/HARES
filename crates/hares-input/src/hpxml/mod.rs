@@ -59,6 +59,10 @@ pub use foundation_wall_thermal::{
 };
 pub use partition_wall_mass::PartitionWallFinish;
 pub(crate) use resolve_loads::MICROWAVE_DEFAULT_ANNUAL_KWH;
+pub use resolve_loads::{
+    default_clothes_dryer_annual_energy, default_clothes_dryer_gain_fractions,
+    default_cooking_range_annual_energy, default_gain_fractions, default_radiant_share,
+};
 pub use resolve_water_heater::{extract_bedroom_count, rebuild_wh_typed_config};
 pub use slab_thermal::SlabThermalSpec;
 pub use validation::{ValidationReport, ValidationWarning};

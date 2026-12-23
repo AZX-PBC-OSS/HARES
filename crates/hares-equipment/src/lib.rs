@@ -619,6 +619,22 @@ fn validate_equipment_signal<E: Equipment + ?Sized>(
     PreparedControlSignal::new(signal).validate(equipment)
 }
 
+/// Equipment-owned forced-air metadata used to resolve shared blower design
+/// airflow across a live roster without a retained equipment spec.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SharedAirflowInfo {
+    /// The unit's own maximum primary-stage airflow [m^3/s], before any
+    /// shared-pair override.
+    pub own_max_airflow_m3_s: Option<f64>,
+    /// The explicit `design_airflow_m3_s` the unit was configured with,
+    /// when present.
+    pub configured_design_airflow_m3_s: Option<f64>,
+    /// HPXML source-system identity, the heat-pump pair-key fallback.
+    pub source_system_id: Option<String>,
+    /// HPXML distribution-system identity pairing a furnace and central AC.
+    pub distribution_system_idref: Option<String>,
+}
+
 /// Common interface implemented by all equipment models.
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
@@ -1050,6 +1066,30 @@ pub trait Equipment: Send + Sync {
     /// the companion-interlock heater classifier, else `None`. Standalone
     /// air conditioners and cooling-only heat-pump coolers return `None`.
     fn crankcase_threshold_c(&self) -> Option<f64> {
+        None
+    }
+
+    /// The shared indoor-blower design airflow [m^3/s] this unit currently
+    /// uses, or `None` when the equipment has no shared forced-air blower.
+    /// A live roster change reads it to detect when re-pairing changes the
+    /// blower's cubic fan-power reference.
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        None
+    }
+
+    /// Updates the shared indoor-blower design airflow [m^3/s] in place after
+    /// a live roster change re-paired this unit, preserving its dynamic
+    /// simulation state. The airflow has already been validated as finite,
+    /// positive, and at or above the unit's own maximum primary-stage airflow;
+    /// implementations update only the blower reference (and any cached
+    /// derived fan power), never resetting runtime state. The default is a
+    /// no-op for equipment with no shared forced-air blower.
+    fn set_shared_design_airflow_m3_s(&mut self, _airflow_m3_s: f64) {}
+
+    /// The unit's own forced-air blower metadata, when it participates in
+    /// shared design-airflow resolution. The default is `None` for equipment
+    /// without a shared forced-air blower.
+    fn shared_airflow_info(&self) -> Option<SharedAirflowInfo> {
         None
     }
 
@@ -1768,6 +1808,105 @@ pub trait Equipment: Send + Sync {
     /// reports no pending error.
     fn take_pending_error(&mut self) -> Option<HaresError> {
         None
+    }
+
+    /// Schedule column indices whose derived data the live roster must
+    /// preserve. Scheduled-load, event-load, and water-heater types expose
+    /// their sources here so surviving trait-object equipment protects the
+    /// same shared columns as a retained spec.
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Hot-water draw metadata for a wet appliance, when this equipment is
+    /// one. The default is `None` for non-wet equipment; wet appliances return
+    /// their config-derived values, including an explicit zero draw.
+    fn wet_appliance_schedule_info(&self) -> Option<hares_types::WetApplianceScheduleInfo> {
+        None
+    }
+
+    /// Hot-water schedule metadata for a water heater, when this equipment is
+    /// one. The default is `None` for non-water-heating equipment.
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+        None
+    }
+
+    /// Rewrites the schedule-column indices held by this equipment after a
+    /// retained box rejoins with its detached derived schedule data restored
+    /// into different slots. Returns `true` when every requested old index was
+    /// found and updated; `false` (the default) means the equipment cannot
+    /// carry schedule column references, so the caller rejects the
+    /// restoration rather than leaving stale indices behind.
+    fn remap_schedule_columns(
+        &mut self,
+        _remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Access the wrapper that carries detached schedule ownership when this
+    /// equipment box was returned by the live roster API. Ordinary equipment
+    /// returns `None`.
+    fn as_detached_equipment(&self) -> Option<&DetachedEquipment> {
+        None
+    }
+
+    /// Mutable counterpart of [`Self::as_detached_equipment`].
+    fn as_detached_equipment_mut(&mut self) -> Option<&mut DetachedEquipment> {
+        None
+    }
+}
+
+/// A transparent equipment box wrapper that carries caller-retained live
+/// schedule ownership while the equipment is removed from, or evicted by, a
+/// dwelling. All simulation/control behavior delegates to the wrapped box; the
+/// opaque attachment is consumed when the equipment rejoins through the
+/// dwelling's roster API or released when the wrapper drops.
+pub struct DetachedEquipment {
+    inner: Box<dyn Equipment>,
+    attachment: Option<Box<dyn std::any::Any + Send + Sync>>,
+}
+
+impl DetachedEquipment {
+    /// Wrap `inner` with an opaque attachment consumed on re-registration.
+    #[must_use]
+    pub fn new(
+        inner: Box<dyn Equipment>,
+        attachment: Box<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        Self {
+            inner,
+            attachment: Some(attachment),
+        }
+    }
+
+    /// Borrow the attachment without consuming it.
+    #[must_use]
+    pub fn attachment(&self) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        self.attachment.as_deref()
+    }
+
+    /// Take the attachment, leaving the wrapper transparent.
+    pub fn take_attachment(&mut self) -> Option<Box<dyn std::any::Any + Send + Sync>> {
+        self.attachment.take()
+    }
+
+    /// Replace the attachment (used when a previously returned wrapper is
+    /// removed again, so wrappers never nest).
+    pub fn set_attachment(&mut self, attachment: Box<dyn std::any::Any + Send + Sync>) {
+        self.attachment = Some(attachment);
+    }
+}
+
+impl Equipment for DetachedEquipment {
+    delegate_equipment_body!(inner);
+
+    fn as_detached_equipment(&self) -> Option<&DetachedEquipment> {
+        Some(self)
+    }
+
+    fn as_detached_equipment_mut(&mut self) -> Option<&mut DetachedEquipment> {
+        Some(self)
     }
 }
 

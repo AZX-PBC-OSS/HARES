@@ -8,11 +8,16 @@ from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 from hares import (
     ASHPCooler,
     ASHPHeater,
+    ClothesDryer,
+    ControlSignal,
+    CookingRange,
     DwellingBlueprint,
     ElectricResistanceWH,
     EndUse,
+    FuelType,
     GasWaterHeater,
     HeatPumpWH,
+    OperatingMode,
     SimulationConfig,
 )
 
@@ -26,7 +31,7 @@ def _make_blueprint(**kw: Any):
     field) ride on the one config the constructor builds; the dwelling-level
     keywords pass through."""
     sim: dict[str, Any] = {
-        "start_time": "2019-01-01T00:00:00",
+        "start_time": kw.pop("start_time", "2019-01-01T00:00:00"),
         "duration": kw.pop("duration_s", DURATION_S),
         "time_res": kw.pop("time_res_s", TIME_RES_S),
     }
@@ -347,6 +352,254 @@ def test_gas_furnace_results_show_lower_electric_than_ashp():
     # Heat pump should use more electricity than gas furnace
     assert hp_total > gas_total, \
         f"ASHP electric total {hp_total:.3f} not greater than gas furnace {gas_total:.3f}"
+
+
+def _replace_appliances(bp, appliance):
+    for name in list(bp.equipment_names()):
+        if name.startswith("Cooking Range") or name.startswith("Clothes Dryer"):
+            bp.remove_equipment(name)
+    bp.add_equipment(appliance)
+    return bp
+
+
+@pytest.mark.parametrize(
+    ("appliance", "fuel_type", "is_gas"),
+    [
+        (
+            CookingRange(
+                "Cooking Range",
+                fuel_type=FuelType.Electric,
+                annual_electric_j=500.0 * 3.6e6,
+            ),
+            FuelType.Electric,
+            False,
+        ),
+        (
+            CookingRange(
+                "Cooking Range",
+                fuel_type=FuelType.Electric,
+                is_induction=True,
+                annual_electric_j=400.0 * 3.6e6,
+            ),
+            FuelType.Electric,
+            False,
+        ),
+        (
+            CookingRange(
+                "Cooking Range",
+                fuel_type=FuelType.Gas,
+                annual_electric_j=30.0 * 3.6e6,
+                annual_gas_j=30.0 * 105_505_600.0,
+            ),
+            FuelType.Gas,
+            True,
+        ),
+    ],
+    ids=["electric", "induction", "gas"],
+)
+def test_cooking_range_variants_validate_build_and_step(
+    appliance, fuel_type: FuelType, is_gas: bool
+) -> None:
+    bp = _replace_appliances(
+        _make_blueprint(duration_s=6 * 3600, time_res_s=600), appliance
+    )
+    bp.validate()
+    dw = bp.build()
+    dw.initialize()
+    descriptor = next(
+        d for d in dw.equipment_descriptors() if d.name == "Cooking Range"
+    )
+    assert descriptor.fuel_type == fuel_type
+    gas_draws = []
+    for _ in dw.timesteps():
+        result = dw.step()
+        assert abs(result["net_electric_power_w"]) < 1e9
+        unit = next(eq for eq in dw.equipment() if eq.name == "Cooking Range")
+        gas_draws.append(unit.telemetry()["fuel_input_w"])
+    assert (max(gas_draws) > 0.0) is is_gas
+
+
+@pytest.mark.parametrize(
+    ("appliance", "fuel_type", "is_gas"),
+    [
+        (
+            ClothesDryer(
+                "Clothes Dryer",
+                fuel_type=FuelType.Electric,
+                annual_electric_j=600.0 * 3.6e6,
+            ),
+            FuelType.Electric,
+            False,
+        ),
+        (
+            ClothesDryer(
+                "Clothes Dryer",
+                fuel_type=FuelType.Electric,
+                vented=False,
+                combined_energy_factor=5.2,
+                annual_electric_j=200.0 * 3.6e6,
+            ),
+            FuelType.Electric,
+            False,
+        ),
+        (
+            ClothesDryer(
+                "Clothes Dryer",
+                fuel_type=FuelType.Gas,
+                annual_electric_j=40.0 * 3.6e6,
+                annual_gas_j=30.0 * 105_505_600.0,
+            ),
+            FuelType.Gas,
+            True,
+        ),
+    ],
+    ids=["electric", "heat-pump", "gas"],
+)
+def test_clothes_dryer_variants_validate_build_and_step(
+    appliance, fuel_type: FuelType, is_gas: bool
+) -> None:
+    bp = _replace_appliances(
+        _make_blueprint(
+            duration_s=2 * 3600,
+            time_res_s=600,
+            start_time="2019-01-09T10:00:00",
+        ),
+        appliance,
+    )
+    bp.validate()
+    dw = bp.build()
+    dw.initialize()
+    descriptor = next(
+        d for d in dw.equipment_descriptors() if d.name == "Clothes Dryer"
+    )
+    assert descriptor.fuel_type == fuel_type
+    gas_draws = []
+    for _ in dw.timesteps():
+        result = dw.step()
+        assert abs(result["net_electric_power_w"]) < 1e9
+        unit = next(eq for eq in dw.equipment() if eq.name == "Clothes Dryer")
+        gas_draws.append(unit.telemetry()["fuel_input_w"])
+    assert (max(gas_draws) > 0.0) is is_gas
+
+
+@pytest.mark.parametrize(
+    ("name", "appliance", "start_time", "duration_s"),
+    [
+        (
+            "Cooking Range",
+            CookingRange("Cooking Range"),
+            "2019-01-01T00:00:00",
+            6 * 3600,
+        ),
+        (
+            "Clothes Dryer",
+            ClothesDryer("Clothes Dryer", combined_energy_factor=3.73),
+            "2019-01-09T10:00:00",
+            2 * 3600,
+        ),
+    ],
+    ids=["range", "dryer"],
+)
+def test_default_appliance_wrappers_match_the_hpxml_resolved_load(
+    name: str, appliance, start_time: str, duration_s: int
+) -> None:
+    def collect(replacement) -> list[tuple[float, float, float, float]]:
+        bp = _make_blueprint(
+            duration_s=duration_s, time_res_s=600, start_time=start_time
+        )
+        if replacement is not None:
+            bp.remove_equipment(name)
+            bp.add_equipment(replacement)
+        dwelling = bp.build()
+        dwelling.initialize()
+        samples = []
+        for _ in dwelling.timesteps():
+            dwelling.step()
+            unit = next(eq for eq in dwelling.equipment() if eq.name == name)
+            telemetry = unit.telemetry()
+            samples.append(
+                (
+                    telemetry["active_power_kw"],
+                    telemetry["sensible_gain_w"],
+                    telemetry["latent_gain_w"],
+                    telemetry["fuel_input_w"],
+                )
+            )
+        return samples
+
+    baseline = collect(None)
+    wrapped = collect(appliance)
+
+    assert any(sample[0] > 0.0 for sample in baseline)
+    assert len(wrapped) == len(baseline)
+    for actual, expected in zip(wrapped, baseline, strict=True):
+        assert actual == pytest.approx(expected)
+
+
+@pytest.mark.parametrize(
+    ("appliance", "start_time", "duration_s"),
+    [
+        (
+            CookingRange(
+                "Cooking Range", active_power_w=617.0, usage_multiplier=2.0
+            ),
+            "2019-01-01T00:00:00",
+            6 * 3600,
+        ),
+        (
+            ClothesDryer(
+                "Clothes Dryer", active_power_w=617.0, usage_multiplier=2.0
+            ),
+            "2019-01-09T10:00:00",
+            2 * 3600,
+        ),
+    ],
+    ids=["range", "dryer"],
+)
+def test_appliance_active_power_override_drives_forced_active_draw(
+    appliance, start_time: str, duration_s: int
+) -> None:
+    bp = _replace_appliances(
+        _make_blueprint(
+            duration_s=duration_s, time_res_s=600, start_time=start_time
+        ),
+        appliance,
+    )
+    dwelling = bp.build()
+    dwelling.initialize()
+    dwelling.apply_control(
+        appliance.name, ControlSignal.mode_override(OperatingMode.Standby)
+    )
+
+    for _ in dwelling.timesteps():
+        dwelling.step()
+        unit = next(eq for eq in dwelling.equipment() if eq.name == appliance.name)
+        assert unit.telemetry()["active_power_kw"] == pytest.approx(1234.0)
+
+
+def test_cooking_range_sensible_only_override_has_no_default_latent_gain() -> None:
+    appliance = CookingRange(
+        "Cooking Range",
+        annual_electric_j=500.0 * 3.6e6,
+        sensible_gain_fraction=0.5,
+    )
+    bp = _replace_appliances(
+        _make_blueprint(duration_s=6 * 3600, time_res_s=600), appliance
+    )
+    dwelling = bp.build()
+    dwelling.initialize()
+
+    for _ in dwelling.timesteps():
+        dwelling.step()
+        unit = next(eq for eq in dwelling.equipment() if eq.name == "Cooking Range")
+        telemetry = unit.telemetry()
+        if telemetry["active_power_kw"] > 0.0:
+            assert telemetry["sensible_gain_w"] == pytest.approx(
+                0.5 * telemetry["active_power_kw"]
+            )
+            assert telemetry["latent_gain_w"] == 0.0
+            return
+    pytest.fail("the cooking range never became active")
 
 
 def test_gas_wh_vs_electric_wh_energy_comparison():

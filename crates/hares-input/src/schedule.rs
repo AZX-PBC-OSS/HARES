@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDateTime, TimeZone, Timelike};
 use thiserror::Error;
@@ -452,6 +453,145 @@ pub fn schedule_format_family(column_index: &HashMap<String, usize>) -> Schedule
     }
 }
 
+/// A shared release flag for a detached derived column's slot reservation.
+///
+/// The schedule keeps a clone of the lease while the slot is reserved for a
+/// retained equipment box; the box holds a [`ScheduleColumnLeaseGuard`] whose
+/// drop marks the reservation released so a later allocation may reclaim it.
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleColumnLease {
+    released: Arc<AtomicBool>,
+}
+
+impl ScheduleColumnLease {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// A guard whose drop marks this lease released.
+    #[must_use]
+    pub fn guard(&self) -> ScheduleColumnLeaseGuard {
+        ScheduleColumnLeaseGuard {
+            released: Arc::clone(&self.released),
+        }
+    }
+
+    fn is_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+
+    fn shares_release_flag(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.released, &other.released)
+    }
+}
+
+/// Releases a detached schedule-column reservation when the equipment box
+/// carrying the detached columns is dropped without rejoining.
+#[derive(Debug)]
+pub struct ScheduleColumnLeaseGuard {
+    released: Arc<AtomicBool>,
+}
+
+impl Drop for ScheduleColumnLeaseGuard {
+    fn drop(&mut self) {
+        self.released.store(true, Ordering::Release);
+    }
+}
+
+/// A derived column detached from a live schedule alongside retained
+/// equipment: its original index, name, values, and aggregation. Restoring it
+/// either reclaims the original slot or allocates a replacement slot and
+/// reports the remap so the equipment can update its `ColumnRef` indices.
+#[derive(Debug, Clone)]
+pub struct DetachedScheduleColumn {
+    col_idx: usize,
+    name: String,
+    column: ScheduleColumn,
+    aggregation: ColumnAggregation,
+    /// The reservation this exact detached value owns, if it was removed
+    /// from the schedule rather than copied while a sibling kept it live.
+    reservation: Option<ScheduleColumnLease>,
+}
+
+impl DetachedScheduleColumn {
+    /// The schedule column index the detached equipment was configured with.
+    #[must_use]
+    pub fn col_idx(&self) -> usize {
+        self.col_idx
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ScheduleColumnReservation {
+    index: usize,
+    lease: ScheduleColumnLease,
+}
+
+/// Per-slot lifecycle state for [`ScheduleTimeSeries`] columns.
+///
+/// Base columns (parsed CSV, generated, copied) are fixed for the schedule's
+/// lifetime. Derived columns allocated through
+/// [`ScheduleTimeSeries::append_derived_column_lazy`] are reclaimable: retiring
+/// one clears its slot and pushes the index onto a free list, and the next
+/// derived allocation reuses a free slot before growing the column vectors.
+/// Retired trailing slots are dropped; interior slots stay parked until a
+/// later derived allocation reuses them. No live column index is ever shifted,
+/// so `ColumnRef` indices held by surviving equipment remain valid.
+///
+/// A derived column removed together with equipment that may return through
+/// the trait-object roster API is detached with a slot reservation tied to a
+/// [`ScheduleColumnLease`]. The reservation keeps that index available for the
+/// returning equipment until its box is dropped or rejoins; detached trailing
+/// slots may still be trimmed because the reservation preserves the index.
+#[derive(Debug, Clone, Default)]
+pub struct ScheduleColumnLifecycle {
+    slots: Vec<ScheduleColumnSlot>,
+    free: Vec<usize>,
+    reservations: Vec<ScheduleColumnReservation>,
+}
+
+impl PartialEq for ScheduleColumnLifecycle {
+    fn eq(&self, other: &Self) -> bool {
+        self.slots == other.slots
+            && self.free == other.free
+            && self.reservations.len() == other.reservations.len()
+            && self
+                .reservations
+                .iter()
+                .zip(&other.reservations)
+                .all(|(left, right)| {
+                    left.index == right.index
+                        && left.lease.is_released() == right.lease.is_released()
+                })
+    }
+}
+
+impl Eq for ScheduleColumnLifecycle {}
+
+impl ScheduleColumnLifecycle {
+    fn has_unreleased_reservation(&self, index: usize) -> bool {
+        self.reservations
+            .iter()
+            .any(|reservation| reservation.index == index && !reservation.lease.is_released())
+    }
+
+    /// Drop reservations whose retaining box was dropped, keeping their
+    /// interior slots reclaimable. Reservations whose trailing slot was
+    /// trimmed need no cleanup beyond removal.
+    fn prune_released(&mut self) {
+        self.reservations
+            .retain(|reservation| !reservation.lease.is_released());
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScheduleColumnSlot {
+    Base,
+    Derived,
+    Retired,
+}
+
 /// Column-major schedule time series.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScheduleTimeSeries {
@@ -466,9 +606,249 @@ pub struct ScheduleTimeSeries {
     /// Where the timestamps came from, which decides how a simulation time
     /// addresses a row.
     pub timestamp_origin: ScheduleTimestampOrigin,
+    /// Stable-slot ownership for derived columns: which slots are fixed base
+    /// columns, active derived columns, or retired slots waiting for reuse.
+    pub column_lifecycle: ScheduleColumnLifecycle,
 }
 
 impl ScheduleTimeSeries {
+    /// Keep the lifecycle parallel to the column vectors even when a caller
+    /// constructs a `ScheduleTimeSeries` with `Default::default()` lifecycle
+    /// metadata (every pre-existing column is then treated as a base column).
+    fn sync_column_lifecycle(&mut self) {
+        self.column_lifecycle.prune_released();
+        let columns_len = self.columns.len();
+        if self.column_lifecycle.slots.len() < columns_len {
+            self.column_lifecycle
+                .slots
+                .resize(columns_len, ScheduleColumnSlot::Base);
+        } else if self.column_lifecycle.slots.len() > columns_len {
+            self.column_lifecycle.slots.truncate(columns_len);
+        }
+        self.trim_trailing_retired_slots();
+        self.column_lifecycle.free.clear();
+        for (idx, slot) in self.column_lifecycle.slots.iter().enumerate() {
+            if *slot == ScheduleColumnSlot::Retired
+                && !self.column_lifecycle.has_unreleased_reservation(idx)
+            {
+                self.column_lifecycle.free.push(idx);
+            }
+        }
+    }
+
+    fn trim_trailing_retired_slots(&mut self) {
+        while matches!(
+            self.column_lifecycle.slots.last(),
+            Some(ScheduleColumnSlot::Retired)
+        ) {
+            self.column_lifecycle.slots.pop();
+            self.columns.pop();
+            self.column_names.pop();
+            self.column_aggregations.pop();
+        }
+    }
+
+    /// Push a blank retired slot at the end while a detached equipment box
+    /// still reserves that trailing index. The reservation keeps the slot out
+    /// of the free list until the box returns or is dropped.
+    fn materialize_reserved_slots_ahead(&mut self) {
+        while self
+            .column_lifecycle
+            .has_unreleased_reservation(self.columns.len())
+        {
+            self.columns
+                .push(ScheduleColumn::constant(0.0, self.timestamps.len()));
+            self.column_names.push(String::new());
+            self.column_aggregations.push(ColumnAggregation::Mean);
+            self.column_lifecycle
+                .slots
+                .push(ScheduleColumnSlot::Retired);
+        }
+    }
+
+    /// Whether `col_idx` is an active derived column managed by the schedule's
+    /// stable-slot lifecycle (as opposed to a base column or a retired slot).
+    #[must_use]
+    pub fn is_managed_derived_column(&self, col_idx: usize) -> bool {
+        self.column_lifecycle.slots.get(col_idx) == Some(&ScheduleColumnSlot::Derived)
+    }
+
+    /// Retire a derived column and make its slot available to the next
+    /// derived allocation without renumbering any surviving column.
+    ///
+    /// Returns `false` for a base column, an out-of-range index, or a column
+    /// already retired. A retired slot is cleared to a constant zero column and
+    /// removed from `column_names`/`column_index` (its name slot becomes empty);
+    /// if the slot is at the tail of the column vectors it is dropped
+    /// immediately, otherwise it stays parked on the free list for reuse.
+    pub fn retire_derived_column(&mut self, col_idx: usize) -> bool {
+        self.take_derived_column(col_idx).is_some()
+    }
+
+    fn detached_column_at(&self, col_idx: usize) -> Option<DetachedScheduleColumn> {
+        (self.column_lifecycle.slots.get(col_idx) == Some(&ScheduleColumnSlot::Derived)).then(
+            || DetachedScheduleColumn {
+                col_idx,
+                name: self.column_names[col_idx].clone(),
+                column: self.columns[col_idx].clone(),
+                aggregation: self
+                    .column_aggregations
+                    .get(col_idx)
+                    .copied()
+                    .unwrap_or(ColumnAggregation::Mean),
+                reservation: None,
+            },
+        )
+    }
+
+    /// Copy a derived column for a retained equipment box while leaving the
+    /// original active for surviving referrers. The copy carries no slot
+    /// reservation: restoration reuses the original only when it is free,
+    /// and otherwise relocates and remaps the returning equipment.
+    #[must_use]
+    pub fn copy_derived_column(&self, col_idx: usize) -> Option<DetachedScheduleColumn> {
+        self.detached_column_at(col_idx)
+    }
+
+    /// Detach a derived column without reserving its slot: the slot becomes
+    /// available to the next derived allocation immediately, while the
+    /// caller keeps the removed column's values for a returned equipment box.
+    pub fn take_derived_column(&mut self, col_idx: usize) -> Option<DetachedScheduleColumn> {
+        self.sync_column_lifecycle();
+        let detached = self.detached_column_at(col_idx)?;
+        let name = &detached.name;
+        if !name.is_empty() && self.column_index.get(name) == Some(&col_idx) {
+            self.column_index.remove(name);
+        }
+        self.columns[col_idx] = ScheduleColumn::constant(0.0, self.timestamps.len());
+        self.column_names[col_idx].clear();
+        self.column_aggregations[col_idx] = ColumnAggregation::Mean;
+        self.column_lifecycle.slots[col_idx] = ScheduleColumnSlot::Retired;
+        self.sync_column_lifecycle();
+        Some(detached)
+    }
+
+    /// Detach a derived column while reserving its original index until the
+    /// returned equipment box either rejoins or is dropped.
+    pub fn detach_derived_column(
+        &mut self,
+        col_idx: usize,
+        lease: &ScheduleColumnLease,
+    ) -> Option<DetachedScheduleColumn> {
+        let mut detached = self.take_derived_column(col_idx)?;
+        detached.reservation = Some(lease.clone());
+        self.column_lifecycle
+            .reservations
+            .push(ScheduleColumnReservation {
+                index: col_idx,
+                lease: lease.clone(),
+            });
+        self.column_lifecycle.free.retain(|&idx| idx != col_idx);
+        Some(detached)
+    }
+
+    /// Restore a detached derived column, reusing its original index when that
+    /// slot is free and relocating it otherwise. Returns the restore index;
+    /// a changed index requires the caller to remap the equipment's
+    /// `ColumnRef` indices. A name still held by a live column receives the
+    /// same deterministic derived suffix `append_derived_column_lazy` uses.
+    pub fn restore_detached_column(
+        &mut self,
+        detached: DetachedScheduleColumn,
+    ) -> Result<usize, ScheduleError> {
+        if detached.column.len() != self.timestamps.len() {
+            return Err(ScheduleError::Coverage(format!(
+                "detached column '{}' has {} values but schedule has {} timesteps",
+                detached.name,
+                detached.column.len(),
+                self.timestamps.len()
+            )));
+        }
+        self.sync_column_lifecycle();
+        let original = detached.col_idx;
+        let owns_reservation = |reservation: &ScheduleColumnReservation| {
+            detached.reservation.as_ref().is_some_and(|lease| {
+                reservation.index == original && lease.shares_release_flag(&reservation.lease)
+            })
+        };
+        let reserved_by_another = self
+            .column_lifecycle
+            .reservations
+            .iter()
+            .any(|reservation| {
+                reservation.index == original
+                    && !reservation.lease.is_released()
+                    && !owns_reservation(reservation)
+            });
+        let original_available = !reserved_by_another
+            && match self.column_lifecycle.slots.get(original) {
+                Some(ScheduleColumnSlot::Retired) => true,
+                Some(ScheduleColumnSlot::Base | ScheduleColumnSlot::Derived) => false,
+                None => original >= self.columns.len(),
+            };
+        self.column_lifecycle
+            .reservations
+            .retain(|reservation| !owns_reservation(reservation));
+        let target = if original_available {
+            while self.columns.len() < original {
+                let index = self.columns.len();
+                self.columns
+                    .push(ScheduleColumn::constant(0.0, self.timestamps.len()));
+                self.column_names.push(String::new());
+                self.column_aggregations.push(ColumnAggregation::Mean);
+                self.column_lifecycle
+                    .slots
+                    .push(ScheduleColumnSlot::Retired);
+                if !self.column_lifecycle.has_unreleased_reservation(index) {
+                    self.column_lifecycle.free.push(index);
+                }
+            }
+            if original < self.columns.len() {
+                self.column_lifecycle.free.retain(|&idx| idx != original);
+            }
+            original
+        } else if let Some(index) = self.column_lifecycle.free.pop() {
+            index
+        } else {
+            self.materialize_reserved_slots_ahead();
+            self.columns.len()
+        };
+
+        let base_name = if detached.name.is_empty() {
+            format!("restored_column_{original}")
+        } else {
+            detached.name
+        };
+        let mut name = base_name.clone();
+        let mut suffix = 1usize;
+        while self.column_index.contains_key(&name) {
+            name = format!("{base_name}__derived_{suffix}");
+            suffix = suffix.saturating_add(1);
+        }
+
+        if target < self.columns.len() {
+            debug_assert_eq!(
+                self.column_lifecycle.slots.get(target),
+                Some(&ScheduleColumnSlot::Retired),
+                "restoring a detached column targets a retired slot"
+            );
+            self.columns[target] = detached.column;
+            self.column_names[target] = name.clone();
+            self.column_aggregations[target] = detached.aggregation;
+            self.column_lifecycle.slots[target] = ScheduleColumnSlot::Derived;
+        } else {
+            debug_assert_eq!(target, self.columns.len());
+            self.columns.push(detached.column);
+            self.column_names.push(name.clone());
+            self.column_aggregations.push(detached.aggregation);
+            self.column_lifecycle
+                .slots
+                .push(ScheduleColumnSlot::Derived);
+        }
+        self.column_index.insert(name, target);
+        Ok(target)
+    }
+
     /// Returns the number of timesteps.
     #[must_use]
     pub fn len(&self) -> usize {
@@ -665,6 +1045,7 @@ impl ScheduleTimeSeries {
         data: ScheduleColumn,
         aggregation: ColumnAggregation,
     ) -> Result<(), ScheduleError> {
+        self.sync_column_lifecycle();
         if data.len() != self.timestamps.len() {
             return Err(ScheduleError::Coverage(format!(
                 "column '{}' has {} values but schedule has {} timesteps",
@@ -680,11 +1061,13 @@ impl ScheduleTimeSeries {
                 normalized
             )));
         }
+        self.materialize_reserved_slots_ahead();
         let idx = self.columns.len();
         self.columns.push(data);
         self.column_names.push(normalized.clone());
         self.column_index.insert(normalized, idx);
         self.column_aggregations.push(aggregation);
+        self.column_lifecycle.slots.push(ScheduleColumnSlot::Base);
         Ok(())
     }
 
@@ -721,6 +1104,7 @@ impl ScheduleTimeSeries {
         data: ScheduleColumn,
         aggregation: ColumnAggregation,
     ) -> Result<usize, ScheduleError> {
+        self.sync_column_lifecycle();
         if data.len() != self.timestamps.len() {
             return Err(ScheduleError::Coverage(format!(
                 "column '{}' has {} values but schedule has {} timesteps",
@@ -748,11 +1132,29 @@ impl ScheduleTimeSeries {
             suffix = suffix.saturating_add(1);
         }
 
-        let idx = self.columns.len();
-        self.columns.push(data);
-        self.column_names.push(candidate.clone());
+        let idx = if let Some(idx) = self.column_lifecycle.free.pop() {
+            debug_assert_eq!(
+                self.column_lifecycle.slots.get(idx),
+                Some(&ScheduleColumnSlot::Retired),
+                "the free list only holds retired column slots"
+            );
+            self.columns[idx] = data;
+            self.column_names[idx] = candidate.clone();
+            self.column_aggregations[idx] = aggregation;
+            self.column_lifecycle.slots[idx] = ScheduleColumnSlot::Derived;
+            idx
+        } else {
+            self.materialize_reserved_slots_ahead();
+            let idx = self.columns.len();
+            self.columns.push(data);
+            self.column_names.push(candidate.clone());
+            self.column_aggregations.push(aggregation);
+            self.column_lifecycle
+                .slots
+                .push(ScheduleColumnSlot::Derived);
+            idx
+        };
         self.column_index.insert(candidate, idx);
-        self.column_aggregations.push(aggregation);
         Ok(idx)
     }
 
@@ -830,6 +1232,7 @@ impl ScheduleTimeSeries {
                     source_step_secs: self.source_step_secs,
                     column_aggregations: self.column_aggregations.clone(),
                     timestamp_origin: self.timestamp_origin,
+                    column_lifecycle: self.column_lifecycle.clone(),
                 });
             }
 
@@ -859,6 +1262,7 @@ impl ScheduleTimeSeries {
                 source_step_secs: target_step_secs,
                 column_aggregations: self.column_aggregations.clone(),
                 timestamp_origin: self.timestamp_origin,
+                column_lifecycle: self.column_lifecycle.clone(),
             })
         } else {
             // Downsampling: target is coarser than source -- aggregate groups.
@@ -924,6 +1328,7 @@ impl ScheduleTimeSeries {
                 source_step_secs: target_step_secs,
                 column_aggregations: self.column_aggregations.clone(),
                 timestamp_origin: self.timestamp_origin,
+                column_lifecycle: self.column_lifecycle.clone(),
             })
         }
     }
@@ -1193,6 +1598,7 @@ pub(crate) fn parse_schedule_csv_str(
         source_step_secs,
         column_aggregations: vec![ColumnAggregation::Mean; num_columns],
         timestamp_origin,
+        column_lifecycle: ScheduleColumnLifecycle::default(),
     };
 
     if let Some((simulation_start, simulation_end)) = coverage_period {
@@ -2091,6 +2497,7 @@ mod tests {
             source_step_secs,
             column_aggregations: vec![ColumnAggregation::Mean],
             timestamp_origin,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -2210,6 +2617,208 @@ mod tests {
             2,
             "cross-representation equality does not append a duplicate"
         );
+    }
+
+    #[test]
+    fn retiring_derived_columns_reuses_free_slots_without_renumbering_live_columns() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        series
+            .add_column("base", vec![1.0; 4], ColumnAggregation::Mean)
+            .expect("base column appends");
+        let draw = series
+            .append_derived_column("draw", vec![2.0; 4], ColumnAggregation::Mean)
+            .expect("draw column appends");
+        let power = series
+            .append_derived_column("power", vec![3.0; 4], ColumnAggregation::Mean)
+            .expect("power column appends");
+        assert!(series.is_managed_derived_column(draw));
+        assert!(series.is_managed_derived_column(power));
+
+        assert!(series.retire_derived_column(draw));
+        assert!(
+            !series.column_index.contains_key("draw"),
+            "retired column leaves the name index"
+        );
+        assert!(series.column_names[draw].is_empty());
+        assert_eq!(
+            series.columns[draw].materialize(),
+            vec![0.0; 4],
+            "retired column drops its values and source allocation"
+        );
+        assert_eq!(
+            series.column_index["power"], power,
+            "retiring an interior slot never renumbers a live column"
+        );
+        assert_eq!(series.columns[power].get(0), 3.0);
+
+        let replacement = series
+            .append_derived_column("replacement", vec![4.0; 4], ColumnAggregation::Mean)
+            .expect("replacement reuses the free slot");
+        assert_eq!(replacement, draw);
+        assert_eq!(series.columns.len(), 4);
+        assert_eq!(series.column_index["replacement"], draw);
+        assert_eq!(series.column_index["power"], power);
+        assert_eq!(series.column_names[draw], "replacement");
+
+        assert!(series.retire_derived_column(power));
+        assert_eq!(
+            series.columns.len(),
+            3,
+            "a retired trailing slot is trimmed immediately"
+        );
+        let next = series
+            .append_derived_column("next", vec![5.0; 4], ColumnAggregation::Mean)
+            .expect("next derived column appends");
+        assert_eq!(next, 3);
+        assert_eq!(series.column_index["replacement"], draw);
+    }
+
+    #[test]
+    fn detached_columns_reserve_original_slots_and_relocate_when_occupied() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        series
+            .add_column("base", vec![1.0; 4], ColumnAggregation::Mean)
+            .expect("base column appends");
+        let detached_idx = series
+            .append_derived_column("detached", vec![2.0; 4], ColumnAggregation::Mean)
+            .expect("detached column appends");
+        let live_idx = series
+            .append_derived_column("live", vec![3.0; 4], ColumnAggregation::Mean)
+            .expect("live column appends");
+
+        let lease = super::ScheduleColumnLease::new();
+        let _guard = lease.guard();
+        let next_after_live = series.columns.len();
+        let detached = series
+            .detach_derived_column(detached_idx, &lease)
+            .expect("managed derived column detaches with a reservation");
+        let replacement = series
+            .append_derived_column("replacement", vec![4.0; 4], ColumnAggregation::Mean)
+            .expect("a new column cannot steal the reserved slot");
+        assert_eq!(
+            replacement, next_after_live,
+            "the reserved interior slot blocks reuse while its box is retained"
+        );
+        assert_eq!(series.column_index["live"], live_idx);
+
+        let restored = series
+            .restore_detached_column(detached)
+            .expect("the retained column returns to its reserved slot");
+        assert_eq!(restored, detached_idx);
+        assert_eq!(series.columns[restored].get(0), 2.0);
+        assert_eq!(
+            series.column_index["replacement"], replacement,
+            "restoring the detached column leaves the live column index untouched"
+        );
+
+        let lease = super::ScheduleColumnLease::new();
+        let guard = lease.guard();
+        let detached = series
+            .detach_derived_column(live_idx, &lease)
+            .expect("the live column detaches with a reservation");
+        drop(guard);
+        let replacement = series
+            .append_derived_column("live", vec![5.0; 4], ColumnAggregation::Mean)
+            .expect("a released reservation becomes reclaimable");
+        assert_eq!(replacement, live_idx);
+        let relocated = series
+            .restore_detached_column(detached)
+            .expect("the returning column relocates when its old slot is occupied");
+        assert_eq!(relocated, series.columns.len() - 1);
+        assert_eq!(series.columns[relocated].get(0), 3.0);
+        assert_ne!(relocated, replacement);
+        assert_eq!(series.column_index["live"], replacement);
+        assert_ne!(series.column_names[relocated], "live");
+        assert!(
+            series
+                .column_names
+                .iter()
+                .any(|name| name.starts_with("live__derived_")),
+            "a relocated column whose name is still live receives the derived suffix"
+        );
+    }
+
+    #[test]
+    fn copied_shared_columns_do_not_steal_another_detached_columns_reservation() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        series
+            .add_column("base", vec![1.0; 4], ColumnAggregation::Mean)
+            .expect("base column appends");
+        let shared = series
+            .append_derived_column("shared", vec![2.0; 4], ColumnAggregation::Mean)
+            .expect("shared column appends");
+        let shared_copy = series
+            .copy_derived_column(shared)
+            .expect("a surviving referrer leaves the original active for copying");
+        assert_eq!(series.columns[shared].get(0), 2.0);
+
+        let lease = super::ScheduleColumnLease::new();
+        let _guard = lease.guard();
+        let original = series
+            .detach_derived_column(shared, &lease)
+            .expect("the last live referrer detaches with a reservation");
+        let relocated = series
+            .restore_detached_column(shared_copy)
+            .expect("the shared copy restores beside the reserved original");
+        assert_ne!(relocated, shared);
+        assert_eq!(series.columns[relocated].get(0), 2.0);
+        assert!(
+            series.column_lifecycle.has_unreleased_reservation(shared),
+            "restoring a shared copy preserves the other box's reservation"
+        );
+
+        let restored = series
+            .restore_detached_column(original)
+            .expect("the reservation owner returns to its original slot");
+        assert_eq!(restored, shared);
+        assert_eq!(series.columns[restored].get(0), 2.0);
+        assert_eq!(series.columns[relocated].get(0), 2.0);
+    }
+
+    #[test]
+    fn base_columns_cannot_be_retired_and_a_derived_column_drops_its_source_graph() {
+        let start =
+            DateTime::parse_from_rfc3339("2025-01-01T00:00:00+00:00").expect("valid timestamp");
+        let timestamps = (0..4).map(|i| start + Duration::hours(i as i64)).collect();
+        let mut series =
+            explicit_series(timestamps, 3600, ScheduleTimestampOrigin::SyntheticAnnual);
+        let source = ScheduleColumn::from_values(vec![1.0, 2.0, 3.0, 4.0]);
+        let derived = series
+            .append_derived_column_lazy(
+                "scaled",
+                ScheduleColumn::scaled(&source, 2.0),
+                ColumnAggregation::Mean,
+            )
+            .expect("derived column appends");
+        let live = series
+            .append_derived_column("live", vec![5.0; 4], ColumnAggregation::Mean)
+            .expect("second derived column appends");
+        assert!(!series.retire_derived_column(0));
+        assert_eq!(
+            series.column_index["load"], 0,
+            "a base column cannot be retired"
+        );
+        assert!(!series.is_managed_derived_column(0));
+        assert!(series.columns[derived].shares_storage_with(&source));
+        assert!(series.retire_derived_column(derived));
+        assert!(series.columns[derived].capacity().is_none());
+        assert!(
+            !series.columns[derived].shares_storage_with(&source),
+            "retiring the derived column releases its shared source allocation"
+        );
+        assert_eq!(series.column_index["live"], live);
     }
 
     /// Every variant reads the values its materialized computation produces,

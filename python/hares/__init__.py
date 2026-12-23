@@ -26,8 +26,10 @@ from ._hares import (
     Catalogue,
     ChargingLevel,
     ChargingStrategy,
+    ClothesDryer,
     ControlCapabilities,
     ControlSignal,
+    CookingRange,
     CoreCapabilities,
     CoreOutput,
     Coverage,
@@ -75,6 +77,8 @@ from ._hares import (
     GridInteractionMetrics,
     GridServiceConfig,
     GridView,
+    GSHPCooler,
+    GSHPHeater,
     HealthPolicy,
     HeatPumpWH,
     IdealCapacityMode,
@@ -207,6 +211,39 @@ from ._hares_types import (
     ZipOverride,
 )
 
+type BlueprintEquipmentInput = (
+    GasFurnace
+    | ElectricFurnace
+    | AirConditioner
+    | RoomAC
+    | ASHPHeater
+    | ASHPCooler
+    | MSHPHeater
+    | MSHPCooler
+    | GSHPHeater
+    | GSHPCooler
+    | IdealHVAC
+    | ElectricBaseboard
+    | GasBoiler
+    | ElectricBoiler
+    | GasWaterHeater
+    | ElectricResistanceWH
+    | HeatPumpWH
+    | TanklessWaterHeater
+    | IndirectTank
+    | CookingRange
+    | ClothesDryer
+)
+
+type EquipmentInput = (
+    BlueprintEquipmentInput
+    | Battery
+    | PV
+    | EV
+    | ProtocolBridge
+    | CustomEquipment
+)
+
 __all__ = [
     "EV",
     "PV",
@@ -223,6 +260,7 @@ __all__ = [
     "BatteryChemistry",
     "BatteryProductId",
     "BillingPeriodSummary",
+    "BlueprintEquipmentInput",
     "BmsAction",
     "BmsMode",
     "BmsScheduleWindow",
@@ -235,8 +273,10 @@ __all__ = [
     "Catalogue",
     "ChargingLevel",
     "ChargingStrategy",
+    "ClothesDryer",
     "ControlCapabilities",
     "ControlSignal",
+    "CookingRange",
     "CoreCapabilities",
     "CoreOutput",
     "Coverage",
@@ -271,6 +311,7 @@ __all__ = [
     "EnvironmentView",
     "EquipmentDescriptor",
     "EquipmentInitContext",
+    "EquipmentInput",
     "EquipmentProvenance",
     "EvArchetypeId",
     "EvConnectionState",
@@ -285,6 +326,8 @@ __all__ = [
     "FluidType",
     "Frequency",
     "FuelType",
+    "GSHPCooler",
+    "GSHPHeater",
     "GasBoiler",
     "GasEnergyMetrics",
     # HVAC equipment

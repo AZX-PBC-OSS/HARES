@@ -49,6 +49,7 @@ fn make_hourly_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
         source_step_secs: 3600,
         column_aggregations: vec![ColumnAggregation::Mean; columns.len()],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     }
 }
 

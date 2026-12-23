@@ -14,7 +14,7 @@ use hares_equipment::hvac::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,
     AIRFLOW_ROOM_AC_M3_S_PER_W, CC_CHARGE_DEFECT,
 };
-use hares_equipment::{ConfigPayload, EquipmentConfig};
+use hares_equipment::{ConfigPayload, Equipment, EquipmentConfig, SharedAirflowInfo};
 use hares_input::{EquipmentSpec, HvacStageTable};
 use serde_json::{Map, Value};
 
@@ -47,11 +47,38 @@ impl AirflowRole {
     }
 }
 
-struct AirflowCandidate {
+pub(crate) struct AirflowCandidate {
+    role: AirflowRole,
     own_max_airflow_m3_s: Option<f64>,
     has_explicit: bool,
+    configured_design_airflow_m3_s: Option<f64>,
     hp_pair_key: Option<String>,
     distribution_key: Option<String>,
+    is_backup: bool,
+}
+
+/// The resolved design airflow of every candidate plus whether the pair
+/// resolution derived its value (so the spec path can write it onto the
+/// effective config before construction).
+pub(crate) struct AirflowResolution {
+    effective: Vec<Option<f64>>,
+    apply_derived: Vec<bool>,
+}
+
+impl AirflowResolution {
+    pub(crate) fn effective(&self) -> &[Option<f64>] {
+        &self.effective
+    }
+}
+
+fn uses_shared_role(role: AirflowRole) -> bool {
+    matches!(
+        role,
+        AirflowRole::HeatPumpHeater
+            | AirflowRole::HeatPumpCooler
+            | AirflowRole::Furnace
+            | AirflowRole::CentralAc
+    )
 }
 
 fn typed_object(config: &EquipmentConfig) -> Option<&Map<String, Value>> {
@@ -203,18 +230,22 @@ fn candidate_for(
     config: &EquipmentConfig,
     stage_table: Option<&HvacStageTable>,
 ) -> AirflowCandidate {
+    let role = AirflowRole::for_class(&spec.name);
     let Some(data) = typed_object(config) else {
         return AirflowCandidate {
+            role,
             own_max_airflow_m3_s: None,
             has_explicit: false,
+            configured_design_airflow_m3_s: None,
             hp_pair_key: None,
             distribution_key: None,
+            is_backup: spec.hvac_is_backup,
         };
     };
-    let role = AirflowRole::for_class(&spec.name);
     let has_explicit = data
         .get("design_airflow_m3_s")
         .is_some_and(|value| !value.is_null());
+    let configured_design_airflow_m3_s = positive_f64(data.get("design_airflow_m3_s"));
     // HPXML resolution retains zero-fraction equipment specs. An inactive
     // axis has no operation to share this unit's air handler.
     let operating_axis_active = match role {
@@ -239,8 +270,10 @@ fn candidate_for(
         AirflowRole::Other => false,
     };
     AirflowCandidate {
+        role,
         own_max_airflow_m3_s: own_max_airflow_m3_s(&spec.name, role, data, stage_table),
         has_explicit,
+        configured_design_airflow_m3_s,
         hp_pair_key: operating_axis_active
             .then(|| heat_pump_pair_key(spec, data))
             .flatten(),
@@ -248,6 +281,146 @@ fn candidate_for(
             && matches!(role, AirflowRole::Furnace | AirflowRole::CentralAc))
         .then(|| distribution_key(spec))
         .flatten(),
+        is_backup: spec.hvac_is_backup,
+    }
+}
+
+/// Build a candidate from the metadata an initialized forced-air unit owns.
+pub(crate) fn candidate_for_equipment(
+    equipment: &dyn Equipment,
+    info: &SharedAirflowInfo,
+) -> Option<AirflowCandidate> {
+    let class = equipment.descriptor().equipment_type.as_ref();
+    let role = AirflowRole::for_class(class);
+    if !uses_shared_role(role) {
+        return None;
+    }
+    let operating_axis_active = equipment.hvac_load_fraction().unwrap_or(1.0) > 0.0;
+    let compressor_id = equipment
+        .compressor_pair_id()
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_string);
+    let hp_pair_key = (operating_axis_active
+        && matches!(
+            role,
+            AirflowRole::HeatPumpHeater | AirflowRole::HeatPumpCooler
+        ))
+    .then(|| {
+        compressor_id.or_else(|| {
+            info.source_system_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+        })
+    })
+    .flatten();
+    let distribution_key = (operating_axis_active
+        && matches!(role, AirflowRole::Furnace | AirflowRole::CentralAc))
+    .then(|| {
+        info.distribution_system_idref
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    })
+    .flatten();
+    let configured = info
+        .configured_design_airflow_m3_s
+        .filter(|v| v.is_finite() && *v > 0.0);
+    Some(AirflowCandidate {
+        role,
+        own_max_airflow_m3_s: info
+            .own_max_airflow_m3_s
+            .filter(|v| v.is_finite() && *v > 0.0),
+        has_explicit: info.configured_design_airflow_m3_s.is_some(),
+        configured_design_airflow_m3_s: configured,
+        hp_pair_key,
+        distribution_key,
+        is_backup: equipment.hvac_is_backup(),
+    })
+}
+
+/// The unit's standalone design airflow: its explicit override when set,
+/// otherwise its own maximum primary-stage airflow.
+pub(crate) fn standalone_candidate_airflow(candidate: &AirflowCandidate) -> Option<f64> {
+    if !uses_shared_role(candidate.role) {
+        return None;
+    }
+    candidate
+        .configured_design_airflow_m3_s
+        .or(candidate.own_max_airflow_m3_s)
+}
+
+/// Resolve shared design airflow across the candidate set without touching
+/// another unit's config. Unpaired units keep their explicit override or own
+/// maximum.
+pub(crate) fn resolve_candidates(candidates: &[AirflowCandidate]) -> AirflowResolution {
+    let mut effective: Vec<Option<f64>> = candidates
+        .iter()
+        .map(|candidate| {
+            if uses_shared_role(candidate.role) {
+                candidate
+                    .configured_design_airflow_m3_s
+                    .or(candidate.own_max_airflow_m3_s)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut apply_derived = vec![false; candidates.len()];
+
+    let mut heat_pumps: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    let mut distribution_pairs: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        let role = candidate.role;
+        if let Some(key) = &candidate.hp_pair_key {
+            let entry = heat_pumps.entry(key.clone()).or_default();
+            match role {
+                AirflowRole::HeatPumpHeater => entry.0.push(index),
+                AirflowRole::HeatPumpCooler => entry.1.push(index),
+                _ => {}
+            }
+        }
+        if let Some(key) = &candidate.distribution_key {
+            let entry = distribution_pairs.entry(key.clone()).or_default();
+            match role {
+                AirflowRole::Furnace if !candidate.is_backup => entry.0.push(index),
+                AirflowRole::CentralAc => entry.1.push(index),
+                _ => {}
+            }
+        }
+    }
+
+    let mut pair_apply = |first: usize, second: usize| {
+        let (Some(first_flow), Some(second_flow)) = (
+            candidates[first].own_max_airflow_m3_s,
+            candidates[second].own_max_airflow_m3_s,
+        ) else {
+            return;
+        };
+        let shared = first_flow.max(second_flow);
+        for index in [first, second] {
+            if !candidates[index].has_explicit {
+                effective[index] = Some(shared);
+                apply_derived[index] = true;
+            }
+        }
+    };
+    for (heaters, coolers) in heat_pumps.values() {
+        if let ([heater], [cooler]) = (heaters.as_slice(), coolers.as_slice()) {
+            pair_apply(*heater, *cooler);
+        }
+    }
+    for (furnaces, coolers) in distribution_pairs.values() {
+        if let ([furnace], [cooler]) = (furnaces.as_slice(), coolers.as_slice()) {
+            pair_apply(*furnace, *cooler);
+        }
+    }
+    AirflowResolution {
+        effective,
+        apply_derived,
     }
 }
 
@@ -267,23 +440,38 @@ fn set_derived_design_airflow(config: &mut EquipmentConfig, design_airflow_m3_s:
     }
 }
 
-fn apply_pair(
-    configs: &mut [PreparedAirflowConfig],
+fn candidates_for(
+    specs: &[EquipmentSpec],
+    configs: &[PreparedAirflowConfig],
+) -> Vec<AirflowCandidate> {
+    configs
+        .iter()
+        .map(|prepared| {
+            let spec = &specs[prepared.spec_index];
+            candidate_for(spec, &prepared.config, prepared.stage_table.as_ref())
+        })
+        .collect()
+}
+
+/// Write a pair-derived airflow onto a config that carries no explicit
+/// override. Called only where the resolution marked the value derived.
+pub(crate) fn apply_derived_candidate_airflow(
+    config: &mut EquipmentConfig,
     candidates: &[AirflowCandidate],
-    first: usize,
-    second: usize,
+    resolution: &AirflowResolution,
+    index: usize,
 ) {
-    let (Some(first_flow), Some(second_flow)) = (
-        candidates[first].own_max_airflow_m3_s,
-        candidates[second].own_max_airflow_m3_s,
-    ) else {
-        return;
-    };
-    let shared = first_flow.max(second_flow);
-    for index in [first, second] {
-        if !candidates[index].has_explicit {
-            set_derived_design_airflow(&mut configs[index].config, shared);
-        }
+    if candidates
+        .get(index)
+        .is_some_and(|candidate| !candidate.has_explicit)
+        && resolution
+            .apply_derived
+            .get(index)
+            .copied()
+            .unwrap_or(false)
+        && let Some(airflow) = resolution.effective.get(index).copied().flatten()
+    {
+        set_derived_design_airflow(config, airflow);
     }
 }
 
@@ -293,48 +481,46 @@ pub(crate) fn resolve_shared_design_airflow(
     specs: &[EquipmentSpec],
     configs: &mut [PreparedAirflowConfig],
 ) {
-    let candidates: Vec<AirflowCandidate> = configs
-        .iter()
-        .map(|prepared| {
-            let spec = &specs[prepared.spec_index];
-            candidate_for(spec, &prepared.config, prepared.stage_table.as_ref())
-        })
-        .collect();
+    let candidates = candidates_for(specs, configs);
+    let resolution = resolve_candidates(&candidates);
+    for (index, prepared) in configs.iter_mut().enumerate() {
+        apply_derived_candidate_airflow(&mut prepared.config, &candidates, &resolution, index);
+    }
+}
 
-    let mut heat_pumps: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-    let mut distribution_pairs: BTreeMap<String, (Vec<usize>, Vec<usize>)> = BTreeMap::new();
-    for (index, prepared) in configs.iter().enumerate() {
-        let spec = &specs[prepared.spec_index];
-        let candidate = &candidates[index];
-        let role = AirflowRole::for_class(&spec.name);
-        if let Some(key) = &candidate.hp_pair_key {
-            let entry = heat_pumps.entry(key.clone()).or_default();
-            match role {
-                AirflowRole::HeatPumpHeater => entry.0.push(index),
-                AirflowRole::HeatPumpCooler => entry.1.push(index),
-                _ => {}
-            }
-        }
-        if let Some(key) = &candidate.distribution_key {
-            let entry = distribution_pairs.entry(key.clone()).or_default();
-            match role {
-                AirflowRole::Furnace if !spec.hvac_is_backup => entry.0.push(index),
-                AirflowRole::CentralAc => entry.1.push(index),
-                _ => {}
-            }
-        }
-    }
+/// Build the candidate for one spec-backed unit whose effective config and
+/// stage table are already computed.
+pub(crate) fn candidate_for_spec(
+    spec: &EquipmentSpec,
+    config: &EquipmentConfig,
+    stage_table: Option<&HvacStageTable>,
+) -> AirflowCandidate {
+    candidate_for(spec, config, stage_table)
+}
 
-    for (heaters, coolers) in heat_pumps.values() {
-        if let ([heater], [cooler]) = (heaters.as_slice(), coolers.as_slice()) {
-            apply_pair(configs, &candidates, *heater, *cooler);
-        }
+/// Whether `class` participates in shared forced-air blower design-airflow
+/// resolution (paired heat pumps, furnaces, and central air conditioners).
+pub(crate) fn uses_shared_airflow_resolution(class: &str) -> bool {
+    uses_shared_role(AirflowRole::for_class(class))
+}
+
+/// Resolve shared blower design airflow across a prospective live roster and
+/// return each forced-air HVAC entry's effective design airflow [m^3/s]
+/// (`None` for non-forced-air equipment). Unlike the assembly entry point,
+/// this also reports the unit's own maximum airflow when no pair sets a
+/// shared value, so a live change can revert a previously paired unit that
+/// lost its companion to its own maximum. `configs` is mutated exactly as
+/// [`resolve_shared_design_airflow`] mutates it.
+pub(crate) fn resolve_live_shared_design_airflow(
+    specs: &[EquipmentSpec],
+    configs: &mut [PreparedAirflowConfig],
+) -> Vec<Option<f64>> {
+    let candidates = candidates_for(specs, configs);
+    let resolution = resolve_candidates(&candidates);
+    for (index, prepared) in configs.iter_mut().enumerate() {
+        apply_derived_candidate_airflow(&mut prepared.config, &candidates, &resolution, index);
     }
-    for (furnaces, coolers) in distribution_pairs.values() {
-        if let ([furnace], [cooler]) = (furnaces.as_slice(), coolers.as_slice()) {
-            apply_pair(configs, &candidates, *furnace, *cooler);
-        }
-    }
+    resolution.effective
 }
 
 #[cfg(test)]

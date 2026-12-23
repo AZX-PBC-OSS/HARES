@@ -117,6 +117,7 @@ fn empty_schedule_ts() -> ScheduleTimeSeries {
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     }
 }
 
@@ -1150,6 +1151,7 @@ fn validation_uses_normalized_column_names_for_matching() {
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     };
 
     // Require with different spacing -- should still match after normalization
@@ -1173,6 +1175,7 @@ fn validation_detects_missing_column_even_with_spacing() {
         source_step_secs: 3600,
         column_aggregations: vec![hares_input::schedule::ColumnAggregation::Mean],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     };
 
     let errors = validate_schedule_required_columns(&schedule, &["HVAC Heating (C)"]);

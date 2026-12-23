@@ -485,9 +485,9 @@ the rear incidence-angle modifier, then `rear_obstruction_factor`, once.
 `opposite_surface` registers a second irradiance surface for the array, so
 `PvConfig::irradiance_orientations` emits the front orientation followed by the
 rear orientation and `array_orientations` stays front-only and 1:1 with
-`array_specs`. A dynamic `add_pv` or `replace_equipment` preflights and
-initializes both surfaces through the same path, and the roster reconciliation
-garbage-collects the rear surface on removal.
+`array_specs`. A dynamic `add_pv`, `add_equipment`, or `replace_equipment`
+preflights and initializes both surfaces through the same path, and the roster
+reconciliation garbage-collects the rear surface on removal.
 
 ### GroundViewFactor scope
 

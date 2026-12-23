@@ -1079,6 +1079,17 @@ impl Equipment for IdealHvac {
         self.control_forced_off = false;
     }
 
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.thermostat_fsm.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        Ok(self.thermostat_fsm.remap_schedule_columns(remaps))
+    }
+
     fn descriptor(&self) -> &EquipmentDescriptor {
         &self.descriptor
     }

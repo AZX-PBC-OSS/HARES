@@ -207,6 +207,8 @@ impl HpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.source_system_id = source.source_system_id.clone();
+        cfg.distribution_system_idref = source.distribution_system_idref.clone();
         cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
@@ -240,6 +242,18 @@ impl Equipment for HpCooler {
         self.compressor_pair_id.as_deref()
     }
 
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        self.inner.shared_design_airflow_m3_s()
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        self.inner.shared_airflow_info()
+    }
+
     fn last_compressor_rtf(&self) -> f64 {
         self.inner.last_cooling_rtf()
     }
@@ -269,6 +283,17 @@ impl Equipment for HpCooler {
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
         self.inner.core.reset_stochastic_state();
+    }
+
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.inner.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        self.inner.remap_schedule_columns(remaps)
     }
 
     fn prepare_control(&mut self, env: &EnvironmentState) {
@@ -465,6 +490,7 @@ pub struct GshpCooler {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    compressor_pair_id: Option<String>,
 }
 
 impl GshpCooler {
@@ -525,6 +551,7 @@ impl GshpCooler {
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
             pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            compressor_pair_id: None,
         }
     }
 
@@ -628,12 +655,34 @@ impl GshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.source_system_id = source.source_system_id.clone();
+        cfg.distribution_system_idref = source.distribution_system_idref.clone();
         cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
 
 impl Equipment for GshpCooler {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        self.inner.shared_design_airflow_m3_s()
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        self.inner.shared_airflow_info()
+    }
+
+    fn compressor_pair_id(&self) -> Option<&str> {
+        self.compressor_pair_id.as_deref()
+    }
+
+    fn cooling_min_oat_c(&self) -> Option<f64> {
+        Some(self.inner.cooling_min_oat_c())
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
     }
@@ -680,6 +729,17 @@ impl Equipment for GshpCooler {
         self.inner.core.reset_stochastic_state();
     }
 
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.inner.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        self.inner.remap_schedule_columns(remaps)
+    }
+
     fn prepare_control(&mut self, env: &EnvironmentState) {
         self.inner.prepare_control(env)
     }
@@ -716,6 +776,7 @@ impl Equipment for GshpCooler {
         }
         let mapped = Self::typed_gshp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
+        self.compressor_pair_id = typed_hp_cfg.common.compressor_pair_id.clone();
         self.descriptor.zone = self.inner.descriptor().zone;
         self.ports = self.inner.ports().to_vec();
         // GSHP: compressor is indoors; keep the crankcase heater disabled
@@ -1043,6 +1104,7 @@ pub struct WshpCooler {
     /// stepped draw through the assembled response it reports. `None` when
     /// the step drew nothing.
     last_nominal_draw_w: Option<f64>,
+    compressor_pair_id: Option<String>,
 }
 
 impl WshpCooler {
@@ -1098,6 +1160,7 @@ impl WshpCooler {
             pump_zip: hares_physics::zip::ZipLoad::constant_power(),
             pump_zip_pf_cache: hares_physics::zip::PowerFactorCache::new(0.0),
             last_nominal_draw_w: None,
+            compressor_pair_id: None,
         }
     }
 
@@ -1201,12 +1264,34 @@ impl WshpCooler {
         cfg.electrical_bus_id = source.electrical_bus_id;
         cfg.hvac_sequence_rank = source.hvac_sequence_rank;
         cfg.hvac_is_backup = source.hvac_is_backup;
+        cfg.source_system_id = source.source_system_id.clone();
+        cfg.distribution_system_idref = source.distribution_system_idref.clone();
         cfg.hvac_controller = source.hvac_controller;
         Ok(cfg)
     }
 }
 
 impl Equipment for WshpCooler {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        self.inner.shared_design_airflow_m3_s()
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.inner.set_shared_design_airflow_m3_s(airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        self.inner.shared_airflow_info()
+    }
+
+    fn compressor_pair_id(&self) -> Option<&str> {
+        self.compressor_pair_id.as_deref()
+    }
+
+    fn cooling_min_oat_c(&self) -> Option<f64> {
+        Some(self.inner.cooling_min_oat_c())
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
     }
@@ -1253,6 +1338,17 @@ impl Equipment for WshpCooler {
         self.inner.core.reset_stochastic_state();
     }
 
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.inner.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        self.inner.remap_schedule_columns(remaps)
+    }
+
     fn prepare_control(&mut self, env: &EnvironmentState) {
         self.inner.prepare_control(env)
     }
@@ -1289,6 +1385,7 @@ impl Equipment for WshpCooler {
         }
         let mapped = Self::typed_wshp_to_central_ac_config(config, &typed_hp_cfg)?;
         self.inner.init(&mapped, env)?;
+        self.compressor_pair_id = typed_hp_cfg.common.compressor_pair_id.clone();
         self.descriptor.zone = self.inner.descriptor().zone;
         self.ports = self.inner.ports().to_vec();
         // WSHP: compressor is indoors; no crankcase heater needed.
@@ -4192,6 +4289,36 @@ mod tests {
         let mut wshp = WshpCooler::new(cfg.clone());
         wshp.init(&cfg, &env).expect("WSHP cooler init");
         assert_user_curves("WSHP Cooler", &wshp.inner.core.hvac);
+    }
+
+    /// A paired ground- or water-source heat pump cooler must identify itself
+    /// on the cooling axis so companion-interlock planning does not classify
+    /// its pair identity as a second heater.
+    #[test]
+    fn gshp_and_wshp_coolers_expose_pair_identity_with_a_cooling_minimum_oat() {
+        let data = serde_json::json!({
+            "zone_id": 1,
+            "cooling_capacity_w": 8_000.0,
+            "cooling_eir": 0.33,
+            "number_of_speeds": 1,
+            "compressor_pair_id": "hp-pair-1",
+            "min_oat_cooling_c": 5.0,
+        });
+        let env = cooling_env(21.0, 35.0);
+        for class in ["GSHP Cooler", "WSHP Cooler"] {
+            let cfg = typed_config(data.clone(), class);
+            let mut eq: Box<dyn Equipment> = if class == "GSHP Cooler" {
+                Box::new(GshpCooler::new(cfg.clone()))
+            } else {
+                Box::new(WshpCooler::new(cfg.clone()))
+            };
+            eq.init(&cfg, &env).expect("cooler init");
+            assert_eq!(eq.compressor_pair_id(), Some("hp-pair-1"), "{class}");
+            assert!(
+                eq.cooling_min_oat_c().is_some(),
+                "{class} must identify itself on the cooling axis"
+            );
+        }
     }
 
     /// A GSHP or WSHP cooler with no explicit curves keeps its equipment-type

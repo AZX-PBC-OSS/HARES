@@ -202,7 +202,8 @@ battery. The read-only `dc_pv` getter returns a fresh copy each read, so
 mutating it cannot change the equipment. A dynamically added or replaced
 hybrid preflights and registers its array's irradiance surfaces (including
 the opposite-facing rear surface of an `opposite_surface` bifacial array)
-through `add_battery` / `replace_equipment`, and removing it releases them.
+through `add_battery` / `add_equipment` / `replace_equipment`, and removing it
+releases them.
 The configuration and physics are described in
 [equipment/battery.md](equipment/battery.md).
 
@@ -529,6 +530,67 @@ dw = Dwelling.from_hpxml(
 dw.initialize()
 # PV #1: 6000 W nameplate, capped at 2000 W. PV #2: 4000 W, capped at 500 W.
 ```
+
+## Typed equipment configs and live roster changes
+
+Every typed equipment config class can enter a roster from Python:
+
+- `DwellingBlueprint.add_equipment(obj)` adds a unit before `build()`, after
+  `remove_equipment` / `remove_equipment_by_end_use` clears the unit it
+  replaces.
+- `Dwelling.add_equipment(equipment)` adds a unit to the live roster, before the
+  first step and mid-run.
+- `Dwelling.replace_equipment(name, equipment)` replaces the named live unit
+  with a fresh unit carrying the supplied configuration.
+
+The accepted classes are the union `hares.BlueprintEquipmentInput` for
+blueprints and the wider `hares.EquipmentInput` for live mutations: all typed
+HVAC configs (`GasFurnace`, `ElectricFurnace`, `AirConditioner`, `RoomAC`,
+`ASHPHeater`, `ASHPCooler`, `MSHPHeater`, `MSHPCooler`, `GSHPHeater`,
+`GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`),
+all five water heaters (`GasWaterHeater`, `ElectricResistanceWH`,
+`HeatPumpWH`, `TanklessWaterHeater`, `IndirectTank`), both appliance configs
+(`CookingRange`, `ClothesDryer`), and for live mutations also `Battery`, `PV`,
+`EV`, `ProtocolBridge`, and `CustomEquipment`. The specialized `add_battery`,
+`add_pv`, `add_ev`, `add_ev_with_driver`, `add_protocol_bridge`, and
+`add_custom_equipment` methods keep their existing signatures and paths.
+
+A typed HVAC, water-heater, or appliance config lowers through the shared spec
+pipeline in both entry points: defaults and DX resolution, `autosize=True`
+capacity and tank sizing, live fluid-loop allocation (an `IndirectTank` is
+coupled to a declared boiler fluid loop and never invents one), and schedule
+injection. `Battery`, `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment` keep
+their specialized construction and host-equipment paths. Each accepted live mutation
+refreshes `Dwelling.resolved_model()` (including `hvac_controller`, `der_1547`,
+and `inverter_capacity_va`), `Dwelling.hvac_stage_table()`, and the live port
+table; a rejected mutation leaves the dwelling unchanged. A mid-run change may
+introduce a new `Thermal`, `Humidity` (including dynamic-duct heating), or
+non-conflicting `Fluid` port, and introduces a new end use while the active
+report schema stays frozen and `RunMetrics` end-use accounting evolves.
+Removing or replacing equipment invalidates observation plans compiled
+against its old `EquipmentId`; recompile with
+`Dwelling.observation_plan(fields)`.
+Checkpoints restore onto the same equipment roster, port layout, and
+report/metrics layout they were saved with; reconstruction onto a different
+roster or output layout is not supported. Live HVAC autosizing sizes against
+an assembly-reference clone whose runtime warm starts (exterior-skin and
+interior-surface temperatures and per-step coupling caches) reset to their
+construction-time values, so a unit added or replaced after warmup or stepping
+matches blueprint assembly bitwise.
+
+Heat-pump heater wrappers `ASHPHeater` and `MSHPHeater` expose keyword-only
+`cop`, `hp_lockout_temp_c`, and `er_lockout_temp_c`; `cop` maps to the `COP`
+rating kind and conflicts with `hspf`, `rating`, or `stage_eirs`.
+`GasWaterHeater`, `ElectricResistanceWH`, and `HeatPumpWH` expose
+`ua_w_per_k` (finite and positive) and `jacket_r_value_m2_k_w` (finite and
+non-negative). `GSHPHeater` and `GSHPCooler` expose the ground-loop borehole
+geometry and circulation-pump parameters. `CookingRange` accepts gas,
+electric, and induction declarations (`fuel_type`, `is_induction`), and
+`ClothesDryer` accepts gas and electric/heat-pump declarations (`fuel_type`,
+`vented`, `combined_energy_factor`); both accept annual energy, power/timing,
+and gain overrides. The physics is described in
+[equipment/hvac.md](equipment/hvac.md) and
+[equipment/water-heater.md](equipment/water-heater.md).
 
 ## DER grid codes and live updates
 
@@ -1012,11 +1074,12 @@ A custom equipment joins a dwelling one of two ways.
   its own instance and no mutable state is aliased between them. A
   non-callable is refused eagerly with `TypeError`.
 - `Dwelling.add_custom_equipment(equipment)` registers a built instance
-  directly, and `Dwelling.replace_equipment(name, equipment)` replaces an
-  existing unit (including a custom one) by name. Both assign the final
-  equipment id, inject the resolved electrical service and run `init`
-  before the roster commits, so a rejected candidate leaves the dwelling
-  unchanged.
+  directly, `Dwelling.add_equipment(equipment)` passes it through the live
+  `EquipmentInput` dispatch, and `Dwelling.replace_equipment(name, equipment)`
+  replaces an existing unit (including a custom one) by name. Every direct
+  registration entrance assigns the final equipment id, injects the resolved
+  electrical service and runs `init` before the roster commits, so a rejected
+  candidate leaves the dwelling unchanged.
 
 An instance is owned by exactly one dwelling: registering an already
 attached instance fails with `ValueError`, and the instance is released when
@@ -2050,6 +2113,22 @@ Maturin builds against the Python in the active virtualenv. Verify with
   exponential-backward-Euler operator", "The ideal-capacity solve nets the
   current step's environmental and non-HVAC port input vectors", and
   `docs/alignment/DIVERGENCES.md` D-067.
+- 2026-12-21: Live equipment spec roster and additive resolved-parameter
+  read-back. Gas, electric-resistance, and heat-pump storage water heaters now
+  publish the configured `ua_w_per_k` and, when set, `jacket_r_value_m2_k_w`
+  in the resolved-parameter read-back (the tank heat-loss values the physics
+  already used; numeric outputs, frames, and metrics are unchanged). Live HVAC
+  autosizing resets the assembly-reference clone's runtime warm starts to their
+  construction-time values before design-day sizing, so a unit added or
+  replaced after warmup or stepping matches blueprint assembly bitwise. All
+  twelve golden manifests were re-captured cleanly from the final source
+  revision with bitwise-identical payloads: `consumer_shape_900s`,
+  `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst` (under
+  `-F dst`), `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`.
 
 - 2026-12-20: Dynamic duct thermal and airflow modeling, direction-aware
   duct-zone exfiltration, corrected static ASHRAE 152 fallback, and supply-only

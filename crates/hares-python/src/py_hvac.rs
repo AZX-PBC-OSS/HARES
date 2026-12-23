@@ -12,7 +12,7 @@ use hares_equipment::hvac::heating_config::{
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig,
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
-use hares_input::{EquipmentSpec, HvacRating};
+use hares_input::{EquipmentSpec, HvacRating, HvacRatingKind};
 use hares_physics::hvac_ratings::ashp_single_speed_hspf_to_eir_47;
 use hares_types::FuelType;
 use pyo3::exceptions::PyValueError;
@@ -112,6 +112,8 @@ enum SecondaryMotor {
     FanOnly,
     /// A pump-only unit: a `fan` override is refused.
     PumpOnly,
+    /// A unit with both a blower fan and a circulation pump (GSHP/WSHP).
+    FanAndPump,
 }
 
 /// Parse the `secondary_pf` keyword into the strict typed override and
@@ -135,6 +137,7 @@ fn parse_secondary_pf(
     let checked = match motor {
         SecondaryMotor::FanOnly => pf.validate_fan_only(context),
         SecondaryMotor::PumpOnly => pf.validate_pump_only(context),
+        SecondaryMotor::FanAndPump => pf.validate(context),
     };
     checked.map_err(|err| PyValueError::new_err(err.to_string()))?;
     Ok(Some(pf))
@@ -219,6 +222,31 @@ fn dx_extensions(
         plf_cd,
         min_compressor_fraction,
     })
+}
+
+/// Reject `cop` combined with another efficiency declaration: they state the
+/// same quantity, and silently preferring one would hide the caller's mistake.
+fn reject_cop_conflict(
+    context: &str,
+    cop: Option<f64>,
+    conflicts: &[(&str, bool)],
+) -> PyResult<()> {
+    if cop.is_none() {
+        return Ok(());
+    }
+    let named: Vec<&str> = conflicts
+        .iter()
+        .filter(|(_, present)| *present)
+        .map(|(name, _)| *name)
+        .collect();
+    if named.is_empty() {
+        return Ok(());
+    }
+    Err(PyValueError::new_err(format!(
+        "{context}: 'cop' conflicts with {}; supply either cop or the other \
+         efficiency declaration, not both",
+        named.join(", ")
+    )))
 }
 
 /// Reject `rating` combined with an explicit scalar efficiency: the two state
@@ -1054,6 +1082,17 @@ pub struct PyASHPHeater {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// Rated heating COP at the 47 F AHRI rated point; mapped to
+    /// `HvacRatingKind::Cop` through composition-time resolution.
+    #[pyo3(get)]
+    pub cop: Option<f64>,
+    /// Outdoor temperature below which the compressor is locked out, Celsius.
+    #[pyo3(get)]
+    pub hp_lockout_temp_c: Option<f64>,
+    /// Outdoor temperature above which electric-resistance backup is locked
+    /// out, Celsius.
+    #[pyo3(get)]
+    pub er_lockout_temp_c: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
     /// The caller-declared secondary fan power-factor override.
@@ -1063,7 +1102,7 @@ pub struct PyASHPHeater {
 #[pymethods]
 impl PyASHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, is_mini_split=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None, electrical_bus_id=None, cop=None, hp_lockout_temp_c=None, er_lockout_temp_c=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1087,6 +1126,9 @@ impl PyASHPHeater {
         min_compressor_fraction: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
         electrical_bus_id: Option<u16>,
+        cop: Option<&Bound<'_, PyAny>>,
+        hp_lockout_temp_c: Option<&Bound<'_, PyAny>>,
+        er_lockout_temp_c: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1105,7 +1147,6 @@ impl PyASHPHeater {
         {
             return Err(PyValueError::new_err("ASHPHeater: hspf must be positive"));
         }
-        let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
         let dx = dx_extensions(
             curves,
             rating,
@@ -1116,7 +1157,29 @@ impl PyASHPHeater {
             None,
             min_compressor_fraction,
         )?;
+        let cop = crate::utils::optional_finite_f64(cop, "ASHPHeater: cop")?;
+        if let Some(v) = cop
+            && v <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "ASHPHeater: cop must be positive and finite",
+            ));
+        }
+        let hp_lockout_temp_c =
+            crate::utils::optional_finite_f64(hp_lockout_temp_c, "ASHPHeater: hp_lockout_temp_c")?;
+        let er_lockout_temp_c =
+            crate::utils::optional_finite_f64(er_lockout_temp_c, "ASHPHeater: er_lockout_temp_c")?;
         reject_rating_conflict("ASHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
+        reject_cop_conflict(
+            "ASHPHeater",
+            cop,
+            &[
+                ("hspf", hspf.is_some()),
+                ("rating", dx.rating.is_some()),
+                ("stage_eirs", dx.stage_eirs.is_some()),
+            ],
+        )?;
+        let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
         let secondary_pf = parse_secondary_pf("ASHPHeater", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             electrical_bus_id,
@@ -1133,6 +1196,9 @@ impl PyASHPHeater {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            cop,
+            hp_lockout_temp_c,
+            er_lockout_temp_c,
             dx,
             secondary_pf,
         })
@@ -1218,6 +1284,9 @@ fn heat_pump_heater_spec(
     heating_setpoint_c: Option<f64>,
     cooling_setpoint_c: Option<f64>,
     oversizing_factor: Option<f64>,
+    cop: Option<f64>,
+    hp_lockout_temp_c: Option<f64>,
+    er_lockout_temp_c: Option<f64>,
     dx: &DxExtensions,
     secondary_pf: &Option<SecondaryMotorPfConfig>,
 ) -> PyResult<EquipmentSpec> {
@@ -1226,10 +1295,11 @@ fn heat_pump_heater_spec(
     } else {
         "ASHP Heater"
     };
-    // A caller-declared rating carries the efficiency; the resolver folds it
-    // into the analytical EIR. A measured stage-EIR table supplies an omitted
-    // scalar during composition, so neither path takes the class default.
-    let use_rating = dx.rating.is_some();
+    // A caller-declared rating or COP carries the efficiency; the resolver
+    // folds it into the analytical EIR. A measured stage-EIR table supplies an
+    // omitted scalar during composition, so neither path takes the class
+    // default.
+    let use_rating = dx.rating.is_some() || cop.is_some();
     let hspf_value = hspf.unwrap_or(8.2);
     // The 47 F gross rated EIR follows the OpenStudio-HPXML regression, not
     // the seasonal HSPF reciprocal; an out-of-domain rating fails closed
@@ -1250,6 +1320,14 @@ fn heat_pump_heater_spec(
             params.insert("efficiency_hspf".into(), json!(hspf_value));
         }
     }
+    if let Some(cop) = cop {
+        params.insert(
+            "rating".into(),
+            to_json_value(&HvacRating::new(HvacRatingKind::Cop, cop), "rating")?,
+        );
+    }
+    insert_opt(&mut params, "hp_lockout_temp_c", hp_lockout_temp_c);
+    insert_opt(&mut params, "er_lockout_temp_c", er_lockout_temp_c);
     insert_opt(&mut params, "is_mini_split", is_mini_split);
     insert_opt(&mut params, "zone_id", zone_id);
     insert_opt(&mut params, "backup_capacity_w", backup_capacity_w);
@@ -1290,6 +1368,8 @@ fn heat_pump_heater_spec(
         };
         let cfg = HeatPumpHeaterConfig {
             common,
+            hp_lockout_temp_c,
+            er_lockout_temp_c,
             ..HeatPumpHeaterConfig::default()
         };
         Some(
@@ -1316,6 +1396,9 @@ pub fn ashp_heater_spec_from_py(hp: &PyASHPHeater) -> PyResult<EquipmentSpec> {
         hp.heating_setpoint_c,
         hp.cooling_setpoint_c,
         hp.oversizing_factor,
+        hp.cop,
+        hp.hp_lockout_temp_c,
+        hp.er_lockout_temp_c,
         &hp.dx,
         &hp.secondary_pf,
     )
@@ -1792,6 +1875,17 @@ pub struct PyMSHPHeater {
     pub cooling_setpoint_c: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    /// Rated heating COP at the 47 F AHRI rated point; mapped to
+    /// `HvacRatingKind::Cop` through composition-time resolution.
+    #[pyo3(get)]
+    pub cop: Option<f64>,
+    /// Outdoor temperature below which the compressor is locked out, Celsius.
+    #[pyo3(get)]
+    pub hp_lockout_temp_c: Option<f64>,
+    /// Outdoor temperature above which electric-resistance backup is locked
+    /// out, Celsius.
+    #[pyo3(get)]
+    pub er_lockout_temp_c: Option<f64>,
     /// The caller-declared DX extensions, kept verbatim.
     pub(crate) dx: DxExtensions,
     /// The caller-declared secondary fan power-factor override.
@@ -1801,7 +1895,7 @@ pub struct PyMSHPHeater {
 #[pymethods]
 impl PyMSHPHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, hspf=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, curves=None, rating=None, stage_capacities_w=None, stage_eirs=None, speed_control_mode=None, min_compressor_fraction=None, secondary_pf=None, electrical_bus_id=None, cop=None, hp_lockout_temp_c=None, er_lockout_temp_c=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -1824,6 +1918,9 @@ impl PyMSHPHeater {
         min_compressor_fraction: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
         electrical_bus_id: Option<u16>,
+        cop: Option<&Bound<'_, PyAny>>,
+        hp_lockout_temp_c: Option<&Bound<'_, PyAny>>,
+        er_lockout_temp_c: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
@@ -1842,7 +1939,6 @@ impl PyMSHPHeater {
         {
             return Err(PyValueError::new_err("MSHPHeater: hspf must be positive"));
         }
-        let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
         let dx = dx_extensions(
             curves,
             rating,
@@ -1853,7 +1949,29 @@ impl PyMSHPHeater {
             None,
             min_compressor_fraction,
         )?;
+        let cop = crate::utils::optional_finite_f64(cop, "MSHPHeater: cop")?;
+        if let Some(v) = cop
+            && v <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "MSHPHeater: cop must be positive and finite",
+            ));
+        }
+        let hp_lockout_temp_c =
+            crate::utils::optional_finite_f64(hp_lockout_temp_c, "MSHPHeater: hp_lockout_temp_c")?;
+        let er_lockout_temp_c =
+            crate::utils::optional_finite_f64(er_lockout_temp_c, "MSHPHeater: er_lockout_temp_c")?;
         reject_rating_conflict("MSHPHeater", &dx.rating, &[("hspf", hspf.is_some())])?;
+        reject_cop_conflict(
+            "MSHPHeater",
+            cop,
+            &[
+                ("hspf", hspf.is_some()),
+                ("rating", dx.rating.is_some()),
+                ("stage_eirs", dx.stage_eirs.is_some()),
+            ],
+        )?;
+        let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
         let secondary_pf = parse_secondary_pf("MSHPHeater", secondary_pf, SecondaryMotor::FanOnly)?;
         Ok(Self {
             electrical_bus_id,
@@ -1869,6 +1987,9 @@ impl PyMSHPHeater {
             heating_setpoint_c,
             cooling_setpoint_c,
             oversizing_factor,
+            cop,
+            hp_lockout_temp_c,
+            er_lockout_temp_c,
             dx,
             secondary_pf,
         })
@@ -1950,8 +2071,812 @@ pub fn mshp_heater_spec_from_py(hp: &PyMSHPHeater) -> PyResult<EquipmentSpec> {
         hp.heating_setpoint_c,
         hp.cooling_setpoint_c,
         hp.oversizing_factor,
+        hp.cop,
+        hp.hp_lockout_temp_c,
+        hp.er_lockout_temp_c,
         &hp.dx,
         &hp.secondary_pf,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// GSHPHeater / GSHPCooler
+// ---------------------------------------------------------------------------
+
+/// Ground-loop borehole geometry and circulation-pump fields shared by the two
+/// ground-source heat pump wrappers.
+#[derive(Debug, Clone, Default)]
+struct GroundLoopFields {
+    borehole_depth_m: Option<f64>,
+    borehole_radius_m: Option<f64>,
+    borehole_shank_spacing_m: Option<f64>,
+    number_of_boreholes: Option<u32>,
+    borehole_soil_conductivity_w_per_m_k: Option<f64>,
+    borehole_soil_diffusivity_m2_per_day: Option<f64>,
+    borehole_grout_conductivity_w_per_m_k: Option<f64>,
+    borehole_pipe_outer_radius_m: Option<f64>,
+    borehole_pipe_inner_radius_m: Option<f64>,
+    borehole_pipe_conductivity_w_per_m_k: Option<f64>,
+    pump_loop_depth_m: Option<f64>,
+    pump_pipe_diameter_m: Option<f64>,
+    pump_flow_rate_m3_per_s: Option<f64>,
+    pump_efficiency: Option<f64>,
+    pump_motor_efficiency: Option<f64>,
+    pump_system_head_loss_m: Option<f64>,
+}
+
+impl GroundLoopFields {
+    fn insert_params(&self, params: &mut Map<String, Value>) {
+        for (key, value) in [
+            ("borehole_depth_m", self.borehole_depth_m),
+            ("borehole_radius_m", self.borehole_radius_m),
+            ("borehole_shank_spacing_m", self.borehole_shank_spacing_m),
+            (
+                "borehole_soil_conductivity_w_per_m_k",
+                self.borehole_soil_conductivity_w_per_m_k,
+            ),
+            (
+                "borehole_soil_diffusivity_m2_per_day",
+                self.borehole_soil_diffusivity_m2_per_day,
+            ),
+            (
+                "borehole_grout_conductivity_w_per_m_k",
+                self.borehole_grout_conductivity_w_per_m_k,
+            ),
+            (
+                "borehole_pipe_outer_radius_m",
+                self.borehole_pipe_outer_radius_m,
+            ),
+            (
+                "borehole_pipe_inner_radius_m",
+                self.borehole_pipe_inner_radius_m,
+            ),
+            (
+                "borehole_pipe_conductivity_w_per_m_k",
+                self.borehole_pipe_conductivity_w_per_m_k,
+            ),
+            ("pump_loop_depth_m", self.pump_loop_depth_m),
+            ("pump_pipe_diameter_m", self.pump_pipe_diameter_m),
+            ("pump_flow_rate_m3_per_s", self.pump_flow_rate_m3_per_s),
+            ("pump_efficiency", self.pump_efficiency),
+            ("pump_motor_efficiency", self.pump_motor_efficiency),
+            ("pump_system_head_loss_m", self.pump_system_head_loss_m),
+        ] {
+            insert_opt(params, key, value);
+        }
+        insert_opt(params, "number_of_boreholes", self.number_of_boreholes);
+    }
+
+    fn apply_to_common(&self, common: &mut HeatPumpCommonConfig) {
+        common.borehole_depth_m = self.borehole_depth_m;
+        common.borehole_radius_m = self.borehole_radius_m;
+        common.borehole_shank_spacing_m = self.borehole_shank_spacing_m;
+        common.number_of_boreholes = self.number_of_boreholes;
+        common.borehole_soil_conductivity_w_per_m_k = self.borehole_soil_conductivity_w_per_m_k;
+        common.borehole_soil_diffusivity_m2_per_day = self.borehole_soil_diffusivity_m2_per_day;
+        common.borehole_grout_conductivity_w_per_m_k = self.borehole_grout_conductivity_w_per_m_k;
+        common.borehole_pipe_outer_radius_m = self.borehole_pipe_outer_radius_m;
+        common.borehole_pipe_inner_radius_m = self.borehole_pipe_inner_radius_m;
+        common.borehole_pipe_conductivity_w_per_m_k = self.borehole_pipe_conductivity_w_per_m_k;
+        common.pump_loop_depth_m = self.pump_loop_depth_m;
+        common.pump_pipe_diameter_m = self.pump_pipe_diameter_m;
+        common.pump_flow_rate_m3_per_s = self.pump_flow_rate_m3_per_s;
+        common.pump_efficiency = self.pump_efficiency;
+        common.pump_motor_efficiency = self.pump_motor_efficiency;
+        common.pump_system_head_loss_m = self.pump_system_head_loss_m;
+    }
+}
+
+fn positive_ground_field(
+    context: &str,
+    field: &str,
+    value: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<f64>> {
+    let parsed = crate::utils::optional_finite_f64(value, &format!("{context}: {field}"))?;
+    if let Some(v) = parsed
+        && v <= 0.0
+    {
+        return Err(PyValueError::new_err(format!(
+            "{context}: {field} must be finite and positive, got {v}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn non_negative_ground_field(
+    context: &str,
+    field: &str,
+    value: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<f64>> {
+    let parsed = crate::utils::optional_finite_f64(value, &format!("{context}: {field}"))?;
+    if let Some(v) = parsed
+        && v < 0.0
+    {
+        return Err(PyValueError::new_err(format!(
+            "{context}: {field} must be finite and non-negative, got {v}"
+        )));
+    }
+    Ok(parsed)
+}
+
+fn efficiency_ground_field(
+    context: &str,
+    field: &str,
+    value: Option<&Bound<'_, PyAny>>,
+) -> PyResult<Option<f64>> {
+    let parsed = crate::utils::optional_finite_f64(value, &format!("{context}: {field}"))?;
+    if let Some(v) = parsed
+        && (v <= 0.0 || v > 1.0)
+    {
+        return Err(PyValueError::new_err(format!(
+            "{context}: {field} must be finite and in (0, 1], got {v}"
+        )));
+    }
+    Ok(parsed)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_ground_loop_fields(
+    context: &str,
+    borehole_depth_m: Option<&Bound<'_, PyAny>>,
+    borehole_radius_m: Option<&Bound<'_, PyAny>>,
+    borehole_shank_spacing_m: Option<&Bound<'_, PyAny>>,
+    number_of_boreholes: Option<u32>,
+    borehole_soil_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+    borehole_soil_diffusivity_m2_per_day: Option<&Bound<'_, PyAny>>,
+    borehole_grout_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+    borehole_pipe_outer_radius_m: Option<&Bound<'_, PyAny>>,
+    borehole_pipe_inner_radius_m: Option<&Bound<'_, PyAny>>,
+    borehole_pipe_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+    pump_loop_depth_m: Option<&Bound<'_, PyAny>>,
+    pump_pipe_diameter_m: Option<&Bound<'_, PyAny>>,
+    pump_flow_rate_m3_per_s: Option<&Bound<'_, PyAny>>,
+    pump_efficiency: Option<&Bound<'_, PyAny>>,
+    pump_motor_efficiency: Option<&Bound<'_, PyAny>>,
+    pump_system_head_loss_m: Option<&Bound<'_, PyAny>>,
+) -> PyResult<GroundLoopFields> {
+    if number_of_boreholes == Some(0) {
+        return Err(PyValueError::new_err(format!(
+            "{context}: number_of_boreholes must be positive"
+        )));
+    }
+    Ok(GroundLoopFields {
+        borehole_depth_m: positive_ground_field(context, "borehole_depth_m", borehole_depth_m)?,
+        borehole_radius_m: positive_ground_field(context, "borehole_radius_m", borehole_radius_m)?,
+        borehole_shank_spacing_m: positive_ground_field(
+            context,
+            "borehole_shank_spacing_m",
+            borehole_shank_spacing_m,
+        )?,
+        number_of_boreholes,
+        borehole_soil_conductivity_w_per_m_k: positive_ground_field(
+            context,
+            "borehole_soil_conductivity_w_per_m_k",
+            borehole_soil_conductivity_w_per_m_k,
+        )?,
+        borehole_soil_diffusivity_m2_per_day: positive_ground_field(
+            context,
+            "borehole_soil_diffusivity_m2_per_day",
+            borehole_soil_diffusivity_m2_per_day,
+        )?,
+        borehole_grout_conductivity_w_per_m_k: positive_ground_field(
+            context,
+            "borehole_grout_conductivity_w_per_m_k",
+            borehole_grout_conductivity_w_per_m_k,
+        )?,
+        borehole_pipe_outer_radius_m: positive_ground_field(
+            context,
+            "borehole_pipe_outer_radius_m",
+            borehole_pipe_outer_radius_m,
+        )?,
+        borehole_pipe_inner_radius_m: positive_ground_field(
+            context,
+            "borehole_pipe_inner_radius_m",
+            borehole_pipe_inner_radius_m,
+        )?,
+        borehole_pipe_conductivity_w_per_m_k: positive_ground_field(
+            context,
+            "borehole_pipe_conductivity_w_per_m_k",
+            borehole_pipe_conductivity_w_per_m_k,
+        )?,
+        pump_loop_depth_m: positive_ground_field(context, "pump_loop_depth_m", pump_loop_depth_m)?,
+        pump_pipe_diameter_m: positive_ground_field(
+            context,
+            "pump_pipe_diameter_m",
+            pump_pipe_diameter_m,
+        )?,
+        pump_flow_rate_m3_per_s: positive_ground_field(
+            context,
+            "pump_flow_rate_m3_per_s",
+            pump_flow_rate_m3_per_s,
+        )?,
+        pump_efficiency: efficiency_ground_field(context, "pump_efficiency", pump_efficiency)?,
+        pump_motor_efficiency: efficiency_ground_field(
+            context,
+            "pump_motor_efficiency",
+            pump_motor_efficiency,
+        )?,
+        pump_system_head_loss_m: non_negative_ground_field(
+            context,
+            "pump_system_head_loss_m",
+            pump_system_head_loss_m,
+        )?,
+    })
+}
+
+/// Ground-source (water-to-air) heat pump in heating mode (`GSHP Heater`).
+/// Supports autosizing when `autosize=True`.
+#[pyclass(name = "GSHPHeater", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyGSHPHeater {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
+    #[pyo3(get)]
+    pub autosize: bool,
+    #[pyo3(get)]
+    pub capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub cop: Option<f64>,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+    #[pyo3(get)]
+    pub backup_capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub backup_fuel: Option<String>,
+    pub(crate) backup_fuel_parsed: Option<FuelType>,
+    #[pyo3(get)]
+    pub fan_power_w: Option<f64>,
+    #[pyo3(get)]
+    pub heating_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub oversizing_factor: Option<f64>,
+    #[pyo3(get)]
+    pub hp_lockout_temp_c: Option<f64>,
+    #[pyo3(get)]
+    pub er_lockout_temp_c: Option<f64>,
+    ground: GroundLoopFields,
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
+}
+
+#[pymethods]
+impl PyGSHPHeater {
+    #[new]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, cop=None, zone_id=None, backup_capacity_w=None, backup_fuel=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, hp_lockout_temp_c=None, er_lockout_temp_c=None, borehole_depth_m=None, borehole_radius_m=None, borehole_shank_spacing_m=None, number_of_boreholes=None, borehole_soil_conductivity_w_per_m_k=None, borehole_soil_diffusivity_m2_per_day=None, borehole_grout_conductivity_w_per_m_k=None, borehole_pipe_outer_radius_m=None, borehole_pipe_inner_radius_m=None, borehole_pipe_conductivity_w_per_m_k=None, pump_loop_depth_m=None, pump_pipe_diameter_m=None, pump_flow_rate_m3_per_s=None, pump_efficiency=None, pump_motor_efficiency=None, pump_system_head_loss_m=None, secondary_pf=None, electrical_bus_id=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        autosize: bool,
+        capacity_w: Option<f64>,
+        cop: Option<&Bound<'_, PyAny>>,
+        zone_id: Option<u16>,
+        backup_capacity_w: Option<f64>,
+        backup_fuel: Option<String>,
+        fan_power_w: Option<f64>,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        oversizing_factor: Option<f64>,
+        hp_lockout_temp_c: Option<&Bound<'_, PyAny>>,
+        er_lockout_temp_c: Option<&Bound<'_, PyAny>>,
+        borehole_depth_m: Option<&Bound<'_, PyAny>>,
+        borehole_radius_m: Option<&Bound<'_, PyAny>>,
+        borehole_shank_spacing_m: Option<&Bound<'_, PyAny>>,
+        number_of_boreholes: Option<u32>,
+        borehole_soil_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+        borehole_soil_diffusivity_m2_per_day: Option<&Bound<'_, PyAny>>,
+        borehole_grout_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+        borehole_pipe_outer_radius_m: Option<&Bound<'_, PyAny>>,
+        borehole_pipe_inner_radius_m: Option<&Bound<'_, PyAny>>,
+        borehole_pipe_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+        pump_loop_depth_m: Option<&Bound<'_, PyAny>>,
+        pump_pipe_diameter_m: Option<&Bound<'_, PyAny>>,
+        pump_flow_rate_m3_per_s: Option<&Bound<'_, PyAny>>,
+        pump_efficiency: Option<&Bound<'_, PyAny>>,
+        pump_motor_efficiency: Option<&Bound<'_, PyAny>>,
+        pump_system_head_loss_m: Option<&Bound<'_, PyAny>>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
+    ) -> PyResult<Self> {
+        if !autosize && capacity_w.is_none() {
+            return Err(PyValueError::new_err(
+                "GSHPHeater: capacity_w is required when autosize=False",
+            ));
+        }
+        if let Some(v) = capacity_w
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "GSHPHeater: capacity_w must be positive and finite",
+            ));
+        }
+        let cop = crate::utils::optional_finite_f64(cop, "GSHPHeater: cop")?;
+        if let Some(v) = cop
+            && v <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "GSHPHeater: cop must be positive and finite",
+            ));
+        }
+        let hp_lockout_temp_c =
+            crate::utils::optional_finite_f64(hp_lockout_temp_c, "GSHPHeater: hp_lockout_temp_c")?;
+        let er_lockout_temp_c =
+            crate::utils::optional_finite_f64(er_lockout_temp_c, "GSHPHeater: er_lockout_temp_c")?;
+        if let Some(v) = backup_capacity_w
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "GSHPHeater: backup_capacity_w must be finite and non-negative",
+            ));
+        }
+        if let Some(v) = fan_power_w
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "GSHPHeater: fan_power_w must be finite and non-negative",
+            ));
+        }
+        let backup_fuel_parsed = parse_fuel_type(backup_fuel.as_deref())?;
+        let ground = parse_ground_loop_fields(
+            "GSHPHeater",
+            borehole_depth_m,
+            borehole_radius_m,
+            borehole_shank_spacing_m,
+            number_of_boreholes,
+            borehole_soil_conductivity_w_per_m_k,
+            borehole_soil_diffusivity_m2_per_day,
+            borehole_grout_conductivity_w_per_m_k,
+            borehole_pipe_outer_radius_m,
+            borehole_pipe_inner_radius_m,
+            borehole_pipe_conductivity_w_per_m_k,
+            pump_loop_depth_m,
+            pump_pipe_diameter_m,
+            pump_flow_rate_m3_per_s,
+            pump_efficiency,
+            pump_motor_efficiency,
+            pump_system_head_loss_m,
+        )?;
+        let secondary_pf =
+            parse_secondary_pf("GSHPHeater", secondary_pf, SecondaryMotor::FanAndPump)?;
+        Ok(Self {
+            electrical_bus_id,
+            name,
+            autosize,
+            capacity_w,
+            cop,
+            zone_id,
+            backup_capacity_w,
+            backup_fuel,
+            backup_fuel_parsed,
+            fan_power_w,
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            oversizing_factor,
+            hp_lockout_temp_c,
+            er_lockout_temp_c,
+            ground,
+            secondary_pf,
+        })
+    }
+
+    /// The number of boreholes in the ground loop, or None.
+    #[getter]
+    fn number_of_boreholes(&self) -> Option<u32> {
+        self.ground.number_of_boreholes
+    }
+
+    #[getter]
+    fn borehole_depth_m(&self) -> Option<f64> {
+        self.ground.borehole_depth_m
+    }
+    #[getter]
+    fn borehole_radius_m(&self) -> Option<f64> {
+        self.ground.borehole_radius_m
+    }
+    #[getter]
+    fn borehole_shank_spacing_m(&self) -> Option<f64> {
+        self.ground.borehole_shank_spacing_m
+    }
+    #[getter]
+    fn borehole_soil_conductivity_w_per_m_k(&self) -> Option<f64> {
+        self.ground.borehole_soil_conductivity_w_per_m_k
+    }
+    #[getter]
+    fn borehole_soil_diffusivity_m2_per_day(&self) -> Option<f64> {
+        self.ground.borehole_soil_diffusivity_m2_per_day
+    }
+    #[getter]
+    fn borehole_grout_conductivity_w_per_m_k(&self) -> Option<f64> {
+        self.ground.borehole_grout_conductivity_w_per_m_k
+    }
+    #[getter]
+    fn borehole_pipe_outer_radius_m(&self) -> Option<f64> {
+        self.ground.borehole_pipe_outer_radius_m
+    }
+    #[getter]
+    fn borehole_pipe_inner_radius_m(&self) -> Option<f64> {
+        self.ground.borehole_pipe_inner_radius_m
+    }
+    #[getter]
+    fn borehole_pipe_conductivity_w_per_m_k(&self) -> Option<f64> {
+        self.ground.borehole_pipe_conductivity_w_per_m_k
+    }
+    #[getter]
+    fn pump_loop_depth_m(&self) -> Option<f64> {
+        self.ground.pump_loop_depth_m
+    }
+    #[getter]
+    fn pump_pipe_diameter_m(&self) -> Option<f64> {
+        self.ground.pump_pipe_diameter_m
+    }
+    #[getter]
+    fn pump_flow_rate_m3_per_s(&self) -> Option<f64> {
+        self.ground.pump_flow_rate_m3_per_s
+    }
+    #[getter]
+    fn pump_efficiency(&self) -> Option<f64> {
+        self.ground.pump_efficiency
+    }
+    #[getter]
+    fn pump_motor_efficiency(&self) -> Option<f64> {
+        self.ground.pump_motor_efficiency
+    }
+    #[getter]
+    fn pump_system_head_loss_m(&self) -> Option<f64> {
+        self.ground.pump_system_head_loss_m
+    }
+
+    /// The caller-declared secondary motor power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GSHPHeater(name={:?}, autosize={}, capacity_w={:?})",
+            self.name, self.autosize, self.capacity_w
+        )
+    }
+}
+
+pub fn gshp_heater_spec_from_py(hp: &PyGSHPHeater) -> PyResult<EquipmentSpec> {
+    let mut params = Map::new();
+    if hp.autosize {
+        params.insert("autosize_heating".into(), json!(true));
+    }
+    insert_opt(&mut params, "heating_capacity_w", hp.capacity_w);
+    insert_opt(&mut params, "efficiency_cop", hp.cop);
+    insert_opt(&mut params, "hp_lockout_temp_c", hp.hp_lockout_temp_c);
+    insert_opt(&mut params, "er_lockout_temp_c", hp.er_lockout_temp_c);
+    insert_opt(&mut params, "zone_id", hp.zone_id);
+    insert_opt(&mut params, "backup_capacity_w", hp.backup_capacity_w);
+    if let Some(fuel) = hp.backup_fuel.as_deref() {
+        params.insert("backup_fuel".into(), json!(fuel));
+    }
+    insert_opt(&mut params, "fan_power_w", hp.fan_power_w);
+    insert_opt(&mut params, "heating_setpoint_c", hp.heating_setpoint_c);
+    insert_opt(&mut params, "cooling_setpoint_c", hp.cooling_setpoint_c);
+    if hp.autosize
+        && let Some(v) = hp.oversizing_factor
+    {
+        params.insert("autosize_heating_factor".into(), json!(v));
+    }
+    hp.ground.insert_params(&mut params);
+    insert_secondary_pf_params(&mut params, &hp.secondary_pf)?;
+
+    let typed_config = if hp.autosize {
+        None
+    } else {
+        let mut common = HeatPumpCommonConfig {
+            heating_capacity_w: hp.capacity_w,
+            heating_eir: hp.cop.map(|cop| 1.0 / cop),
+            zone_id: hp.zone_id,
+            backup_capacity_w: hp.backup_capacity_w,
+            backup_fuel: hp.backup_fuel_parsed,
+            fan_power_w: hp.fan_power_w,
+            setpoint: setpoint_config(hp.heating_setpoint_c, hp.cooling_setpoint_c),
+            secondary_pf: hp.secondary_pf,
+            ..HeatPumpCommonConfig::default()
+        };
+        hp.ground.apply_to_common(&mut common);
+        let cfg = HeatPumpHeaterConfig {
+            common,
+            hp_lockout_temp_c: hp.hp_lockout_temp_c,
+            er_lockout_temp_c: hp.er_lockout_temp_c,
+            ..HeatPumpHeaterConfig::default()
+        };
+        Some(
+            EquipmentConfig::from_typed(hp.name.clone(), "GSHP Heater".to_string(), cfg)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        )
+    };
+
+    make_spec(
+        "GSHP Heater",
+        &hp.name,
+        FuelType::Electric,
+        params,
+        typed_config,
+    )
+}
+
+/// Ground-source (water-to-air) heat pump in cooling mode (`GSHP Cooler`).
+/// Supports autosizing when `autosize=True`.
+#[pyclass(name = "GSHPCooler", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyGSHPCooler {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
+    #[pyo3(get)]
+    pub autosize: bool,
+    #[pyo3(get)]
+    pub capacity_w: Option<f64>,
+    #[pyo3(get)]
+    pub eer: Option<f64>,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+    #[pyo3(get)]
+    pub shr: Option<f64>,
+    #[pyo3(get)]
+    pub fan_power_w: Option<f64>,
+    #[pyo3(get)]
+    pub heating_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub cooling_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub oversizing_factor: Option<f64>,
+    ground: GroundLoopFields,
+    pub(crate) secondary_pf: Option<SecondaryMotorPfConfig>,
+}
+
+#[pymethods]
+impl PyGSHPCooler {
+    #[new]
+    #[pyo3(signature = (name, autosize=true, capacity_w=None, eer=None, zone_id=None, shr=None, fan_power_w=None, heating_setpoint_c=None, cooling_setpoint_c=None, oversizing_factor=None, *, borehole_depth_m=None, borehole_radius_m=None, borehole_shank_spacing_m=None, number_of_boreholes=None, borehole_soil_conductivity_w_per_m_k=None, borehole_soil_diffusivity_m2_per_day=None, borehole_grout_conductivity_w_per_m_k=None, borehole_pipe_outer_radius_m=None, borehole_pipe_inner_radius_m=None, borehole_pipe_conductivity_w_per_m_k=None, pump_loop_depth_m=None, pump_pipe_diameter_m=None, pump_flow_rate_m3_per_s=None, pump_efficiency=None, pump_motor_efficiency=None, pump_system_head_loss_m=None, secondary_pf=None, electrical_bus_id=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        autosize: bool,
+        capacity_w: Option<f64>,
+        eer: Option<&Bound<'_, PyAny>>,
+        zone_id: Option<u16>,
+        shr: Option<f64>,
+        fan_power_w: Option<f64>,
+        heating_setpoint_c: Option<f64>,
+        cooling_setpoint_c: Option<f64>,
+        oversizing_factor: Option<f64>,
+        borehole_depth_m: Option<&Bound<'_, PyAny>>,
+        borehole_radius_m: Option<&Bound<'_, PyAny>>,
+        borehole_shank_spacing_m: Option<&Bound<'_, PyAny>>,
+        number_of_boreholes: Option<u32>,
+        borehole_soil_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+        borehole_soil_diffusivity_m2_per_day: Option<&Bound<'_, PyAny>>,
+        borehole_grout_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+        borehole_pipe_outer_radius_m: Option<&Bound<'_, PyAny>>,
+        borehole_pipe_inner_radius_m: Option<&Bound<'_, PyAny>>,
+        borehole_pipe_conductivity_w_per_m_k: Option<&Bound<'_, PyAny>>,
+        pump_loop_depth_m: Option<&Bound<'_, PyAny>>,
+        pump_pipe_diameter_m: Option<&Bound<'_, PyAny>>,
+        pump_flow_rate_m3_per_s: Option<&Bound<'_, PyAny>>,
+        pump_efficiency: Option<&Bound<'_, PyAny>>,
+        pump_motor_efficiency: Option<&Bound<'_, PyAny>>,
+        pump_system_head_loss_m: Option<&Bound<'_, PyAny>>,
+        secondary_pf: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<u16>,
+    ) -> PyResult<Self> {
+        if !autosize && capacity_w.is_none() {
+            return Err(PyValueError::new_err(
+                "GSHPCooler: capacity_w is required when autosize=False",
+            ));
+        }
+        if let Some(v) = capacity_w
+            && (v <= 0.0 || !v.is_finite())
+        {
+            return Err(PyValueError::new_err(
+                "GSHPCooler: capacity_w must be positive and finite",
+            ));
+        }
+        let eer = crate::utils::optional_finite_f64(eer, "GSHPCooler: eer")?;
+        if let Some(v) = eer
+            && v <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "GSHPCooler: eer must be positive and finite",
+            ));
+        }
+        if let Some(v) = shr
+            && (!v.is_finite() || !(0.0..=1.0).contains(&v))
+        {
+            return Err(PyValueError::new_err(
+                "GSHPCooler: shr must be finite and in [0, 1]",
+            ));
+        }
+        if let Some(v) = fan_power_w
+            && (!v.is_finite() || v < 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "GSHPCooler: fan_power_w must be finite and non-negative",
+            ));
+        }
+        let ground = parse_ground_loop_fields(
+            "GSHPCooler",
+            borehole_depth_m,
+            borehole_radius_m,
+            borehole_shank_spacing_m,
+            number_of_boreholes,
+            borehole_soil_conductivity_w_per_m_k,
+            borehole_soil_diffusivity_m2_per_day,
+            borehole_grout_conductivity_w_per_m_k,
+            borehole_pipe_outer_radius_m,
+            borehole_pipe_inner_radius_m,
+            borehole_pipe_conductivity_w_per_m_k,
+            pump_loop_depth_m,
+            pump_pipe_diameter_m,
+            pump_flow_rate_m3_per_s,
+            pump_efficiency,
+            pump_motor_efficiency,
+            pump_system_head_loss_m,
+        )?;
+        let secondary_pf =
+            parse_secondary_pf("GSHPCooler", secondary_pf, SecondaryMotor::FanAndPump)?;
+        Ok(Self {
+            electrical_bus_id,
+            name,
+            autosize,
+            capacity_w,
+            eer,
+            zone_id,
+            shr,
+            fan_power_w,
+            heating_setpoint_c,
+            cooling_setpoint_c,
+            oversizing_factor,
+            ground,
+            secondary_pf,
+        })
+    }
+
+    /// The number of boreholes in the ground loop, or None.
+    #[getter]
+    fn number_of_boreholes(&self) -> Option<u32> {
+        self.ground.number_of_boreholes
+    }
+
+    #[getter]
+    fn borehole_depth_m(&self) -> Option<f64> {
+        self.ground.borehole_depth_m
+    }
+    #[getter]
+    fn borehole_radius_m(&self) -> Option<f64> {
+        self.ground.borehole_radius_m
+    }
+    #[getter]
+    fn borehole_shank_spacing_m(&self) -> Option<f64> {
+        self.ground.borehole_shank_spacing_m
+    }
+    #[getter]
+    fn borehole_soil_conductivity_w_per_m_k(&self) -> Option<f64> {
+        self.ground.borehole_soil_conductivity_w_per_m_k
+    }
+    #[getter]
+    fn borehole_soil_diffusivity_m2_per_day(&self) -> Option<f64> {
+        self.ground.borehole_soil_diffusivity_m2_per_day
+    }
+    #[getter]
+    fn borehole_grout_conductivity_w_per_m_k(&self) -> Option<f64> {
+        self.ground.borehole_grout_conductivity_w_per_m_k
+    }
+    #[getter]
+    fn borehole_pipe_outer_radius_m(&self) -> Option<f64> {
+        self.ground.borehole_pipe_outer_radius_m
+    }
+    #[getter]
+    fn borehole_pipe_inner_radius_m(&self) -> Option<f64> {
+        self.ground.borehole_pipe_inner_radius_m
+    }
+    #[getter]
+    fn borehole_pipe_conductivity_w_per_m_k(&self) -> Option<f64> {
+        self.ground.borehole_pipe_conductivity_w_per_m_k
+    }
+    #[getter]
+    fn pump_loop_depth_m(&self) -> Option<f64> {
+        self.ground.pump_loop_depth_m
+    }
+    #[getter]
+    fn pump_pipe_diameter_m(&self) -> Option<f64> {
+        self.ground.pump_pipe_diameter_m
+    }
+    #[getter]
+    fn pump_flow_rate_m3_per_s(&self) -> Option<f64> {
+        self.ground.pump_flow_rate_m3_per_s
+    }
+    #[getter]
+    fn pump_efficiency(&self) -> Option<f64> {
+        self.ground.pump_efficiency
+    }
+    #[getter]
+    fn pump_motor_efficiency(&self) -> Option<f64> {
+        self.ground.pump_motor_efficiency
+    }
+    #[getter]
+    fn pump_system_head_loss_m(&self) -> Option<f64> {
+        self.ground.pump_system_head_loss_m
+    }
+
+    /// The caller-declared secondary motor power-factor override, or None.
+    #[getter]
+    fn secondary_pf(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+        secondary_pf_to_py(py, &self.secondary_pf)
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "GSHPCooler(name={:?}, autosize={}, capacity_w={:?})",
+            self.name, self.autosize, self.capacity_w
+        )
+    }
+}
+
+pub fn gshp_cooler_spec_from_py(hp: &PyGSHPCooler) -> PyResult<EquipmentSpec> {
+    let eer = hp.eer.unwrap_or(18.0);
+    let cooling_eir = BTU_PER_HR_PER_W / eer;
+    let mut params = Map::new();
+    if hp.autosize {
+        params.insert("autosize_cooling".into(), json!(true));
+    }
+    insert_opt(&mut params, "cooling_capacity_w", hp.capacity_w);
+    insert_opt(&mut params, "efficiency_eer", hp.eer);
+    params.insert("cooling_eir".into(), json!(cooling_eir));
+    insert_opt(&mut params, "zone_id", hp.zone_id);
+    insert_opt(&mut params, "shr", hp.shr);
+    insert_opt(&mut params, "fan_power_w", hp.fan_power_w);
+    insert_opt(&mut params, "heating_setpoint_c", hp.heating_setpoint_c);
+    insert_opt(&mut params, "cooling_setpoint_c", hp.cooling_setpoint_c);
+    if hp.autosize
+        && let Some(v) = hp.oversizing_factor
+    {
+        params.insert("autosize_cooling_factor".into(), json!(v));
+    }
+    hp.ground.insert_params(&mut params);
+    insert_secondary_pf_params(&mut params, &hp.secondary_pf)?;
+
+    let typed_config = if hp.autosize {
+        None
+    } else {
+        let mut common = HeatPumpCommonConfig {
+            cooling_capacity_w: hp.capacity_w,
+            cooling_eir: Some(cooling_eir),
+            zone_id: hp.zone_id,
+            shr: hp.shr,
+            fan_power_w: hp.fan_power_w,
+            setpoint: setpoint_config(hp.heating_setpoint_c, hp.cooling_setpoint_c),
+            secondary_pf: hp.secondary_pf,
+            ..HeatPumpCommonConfig::default()
+        };
+        hp.ground.apply_to_common(&mut common);
+        let cfg = HeatPumpCoolerConfig {
+            common,
+            ..HeatPumpCoolerConfig::default()
+        };
+        Some(
+            EquipmentConfig::from_typed(hp.name.clone(), "GSHP Cooler".to_string(), cfg)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+        )
+    };
+
+    make_spec(
+        "GSHP Cooler",
+        &hp.name,
+        FuelType::Electric,
+        params,
+        typed_config,
     )
 }
 
@@ -2691,6 +3616,9 @@ mod tests {
             None,
             None,
             None,
+            None,
+            None,
+            None,
             &dx,
             &None,
         )
@@ -2709,6 +3637,9 @@ mod tests {
             None,
             Some(false),
             Some(5_000.0),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2737,6 +3668,9 @@ mod tests {
             None,
             Some(false),
             Some(5_000.0),
+            None,
+            None,
+            None,
             None,
             None,
             None,
@@ -2810,6 +3744,9 @@ mod tests {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
                     &dx,
                     &None,
                 )
@@ -2832,6 +3769,76 @@ mod tests {
                 spec.name
             );
         }
+    }
+
+    #[test]
+    fn autosized_ground_source_specs_preserve_borehole_count() {
+        let ground = GroundLoopFields {
+            number_of_boreholes: Some(4),
+            ..GroundLoopFields::default()
+        };
+        let heater = PyGSHPHeater {
+            name: "GH".to_string(),
+            electrical_bus_id: None,
+            autosize: true,
+            capacity_w: None,
+            cop: Some(3.6),
+            zone_id: Some(1),
+            backup_capacity_w: None,
+            backup_fuel: None,
+            backup_fuel_parsed: None,
+            fan_power_w: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+            oversizing_factor: None,
+            hp_lockout_temp_c: None,
+            er_lockout_temp_c: None,
+            ground: ground.clone(),
+            secondary_pf: None,
+        };
+        let cooler = PyGSHPCooler {
+            name: "GC".to_string(),
+            electrical_bus_id: None,
+            autosize: true,
+            capacity_w: None,
+            eer: Some(20.0),
+            zone_id: Some(1),
+            shr: None,
+            fan_power_w: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+            oversizing_factor: None,
+            ground,
+            secondary_pf: None,
+        };
+
+        let mut heater_spec = gshp_heater_spec_from_py(&heater).expect("GSHP heater spec");
+        heater_spec
+            .parameters
+            .insert("heating_capacity_w".to_string(), json!(12_000.0));
+        let rebuilt_heater = hares_input::hpxml::resolve_hvac::rebuild_hvac_typed_config(
+            "GSHP Heater",
+            &heater_spec.parameters,
+            &hares_input::hpxml::resolve_hvac::DuctDseParams::default(),
+        )
+        .expect("autosized GSHP heater rebuild");
+        let heater_config: HeatPumpHeaterConfig =
+            rebuilt_heater.typed().expect("heater typed config");
+        assert_eq!(heater_config.common.number_of_boreholes, Some(4));
+
+        let mut cooler_spec = gshp_cooler_spec_from_py(&cooler).expect("GSHP cooler spec");
+        cooler_spec
+            .parameters
+            .insert("cooling_capacity_w".to_string(), json!(10_000.0));
+        let rebuilt_cooler = hares_input::hpxml::resolve_hvac::rebuild_hvac_typed_config(
+            "GSHP Cooler",
+            &cooler_spec.parameters,
+            &hares_input::hpxml::resolve_hvac::DuctDseParams::default(),
+        )
+        .expect("autosized GSHP cooler rebuild");
+        let cooler_config: HeatPumpCoolerConfig =
+            rebuilt_cooler.typed().expect("cooler typed config");
+        assert_eq!(cooler_config.common.number_of_boreholes, Some(4));
     }
 
     #[test]

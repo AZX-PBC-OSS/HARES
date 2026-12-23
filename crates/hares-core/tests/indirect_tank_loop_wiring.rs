@@ -13,9 +13,12 @@ use std::path::PathBuf;
 
 use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
-use hares_equipment::DHW_DEMAND_LOOP;
-use hares_types::{LoopId, PortType};
+use hares_equipment::{DHW_DEMAND_LOOP, EquipmentConfig, EquipmentRegistry};
+use hares_types::{HaresError, LoopId, PortType};
+use serde_json::json;
 use tempfile::TempDir;
+
+mod common;
 
 #[path = "../../../tests/support/temp_file.rs"]
 mod temp_file;
@@ -194,5 +197,391 @@ fn autosized_hpwh_keeps_its_allocated_supply_loop() {
         LoopId(0),
         "the HPWH's supply loop is its allocated id, not the unassigned \
          LoopId(0) sentinel"
+    );
+}
+
+/// The OCHRE `base.xml` sample on the shared Denver/BEopt fixture: its single
+/// water heater declares a live supply loop but no boiler, so a live-added
+/// indirect tank starts uncoupled.
+fn base_live_config() -> DwellingConfig {
+    dwelling_config(base_fixture_path(), sim_config(Duration::hours(2)))
+}
+
+fn base_fixture_path() -> PathBuf {
+    project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml")
+}
+
+fn live_loop_ids(dwelling: &Dwelling) -> std::collections::BTreeSet<u16> {
+    dwelling
+        .fluid_solver
+        .loop_types()
+        .keys()
+        .map(|id| id.0)
+        .collect()
+}
+
+fn add_live_boiler(dwelling: &mut Dwelling, name: &str) -> LoopId {
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Boiler", name))
+        .expect("the live boiler joins and allocates a loop above the live declarations");
+    supply_loop(dwelling, "Electric Boiler")
+        .unwrap_or_else(|| panic!("the live boiler '{name}' declares its supply loop"))
+}
+
+#[test]
+fn live_indirect_tank_requires_a_live_boiler_loop_and_never_invents_one() {
+    let mut dwelling = Dwelling::from_config(base_live_config()).expect("base dwelling builds");
+    let loops_before = live_loop_ids(&dwelling);
+    let roster_before: Vec<(String, u32)> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| (eq.descriptor().name.clone(), eq.descriptor().id.0))
+        .collect();
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    // An uncoupled indirect tank (no boiler_loop_id) fails closed.
+    let uncoupled = common::sample_equipment_spec(
+        "Indirect Tank",
+        "Uncoupled Tank",
+        json!({"boiler_loop_id": null, "avg_water_draw_l_per_day": 150.0}),
+    );
+    let err = dwelling
+        .add_equipment_spec(uncoupled)
+        .expect_err("an uncoupled live indirect tank must fail closed");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. }),
+        "expected RejectedEquipment, got: {err:?}"
+    );
+    assert!(
+        err.to_string().contains("never invents"),
+        "the refusal names the no-invented-loop contract: {err}"
+    );
+    assert_eq!(live_loop_ids(&dwelling), loops_before);
+    assert_eq!(
+        dwelling
+            .save_checkpoint()
+            .expect("checkpoint after uncoupled"),
+        checkpoint_before
+    );
+    let roster_after: Vec<(String, u32)> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| (eq.descriptor().name.clone(), eq.descriptor().id.0))
+        .collect();
+    assert_eq!(roster_after, roster_before);
+
+    // A tank naming a nonexistent loop also fails closed and invents no loop.
+    let dangling = common::sample_equipment_spec(
+        "Indirect Tank",
+        "Dangling Tank",
+        json!({"boiler_loop_id": 4242, "avg_water_draw_l_per_day": 150.0}),
+    );
+    let err = dwelling
+        .add_equipment_spec(dangling)
+        .expect_err("a tank on an undeclared loop must fail closed");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. }),
+        "{err:?}"
+    );
+    assert_eq!(live_loop_ids(&dwelling), loops_before);
+    assert_eq!(
+        dwelling
+            .save_checkpoint()
+            .expect("checkpoint after dangling"),
+        checkpoint_before
+    );
+
+    // Coupled to a live boiler's fluid loop, the tank joins and shares it.
+    dwelling.step().expect("pre-add step");
+    let boiler_loop = add_live_boiler(&mut dwelling, "Live Boiler");
+    let tank = common::sample_equipment_spec(
+        "Indirect Tank",
+        "Coupled Tank",
+        json!({"boiler_loop_id": boiler_loop.0, "avg_water_draw_l_per_day": 150.0}),
+    );
+    dwelling
+        .add_equipment_spec(tank)
+        .expect("a live indirect tank coupled to a live boiler loop joins");
+    let tank_loop = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Coupled Tank")
+        .and_then(|eq| {
+            eq.ports()
+                .iter()
+                .filter(|p| p.port_type == PortType::Fluid)
+                .filter_map(|p| p.loop_id)
+                .find(|id| *id != DHW_DEMAND_LOOP)
+        })
+        .expect("the coupled tank declares its boiler supply loop");
+    assert_eq!(
+        tank_loop, boiler_loop,
+        "the indirect tank shares the live boiler's fluid loop"
+    );
+    dwelling.step().expect("the coupled tank steps cleanly");
+}
+
+#[test]
+fn live_indirect_tank_rejects_a_non_boiler_fluid_loop() {
+    let mut dwelling = Dwelling::from_config(base_live_config()).expect("base dwelling builds");
+    let water_heater_loop = supply_loop(&dwelling, "Resistance Water Heater")
+        .expect("the base home's water heater declares a non-boiler supply loop");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let tank = common::sample_equipment_spec(
+        "Indirect Tank",
+        "Tank On Water Heater Loop",
+        json!({"boiler_loop_id": water_heater_loop.0, "avg_water_draw_l_per_day": 150.0}),
+    );
+
+    let err = dwelling
+        .add_equipment_spec(tank)
+        .expect_err("a water-heater supply loop is not a live boiler loop");
+    assert!(
+        err.to_string().contains("no live boiler"),
+        "the refusal distinguishes a non-boiler loop: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected coupling leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn live_indirect_tank_cannot_replace_the_boiler_it_depends_on() {
+    let mut dwelling = Dwelling::from_config(base_live_config()).expect("base dwelling builds");
+    let boiler_loop = add_live_boiler(&mut dwelling, "Only Boiler");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let tank = common::sample_equipment_spec(
+        "Indirect Tank",
+        "Uncoupled Replacement Tank",
+        json!({"boiler_loop_id": boiler_loop.0, "avg_water_draw_l_per_day": 150.0}),
+    );
+
+    let err = match dwelling.replace_equipment_spec("Only Boiler", tank) {
+        Ok(_) => panic!("the replacement must not strand its tank on the evicted boiler's loop"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("no live boiler"),
+        "the refusal names the absent surviving boiler: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected replacement preserves the only boiler"
+    );
+}
+
+#[test]
+fn boiler_replacement_cannot_strand_an_existing_indirect_tank() {
+    let mut dwelling = Dwelling::from_config(dwelling_config(
+        base_dhw_multiple_path(),
+        sim_config(Duration::hours(2)),
+    ))
+    .expect("the boiler and indirect-tank fixture builds");
+    let boiler = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Boiler")
+        .expect("the fixture carries its boiler")
+        .descriptor()
+        .name
+        .clone();
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = match dwelling.replace_equipment_spec(
+        &boiler,
+        common::live_matrix_spec("Electric Baseboard", "Non Boiler Replacement"),
+    ) {
+        Ok(_) => panic!("removing the only boiler must not strand the indirect tank"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("no live boiler"),
+        "the refusal names the surviving indirect tank's missing boiler: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected boiler replacement preserves the coupled roster"
+    );
+}
+
+#[test]
+fn boiler_replacement_retaining_its_loop_preserves_the_indirect_tank() {
+    let mut dwelling = Dwelling::from_config(dwelling_config(
+        base_dhw_multiple_path(),
+        sim_config(Duration::hours(2)),
+    ))
+    .expect("the boiler and indirect-tank fixture builds");
+    let boiler = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Boiler")
+        .expect("the fixture carries its boiler")
+        .descriptor()
+        .name
+        .clone();
+    let boiler_loop = supply_loop(&dwelling, "Gas Boiler").expect("the boiler loop is live");
+
+    dwelling
+        .replace_equipment_spec(
+            &boiler,
+            common::sample_equipment_spec(
+                "Electric Boiler",
+                &boiler,
+                json!({"fraction_load_served": 0.0, "loop_id": boiler_loop.0}),
+            ),
+        )
+        .expect("a replacement boiler retaining the tank's loop succeeds");
+    assert_eq!(supply_loop(&dwelling, "Electric Boiler"), Some(boiler_loop));
+    assert_eq!(supply_loop(&dwelling, "Indirect Tank"), Some(boiler_loop));
+    dwelling
+        .step()
+        .expect("the coupled replacement roster steps");
+}
+
+#[test]
+fn live_indirect_tank_replacement_shares_the_live_boiler_loop() {
+    let mut dwelling = Dwelling::from_config(base_live_config()).expect("base dwelling builds");
+    let boiler_loop = add_live_boiler(&mut dwelling, "Live Boiler");
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Target"))
+        .expect("target unit adds");
+    dwelling.step().expect("pre-replace step");
+    let tank = common::sample_equipment_spec(
+        "Indirect Tank",
+        "Replacement Tank",
+        json!({"boiler_loop_id": boiler_loop.0, "avg_water_draw_l_per_day": 150.0}),
+    );
+    let old = dwelling
+        .replace_equipment_spec("Target", tank)
+        .expect("the indirect tank replaces the target on the live boiler loop");
+    assert_eq!(old.descriptor().name, "Target");
+    let tank_loop = supply_loop(&dwelling, "Indirect Tank")
+        .expect("the replacement tank declares its boiler supply loop");
+    assert_eq!(tank_loop, boiler_loop);
+    dwelling.step().expect("the replacement tank steps cleanly");
+}
+
+/// The trait-object entrance obeys the same coupling contract as the spec
+/// pipeline: a tank cannot join without a live boiler, and a boiler cannot
+/// leave its surviving indirect tank without a heat source.
+#[test]
+fn trait_object_roster_changes_cannot_strand_an_indirect_tank() {
+    let mut dwelling = Dwelling::from_config(base_live_config()).expect("base dwelling builds");
+    let tank_config = EquipmentConfig::from_typed(
+        "Uncoupled Trait Tank".to_string(),
+        "Indirect Tank".to_string(),
+        hares_equipment::IndirectTankConfig {
+            equipment_id: None,
+            zone_id: Some(1),
+            boiler_loop_id: Some(1),
+            tank_volume_m3: None,
+            tank_height_m: None,
+            ua_w_per_k: None,
+            hx_ua_w_per_k: Some(150.0),
+            setpoint_c: Some(52.0),
+            deadband_c: None,
+            max_tank_temp_c: None,
+            initial_tank_temp_c: None,
+            tank_nodes: None,
+            draw_flow_rate_kg_s: None,
+            avg_water_draw_l_per_day: None,
+            draw_flow_rate_source: None,
+            mains_temp_c_source: None,
+            appliance_draw_flow_rate_source: None,
+            performance_adjustment: None,
+            zone_type: None,
+            first_hour_rating_m3: None,
+            jacket_r_value_m2_k_w: None,
+            fixture_delivery_temp_c: None,
+            hot_draw_temp_c: None,
+            boiler_loop_flow_rate_kg_s: None,
+        },
+    )
+    .expect("trait tank config builds");
+    let mut tank = EquipmentRegistry::new()
+        .create("Indirect Tank", tank_config.clone())
+        .expect("trait tank constructs");
+    tank.init(&tank_config, dwelling.latest_env())
+        .expect("trait tank initializes against its declared loop");
+
+    let err = dwelling
+        .add_equipment(tank)
+        .expect_err("a trait-object indirect tank needs a live boiler loop");
+    assert!(
+        err.to_string().contains("no live boiler"),
+        "the uncoupled trait tank refusal names the missing boiler: {err}"
+    );
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "Uncoupled Trait Tank"),
+        "the rejected trait tank never joins"
+    );
+
+    let mut coupled = Dwelling::from_config(dwelling_config(
+        base_dhw_multiple_path(),
+        sim_config(Duration::hours(2)),
+    ))
+    .expect("the boiler and indirect-tank fixture builds");
+    let boiler = coupled
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Gas Boiler")
+        .expect("the fixture carries its boiler")
+        .descriptor()
+        .name
+        .clone();
+    let checkpoint_before = coupled.save_checkpoint().expect("checkpoint before");
+
+    let err = match coupled.remove_equipment(&boiler) {
+        Ok(_) => panic!("removing the only boiler must not strand its indirect tank"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("no live boiler"),
+        "the removal refusal names the missing boiler: {err}"
+    );
+    assert_eq!(
+        coupled.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected removal leaves the coupled roster unchanged"
+    );
+}
+
+/// A legacy assembly's already-unwired tank does not make every unrelated
+/// later roster change invalid; the guard rejects only new uncoupling.
+#[test]
+fn legacy_unwired_tank_permits_unrelated_roster_changes() {
+    let (_dir, hpxml_path) = unwired_tank_hpxml_path();
+    let mut dwelling =
+        Dwelling::from_config(dwelling_config(hpxml_path, sim_config(Duration::hours(2))))
+            .expect("the legacy unwired-tank dwelling builds");
+    let bridge_config = EquipmentConfig::from_typed(
+        "Unrelated Bridge".to_string(),
+        "ProtocolBridge".to_string(),
+        hares_equipment::ProtocolBridgeConfig::default(),
+    )
+    .expect("bridge config builds");
+    let mut bridge = EquipmentRegistry::new()
+        .create("Protocol Bridge", bridge_config.clone())
+        .expect("bridge constructs");
+    bridge
+        .init(&bridge_config, dwelling.latest_env())
+        .expect("bridge initializes");
+
+    dwelling
+        .add_equipment(bridge)
+        .expect("an unrelated addition does not re-litigate the legacy tank");
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "Unrelated Bridge"),
+        "the unrelated equipment joins beside the legacy tank"
     );
 }

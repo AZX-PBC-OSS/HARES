@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "071d437d368add3f2e718ecc4c6ffc49d81a4d31",
+  "git_head": "9b65f6b42785d4408c5914ef86d59366bf3c4c6a",
   "git_dirty": false,
   "metrics": [
     {
@@ -1687,166 +1687,9 @@
             "name": "ua_w_k",
             "unit": "W/K",
             "bits": "0x4010c63f61e2931a"
-          }
-        ]
-      },
-      {
-        "name": "Clothes Washer",
-        "parameters": [
-          {
-            "name": "n_units",
-            "unit": "count",
-            "bits": "0x3ff0000000000000"
-          }
-        ]
-      },
-      {
-        "name": "Clothes Dryer",
-        "parameters": [
-          {
-            "name": "n_units",
-            "unit": "count",
-            "bits": "0x3ff0000000000000"
-          }
-        ]
-      },
-      {
-        "name": "Refrigerator",
-        "parameters": [
-          {
-            "name": "usage_multiplier",
-            "unit": "-",
-            "bits": "0x3ff0cccccccccccd"
-          }
-        ]
-      },
-      {
-        "name": "Cooking Range",
-        "parameters": [
-          {
-            "name": "active_power_w",
-            "unit": "W",
-            "bits": "0x408f400000000000"
           },
           {
-            "name": "active_duration_s",
-            "unit": "s",
-            "bits": "0x408c200000000000"
-          }
-        ]
-      },
-      {
-        "name": "Exterior Lighting",
-        "parameters": [
-          {
-            "name": "usage_multiplier",
-            "unit": "-",
-            "bits": "0x3ff0000000000000"
-          }
-        ]
-      },
-      {
-        "name": "Indoor Lighting",
-        "parameters": [
-          {
-            "name": "usage_multiplier",
-            "unit": "-",
-            "bits": "0x3ff0000000000000"
-          }
-        ]
-      },
-      {
-        "name": "Ceiling Fan",
-        "parameters": [
-          {
-            "name": "usage_multiplier",
-            "unit": "-",
-            "bits": "0x3ff0000000000000"
-          }
-        ]
-      },
-      {
-        "name": "TV",
-        "parameters": [
-          {
-            "name": "usage_multiplier",
-            "unit": "-",
-            "bits": "0x40035c28f5c28f5c"
-          }
-        ]
-      },
-      {
-        "name": "MELs",
-        "parameters": [
-          {
-            "name": "usage_multiplier",
-            "unit": "-",
-            "bits": "0x40035c28f5c28f5c"
-          }
-        ]
-      }
-    ],
-    [
-      {
-        "name": "Gas Boiler",
-        "parameters": [
-          {
-            "name": "rated_capacity_w",
-            "unit": "W",
-            "bits": "0x40c5aee9a03db81c"
-          },
-          {
-            "name": "afue",
-            "unit": "fraction",
-            "bits": "0x3fe8f5c28f5c28f6"
-          },
-          {
-            "name": "rated_eir",
-            "unit": "-",
-            "bits": "0x3ff4834834834834"
-          }
-        ]
-      },
-      {
-        "name": "Room AC",
-        "parameters": [
-          {
-            "name": "rated_capacity_w",
-            "unit": "W",
-            "bits": "0x40a2126b7f49e221"
-          },
-          {
-            "name": "rated_eir",
-            "unit": "-",
-            "bits": "0x3fd9b100dbdac46f"
-          },
-          {
-            "name": "rated_shr",
-            "unit": "fraction",
-            "bits": "0x3fe4cccccccccccd"
-          }
-        ]
-      },
-      {
-        "name": "Gas Water Heater",
-        "parameters": [
-          {
-            "name": "heating_capacity_w",
-            "unit": "W",
-            "bits": "0x40c49b477d955715"
-          },
-          {
-            "name": "setpoint_c",
-            "unit": "C",
-            "bits": "0x4049d55555555555"
-          },
-          {
-            "name": "tank_volume_m3",
-            "unit": "m3",
-            "bits": "0x3fc26988d2188884"
-          },
-          {
-            "name": "ua_w_k",
+            "name": "ua_w_per_k",
             "unit": "W/K",
             "bits": "0x4010c63f61e2931a"
           }
@@ -2009,6 +1852,178 @@
           },
           {
             "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          },
+          {
+            "name": "ua_w_per_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Washer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Clothes Dryer",
+        "parameters": [
+          {
+            "name": "n_units",
+            "unit": "count",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Refrigerator",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Cooking Range",
+        "parameters": [
+          {
+            "name": "active_power_w",
+            "unit": "W",
+            "bits": "0x408f400000000000"
+          },
+          {
+            "name": "active_duration_s",
+            "unit": "s",
+            "bits": "0x408c200000000000"
+          }
+        ]
+      },
+      {
+        "name": "Exterior Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Indoor Lighting",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "Ceiling Fan",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x3ff0000000000000"
+          }
+        ]
+      },
+      {
+        "name": "TV",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      },
+      {
+        "name": "MELs",
+        "parameters": [
+          {
+            "name": "usage_multiplier",
+            "unit": "-",
+            "bits": "0x40035c28f5c28f5c"
+          }
+        ]
+      }
+    ],
+    [
+      {
+        "name": "Gas Boiler",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40c5aee9a03db81c"
+          },
+          {
+            "name": "afue",
+            "unit": "fraction",
+            "bits": "0x3fe8f5c28f5c28f6"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3ff4834834834834"
+          }
+        ]
+      },
+      {
+        "name": "Room AC",
+        "parameters": [
+          {
+            "name": "rated_capacity_w",
+            "unit": "W",
+            "bits": "0x40a2126b7f49e221"
+          },
+          {
+            "name": "rated_eir",
+            "unit": "-",
+            "bits": "0x3fd9b100dbdac46f"
+          },
+          {
+            "name": "rated_shr",
+            "unit": "fraction",
+            "bits": "0x3fe4cccccccccccd"
+          }
+        ]
+      },
+      {
+        "name": "Gas Water Heater",
+        "parameters": [
+          {
+            "name": "heating_capacity_w",
+            "unit": "W",
+            "bits": "0x40c49b477d955715"
+          },
+          {
+            "name": "setpoint_c",
+            "unit": "C",
+            "bits": "0x4049d55555555555"
+          },
+          {
+            "name": "tank_volume_m3",
+            "unit": "m3",
+            "bits": "0x3fc26988d2188884"
+          },
+          {
+            "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x4010c63f61e2931a"
+          },
+          {
+            "name": "ua_w_per_k",
             "unit": "W/K",
             "bits": "0x4010c63f61e2931a"
           }

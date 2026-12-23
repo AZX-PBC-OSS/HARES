@@ -4,7 +4,7 @@
 
 pub(crate) use hares_types::ScheduleSourceState;
 
-use hares_types::{HaresError, ScheduleSource, ZoneId};
+use hares_types::{HaresError, ScheduleColumnRemap, ScheduleSource, ZoneId};
 
 use crate::{ConfigPayload, EquipmentConfig};
 
@@ -19,6 +19,62 @@ pub(crate) fn restore_schedule_source_state(
     saved: &ScheduleSourceState,
 ) -> crate::Result<()> {
     source.restore_state(saved)
+}
+
+/// Collect every schedule column index referenced by `sources`, in source
+/// order. Roster ownership uses this to keep shared derived columns alive
+/// while any surviving equipment still reads them.
+pub(crate) fn schedule_source_column_indices(sources: &[Option<&ScheduleSource>]) -> Vec<usize> {
+    sources
+        .iter()
+        .filter_map(|source| match source {
+            Some(ScheduleSource::ColumnRef { col_idx, .. }) => Some(*col_idx),
+            _ => None,
+        })
+        .collect()
+}
+
+/// The schedule column index a runtime source reads, when it is a column
+/// reference. Used by live roster reconciliation to find the column an
+/// already-initialized heater holds.
+pub(crate) fn schedule_source_column_index(source: Option<&ScheduleSource>) -> Option<usize> {
+    match source {
+        Some(ScheduleSource::ColumnRef { col_idx, .. }) => Some(*col_idx),
+        _ => None,
+    }
+}
+
+/// Rewrite every `ColumnRef` in `sources` to its new schedule index.
+/// Returns `false` without mutating when any requested old index is absent,
+/// so a caller can reject an unsupported relocation instead of leaving one
+/// stale index behind.
+pub(crate) fn remap_schedule_sources(
+    sources: &mut [Option<&mut ScheduleSource>],
+    remaps: &[ScheduleColumnRemap],
+) -> bool {
+    if remaps.is_empty() {
+        return true;
+    }
+    let matched_all = remaps.iter().all(|remap| {
+        sources.iter().any(|slot| {
+            matches!(
+                slot.as_deref(),
+                Some(ScheduleSource::ColumnRef { col_idx, .. }) if *col_idx == remap.from
+            )
+        })
+    });
+    if !matched_all {
+        return false;
+    }
+    for slot in sources.iter_mut() {
+        if let Some(source) = slot.as_deref_mut()
+            && let ScheduleSource::ColumnRef { col_idx, .. } = source
+            && let Some(remap) = remaps.iter().find(|remap| remap.from == *col_idx)
+        {
+            *col_idx = remap.to;
+        }
+    }
+    true
 }
 
 /// Restores an optional schedule source's captured position. The saved
@@ -127,6 +183,30 @@ mod tests {
             value.into(),
         );
         EquipmentConfig::raw("test".to_string(), "Test".to_string(), raw)
+    }
+
+    #[test]
+    fn remap_schedule_sources_rewrites_all_refs_or_leaves_them_unchanged() {
+        let mut source = ScheduleSource::ColumnRef {
+            col_idx: 2,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        };
+        let remap = [hares_types::ScheduleColumnRemap { from: 2, to: 5 }];
+        let mut sources = [Some(&mut source)];
+        assert!(remap_schedule_sources(&mut sources, &remap));
+        assert!(matches!(
+            source,
+            ScheduleSource::ColumnRef { col_idx: 5, .. }
+        ));
+
+        let mut unchanged = source.clone();
+        let missing = [hares_types::ScheduleColumnRemap { from: 2, to: 7 }];
+        let mut sources = [Some(&mut unchanged)];
+        assert!(!remap_schedule_sources(&mut sources, &missing));
+        assert!(matches!(
+            unchanged,
+            ScheduleSource::ColumnRef { col_idx: 5, .. }
+        ));
     }
 
     #[test]

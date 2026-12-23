@@ -29,7 +29,7 @@
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration as StdDuration;
 
@@ -37,12 +37,15 @@ use chrono::{Duration, FixedOffset, TimeZone};
 use hares_core::actors::{BatteryManagementActor, BmsParams};
 use hares_core::{Dwelling, DwellingConfig, SimulationConfig, SimulationEngine};
 use hares_equipment::config::ConfigValue;
-use hares_equipment::{Equipment, EquipmentConfig, EquipmentRegistry};
+use hares_equipment::{
+    DuctConfig, ElectricFurnaceConfig, Equipment, EquipmentConfig, EquipmentRegistry,
+    HvacSetpointConfig,
+};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
-    BmsMode, ControlCapabilities, CoreCapabilities, CoreOutput, ElectricPower, EndUse,
+    BmsMode, ControlCapabilities, CoreCapabilities, CoreOutput, DomainId, ElectricPower, EndUse,
     EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, GridExportRule,
-    HaresError, OperatingMode, PortSlots, Soc, Telemetry, TelemetryField,
+    HaresError, OperatingMode, PortSlots, Soc, Telemetry, TelemetryField, ZoneId,
 };
 
 mod common;
@@ -344,6 +347,9 @@ struct IdentityFixtureEquipment {
     /// The bus the electrical port is declared on and the load is written
     /// to. `BusId::MAIN` unless [`Self::with_electrical_bus`] sets it.
     electrical_bus: hares_types::BusId,
+    /// When set, `step` writes a humidity contribution for this zone and the
+    /// port declaration carries the matching `Humidity` port.
+    humidity_port_zone: Option<hares_types::ZoneId>,
     sabotage_setter: bool,
 }
 
@@ -369,6 +375,7 @@ impl IdentityFixtureEquipment {
             thermal_port_zone: None,
             electric_load_kw: 0.0,
             electrical_bus: hares_types::BusId::MAIN,
+            humidity_port_zone: None,
             sabotage_setter: false,
         }
     }
@@ -391,6 +398,21 @@ impl IdentityFixtureEquipment {
         self.ports
             .push(hares_types::PortDeclaration::electrical_on_bus(bus_id));
         self.electrical_bus = bus_id;
+        self
+    }
+
+    /// Declare (and step-write) a humidity port for `zone`.
+    fn with_humidity_port(mut self, zone: hares_types::ZoneId) -> Self {
+        self.ports
+            .push(hares_types::PortDeclaration::humidity(zone));
+        self.humidity_port_zone = Some(zone);
+        self
+    }
+
+    /// Declare a custom-domain port without writing a custom contribution.
+    fn with_custom_port(mut self, domain: DomainId) -> Self {
+        self.ports
+            .push(hares_types::PortDeclaration::custom(domain));
         self
     }
 
@@ -480,6 +502,12 @@ impl Equipment for IdentityFixtureEquipment {
                 radiant_gain_w: 0.0,
                 latent_gain_w: 0.0,
                 category: hares_types::ThermalCategory::InternalGain,
+            })?;
+        }
+        if let Some(zone) = self.humidity_port_zone {
+            ports.accumulate(&hares_types::PortContribution::Humidity {
+                zone,
+                moisture_mass_flow_kg_s: 1.0e-4,
             })?;
         }
         if self.electric_load_kw > 0.0 {
@@ -1253,7 +1281,7 @@ fn midrun_equipment_add_with_recording_gets_empty_map_not_panic() {
     }
     // Add equipment mid-run, with output recording active — the exact
     // `add_ev` mid-simulation flow. Its declarations are electrical-only
-    // (the default fixture carries no ports beyond that), so the frozen-table
+    // (the default fixture carries no ports beyond that), so the post-step
     // guard passes; the column-map re-derivation must not demand columns.
     dwelling
         .add_equipment(Box::new(IdentityFixtureEquipment::new("FixtureLate", 0)))
@@ -1555,17 +1583,17 @@ fn midrun_added_equipment_contributes_to_its_end_use_aggregate() {
     }
 }
 
-/// Once stepping has begun the slot table is frozen, so equipment whose
-/// declarations the table cannot satisfy is rejected loudly at the entrance
-/// — its contributions through the orphaned port would otherwise be
-/// silently miswired or dropped.
+/// Once stepping has begun, an environmental zone the live table never
+/// carried may still be added by a joining humidifier or HVAC unit: the
+/// roster appends its thermal (and humidity) accumulator monotonically,
+/// preserving every existing accumulator in place, and subsequent steps
+/// accumulate its contributions instead of failing on an orphaned port.
 #[test]
-fn add_equipment_after_stepping_rejects_undeclared_port() {
+fn add_equipment_after_stepping_extends_thermal_port_slot() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir_with_unserved_zones(), true, None);
     dwelling.step().expect("first step succeeds");
-    // A real env zone the frozen table never allocated (no declarant at
-    // assembly): valid for the environment, unsatisfiable for the frozen
-    // table.
+    // A real env zone the live table never allocated (no declarant at
+    // assembly): valid for the environment and now appendable post-step.
     let zone = dwelling
         .latest_env()
         .zones
@@ -1573,26 +1601,203 @@ fn add_equipment_after_stepping_rejects_undeclared_port() {
         .map(|z| z.id)
         .find(|z| !dwelling.ports.thermal.iter().any(|t| t.zone == *z))
         .expect("fixture must have an env zone with no thermal declarant");
-    let err = dwelling
+    let existing_thermal = dwelling.ports.thermal.clone();
+    dwelling
         .add_equipment(Box::new(
             IdentityFixtureEquipment::new("FixtureLateThermal", 0).with_thermal_port(zone),
         ))
-        .expect_err("a post-step add with an unsatisfiable declaration must be rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("FixtureLateThermal"),
-        "the rejection must name the equipment, got: {msg}"
+        .expect("a post-step add with a valid new thermal zone extends the live table");
+    assert_eq!(
+        dwelling.ports.thermal[..existing_thermal.len()],
+        existing_thermal[..],
+        "existing thermal accumulators keep their order and values"
     );
-    assert!(
-        msg.contains("no accumulator in the dwelling's port-slot table"),
-        "the rejection must name the orphaned declaration, got: {msg}"
+    assert_eq!(
+        dwelling.ports.thermal.len(),
+        existing_thermal.len() + 1,
+        "exactly the new zone accumulator is appended"
     );
+    assert_eq!(
+        dwelling.ports.thermal.last().expect("new accumulator").zone,
+        zone
+    );
+    dwelling
+        .step()
+        .expect("the joining equipment's thermal contribution accumulates on the next step");
+}
+
+/// A post-step add declaring a humidity port for an existing environmental
+/// zone extends the live humidity accumulator table monotonically and its
+/// moisture contribution accumulates on the next step.
+#[test]
+fn add_equipment_after_stepping_extends_humidity_port_slot() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir_with_unserved_zones(), true, None);
+    dwelling.step().expect("first step succeeds");
+    let zone = dwelling
+        .latest_env()
+        .zones
+        .iter()
+        .map(|z| z.id)
+        .find(|z| !dwelling.ports.humidity.iter().any(|h| h.zone == *z))
+        .expect("fixture must have an env zone with no humidity declarant");
+    let existing_humidity = dwelling.ports.humidity.clone();
+    dwelling
+        .add_equipment(Box::new(
+            IdentityFixtureEquipment::new("FixtureLateHumidity", 0).with_humidity_port(zone),
+        ))
+        .expect("a post-step add with a valid new humidity zone extends the live table");
+    assert_eq!(
+        dwelling.ports.humidity[..existing_humidity.len()],
+        existing_humidity[..],
+        "existing humidity accumulators keep their order and values"
+    );
+    assert_eq!(dwelling.ports.humidity.len(), existing_humidity.len() + 1);
+    assert_eq!(
+        dwelling
+            .ports
+            .humidity
+            .last()
+            .expect("new accumulator")
+            .zone,
+        zone
+    );
+    dwelling
+        .step()
+        .expect("the joining equipment's humidity contribution accumulates on the next step");
+}
+
+/// A dynamic-ducted heating unit declares its humidity ports for the served
+/// zone and the duct zone; joining after step 0 extends the live humidity
+/// table with both and steps its moisture transport without an undeclared
+/// humidity-zone error.
+#[test]
+fn post_step_dynamic_ducted_furnace_extends_humidity_ports() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir_with_unserved_zones(), false, None);
+    dwelling
+        .remove_equipment_by_end_use(&[EndUse::HVAC_HEATING, EndUse::HVAC_COOLING])
+        .expect("the fixture's own HVAC leaves before the dynamic furnace joins");
+    dwelling.step().expect("first step succeeds");
+    let env = dwelling.latest_env().clone();
+    let duct_zone = env
+        .zones
+        .iter()
+        .map(|z| z.id)
+        .find(|z| *z != ZoneId(1))
+        .expect("fixture carries an unconditioned duct zone besides zone 1");
+    let config = EquipmentConfig::from_typed(
+        "Dynamic Furnace".to_string(),
+        "Electric Furnace".to_string(),
+        ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
+            zone_id: Some(1),
+            capacity_w: 8_000.0,
+            eir: 1.0,
+            fraction_load_served: Some(1.0),
+            fan_power_w: Some(300.0),
+            number_of_speeds: 1,
+            setpoint: HvacSetpointConfig {
+                heating_setpoint_c: Some(21.0),
+                cooling_setpoint_c: Some(35.0),
+                ..Default::default()
+            },
+            ducts: DuctConfig {
+                duct_zone_id: Some(duct_zone.0),
+                duct_zone_type: Some("attic_vented".to_string()),
+                duct_house_volume_m3: Some(500.0),
+                duct_supply_leakage_frac: Some(0.05),
+                duct_return_leakage_frac: Some(0.03),
+                duct_supply_ua_w_k: Some(30.0),
+                duct_return_ua_w_k: Some(12.0),
+                duct_supply_area_m2: Some(20.0),
+                duct_return_area_m2: Some(10.0),
+                duct_supply_r_m2_k_w: Some(1.0),
+                duct_return_r_m2_k_w: Some(1.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )
+    .expect("the dynamic ducted furnace config builds");
+    let mut furnace = EquipmentRegistry::new()
+        .create("Electric Furnace", config.clone())
+        .expect("the dynamic ducted furnace creates");
+    furnace
+        .init(&config, dwelling.latest_env())
+        .expect("the dynamic ducted furnace initializes");
+    let humidity_declared: HashSet<ZoneId> = furnace
+        .ports()
+        .iter()
+        .filter(|p| p.port_type == hares_types::PortType::Humidity)
+        .filter_map(|p| p.zone)
+        .collect();
     assert!(
-        !dwelling
+        humidity_declared.contains(&ZoneId(1)) && humidity_declared.contains(&duct_zone),
+        "precondition: dynamic ducted heating declares humidity for the served and duct zones, got {humidity_declared:?}"
+    );
+
+    let existing_humidity = dwelling.ports.humidity.clone();
+    let existing_thermal = dwelling.ports.thermal.clone();
+    dwelling
+        .add_equipment(furnace)
+        .expect("the dynamic furnace joins after step 0, extending the live humidity table");
+    assert_eq!(
+        dwelling.ports.humidity[..existing_humidity.len()],
+        existing_humidity[..],
+        "existing humidity accumulators keep their order and values"
+    );
+    assert_eq!(
+        dwelling.ports.thermal[..existing_thermal.len()],
+        existing_thermal[..],
+        "existing thermal accumulators keep their order and values"
+    );
+    let humidity_zones: HashSet<ZoneId> =
+        dwelling.ports.humidity.iter().map(|acc| acc.zone).collect();
+    assert!(
+        humidity_zones.contains(&ZoneId(1)) && humidity_zones.contains(&duct_zone),
+        "both dynamic duct humidity zones have accumulators, got {humidity_zones:?}"
+    );
+    dwelling.step().expect(
+        "the dynamic furnace's humidity and thermal contributions accumulate on the next step",
+    );
+}
+
+/// After step 0 an undeclared custom-domain port remains fail-closed: the
+/// candidate is rejected with a descriptive error, does not join the
+/// roster, and leaves the live port table untouched.
+#[test]
+fn add_equipment_after_stepping_rejects_undeclared_custom_domain() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir_with_unserved_zones(), true, None);
+    dwelling.step().expect("first step succeeds");
+    let ports_before = dwelling.ports.clone();
+    let names_before: Vec<String> = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().name.clone())
+        .collect();
+    let err = dwelling
+        .add_equipment(Box::new(
+            IdentityFixtureEquipment::new("FixtureLateCustom", 0).with_custom_port(DomainId(99)),
+        ))
+        .expect_err("an undeclared custom domain must remain fail-closed after step 0");
+    let message = err.to_string();
+    assert!(
+        message.contains("FixtureLateCustom")
+            && message.contains("custom domain")
+            && message.contains("DomainId(99)"),
+        "the rejection names the equipment and the undeclared custom domain, got: {message}"
+    );
+    assert_eq!(
+        dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "FixtureLateThermal"),
-        "the rejected equipment must not join the vector"
+            .map(|eq| eq.descriptor().name.clone())
+            .collect::<Vec<_>>(),
+        names_before,
+        "the rejected equipment must not join the roster"
+    );
+    assert_eq!(
+        dwelling.ports, ports_before,
+        "the rejected custom declaration must leave the port table untouched"
     );
 }
 
@@ -2068,18 +2273,16 @@ fn replace_equipment_rejects_unknown_zone_declaration() {
     );
 }
 
-/// Once stepping has begun the port-slot table is frozen, so a replacement
-/// whose declarations the frozen table cannot satisfy is rejected at the
-/// entrance — its contributions through the orphaned port would otherwise
-/// be silently miswired or dropped. The same rule as `add_equipment`, wired
-/// at the replacement entrance.
+/// A post-step replacement introducing a valid new thermal zone extends the
+/// live table monotonically, exactly like `add_equipment`: existing
+/// accumulators stay in place and the replacement's contributions accumulate
+/// on subsequent steps.
 #[test]
-fn replace_equipment_after_stepping_rejects_undeclared_port() {
+fn replace_equipment_after_stepping_extends_thermal_port_slot() {
     let mut dwelling = build_fixture_dwelling(&fixture_dir_with_unserved_zones(), true, None);
     dwelling.step().expect("first step succeeds");
-    // A real env zone the frozen table never allocated (no declarant at
-    // assembly): valid for the environment, unsatisfiable for the frozen
-    // table.
+    // A real env zone the live table never allocated (no declarant at
+    // assembly): valid for the environment and now appendable post-step.
     let zone = dwelling
         .latest_env()
         .zones
@@ -2087,29 +2290,44 @@ fn replace_equipment_after_stepping_rejects_undeclared_port() {
         .map(|z| z.id)
         .find(|z| !dwelling.ports.thermal.iter().any(|t| t.zone == *z))
         .expect("fixture must have an env zone with no thermal declarant");
-    let err = dwelling
+    let existing_thermal = dwelling.ports.thermal.clone();
+    dwelling
         .replace_equipment(
             "Clothes Washer",
             Box::new(IdentityFixtureEquipment::new("FixtureSwapLate", 0).with_thermal_port(zone)),
         )
-        .map(|_| ())
-        .expect_err("a post-step replacement with an unsatisfiable declaration must be rejected");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("FixtureSwapLate"),
-        "the rejection must name the equipment, got: {msg}"
+        .expect("a post-step replacement with a valid new thermal zone extends the live table");
+    assert_eq!(
+        dwelling.ports.thermal[..existing_thermal.len()],
+        existing_thermal[..],
+        "existing thermal accumulators keep their order and values"
     );
-    assert!(
-        msg.contains("no accumulator in the dwelling's port-slot table"),
-        "the rejection must name the orphaned declaration, got: {msg}"
+    assert_eq!(
+        dwelling.ports.thermal.len(),
+        existing_thermal.len() + 1,
+        "exactly the new zone accumulator is appended"
+    );
+    assert_eq!(
+        dwelling.ports.thermal.last().expect("new accumulator").zone,
+        zone
     );
     assert!(
         dwelling
             .equipment()
             .iter()
-            .any(|eq| eq.descriptor().name == "Clothes Washer"),
-        "a rejected replacement must leave the original equipment in place"
+            .any(|eq| eq.descriptor().name == "FixtureSwapLate"),
+        "the accepted replacement is installed"
     );
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.descriptor().name == "Clothes Washer"),
+        "the evicted equipment left the roster"
+    );
+    dwelling
+        .step()
+        .expect("the replacement's thermal contribution accumulates on the next step");
 }
 
 /// `clear_equipment` empties the dwelling but must never lower the
@@ -2721,5 +2939,303 @@ fn ev_soc_check_fails_loudly_when_core_output_soc_is_absent() {
     assert!(
         msg.contains("soc_bounds") && msg.contains("EvAbsentSoc"),
         "the failure must name the check and the equipment, got: {msg}"
+    );
+}
+
+/// Live spec-backed additions and replacements follow the same never-reused
+/// identity contract as the trait-object entrances: auto-assignment starts
+/// past the live roster's ids, a replacement takes a fresh id, an explicit
+/// unique id is honoured and advances the counter, and a colliding, zero, or
+/// unassigned id is rejected without consuming the counter.
+#[test]
+fn live_spec_mutations_follow_the_never_reused_identity_contract() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let max_id_before = dwelling
+        .equipment()
+        .iter()
+        .map(|eq| eq.descriptor().id.0)
+        .max()
+        .expect("fixture has equipment");
+
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Spec A"))
+        .expect("first live spec add succeeds");
+    let id_a = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec A")
+        .expect("Spec A is live")
+        .descriptor()
+        .id;
+    assert!(
+        id_a.0 > max_id_before,
+        "auto-assigned spec id {} must exceed the live roster's max {max_id_before}",
+        id_a.0
+    );
+
+    let old = dwelling
+        .replace_equipment_spec(
+            "Spec A",
+            common::live_matrix_spec("Electric Baseboard", "Spec B"),
+        )
+        .expect("spec replacement succeeds");
+    assert_eq!(old.descriptor().id, id_a);
+    let id_b = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec B")
+        .expect("Spec B is live")
+        .descriptor()
+        .id;
+    assert_ne!(
+        id_b, id_a,
+        "a fresh replacement never reuses the evicted equipment's id"
+    );
+    assert!(id_b.0 > id_a.0, "the replacement id advances monotonically");
+
+    // An explicit unique id survives and advances the next auto-assignment.
+    let mut explicit = common::live_matrix_spec("Electric Baseboard", "Spec Explicit");
+    explicit
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(5000));
+    dwelling
+        .add_equipment_spec(explicit)
+        .expect("explicit unique id is accepted");
+    let explicit_id = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec Explicit")
+        .expect("Spec Explicit is live")
+        .descriptor()
+        .id;
+    assert_eq!(explicit_id, EquipmentId(5000));
+
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Spec C"))
+        .expect("the next auto-assigned spec succeeds");
+    let id_c = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec C")
+        .expect("Spec C is live")
+        .descriptor()
+        .id;
+    assert!(
+        id_c.0 > 5000,
+        "the counter advanced past the explicit id, got {}",
+        id_c.0
+    );
+
+    // A colliding explicit id is rejected with the duplicate-id diagnosis and
+    // leaves the counter untouched.
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut colliding = common::live_matrix_spec("Electric Baseboard", "Spec Collision");
+    colliding
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(id_c.0));
+    let err = dwelling
+        .add_equipment_spec(colliding)
+        .expect_err("colliding explicit id must reject");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. })
+            && err.to_string().contains("duplicate equipment id"),
+        "the collision names the duplicate id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before
+    );
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Spec After Collision",
+        ))
+        .expect("the rejected collision consumed no id");
+    let id_after = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Spec After Collision")
+        .expect("Spec After Collision is live")
+        .descriptor()
+        .id;
+    assert!(
+        id_after.0 > id_c.0,
+        "the next id after a rejected collision advances from the last accepted id"
+    );
+
+    // Explicit zero is rejected through the four-way unassigned-id diagnosis.
+    let mut zero_id = common::live_matrix_spec("Electric Baseboard", "Spec Zero");
+    zero_id
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(0));
+    let err = dwelling
+        .add_equipment_spec(zero_id)
+        .expect_err("explicit zero must reject");
+    assert!(
+        matches!(err, HaresError::RejectedEquipment { .. })
+            && err.to_string().contains("sentinel")
+            && err.to_string().contains("remove the field"),
+        "explicit zero is diagnosed as the unassigned sentinel: {err}"
+    );
+}
+
+#[test]
+fn live_spec_add_rejects_an_id_retired_by_an_earlier_removal() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let target = dwelling.equipment()[0].descriptor().name.clone();
+    let retired_id = dwelling.equipment()[0].descriptor().id;
+    let _removed = dwelling
+        .remove_equipment(&target)
+        .expect("the original equipment leaves the roster");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut replacement = common::live_matrix_spec("Electric Baseboard", "Historical Id Reuse");
+    replacement
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(retired_id.0));
+
+    let err = dwelling
+        .add_equipment_spec(replacement)
+        .expect_err("an id retired by an earlier removal must never be issued again");
+    assert!(
+        err.to_string().contains("equipment id"),
+        "the historical identity rejection names the equipment id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected historical id reuse leaves the dwelling unchanged"
+    );
+}
+
+/// An explicit `u32::MAX` cannot advance the spec identity high-water mark.
+/// It must be refused rather than accepted, removed, and automatically issued
+/// again to a later spec-backed unit.
+#[test]
+fn live_spec_add_rejects_explicit_max_without_advancing_identity_history() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut boundary = common::live_matrix_spec("Electric Baseboard", "Boundary Id");
+    boundary
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(u32::MAX));
+
+    let err = dwelling
+        .add_equipment_spec(boundary)
+        .expect_err("an id past the representable high-water mark must fail closed");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the boundary rejection names the unadvanceable id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected boundary id leaves the dwelling unchanged"
+    );
+}
+
+/// Once an explicit `MAX - 1` advances the counter to `MAX`, automatic
+/// assignment is exhausted and must fail before issuing a removable id.
+#[test]
+fn live_spec_auto_assignment_fails_closed_at_exhausted_identity_counter() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let mut predecessor = common::live_matrix_spec("Electric Baseboard", "Last Usable Id");
+    predecessor
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(u32::MAX - 1));
+    dwelling
+        .add_equipment_spec(predecessor)
+        .expect("the last id with a representable successor joins");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = dwelling
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Exhausted Id",
+        ))
+        .expect_err("automatic assignment must stop at the exhausted counter");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the exhaustion rejection names the boundary: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the exhausted automatic assignment leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn trait_object_add_rejects_explicit_max_without_advancing_identity_history() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = dwelling
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "Trait Boundary Id",
+            u32::MAX,
+        )))
+        .expect_err("the trait-object boundary id must fail closed");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the boundary rejection names the unadvanceable id: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected trait-object boundary id leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn trait_object_auto_assignment_fails_closed_at_exhausted_identity_counter() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    dwelling
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "Trait Last Usable Id",
+            u32::MAX - 1,
+        )))
+        .expect("the last id with a representable successor joins");
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+
+    let err = dwelling
+        .add_equipment(Box::new(IdentityFixtureEquipment::new(
+            "Trait Exhausted Id",
+            0,
+        )))
+        .expect_err("automatic trait-object assignment must stop at the exhausted counter");
+    assert!(
+        err.to_string().contains("u32::MAX"),
+        "the exhaustion rejection names the boundary: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the exhausted trait-object assignment leaves the dwelling unchanged"
+    );
+}
+
+#[test]
+fn live_spec_replacement_rejects_reusing_the_evicted_equipment_id() {
+    let mut dwelling = build_fixture_dwelling(&fixture_dir(), false, None);
+    let target = dwelling.equipment()[0].descriptor().name.clone();
+    let evicted_id = dwelling.equipment()[0].descriptor().id;
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint before");
+    let mut replacement = common::live_matrix_spec("Electric Baseboard", &target);
+    replacement
+        .parameters
+        .insert("equipment_id".to_string(), serde_json::json!(evicted_id.0));
+
+    let err = match dwelling.replace_equipment_spec(&target, replacement) {
+        Ok(_) => panic!("a replacement must never reuse the evicted equipment's identity"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("duplicate equipment id"),
+        "the reused identity is rejected as a live collision: {err}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before,
+        "the rejected replacement leaves the original equipment and identity intact"
     );
 }

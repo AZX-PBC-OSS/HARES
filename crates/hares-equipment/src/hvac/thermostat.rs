@@ -3,8 +3,9 @@
 use chrono::{DateTime, FixedOffset};
 use hares_physics::constants::{SETPOINT_PLAUSIBILITY_MAX_C, SETPOINT_PLAUSIBILITY_MIN_C};
 use hares_types::{
-    ControlSignal, EnvironmentState, HaresError, ScheduleSource, ThermostatAxes, ThermostatAxis,
-    ThermostatBandClass, ZoneId, thermal_setpoint_band_c, validate_thermostat_band_c,
+    ControlSignal, EnvironmentState, HaresError, ScheduleColumnRemap, ScheduleSource,
+    ThermostatAxes, ThermostatAxis, ThermostatBandClass, ZoneId, thermal_setpoint_band_c,
+    validate_thermostat_band_c,
 };
 use serde::{Deserialize, Serialize};
 
@@ -524,6 +525,28 @@ impl ThermostatFsm {
         if let Some(source) = self.cooling_setpoint_source.as_mut() {
             source.reset();
         }
+    }
+
+    /// Schedule column indices referenced by the thermostat's setpoint
+    /// sources, heating then cooling. The live roster retains these named
+    /// slots while the equipment is detached from a dwelling.
+    #[must_use]
+    pub fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            self.heating_setpoint_source.as_ref(),
+            self.cooling_setpoint_source.as_ref(),
+        ])
+    }
+
+    /// Rewrites thermostat setpoint column references after retained schedule
+    /// data rejoins at different indices. Returns `false` without mutating
+    /// when any requested old index is absent.
+    pub fn remap_schedule_columns(&mut self, remaps: &[ScheduleColumnRemap]) -> bool {
+        let mut sources = [
+            self.heating_setpoint_source.as_mut(),
+            self.cooling_setpoint_source.as_mut(),
+        ];
+        crate::schedule_helpers::remap_schedule_sources(&mut sources, remaps)
     }
 
     /// The thermostat's turn-on/turn-off threshold temperatures per axis,
@@ -2742,6 +2765,35 @@ pub(super) mod tests {
             0,
             "the reset rewinds the source and drops the marker"
         );
+    }
+
+    #[test]
+    fn thermostat_schedule_column_sources_report_and_remap_named_indices() {
+        let mut fsm = fsm_20_24();
+        fsm.heating_setpoint_source = Some(ScheduleSource::ColumnRef {
+            col_idx: 2,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        });
+        fsm.cooling_setpoint_source = Some(ScheduleSource::ColumnRef {
+            col_idx: 5,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        });
+
+        assert_eq!(fsm.schedule_column_indices(), vec![2, 5]);
+        let missing = [ScheduleColumnRemap { from: 3, to: 7 }];
+        assert!(!fsm.remap_schedule_columns(&missing));
+        assert_eq!(
+            fsm.schedule_column_indices(),
+            vec![2, 5],
+            "an unmatched remap leaves every source index unchanged"
+        );
+
+        let remaps = [
+            ScheduleColumnRemap { from: 2, to: 4 },
+            ScheduleColumnRemap { from: 5, to: 7 },
+        ];
+        assert!(fsm.remap_schedule_columns(&remaps));
+        assert_eq!(fsm.schedule_column_indices(), vec![4, 7]);
     }
 
     #[test]

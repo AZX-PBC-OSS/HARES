@@ -7,6 +7,8 @@
 
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
+
+mod common;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Duration as StdDuration;
@@ -915,6 +917,54 @@ fn provenance_digest_equals_schema_metadata() {
         .map(|byte| format!("{byte:02x}"))
         .collect();
     assert_eq!(hex, *metadata);
+}
+
+#[test]
+fn provenance_digest_equals_frozen_report_schema_metadata_after_live_mutation() {
+    let toml = format!(
+        "metrics = true\n{}",
+        sim_toml_for(&memory_report("frame", 3), 7200)
+    );
+    let mut dwelling = Dwelling::from_config(dwelling_config(&toml)).expect("dwelling builds");
+    common::add_scheduled_load(
+        &mut dwelling,
+        "Baseline Load",
+        400.0,
+        hares_types::BusId::MAIN,
+        "Lighting",
+    );
+    dwelling
+        .step()
+        .expect("first step freezes the report schema");
+    common::add_scheduled_load(
+        &mut dwelling,
+        "MidRun Load",
+        250.0,
+        hares_types::BusId::MAIN,
+        "Lighting",
+    );
+
+    let result = dwelling.simulate().expect("the run finishes");
+    let batch = result.reports[0]
+        .batches()
+        .first()
+        .expect("the memory report holds batches");
+    let metadata = batch
+        .schema()
+        .metadata()
+        .get("hares:catalogue_digest")
+        .expect("the schema carries the catalogue digest metadata")
+        .clone();
+    let hex: String = result
+        .provenance
+        .catalogue_digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    assert_eq!(
+        hex, metadata,
+        "provenance catalogue digest must equal the frozen report schema metadata after a live mutation"
+    );
 }
 
 /// `two_runs_carry_the_same_build_identity`: two runs of one build record

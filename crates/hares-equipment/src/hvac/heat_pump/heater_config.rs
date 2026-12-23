@@ -39,6 +39,7 @@ pub(super) fn default_heater_telemetry() -> Telemetry {
     telemetry.insert(tk::ER_LOCKOUT_TEMP_C, 0.0);
     telemetry.insert(tk::ER_SETPOINT_OFFSET_C, 0.0);
     telemetry.insert(tk::ER_HARD_LOCKOUT_TIME_S, 0.0);
+    telemetry.insert(tk::ER_SOFT_LOCKOUT_TIME_S, 0.0);
     telemetry.insert(tk::ZONE_RISING, 0.0);
     telemetry.insert(tk::BACKUP_CAPACITY_W, 0.0);
     telemetry.insert(tk::BACKUP_EIR, 0.0);

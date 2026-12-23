@@ -23,8 +23,10 @@ use hares_equipment::{
     EquipmentTypedConfig, GasBoilerConfig, GasWaterHeaterConfig, GeneratorConfig,
     HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
 };
+use std::collections::HashSet;
+
 use hares_input::EquipmentSpec;
-use hares_types::HaresError;
+use hares_types::{HaresError, LoopId};
 
 /// All allocated loop IDs across equipment typed configs.
 ///
@@ -193,83 +195,161 @@ pub(crate) fn allocate_loop_ids(specs: &mut [EquipmentSpec]) -> Result<(), Hares
     let mut next_id = u32::from(max_wired_loop_id(specs)?) + 1;
 
     for spec in specs.iter_mut() {
-        match spec.name.as_str() {
-            "Gas Boiler" => {
-                allocate_loop_id::<GasBoilerConfig>(
-                    spec,
-                    "loop_id",
-                    &mut next_id,
-                    |c, id| c.loop_id = Some(id),
-                    |c| c.loop_id,
-                )?;
-            }
-            "Electric Boiler" => {
-                allocate_loop_id::<ElectricBoilerConfig>(
-                    spec,
-                    "loop_id",
-                    &mut next_id,
-                    |c, id| c.loop_id = Some(id),
-                    |c| c.loop_id,
-                )?;
-            }
-            "Gas Water Heater" => {
-                allocate_loop_id::<GasWaterHeaterConfig>(
-                    spec,
-                    "loop_id",
-                    &mut next_id,
-                    |c, id| c.loop_id = Some(id),
-                    |c| c.loop_id,
-                )?;
-            }
-            "Electric Resistance Water Heater" => {
-                allocate_loop_id::<ElectricResistanceWaterHeaterConfig>(
-                    spec,
-                    "loop_id",
-                    &mut next_id,
-                    |c, id| c.loop_id = Some(id),
-                    |c| c.loop_id,
-                )?;
-            }
-            "Tankless Water Heater" => {
-                allocate_loop_id::<TanklessWaterHeaterConfig>(
-                    spec,
-                    "loop_id",
-                    &mut next_id,
-                    |c, id| c.loop_id = Some(id),
-                    |c| c.loop_id,
-                )?;
-            }
-            "Heat Pump Water Heater" => {
-                allocate_loop_id::<HeatPumpWaterHeaterConfig>(
-                    spec,
-                    "loop_id",
-                    &mut next_id,
-                    |c, id| c.loop_id = Some(id),
-                    |c| c.loop_id,
-                )?;
-            }
-            "Indirect Tank" => {
+        allocate_loop_id_for_spec(spec, &mut next_id, IndirectTankLoops::Allocate)?;
+    }
+    Ok(())
+}
+
+/// How the allocator treats an indirect tank's boiler loop.
+enum IndirectTankLoops<'a> {
+    /// Assembly-time allocation: an unwired tank receives a loop id of its
+    /// own, as the assembled population's loop wiring did before.
+    Allocate,
+    /// Live-roster addition: the tank must already name a fluid loop a live
+    /// boiler declares; the allocator never invents a boiler loop for it.
+    RequireLive(&'a HashSet<LoopId>),
+}
+
+/// Allocate loop ids for one spec added to a live dwelling, strictly above
+/// every live fluid loop declaration (the reserved shared DHW demand loop
+/// and the unassigned sentinel excluded). A live indirect tank must be
+/// coupled to a live fluid loop: an uncoupled tank fails closed rather than
+/// inventing a loop nothing heats.
+pub(crate) fn allocate_loop_ids_live(
+    spec: &mut EquipmentSpec,
+    live_loops: &HashSet<LoopId>,
+    live_boiler_loops: &HashSet<LoopId>,
+) -> Result<(), HaresError> {
+    let max_live = live_loops
+        .iter()
+        .map(|loop_id| loop_id.0)
+        .filter(|&id| id != 0 && id != hares_equipment::DHW_DEMAND_LOOP.0)
+        .max()
+        .unwrap_or(0);
+    let mut next_id = u32::from(max_live) + 1;
+    allocate_loop_id_for_spec(
+        spec,
+        &mut next_id,
+        IndirectTankLoops::RequireLive(live_boiler_loops),
+    )
+}
+
+/// Allocate or validate one spec's loop id under the shared per-class loop
+/// field table.
+fn allocate_loop_id_for_spec(
+    spec: &mut EquipmentSpec,
+    next_id: &mut u32,
+    indirect: IndirectTankLoops<'_>,
+) -> Result<(), HaresError> {
+    match spec.name.as_str() {
+        "Gas Boiler" => {
+            allocate_loop_id::<GasBoilerConfig>(
+                spec,
+                "loop_id",
+                next_id,
+                |c, id| c.loop_id = Some(id),
+                |c| c.loop_id,
+            )?;
+        }
+        "Electric Boiler" => {
+            allocate_loop_id::<ElectricBoilerConfig>(
+                spec,
+                "loop_id",
+                next_id,
+                |c, id| c.loop_id = Some(id),
+                |c| c.loop_id,
+            )?;
+        }
+        "Gas Water Heater" => {
+            allocate_loop_id::<GasWaterHeaterConfig>(
+                spec,
+                "loop_id",
+                next_id,
+                |c, id| c.loop_id = Some(id),
+                |c| c.loop_id,
+            )?;
+        }
+        "Electric Resistance Water Heater" => {
+            allocate_loop_id::<ElectricResistanceWaterHeaterConfig>(
+                spec,
+                "loop_id",
+                next_id,
+                |c, id| c.loop_id = Some(id),
+                |c| c.loop_id,
+            )?;
+        }
+        "Tankless Water Heater" => {
+            allocate_loop_id::<TanklessWaterHeaterConfig>(
+                spec,
+                "loop_id",
+                next_id,
+                |c, id| c.loop_id = Some(id),
+                |c| c.loop_id,
+            )?;
+        }
+        "Heat Pump Water Heater" => {
+            allocate_loop_id::<HeatPumpWaterHeaterConfig>(
+                spec,
+                "loop_id",
+                next_id,
+                |c, id| c.loop_id = Some(id),
+                |c| c.loop_id,
+            )?;
+        }
+        "Indirect Tank" => match indirect {
+            IndirectTankLoops::Allocate => {
                 allocate_loop_id::<IndirectTankConfig>(
                     spec,
                     "boiler_loop_id",
-                    &mut next_id,
+                    next_id,
                     |c, id| c.boiler_loop_id = Some(id),
                     |c| c.boiler_loop_id,
                 )?;
             }
-            "Gas Generator" | "Gas Fuel Cell" => {
-                if let Some(cfg) = spec.typed_config.as_mut() {
-                    replace_typed::<GeneratorConfig>(
-                        cfg,
-                        &spec.name,
-                        &mut next_id,
-                        |c, id| c.loop_id = Some(id),
-                        |c| c.loop_id,
-                    )?;
+            IndirectTankLoops::RequireLive(live_loops) => {
+                let loop_id = match spec.typed_config.as_ref() {
+                    Some(cfg) => {
+                        cfg.require_typed::<IndirectTankConfig>(&spec.name)?
+                            .boiler_loop_id
+                    }
+                    None => param_loop_id(spec, "boiler_loop_id")?,
+                };
+                let display = spec.effective_instance_name();
+                let Some(id) =
+                    loop_id.filter(|&id| id != 0 && id != hares_equipment::DHW_DEMAND_LOOP.0)
+                else {
+                    return Err(HaresError::Dwelling(format!(
+                        "equipment '{display}' (Indirect Tank) has no boiler fluid loop: an \
+                         Indirect Tank added to a live dwelling must set boiler_loop_id to a \
+                         live boiler's fluid loop; the live allocator never invents an \
+                         indirect-tank loop"
+                    )));
+                };
+                if !live_loops.contains(&LoopId(id)) {
+                    return Err(HaresError::Dwelling(format!(
+                        "equipment '{display}' (Indirect Tank) names boiler fluid loop {id} \
+                         which no live boiler declares; no live equipment in the surviving \
+                         roster supplies that loop as a boiler; an Indirect Tank added to a \
+                         live dwelling must be coupled to a live boiler fluid loop and the \
+                         live allocator never invents one"
+                    )));
                 }
+                spec.parameters
+                    .insert("boiler_loop_id".to_string(), serde_json::json!(id));
             }
-            _ => {}
+        },
+        "Gas Generator" | "Gas Fuel Cell" => {
+            if let Some(cfg) = spec.typed_config.as_mut() {
+                replace_typed::<GeneratorConfig>(
+                    cfg,
+                    &spec.name,
+                    next_id,
+                    |c, id| c.loop_id = Some(id),
+                    |c| c.loop_id,
+                )?;
+            }
         }
+        _ => {}
     }
     Ok(())
 }
@@ -1305,5 +1385,89 @@ mod tests {
             .typed::<GasBoilerConfig>()
             .expect("the payload stays a boiler config");
         assert_eq!(typed.loop_id, Some(1));
+    }
+    #[test]
+    fn live_allocation_starts_strictly_above_live_loop_declarations() {
+        let live_loops: HashSet<LoopId> = [
+            LoopId(0),
+            LoopId(1),
+            LoopId(7),
+            hares_equipment::DHW_DEMAND_LOOP,
+        ]
+        .into_iter()
+        .collect();
+        let mut spec = typed_spec(
+            "Gas Boiler",
+            GasBoilerConfig {
+                loop_id: None,
+                ..Default::default()
+            },
+        );
+        allocate_loop_ids_live(&mut spec, &live_loops, &live_loops)
+            .expect("live allocation succeeds");
+        let config = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config remains")
+            .typed::<GasBoilerConfig>()
+            .expect("gas boiler typed config");
+        assert_eq!(
+            config.loop_id,
+            Some(8),
+            "allocation starts above the reserved-excluded live max 7"
+        );
+        assert_eq!(
+            spec.parameters.get("loop_id").and_then(|v| v.as_u64()),
+            Some(8),
+            "the allocated id mirrors into the parameter bag for autosize rebuilds"
+        );
+    }
+
+    #[test]
+    fn live_indirect_tank_requires_a_declared_live_boiler_loop() {
+        let live_loops: HashSet<LoopId> = [LoopId::default(), LoopId(3)].into_iter().collect();
+
+        let mut uncoupled = typed_spec("Indirect Tank", indirect_tank_config(None));
+        let err = allocate_loop_ids_live(&mut uncoupled, &live_loops, &live_loops)
+            .expect_err("an uncoupled live indirect tank must fail closed");
+        assert!(
+            err.to_string().contains("never invents"),
+            "the refusal names the no-invented-loop contract: {err}"
+        );
+
+        let mut dangling = typed_spec("Indirect Tank", indirect_tank_config(Some(9)));
+        let err = allocate_loop_ids_live(&mut dangling, &live_loops, &live_loops)
+            .expect_err("a tank naming an undeclared loop must fail closed");
+        assert!(
+            err.to_string().contains("loop 9") && err.to_string().contains("no live equipment"),
+            "the refusal names the undeclared loop: {err}"
+        );
+
+        let mut coupled = typed_spec("Indirect Tank", indirect_tank_config(Some(3)));
+        allocate_loop_ids_live(&mut coupled, &live_loops, &live_loops)
+            .expect("a tank coupled to a live loop is accepted");
+        assert_eq!(
+            coupled
+                .typed_config
+                .as_ref()
+                .and_then(|cfg| cfg.typed::<IndirectTankConfig>().ok())
+                .and_then(|cfg| cfg.boiler_loop_id),
+            Some(3)
+        );
+        assert_eq!(
+            coupled
+                .parameters
+                .get("boiler_loop_id")
+                .and_then(|v| v.as_u64()),
+            Some(3),
+            "the coupled loop id mirrors into the parameter bag for autosize rebuilds"
+        );
+
+        let mut reserved = typed_spec(
+            "Indirect Tank",
+            indirect_tank_config(Some(hares_equipment::DHW_DEMAND_LOOP.0)),
+        );
+        allocate_loop_ids_live(&mut reserved, &live_loops, &live_loops)
+            .expect_err("the reserved DHW demand loop cannot be a boiler loop");
     }
 }

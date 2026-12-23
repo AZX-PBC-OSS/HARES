@@ -217,15 +217,17 @@ pub(crate) fn diff_ports(before: &PortSlots, after: &PortSlots) -> EquipmentCont
     // Threshold raised to avoid catastrophic cancellation when back-calculating
     // temperatures from the flow-weighted mean formula with large prior flows.
     const MIN_DELTA_FLOW_KG_S: f64 = 1e-6;
-    // Match by (loop_id, fluid_type) rather than positional index.
+    // The port layout is append-only and identical across a step, so the
+    // slot index identifies the hydraulic node. Matching only loop and fluid
+    // type can diff a parallel node against node 0's accumulated flow.
     let fluid: Vec<FluidContributionCapture> = after
         .fluid
         .iter()
-        .filter_map(|a| {
-            let b = before
-                .fluid
-                .iter()
-                .find(|b| b.loop_id == a.loop_id && b.fluid_type == a.fluid_type)?;
+        .enumerate()
+        .filter_map(|(slot, a)| {
+            let b = before.fluid.get(slot).filter(|b| {
+                b.loop_id == a.loop_id && b.fluid_type == a.fluid_type && b.node_id == a.node_id
+            })?;
             let delta_flow = a.total_flow_kg_s - b.total_flow_kg_s;
             if delta_flow.abs() <= MIN_DELTA_FLOW_KG_S {
                 return None;
@@ -628,6 +630,33 @@ mod tests {
         approx_eq(contrib.fluid[0].delta_flow_kg_s, 2.0);
         approx_eq(contrib.fluid[0].supply_temp_c, 47.5);
         approx_eq(contrib.fluid[0].return_temp_c, 37.5);
+    }
+
+    #[test]
+    fn diff_ports_distinguishes_hydraulic_nodes_on_one_loop() {
+        let loop_id = LoopId(1);
+        let fluid_type = FluidType::Water;
+        let mut before = PortSlots {
+            fluid: vec![
+                FluidAccumulator::with_node(loop_id, fluid_type, FluidNodeId(0)),
+                FluidAccumulator::with_node(loop_id, fluid_type, FluidNodeId(1)),
+            ],
+            ..Default::default()
+        };
+        before.fluid[0]
+            .add(1.0, 50.0, 40.0, None, HeatTransferDirection::Source)
+            .unwrap();
+        let mut after = before.clone();
+        after.fluid[1]
+            .add(0.25, 70.0, 60.0, None, HeatTransferDirection::Source)
+            .unwrap();
+
+        let contribution = diff_ports(&before, &after);
+        assert_eq!(contribution.fluid.len(), 1);
+        let fluid = &contribution.fluid[0];
+        approx_eq(fluid.delta_flow_kg_s, 0.25);
+        approx_eq(fluid.supply_temp_c, 70.0);
+        approx_eq(fluid.return_temp_c, 60.0);
     }
 
     #[test]

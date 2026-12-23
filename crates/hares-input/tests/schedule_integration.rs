@@ -54,6 +54,7 @@ fn make_schedule(columns: &[(&str, &[f64])]) -> ScheduleTimeSeries {
         source_step_secs: 60,
         column_aggregations: vec![hares_input::ColumnAggregation::Mean; columns.len()],
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+        column_lifecycle: Default::default(),
     }
 }
 

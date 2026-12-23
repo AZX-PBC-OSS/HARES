@@ -4146,6 +4146,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -4163,6 +4164,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -4188,6 +4190,7 @@ mod tests {
             source_step_secs: step_secs,
             column_aggregations: vec![],
             timestamp_origin: origin,
+            column_lifecycle: Default::default(),
         }
     }
 
@@ -5854,6 +5857,7 @@ mod tests {
             source_step_secs: 3600,
             column_aggregations: vec![],
             timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+            column_lifecycle: Default::default(),
         };
         let weather = WeatherTimeSeries {
             meta: WeatherMeta {
@@ -7139,6 +7143,7 @@ mod tests {
                 source_step_secs: 3600,
                 column_aggregations: vec![],
                 timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+                column_lifecycle: Default::default(),
             }
         }
 
@@ -7505,6 +7510,7 @@ mod tests {
                 source_step_secs: 900,
                 column_aggregations: vec![],
                 timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
+                column_lifecycle: Default::default(),
             }
         }
 

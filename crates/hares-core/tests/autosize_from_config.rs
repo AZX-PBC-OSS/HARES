@@ -4,12 +4,14 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use chrono::{Datelike, Duration, NaiveDate, TimeZone, Timelike};
-use hares_core::{Dwelling, DwellingConfig};
+use hares_core::{Dwelling, DwellingBlueprintBuilder, DwellingConfig};
 use hares_input::SimulationConfig;
-use hares_types::{ControlSignal, OperatingMode};
+use hares_types::{ControlSignal, OperatingMode, telemetry_keys as tk};
 
 #[path = "../../../tests/support/fixture_start.rs"]
 mod fixture_start;
+
+mod common;
 
 fn write_file(dir: &Path, name: &str, contents: &str) -> PathBuf {
     let path = dir.join(name);
@@ -912,5 +914,108 @@ fn from_config_autosizes_a_partial_multi_system_dwelling_without_f_squared() {
         residual_ideal_w(&partial) > 0.0,
         "the partial multi-system dwelling's unserved share must reach the \
          residual ideal category"
+    );
+}
+
+/// A copy of `base.xml` whose ducts live inside conditioned space, so
+/// `AutosizeContext.duct_params` resolves to the default (no duct zone) while
+/// the building envelope and design-day loads stay identical to the ducted
+/// fixture.
+fn ductless_base_home() -> (tempfile::TempDir, PathBuf) {
+    let base = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/hpxml/ochre_samples/base.xml"),
+    )
+    .expect("base.xml reads");
+    assert_eq!(
+        base.matches("<DuctLocation>attic - unvented</DuctLocation>")
+            .count(),
+        2,
+        "the fixture's two outside-conditioned duct declarations are the edit anchors"
+    );
+    let edited = base.replace(
+        "<DuctLocation>attic - unvented</DuctLocation>",
+        "<DuctLocation>conditioned space</DuctLocation>",
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("ductless.xml");
+    std::fs::write(&path, edited).expect("the edited HPXML writes");
+    (dir, path)
+}
+
+fn live_autosize_config(hpxml: &Path) -> DwellingConfig {
+    let mut config = january_config(hpxml);
+    config.settings.overrides = Some(serde_json::json!({
+        "Gas Furnace": {"fraction_load_served": 0.0},
+        "Air Conditioner": {"fraction_load_served": 0.0},
+    }));
+    config
+}
+
+fn added_duct_loss_w(dwelling: &Dwelling, name: &str) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
+        .telemetry()
+        .get(tk::DUCT_LOSS_W)
+        .unwrap_or(0.0)
+}
+
+/// A live autosized ducted unit is rebuilt from the dwelling's
+/// `AutosizeContext.duct_params`: its duct configuration reaches the running
+/// equipment, its autosized nameplate and step output match the blueprint
+/// assembly that runs the same autosizing context, and the ductless twin
+/// built from the same envelope carries no duct loss.
+#[test]
+fn live_autosized_unit_carries_duct_params_and_matches_blueprint_assembly() {
+    let name = "Live Autosized ASHP";
+    let spec = common::autosized_equipment_spec("ASHP Heater", name, &["autosize_heating"]);
+
+    let ducted_config = live_autosize_config(
+        &PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../tests/fixtures/hpxml/ochre_samples/base.xml"),
+    );
+    let mut ducted = Dwelling::from_config(ducted_config.clone()).expect("ducted dwelling builds");
+    ducted
+        .add_equipment_spec(spec.clone())
+        .expect("live autosized ducted add succeeds");
+    let mut builder =
+        DwellingBlueprintBuilder::from_config(ducted_config).expect("ducted blueprint builder");
+    builder
+        .add_equipment_spec(spec.clone())
+        .expect("blueprint autosized add succeeds");
+    let mut built = builder.build().expect("ducted blueprint dwelling builds");
+
+    let ducted_capacity = named_nameplate_w(&ducted, name);
+    assert_eq!(
+        ducted_capacity,
+        named_nameplate_w(&built, name),
+        "the live autosized nameplate equals the blueprint assembly's"
+    );
+    ducted.step().expect("ducted live step");
+    built.step().expect("ducted blueprint step");
+    assert!(
+        added_duct_loss_w(&ducted, name) > 0.0,
+        "the ducted autosized unit routes duct loss from the autosize duct params"
+    );
+    assert_eq!(
+        ducted.latest_env().zones[0].temperature_c.to_bits(),
+        built.latest_env().zones[0].temperature_c.to_bits(),
+        "live and blueprint autosized ducted units step bitwise identically"
+    );
+
+    let (_dir, ductless_path) = ductless_base_home();
+    let mut ductless =
+        Dwelling::from_config(live_autosize_config(&ductless_path)).expect("ductless builds");
+    ductless
+        .add_equipment_spec(spec)
+        .expect("live autosized ductless add succeeds");
+    ductless.step().expect("ductless live step");
+    assert_eq!(
+        added_duct_loss_w(&ductless, name),
+        0.0,
+        "the ductless twin carries no duct loss"
     );
 }

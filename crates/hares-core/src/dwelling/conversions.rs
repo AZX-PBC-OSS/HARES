@@ -517,6 +517,8 @@ pub(crate) fn equipment_config_from_spec(
     cfg.hvac_sequence_rank = spec.hvac_sequence_rank;
     cfg.hvac_cooling_sequence_rank = spec.hvac_cooling_sequence_rank;
     cfg.hvac_is_backup = spec.hvac_is_backup;
+    cfg.source_system_id = spec.system_id.clone();
+    cfg.distribution_system_idref = spec.distribution_system_idref.clone();
     Ok(cfg)
 }
 
@@ -793,6 +795,10 @@ fn spec_config_from_typed(
     // The HPXML separate-backup marker travels with it so the planner can
     // exclude a backup from its zone's non-backup aggregate.
     eq_cfg.hvac_is_backup = spec.hvac_is_backup;
+    // Source and distribution identities travel with the config so live
+    // roster pairing can resolve shared blower airflow without the spec.
+    eq_cfg.source_system_id = spec.system_id.clone();
+    eq_cfg.distribution_system_idref = spec.distribution_system_idref.clone();
     Ok(eq_cfg)
 }
 

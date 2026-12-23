@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "0c7f6220071c254765a5c7c43451833d289a8a51039fd36232587635fa2f21a8",
-  "git_head": "071d437d368add3f2e718ecc4c6ffc49d81a4d31",
+  "git_head": "9b65f6b42785d4408c5914ef86d59366bf3c4c6a",
   "git_dirty": false,
   "metrics": [
     {
@@ -3469,6 +3469,11 @@
           },
           {
             "name": "ua_w_k",
+            "unit": "W/K",
+            "bits": "0x3ff535691949a72b"
+          },
+          {
+            "name": "ua_w_per_k",
             "unit": "W/K",
             "bits": "0x3ff535691949a72b"
           }

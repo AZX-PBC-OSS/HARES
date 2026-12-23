@@ -392,6 +392,29 @@ impl IndirectTank {
 }
 
 impl Equipment for IndirectTank {
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            self.draw_l_per_min_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ])
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            self.draw_l_per_min_source.as_mut(),
+            self.mains_temp_c_source.as_mut(),
+            self.appliance_draw_source.as_mut(),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     /// v3 carries the latched runtime usage multiplier beside v2's
     /// draw, mains and appliance schedule sources' positions; a v2 blob
     /// decoded against the new shape would read a field that is not there,
@@ -441,6 +464,19 @@ impl Equipment for IndirectTank {
                 hares_types::Unit::WattPerKelvin,
             ),
         ]
+    }
+
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+        Some(hares_types::WaterHeaterScheduleInfo {
+            class: "Indirect Tank".to_string(),
+            instance_name: self.descriptor.name.clone(),
+            hot_supply_temp_c: self.hot_draw_temp_c.unwrap_or(self.configured_setpoint_c),
+            fraction_dhw_load_served: 1.0,
+            system_id: None,
+            appliance_draw_column_index: crate::schedule_helpers::schedule_source_column_index(
+                self.appliance_draw_source.as_ref(),
+            ),
+        })
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {

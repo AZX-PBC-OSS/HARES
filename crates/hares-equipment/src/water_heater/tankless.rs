@@ -371,6 +371,29 @@ impl TanklessWH {
 }
 
 impl Equipment for TanklessWH {
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            self.draw_flow_rate_kg_s_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ])
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            self.draw_flow_rate_kg_s_source.as_mut(),
+            self.mains_temp_c_source.as_mut(),
+            self.appliance_draw_source.as_mut(),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn checkpoint_version() -> u32 {
         TANKLESS_WH_CHECKPOINT_VERSION
     }
@@ -407,6 +430,19 @@ impl Equipment for TanklessWH {
                 hares_types::Unit::Celsius,
             ),
         ]
+    }
+
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+        Some(hares_types::WaterHeaterScheduleInfo {
+            class: "Tankless Water Heater".to_string(),
+            instance_name: self.descriptor.name.clone(),
+            hot_supply_temp_c: self.configured_setpoint_c,
+            fraction_dhw_load_served: 1.0,
+            system_id: None,
+            appliance_draw_column_index: crate::schedule_helpers::schedule_source_column_index(
+                self.appliance_draw_source.as_ref(),
+            ),
+        })
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {

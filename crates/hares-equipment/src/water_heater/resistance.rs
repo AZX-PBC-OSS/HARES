@@ -110,6 +110,10 @@ pub struct ResistanceWH {
     /// The configured setpoint and deadband, which the release form restores.
     configured_setpoint_c: f64,
     configured_deadband_c: f64,
+    /// The configured base tank UA and add-on jacket R-value, retained for
+    /// resolved-parameter read-back.
+    configured_ua_w_per_k: f64,
+    configured_jacket_r_value_m2_k_w: Option<f64>,
     max_tank_temp_c: f64,
     duty_cycle: f64,
     mode_override: Option<OperatingMode>,
@@ -321,6 +325,8 @@ impl ResistanceWH {
             deadband_c: DEFAULT_DEADBAND_C,
             configured_setpoint_c: DEFAULT_SETPOINT_C,
             configured_deadband_c: DEFAULT_DEADBAND_C,
+            configured_ua_w_per_k: DEFAULT_UA_W_PER_K,
+            configured_jacket_r_value_m2_k_w: None,
             max_tank_temp_c: DEFAULT_MAX_TANK_TEMP_C,
             duty_cycle: 1.0,
             mode_override: None,
@@ -528,12 +534,15 @@ impl ResistanceWH {
             n_nodes.saturating_sub(1)
         };
 
+        let configured_ua_w_per_k = c.ua_w_per_k.unwrap_or(DEFAULT_UA_W_PER_K);
+        self.configured_ua_w_per_k = configured_ua_w_per_k;
+        self.configured_jacket_r_value_m2_k_w = c.jacket_r_value_m2_k_w;
         self.tank = StratifiedTank::new(StratifiedTankConfig {
             n_nodes,
             height_m,
             diameter_m,
             ua_w_per_k: super::apply_jacket_r_value(
-                c.ua_w_per_k.unwrap_or(DEFAULT_UA_W_PER_K),
+                configured_ua_w_per_k,
                 height_m,
                 diameter_m,
                 c.jacket_r_value_m2_k_w,
@@ -835,6 +844,29 @@ impl ResistanceWH {
 }
 
 impl Equipment for ResistanceWH {
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            self.draw_l_per_min_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ])
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            self.draw_l_per_min_source.as_mut(),
+            self.mains_temp_c_source.as_mut(),
+            self.appliance_draw_source.as_mut(),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn checkpoint_version() -> u32 {
         RESISTANCE_WH_CHECKPOINT_VERSION
     }
@@ -859,7 +891,7 @@ impl Equipment for ResistanceWH {
     }
 
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
-        vec![
+        let mut parameters = vec![
             hares_types::ResolvedParameter::new(
                 "heating_capacity_w",
                 self.upper_element_power_w,
@@ -880,7 +912,33 @@ impl Equipment for ResistanceWH {
                 self.tank.ua_w_per_k(),
                 hares_types::Unit::WattPerKelvin,
             ),
-        ]
+            hares_types::ResolvedParameter::new(
+                "ua_w_per_k",
+                self.configured_ua_w_per_k,
+                hares_types::Unit::WattPerKelvin,
+            ),
+        ];
+        if let Some(jacket) = self.configured_jacket_r_value_m2_k_w {
+            parameters.push(hares_types::ResolvedParameter::new(
+                "jacket_r_value_m2_k_w",
+                jacket,
+                hares_types::Unit::None,
+            ));
+        }
+        parameters
+    }
+
+    fn water_heater_schedule_info(&self) -> Option<hares_types::WaterHeaterScheduleInfo> {
+        Some(hares_types::WaterHeaterScheduleInfo {
+            class: "Electric Resistance Water Heater".to_string(),
+            instance_name: self.descriptor.name.clone(),
+            hot_supply_temp_c: self.hot_draw_temp_c.unwrap_or(self.configured_setpoint_c),
+            fraction_dhw_load_served: 1.0,
+            system_id: None,
+            appliance_draw_column_index: crate::schedule_helpers::schedule_source_column_index(
+                self.appliance_draw_source.as_ref(),
+            ),
+        })
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {

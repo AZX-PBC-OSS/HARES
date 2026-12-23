@@ -371,6 +371,53 @@ impl PartialEq for StochasticState {
     }
 }
 
+/// Hot-water draw metadata a wet appliance carries for roster reconciliation.
+/// The values come from the equipment config, so a specless trait-object
+/// appliance does not have to borrow another dwelling's defaults.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WetApplianceScheduleInfo {
+    /// Daily hot-water volume [m^3/day]. Zero means no appliance draw.
+    pub daily_hot_water_m3: f64,
+    /// Whether the appliance is shared by the building's water heaters.
+    pub is_shared_appliance: bool,
+    /// Optional attached water-heating system identifier.
+    pub attached_water_heating_system_id: Option<String>,
+    /// Whether a shared appliance has its own hot-water distribution system.
+    pub attached_hot_water_distribution: bool,
+}
+
+/// Hot-water schedule metadata a water heater carries for roster
+/// reconciliation. The values come from the equipment's own initialized
+/// configuration, so a specless trait-object heater does not have to borrow
+/// another dwelling's spec.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct WaterHeaterScheduleInfo {
+    /// Canonical water-heater equipment class.
+    pub class: String,
+    /// Equipment instance name used in diagnostics.
+    pub instance_name: String,
+    /// Hot supply temperature [°C] the draw mass conversion uses.
+    pub hot_supply_temp_c: f64,
+    /// Share of the home's DHW load served by this heater.
+    pub fraction_dhw_load_served: f64,
+    /// Optional HPXML water-heating system identifier.
+    pub system_id: Option<String>,
+    /// Schedule column holding the wet-appliance appliance draw, when the
+    /// heater was initialized with a column-referenced source.
+    pub appliance_draw_column_index: Option<usize>,
+}
+
+/// One schedule-column index move applied when retained equipment rejoins a
+/// dwelling: the old index is replaced by the new index in every schedule
+/// source the equipment holds. Named fields keep the direction unambiguous.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ScheduleColumnRemap {
+    /// The column index the equipment was configured with.
+    pub from: usize,
+    /// The column index now carrying the same source data.
+    pub to: usize,
+}
+
 /// A lazily-evaluated source for schedule values.
 #[non_exhaustive]
 #[derive(Clone, Debug)]

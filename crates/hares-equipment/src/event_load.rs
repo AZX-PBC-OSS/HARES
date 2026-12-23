@@ -12,14 +12,14 @@ use hares_types::{
     CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower, EndUse, EnvironmentState,
     EquipmentDescriptor, EquipmentId, ExecutionStage, FuelPower, FuelType, HaresError,
     OperatingMode, PortContribution, PortDeclaration, PortSlots, ScheduleSource, Telemetry,
-    TelemetryField, TelemetrySlotCache, UsageGroup, Warning, ZoneId, telemetry_keys as tk,
-    validate_usage_multiplier,
+    TelemetryField, TelemetrySlotCache, UsageGroup, Warning, WetApplianceScheduleInfo, ZoneId,
+    telemetry_keys as tk, validate_usage_multiplier,
 };
 use rand::RngExt;
 use rand_chacha::ChaCha8Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::config::{ConfigValue, constructor_equipment_id};
+use crate::config::{ConfigPayload, ConfigValue, constructor_equipment_id};
 use crate::gain_fractions::{GainFractions, accumulate_zone_gain};
 use crate::hvac::helpers::parse_fuel_type;
 use crate::load_zone::resolve_load_zone;
@@ -51,6 +51,10 @@ const KEY_EVENT_POWER_W_SERIES: &str = "event_power_w_series";
 const KEY_EVENT_POWER_EVENTS: &str = "event_power_events";
 const KEY_EVENT_SCHEDULE_LEN: &str = "event_schedule_len";
 const KEY_FUEL_TYPE: &str = "fuel_type";
+const KEY_DAILY_HOT_WATER_M3: &str = "daily_hot_water_m3";
+const KEY_IS_SHARED_APPLIANCE: &str = "is_shared_appliance";
+const KEY_ATTACHED_WATER_HEATING_SYSTEM_ID: &str = "attached_water_heating_system_id";
+const KEY_ATTACHED_HOT_WATER_DISTRIBUTION: &str = "attached_hot_water_distribution";
 
 #[derive(Clone, Debug, PartialEq)]
 struct ExtractedEvent {
@@ -606,6 +610,9 @@ pub struct WetAppliance {
     core_output: CoreOutput,
     fuel_type: FuelType,
 
+    /// Hot-water draw metadata retained for live roster reconciliation.
+    schedule_info: WetApplianceScheduleInfo,
+
     event_window_source: ScheduleSource,
     event_probability_source: ScheduleSource,
 
@@ -968,6 +975,27 @@ impl EventBasedLoad {
 }
 
 impl Equipment for EventBasedLoad {
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            Some(&self.event_window_source),
+            Some(&self.event_probability_source),
+        ])
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            Some(&mut self.event_window_source),
+            Some(&mut self.event_probability_source),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn checkpoint_version() -> u32 {
         EVENT_LOAD_CHECKPOINT_VERSION
     }
@@ -1415,6 +1443,30 @@ impl Equipment for EventBasedLoad {
     }
 }
 
+fn wet_appliance_schedule_info_from_config(config: &EquipmentConfig) -> WetApplianceScheduleInfo {
+    let parameter = |key: &str| match &config.payload {
+        ConfigPayload::Raw { data } => data.get(key).cloned(),
+        _ => None,
+    };
+    let number = |key: &str| match parameter(key) {
+        Some(ConfigValue::Float(value)) => value,
+        _ => 0.0,
+    };
+    let flag = |key: &str| match parameter(key) {
+        Some(ConfigValue::Bool(value)) => value,
+        _ => false,
+    };
+    WetApplianceScheduleInfo {
+        daily_hot_water_m3: number(KEY_DAILY_HOT_WATER_M3),
+        is_shared_appliance: flag(KEY_IS_SHARED_APPLIANCE),
+        attached_water_heating_system_id: match parameter(KEY_ATTACHED_WATER_HEATING_SYSTEM_ID) {
+            Some(ConfigValue::Text(value)) => Some(value),
+            _ => None,
+        },
+        attached_hot_water_distribution: flag(KEY_ATTACHED_HOT_WATER_DISTRIBUTION),
+    }
+}
+
 impl WetAppliance {
     #[must_use]
     pub fn new(config: EquipmentConfig, name: &'static str) -> Self {
@@ -1442,6 +1494,7 @@ impl WetAppliance {
             telemetry: default_wet_appliance_telemetry(),
             core_output: CoreOutput::default(),
             fuel_type: FuelType::Electric,
+            schedule_info: wet_appliance_schedule_info_from_config(&config),
             event_window_source: ScheduleSource::Constant(1.0),
             event_probability_source: ScheduleSource::Constant(1.0),
             phases: vec![CyclePhase {
@@ -1721,6 +1774,31 @@ impl WetAppliance {
 }
 
 impl Equipment for WetAppliance {
+    fn wet_appliance_schedule_info(&self) -> Option<WetApplianceScheduleInfo> {
+        Some(self.schedule_info.clone())
+    }
+
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        crate::schedule_helpers::schedule_source_column_indices(&[
+            Some(&self.event_window_source),
+            Some(&self.event_probability_source),
+        ])
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        let mut sources = [
+            Some(&mut self.event_window_source),
+            Some(&mut self.event_probability_source),
+        ];
+        Ok(crate::schedule_helpers::remap_schedule_sources(
+            &mut sources,
+            remaps,
+        ))
+    }
+
     fn checkpoint_version() -> u32 {
         EVENT_LOAD_CHECKPOINT_VERSION
     }
@@ -1805,6 +1883,15 @@ impl Equipment for WetAppliance {
         self.event_window_source = window_source;
         self.event_probability_source = probability_source;
         self.phases = parse_cycle_phases(config)?;
+        let schedule_info = wet_appliance_schedule_info_from_config(config);
+        if !schedule_info.daily_hot_water_m3.is_finite() || schedule_info.daily_hot_water_m3 < 0.0 {
+            return Err(HaresError::InvalidEquipmentParameter {
+                equipment: config.name.clone(),
+                key: KEY_DAILY_HOT_WATER_M3.to_string(),
+                reason: "must be finite and non-negative".to_string(),
+            });
+        }
+        self.schedule_info = schedule_info;
         self.n_units = parse_non_negative(config, KEY_N_UNITS)?.unwrap_or(1.0);
         self.gains = GainFractions::from_config(config, &self.descriptor.name)?;
         self.descriptor.zone = resolve_load_zone(
@@ -2651,6 +2738,32 @@ mod tests {
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(values),
         });
+    }
+
+    #[test]
+    fn event_loads_relocate_schedule_column_references() {
+        let event_config = event_config("event", "EventBasedLoad");
+        let mut event = EventBasedLoad::new(event_config.clone());
+        event.init(&event_config, &base_env()).unwrap();
+        let wet_config = wet_config("washer", "Clothes Washer", 1.0);
+        let mut wet = WetAppliance::new(wet_config.clone(), "Clothes Washer");
+        wet.init(&wet_config, &base_env()).unwrap();
+
+        for equipment in [
+            &mut event as &mut dyn Equipment,
+            &mut wet as &mut dyn Equipment,
+        ] {
+            let remaps = [
+                hares_types::ScheduleColumnRemap { from: 0, to: 2 },
+                hares_types::ScheduleColumnRemap { from: 1, to: 3 },
+            ];
+            assert!(equipment.remap_schedule_columns(&remaps).unwrap());
+            assert_eq!(equipment.schedule_column_indices(), vec![2, 3]);
+
+            let missing = [hares_types::ScheduleColumnRemap { from: 0, to: 4 }];
+            assert!(!equipment.remap_schedule_columns(&missing).unwrap());
+            assert_eq!(equipment.schedule_column_indices(), vec![2, 3]);
+        }
     }
 
     #[test]
@@ -5357,6 +5470,27 @@ mod tests {
         assert!(
             err.to_string().contains("+ latent_gain_fraction"),
             "expected the sensible plus latent error, got: {err}"
+        );
+    }
+
+    #[test]
+    fn wet_appliance_rejects_non_finite_hot_water_metadata() {
+        let mut config = wet_config("bad_water_metadata", "Clothes Washer", 1.0);
+        let crate::config::ConfigPayload::Raw { data } = &mut config.payload else {
+            panic!("wet appliance config is raw");
+        };
+        data.insert(
+            "daily_hot_water_m3".to_string(),
+            crate::config::ConfigValue::Float(f64::NAN),
+        );
+        let mut equipment = WetAppliance::new(config.clone(), "Clothes Washer");
+        let err = equipment.init(&config, &base_env()).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                hares_types::HaresError::InvalidEquipmentParameter { .. }
+            ),
+            "non-finite hot-water metadata must fail closed: {err}"
         );
     }
 

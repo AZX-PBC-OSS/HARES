@@ -13,10 +13,12 @@ use std::path::{Path, PathBuf};
 
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_equipment::config::ConfigValue;
+use hares_equipment::sample_config::sample_config_for_class;
 use hares_equipment::scheduled_load::ScheduledLoad;
-use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
-use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
-use hares_types::{BusId, EndUse, IslandTransfer};
+use hares_equipment::{BatteryConfig, ConfigPayload, Equipment, EquipmentConfig};
+use hares_input::{DefaultsSource, EquipmentSpec, InputSource, SimulationConfig, WeatherInput};
+use hares_types::{BusId, EndUse, FuelType, IslandTransfer};
+use serde_json::{Map, Value, json};
 
 /// A synthetic single-bus dwelling TOML body with `building_id`,
 /// `duration_secs`, and an optional verbosity-`report_verbosity` `Memory`
@@ -496,4 +498,172 @@ fraction_operable = 0.67
     let path = dir.path().join("interlock.toml");
     std::fs::write(&path, toml).expect("write the synthetic interlock TOML");
     Dwelling::from_toml_config(&path).expect("the synthetic interlock dwelling builds")
+}
+
+fn config_value_to_json(value: &ConfigValue) -> Value {
+    match value {
+        ConfigValue::Float(v) => json!(v),
+        ConfigValue::Text(v) => json!(v),
+        ConfigValue::Bool(v) => json!(v),
+        ConfigValue::FloatArray(v) => json!(v),
+    }
+}
+
+/// A live-`Dwelling` [`EquipmentSpec`] for `class`, built from the registry's
+/// valid sample config with the caller's spec-level typed overrides landed.
+/// Raw-sample classes carry their sample fields in the parameter bag; typed
+/// classes carry the sample typed config. `instance` is the display name.
+pub fn sample_equipment_spec(class: &str, instance: &str, typed_overrides: Value) -> EquipmentSpec {
+    let mut config =
+        sample_config_for_class(class).unwrap_or_else(|| panic!("sample config for '{class}'"));
+    config.name = instance.to_string();
+    let fuel_type = if class.contains("Gas") {
+        FuelType::Gas
+    } else {
+        FuelType::Electric
+    };
+    let mut spec = EquipmentSpec {
+        distribution_system_idref: None,
+        name: class.to_string(),
+        instance_name: Some(instance.to_string()),
+        fuel_type,
+        parameters: Map::new(),
+        zip_params: None,
+        typed_overrides: typed_overrides.as_object().cloned().unwrap_or_default(),
+        typed_config: None,
+        system_id: None,
+        related_hvac_idref: None,
+        primary_role: None,
+        heating_setpoint_source: None,
+        cooling_setpoint_source: None,
+        electrical_bus_id: None,
+        hvac_sequence_rank: None,
+        hvac_cooling_sequence_rank: None,
+        hvac_is_backup: false,
+    };
+    match config.payload {
+        ConfigPayload::Raw { data } => {
+            for (key, value) in data {
+                spec.parameters.insert(key, config_value_to_json(&value));
+            }
+        }
+        ConfigPayload::Typed { .. } => spec.typed_config = Some(config),
+    }
+    spec
+}
+
+/// The typed-override fields that keep an added space-conditioning unit from
+/// exceeding the fixture's existing `(zone, axis)` declared fractions.
+pub fn zero_hvac_fraction_overrides(class: &str) -> Map<String, Value> {
+    let mut map = Map::new();
+    match class {
+        "ASHP Heater" | "MSHP Heater" | "GSHP Heater" | "ASHP Cooler" | "MSHP Cooler"
+        | "GSHP Cooler" | "Ideal HVAC" => {
+            map.insert("fraction_heating_load_served".into(), json!(0.0));
+            map.insert("fraction_cooling_load_served".into(), json!(0.0));
+        }
+        "Gas Furnace" | "Electric Furnace" | "Air Conditioner" | "Room AC"
+        | "Electric Baseboard" | "Gas Boiler" | "Electric Boiler" => {
+            map.insert("fraction_load_served".into(), json!(0.0));
+        }
+        _ => {}
+    }
+    map
+}
+
+/// A spec suitable for adding any matrix class to an already-served live
+/// dwelling: zero space-conditioning fraction, unassigned loop ids (so the
+/// live allocator assigns above the live declarations), a positive water draw,
+/// and the manual battery control assembly requires.
+pub fn live_matrix_spec(class: &str, instance: &str) -> EquipmentSpec {
+    let mut overrides = zero_hvac_fraction_overrides(class);
+    if matches!(
+        class,
+        "Gas Boiler"
+            | "Electric Boiler"
+            | "Gas Water Heater"
+            | "Electric Resistance Water Heater"
+            | "Heat Pump Water Heater"
+            | "Tankless Water Heater"
+    ) {
+        overrides.insert("loop_id".into(), Value::Null);
+    }
+    if matches!(
+        class,
+        "Gas Water Heater"
+            | "Electric Resistance Water Heater"
+            | "Heat Pump Water Heater"
+            | "Tankless Water Heater"
+            | "Indirect Tank"
+    ) {
+        overrides.insert("avg_water_draw_l_per_day".into(), json!(150.0));
+    }
+    if class == "Battery" {
+        overrides.insert("bms_mode".into(), json!("Manual"));
+    }
+    sample_equipment_spec(class, instance, Value::Object(overrides))
+}
+
+/// A spec whose capacities defer to live-building autosizing: the sample
+/// config plus the resolver's autosize flag(s) and the parameter-bag inputs
+/// the autosize rebuild consumes for each class.
+pub fn autosized_equipment_spec(class: &str, instance: &str, flags: &[&str]) -> EquipmentSpec {
+    let mut spec = sample_equipment_spec(class, instance, json!({}));
+    for flag in flags {
+        spec.parameters.insert((*flag).to_string(), json!(true));
+    }
+    if matches!(
+        class,
+        "Gas Boiler"
+            | "Electric Boiler"
+            | "Gas Water Heater"
+            | "Electric Resistance Water Heater"
+            | "Heat Pump Water Heater"
+            | "Tankless Water Heater"
+    ) {
+        spec.typed_overrides.insert("loop_id".into(), Value::Null);
+    }
+    if matches!(
+        class,
+        "Gas Water Heater"
+            | "Electric Resistance Water Heater"
+            | "Heat Pump Water Heater"
+            | "Tankless Water Heater"
+            | "Indirect Tank"
+    ) {
+        spec.parameters.insert("zone_id".into(), json!(1));
+        spec.parameters
+            .insert("avg_water_draw_l_per_day".into(), json!(150.0));
+        spec.typed_overrides
+            .insert("avg_water_draw_l_per_day".into(), json!(150.0));
+    }
+    match class {
+        "Gas Furnace" => {
+            spec.parameters.insert("fuel_type".into(), json!("Gas"));
+            spec.parameters.insert("efficiency_afue".into(), json!(0.8));
+            spec.parameters.insert("zone_id".into(), json!(1));
+        }
+        "Gas Boiler" => {
+            spec.parameters.insert("fuel_type".into(), json!("Gas"));
+            spec.parameters
+                .insert("efficiency_afue".into(), json!(0.82));
+            spec.parameters.insert("zone_id".into(), json!(1));
+        }
+        "Gas Water Heater" => {
+            spec.parameters
+                .insert("fuel_type".into(), json!("natural gas"));
+            spec.parameters.insert("energy_factor".into(), json!(0.8));
+        }
+        "Tankless Water Heater" => {
+            spec.parameters
+                .insert("fuel_type".into(), json!("natural gas"));
+            spec.parameters
+                .insert("uniform_energy_factor".into(), json!(0.82));
+        }
+        "Heat Pump Water Heater" => {
+            spec.parameters.insert("cop".into(), json!(2.5));
+        }
+        _ => {}
+    }
+    spec
 }

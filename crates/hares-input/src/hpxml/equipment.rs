@@ -715,7 +715,11 @@ pub fn explicit_equipment_id(spec: &EquipmentSpec) -> ExplicitEquipmentId {
 /// the typed payload's JSON object (the base for typed derivation and the
 /// channel every constructor reads through
 /// `hares_equipment::config::equipment_id_from_config`).
-fn set_spec_equipment_id(spec: &mut EquipmentSpec, id: u32) {
+///
+/// Dwelling entrances own equipment identity assignment; this is the public
+/// channel write for the live roster entrance, while assembly calls it
+/// through [`assign_equipment_ids`].
+pub fn set_spec_equipment_id(spec: &mut EquipmentSpec, id: u32) {
     spec.parameters
         .insert(KEY_EQUIPMENT_ID.to_string(), json!(id));
     if let Some(cfg) = &mut spec.typed_config

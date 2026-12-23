@@ -12,6 +12,8 @@ use hares_core::{Dwelling, DwellingConfig, SimulationConfig};
 use hares_equipment::{ElectricBoilerConfig, Equipment, EquipmentConfig, EquipmentRegistry};
 use hares_types::{FluidType, HaresError};
 
+mod common;
+
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
 
@@ -155,5 +157,57 @@ fn an_unwirable_roster_add_is_rejected_and_leaves_the_dwelling_untouched() {
     reference
         .add_equipment(next)
         .expect("a wirable add succeeds");
+    assert_eq!(roster(&dwelling), roster(&reference));
+}
+
+/// A live spec-backed add whose fluid-loop wiring cannot be planned is
+/// rejected with the typed error and leaves the dwelling, its roster, the
+/// next equipment id, and its checkpoint exactly as they were.
+#[test]
+fn a_spec_add_with_conflicting_fluid_loop_is_rejected_atomically() {
+    let mut dwelling = Dwelling::from_config(config()).expect("build the dwelling");
+    let existing_loop = dwelling
+        .fluid_solver
+        .loop_types()
+        .keys()
+        .map(|id| id.0)
+        .find(|&id| id > 0 && id != hares_equipment::DHW_DEMAND_LOOP.0)
+        .expect("fixture declares a live supply loop");
+    let roster_before = roster(&dwelling);
+    let checkpoint_before = dwelling.save_checkpoint().expect("checkpoint");
+
+    let spec = common::sample_equipment_spec(
+        "Gas Boiler",
+        "Conflicting Spec Boiler",
+        serde_json::json!({
+            "fraction_load_served": 0.0,
+            "loop_id": existing_loop,
+            "fluid_type": "Glycol"
+        }),
+    );
+    let err = dwelling
+        .add_equipment_spec(spec)
+        .expect_err("a conflicting fluid loop cannot be wired");
+    match &err {
+        HaresError::RejectedEquipment { reason, .. } => assert!(
+            matches!(**reason, HaresError::Envelope(_)),
+            "the reason is the wiring conflict, got: {reason:?}"
+        ),
+        other => panic!("expected RejectedEquipment, got: {other:?}"),
+    }
+    assert_eq!(roster(&dwelling), roster_before);
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint_before
+    );
+
+    // The rejected add consumed no equipment id.
+    dwelling
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Spec Next"))
+        .expect("the next live spec add succeeds");
+    let mut reference = Dwelling::from_config(config()).expect("reference dwelling");
+    reference
+        .add_equipment_spec(common::live_matrix_spec("Electric Baseboard", "Spec Next"))
+        .expect("the reference live spec add succeeds");
     assert_eq!(roster(&dwelling), roster(&reference));
 }

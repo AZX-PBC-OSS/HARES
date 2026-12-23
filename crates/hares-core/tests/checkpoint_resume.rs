@@ -822,3 +822,72 @@ fn local_ms_of(at: &str) -> i64 {
     let t = DateTime::parse_from_rfc3339(at).expect("time");
     t.timestamp_millis() + i64::from(t.offset().local_minus_utc()) * 1000
 }
+
+/// A dwelling whose live roster was changed through the spec-backed pipeline
+/// (a mid-run replacement and addition) checkpoints and restores bitwise onto
+/// the same final roster, while a divergent spec-mutated roster fails closed.
+#[test]
+fn spec_backed_live_mutations_checkpoint_round_trip_and_refuse_divergent_roster() {
+    let build = || {
+        let mut dwelling = furnace_and_ac_dwelling();
+        dwelling.step().expect("pre-mutation step");
+        let target = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Gas Furnace")
+            .expect("fixture carries a gas furnace")
+            .descriptor()
+            .name
+            .clone();
+        dwelling
+            .replace_equipment_spec(&target, common::live_matrix_spec("Gas Furnace", &target))
+            .expect("spec-backed furnace replacement succeeds mid-run");
+        dwelling
+            .add_equipment_spec(common::live_matrix_spec(
+                "Electric Baseboard",
+                "Added Baseboard",
+            ))
+            .expect("spec-backed baseboard addition succeeds mid-run");
+        dwelling.step().expect("post-mutation step");
+        dwelling
+    };
+
+    let mut continuous = build();
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+    let mut restored = build();
+    restored
+        .load_checkpoint(checkpoint.clone())
+        .expect("the checkpoint restores onto the matching spec-mutated roster");
+    assert_eq!(
+        restored
+            .save_checkpoint()
+            .expect("restored checkpoint saves"),
+        checkpoint,
+        "the spec-mutated roster checkpoint round-trips bitwise"
+    );
+    for step in 0..2 {
+        let expected = continuous.step().expect("continuous post-restore step");
+        let actual = restored.step().expect("restored post-restore step");
+        assert_step_bitwise(
+            &actual,
+            &expected,
+            &format!("spec-mutated roster post-restore step {step}"),
+        );
+    }
+
+    let mut divergent = build();
+    divergent
+        .add_equipment_spec(common::live_matrix_spec(
+            "Electric Baseboard",
+            "Divergent Unit",
+        ))
+        .expect("the divergent spec add succeeds");
+    let err = divergent
+        .load_checkpoint(checkpoint)
+        .expect_err("a divergent spec-mutated roster must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("equipment id mismatch") || message.contains("equipment count"),
+        "the divergence refusal names the roster mismatch: {message}"
+    );
+}

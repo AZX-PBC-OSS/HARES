@@ -3,6 +3,8 @@
 //! Ports are the interface through which equipment communicates thermal,
 //! electrical, and fluid contributions to the envelope solver.
 
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{BusId, DomainId, FluidNodeId, FluidType, FuelType, HaresError, LoopId, ZoneId};
@@ -749,6 +751,85 @@ pub struct PortSlots {
     pub humidity: Vec<HumidityAccumulator>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FluidSlotKey {
+    loop_id: LoopId,
+    fluid_type: FluidType,
+    node_id: FluidNodeId,
+}
+
+/// The validated append-only extension of a live port-slot layout.
+///
+/// Returned by [`PortSlots::plan_extension`] and
+/// [`PortSlots::extend_from_declarations`]. Applying the same extension to
+/// every buffer that mirrors the port layout keeps their accumulator order
+/// identical so [`PortSlots::copy_into`] performs no heap allocation on the
+/// step path.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PortSlotExtension {
+    thermal_zones: Vec<ZoneId>,
+    humidity_zones: Vec<ZoneId>,
+    fluid_slots: Vec<FluidSlotKey>,
+    /// Fluid loops declared by this extension that were not already in the
+    /// live loop-type map; merged into the solver's map on commit.
+    new_fluid_loop_types: HashMap<LoopId, FluidType>,
+}
+
+impl PortSlotExtension {
+    /// Appends the extension's zeroed accumulators to `slots`, preserving
+    /// every existing accumulator in place. Existing slots are never
+    /// overwritten; a slot already present is left untouched.
+    pub fn apply_to(&self, slots: &mut PortSlots) {
+        for &zone in &self.thermal_zones {
+            if !slots.thermal.iter().any(|acc| acc.zone == zone) {
+                slots.thermal.push(ThermalAccumulator::new(zone));
+            }
+        }
+        for &zone in &self.humidity_zones {
+            if !slots.humidity.iter().any(|acc| acc.zone == zone) {
+                slots.humidity.push(HumidityAccumulator::new(zone));
+            }
+        }
+        for slot in &self.fluid_slots {
+            if !slots.fluid.iter().any(|acc| {
+                acc.loop_id == slot.loop_id
+                    && acc.fluid_type == slot.fluid_type
+                    && acc.node_id == slot.node_id
+            }) {
+                slots.fluid.push(FluidAccumulator::with_node(
+                    slot.loop_id,
+                    slot.fluid_type,
+                    slot.node_id,
+                ));
+            }
+        }
+    }
+
+    /// Whether the extension adds no accumulators and no loop types.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.thermal_zones.is_empty()
+            && self.humidity_zones.is_empty()
+            && self.fluid_slots.is_empty()
+            && self.new_fluid_loop_types.is_empty()
+    }
+
+    /// The live loop-type map extended with this extension's new loops.
+    #[must_use]
+    pub fn merged_loop_types(
+        &self,
+        live_loop_types: &HashMap<LoopId, FluidType>,
+    ) -> HashMap<LoopId, FluidType> {
+        let mut merged = live_loop_types.clone();
+        merged.extend(
+            self.new_fluid_loop_types
+                .iter()
+                .map(|(loop_id, fluid_type)| (*loop_id, *fluid_type)),
+        );
+        merged
+    }
+}
+
 impl PortSlots {
     /// Build pre-sized PortSlots from port declarations.
     /// This is the canonical construction path -- ensures accumulators
@@ -824,6 +905,189 @@ impl PortSlots {
             custom,
             humidity,
         }
+    }
+
+    /// Plans the append-only extension a live port-slot table needs for
+    /// `declarations`, without mutating the table.
+    ///
+    /// Once stepping has begun the port layout is the live step contract
+    /// shared by equipment, solvers, and every parallel buffer (the
+    /// accumulators are zeroed each step, so their values are not state to
+    /// preserve). A roster change may only append slots for newly declared
+    /// ports, never reorder, remove, or overwrite an existing slot. The
+    /// allowlist is deliberately narrow:
+    ///
+    /// - `Thermal(zone)` and `Humidity(zone)` append when `zone` exists in
+    ///   `known_zones`; a nonexistent zone fails closed.
+    /// - `Fluid(loop_id, fluid_type, node_id)` appends when `loop_id` does
+    ///   not conflict with `live_loop_types` or an accumulator already in
+    ///   this table; the new loop types ride the returned extension for the
+    ///   fluid solver to install.
+    /// - `Electrical(BusId::MAIN)` and `Fuel` are singletons already present;
+    ///   a non-main bus must already have a sub-bus accumulator.
+    /// - `Custom(domain)` must already have a custom accumulator.
+    ///
+    /// The returned [`PortSlotExtension`] records the exact slots and new
+    /// loop types to apply to every parallel copy of this layout (`ports`,
+    /// `rollback_ports`, and the observe build's port snapshot buffer), so
+    /// all three receive the identical extension.
+    pub fn plan_extension(
+        &self,
+        declarations: &[PortDeclaration],
+        known_zones: &HashSet<ZoneId>,
+        live_loop_types: &HashMap<LoopId, FluidType>,
+    ) -> Result<PortSlotExtension, HaresError> {
+        let mut extension = PortSlotExtension::default();
+
+        for decl in declarations {
+            match decl.port_type {
+                PortType::Electrical => {
+                    let bus_id = decl.electrical_bus_id.unwrap_or(BusId::MAIN);
+                    if !bus_id.is_main()
+                        && !self
+                            .electrical_sub_buses
+                            .iter()
+                            .any(|slot| slot.bus_id == bus_id)
+                    {
+                        return Err(Self::frozen_port_error(
+                            decl,
+                            "a non-main electrical bus must be declared before the first step",
+                        ));
+                    }
+                }
+                PortType::Fuel => {}
+                PortType::Thermal => {
+                    let Some(zone) = decl.zone else {
+                        return Err(Self::missing_zone_error(decl));
+                    };
+                    if !known_zones.contains(&zone) {
+                        return Err(Self::missing_zone_error(decl));
+                    }
+                    if !self.thermal.iter().any(|acc| acc.zone == zone)
+                        && !extension.thermal_zones.contains(&zone)
+                    {
+                        extension.thermal_zones.push(zone);
+                    }
+                }
+                PortType::Humidity => {
+                    let Some(zone) = decl.zone else {
+                        return Err(Self::missing_zone_error(decl));
+                    };
+                    if !known_zones.contains(&zone) {
+                        return Err(Self::missing_zone_error(decl));
+                    }
+                    if !self.humidity.iter().any(|acc| acc.zone == zone)
+                        && !extension.humidity_zones.contains(&zone)
+                    {
+                        extension.humidity_zones.push(zone);
+                    }
+                }
+                PortType::Fluid => {
+                    let (Some(loop_id), Some(fluid_type)) = (decl.loop_id, decl.fluid_type) else {
+                        // A declaration without loop/type is inert, as in
+                        // `from_declarations` and the pre-extension guard.
+                        continue;
+                    };
+                    let live_type = live_loop_types.get(&loop_id).copied().or_else(|| {
+                        self.fluid
+                            .iter()
+                            .find(|acc| acc.loop_id == loop_id)
+                            .map(|acc| acc.fluid_type)
+                    });
+                    if let Some(existing) = live_type
+                        && existing != fluid_type
+                    {
+                        return Err(HaresError::Equipment(format!(
+                            "declares a Fluid port for loop {loop_id:?} with fluid type \
+                             {fluid_type:?}, conflicting with the live loop type {existing:?}"
+                        )));
+                    }
+                    if let Some(existing) = extension.new_fluid_loop_types.get(&loop_id).copied()
+                        && existing != fluid_type
+                    {
+                        return Err(HaresError::Equipment(format!(
+                            "declares a Fluid port for loop {loop_id:?} with fluid type \
+                             {fluid_type:?}, conflicting with loop type {existing:?} \
+                             declared in the same candidate roster"
+                        )));
+                    }
+                    if !live_loop_types.contains_key(&loop_id) {
+                        extension
+                            .new_fluid_loop_types
+                            .entry(loop_id)
+                            .or_insert(fluid_type);
+                    }
+                    let node_id = decl.fluid_node_id.unwrap_or(FluidNodeId(0));
+                    if !self.fluid.iter().any(|acc| {
+                        acc.loop_id == loop_id
+                            && acc.fluid_type == fluid_type
+                            && acc.node_id == node_id
+                    }) && !extension.fluid_slots.iter().any(|slot| {
+                        slot.loop_id == loop_id
+                            && slot.fluid_type == fluid_type
+                            && slot.node_id == node_id
+                    }) {
+                        extension.fluid_slots.push(FluidSlotKey {
+                            loop_id,
+                            fluid_type,
+                            node_id,
+                        });
+                    }
+                }
+                PortType::Custom => {
+                    let already_present = decl.domain_id.is_some_and(|domain| {
+                        self.custom.iter().any(|acc| acc.domain_id == domain)
+                    });
+                    if !already_present {
+                        return Err(Self::frozen_port_error(
+                            decl,
+                            "a custom domain must be registered before the first step",
+                        ));
+                    }
+                }
+            }
+        }
+
+        Ok(extension)
+    }
+
+    /// Appends the missing accumulators declared by `declarations` to this
+    /// table without reordering, removing, or overwriting existing ones.
+    ///
+    /// Returns the [`PortSlotExtension`] applied, so a caller maintaining
+    /// parallel copies of the same layout can apply the identical extension
+    /// to each. See [`Self::plan_extension`] for the allowlist and failure
+    /// boundaries.
+    pub fn extend_from_declarations(
+        &mut self,
+        declarations: &[PortDeclaration],
+        known_zones: &HashSet<ZoneId>,
+        live_loop_types: &HashMap<LoopId, FluidType>,
+    ) -> Result<PortSlotExtension, HaresError> {
+        let extension = self.plan_extension(declarations, known_zones, live_loop_types)?;
+        extension.apply_to(self);
+        Ok(extension)
+    }
+
+    fn missing_zone_error(decl: &PortDeclaration) -> HaresError {
+        let zone = decl
+            .zone
+            .map_or_else(|| "None".to_string(), |zone| format!("{zone:?}"));
+        HaresError::Equipment(format!(
+            "declares a {:?} port for zone {zone} which does not exist in the \
+             environment model",
+            decl.port_type
+        ))
+    }
+
+    fn frozen_port_error(decl: &PortDeclaration, detail: &str) -> HaresError {
+        HaresError::Equipment(format!(
+            "declares a {:?} port (zone={:?}, loop={:?}, domain={:?}, \
+             electrical_bus={:?}) with no accumulator in the dwelling's \
+             port-slot table, and this port class is frozen because stepping \
+             has begun: {detail}",
+            decl.port_type, decl.zone, decl.loop_id, decl.domain_id, decl.electrical_bus_id
+        ))
     }
 
     /// Copy `source` into `self`, reusing existing allocations.
@@ -2313,5 +2577,277 @@ mod tests {
             category: ThermalCategory::HvacHeating,
         });
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn extend_from_declarations_preserves_existing_slots_and_appends_new_ones() {
+        let initial = [
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::thermal(ZoneId(2)),
+            PortDeclaration::humidity(ZoneId(1)),
+            PortDeclaration::fluid(LoopId(1), FluidType::Water),
+            PortDeclaration::electrical_on_bus(BusId(1)),
+            PortDeclaration::custom(DomainId(1)),
+            PortDeclaration::electrical(),
+            PortDeclaration::fuel(),
+        ];
+        let mut slots = PortSlots::from_declarations(&initial);
+        slots
+            .accumulate(&PortContribution::Thermal {
+                zone: ZoneId(1),
+                sensible_gain_w: 125.0,
+                radiant_gain_w: 0.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::HvacHeating,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Thermal {
+                zone: ZoneId(2),
+                sensible_gain_w: -40.0,
+                radiant_gain_w: 5.0,
+                latent_gain_w: 0.0,
+                category: ThermalCategory::HvacCooling,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Humidity {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: 0.002,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Fluid {
+                loop_id: LoopId(1),
+                flow_rate_kg_s: 0.4,
+                supply_temp_c: 55.0,
+                return_temp_c: 45.0,
+                fluid_type: FluidType::Water,
+                thermal_power_w: Some(4186.0),
+                node_id: FluidNodeId(0),
+                direction: HeatTransferDirection::Source,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Electrical {
+                active_power_w: 900.0,
+                reactive_power_var: 12.0,
+                bus_id: BusId(1),
+                switchover_unserved_w: 0.0,
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Custom {
+                domain_id: DomainId(1),
+                payload: [3.0; CUSTOM_PAYLOAD_LEN],
+            })
+            .unwrap();
+        slots
+            .accumulate(&PortContribution::Fuel {
+                fuel_type: FuelType::Gas,
+                consumption_w: 4000.0,
+            })
+            .unwrap();
+
+        let existing_thermal = slots.thermal.clone();
+        let existing_humidity = slots.humidity.clone();
+        let existing_fluid = slots.fluid.clone();
+        let existing_sub_buses = slots.electrical_sub_buses.clone();
+        let existing_custom = slots.custom.clone();
+        let existing_electrical = slots.electrical;
+        let existing_fuel = slots.fuel;
+
+        let known_zones = HashSet::from([ZoneId(1), ZoneId(2), ZoneId(3)]);
+        let live_loop_types = HashMap::from([(LoopId(1), FluidType::Water)]);
+        let declarations = [
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::thermal(ZoneId(3)),
+            PortDeclaration::humidity(ZoneId(1)),
+            PortDeclaration::humidity(ZoneId(2)),
+            PortDeclaration::fluid(LoopId(1), FluidType::Water),
+            PortDeclaration::fluid_with_node(LoopId(1), FluidType::Water, FluidNodeId(2)),
+            PortDeclaration::fluid(LoopId(2), FluidType::Glycol),
+            PortDeclaration::electrical(),
+            PortDeclaration::electrical_on_bus(BusId(1)),
+            PortDeclaration::custom(DomainId(1)),
+            PortDeclaration::fuel(),
+        ];
+
+        let extension = slots
+            .extend_from_declarations(&declarations, &known_zones, &live_loop_types)
+            .expect("declarations extend the live table");
+        assert!(!extension.is_empty());
+
+        assert_eq!(
+            slots.thermal[..existing_thermal.len()],
+            existing_thermal[..],
+            "existing thermal accumulators keep their order and values"
+        );
+        assert_eq!(slots.thermal.len(), existing_thermal.len() + 1);
+        assert_eq!(slots.thermal.last().unwrap().zone, ZoneId(3));
+        assert_eq!(slots.thermal.last().unwrap().sensible_gain_w, 0.0);
+
+        assert_eq!(
+            slots.humidity[..existing_humidity.len()],
+            existing_humidity[..],
+            "existing humidity accumulators keep their order and values"
+        );
+        assert_eq!(slots.humidity.len(), existing_humidity.len() + 1);
+        assert_eq!(slots.humidity.last().unwrap().zone, ZoneId(2));
+
+        assert_eq!(
+            slots.fluid[..existing_fluid.len()],
+            existing_fluid[..],
+            "existing fluid accumulators keep their order and values"
+        );
+        assert_eq!(slots.fluid.len(), existing_fluid.len() + 2);
+        assert_eq!(slots.fluid[1].loop_id, LoopId(1));
+        assert_eq!(slots.fluid[1].node_id, FluidNodeId(2));
+        assert_eq!(slots.fluid[2].loop_id, LoopId(2));
+        assert_eq!(slots.fluid[2].fluid_type, FluidType::Glycol);
+
+        assert_eq!(
+            slots.electrical_sub_buses, existing_sub_buses,
+            "an existing sub-bus declaration must not mutate the sub-bus table"
+        );
+        assert_eq!(
+            slots.custom, existing_custom,
+            "an existing custom declaration must not mutate the custom table"
+        );
+        assert_eq!(slots.electrical, existing_electrical);
+        assert_eq!(slots.fuel, existing_fuel);
+
+        let merged_loop_types = extension.merged_loop_types(&live_loop_types);
+        assert_eq!(
+            merged_loop_types,
+            HashMap::from([
+                (LoopId(1), FluidType::Water),
+                (LoopId(2), FluidType::Glycol),
+            ])
+        );
+
+        let snapshot = slots.clone();
+        extension.apply_to(&mut slots);
+        assert_eq!(
+            slots, snapshot,
+            "applying the same extension twice must not duplicate accumulators"
+        );
+        let again = slots
+            .extend_from_declarations(&declarations, &known_zones, &merged_loop_types)
+            .expect("already-carried declarations are a no-op");
+        assert!(again.is_empty());
+        assert_eq!(slots, snapshot);
+    }
+
+    #[test]
+    fn extend_from_declarations_fails_closed_on_undeclared_bus_and_custom_domain() {
+        let mut slots = PortSlots::from_declarations(&[PortDeclaration::electrical()]);
+        let before = slots.clone();
+        let known_zones = HashSet::new();
+        let live_loop_types = HashMap::new();
+
+        let err = slots
+            .extend_from_declarations(
+                &[PortDeclaration::electrical_on_bus(BusId(1))],
+                &known_zones,
+                &live_loop_types,
+            )
+            .expect_err("an undeclared sub-bus cannot be added to the live table");
+        let message = err.to_string();
+        assert!(
+            message.contains("electrical_bus=Some(BusId(1))")
+                && message.contains("no accumulator in the dwelling's port-slot table"),
+            "the error names the bus and the frozen port-class boundary, got: {message}"
+        );
+        assert_eq!(slots, before);
+
+        let err = slots
+            .extend_from_declarations(
+                &[PortDeclaration::custom(DomainId(9))],
+                &known_zones,
+                &live_loop_types,
+            )
+            .expect_err("an undeclared custom domain cannot be added to the live table");
+        assert!(
+            err.to_string().contains("custom domain"),
+            "the error names the custom domain boundary, got: {err}"
+        );
+        assert_eq!(slots, before);
+    }
+
+    #[test]
+    fn extend_from_declarations_fails_closed_on_unknown_zone_and_fluid_conflict() {
+        let mut slots = PortSlots::from_declarations(&[
+            PortDeclaration::thermal(ZoneId(1)),
+            PortDeclaration::fluid(LoopId(1), FluidType::Water),
+        ]);
+        let before = slots.clone();
+        let known_zones = HashSet::from([ZoneId(1)]);
+        let live_loop_types = HashMap::from([(LoopId(1), FluidType::Water)]);
+
+        for decl in [
+            PortDeclaration::thermal(ZoneId(9)),
+            PortDeclaration::humidity(ZoneId(9)),
+        ] {
+            let err = slots
+                .extend_from_declarations(&[decl], &known_zones, &live_loop_types)
+                .expect_err("a nonexistent zone must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains("ZoneId(9)") && message.contains("does not exist"),
+                "the error names the missing zone, got: {message}"
+            );
+            assert_eq!(slots, before);
+        }
+
+        let err = slots
+            .extend_from_declarations(
+                &[PortDeclaration::fluid(LoopId(1), FluidType::Glycol)],
+                &known_zones,
+                &live_loop_types,
+            )
+            .expect_err("a conflicting fluid type must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("LoopId(1)")
+                && message.contains("Water")
+                && message.contains("Glycol"),
+            "the error names the loop and both fluid types, got: {message}"
+        );
+        assert_eq!(slots, before);
+
+        let conflict_in_batch = [
+            PortDeclaration::fluid(LoopId(2), FluidType::Water),
+            PortDeclaration::fluid(LoopId(2), FluidType::Glycol),
+        ];
+        let err = slots
+            .extend_from_declarations(&conflict_in_batch, &known_zones, &live_loop_types)
+            .expect_err("a single candidate batch declaring two fluid types for one loop fails");
+        assert!(
+            err.to_string().contains("LoopId(2)"),
+            "the error names the conflicting loop, got: {err}"
+        );
+        assert_eq!(slots, before);
+    }
+
+    #[test]
+    fn extend_from_declarations_keeps_fuel_and_main_electrical_as_no_ops() {
+        let mut slots = PortSlots::from_declarations(&[PortDeclaration::electrical()]);
+        let before = slots.clone();
+        let known_zones = HashSet::new();
+        let live_loop_types = HashMap::new();
+        let extension = slots
+            .extend_from_declarations(
+                &[
+                    PortDeclaration::electrical(),
+                    PortDeclaration::electrical_on_bus(BusId::MAIN),
+                    PortDeclaration::fuel(),
+                ],
+                &known_zones,
+                &live_loop_types,
+            )
+            .expect("main electrical and fuel are always present");
+        assert!(extension.is_empty());
+        assert_eq!(slots, before);
     }
 }

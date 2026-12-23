@@ -14,25 +14,12 @@ use pyo3::types::{PyDict, PyType};
 use crate::py_config::{PyNaturalVentilationConfig, apply_natural_ventilation_override};
 use crate::py_dwelling::{PyDwelling, construct_detached, to_py_err};
 use crate::py_enums::PyEndUse;
-use crate::py_hvac::{
-    PyASHPCooler, PyASHPHeater, PyAirConditioner, PyElectricBaseboard, PyElectricBoiler,
-    PyElectricFurnace, PyGasBoiler, PyGasFurnace, PyIdealHVAC, PyMSHPCooler, PyMSHPHeater,
-    PyRoomAC, ac_spec_from_py, ashp_cooler_spec_from_py, ashp_heater_spec_from_py,
-    baseboard_spec_from_py, electric_boiler_spec_from_py, electric_furnace_spec_from_py,
-    gas_boiler_spec_from_py, gas_furnace_spec_from_py, hvac_stage_table_to_py,
-    ideal_hvac_spec_from_py, mshp_cooler_spec_from_py, mshp_heater_spec_from_py,
-    room_ac_spec_from_py,
-};
+use crate::py_hvac::hvac_stage_table_to_py;
 use crate::py_inputs::{
     DefaultsArg, HpxmlArg, PyParsedDefaults, PyParsedHpxml, PyParsedSchedule, PyParsedWeather,
     ScheduleArg, WeatherArg, hpxml_arg, schedule_arg, weather_arg,
 };
 use crate::py_resolved::resolved_model_to_py;
-use crate::py_water_heater::{
-    PyElectricResistanceWH, PyGasWaterHeater, PyHeatPumpWH, PyIndirectTank, PyTanklessWaterHeater,
-    elec_res_wh_spec_from_py, gas_wh_spec_from_py, hpwh_spec_from_py, indirect_tank_spec_from_py,
-    tankless_wh_spec_from_py,
-};
 
 #[pyclass(name = "DwellingBlueprint")]
 #[doc = "A two-phase dwelling blueprint: first inspect and swap equipment, then build."]
@@ -201,7 +188,7 @@ impl PyDwellingBlueprint {
             .builder
             .as_mut()
             .ok_or_else(|| PyValueError::new_err("DwellingBlueprint has already been built"))?;
-        let spec = py_any_to_equipment_spec(obj)?;
+        let spec = crate::py_spec::blueprint_equipment_spec_from_py(obj, bp.building())?;
         bp.add_equipment_spec(spec).map_err(to_py_err)?;
         Ok(())
     }
@@ -441,56 +428,4 @@ pub(crate) fn schedule_arg_maybe(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Opt
         None => Ok(None),
         Some(obj) => schedule_arg(obj),
     }
-}
-
-fn py_any_to_equipment_spec(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::EquipmentSpec> {
-    let spec = if let Ok(f) = obj.extract::<PyRef<'_, PyGasFurnace>>() {
-        gas_furnace_spec_from_py(&f)?
-    } else if let Ok(ac) = obj.extract::<PyRef<'_, PyAirConditioner>>() {
-        ac_spec_from_py(&ac)?
-    } else if let Ok(ac) = obj.extract::<PyRef<'_, PyRoomAC>>() {
-        room_ac_spec_from_py(&ac)?
-    } else if let Ok(hp) = obj.extract::<PyRef<'_, PyASHPHeater>>() {
-        ashp_heater_spec_from_py(&hp)?
-    } else if let Ok(hp) = obj.extract::<PyRef<'_, PyASHPCooler>>() {
-        ashp_cooler_spec_from_py(&hp)?
-    } else if let Ok(hp) = obj.extract::<PyRef<'_, PyMSHPHeater>>() {
-        mshp_heater_spec_from_py(&hp)?
-    } else if let Ok(hp) = obj.extract::<PyRef<'_, PyMSHPCooler>>() {
-        mshp_cooler_spec_from_py(&hp)?
-    } else if let Ok(hvac) = obj.extract::<PyRef<'_, PyIdealHVAC>>() {
-        ideal_hvac_spec_from_py(&hvac)?
-    } else if let Ok(bb) = obj.extract::<PyRef<'_, PyElectricBaseboard>>() {
-        baseboard_spec_from_py(&bb)?
-    } else if let Ok(wh) = obj.extract::<PyRef<'_, PyGasWaterHeater>>() {
-        gas_wh_spec_from_py(&wh)?
-    } else if let Ok(wh) = obj.extract::<PyRef<'_, PyElectricResistanceWH>>() {
-        elec_res_wh_spec_from_py(&wh)?
-    } else if let Ok(wh) = obj.extract::<PyRef<'_, PyHeatPumpWH>>() {
-        hpwh_spec_from_py(&wh)?
-    } else if let Ok(gb) = obj.extract::<PyRef<'_, PyGasBoiler>>() {
-        gas_boiler_spec_from_py(&gb)?
-    } else if let Ok(eb) = obj.extract::<PyRef<'_, PyElectricBoiler>>() {
-        electric_boiler_spec_from_py(&eb)?
-    } else if let Ok(ef) = obj.extract::<PyRef<'_, PyElectricFurnace>>() {
-        electric_furnace_spec_from_py(&ef)?
-    } else if let Ok(wh) = obj.extract::<PyRef<'_, PyTanklessWaterHeater>>() {
-        tankless_wh_spec_from_py(&wh)?
-    } else if let Ok(it) = obj.extract::<PyRef<'_, PyIndirectTank>>() {
-        // An indirect tank has no electrical port: its spec carries no bus,
-        // so the uniform electrical_bus_id read below does not apply.
-        return indirect_tank_spec_from_py(&it);
-    } else {
-        return Err(PyValueError::new_err(
-            "equipment must be a typed HVAC or water heater config object",
-        ));
-    };
-    // The wrapper's declared bus reaches the spec here, one seam for every
-    // typed HVAC and water heater class: the dwelling's topology then
-    // registers and validates it (an unbacked non-main bus defaults to
-    // BusId::MAIN as its parent).
-    let mut spec = spec;
-    let bus_id: Option<u16> = obj.getattr("electrical_bus_id")?.extract()?;
-    spec.electrical_bus_id = bus_id.map(hares_types::BusId);
-    Ok(spec)
 }

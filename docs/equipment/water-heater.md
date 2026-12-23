@@ -45,7 +45,10 @@ Temperature inversions (upper node < lower node) are corrected via PAV (piecewis
   `ua_w_per_k` instead of going negative. A non-finite or negative UA or jacket
   R-value, or a non-finite or non-positive dimension or derived area, fails
   construction closed naming the offending field and value; a missing or zero
-  jacket leaves `ua_w_per_k` bit for bit unchanged.
+  jacket leaves `ua_w_per_k` bit for bit unchanged. The Python
+  `GasWaterHeater`, `ElectricResistanceWH`, and `HeatPumpWH` wrappers expose
+  these as `ua_w_per_k` (finite and positive) and `jacket_r_value_m2_k_w`
+  (finite and non-negative).
 
 ### Draw Effect on Stratification
 

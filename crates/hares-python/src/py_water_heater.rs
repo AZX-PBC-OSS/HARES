@@ -45,12 +45,16 @@ pub struct PyGasWaterHeater {
     pub avg_water_draw_l_per_day: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    #[pyo3(get)]
+    pub ua_w_per_k: Option<f64>,
+    #[pyo3(get)]
+    pub jacket_r_value_m2_k_w: Option<f64>,
 }
 
 #[pymethods]
 impl PyGasWaterHeater {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None, ua_w_per_k=None, jacket_r_value_m2_k_w=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -64,6 +68,8 @@ impl PyGasWaterHeater {
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
         electrical_bus_id: Option<u16>,
+        ua_w_per_k: Option<&Bound<'_, PyAny>>,
+        jacket_r_value_m2_k_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -71,10 +77,30 @@ impl PyGasWaterHeater {
             ));
         }
         if let Some(v) = tank_volume_m3
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "GasWaterHeater: tank_volume_m3 must be positive and finite",
+            ));
+        }
+        let ua_w_per_k =
+            crate::utils::optional_finite_f64(ua_w_per_k, "GasWaterHeater: ua_w_per_k")?;
+        if let Some(v) = ua_w_per_k
             && v <= 0.0
         {
             return Err(PyValueError::new_err(
-                "GasWaterHeater: tank_volume_m3 must be positive",
+                "GasWaterHeater: ua_w_per_k must be positive and finite",
+            ));
+        }
+        let jacket_r_value_m2_k_w = crate::utils::optional_finite_f64(
+            jacket_r_value_m2_k_w,
+            "GasWaterHeater: jacket_r_value_m2_k_w",
+        )?;
+        if let Some(v) = jacket_r_value_m2_k_w
+            && v < 0.0
+        {
+            return Err(PyValueError::new_err(
+                "GasWaterHeater: jacket_r_value_m2_k_w must be non-negative and finite",
             ));
         }
         Ok(Self {
@@ -88,6 +114,8 @@ impl PyGasWaterHeater {
             zone_id,
             avg_water_draw_l_per_day,
             oversizing_factor,
+            ua_w_per_k,
+            jacket_r_value_m2_k_w,
         })
     }
 
@@ -119,6 +147,12 @@ pub fn gas_wh_spec_from_py(wh: &PyGasWaterHeater) -> PyResult<EquipmentSpec> {
         &mut params,
         "avg_water_draw_l_per_day",
         wh.avg_water_draw_l_per_day,
+    );
+    insert_opt(&mut params, "ua_w_per_k", wh.ua_w_per_k);
+    insert_opt(
+        &mut params,
+        "jacket_r_value_m2_k_w",
+        wh.jacket_r_value_m2_k_w,
     );
     if wh.autosize
         && let Some(v) = wh.oversizing_factor
@@ -152,7 +186,7 @@ pub fn gas_wh_spec_from_py(wh: &PyGasWaterHeater) -> PyResult<EquipmentSpec> {
             loop_id: None,
             tank_height_m: None,
             energy_factor: None,
-            ua_w_per_k: None,
+            ua_w_per_k: wh.ua_w_per_k,
             deadband_c: None,
             max_tank_temp_c: None,
             initial_tank_temp_c: None,
@@ -168,7 +202,7 @@ pub fn gas_wh_spec_from_py(wh: &PyGasWaterHeater) -> PyResult<EquipmentSpec> {
             performance_adjustment: None,
             zone_type: None,
             first_hour_rating_m3: None,
-            jacket_r_value_m2_k_w: None,
+            jacket_r_value_m2_k_w: wh.jacket_r_value_m2_k_w,
             conversion_efficiency: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
@@ -221,6 +255,10 @@ pub struct PyElectricResistanceWH {
     pub avg_water_draw_l_per_day: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    #[pyo3(get)]
+    pub ua_w_per_k: Option<f64>,
+    #[pyo3(get)]
+    pub jacket_r_value_m2_k_w: Option<f64>,
     /// The dedicated branch circuit, or `None`.
     pub branch_circuit: Option<BranchCircuitConfig>,
 }
@@ -228,7 +266,7 @@ pub struct PyElectricResistanceWH {
 #[pymethods]
 impl PyElectricResistanceWH {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, branch_circuit=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, uniform_energy_factor=None, heating_capacity_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, branch_circuit=None, electrical_bus_id=None, ua_w_per_k=None, jacket_r_value_m2_k_w=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -243,6 +281,8 @@ impl PyElectricResistanceWH {
         oversizing_factor: Option<f64>,
         branch_circuit: Option<&Bound<'_, PyAny>>,
         electrical_bus_id: Option<u16>,
+        ua_w_per_k: Option<&Bound<'_, PyAny>>,
+        jacket_r_value_m2_k_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -250,10 +290,30 @@ impl PyElectricResistanceWH {
             ));
         }
         if let Some(v) = tank_volume_m3
+            && (!v.is_finite() || v <= 0.0)
+        {
+            return Err(PyValueError::new_err(
+                "ElectricResistanceWH: tank_volume_m3 must be positive and finite",
+            ));
+        }
+        let ua_w_per_k =
+            crate::utils::optional_finite_f64(ua_w_per_k, "ElectricResistanceWH: ua_w_per_k")?;
+        if let Some(v) = ua_w_per_k
             && v <= 0.0
         {
             return Err(PyValueError::new_err(
-                "ElectricResistanceWH: tank_volume_m3 must be positive",
+                "ElectricResistanceWH: ua_w_per_k must be positive and finite",
+            ));
+        }
+        let jacket_r_value_m2_k_w = crate::utils::optional_finite_f64(
+            jacket_r_value_m2_k_w,
+            "ElectricResistanceWH: jacket_r_value_m2_k_w",
+        )?;
+        if let Some(v) = jacket_r_value_m2_k_w
+            && v < 0.0
+        {
+            return Err(PyValueError::new_err(
+                "ElectricResistanceWH: jacket_r_value_m2_k_w must be non-negative and finite",
             ));
         }
         let branch_circuit = branch_circuit
@@ -270,6 +330,8 @@ impl PyElectricResistanceWH {
             zone_id,
             avg_water_draw_l_per_day,
             oversizing_factor,
+            ua_w_per_k,
+            jacket_r_value_m2_k_w,
             branch_circuit,
         })
     }
@@ -327,6 +389,12 @@ pub fn elec_res_wh_spec_from_py(wh: &PyElectricResistanceWH) -> PyResult<Equipme
     // heater is rebuilt from those parameters after sizing, and a circuit
     // left out of them would be silently dropped by the rebuild.
     insert_opt(&mut params, "branch_circuit", wh.branch_circuit);
+    insert_opt(&mut params, "ua_w_per_k", wh.ua_w_per_k);
+    insert_opt(
+        &mut params,
+        "jacket_r_value_m2_k_w",
+        wh.jacket_r_value_m2_k_w,
+    );
 
     let typed_config = if wh.autosize {
         None
@@ -353,7 +421,7 @@ pub fn elec_res_wh_spec_from_py(wh: &PyElectricResistanceWH) -> PyResult<Equipme
             loop_id: None,
             tank_height_m: None,
             energy_factor: None,
-            ua_w_per_k: None,
+            ua_w_per_k: wh.ua_w_per_k,
             deadband_c: None,
             max_tank_temp_c: None,
             initial_tank_temp_c: None,
@@ -368,7 +436,7 @@ pub fn elec_res_wh_spec_from_py(wh: &PyElectricResistanceWH) -> PyResult<Equipme
             element_power_w: None,
             max_setpoint_ramp_rate_c_per_min: None,
             element_priority_mode: None,
-            jacket_r_value_m2_k_w: None,
+            jacket_r_value_m2_k_w: wh.jacket_r_value_m2_k_w,
             max_combined_power_w: None,
             fixture_delivery_temp_c: None,
             hot_draw_temp_c: None,
@@ -428,12 +496,16 @@ pub struct PyHeatPumpWH {
     pub avg_water_draw_l_per_day: Option<f64>,
     #[pyo3(get)]
     pub oversizing_factor: Option<f64>,
+    #[pyo3(get)]
+    pub ua_w_per_k: Option<f64>,
+    #[pyo3(get)]
+    pub jacket_r_value_m2_k_w: Option<f64>,
 }
 
 #[pymethods]
 impl PyHeatPumpWH {
     #[new]
-    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, cop=None, backup_capacity_w=None, compressor_power_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None))]
+    #[pyo3(signature = (name, autosize=true, tank_volume_m3=None, cop=None, backup_capacity_w=None, compressor_power_w=None, setpoint_c=None, *, zone_id, avg_water_draw_l_per_day=None, oversizing_factor=None, electrical_bus_id=None, ua_w_per_k=None, jacket_r_value_m2_k_w=None))]
     // PyO3 #[new] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     fn new(
@@ -448,6 +520,8 @@ impl PyHeatPumpWH {
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
         electrical_bus_id: Option<u16>,
+        ua_w_per_k: Option<&Bound<'_, PyAny>>,
+        jacket_r_value_m2_k_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         if !autosize && (tank_volume_m3.is_none() || backup_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
@@ -455,16 +529,35 @@ impl PyHeatPumpWH {
             ));
         }
         if let Some(v) = tank_volume_m3
-            && v <= 0.0
+            && (!v.is_finite() || v <= 0.0)
         {
             return Err(PyValueError::new_err(
-                "HeatPumpWH: tank_volume_m3 must be positive",
+                "HeatPumpWH: tank_volume_m3 must be positive and finite",
             ));
         }
         if let Some(v) = cop
             && (v <= 0.0 || !v.is_finite())
         {
             return Err(PyValueError::new_err("HeatPumpWH: cop must be positive"));
+        }
+        let ua_w_per_k = crate::utils::optional_finite_f64(ua_w_per_k, "HeatPumpWH: ua_w_per_k")?;
+        if let Some(v) = ua_w_per_k
+            && v <= 0.0
+        {
+            return Err(PyValueError::new_err(
+                "HeatPumpWH: ua_w_per_k must be positive and finite",
+            ));
+        }
+        let jacket_r_value_m2_k_w = crate::utils::optional_finite_f64(
+            jacket_r_value_m2_k_w,
+            "HeatPumpWH: jacket_r_value_m2_k_w",
+        )?;
+        if let Some(v) = jacket_r_value_m2_k_w
+            && v < 0.0
+        {
+            return Err(PyValueError::new_err(
+                "HeatPumpWH: jacket_r_value_m2_k_w must be non-negative and finite",
+            ));
         }
         Ok(Self {
             electrical_bus_id,
@@ -478,6 +571,8 @@ impl PyHeatPumpWH {
             zone_id,
             avg_water_draw_l_per_day,
             oversizing_factor,
+            ua_w_per_k,
+            jacket_r_value_m2_k_w,
         })
     }
 
@@ -505,6 +600,12 @@ pub fn hpwh_spec_from_py(wh: &PyHeatPumpWH) -> PyResult<EquipmentSpec> {
         &mut params,
         "avg_water_draw_l_per_day",
         wh.avg_water_draw_l_per_day,
+    );
+    insert_opt(&mut params, "ua_w_per_k", wh.ua_w_per_k);
+    insert_opt(
+        &mut params,
+        "jacket_r_value_m2_k_w",
+        wh.jacket_r_value_m2_k_w,
     );
     if wh.autosize
         && let Some(v) = wh.oversizing_factor
@@ -540,7 +641,7 @@ pub fn hpwh_spec_from_py(wh: &PyHeatPumpWH) -> PyResult<EquipmentSpec> {
             equipment_id: None,
             loop_id: None,
             tank_height_m: None,
-            ua_w_per_k: None,
+            ua_w_per_k: wh.ua_w_per_k,
             deadband_c: None,
             max_tank_temp_c: None,
             initial_tank_temp_c: None,
@@ -567,7 +668,7 @@ pub fn hpwh_spec_from_py(wh: &PyHeatPumpWH) -> PyResult<EquipmentSpec> {
             performance_adjustment: None,
             zone_type: None,
             first_hour_rating_m3: None,
-            jacket_r_value_m2_k_w: None,
+            jacket_r_value_m2_k_w: wh.jacket_r_value_m2_k_w,
             fixture_delivery_temp_c: None,
             low_power_hpwh: None,
             uniform_energy_factor: None,

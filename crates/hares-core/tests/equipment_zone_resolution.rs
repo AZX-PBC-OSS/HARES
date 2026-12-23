@@ -85,7 +85,7 @@ fn bldg0000007_config() -> DwellingConfig {
 }
 
 /// The supply loop of the fixture's own water heater, so an added heater can
-/// join a frozen port table that already carries that loop's accumulator.
+/// join the live port table that already carries that loop's accumulator.
 fn fixture_water_heater_loop(dwelling: &Dwelling) -> LoopId {
     dwelling
         .equipment()

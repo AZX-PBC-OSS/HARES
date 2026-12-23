@@ -515,7 +515,7 @@ pub fn rebuild_hvac_typed_config(
 ) -> std::result::Result<EquipmentConfig, HpxmlError> {
     super::xml_helpers::validate_rebuild_zone_id(name, params)?;
     validate_rebuild_hvac_controller(name, params)?;
-    match name {
+    let mut config = match name {
         "Gas Furnace" => try_build_gas_furnace_config(name, params, duct_params),
         "Electric Furnace" => try_build_electric_furnace_config(name, params, duct_params),
         "Gas Boiler" => try_build_gas_boiler_config(name, params),
@@ -545,7 +545,18 @@ pub fn rebuild_hvac_typed_config(
             format!("rebuild_hvac_typed_config called with unrecognized equipment name '{other}'")
                 .into(),
         )),
+    }?;
+    // The shared heat-pump builders encode only the air-source/mini-split
+    // distinction; a ground- or water-source rebuild keeps the registry class
+    // its spec name names so post-autosize construction reaches the right
+    // variant.
+    if matches!(
+        name,
+        "GSHP Heater" | "WSHP Heater" | "GSHP Cooler" | "WSHP Cooler"
+    ) {
+        config.ochre_class = name.to_string();
     }
+    Ok(config)
 }
 
 /// The operating axis of a programmatic DX equipment spec.
@@ -7723,6 +7734,7 @@ mod tests {
         let rebuilt_heater =
             rebuild_hvac_typed_config("GSHP Heater", &heater_params, &DuctDseParams::default())
                 .expect("the autosized heater rebuilds");
+        assert_eq!(rebuilt_heater.ochre_class, "GSHP Heater");
         let heater: HeatPumpHeaterConfig = rebuilt_heater.typed().expect("HeatPumpHeaterConfig");
         assert_eq!(heater.common.number_of_speeds, 1);
         assert_eq!(heater.common.heating_eir, Some(1.0 / 3.6));
@@ -7738,6 +7750,7 @@ mod tests {
         let rebuilt_cooler =
             rebuild_hvac_typed_config("GSHP Cooler", &cooler_params, &DuctDseParams::default())
                 .expect("the autosized cooler rebuilds");
+        assert_eq!(rebuilt_cooler.ochre_class, "GSHP Cooler");
         let cooler: HeatPumpCoolerConfig = rebuilt_cooler.typed().expect("HeatPumpCoolerConfig");
         assert_eq!(cooler.common.number_of_speeds, 2);
         assert_eq!(

@@ -1,9 +1,25 @@
 """Tests for equipment mutation API -- add, remove, replace, update equipment at runtime."""
 
+import json
+import math
+import struct
+from array import array
+from collections.abc import Callable
 from typing import assert_type
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER, make_dwelling, make_hybrid_battery
+from conftest import (
+    HARES_DEFAULTS,
+    HPXML,
+    ROOT,
+    SCHEDULE,
+    WEATHER,
+    make_dwelling,
+    make_hybrid_battery,
+)
+
+import hares
+from hares._hares import HaresConfigError, HaresEquipmentError, HaresSimulationError
 
 
 def _make_dwelling():
@@ -2151,3 +2167,982 @@ class TestHvacControllerMutation:
             "deadband_precision_c": 1.0,
             "remote_dr_addressable": False,
         }
+
+
+# ---------------------------------------------------------------------------
+# Live spec-backed equipment mutation matrix
+# ---------------------------------------------------------------------------
+
+DX_STAGE_TABLE_LABELS = frozenset(
+    {
+        "AirConditioner",
+        "RoomAC",
+        "ASHPHeater",
+        "ASHPCooler",
+        "MSHPHeater",
+        "MSHPCooler",
+    }
+)
+
+AUTOSIZABLE_LABELS = frozenset(
+    {
+        "GasFurnace",
+        "ElectricFurnace",
+        "AirConditioner",
+        "RoomAC",
+        "ASHPHeater",
+        "ASHPCooler",
+        "MSHPHeater",
+        "MSHPCooler",
+        "GSHPHeater",
+        "GSHPCooler",
+        "IdealHVAC",
+        "ElectricBaseboard",
+        "GasBoiler",
+        "ElectricBoiler",
+        "GasWaterHeater",
+        "ElectricResistanceWH",
+        "HeatPumpWH",
+        "TanklessWaterHeater",
+        "IndirectTank",
+    }
+)
+
+STORAGE_WATER_HEATER_LABELS = frozenset(
+    {
+        "GasWaterHeater",
+        "ElectricResistanceWH",
+        "HeatPumpWH",
+        "IndirectTank",
+    }
+)
+
+
+def _autosizable_spec_cases(
+    autosized: bool,
+) -> list[tuple[str, Callable[[str], hares.BlueprintEquipmentInput]]]:
+    """Every autosizable typed spec wrapper in fixed or autosized mode."""
+
+    def capacity(value: float) -> float | None:
+        return None if autosized else value
+
+    return [
+        (
+            "GasFurnace",
+            lambda n: hares.GasFurnace(
+                n, autosize=autosized, capacity_w=capacity(15000.0), afue=0.92, zone_id=1
+            ),
+        ),
+        (
+            "ElectricFurnace",
+            lambda n: hares.ElectricFurnace(
+                n, autosize=autosized, capacity_w=capacity(15000.0), eir=1.0, zone_id=1
+            ),
+        ),
+        (
+            "AirConditioner",
+            lambda n: hares.AirConditioner(
+                n, autosize=autosized, capacity_w=capacity(12000.0), seer=16.0, zone_id=1
+            ),
+        ),
+        (
+            "RoomAC",
+            lambda n: hares.RoomAC(
+                n, autosize=autosized, capacity_w=capacity(5000.0), eer=12.0, zone_id=1
+            ),
+        ),
+        (
+            "ASHPHeater",
+            lambda n: hares.ASHPHeater(
+                n,
+                autosize=autosized,
+                capacity_w=capacity(12000.0),
+                cop=4.0,
+                hp_lockout_temp_c=-5.0,
+                er_lockout_temp_c=3.5,
+                backup_capacity_w=5000.0,
+                zone_id=1,
+            ),
+        ),
+        (
+            "ASHPCooler",
+            lambda n: hares.ASHPCooler(
+                n, autosize=autosized, capacity_w=capacity(10000.0), seer=18.0, zone_id=1
+            ),
+        ),
+        (
+            "MSHPHeater",
+            lambda n: hares.MSHPHeater(
+                n,
+                autosize=autosized,
+                capacity_w=capacity(12000.0),
+                cop=4.0,
+                hp_lockout_temp_c=-5.0,
+                er_lockout_temp_c=3.5,
+                zone_id=1,
+            ),
+        ),
+        (
+            "MSHPCooler",
+            lambda n: hares.MSHPCooler(
+                n, autosize=autosized, capacity_w=capacity(10000.0), seer=18.0, zone_id=1
+            ),
+        ),
+        (
+            "GSHPHeater",
+            lambda n: hares.GSHPHeater(
+                n, autosize=autosized, capacity_w=capacity(12000.0), cop=3.6, zone_id=1
+            ),
+        ),
+        (
+            "GSHPCooler",
+            lambda n: hares.GSHPCooler(
+                n, autosize=autosized, capacity_w=capacity(10000.0), eer=20.0, zone_id=1
+            ),
+        ),
+        (
+            "IdealHVAC",
+            lambda n: hares.IdealHVAC(
+                n,
+                autosize=autosized,
+                heating_capacity_w=capacity(10000.0),
+                cooling_capacity_w=capacity(10000.0),
+                zone_id=1,
+            ),
+        ),
+        (
+            "ElectricBaseboard",
+            lambda n: hares.ElectricBaseboard(
+                n, autosize=autosized, capacity_w=capacity(10000.0), eir=1.0, zone_id=1
+            ),
+        ),
+        (
+            "GasBoiler",
+            lambda n: hares.GasBoiler(
+                n, autosize=autosized, capacity_w=capacity(20000.0), afue=0.92, zone_id=1
+            ),
+        ),
+        (
+            "ElectricBoiler",
+            lambda n: hares.ElectricBoiler(
+                n, autosize=autosized, capacity_w=capacity(20000.0), eir=1.0, zone_id=1
+            ),
+        ),
+        (
+            "GasWaterHeater",
+            lambda n: hares.GasWaterHeater(
+                n,
+                autosize=autosized,
+                tank_volume_m3=None if autosized else 0.19,
+                uniform_energy_factor=0.65,
+                heating_capacity_w=capacity(18000.0),
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+        ),
+        (
+            "ElectricResistanceWH",
+            lambda n: hares.ElectricResistanceWH(
+                n,
+                autosize=autosized,
+                tank_volume_m3=None if autosized else 0.19,
+                uniform_energy_factor=0.95,
+                heating_capacity_w=capacity(4500.0),
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+        ),
+        (
+            "HeatPumpWH",
+            lambda n: hares.HeatPumpWH(
+                n,
+                autosize=autosized,
+                tank_volume_m3=None if autosized else 0.19,
+                cop=3.5,
+                backup_capacity_w=capacity(4500.0),
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+        ),
+        (
+            "TanklessWaterHeater",
+            lambda n: hares.TanklessWaterHeater(
+                n,
+                autosize=autosized,
+                heating_capacity_w=capacity(20000.0),
+                uniform_energy_factor=0.82,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+        ),
+        (
+            "IndirectTank",
+            lambda n: hares.IndirectTank(
+                n,
+                autosize=autosized,
+                tank_volume_m3=None if autosized else 0.19,
+                hx_ua_w_per_k=150.0,
+                zone_id=1,
+                boiler_loop_id=1,
+                avg_water_draw_l_per_day=150.0,
+            ),
+        ),
+    ]
+
+
+def _appliance_cases() -> list[
+    tuple[str, Callable[[str], hares.BlueprintEquipmentInput]]
+]:
+    return [
+        (
+            "CookingRange-gas",
+            lambda n: hares.CookingRange(
+                n,
+                fuel_type=hares.FuelType.Gas,
+                annual_electric_j=30.0 * 3.6e6,
+                annual_gas_j=25.0 * 105_505_600.0,
+            ),
+        ),
+        (
+            "CookingRange-electric",
+            lambda n: hares.CookingRange(
+                n,
+                fuel_type=hares.FuelType.Electric,
+                annual_electric_j=500.0 * 3.6e6,
+            ),
+        ),
+        (
+            "CookingRange-induction",
+            lambda n: hares.CookingRange(
+                n,
+                fuel_type=hares.FuelType.Electric,
+                is_induction=True,
+                annual_electric_j=400.0 * 3.6e6,
+            ),
+        ),
+        (
+            "ClothesDryer-gas",
+            lambda n: hares.ClothesDryer(
+                n,
+                fuel_type=hares.FuelType.Gas,
+                annual_electric_j=40.0 * 3.6e6,
+                annual_gas_j=30.0 * 105_505_600.0,
+            ),
+        ),
+        (
+            "ClothesDryer-electric",
+            lambda n: hares.ClothesDryer(
+                n,
+                fuel_type=hares.FuelType.Electric,
+                annual_electric_j=600.0 * 3.6e6,
+            ),
+        ),
+        (
+            "ClothesDryer-heatpump",
+            lambda n: hares.ClothesDryer(
+                n,
+                fuel_type=hares.FuelType.Electric,
+                vented=False,
+                combined_energy_factor=5.2,
+                annual_electric_j=200.0 * 3.6e6,
+            ),
+        ),
+    ]
+
+
+def _der_cases() -> list[tuple[str, Callable[[str], hares.EquipmentInput]]]:
+    return [
+        (
+            "Battery",
+            lambda n: hares.Battery(n, capacity_j=36_000_000.0),
+        ),
+        (
+            "PV",
+            lambda n: hares.PV(n, capacity_w=5000.0, tilt=30.0, azimuth=180.0),
+        ),
+        (
+            "EV",
+            lambda n: hares.EV(
+                n, capacity_j=270_000_000.0, max_charging_power_w=7200.0
+            ),
+        ),
+        (
+            "ProtocolBridge",
+            lambda n: hares.ProtocolBridge(n),
+        ),
+    ]
+
+
+def _assert_live_candidate(
+    dw,
+    label: str,
+    display_name: str,
+    autosized: bool,
+    *,
+    do_step: bool,
+) -> None:
+    assert display_name in dw.equipment_names(), label
+    assert dw.equipment_names().count(display_name) == 1, label
+    entries = [
+        entry
+        for entry in dw.resolved_model()["equipment"]
+        if entry["name"] == display_name
+    ]
+    assert len(entries) == 1, label
+    table = dw.hvac_stage_table(display_name)
+    if label in DX_STAGE_TABLE_LABELS:
+        assert table is not None, f"{label}: DX stage table refreshed"
+        capacities = table["stage_capacities_w"]
+        assert capacities is not None and capacities, label
+        assert all(math.isfinite(value) and value > 0.0 for value in capacities), label
+    else:
+        assert table is None, f"{label}: non-DX stage table is None"
+    if autosized and label in AUTOSIZABLE_LABELS:
+        parameters = {param["name"]: param["value"] for param in entries[0]["parameters"]}
+        capacity_names = (
+            "rated_capacity_w",
+            "heating_capacity_w",
+            "cooling_capacity_w",
+        )
+        if label != "IndirectTank":
+            assert any(
+                parameters.get(name, 0.0) > 0.0 for name in capacity_names
+            ), f"{label}: autosized capacity resolves positive"
+        if label in STORAGE_WATER_HEATER_LABELS:
+            assert parameters["tank_volume_m3"] > 0.0, label
+    if do_step:
+        result = dw.step()
+        assert math.isfinite(result["net_electric_power_w"]), label
+
+
+def _exercise_live_case(
+    dw,
+    phase: str,
+    op: str,
+    label: str,
+    maker: Callable[[str], hares.EquipmentInput],
+    autosized: bool,
+) -> None:
+    dw.clear_equipment()
+    if op == "add":
+        display_name = "Matrix Candidate"
+        dw.add_equipment(maker(display_name))
+    else:
+        display_name = "Target"
+        dw.add_equipment(
+            hares.ElectricBaseboard("Target", autosize=True, eir=1.0, zone_id=1)
+        )
+        dw.replace_equipment("Target", maker("Target"))
+    _assert_live_candidate(
+        dw, label, display_name, autosized, do_step=(phase == "mid-run")
+    )
+
+
+def _exercise_indirect_tank_live_case(
+    phase: str, op: str, autosized: bool
+) -> None:
+    dw = make_dwelling(
+        duration_s=7200, time_res_s=900, metrics=False, verbosity=-1
+    )
+    dw.clear_equipment()
+    dw.add_equipment(hares.ElectricBoiler("Indirect Boiler", autosize=True, eir=1.0))
+    if op == "replace":
+        dw.add_equipment(hares.ProtocolBridge("Target"))
+    if phase == "mid-run":
+        dw.step()
+    tank = hares.IndirectTank(
+        "Target" if op == "replace" else "Indirect Candidate",
+        autosize=autosized,
+        tank_volume_m3=None if autosized else 0.19,
+        hx_ua_w_per_k=150.0,
+        zone_id=1,
+        boiler_loop_id=1,
+        avg_water_draw_l_per_day=150.0,
+    )
+    display_name = tank.name
+    if op == "replace":
+        dw.replace_equipment("Target", tank)
+    else:
+        dw.add_equipment(tank)
+    _assert_live_candidate(
+        dw, "IndirectTank", display_name, autosized, do_step=True
+    )
+
+
+def test_blueprint_add_equipment_accepts_every_blueprint_input_class():
+    import typing
+
+    expected = {
+        cls.__name__
+        for cls in typing.get_args(hares.BlueprintEquipmentInput.__value__)
+    }
+    bp = hares.DwellingBlueprint.from_hpxml(
+        HPXML,
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        config=hares.SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=300,
+            time_res=60,
+            master_seed=0,
+        ),
+    )
+    seen: set[str] = set()
+    for label, maker in _autosizable_spec_cases(True) + _appliance_cases():
+        for name in list(bp.equipment_names()):
+            bp.remove_equipment(name)
+        candidate = maker("Blueprint Candidate")
+        bp.add_equipment(candidate)
+        assert "Blueprint Candidate" in bp.equipment_names(), label
+        resolved = bp.validate()
+        assert any(
+            entry["name"] == "Blueprint Candidate"
+            for entry in resolved["equipment"]
+        ), label
+        seen.add(type(candidate).__name__)
+    assert seen == expected
+
+
+def test_live_add_and_replace_cover_every_equipment_input_class():
+    for phase in ("pre-step", "mid-run"):
+        dw = make_dwelling(
+            duration_s=30 * 86400,
+            time_res_s=3600,
+            metrics=False,
+            verbosity=-1,
+        )
+        if phase == "mid-run":
+            dw.step()
+        for op in ("add", "replace"):
+            for autosized in (False, True):
+                for label, maker in _autosizable_spec_cases(autosized):
+                    if label == "IndirectTank":
+                        _exercise_indirect_tank_live_case(phase, op, autosized)
+                        continue
+                    _exercise_live_case(
+                        dw, phase, op, label, maker, autosized
+                    )
+            for label, maker in _appliance_cases():
+                _exercise_live_case(
+                    dw, phase, op, label, maker, autosized=False
+                )
+            for label, maker in _der_cases():
+                _exercise_live_case(
+                    dw, phase, op, label, maker, autosized=False
+                )
+
+
+def test_live_spec_mutations_refresh_resolved_metadata_and_stage_tables():
+    dw = make_dwelling(duration_s=3600, time_res_s=60)
+    before = dw.resolved_model()
+    dw.add_equipment(
+        hares.PV(
+            "Live PV",
+            capacity_w=4500.0,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_va=5400.0,
+            der_1547={"category": "II"},
+        )
+    )
+    added = next(
+        entry
+        for entry in dw.resolved_model()["equipment"]
+        if entry["name"] == "Live PV"
+    )
+    assert added["inverter_capacity_va"] == 5400.0
+    assert added["der_1547"] is not None
+    assert added["der_1547"]["grid_code"] == "ieee_1547_cat_ii"
+
+    dw.replace_equipment(
+        "Live PV",
+        hares.PV(
+            "Live PV",
+            capacity_w=6000.0,
+            tilt=30.0,
+            azimuth=180.0,
+            inverter_capacity_va=6500.0,
+            der_1547={"category": "III"},
+        ),
+    )
+    replaced = next(
+        entry
+        for entry in dw.resolved_model()["equipment"]
+        if entry["name"] == "Live PV"
+    )
+    assert replaced["inverter_capacity_va"] == 6500.0
+    assert replaced["der_1547"] is not None
+    assert replaced["der_1547"]["grid_code"] == "ieee_1547_cat_iii"
+
+    assert dw.update_hvac_controller(
+        "Air Conditioner",
+        smart_thermostat=True,
+        line_voltage_controller=True,
+        deadband_precision_c=1.5,
+    )
+    old_furnace = next(
+        entry
+        for entry in dw.resolved_model()["equipment"]
+        if entry["name"] == "Gas Furnace"
+    )
+    dw.replace_equipment(
+        "Gas Furnace",
+        hares.GasFurnace(
+            "Gas Furnace", autosize=True, afue=0.9, zone_id=1
+        ),
+    )
+    new_furnace = next(
+        entry
+        for entry in dw.resolved_model()["equipment"]
+        if entry["name"] == "Gas Furnace"
+    )
+    assert new_furnace["heating_setpoint"] != old_furnace["heating_setpoint"]
+    assert new_furnace["heating_setpoint"] is not None
+    assert new_furnace["hvac_controller"] == dw.hvac_controller("Gas Furnace")
+    ac_entry = next(
+        entry
+        for entry in dw.resolved_model()["equipment"]
+        if entry["name"] == "Air Conditioner"
+    )
+    assert ac_entry["hvac_controller"] == dw.hvac_controller("Air Conditioner")
+    assert ac_entry["hvac_controller"] == {
+        "smart_thermostat": True,
+        "line_voltage_controller": True,
+        "deadband_precision_c": 1.5,
+        "remote_dr_addressable": None,
+    }
+    after = dw.resolved_model()
+    for section in (
+        "electrical_service",
+        "zones",
+        "boundaries",
+        "windows",
+        "infiltration",
+        "natural_ventilation",
+        "site",
+        "clock",
+        "warnings",
+    ):
+        assert after[section] == before[section], section
+
+    dx = make_dwelling(duration_s=3600, time_res_s=60)
+    dx.clear_equipment()
+    dx.add_equipment(
+        hares.ASHPCooler("Live Cooler", autosize=True, seer=18.0, zone_id=1)
+    )
+    table = dx.hvac_stage_table("Live Cooler")
+    assert table is not None
+    capacities = table["stage_capacities_w"]
+    assert capacities is not None and capacities
+    resolved = next(
+        entry
+        for entry in dx.resolved_model()["equipment"]
+        if entry["name"] == "Live Cooler"
+    )
+    rated = next(
+        parameter["value"]
+        for parameter in resolved["parameters"]
+        if parameter["name"] == "rated_capacity_w"
+    )
+    assert rated == capacities[-1]
+    dx.replace_equipment(
+        "Live Cooler",
+        hares.ElectricBaseboard("Live Cooler", autosize=True, eir=1.0, zone_id=1),
+    )
+    assert dx.hvac_stage_table("Live Cooler") is None
+    assert math.isfinite(dx.step()["net_electric_power_w"])
+
+
+def _bitwise_value(value):
+    if isinstance(value, float):
+        return struct.pack("<d", value)
+    if isinstance(value, dict):
+        return tuple(sorted((key, _bitwise_value(item)) for key, item in value.items()))
+    if isinstance(value, (list, tuple)):
+        return tuple(_bitwise_value(item) for item in value)
+    return value
+
+
+def _checkpoint_state(dw) -> object:
+    return json.loads(bytes(dw.save_checkpoint()), parse_float=str)
+
+
+def test_failed_live_spec_mutations_roll_back_atomically():
+    source = make_dwelling(duration_s=3600, time_res_s=60)
+    twin = make_dwelling(duration_s=3600, time_res_s=60)
+    source.step()
+    twin.step()
+    checkpoint = _checkpoint_state(source)
+    resolved = source.resolved_model()
+    names = source.equipment_names()
+
+    failures = [
+        (
+            lambda: source.add_equipment(
+                hares.GasFurnace("Gas Furnace", autosize=True, afue=0.9, zone_id=1)
+            ),
+            HaresEquipmentError,
+            "duplicate equipment name",
+        ),
+        (
+            lambda: source.add_equipment(
+                hares.ElectricBaseboard(
+                    "Bad Zone", autosize=True, eir=1.0, zone_id=99
+                )
+            ),
+            HaresConfigError,
+            "zone",
+        ),
+        (
+            lambda: source.add_equipment(
+                hares.IndirectTank(
+                    "Uncoupled Tank",
+                    autosize=True,
+                    hx_ua_w_per_k=150.0,
+                    zone_id=1,
+                    avg_water_draw_l_per_day=150.0,
+                )
+            ),
+            HaresConfigError,
+            "never invents",
+        ),
+        (
+            lambda: source.add_equipment(
+                hares.IndirectTank(
+                    "Conflict Tank",
+                    autosize=True,
+                    hx_ua_w_per_k=150.0,
+                    zone_id=1,
+                    boiler_loop_id=1,
+                    avg_water_draw_l_per_day=150.0,
+                )
+            ),
+            HaresConfigError,
+            "no live boiler",
+        ),
+        (
+            lambda: source.add_equipment(
+                hares.ElectricResistanceWH(
+                    "Sub Bus WH",
+                    tank_volume_m3=0.19,
+                    uniform_energy_factor=0.95,
+                    heating_capacity_w=4500.0,
+                    zone_id=1,
+                    avg_water_draw_l_per_day=150.0,
+                    electrical_bus_id=2,
+                )
+            ),
+            HaresEquipmentError,
+            "Sub Bus WH",
+        ),
+        (
+            lambda: source.replace_equipment(
+                "No Such Equipment",
+                hares.GasFurnace("No Such Equipment", autosize=True, afue=0.9),
+            ),
+            HaresConfigError,
+            "not found",
+        ),
+        (
+            lambda: source.replace_equipment(
+                "Gas Furnace",
+                hares.AirConditioner("Air Conditioner", autosize=True, seer=16.0),
+            ),
+            HaresEquipmentError,
+            "duplicate equipment name",
+        ),
+    ]
+    for operation, error, message in failures:
+        with pytest.raises(error, match=message):
+            operation()
+        assert _checkpoint_state(source) == checkpoint, message
+        assert source.resolved_model() == resolved, message
+        assert source.equipment_names() == names, message
+
+    for _ in range(2):
+        assert _bitwise_value(source.step()) == _bitwise_value(twin.step())
+
+
+def test_mid_run_end_use_evolution_keeps_reports_frozen_and_metrics_exact():
+    from hares import Destination, EndUse, ReportSpec, Selection
+
+    fields = ["equipment_power[Electric Resistance Water Heater]"]
+
+    def build():
+        blueprint = hares.DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=hares.SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=2 * 3600,
+                time_res=600,
+                master_seed=0,
+                metrics=True,
+                reports=[
+                    ReportSpec(
+                        "frame", Selection.verbosity(3), Destination.memory()
+                    )
+                ],
+            ),
+        )
+        blueprint.remove_equipment_by_end_use([EndUse.EV])
+        dwelling = blueprint.build()
+        dwelling.initialize()
+        return dwelling
+
+    source = build()
+    reference = build()
+    source.step()
+    reference.step()
+    stale_plan = source.observation_plan(fields)
+    before_observation = array("d", [0.0])
+    source.observe_into(stale_plan, before_observation)
+
+    source.add_equipment(
+        hares.EV(
+            "MidRun EV",
+            capacity_j=270_000_000.0,
+            max_charging_power_w=7200.0,
+            initial_soc=0.2,
+            battery_temp_c=20.0,
+            initial_connection_state=hares.EvConnectionState.HomePluggedIn,
+        )
+    )
+    water_heater = "Electric Resistance Water Heater"
+    source.replace_equipment(
+        water_heater,
+        hares.GasWaterHeater(
+            water_heater,
+            autosize=True,
+            uniform_energy_factor=0.65,
+            zone_id=1,
+            avg_water_draw_l_per_day=150.0,
+        ),
+    )
+    with pytest.raises(HaresSimulationError, match="no longer in the dwelling"):
+        source.observe_into(stale_plan, before_observation)
+    source.step()
+    fresh_plan = source.observation_plan(fields)
+    fresh_observation = array("d", [0.0])
+    source.observe_into(fresh_plan, fresh_observation)
+    assert math.isfinite(fresh_observation[0])
+
+    source_result = source.simulate()
+    reference_result = reference.simulate()
+    source_table = source_result.reports[0].table()
+    reference_table = reference_result.reports[0].table()
+    assert source_table.columns == reference_table.columns
+    assert source_table.height == reference_table.height
+    assert not any("EV End Use" in column for column in source_table.columns)
+    source_metrics = source_result.metrics
+    reference_metrics = reference_result.metrics
+    assert source_metrics is not None and reference_metrics is not None
+    ev_energy = source_metrics.total_energy_kwh.per_end_use["ev"]
+    assert ev_energy > 0.0
+    assert "ev" not in reference_metrics.total_energy_kwh.per_end_use
+    energy_sum = sum(source_metrics.total_energy_kwh.per_end_use.values())
+    net = source_metrics.total_energy_kwh.net_energy_kwh
+    assert abs(energy_sum - net) <= 1e-9 * max(abs(net), 1.0)
+
+
+def test_mid_run_additions_extend_duct_humidity_and_fluid_ports():
+    duct = {
+        "duct_zone_id": 2,
+        "duct_zone_type": "attic_vented",
+        "duct_house_volume_m3": 500.0,
+        "duct_supply_leakage_frac": 0.05,
+        "duct_return_leakage_frac": 0.03,
+        "duct_supply_ua_w_k": 30.0,
+        "duct_return_ua_w_k": 12.0,
+        "duct_supply_area_m2": 20.0,
+        "duct_return_area_m2": 10.0,
+        "duct_supply_r_m2_k_w": 1.0,
+        "duct_return_r_m2_k_w": 1.0,
+    }
+    fixture = ROOT / "tests/fixtures/parity/cz4a_ashp_hpwh"
+    dwelling = hares.Dwelling.from_hpxml(
+        str(fixture / "building.xml"),
+        str(fixture / "schedule.csv"),
+        str(fixture / "weather.epw"),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=42,
+        overrides={"ASHP Heater": {"duct": duct}},
+        config=hares.SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=3 * 3600,
+            time_res=900,
+            master_seed=0,
+            metrics=False,
+            reports=[],
+        ),
+    )
+    dwelling.initialize()
+    dwelling.clear_equipment()
+    dwelling.step()
+    dwelling.add_equipment(
+        hares.ASHPHeater(
+            "MidRun Dynamic Heater",
+            autosize=True,
+            cop=4.0,
+            hp_lockout_temp_c=-5.0,
+            er_lockout_temp_c=3.5,
+            backup_capacity_w=5000.0,
+            zone_id=1,
+        )
+    )
+    for water_heater_name in ("MidRun Fluid WH", "MidRun Second WH"):
+        dwelling.add_equipment(
+            hares.ElectricResistanceWH(
+                water_heater_name,
+                tank_volume_m3=0.19,
+                uniform_energy_factor=0.95,
+                heating_capacity_w=4500.0,
+                zone_id=1,
+                avg_water_draw_l_per_day=150.0,
+            )
+        )
+    assert "MidRun Dynamic Heater" in dwelling.equipment_names()
+    assert "MidRun Fluid WH" in dwelling.equipment_names()
+    assert "MidRun Second WH" in dwelling.equipment_names()
+    for _ in range(3):
+        result = dwelling.step()
+        assert math.isfinite(result["net_electric_power_w"])
+    heater = next(
+        equipment
+        for equipment in dwelling.equipment()
+        if equipment.name == "MidRun Dynamic Heater"
+    )
+    assert heater.telemetry()["duct_infiltration_w"] != 0.0, (
+        "the live-added heater runs the dynamic duct model that declares "
+        "the mid-run humidity ports"
+    )
+
+def _resolved_parameters_by_name(model, name: str) -> dict[str, object]:
+    entry = next(item for item in model["equipment"] if item["name"] == name)
+    return {
+        parameter["name"]: (
+            struct.pack("<d", parameter["value"])
+            if isinstance(parameter["value"], float)
+            else parameter["value"]
+        )
+        for parameter in entry["parameters"]
+    }
+
+
+def test_live_autosized_hvac_matches_blueprint_assembly_bitwise():
+    from hares import (
+        AirConditioner,
+        Dwelling,
+        DwellingBlueprint,
+        EndUse,
+        GasFurnace,
+        SimulationConfig,
+        WarmupConfig,
+    )
+
+    cases = [
+        (
+            "Auto Furnace",
+            EndUse.HVAC_HEATING,
+            lambda name: GasFurnace(name, autosize=True, afue=0.9, zone_id=1),
+        ),
+        (
+            "Auto AC",
+            EndUse.HVAC_COOLING,
+            lambda name: AirConditioner(name, autosize=True, seer=16.0, zone_id=1),
+        ),
+    ]
+
+    def config() -> SimulationConfig:
+        return SimulationConfig(
+            start_time="2023-01-01T00:00:00-07:00",
+            duration=6 * 3600,
+            time_res=900,
+            master_seed=0,
+            metrics=False,
+            reports=[],
+            warmup=WarmupConfig(min_days=1, max_days=1),
+        )
+
+    def build_live():
+        dwelling = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        dwelling.initialize()
+        return dwelling
+
+    for name, end_use, maker in cases:
+        blueprint = DwellingBlueprint.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=42,
+            config=config(),
+        )
+        blueprint.remove_equipment_by_end_use([end_use])
+        blueprint.add_equipment(maker(name))
+        reference = _resolved_parameters_by_name(blueprint.validate(), name)
+
+        pre_step = build_live()
+        pre_step.remove_equipment_by_end_use([end_use])
+        pre_step.add_equipment(maker(name))
+        assert _resolved_parameters_by_name(pre_step.resolved_model(), name) == reference, (
+            f"{name}: pre-step live autosizing must match blueprint assembly bitwise"
+        )
+
+        post_step = build_live()
+        post_step.remove_equipment_by_end_use([end_use])
+        for _ in range(8):
+            post_step.step()
+        post_step.add_equipment(maker(name))
+        assert _resolved_parameters_by_name(post_step.resolved_model(), name) == reference, (
+            f"{name}: post-step live autosizing must match blueprint assembly bitwise"
+        )
+
+
+def test_live_added_heat_pump_preserves_configured_telemetry():
+    from hares import ASHPHeater
+
+    dw = make_dwelling(duration_s=3600, time_res_s=900, metrics=False)
+    dw.clear_equipment()
+    dw.add_equipment(
+        ASHPHeater(
+            "Live Heater",
+            capacity_w=12000.0,
+            cop=4.0,
+            zone_id=1,
+            backup_capacity_w=5000.0,
+            hp_lockout_temp_c=-5.0,
+            er_lockout_temp_c=3.5,
+            min_compressor_fraction=0.5,
+        )
+    )
+    expected = {
+        "hp_lockout_temp_c": -5.0,
+        "er_lockout_temp_c": 3.5,
+        "backup_capacity_w": 5000.0,
+        "min_compressor_fraction": 0.5,
+    }
+
+    def assert_configured(phase: str) -> None:
+        telemetry = _equipment_telemetry(dw, "Live Heater")
+        for key, value in expected.items():
+            assert telemetry[key] == value, (
+                f"{phase}: {key} telemetry must keep the configured value {value}, "
+                f"got {telemetry[key]}"
+            )
+
+    assert_configured("after init")
+    dw.step()
+    assert_configured("after step")

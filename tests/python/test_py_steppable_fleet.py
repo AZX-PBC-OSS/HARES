@@ -748,3 +748,19 @@ def test_failed_restore_rolls_back_and_preserves_der_state() -> None:
     assert [step_keys(target) for _ in range(3)] == [
         step_keys(reference) for _ in range(3)
     ]
+
+
+def test_snapshot_frame_versions_and_bitwise_round_trip() -> None:
+    fleet = SteppableFleet.from_configs([_build_thermostat_config(1)], n_threads=0)
+    fleet.step()
+    state = fleet.snapshot_state()
+    assert state[:8] == b"HARESFS\0"
+    assert struct.unpack_from("<H", state, 8)[0] == 3
+    assert struct.unpack_from("<I", state, 12)[0] == 40
+    forward = [step_keys(fleet) for _ in range(2)]
+    fleet.restore_state(state)
+    assert fleet.current_step() == 1
+    assert [step_keys(fleet) for _ in range(2)] == forward
+    fleet.restore_state(state)
+    assert fleet.current_step() == 1
+    assert [step_keys(fleet) for _ in range(2)] == forward

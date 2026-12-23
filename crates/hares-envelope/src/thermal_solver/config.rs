@@ -1399,6 +1399,9 @@ pub enum ThermalSolverError {
     /// A DC-gain autosizing solve failed for `zone`.
     #[error("autosizing failed for zone {zone:?}: {detail}")]
     AutosizeFailed { zone: ZoneId, detail: String },
+    /// A caller-supplied thermal state vector that does not match the solver.
+    #[error("invalid thermal state vector: {0}")]
+    InvalidStateVector(String),
 }
 
 pub type Result<T> = std::result::Result<T, ThermalSolverError>;

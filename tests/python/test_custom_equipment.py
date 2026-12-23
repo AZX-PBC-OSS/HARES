@@ -446,7 +446,74 @@ def test_post_recording_add_fails_closed():
     with pytest.raises(ValueError, match="recording has started"):
         dw.add_custom_equipment(Humidifier())
     with pytest.raises(ValueError, match="recording has started"):
+        dw.add_equipment(Humidifier())
+    with pytest.raises(ValueError, match="recording has started"):
         dw.replace_equipment("PyHeater", Heater())
+
+
+def test_add_equipment_dispatches_custom_equipment_before_recording() -> None:
+    from conftest import make_dwelling
+
+    dw = make_dwelling(duration_s=600, time_res_s=60, metrics=False, verbosity=-1)
+    dw.add_equipment(Heater(500.0))
+    assert "PyHeater" in dw.equipment_names()
+    dw.step()
+    dw.add_equipment(Humidifier())
+    assert "PyHumidifier" in dw.equipment_names()
+    dw.replace_equipment("PyHeater", Heater(1500.0))
+    assert "PyHeater" in dw.equipment_names()
+    result = dw.step()
+    assert result["timestamp"] is not None
+
+
+def test_add_equipment_preserves_custom_init_exception_and_traceback() -> None:
+    from conftest import make_dwelling
+
+    class InitBoom(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyAddInitBoom",
+                end_use=EndUse.OTHER,
+                equipment_type="PyAddInitBoom",
+            )
+
+        def init(self, context):
+            raise Boom("add_equipment init failed", 7)
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    dw = make_dwelling()
+    with pytest.raises(Boom) as excinfo:
+        dw.add_equipment(InitBoom())
+    assert excinfo.value.args == ("add_equipment init failed", 7)
+    frames = [frame.name for frame in __import__("traceback").extract_tb(excinfo.tb)]
+    assert "init" in frames
+
+
+def test_mid_run_custom_domain_port_fails_closed() -> None:
+    from conftest import make_dwelling
+
+    class CustomDomain(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyCustomDomain",
+                end_use=EndUse.OTHER,
+                equipment_type="PyCustomDomain",
+            )
+
+        def ports(self):
+            return [PortDeclaration.custom(7)]
+
+        def step(self, env, dt_s, ports):
+            return CoreOutput()
+
+    dw = make_dwelling(duration_s=600, time_res_s=60, metrics=False, verbosity=-1)
+    dw.step()
+    with pytest.raises(ValueError, match="custom"):
+        dw.add_equipment(CustomDomain())
+    assert "PyCustomDomain" not in dw.equipment_names()
+    dw.step()
 
 
 def test_fluid_and_custom_ports_fail_closed():

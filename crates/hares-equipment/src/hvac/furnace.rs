@@ -269,6 +269,20 @@ impl ElectricFurnace {
 }
 
 impl Equipment for ElectricFurnace {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.hvac.config.design_airflow_m3_s = airflow_m3_s;
+        let rated_airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        self.fan_power_w = self.hvac.fan_power_w(rated_airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        Some(self.hvac.shared_airflow_info())
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }
@@ -294,6 +308,17 @@ impl Equipment for ElectricFurnace {
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
         self.hvac.reset_stochastic_state();
+    }
+
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.hvac.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        Ok(self.hvac.remap_schedule_columns(remaps))
     }
 
     fn checkpoint_version() -> u32 {
@@ -352,6 +377,8 @@ impl Equipment for ElectricFurnace {
         self.rated_capacity_w = typed.capacity_w.max(0.0);
         self.eir = typed.eir;
         let airflow_m3_s = self.hvac.config.airflow_m3_s_per_w * self.rated_capacity_w;
+        self.hvac.config.configured_design_airflow_m3_s = typed.design_airflow_m3_s;
+        self.hvac.config.own_max_airflow_m3_s = airflow_m3_s;
         self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
             config.name.as_str(),
             typed.design_airflow_m3_s,
@@ -1212,6 +1239,20 @@ impl GasFurnace {
 }
 
 impl Equipment for GasFurnace {
+    fn shared_design_airflow_m3_s(&self) -> Option<f64> {
+        Some(self.hvac.config.design_airflow_m3_s)
+    }
+
+    fn set_shared_design_airflow_m3_s(&mut self, airflow_m3_s: f64) {
+        self.hvac.config.design_airflow_m3_s = airflow_m3_s;
+        let rated_airflow_m3_s = self.rated_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        self.fan_power_w = self.hvac.fan_power_w(rated_airflow_m3_s);
+    }
+
+    fn shared_airflow_info(&self) -> Option<crate::SharedAirflowInfo> {
+        Some(self.hvac.shared_airflow_info())
+    }
+
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
     }
@@ -1237,6 +1278,17 @@ impl Equipment for GasFurnace {
         // cursors: the warm-up boundary's call, so production reads them
         // from the construction position.
         self.hvac.reset_stochastic_state();
+    }
+
+    fn schedule_column_indices(&self) -> Vec<usize> {
+        self.hvac.schedule_column_indices()
+    }
+
+    fn remap_schedule_columns(
+        &mut self,
+        remaps: &[hares_types::ScheduleColumnRemap],
+    ) -> crate::Result<bool> {
+        Ok(self.hvac.remap_schedule_columns(remaps))
     }
 
     fn checkpoint_version() -> u32 {
@@ -1293,6 +1345,8 @@ impl Equipment for GasFurnace {
             .copied()
             .fold(self.rated_capacity_w, f64::max);
         let own_max_airflow_m3_s = own_max_capacity_w * self.hvac.config.airflow_m3_s_per_w;
+        self.hvac.config.configured_design_airflow_m3_s = typed.design_airflow_m3_s;
+        self.hvac.config.own_max_airflow_m3_s = own_max_airflow_m3_s;
         self.hvac.config.design_airflow_m3_s = super::core_config::resolve_design_airflow_m3_s(
             config.name.as_str(),
             typed.design_airflow_m3_s,
