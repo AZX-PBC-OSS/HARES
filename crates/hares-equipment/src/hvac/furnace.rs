@@ -1067,6 +1067,12 @@ impl Equipment for ElectricFurnace {
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
+        // The furnace checkpoint predates the separate mode-start field the
+        // cooling and heat-pump checkpoints carry. Every mode change goes
+        // through `set_mode`, which records the same instant in both fields,
+        // so restoring the start from the persisted switch keeps the resumed
+        // telemetry and minimum-cycle checks aligned with a continuous run.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
@@ -2107,6 +2113,12 @@ impl Equipment for GasFurnace {
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
+        // The furnace checkpoint predates the separate mode-start field the
+        // cooling and heat-pump checkpoints carry. Every mode change goes
+        // through `set_mode`, which records the same instant in both fields,
+        // so restoring the start from the persisted switch keeps the resumed
+        // telemetry and minimum-cycle checks aligned with a continuous run.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
