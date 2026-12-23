@@ -2231,10 +2231,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
 - 2026-12-22: First-law equipment state continuity, live duct sealing, and
   `PortableHeater`. No numeric output, frame, metric, resolved parameter, or
   health value moved. All twelve golden manifests were re-captured cleanly
-  (`git_dirty: false`) at commit `620811ae7` with bitwise-identical payloads
+  (`git_dirty: false`) at commit `02ed3bc9f` with bitwise-identical payloads
   because the defaults tree gained the `[portable_heater]` ZIP row and
-  therefore a new provenance digest, and were verified after the subsequent
-  changes with `frame_golden -- compare-all` under both the default lane and
+  therefore a new provenance digest, and were verified with
+  `frame_golden -- compare-all` under both the default lane and
   `-F dst`: `consumer_shape_900s`,
   `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
   `economizer_shoulder_season`, `fleet_mixed_offset`,
