@@ -3551,20 +3551,20 @@ impl Battery {
         self.capacity_j =
             self.capacity_j_nominal * self.capacity_derate_model.evaluate(self.cell_temp_c);
 
-        // The checkpoint does not carry the step's power — the Battery's
+        // The checkpoint does not carry the step's power: the Battery's
         // power is control-state-dependent (self-consumption follows the
-        // live net load, which the restore has not yet seen) — so the
+        // live net load, which the restore has not yet seen), so the
         // restore-instant output publishes zero electric flow. A restored
         // active power mode (`Charging`/`Discharging`) paired with zero
         // flows is a mode/flow guard violation (Rule 1: active mode with
         // no flow), so the truthful restore-instant mode for a battery
         // with nothing flowing is its own idle state, `Standby`; the next
         // step re-derives the mode from actual power. (The EV's restore
-        // instead recomputes the latched flow itself — its port power IS
+        // instead recomputes the latched flow itself; its port power IS
         // latched state; the Battery's is not. A var-only Battery
-        // checkpoint can never carry an active mode — its classifier keys
+        // checkpoint can never carry an active mode: its classifier keys
         // on the power sign alone and reports `Standby` at zero real
-        // power — so no var face exists to restore here.)
+        // power, so no var face exists to restore here.)
         if matches!(
             self.mode,
             OperatingMode::Charging | OperatingMode::Discharging
@@ -4572,7 +4572,7 @@ impl Equipment for Battery {
     fn resolved_zip(&self) -> Option<ResolvedZip> {
         // Live runtime state: constant-power reactive-only ZIP carrying the
         // current effective power factor (config baseline, later mutated by
-        // PowerFactorSetpoint) — mirrors the baseline Q path in `step()`.
+        // PowerFactorSetpoint), mirrors the baseline Q path in `step()`.
         // Real power is BMS-controlled, never ZIP-scaled, so the resolved
         // regime is reactive-only.
         Some(ResolvedZip::reactive_only(ZipLoad::reactive_only(
@@ -4613,7 +4613,7 @@ impl Equipment for Battery {
         // `power_factor`.
         // v3: DegradationState gained the negative-electrode site-loss
         // branch (c0/c2 accumulators, dq_neg) and the corrected break-in
-        // convention — its serialized schema changed with them.
+        // convention; its serialized schema changed with them.
         // v4: gained the IEEE 1547 layer's run state (der_1547 trip
         //     timers, trip latch, enter-service accumulation,
         //     frequency-droop latch) and the unconfigured layer's

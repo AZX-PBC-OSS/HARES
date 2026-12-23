@@ -2879,14 +2879,14 @@ impl Ev {
         self.soc_target_max = cp.soc_target_max;
         self.battery_temp_c = cp.battery_temp_c;
         // The heater draw is checkpointed and restored verbatim (the same
-        // lossless pattern the reactive flow uses): its basis — the
-        // charge-leg/heater split of the port total — is transient step
+        // lossless pattern the reactive flow uses): its basis, the
+        // charge-leg/heater split of the port total, is transient step
         // state, not derivable at restore, and zeroing it would pair the
         // restored `Heating` mode (which `classify_mode` only ever
         // produces with a nonzero draw) with a zero heater column while
-        // the port total still carries the heater's AC-equivalent — a
+        // the port total still carries the heater's AC-equivalent, a
         // state no live step publishes. `heater_active` is derived from
-        // the restored draw (draw > 0) — the pairing the step's own
+        // the restored draw (draw > 0), the pairing the step's own
         // value-carrying telemetry contract makes canonical (active
         // exactly when drawing).
         self.heater_draw_w = cp.heater_draw_w;
@@ -2937,10 +2937,10 @@ impl Ev {
         // same lossless pattern as the heater draw and reactive flow): the
         // step keys `v2l_active` on dispatch **presence** (a negative
         // setpoint latched with V2L/V2G enabled), not on the computed
-        // export — so it stays true at the reserve floor and under export
+        // export, so it stays true at the reserve floor and under export
         // DR while the export computes to exactly zero, and the mode is
         // `Off` in those corners (zero pack net rate). Deriving either
-        // column from checkpointed state — `last_mode`, the port sign —
+        // column from checkpointed state (`last_mode`, the port sign)
         // therefore diverges from the saved state exactly where the
         // dwelling's islanding reads them: `island_source_available`
         // gates on both the dispatch-presence flag and the delivered
@@ -2951,27 +2951,27 @@ impl Ev {
         self.v2l_power_w = cp.v2l_power_w;
         // The away session's actual intake is checkpointed and restored
         // verbatim (the same lossless pattern): it is the charge-side
-        // counterpart of `v2l_power_w` — the documented way away charging
-        // is observed (`AWAY_CHARGE_POWER_KW`) — and its basis (the away
+        // counterpart of `v2l_power_w`, the documented way away charging
+        // is observed (`AWAY_CHARGE_POWER_KW`), and its basis (the away
         // charge leg) is not derivable at restore (the away state
         // publishes zero port power, so no checkpointed column
         // reconstructs it). Leaving it zeroed would misreport an active
         // away session as drawing nothing until the next step recomputes
-        // the leg — the same restored-state-disagrees-with-saved-state
+        // the leg, the same restored-state-disagrees-with-saved-state
         // family the heater draw, reactive flow, and V2L dispatch state
         // fixes closed.
         self.away_charge_actual_w = cp.away_charge_actual_w;
         // The ohmic loss and pack-side net rate are step outcomes the
         // next step recomputes from live state; the heater draw and the
         // reactive flow are step-published values restored verbatim (the
-        // lossless pattern — see the comments at their restore sites).
-        // The step keys the reactive computation on the **inverter leg** —
+        // lossless pattern; see the comments at their restore sites).
+        // The step keys the reactive computation on the **inverter leg**:
         // the charge/export conversion only, because the DC-fed pack
         // heater is resistive and produces no vars and consumes no kVA
-        // headroom — and that basis is not derivable at restore (the
+        // headroom, and that basis is not derivable at restore (the
         // heater draw that splits the port total into leg + heater
         // AC-equivalent is transient step state). Recomputing over the
-        // restored port total — the heater-inclusive basis — would
+        // restored port total (the heater-inclusive basis) would
         // attribute the heater's watts to the inverter: inflating the
         // power-factor baseline in idle preconditioning (vars from a
         // resistive load) and zeroing the kVA headroom a commanded
