@@ -5386,14 +5386,6 @@ impl HeatPumpHeaterCore {
         if !self.use_ideal {
             return;
         }
-        if self.hvac.dynamic_ducts_active()
-            && self.ideal_capacity_signal_arrived
-            && self.ideal_capacity_w > f64::EPSILON
-        {
-            // The dynamic-duct step resolves its own duty and backup staging
-            // from the arrived capacity; keep the committed operating mode.
-            return;
-        }
         // An arrived ideal request is authoritative: a zero or wrong-sign
         // request holds the unit off rather than falling through to the
         // thermostat mode and `resolve_heating_staging`'s no-request

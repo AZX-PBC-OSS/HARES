@@ -1892,9 +1892,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   ideal capacities before thermal equipment runs in both the legacy and
   coordinated pipelines, so a transient appliance turning off does not
   overcool past the thermostat cut-out and drop cooling for a step. `IdealHvac`
-  resolves both bounds of a non-degenerate comfort band in one solve and
-  delivers the signed capacity of the bound the step would cross, reports the
-  operating mode matching the signed capacity, and dynamic-ducted heating
+  resolves both bounds of a non-degenerate comfort band in one step (replacing
+  the 1e-9 C round-off slack on the cooling bound) and delivers the signed
+  capacity of the bound the step would cross, reports the operating mode
+  matching the signed capacity, preserves the signed request across an
+  immediate checkpoint restore and re-save, clears armed capacity on control
+  errors, and dynamic-ducted heating
   holds off a net-negative-latent tiny request instead of publishing a
   negative heating output. The active BESTEST fixtures declare the gross
   21.6 m2 south wall (9.6 m2 net opaque south wall after the 12.0 m2 of south

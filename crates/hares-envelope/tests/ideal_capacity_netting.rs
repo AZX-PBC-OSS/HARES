@@ -657,17 +657,13 @@ fn refresh_prepared_port_inputs_is_a_no_op_when_unprepared_or_unchanged() {
     let ports = base_ports(500.0, 200.0, 100.0);
 
     assert!(
-        !solver
-            .refresh_prepared_port_inputs(&ports, &env_sunny)
-            .expect("an unprepared refresh is a no-op"),
+        !solver.refresh_prepared_port_inputs(&ports, &env_sunny),
         "an unprepared solver has no prepared background to refresh"
     );
     solver.prepare_inputs(&ports, &env_sunny).unwrap();
     let prepared_snapshot = solver.snapshot_state();
     assert!(
-        !solver
-            .refresh_prepared_port_inputs(&ports, &env_sunny)
-            .expect("an unchanged refresh is a no-op"),
+        !solver.refresh_prepared_port_inputs(&ports, &env_sunny),
         "matching current ports with no late delta must not refresh"
     );
     assert_eq!(solver.snapshot_state(), prepared_snapshot);
@@ -688,9 +684,7 @@ fn refresh_prepared_port_inputs_nets_current_gains_and_clears_the_late_delta() {
     solver.prepare_inputs(&prepared_ports, &env_sunny).unwrap();
     let current_ports = base_ports(900.0, 350.0, 180.0);
     assert!(
-        solver
-            .refresh_prepared_port_inputs(&current_ports, &env_sunny)
-            .expect("the refresh succeeds"),
+        solver.refresh_prepared_port_inputs(&current_ports, &env_sunny),
         "changed post-prepare gains must refresh"
     );
     let mut delivery_ports = current_ports;
@@ -737,9 +731,7 @@ fn refresh_prepared_port_inputs_clears_a_stale_late_gain_delta() {
         "the fixture must establish a nonzero late delta"
     );
     assert!(
-        solver
-            .refresh_prepared_port_inputs(&pre_prepare_ports, &env_sunny)
-            .expect("the refresh succeeds"),
+        solver.refresh_prepared_port_inputs(&pre_prepare_ports, &env_sunny),
         "a nonzero late delta alone must trigger the refresh"
     );
     assert!(

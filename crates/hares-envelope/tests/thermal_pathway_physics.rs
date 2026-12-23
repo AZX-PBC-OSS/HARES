@@ -2448,9 +2448,7 @@ fn floor_buoyancy_refresh_prepared_port_inputs_lands_on_target_and_restores_bitw
 
         solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
         assert!(
-            solver
-                .refresh_prepared_port_inputs(&refreshed_ports, &env)
-                .expect("the floor-buoyancy refresh succeeds"),
+            solver.refresh_prepared_port_inputs(&refreshed_ports, &env),
             "changed post-prepare gains must refresh"
         );
         let snapshot = solver.snapshot_state();

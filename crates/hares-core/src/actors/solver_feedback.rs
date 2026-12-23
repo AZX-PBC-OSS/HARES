@@ -1,7 +1,8 @@
 //! SolverFeedbackActor: bridges thermal solver to IdealHvac equipment.
 //!
-//! Collects ideal capacity targets from equipment (via `ideal_target()`),
-//! calls the solver to back-compute the required capacity, and dispatches
+//! Collects ideal capacity targets from equipment (via `ideal_target()` or
+//! `ideal_band_targets()`), calls the solver to back-compute the required
+//! capacity, and dispatches
 //! `IdealCapacity` signals through the standard Actor::decide() interface.
 //!
 //! It also dispatches each zone's non-HVAC share of the sensible input
@@ -72,10 +73,12 @@ impl SolverFeedbackActor {
 
     /// Collect ideal targets from equipment and solve for capacities.
     ///
-    /// For each equipment with `ideal_target() -> Some((zone, target_c))`,
-    /// calls the solver to compute the required capacity and queues it
-    /// for dispatch. After solving, checks whether the solver declared
-    /// the capacity as degraded (last-good fallback) and records the flag.
+    /// For each equipment with an ideal target or comfort band, calls the
+    /// solver to compute the required capacity and queues it for dispatch.
+    /// A non-degenerate band resolves its heating bound first and its cooling
+    /// bound when the heating solve is not positive. After solving, checks
+    /// whether the solver declared the capacity as degraded (last-good
+    /// fallback) and records the flag.
     pub fn collect_and_solve(
         &mut self,
         equipment: &[Box<dyn Equipment>],

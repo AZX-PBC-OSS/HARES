@@ -1,32 +1,18 @@
 //! Prepared-step non-HVAC port refresh for the ideal-capacity solve.
 
 use chrono::Datelike as _;
-use hares_types::{EnvironmentState, HaresError, PortSlots, ThermalCategory};
+use hares_types::{EnvironmentState, PortSlots};
 
 use super::ThermalInputPhase;
 use super::ThermalSolver;
+use super::ports::non_hvac_sensible_radiant;
 use super::solar::resnet_is_winter;
 
-const HVAC_CATEGORIES: [ThermalCategory; 4] = [
-    ThermalCategory::HvacHeating,
-    ThermalCategory::HvacCooling,
-    ThermalCategory::HvacDehumidification,
-    ThermalCategory::ResidualIdealHvac,
-];
-
 fn non_hvac_source_bits(thermal: &hares_types::ThermalAccumulator) -> (u64, u64, u64) {
-    let hvac_sensible: f64 = HVAC_CATEGORIES
-        .iter()
-        .map(|&category| thermal.sensible_for_category(category))
-        .sum();
-    let hvac_radiant: f64 = HVAC_CATEGORIES
-        .iter()
-        .map(|&category| thermal.radiant_for_category(category))
-        .sum();
-    let non_hvac_radiant = (thermal.radiant_gain_w - hvac_radiant).max(0.0);
+    let (sensible, radiant) = non_hvac_sensible_radiant(thermal);
     (
-        (thermal.sensible_gain_w - hvac_sensible).to_bits(),
-        non_hvac_radiant.to_bits(),
+        sensible.to_bits(),
+        radiant.to_bits(),
         thermal.shortwave_gain_w.to_bits(),
     )
 }
@@ -53,10 +39,10 @@ impl ThermalSolver {
     /// load turns off, that stale subtraction overcools the zone past the
     /// thermostat cut-out and drops cooling for a full step.
     ///
-    /// Returns `Ok(false)` when the solver is not in the prepared phase or the
+    /// Returns `false` when the solver is not in the prepared phase or the
     /// current non-HVAC port vector already matches the prepared one with no
     /// late delta to clear. Otherwise the prepared port share is updated and
-    /// `Ok(true)` signals the caller to re-collect ideal capacities. On the
+    /// `true` signals the caller to re-collect ideal capacities. On the
     /// floor-buoyancy path the pre-buoyancy background is updated in place and
     /// the projected `last_u` is left to the upcoming integrate, which rebuilds
     /// it from the step's full ports; the cached `N·x`, the airflow and
@@ -67,9 +53,9 @@ impl ThermalSolver {
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
-    ) -> std::result::Result<bool, HaresError> {
+    ) -> bool {
         if self.input_phase != ThermalInputPhase::Prepared {
-            return Ok(false);
+            return false;
         }
         let had_late_delta = self
             .late_non_hvac_port_input_delta
@@ -89,11 +75,11 @@ impl ThermalSolver {
                 })
         {
             if !had_late_delta {
-                return Ok(false);
+                return false;
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
-            return Ok(true);
+            return true;
         }
         let no_current_port_gains = ports.thermal.iter().all(|thermal| {
             thermal.sensible_gain_w == 0.0
@@ -102,11 +88,11 @@ impl ThermalSolver {
         });
         if no_current_port_gains && self.non_hvac_port_input_w.iter().all(|&value| value == 0.0) {
             if !had_late_delta {
-                return Ok(false);
+                return false;
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
-            return Ok(true);
+            return true;
         }
         // Recompute the current non-HVAC port-only vector through the same
         // traversal `build_input_vector` owns. The full-vector target is a
@@ -142,18 +128,14 @@ impl ThermalSolver {
             .iter()
             .zip(self.non_hvac_port_input_w.iter())
             .any(|(&new, &old)| new != old);
-        let had_late_delta = self
-            .late_non_hvac_port_input_delta
-            .iter()
-            .any(|&delta| delta != 0.0);
         self.record_prepared_non_hvac_ports(ports);
         if !ports_changed && !had_late_delta {
-            return Ok(false);
+            return false;
         }
         if !ports_changed {
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
-            return Ok(true);
+            return true;
         }
 
         if self.config.floor_buoyancy_surfaces.is_empty() {
@@ -170,6 +152,6 @@ impl ThermalSolver {
             .copy_from(&self.non_hvac_port_input_buf);
         self.late_non_hvac_port_input_delta.fill(0.0);
         self.shared_prefix_valid = false;
-        Ok(true)
+        true
     }
 }

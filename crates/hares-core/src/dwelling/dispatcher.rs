@@ -250,7 +250,9 @@ impl ControlDispatcher {
     /// Apply a solver-derived ideal-capacity batch directly without routing
     /// it through the tier queues: the batch is computed from the committed
     /// controls after Step 2, so its Schedule-tier signals are authoritative
-    /// replacements and only need the ledger entry kept for later passes.
+    /// replacements. They bypass the cross-pass priority ledger: Schedule is
+    /// the lowest tier, so no later pass can be suppressed by them, and any
+    /// higher-tier signal in a later pass must still overwrite them.
     pub(super) fn dispatch_ideal_reconciliation_batch(
         &mut self,
         requests: &mut Vec<DispatchRequest>,

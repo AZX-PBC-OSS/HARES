@@ -355,8 +355,8 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// 21.6 m2 `south-wall` (9.6 m2 net opaque south wall on the seven
 /// south-glazed cases) and flat-open `site_type = "rural"` terrain on all ten
 /// active fixtures, the dual-bound ideal HVAC comfort-band solve, and the
-/// pre-thermal non-HVAC port refresh. The three previously in-band or
-/// below-band rows move to: 600 heating 5410.42 (above the 4504 ceiling,
+/// pre-thermal non-HVAC port refresh. The re-measured rows are: 600 heating
+/// 5410.42 (above the 4504 ceiling,
 /// cooling 6064.25 now IN BAND and its baseline withdrawn), 640 heating
 /// energy 3460.41 (above the 2682 ceiling), 650 cooling 5134.54 (above the
 /// 4945 ceiling), 195 heating 4359.94 (above the 4217 ceiling, cooling
@@ -498,8 +498,8 @@ fn bestest_case_900() {
 // temperature [62.4, 68.4]°C, minimum zone temperature [-13.8, -9.9]°C
 // (ASHRAE 140-2023 Annex B8 Table B8-5).
 //
-// Drift lock: peak 67.15 C and minimum -13.56 C both sit inside their bands;
-// see `drift_baseline`.
+// Peak 67.15 C and minimum -13.56 C both sit inside their bands on zero-ULP
+// pins; no drift baseline remains.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_600ff() {

@@ -17166,9 +17166,8 @@ mod tests {
         solver.solve_tail_calls = 0;
 
         assert!(
-            solver
-                .refresh_prepared_port_inputs(&current_ports, &env)
-                .expect("the floor-buoyancy refresh succeeds")
+            solver.refresh_prepared_port_inputs(&current_ports, &env),
+            "the floor-buoyancy refresh succeeds"
         );
         let refreshed = solver.snapshot_state();
         assert!(

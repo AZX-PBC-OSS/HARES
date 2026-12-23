@@ -41,8 +41,8 @@ use crate::config::{constructor_equipment_id, constructor_zone_id};
 /// the persisted runtime control fraction replaced the conflated
 /// load-fraction field; the static `space_fraction` is config-derived and
 /// never serialized. Bumped to 3 when the persisted cooling request switched
-/// from gross coil capacity to a target-filtered net-sensible served-zone
-/// demand, and the checkpoint began carrying the source step's delivered
+/// from gross coil capacity to a net-sensible served-zone demand, and the
+/// checkpoint began carrying the source step's delivered
 /// capacity, fan heat, operating mode, and resolved ideal-capacity mode so
 /// restore reproduces both ideal and non-ideal steps. Bumped to 4 when the
 /// checkpoint gained the controller snapshot and its explicit-band provenance
@@ -124,8 +124,8 @@ pub struct IdealHvac {
     ideal_capacity_degraded: bool,
     current_target_c: f64,
     ideal_capacity_mode: IdealCapacityMode,
-    /// Signed coil capacity delivered by the last completed step after target
-    /// filtering, net-sensible inversion, minimum-capacity clamping, and bus
+    /// Signed coil capacity delivered by the last completed step after the
+    /// armed-target gate, net-sensible inversion, minimum-capacity clamping, and bus
     /// availability [W]. Persisted so restore republishes the source step's
     /// flow split without re-deriving it from the armed request.
     last_delivered_capacity_w: f64,
@@ -588,23 +588,13 @@ impl IdealHvac {
 
         let mut capacity_w = if self.use_ideal_cached {
             // Ideal capacity mode: the solve's signed capacity drives
-            // directly, and the cached target's bound is the authority on
-            // the delivery's direction. A heating-bound target delivers only
-            // a heating capacity (a negative solve means the uncontrolled
-            // step would land ABOVE the heating bound, where the band's
-            // freedom to float is the case's own subject), a cooling-bound
-            // target only a cooling one, and a degenerate band (the
-            // standard's "20,20" clamp: heating_c == cooling_c) has no
-            // outside direction, so the solve's signed load delivers both
-            // ways. The FSM's mode is an observability state here: a sticky
-            // Cooling mode inside its hysteresis still carries the mid-band
-            // heating-bound target, and its negative solve means the zone
-            // stays above the heating bound, never that the heating bound's
-            // capacity should be delivered as cooling. The solver feedback
-            // re-solves every step while the target is Some (it always is,
-            // in ideal mode), so the armed capacity is always this step's
-            // own solve. With no target (the control error or outage path
-            // that clears it) the capacity is already zero.
+            // directly while the cached target is armed. A non-degenerate
+            // band resolves whichever bound the uncontrolled step would
+            // cross; a degenerate band (the standard's "20,20" clamp)
+            // delivers the signed solve both ways. The FSM's mode is an
+            // observability state, not a direction clamp. Solver feedback
+            // re-solves every step while the target is armed, and a target
+            // cleared by an outage or control error suppresses delivery.
             let delivered = self.ideal_capacity_w * self.ctrl_load_fraction;
             self.capacity_allowed_by_ideal_target(delivered)
         } else {
@@ -938,10 +928,8 @@ impl IdealHvac {
         };
     }
 
-    /// Restrict a signed ideal request to the direction allowed by the cached
-    /// comfort target. The same filter applies at delivery and when saving the
-    /// restore-instant request, so a target-suppressed solve checkpoints as the
-    /// zero delivery the step actually produced without additional state.
+    /// Gate a signed ideal request on the cached comfort target being armed.
+    /// An armed non-degenerate band preserves its resolved bound's sign.
     fn capacity_allowed_by_ideal_target(&self, delivered_w: f64) -> f64 {
         if !self.use_ideal_cached {
             return delivered_w;
@@ -1409,6 +1397,8 @@ impl Equipment for IdealHvac {
         if self.control_error.is_some() {
             self.thermostat_fsm.clear_control_preparation();
             self.cached_ideal_target = None;
+            self.ideal_capacity_w = 0.0;
+            self.ideal_capacity_degraded = false;
             return OperatingMode::Off;
         }
 
@@ -1472,6 +1462,8 @@ impl Equipment for IdealHvac {
                 self.thermostat_fsm.clear_control_preparation();
                 self.control_error = Some(err);
                 self.cached_ideal_target = None;
+                self.ideal_capacity_w = 0.0;
+                self.ideal_capacity_degraded = false;
                 return OperatingMode::Off;
             }
         };
@@ -1564,7 +1556,11 @@ impl Equipment for IdealHvac {
                 runtime_setpoints: self.thermostat_fsm.runtime_setpoints,
                 ideal_capacity_mode: self.ideal_capacity_mode,
                 used_ideal_capacity: self.use_ideal_cached,
-                ideal_capacity_w: self.capacity_allowed_by_ideal_target(self.ideal_capacity_w),
+                // Control passes clear this request when they disarm the target.
+                // Persist it directly: restore intentionally leaves the transient
+                // target disarmed until the next control pass, and an immediate
+                // re-save must not erase the restored request.
+                ideal_capacity_w: self.ideal_capacity_w,
                 delivered_capacity_w: self.last_delivered_capacity_w,
                 fan_heat_w: self.last_fan_heat_w,
                 operating_mode: self.last_operating_mode,
@@ -2902,6 +2898,11 @@ mod tests {
             "restore must preserve the band-resolved sensible cooling flow",
         );
         assert_eq!(restored.core_output().state.operating_mode, expected_mode);
+        assert_eq!(
+            restored.save_state().unwrap(),
+            state,
+            "an immediate checkpoint re-save must preserve the restored request"
+        );
 
         restored.update_control(&env_band);
         restored
@@ -4020,6 +4021,32 @@ mod tests {
 
     /// Without an armed target the ideal unit delivers nothing, even when a
     /// capacity signal arrives after the unavailable-period control pass.
+    /// A failed control pass clears the armed request before it can be
+    /// delivered or carried into a checkpoint.
+    #[test]
+    fn control_error_clears_the_armed_capacity_before_checkpoint() {
+        let cfg = ideal_config("IH-control-error", 20.0, 26.0);
+        let mut environment = env(23.0, 300, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w: 600.0,
+            degraded: true,
+        })
+        .unwrap();
+        environment.zones.clear();
+
+        assert_eq!(eq.update_control(&environment), OperatingMode::Off);
+        assert_eq!(eq.ideal_capacity_w, 0.0);
+        assert!(!eq.ideal_capacity_degraded);
+        let state = eq.save_state().unwrap();
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &env(23.0, 300, 0)).unwrap();
+        restored.load_state(&state).unwrap();
+        assert_eq!(restored.ideal_capacity_w, 0.0);
+    }
+
     #[test]
     fn ideal_step_delivers_zero_without_an_armed_target() {
         let cfg = ideal_config("IH-band-off", 20.0, 26.0);
@@ -5501,12 +5528,11 @@ mod tests {
 
     #[test]
     fn ideal_target_targets_the_heating_bound_from_the_band_middle() {
-        // Zone at 23°C, between heating 20°C and cooling 26°C: the target
-        // is the heating bound, the carrier of the hold prediction. The
-        // solve's capacity to land at the heating bound is positive
-        // exactly when the uncontrolled step would cross the bound, and
-        // the delivery's sign filter drops a negative solve so the band's
-        // freedom to float is untouched (E+'s ideal-load semantics).
+        // Zone at 23°C, between heating 20°C and cooling 26°C: the shared
+        // target is the heating bound, the carrier of the hold prediction.
+        // The band solve tries this bound first, then checks the cooling
+        // bound when the heating solve is not positive, preserving free
+        // float only when the step crosses neither bound.
         let eq = init_ideal("IH-comfort-zone", 20.0, 26.0, 23.0);
         let target = eq.ideal_target();
         assert!(

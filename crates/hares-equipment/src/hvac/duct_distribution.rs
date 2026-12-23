@@ -2606,7 +2606,7 @@ mod tests {
     }
     /// A dynamic-heating forward result whose latent moisture exchange
     /// outweighs its sensible delivery has no net heating and must hold off;
-    /// a positive net delivery or one with no sensible output keeps its state.
+    /// only a positive net delivery proceeds.
     #[test]
     fn dynamic_heating_delivery_holds_off_net_negative_forward_results() {
         use super::dynamic_heating_delivery_holds_off;

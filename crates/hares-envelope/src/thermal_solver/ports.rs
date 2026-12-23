@@ -8,6 +8,30 @@ use nalgebra::DVector;
 
 use super::ThermalSolver;
 
+const HVAC_CATEGORIES: [hares_types::ThermalCategory; 4] = [
+    hares_types::ThermalCategory::HvacHeating,
+    hares_types::ThermalCategory::HvacCooling,
+    hares_types::ThermalCategory::HvacDehumidification,
+    hares_types::ThermalCategory::ResidualIdealHvac,
+];
+
+/// The port accumulator's non-HVAC sensible and radiant gains, using the same
+/// category subtraction for prepare, refresh, and their change detector.
+pub(super) fn non_hvac_sensible_radiant(thermal: &hares_types::ThermalAccumulator) -> (f64, f64) {
+    let hvac_sensible: f64 = HVAC_CATEGORIES
+        .iter()
+        .map(|&category| thermal.sensible_for_category(category))
+        .sum();
+    let hvac_radiant: f64 = HVAC_CATEGORIES
+        .iter()
+        .map(|&category| thermal.radiant_for_category(category))
+        .sum();
+    (
+        thermal.sensible_gain_w - hvac_sensible,
+        (thermal.radiant_gain_w - hvac_radiant).max(0.0),
+    )
+}
+
 impl ThermalSolver {
     /// Accumulates per-zone convective sensible heat gains from equipment ports
     /// into the input vector at the corresponding zone sensible input indices.
@@ -228,25 +252,6 @@ impl ThermalSolver {
         if ports.thermal.is_empty() {
             return;
         }
-        const HVAC_CATEGORIES: [hares_types::ThermalCategory; 4] = [
-            hares_types::ThermalCategory::HvacHeating,
-            hares_types::ThermalCategory::HvacCooling,
-            hares_types::ThermalCategory::HvacDehumidification,
-            hares_types::ThermalCategory::ResidualIdealHvac,
-        ];
-        let hvac_convective = |acc: &hares_types::ThermalAccumulator| -> f64 {
-            HVAC_CATEGORIES
-                .iter()
-                .map(|&category| acc.sensible_for_category(category))
-                .sum()
-        };
-        let hvac_radiant = |acc: &hares_types::ThermalAccumulator| -> f64 {
-            HVAC_CATEGORIES
-                .iter()
-                .map(|&category| acc.radiant_for_category(category))
-                .sum()
-        };
-
         for thermal in &ports.thermal {
             let idx = self
                 .zone_coupling_indices
@@ -263,7 +268,7 @@ impl ThermalSolver {
                 && idx < u.len()
             {
                 u[idx] += thermal.sensible_gain_w;
-                non_hvac_u[idx] += thermal.sensible_gain_w - hvac_convective(thermal);
+                non_hvac_u[idx] += non_hvac_sensible_radiant(thermal).0;
             } else {
                 #[cfg(feature = "observe")]
                 tracing::warn!(
@@ -275,7 +280,7 @@ impl ThermalSolver {
         }
         for thermal in &ports.thermal {
             let full_w = thermal.radiant_gain_w;
-            let non_hvac_w = (thermal.radiant_gain_w - hvac_radiant(thermal)).max(0.0);
+            let non_hvac_w = non_hvac_sensible_radiant(thermal).1;
             self.apply_port_radiant_pair(u, non_hvac_u, thermal.zone, full_w, non_hvac_w);
         }
         self.apply_port_shortwave_inputs_pair(u, non_hvac_u, ports, is_winter);

@@ -137,9 +137,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   and re-solves and re-dispatches ideal capacities before thermal equipment
   runs in both the legacy and coordinated pipelines; a transient appliance
   turning off no longer overcools the zone past the thermostat cut-out and
-  drops cooling for a full step. A direct solver caller that does not run the
-  refresh keeps the late-arrival netting path. `IdealHvac` resolves both
-  bounds of a non-degenerate comfort band in one solve, delivering the signed
+  drops cooling for a full step. Observer dispatch captures include the
+  pre-thermal refreshed ideal-capacity signals alongside any earlier solve. A
+  direct solver caller that does not run the refresh keeps the late-arrival
+  netting path. `IdealHvac` resolves both bounds of a non-degenerate comfort
+  band in one step, delivering the signed
   capacity of the bound the uncontrolled step would cross, reports the
   operating mode matching the signed delivery, and dynamic-ducted heating
   holds off a step whose duct latent exchange outweighs its sensible
@@ -235,9 +237,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   net-sensible served-zone demand and checkpoints now carry the source step's
   delivered capacity, fan heat, operating mode, and runtime ideal-capacity
   mode so restore reproduces both ideal and curve-corrected non-ideal steps;
-  `DefaultsDigest` is unchanged. `IdealHvac` checkpoints also preserve
-  target-direction hold-off instead of restoring a suppressed opposite-sign
-  request as delivered heating or cooling, and `IdealHvac` `THERMAL_OUTPUT_W`
+  `DefaultsDigest` is unchanged. `IdealHvac` checkpoints preserve the signed
+  band-resolved request across an immediate restore and re-save, delivery is
+  suppressed when control clears the comfort target, and `IdealHvac`
+  `THERMAL_OUTPUT_W`
   is fan-inclusive (`coil_w + fan_heat_w`). All 13 Rust OCHRE parity fixtures and the Python
   48 h trace are unchanged, eight cooling-active `frame_golden` manifests
   are recaptured, and the four zero-cooling manifests stay bitwise

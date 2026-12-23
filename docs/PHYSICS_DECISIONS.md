@@ -3496,7 +3496,7 @@ two-step limit cycle on BESTEST 600 (the zone oscillating 20.0 to below 13 C
 with heating on every other hour), an annual mean 3-4 K under the declared
 setpoints, and heating loads 18-25 percent under the ASHRAE 140 band floors.
 The single-target form still left a mid-band step that crossed the cooling
-bound uncooled until the next step. Resolving both bounds in one solve keeps
+bound uncooled until the next step. Resolving both bounds in one step keeps
 the landing inclusive without the slack and without dropping either crossing.
 
 `IdealHvac` delivers the signed capacity of the resolved bound while its
@@ -5040,9 +5040,10 @@ runtime fraction for crankcase suppression and the companion interlock.
 `IdealHvac` applies the same net-sensible inversion
 (`shr - rated_eir * fan_power_ratio`) in `step_inner` for ideal-capacity
 cooling, and `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w` in
-`thermal_flows_for_delivered`). `save_state` applies the same
-target-direction filter as the step, so a request suppressed to zero by the
-comfort target restores as zero. `IdealHvac` checkpoints carry the source
+`thermal_flows_for_delivered`). Control passes clear the signed request when
+they disarm the comfort target, and `save_state` persists the current request
+directly so an immediate restore and re-save cannot erase it. `IdealHvac`
+checkpoints carry the source
 step's delivered coil capacity, fan heat, operating mode, and runtime
 ideal-capacity mode, so restore reproduces the source step's sensible and
 latent split and fan-heat accounting bit-for-bit for both ideal and
@@ -6200,28 +6201,13 @@ and environment captures, and the Woodbury factorization stay intact. The legacy
 coordinated pipeline calls it once before the first thermal entry in
 `coordinated_ordinary_loads` and re-dispatches the re-solved ideal capacities
 through the existing reconciliation path. Sequential HVAC groups then solve
-against the refreshed background. The factory EnergyPlus Tier 1B oracle
+against the refreshed background. Observer dispatch captures include the
+pre-thermal refreshed ideal-capacity signals alongside any earlier solve. The
+42-home EnergyPlus Tier 1B oracle
 shows the repaired one-step cooling-dropout count on the troublesome ResStock
 homes dropping from 172 to 0 (bldg 2344), 164 to 0 (bldg 3243), 85 to 16
 (bldg 54372), and 42 to 3 (bldg 30808), with 26 of 38 evaluated homes
 improving 15-minute electric RMSE relative to the prior branch head.
-
-## The ideal controller enforces both bounds of a non-degenerate comfort band
-
-`IdealHvac` now advertises both effective comfort bounds through
-`ideal_band_targets` whenever the band is non-degenerate. `SolverFeedbackActor`
-solves the heating bound first; when that solve is not positive it solves the
-cooling bound through the cached shared prefix and Woodbury factorization and
-delivers the cooling capacity only when the uncontrolled step crosses it, so a
-zone starting inside the band can be heated or cooled by the same step instead
-of free-floating past a bound. `IdealHvac` delivers the signed capacity of
-the resolved bound while its cached target is armed and delivers zero when the
-target is cleared by forced-off, outage, unavailable-period, or control-error
-paths. The reported operating mode follows the signed delivery when nonzero,
-so a hysteresis-held opposite FSM mode cannot publish cooling under a heating
-mode. Dynamic-ducted heating holds off a step whose duct moisture exchange
-makes net delivered thermal nonpositive rather than publishing a negative
-heating output and negative equivalent-battery capacity.
 
 ## BESTEST fixtures carry the gross south wall and the flat-open rural terrain
 

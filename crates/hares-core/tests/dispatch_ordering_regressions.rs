@@ -1368,6 +1368,60 @@ fn transient_independent_load_dropoff_does_not_cause_ideal_cooling_dropout() {
     }
 }
 
+/// The observer's dispatch capture includes the ideal capacity re-solved from
+/// the current non-HVAC ports immediately before thermal delivery.
+#[cfg(feature = "observe")]
+#[test]
+fn observed_pre_thermal_refresh_records_the_resolved_ideal_capacity() {
+    let ac = r#"<CoolingSystem>
+        <SystemIdentifier id="AC1"/>
+        <CoolingSystemType>central air conditioner</CoolingSystemType>
+        <CoolingSystemFuel>electricity</CoolingSystemFuel>
+        <CoolingCapacity>36000</CoolingCapacity>
+        <CompressorType>single stage</CompressorType>
+        <FractionCoolLoadServed>1.0</FractionCoolLoadServed>
+        <AnnualCoolingEfficiency><Units>SEER</Units><Value>14.0</Value></AnnualCoolingEfficiency>
+    </CoolingSystem>"#;
+    let hpxml = hvac_assembled::hpxml_with_hvac(&hvac_assembled::hvac(ac, 68.0, 75.0));
+    let (_dir, mut dwelling) = hvac_assembled::build(&hpxml, 38.0);
+    dwelling.enable_observer(4);
+    let mut schedule_w = vec![0.0; 12];
+    schedule_w.push(2_000.0);
+    dwelling
+        .add_equipment(Box::new(TransientIndependentGain::new(
+            "observed-transient-appliance",
+            hares_types::ZoneId(1),
+            schedule_w,
+        )))
+        .expect("transient appliance registers");
+
+    for _ in 0..12 {
+        dwelling.step().expect("the baseline step runs");
+    }
+    let refreshed_step = dwelling.step().expect("the refreshed step runs");
+    let snapshots = dwelling.drain_observations();
+    let signals = &snapshots
+        .last()
+        .expect("the observer holds the refreshed step")
+        .phases
+        .post_dispatch
+        .as_ref()
+        .expect("the dispatch capture exists")
+        .signals;
+    let expected_capacity_w = -refreshed_step.hvac_cooling_w;
+    let resolved = signals
+        .iter()
+        .find(|dispatched| {
+            matches!(
+                dispatched.signal,
+                ControlSignal::IdealCapacity { capacity_w, .. }
+                if (capacity_w - expected_capacity_w).abs() < 1e-6
+            )
+        })
+        .expect("the capture contains the refreshed request that drove cooling delivery");
+    assert!(resolved.delivered);
+}
+
 /// Two central air conditioners each serving half the cooling load, so the
 /// roster freezes a sequential cooling group with both real members.
 fn two_cooling_systems_hpxml() -> String {

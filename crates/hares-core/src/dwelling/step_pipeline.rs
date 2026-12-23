@@ -994,9 +994,8 @@ impl StepPipeline {
 
                     // Step 1e: collect ideal targets and solve capacities.
                     // When the natural-ventilation interlock does not consume
-                    // the solved delivery and the roster can deposit non-HVAC
-                    // port gains after prepare, defer the ideal-capacity solve
-                    // to the pre-thermal refresh so it runs once against the
+                    // the solved delivery, defer the ideal-capacity solve to
+                    // the pre-thermal refresh so it runs once against the
                     // current non-HVAC ports instead of being repeated after
                     // independent and electrical equipment step.
                     if nv_closes {
@@ -1353,7 +1352,7 @@ impl StepPipeline {
     /// Refresh the thermal solver's prepared non-HVAC port background to the
     /// exact current ports after non-HVAC equipment has stepped, clear the
     /// previous step's late-arrival delta, and re-solve and re-dispatch ideal
-    /// capacities when the background changed.
+    /// capacities when the initial solve was deferred or the background changed.
     ///
     /// The legacy pipeline calls this at the start of the thermal leg, after
     /// independent and electrical equipment have deposited their gains. The
@@ -1366,7 +1365,7 @@ impl StepPipeline {
     fn refresh_pre_thermal_ports_and_ideal_capacities(&mut self, d: &mut Dwelling) -> Result<()> {
         let changed = d
             .thermal_solver
-            .refresh_prepared_port_inputs(&d.ports, &d.latest_env)?;
+            .refresh_prepared_port_inputs(&d.ports, &d.latest_env);
         let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
         if !changed && nv_closes {
             return Ok(());
@@ -1403,6 +1402,22 @@ impl StepPipeline {
         d.solver_feedback_actor
             .decide_ideal_capacities_only(&mut d.actor_dispatch_buf);
         if !d.actor_dispatch_buf.is_empty() {
+            #[cfg(feature = "observe")]
+            if d.observer_buf.is_some() {
+                for req in d.actor_dispatch_buf.drain(..) {
+                    d.control_dispatcher.queue(req);
+                }
+                let signals = &mut self
+                    .obs_phases
+                    .post_dispatch
+                    .as_mut()
+                    .expect("the observed dispatch phase is captured before thermal equipment")
+                    .signals;
+                d.dispatch_ideal_reconciliation_pass_observed_into(signals)?;
+            } else {
+                d.dispatch_ideal_reconciliation_batch()?;
+            }
+            #[cfg(not(feature = "observe"))]
             d.dispatch_ideal_reconciliation_batch()?;
             for &idx in &d.roster.equipment_execution_order {
                 if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {

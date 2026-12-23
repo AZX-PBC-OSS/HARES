@@ -3,6 +3,7 @@
 use super::*;
 // ---- Dynamic duct heating tests -------------------------------------
 use crate::hvac::duct_distribution::DynamicDuctResolution;
+use crate::hvac::heat_pump::heater::HeaterStep;
 use crate::{DuctConfig, HeatPumpCommonConfig, HeatPumpHeaterConfig};
 use hares_types::ThermalCategory;
 
@@ -122,6 +123,47 @@ fn served_and_duct(ports: &PortSlots) -> (f64, f64) {
         .map(|a| a.sensible_for_category(ThermalCategory::DuctLoss))
         .unwrap_or(0.0);
     (served, duct)
+}
+
+/// A refreshed positive request must re-stage a dynamic unit that committed
+/// Off against the previous zero request, including backup when the new
+/// request exceeds the heat pump's capacity.
+#[test]
+fn dynamic_refresh_re_stages_a_positive_request_after_an_off_commit() {
+    let cfg = dynamic_heater_config(8_000.0, 4_000.0, 300.0, 30.0, 12.0, 0.05, 0.03);
+    let env = dynamic_heater_env(22.0, -5.0, 10.0);
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.set_duct_step_context(balanced_context(0.0));
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::Off);
+
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 12_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    eq.refresh_ideal_capacity_staging(&env);
+
+    assert_eq!(
+        eq.core.operating_mode,
+        OperatingMode::HeatingHPAndER,
+        "the refreshed request must reactivate heating and engage the backup"
+    );
+    let mut ports = PortSlots::from_declarations(eq.ports());
+    eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+    assert!(
+        served_and_duct(&ports).0 > 0.0,
+        "the refreshed request must deliver heat"
+    );
+    assert!(
+        eq.telemetry().get(tk::ER_CAPACITY_W).unwrap_or(0.0) > 0.0,
+        "the request above heat-pump capacity must use the backup"
+    );
 }
 
 #[test]
@@ -1261,6 +1303,60 @@ fn dynamic_reverse_cycle_defrost_routes_latent_moisture_and_closes_sensible_requ
         None,
     )
     .unwrap();
+}
+
+/// A dynamic forward result with positive sensible heat but a larger negative
+/// latent contribution must hold off rather than publish negative net heating.
+#[test]
+fn dynamic_latent_dominated_forward_result_holds_off() {
+    let cfg = dynamic_heater_config(8_000.0, 0.0, 300.0, 30.0, 12.0, 0.50, 0.03);
+    let mut env = dynamic_heater_env(18.0, 18.0, 18.0);
+    env.weather.outdoor_humidity_ratio = 0.0;
+    env.zones[0].humidity_ratio = 0.02;
+    let mut eq = ASHPHeater::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.set_duct_step_context(balanced_context(0.03));
+    eq.core.operating_mode = OperatingMode::HeatingHP;
+    eq.core.hvac.runtime.duty_cycle = 1.0;
+    let step = HeaterStep {
+        thermal_output_w: 100.0,
+        on_cycle_sensible_w: 100.0,
+        electric_w: 0.0,
+        compressor_w: 0.0,
+        fan_w: 0.0,
+        backup_er_w: 0.0,
+        pan_heater_w: 0.0,
+        hp_capacity_w: 100.0,
+        er_capacity_w: 0.0,
+        backup_thermal_w: 0.0,
+        er_stages_on: 0,
+        defrost_active: false,
+        defrost_time_fraction: 0.0,
+        defrost_extra_power_w: 0.0,
+        defrost_q_w: 0.0,
+        defrost_capacity_multiplier: 1.0,
+        fuel_w: 0.0,
+        cap_ratio: 1.0,
+        cap_ratio_raw: 1.0,
+        eir_ratio: 1.0,
+        latent_gain_w: 0.0,
+        pump_w: 0.0,
+        crankcase_w: 0.0,
+        nominal_draw_w: None,
+    };
+
+    let delivery = eq
+        .core
+        .compute_step_dynamic_delivery(&env, &step)
+        .unwrap()
+        .expect("the dynamic duct resolution applies");
+
+    assert!(
+        delivery.held_off,
+        "positive sensible heat with a larger negative latent contribution must hold off: {delivery:?}"
+    );
+    assert_eq!(delivery.served_sensible_w, 0.0);
+    assert_eq!(delivery.served_latent_w, 0.0);
 }
 
 #[test]
