@@ -1254,29 +1254,215 @@ fn dynamic_delivery_predicates_match_commit_under_voltage_and_power_limit() {
 }
 
 #[test]
-fn dynamic_humid_infiltration_holds_off_latent_heat_gain() {
+fn dynamic_reachability_admits_net_cooling_below_a_latent_dominated_full_load() {
+    // Supply-dominant leakage in a humid attic makes full load latent-dominated,
+    // while a low part-load request still removes net enthalpy.
+    const REQUEST_W: f64 = -100.0;
     let cfg = dynamic_ac_config_with(|typed| {
-        typed.shr = Some(1.0);
-        typed.duct.duct_supply_leakage_frac = Some(0.20);
+        typed.capacity_w = 18_000.0;
+        typed.shr = Some(0.98);
+        typed.duct.duct_supply_leakage_frac = Some(0.30);
         typed.duct.duct_return_leakage_frac = Some(0.0);
     });
     let mut env = dynamic_env();
-    env.weather.outdoor_temp_c = 15.0;
-    env.weather.outdoor_humidity_ratio = 0.020;
+    env.zones[0].temperature_c = 29.5;
+    env.zones[0].humidity_ratio = 0.009;
+    env.zones[1].temperature_c = 38.0;
+    env.zones[1].humidity_ratio = 0.030;
+    env.weather.outdoor_temp_c = 35.0;
+    env.weather.outdoor_humidity_ratio = 0.030;
+    let mut eq = AirConditioner::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.set_duct_step_context(balanced_context());
+    eq.prepare_control(&env);
+    let previewed = eq.preview_hvac_call(&env);
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+    assert!(
+        !eq.ideal_capacity_has_delivery(&env, 24.0, -1.0e15),
+        "the fixture's saturated full-load point must be latent-dominated"
+    );
+    assert!(
+        eq.ideal_capacity_has_delivery(&env, 24.0, REQUEST_W),
+        "the low part-load request must remain attainable and net-cooling"
+    );
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: REQUEST_W,
+        degraded: false,
+    })
+    .unwrap();
+    let mut ports = PortSlots::from_declarations(eq.ports());
+    eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+    let served_sensible = zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+    let served_latent = zone_latent(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+    assert!(
+        (served_sensible - REQUEST_W).abs() < 1.0 && served_sensible + served_latent < 0.0,
+        "the {REQUEST_W} W request must commit net cooling, got sensible={served_sensible} W latent={served_latent} W"
+    );
+    assert!(
+        previewed,
+        "reachability rejected the unit at its latent-dominated saturated point even though {REQUEST_W} W commits net cooling"
+    );
+}
+
+#[test]
+fn dynamic_multi_stage_reachability_finds_net_cooling_below_latent_dominated_saturation() {
+    const REQUEST_W: f64 = -100.0;
+    for mode in [
+        crate::hvac::speed_control::SpeedControlMode::VariableSpeedIdeal,
+        crate::hvac::speed_control::SpeedControlMode::MultiSpeedInterpolated,
+    ] {
+        let cfg = stage_ladder_config(mode, &[9_000.0, 18_000.0], &[0.98, 0.98], 300.0);
+        let mut typed = cfg.typed::<CentralAirConditionerConfig>().unwrap();
+        typed.duct.duct_supply_leakage_frac = Some(0.30);
+        typed.duct.duct_return_leakage_frac = Some(0.0);
+        let cfg = EquipmentConfig::from_typed(
+            "dynamic multi-stage AC".to_string(),
+            "Air Conditioner".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut env = dynamic_env();
+        env.zones[0].temperature_c = 29.5;
+        env.zones[0].humidity_ratio = 0.009;
+        env.zones[1].temperature_c = 38.0;
+        env.zones[1].humidity_ratio = 0.030;
+        env.weather.outdoor_temp_c = 35.0;
+        env.weather.outdoor_humidity_ratio = 0.030;
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.set_duct_step_context(balanced_context());
+        eq.prepare_control(&env);
+        let previewed = eq.preview_hvac_call(&env);
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        assert!(
+            !eq.ideal_capacity_has_delivery(&env, 24.0, -1.0e15),
+            "{mode:?}: saturation must be latent-dominated"
+        );
+        assert!(
+            eq.ideal_capacity_has_delivery(&env, 24.0, REQUEST_W),
+            "{mode:?}: the low-stage request must remain attainable"
+        );
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: REQUEST_W,
+            degraded: false,
+        })
+        .unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+        let sensible = zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+        let latent = zone_latent(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+        assert!(
+            (sensible - REQUEST_W).abs() < 1.0 && sensible + latent < 0.0,
+            "{mode:?}: request must commit net cooling, got sensible={sensible} W latent={latent} W"
+        );
+        assert!(
+            previewed,
+            "{mode:?}: reachability must find the delivering lower operating point"
+        );
+    }
+}
+
+#[test]
+fn dynamic_reachability_admits_committable_net_cooling_under_power_limits() {
+    let cfg = dynamic_ac_config_with(|typed| {
+        typed.capacity_w = 18_000.0;
+        typed.shr = Some(0.98);
+        typed.duct.duct_supply_leakage_frac = Some(0.30);
+        typed.duct.duct_return_leakage_frac = Some(0.0);
+    });
+    let mut env = dynamic_env();
+    env.zones[0].temperature_c = 29.5;
+    env.zones[0].humidity_ratio = 0.009;
+    env.zones[1].temperature_c = 38.0;
+    env.zones[1].humidity_ratio = 0.030;
+    env.weather.outdoor_temp_c = 35.0;
+    env.weather.outdoor_humidity_ratio = 0.030;
+    let mut confirmed_limits = 0;
+    for power_limit_w in [1_600.0, 3_200.0, 6_400.0] {
+        let mut preview_eq = AirConditioner::new(cfg.clone());
+        preview_eq.init(&cfg, &env).unwrap();
+        preview_eq.set_duct_step_context(balanced_context());
+        preview_eq
+            .apply_control(&ControlSignal::PowerLimit {
+                max_power_w: power_limit_w,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+        preview_eq.prepare_control(&env);
+        let previewed = preview_eq.preview_hvac_call(&env);
+        assert_eq!(preview_eq.update_control(&env), OperatingMode::Cooling);
+        let saturated_delivers = preview_eq.ideal_capacity_has_delivery(&env, 24.0, -1.0e15);
+        let mut any_committed = false;
+        for request_w in [-100.0, -400.0, -1_600.0, -3_200.0, -6_400.0] {
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &env).unwrap();
+            eq.set_duct_step_context(balanced_context());
+            eq.apply_control(&ControlSignal::PowerLimit {
+                max_power_w: power_limit_w,
+                ramp_rate_w_per_s: None,
+            })
+            .unwrap();
+            eq.prepare_control(&env);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+            let sensible = zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+            let latent = zone_latent(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+            any_committed |= sensible + latent < 0.0;
+        }
+        let needs_fallback = any_committed && !saturated_delivers;
+        confirmed_limits += usize::from(needs_fallback);
+        assert!(
+            previewed || !needs_fallback,
+            "{power_limit_w} W limit: saturation held off, a lower request committed net cooling, but reachability rejected the unit"
+        );
+    }
+    assert!(
+        confirmed_limits > 0,
+        "fixture must prove at least one power-limited request commits net cooling"
+    );
+}
+
+#[test]
+fn dynamic_humid_duct_latent_gain_holds_off_when_net_total_not_cooling() {
+    // High supply leakage in a very humid unconditioned duct zone makes the
+    // latent gain match or exceed the sensible cooling removed.
+    const REQUEST_W: f64 = -15_000.0;
+    let cfg = dynamic_ac_config_with(|typed| {
+        typed.capacity_w = 18_000.0;
+        typed.shr = Some(0.98);
+        typed.duct.duct_supply_leakage_frac = Some(0.4);
+        typed.duct.duct_return_leakage_frac = Some(0.0);
+    });
+    let mut env = dynamic_env();
+    env.zones[0].temperature_c = 29.5;
+    env.zones[0].humidity_ratio = 0.009;
+    env.zones[1].temperature_c = 38.0;
+    env.zones[1].humidity_ratio = 0.030;
+    env.weather.outdoor_temp_c = 35.0;
+    env.weather.outdoor_humidity_ratio = 0.030;
     let mut eq = AirConditioner::new(cfg.clone());
     eq.init(&cfg, &env).unwrap();
     eq.set_duct_step_context(balanced_context());
     eq.apply_control(&ControlSignal::IdealCapacity {
-        capacity_w: -500.0,
+        capacity_w: REQUEST_W,
         degraded: false,
     })
     .unwrap();
     assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
-    assert!(!eq.core.coil_delivers_cooling(&env));
-    assert!(!eq.ideal_capacity_has_delivery(&env, 24.0, -500.0));
+    assert!(!eq.ideal_capacity_has_delivery(&env, 24.0, REQUEST_W));
     let empty = PortSlots::from_declarations(eq.ports());
     let mut ports = empty.clone();
     eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+    assert_eq!(
+        eq.core_output().state.operating_mode,
+        Some(OperatingMode::Off)
+    );
     assert_eq!(
         zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling),
         0.0
@@ -1285,6 +1471,8 @@ fn dynamic_humid_infiltration_holds_off_latent_heat_gain() {
         zone_latent(&ports, ZoneId(1), ThermalCategory::HvacCooling),
         0.0
     );
+    assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+    assert_eq!(eq.core_output().flows.sensible_cooling_w, Some(0.0));
     assert_eq!(eq.core_output().flows.latent_cooling_w, Some(0.0));
     hares_types::validate_port_core_thermal_consistency(
         eq.descriptor(),
@@ -1389,7 +1577,7 @@ fn dynamic_single_speed_inverse_property_closes_attainable_requests() {
             .unwrap();
         let request = zone_sensible(&sampled_ports, ZoneId(1), ThermalCategory::HvacCooling);
         let latent = zone_latent(&sampled_ports, ZoneId(1), ThermalCategory::HvacCooling);
-        prop_assume!(request < -1.0 && latent <= 0.0);
+        prop_assume!(request < -1.0 && request + latent < 0.0);
 
         let mut solved = AirConditioner::new(cfg.clone());
         solved.init(&cfg, &env).unwrap();
@@ -1598,7 +1786,7 @@ fn dynamic_multi_stage_bracket_inverse_property_closes_attainable_requests() {
         prop_assume!(forward.is_ok());
         let forward = forward.unwrap();
         let request = forward.served_sensible_w;
-        prop_assume!(request < -1.0 && forward.served_latent_w <= 0.0);
+        prop_assume!(request < -1.0 && request + forward.served_latent_w < 0.0);
 
         let (solved, _, ports) = run_dynamic_request(&cfg, &env, request);
         let served = zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling);
@@ -2000,5 +2188,118 @@ fn dynamic_cooling_respects_per_stage_plf_bounds() {
     assert!(
         (served - REQUEST_W).abs() < 1e-3,
         "per-stage PLF bounds excluding unity must still close the {REQUEST_W} W request, got {served} W"
+    );
+}
+
+#[test]
+fn dynamic_cooling_delivers_net_sensible_cooling_despite_humid_duct_moisture_gain() {
+    // High-SHR coil with leaky ducts in a humid unconditioned attic: return
+    // leakage and unbalanced supply-leakage infiltration add a small latent
+    // moisture gain (forward.served_latent_w > 0) while net sensible and total
+    // enthalpy delivery remain strongly cooling (< 0). The unit must still
+    // cool the zone rather than holding off and letting indoor temperature
+    // run away.
+    const REQUEST_W: f64 = -4_500.0;
+    let mut cfg = dynamic_ac_config_with(|typed| {
+        typed.capacity_w = 18_000.0;
+        typed.shr = Some(0.98);
+        typed.duct.duct_supply_leakage_frac = Some(0.133);
+        typed.duct.duct_return_leakage_frac = Some(0.067);
+    });
+    cfg.zone_capacitance_j_per_k = 7_200_000.0;
+    let mut env = dynamic_env();
+    env.zones[0].temperature_c = 29.5;
+    env.zones[0].humidity_ratio = 0.009;
+    env.zones[1].temperature_c = 38.0;
+    env.zones[1].humidity_ratio = 0.016;
+    env.weather.outdoor_temp_c = 35.0;
+    env.weather.outdoor_humidity_ratio = 0.016;
+
+    let mut eq = AirConditioner::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.set_duct_step_context(balanced_context());
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: REQUEST_W,
+        degraded: false,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+    assert!(
+        eq.core.coil_delivers_cooling(&env),
+        "coil with strong net sensible and total cooling must report deliverable even when duct moisture gain exceeds coil dehumidification"
+    );
+    assert!(
+        eq.ideal_capacity_has_delivery(&env, 28.0, REQUEST_W),
+        "ideal delivery predicate must accept a net-cooling dynamic step with positive duct moisture gain"
+    );
+
+    let empty = PortSlots::from_declarations(eq.ports());
+    let mut ports = empty.clone();
+    eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+    let served_sensible = zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling);
+    let zone1_thermal = ports
+        .thermal
+        .iter()
+        .find(|item| item.zone == ZoneId(1))
+        .expect("served zone thermal port must exist");
+    let zone1_moisture_kg_s = ports
+        .humidity
+        .iter()
+        .find(|item| item.zone == ZoneId(1))
+        .map(|item| item.moisture_mass_flow_kg_s)
+        .unwrap_or(0.0);
+
+    assert_eq!(
+        eq.core_output().state.operating_mode,
+        Some(OperatingMode::Cooling),
+        "unit must stay in Cooling mode when delivering net sensible and total cooling"
+    );
+    assert!(
+        (served_sensible - REQUEST_W).abs() < 1.0,
+        "unit must close the {REQUEST_W} W sensible cooling request, got {served_sensible} W"
+    );
+    assert!(
+        zone1_thermal.latent_gain_w > 0.0 && zone1_moisture_kg_s > 0.0,
+        "fixture precondition: humid duct leakage must produce net positive latent/moisture gain into zone 1, got latent={} W, moisture={} kg/s",
+        zone1_thermal.latent_gain_w,
+        zone1_moisture_kg_s
+    );
+    assert!(
+        zone1_thermal.sensible_gain_w + zone1_thermal.latent_gain_w < 0.0,
+        "net total enthalpy transfer into zone 1 must remain cooling"
+    );
+    hares_types::validate_core_contract(eq.descriptor(), eq.core_output(), &mut Vec::new()).expect(
+        "cooling step with net positive duct moisture gain must satisfy CoreOutput contract",
+    );
+    hares_types::validate_port_core_thermal_consistency(
+        eq.descriptor(),
+        eq.core_output(),
+        &empty,
+        &ports,
+        None,
+    )
+    .expect("port and core thermal flows must stay consistent");
+    assert_eq!(eq.core_output().flows.latent_cooling_w, Some(0.0));
+    assert_eq!(eq.telemetry().get(tk::LATENT_COOLING_W), Some(0.0));
+    let net_cooling_w = -(zone1_thermal.sensible_gain_w + zone1_thermal.latent_gain_w);
+    let ebm_baseline_w = eq.telemetry().get(tk::EBM_BASELINE_POWER_KW).unwrap();
+    assert!(
+        (ebm_baseline_w - net_cooling_w * 0.33).abs() < 1e-6,
+        "EBM baseline must use net sensible-plus-latent cooling {net_cooling_w} W, not the clamped latent-cooling channel; got {ebm_baseline_w} W"
+    );
+
+    let checkpoint = eq.save_state().unwrap();
+    let mut restored = AirConditioner::new(cfg.clone());
+    restored.init(&cfg, &env).unwrap();
+    restored.load_state(&checkpoint).unwrap();
+    assert_eq!(restored.core_output().flows.latent_cooling_w, Some(0.0));
+    hares_types::validate_core_contract(
+        restored.descriptor(),
+        restored.core_output(),
+        &mut Vec::new(),
+    )
+    .expect(
+        "restored output from a positive-latent net-cooling step must satisfy CoreOutput contract",
     );
 }

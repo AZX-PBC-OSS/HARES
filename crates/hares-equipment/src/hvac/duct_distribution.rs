@@ -1183,6 +1183,17 @@ pub(crate) fn dynamic_heating_delivery_holds_off(
     served_sensible_w <= 0.0 || served_sensible_w + served_latent_w <= 0.0
 }
 
+/// Whether a dynamic-cooling forward result has no net cooling delivery: the
+/// airstream serves no sensible cooling, or latent moisture gain adds at least
+/// as much energy as the sensible cooling removes. A cooling unit must hold
+/// such a step off rather than publish a non-cooling output.
+pub(crate) fn dynamic_cooling_delivery_holds_off(
+    served_sensible_w: f64,
+    served_latent_w: f64,
+) -> bool {
+    served_sensible_w >= 0.0 || served_sensible_w + served_latent_w >= 0.0
+}
+
 /// Evaluate the dynamic stage for a step's final committed airstream output
 /// (after voltage, availability, and curtailment response). Average heat is
 /// already availability-scaled; on-cycle heat is recovered by removing that
@@ -2617,5 +2628,21 @@ mod tests {
         assert!(dynamic_heating_delivery_holds_off(500.0, -500.0));
         assert!(!dynamic_heating_delivery_holds_off(500.0, 100.0));
         assert!(!dynamic_heating_delivery_holds_off(500.0, -100.0));
+    }
+
+    /// A dynamic-cooling forward result with no net cooling must hold off:
+    /// no sensible cooling or latent gain at least matching sensible cooling
+    /// removed. A net-cooling result, including positive duct moisture gain,
+    /// proceeds.
+    #[test]
+    fn dynamic_cooling_delivery_holds_off_net_non_cooling_forward_results() {
+        use super::dynamic_cooling_delivery_holds_off;
+
+        assert!(dynamic_cooling_delivery_holds_off(0.0, 0.0));
+        assert!(dynamic_cooling_delivery_holds_off(1.0, -5.0));
+        assert!(dynamic_cooling_delivery_holds_off(-1.0, 5.0));
+        assert!(dynamic_cooling_delivery_holds_off(-500.0, 500.0));
+        assert!(!dynamic_cooling_delivery_holds_off(-500.0, -100.0));
+        assert!(!dynamic_cooling_delivery_holds_off(-500.0, 100.0));
     }
 }
