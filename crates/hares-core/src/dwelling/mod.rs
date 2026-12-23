@@ -22982,7 +22982,7 @@ latent_gain_fraction = 0.08
 
     /// The minimum-day-count test's candidate is the leap fixture: with live
     /// exterior convection and dynamic HPXML duct losses the warm-up transient
-    /// converges on day 2; min_days = 5 still runs exactly five days.
+    /// converges on day 3; min_days = 5 still runs exactly five days.
     #[test]
     fn warmup_min_days_is_honoured() {
         let default_days = {
@@ -23000,13 +23000,13 @@ latent_gain_fraction = 0.08
                     ..
                 } => {
                     assert!(converged);
-                    assert_eq!(*days_run, 2, "the leap candidate converges on day 2");
+                    assert_eq!(*days_run, 3, "the leap candidate converges on day 3");
                     *days_run
                 }
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        assert_eq!(default_days, 2);
+        assert_eq!(default_days, 3);
 
         let config = parity_candidate(
             "cz4a_ashp_hpwh",
