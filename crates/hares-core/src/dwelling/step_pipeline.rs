@@ -1350,12 +1350,6 @@ impl StepPipeline {
         Ok(())
     }
 
-    fn has_non_hvac_equipment(d: &Dwelling) -> bool {
-        d.equipment
-            .iter()
-            .any(|equipment| !equipment.descriptor().end_use.is_hvac())
-    }
-
     /// Refresh the thermal solver's prepared non-HVAC port background to the
     /// exact current ports after non-HVAC equipment has stepped, clear the
     /// previous step's late-arrival delta, and re-solve and re-dispatch ideal
@@ -1367,6 +1361,8 @@ impl StepPipeline {
     /// its ordinary-loads pass (or at the end of that pass when no thermal
     /// entry ran). Sequential HVAC groups then solve live against the
     /// refreshed background.
+    // Keep the refresh bookkeeping out of the inlined step body.
+    #[inline(never)]
     fn refresh_pre_thermal_ports_and_ideal_capacities(&mut self, d: &mut Dwelling) -> Result<()> {
         let changed = d
             .thermal_solver
@@ -1407,15 +1403,10 @@ impl StepPipeline {
         d.solver_feedback_actor
             .decide_ideal_capacities_only(&mut d.actor_dispatch_buf);
         if !d.actor_dispatch_buf.is_empty() {
-            for req in d.actor_dispatch_buf.drain(..) {
-                d.control_dispatcher.queue(req);
-            }
-            d.dispatch_ideal_reconciliation_pass()?;
-            if Self::has_non_hvac_equipment(d) {
-                for &idx in &d.roster.equipment_execution_order {
-                    if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
-                        d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
-                    }
+            d.dispatch_ideal_reconciliation_batch()?;
+            for &idx in &d.roster.equipment_execution_order {
+                if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                    d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
                 }
             }
         }

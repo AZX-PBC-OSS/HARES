@@ -2304,6 +2304,7 @@ impl ThermalSolver {
             &mut self.non_hvac_port_input_w,
             &mut self.non_hvac_port_input_buf,
         );
+        self.record_prepared_non_hvac_ports(ports);
         self.input_phase = ThermalInputPhase::Prepared;
 
         self.last_u.copy_from(&u);

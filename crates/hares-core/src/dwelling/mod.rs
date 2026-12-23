@@ -6630,6 +6630,20 @@ impl Dwelling {
         self.finish_dispatch_pass(gate, dispatched)
     }
 
+    /// Applies the solver-derived ideal-capacity batch already staged in
+    /// `actor_dispatch_buf` directly, without a round trip through the tier
+    /// queues.
+    fn dispatch_ideal_reconciliation_batch(&mut self) -> Result<()> {
+        let mut gate = self.rejection_gate();
+        let dispatched = self.control_dispatcher.dispatch_ideal_reconciliation_batch(
+            &mut self.actor_dispatch_buf,
+            &mut self.equipment,
+            &mut self.warnings,
+            &mut gate,
+        );
+        self.finish_dispatch_pass(gate, dispatched)
+    }
+
     /// One observed dispatch pass under the run's health policy: the
     /// dispatched signals append to `signals` (the step's merge target,
     /// cleared once per step by its holder) and the pass's own same-tier

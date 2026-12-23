@@ -797,6 +797,12 @@ pub struct ThermalSolver {
     /// delta, keeping an immediate solve's netting aligned with its background.
     /// Serialized in the thermal snapshot for bitwise restore.
     non_hvac_port_input_w: DVector<f64>,
+    /// Exact derived non-HVAC port sources `(zone, sensible bits, radiant bits,
+    /// shortwave bits)` at the most recent prepare build or refresh, so a
+    /// refreshed step whose raw ports are unchanged can reuse the prepared
+    /// vector without re-running the port distribution. Transient, not
+    /// serialized: restore clears it and recomputes on the first refresh.
+    prepared_non_hvac_port_sources: Vec<(ZoneId, u64, u64, u64)>,
     /// Late-arrival non-HVAC port input vector for the current step [per
     /// column, W]: the last integrate's port-only vector minus that step's
     /// prepare port-only vector. Equipment gains deposited after prepare (plug
@@ -2636,6 +2642,7 @@ impl ThermalSolver {
             non_port_zone_input_w: Vec::with_capacity(n_zones_for_latent),
             non_hvac_port_input_buf: DVector::zeros(n_inputs),
             non_hvac_port_input_w: DVector::zeros(n_inputs),
+            prepared_non_hvac_port_sources: Vec::with_capacity(n_inputs),
             late_non_hvac_port_input_delta: DVector::zeros(n_inputs),
             input_phase: ThermalInputPhase::Unprepared,
             ideal_background_buf: DVector::zeros(n_inputs),

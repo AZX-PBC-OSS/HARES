@@ -874,6 +874,7 @@ impl ThermalSolver {
         self.non_port_zone_input_buf.clear();
         self.non_hvac_port_input_w
             .copy_from_slice(&snap.non_hvac_port_input_w);
+        self.prepared_non_hvac_port_sources.clear();
         self.non_hvac_port_input_buf.fill(0.0);
         self.late_non_hvac_port_input_delta
             .copy_from_slice(&snap.late_non_hvac_port_input_delta);

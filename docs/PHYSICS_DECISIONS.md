@@ -6193,9 +6193,10 @@ zone below the thermostat cut-out and drop ideal cooling for a full step.
 `ThermalSolver::refresh_prepared_port_inputs` recomputes the current non-HVAC
 port-only vector through the same injection traversal as the prepare build,
 stages the per-column delta into the prepared background (or the
-floor-buoyancy pre-transfer vector before re-running the projection), clears
-the late-arrival delta, and keeps the shared prefix and Woodbury factorization
-usable. The legacy pipeline calls it at the start of the thermal leg; the
+floor-buoyancy pre-transfer vector, leaving the projected `last_u` to the
+upcoming integrate), clears the late-arrival delta, and leaves the shared
+prefix to refill on the next ideal solve while the cached `N·x`, the airflow
+and environment captures, and the Woodbury factorization stay intact. The legacy pipeline calls it at the start of the thermal leg; the
 coordinated pipeline calls it once before the first thermal entry in
 `coordinated_ordinary_loads` and re-dispatches the re-solved ideal capacities
 through the existing reconciliation path. Sequential HVAC groups then solve
