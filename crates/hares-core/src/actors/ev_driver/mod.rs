@@ -58,7 +58,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
-use hares_equipment::PackPreconditioning;
+use hares_equipment::{Equipment, PackPreconditioning};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     ChargingStrategy, ControlCapabilities, ControlSignal, EnvironmentState, EquipmentId,
@@ -573,6 +573,36 @@ impl EvDriverActor {
         Ok(())
     }
 
+    /// Seeds a fresh driver from the equipment and environment when it is
+    /// added mid-run.
+    ///
+    /// The driver adopts the equipment's live SOC and home connection state
+    /// and anchors its civil day to the current day with no event yet rolled,
+    /// so it schedules only future-day commutes instead of inventing a
+    /// same-day trip that may already be in the past.
+    pub(crate) fn initialize_from_equipment(
+        &mut self,
+        equipment: &dyn Equipment,
+        env: &EnvironmentState,
+    ) {
+        let observed_soc = equipment
+            .core_output()
+            .state
+            .soc
+            .map(|soc| soc.get())
+            .or_else(|| equipment.telemetry().get(tk::SOC));
+        let observed_connection = equipment.telemetry().get(tk::CONNECTION_STATE);
+        self.current_day_ordinal = civil_day_ordinal(env);
+        self.todays_event = None;
+        self.phase = DriverPhase::HomePluggedIn;
+        self.reconcile_home_connection_phase(observed_connection, env);
+        if let Some(soc) = observed_soc
+            && soc.is_finite()
+        {
+            self.estimated_soc = soc.clamp(0.0, 1.0);
+        }
+    }
+
     /// Creates a new EV driver actor.
     ///
     /// `rng` is required for deterministic behavior. All stochastic draws
@@ -876,8 +906,7 @@ impl EvDriverActor {
         // repeats (or steps back to) the same civil date does not roll a
         // second daily event. The `==` guard would re-roll when the civil
         // date returns to the day already rolled.
-        let now = env.civil_time();
-        let ordinal = now.ordinal0() as i32 + now.year() * 366;
+        let ordinal = civil_day_ordinal(env);
         if ordinal <= self.current_day_ordinal {
             return Ok(());
         }
@@ -1122,16 +1151,21 @@ impl EvDriverActor {
     /// telemetry snapshot arrives, and a caller changing the connection between
     /// steps. Transit phases carry their own trip plan and are left untouched.
     fn reconcile_observed_home_connection(&mut self, env: &EnvironmentState) {
+        let observed = env
+            .equipment_telemetry
+            .get(self.target_name())
+            .and_then(|t| t.get(tk::CONNECTION_STATE));
+        self.reconcile_home_connection_phase(observed, env);
+    }
+
+    /// Applies an observed connection-state code to the home phase.
+    fn reconcile_home_connection_phase(&mut self, observed: Option<f64>, env: &EnvironmentState) {
         if !matches!(
             self.phase,
             DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged
         ) {
             return;
         }
-        let observed = env
-            .equipment_telemetry
-            .get(self.target_name())
-            .and_then(|t| t.get(tk::CONNECTION_STATE));
         let observed_phase = match observed {
             Some(0.0) => DriverPhase::HomePluggedIn,
             Some(2.0) => DriverPhase::HomeUnplugged,
@@ -1692,6 +1726,22 @@ impl Actor for EvDriverActor {
         std::slice::from_ref(&self.vehicle)
     }
 
+    fn initialize_mid_run(&mut self, equipment: &[&dyn Equipment], env: &EnvironmentState) {
+        // Registration also accepts caller-restored actors. Only a newly
+        // constructed, never-rolled driver gets the fresh mid-run seed; an
+        // actor with an established civil day keeps its decision state.
+        if self.current_day_ordinal >= 0 {
+            return;
+        }
+        let target_name = self.target_name();
+        if let Some(equipment) = equipment
+            .iter()
+            .find(|equipment| equipment.descriptor().name == target_name)
+        {
+            self.initialize_from_equipment(*equipment, env);
+        }
+    }
+
     fn resolve_equipment_id(&mut self, equipment_id_by_name: &HashMap<String, EquipmentId>) {
         self.equipment_id = match equipment_id_by_name.get(self.target_name()) {
             Some(id) => Some(*id),
@@ -2203,6 +2253,14 @@ impl Actor for EvDriverActor {
     fn rng_pair(&self) -> Option<([u8; 32], u64)> {
         Some((self.rng.get_seed(), self.rng.get_stream()))
     }
+}
+
+/// The civil-day ordinal a driver uses to decide whether a new daily event
+/// is due. Uses a monotonic `<=` guard in the roll so a repeated DST date
+/// does not roll twice.
+fn civil_day_ordinal(env: &EnvironmentState) -> i32 {
+    let now = env.civil_time();
+    now.ordinal0() as i32 + now.year() * 366
 }
 
 fn phase_as_f64(phase: DriverPhase) -> f64 {
@@ -9164,6 +9222,7 @@ mod tests {
                 rng: &rng,
                 next_stream: 0,
                 rebuilt: &[],
+                mid_run_environment: None,
             },
         )
         .expect("build the driver");
@@ -10060,6 +10119,137 @@ mod tests {
                 .and_then(|t| t.get("range_anxiety_active")),
             Some(0.0),
             "a driver above the anxiety band must not read as short"
+        );
+    }
+
+    /// A real EV initialised against a mid-day environment, for the
+    /// mid-run driver initializer tests.
+    fn initialized_ev(initial_soc: f64, connection_state: &str) -> hares_equipment::ev::Ev {
+        use hares_equipment::EquipmentConfig;
+        use hares_equipment::ev::EvConfig;
+        let cfg: EvConfig = serde_json::from_value(serde_json::json!({
+            "capacity_j": 60.0 * 3.6e6,
+            "charging_level": "L2",
+            "max_charging_power_w": 7200.0,
+            "initial_soc": initial_soc,
+            "initial_connection_state": connection_state,
+            "battery_temp_c": 20.0,
+        }))
+        .expect("EvConfig");
+        let config = EquipmentConfig::from_typed("EV1".to_string(), "EV".to_string(), cfg)
+            .expect("typed EV config");
+        let env = env_at_minute(15 * 60);
+        let mut ev = hares_equipment::ev::Ev::new(config.clone());
+        ev.init(&config, &env).expect("EV initializes");
+        ev
+    }
+
+    #[test]
+    fn initialize_from_equipment_seeds_soc_and_schedules_only_future_day_events() {
+        let env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.37, "HomePluggedIn");
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+
+        actor.initialize_from_equipment(&equipment, &env);
+        assert_eq!(
+            actor.estimated_soc.to_bits(),
+            0.37_f64.to_bits(),
+            "the fresh mid-run driver must adopt the joining EV's actual SOC"
+        );
+        assert_eq!(actor.current_day_ordinal, civil_day_ordinal(&env));
+        assert!(
+            actor.todays_event.is_none(),
+            "the addition day starts with no event so a past commute is never replayed"
+        );
+        assert!(matches!(actor.phase, DriverPhase::HomePluggedIn));
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        assert!(
+            actor.todays_event.is_none(),
+            "a 15:00 addition must not roll the 08:00 commute already past"
+        );
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. } | ControlSignal::EvAwayCharge { .. }
+            )),
+            "no phantom same-day commute or away plan may be dispatched, got {out:?}"
+        );
+
+        let next_day = env_at_day_minute_temp(2, 8 * 60, 10.0);
+        out.clear();
+        actor.decide(&next_day, &mut out);
+        assert!(
+            matches!(actor.phase, DriverPhase::Driving { .. }),
+            "the next day's departure is still scheduled; got phase {:?}",
+            actor.phase
+        );
+        out.clear();
+        actor.decide(&env_at_day_minute_temp(2, 8 * 60 + 1, 10.0), &mut out);
+        assert!(
+            out.iter()
+                .any(|request| matches!(request.signal, ControlSignal::EvDrive { .. })),
+            "the scheduled trip drives on the next step, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn initialize_mid_run_preserves_an_already_initialized_driver() {
+        let env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.37, "HomePluggedIn");
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        let equipment_ref: [&dyn Equipment; 1] = [&equipment];
+        actor.initialize_mid_run(&equipment_ref, &env);
+        let initialized_day = actor.current_day_ordinal;
+
+        let later = env_at_day_minute_temp(2, 9 * 60, 10.0);
+        actor.initialize_mid_run(&equipment_ref, &later);
+
+        assert_eq!(actor.current_day_ordinal, initialized_day);
+        assert_eq!(actor.estimated_soc.to_bits(), 0.37_f64.to_bits());
+    }
+
+    #[test]
+    fn initialize_from_equipment_keeps_a_disconnected_new_ev_home_unplugged() {
+        let env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.41, "Disconnected");
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.1 },
+            42,
+        );
+
+        actor.initialize_from_equipment(&equipment, &env);
+        assert_eq!(actor.estimated_soc.to_bits(), 0.41_f64.to_bits());
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "an observed disconnected EV starts home-unplugged, never in an invented Away plan"
+        );
+        assert!(actor.todays_event.is_none());
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. }
+                    | ControlSignal::EvAwayCharge { .. }
+                    | ControlSignal::EvPlugIn { .. }
+            )),
+            "the disconnected vehicle neither drives nor fabricates a plug-in at 15:00, got {out:?}"
+        );
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "the observed disconnected state holds until the next scheduled plug-in"
         );
     }
 

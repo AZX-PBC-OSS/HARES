@@ -2324,19 +2324,24 @@ impl PyDwelling {
     ///
     /// By default (`transfer_state=False`) the replacement starts fresh from
     /// its configured initial state. With `transfer_state=True`, supported
-    /// equipment transfers its validated first-law state (for storage water
-    /// heaters, the volume-weighted mean tank temperature and draw-schedule
-    /// position) before the roster commits; an unsupported donor or
-    /// replacement, a cross-domain pair, or an invalid state raises and leaves
-    /// the dwelling unchanged.
+    /// equipment transfers its validated first-law state before the roster
+    /// commits: a storage water heater carries its volume-weighted mean tank
+    /// temperature and draw-schedule position, a battery carries its stored
+    /// energy and pack state (conserving joules across a capacity change), and
+    /// an EV carries its pack and DER state while adopting the replacement
+    /// charger hardware. An unsupported donor or replacement, a cross-domain
+    /// pair, a chemistry change, infeasible SOC bounds, removing a latched
+    /// DER 1547 trip, or any other invalid state raises and leaves the
+    /// dwelling unchanged.
     ///
     /// Actors bound to the replaced name stay and drive the replacement
     /// when it keeps that name and accepts their signals; they are removed
     /// when the replacement takes another name or cannot accept their
-    /// signals. A built-in EV driver or battery manager also stays only
-    /// when the replacement is configured for it identically (an EV's
-    /// capacity and charging, a battery's mode and power limits);
-    /// otherwise a fresh one is built for the replacement. The
+    /// signals. A built-in EV driver or battery manager stays when the
+    /// replacement is configured for it identically (an EV's capacity and
+    /// charging, a battery's mode and power limits); otherwise it is rebuilt
+    /// for the replacement, taking over the evicted actor's state under
+    /// `transfer_state=True` and starting fresh under `False`. The
     /// replacement's own driver or battery manager is attached unless an
     /// actor already holds its name. A rejected replacement leaves the
     /// dwelling unchanged.

@@ -18,7 +18,7 @@ pub(crate) struct EvRollbackExtra {
     pub(crate) der1547_vw_limit_pu: f64,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(super) struct EvCheckpoint {
     pub(super) soc: f64,
     pub(super) connection_state: EvConnectionState,

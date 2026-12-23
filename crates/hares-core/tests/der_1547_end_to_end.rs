@@ -16,7 +16,7 @@ use std::time::Duration;
 use hares_core::{ActionPlan, Dwelling, DwellingConfig, DwellingSettings, PreparedActionRow};
 use hares_equipment::der1547::{Der1547Settings, GridCode};
 use hares_equipment::ev::Ev;
-use hares_equipment::{DerUpdate, Equipment, EquipmentConfig, EvConfig};
+use hares_equipment::{DerUpdate, Equipment, EquipmentConfig, EvConfig, StateTransferPolicy};
 use hares_input::{DefaultsSource, GridServiceConfig, InputSource, WeatherInput};
 use hares_types::{
     ControlSignal, EvDriverMode, InverterPriority, PortSlots, ReplayBlocker, telemetry_keys as tk,
@@ -1522,4 +1522,88 @@ fn dwelling_update_der_rejections_are_atomic_and_record_no_change() {
         "the rejected trip-disable records no equipment change: {:?}",
         result.provenance.replay_blockers
     );
+}
+
+/// A latched DER 1547 trip survives an EV replacement under `Preserve` only
+/// when the replacement keeps the grid-code layer configured: dropping the
+/// layer fails closed atomically instead of re-energizing the inverter
+/// without the standard's return-to-service procedure.
+#[test]
+fn ev_preserve_rejects_removing_a_latched_der_1547_trip_atomically() {
+    let mut dwelling = multi_der_dwelling();
+    let (_, _, ev_name) = der_equipment_names(&dwelling);
+    dwelling.step().expect("the nominal step runs");
+    dwelling
+        .apply_control_validated(
+            &ev_name,
+            ControlSignal::PowerSetpoint {
+                active_power_w: -3000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            },
+            None,
+        )
+        .expect("the EV accepts a discharge setpoint");
+    dwelling
+        .set_grid_voltage(0.6)
+        .expect("the sag override is in contract");
+    dwelling.step().expect("the sag step runs");
+    assert_eq!(
+        named_telemetry(&dwelling, &ev_name).get(tk::DER1547_TRIPPED),
+        Some(1.0),
+        "the sag trips the EV's configured inverter"
+    );
+
+    let capacity_j = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == ev_name)
+        .and_then(|eq| {
+            eq.resolved_parameters()
+                .into_iter()
+                .find(|parameter| parameter.name == "battery_capacity_j")
+        })
+        .expect("the EV reports its rated capacity")
+        .value;
+    let checkpoint = dwelling.save_checkpoint().expect("checkpoint before");
+    let resolved = dwelling.resolved_model().clone();
+    let config: EvConfig = serde_json::from_value(json!({
+        "capacity_j": capacity_j,
+        "charging_level": "L2",
+        "max_charging_power_w": 11500.0,
+        "initial_soc": 0.5,
+        "initial_connection_state": "HomePluggedIn",
+        "driver_mode": "Manual",
+        "v2g_enabled": true,
+        "v2g_max_discharge_w": 5000.0,
+        "der_1547": null,
+    }))
+    .expect("the replacement EvConfig");
+    let config = EquipmentConfig::from_typed(ev_name.clone(), "EV".to_string(), config)
+        .expect("typed replacement EV config");
+    let mut replacement = Ev::new(config.clone());
+    replacement
+        .init(&config, dwelling.latest_env())
+        .expect("replacement EV initializes");
+
+    let err = match dwelling.replace_equipment_with_options(
+        &ev_name,
+        Box::new(replacement),
+        StateTransferPolicy::Preserve,
+    ) {
+        Ok(_) => panic!("removing the layer holding a latched trip must fail closed"),
+        Err(err) => err,
+    };
+    let text = err.to_string();
+    assert!(
+        text.contains("der_1547") && text.contains("tripped"),
+        "rejection names the latched DER 1547 layer: {text}"
+    );
+    assert_eq!(
+        dwelling.save_checkpoint().expect("checkpoint after"),
+        checkpoint,
+        "the rejected replacement leaves the dwelling bitwise unchanged"
+    );
+    assert_eq!(dwelling.resolved_model(), &resolved);
 }

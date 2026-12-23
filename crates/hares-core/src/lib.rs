@@ -67,7 +67,8 @@ pub use environment::{
     FORCING_NANOS, resample_weather,
 };
 pub use hares_equipment::{
-    EquipmentContinuityState, StateTransferPolicy, WaterHeaterContinuityState,
+    BatteryContinuityState, EquipmentContinuityState, EvContinuityState, StateTransferPolicy,
+    WaterHeaterContinuityState,
 };
 pub use hares_input::HvacStageTable;
 pub use hares_input::SimulationConfig;

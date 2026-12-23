@@ -114,7 +114,10 @@ pub use config::{
     equipment_id_from_config, normalize_enum_text, parse_zone_id_key, resolve_zip,
     typed_payload_reads, validate_typed_payload, validate_typed_payload_detailed,
 };
-pub use continuity::{EquipmentContinuityState, StateTransferPolicy, WaterHeaterContinuityState};
+pub use continuity::{
+    BatteryContinuityState, EquipmentContinuityState, EvContinuityState, StateTransferPolicy,
+    WaterHeaterContinuityState,
+};
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547ControllerSnapshot, Der1547Overrides,
     Der1547Settings, Der1547SettingsSnapshot, Der1547State, Der1547Tables, Der1547Technology,

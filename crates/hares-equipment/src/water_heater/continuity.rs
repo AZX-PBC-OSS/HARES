@@ -57,7 +57,12 @@ pub(super) fn apply_storage_continuity(
     schedule_sources: StorageScheduleSources<'_>,
     warnings: &mut Vec<Warning>,
 ) -> crate::Result<f64> {
-    let EquipmentContinuityState::WaterHeater(state) = state;
+    let EquipmentContinuityState::WaterHeater(state) = state else {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: does not support {} state continuity",
+            state.domain_name()
+        )));
+    };
     let StorageScheduleSources {
         draw: draw_source,
         mains: mains_source,

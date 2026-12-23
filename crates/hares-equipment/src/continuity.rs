@@ -10,6 +10,9 @@
 
 use hares_types::{EquipmentDescriptor, HaresError, ScheduleSourceState};
 
+pub use crate::battery::BatteryContinuityState;
+pub use crate::ev::EvContinuityState;
+
 /// How a live equipment replacement initializes the incoming unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum StateTransferPolicy {
@@ -34,6 +37,10 @@ pub enum StateTransferPolicy {
 pub enum EquipmentContinuityState {
     /// Thermal and draw-schedule continuity for a storage water heater.
     WaterHeater(WaterHeaterContinuityState),
+    /// Electrochemical and DER continuity for a stationary battery.
+    Battery(BatteryContinuityState),
+    /// Electrochemical and DER continuity for an electric vehicle.
+    Ev(EvContinuityState),
 }
 
 impl EquipmentContinuityState {
@@ -42,6 +49,8 @@ impl EquipmentContinuityState {
     pub fn domain_name(&self) -> &'static str {
         match self {
             Self::WaterHeater(_) => "water heater",
+            Self::Battery(_) => "battery",
+            Self::Ev(_) => "EV",
         }
     }
 }

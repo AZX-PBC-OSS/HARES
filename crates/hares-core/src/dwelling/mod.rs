@@ -8266,6 +8266,11 @@ pub(crate) struct ActorSeedState<'a> {
     /// no new stream), so a rebuild never replays draws or restarts a
     /// timer; see the actors' `take_over`.
     pub(crate) rebuilt: &'a [&'a dyn Actor],
+    /// The live environment when a roster change happens after the first
+    /// step. A fresh EV driver built mid-run seeds itself from the live
+    /// equipment and the current civil day instead of inventing a same-day
+    /// commute from an unrolled driver. `None` before the first step.
+    pub(crate) mid_run_environment: Option<&'a EnvironmentState>,
 }
 
 /// Build actor instances from equipment seeds.
@@ -8462,6 +8467,11 @@ pub(crate) fn build_actors_from_seeds(
                 }
                 if let Some(predecessor) = predecessor {
                     actor.take_over(*predecessor)?;
+                } else if let Some(env) = seed_state.mid_run_environment
+                    && let Some(equipment) =
+                        equipment.iter().find(|eq| eq.descriptor().name == name)
+                {
+                    actor.initialize_from_equipment(equipment.as_ref(), env);
                 }
                 actor.resolve_equipment_id(equipment_id_by_name);
 
@@ -13354,6 +13364,7 @@ occupancy = 1.0
                 rng,
                 next_stream: 0,
                 rebuilt: &[],
+                mid_run_environment: None,
             },
         )
         .expect("build the built-in actors")
@@ -13464,6 +13475,7 @@ occupancy = 1.0
                 rng: &rng,
                 next_stream: 0,
                 rebuilt: &[],
+                mid_run_environment: None,
             },
         )
         .expect("build the built-in actors");
@@ -13540,6 +13552,7 @@ occupancy = 1.0
                 rng: &rng,
                 next_stream: 0,
                 rebuilt: &predecessors,
+                mid_run_environment: None,
             },
         )
         .expect("rebuild the built-in driver");
@@ -22268,6 +22281,196 @@ latent_gain_fraction = 0.08
 
         assert_eq!(driver_stream(&dwelling, "EV1"), stream);
         assert_eq!(actor_telemetry(&dwelling, "EvDriver:EV1"), telemetry);
+    }
+
+    /// A real EV whose only change from `driven_ev` is its AC EVSE rating,
+    /// so a replacement changes the actor seed's `max_charge_w`.
+    fn driven_ev_with_power(
+        name: &str,
+        env: &EnvironmentState,
+        max_charge_w: f64,
+    ) -> Box<dyn Equipment> {
+        let payload = serde_json::json!({
+            "capacity_j": 216000000.0,
+            "charging_level": "L2",
+            "max_charging_power_w": max_charge_w,
+        });
+        let config: hares_equipment::EvConfig =
+            serde_json::from_value(payload).expect("minimal EvConfig");
+        let config = EquipmentConfig::from_typed(name.to_string(), "EV".to_string(), config)
+            .expect("typed EV config");
+        let mut ev = EquipmentRegistry::new()
+            .create("EV", config.clone())
+            .expect("create EV");
+        ev.init(&config, env).expect("init EV");
+        ev
+    }
+
+    /// A battery managed by a built-in self-consumption BMS actor.
+    fn managed_battery(env: &EnvironmentState, max_charge_w: f64) -> Box<dyn Equipment> {
+        let bms_mode = serde_json::json!({
+            "SelfConsumption": {
+                "min_soc": 0.1,
+                "max_soc": 0.95,
+                "solar_only_charging": false,
+                "surplus_deadband_w": 0.0,
+            }
+        });
+        let config: hares_equipment::BatteryConfig = serde_json::from_value(serde_json::json!({
+            "capacity_j": 48600000.0,
+            "max_charge_w": max_charge_w,
+            "max_discharge_w": 5000.0,
+            "bms_mode": bms_mode.to_string(),
+            "initial_soc": 0.5,
+            "min_dwell_steps": 2,
+        }))
+        .expect("BatteryConfig");
+        let config = EquipmentConfig::from_typed("Bat".to_string(), "Battery".to_string(), config)
+            .expect("typed battery config");
+        let mut battery = EquipmentRegistry::new()
+            .create("Battery", config.clone())
+            .expect("create battery");
+        battery.init(&config, env).expect("init battery");
+        battery
+    }
+
+    /// A built-in BMS actor takes over its predecessor only under
+    /// `Preserve`; a `Fresh` rebuild starts with no stale decision state.
+    #[test]
+    fn state_transfer_replacing_a_battery_gates_bms_takeover_on_preserve() {
+        let mut fresh = bestest_dwelling();
+        let mut preserved = bestest_dwelling();
+        for dwelling in [&mut fresh, &mut preserved] {
+            let battery = managed_battery(&dwelling.latest_env, 5000.0);
+            dwelling.add_equipment(battery).expect("add battery");
+            net_power_w(dwelling, 20);
+        }
+        let bms = "BatteryManagementActor:Bat";
+        let before = actor_telemetry(&preserved, bms);
+        let fresh_before = actor_telemetry(&fresh, bms);
+        assert_eq!(fresh_before, before);
+
+        let replacement = managed_battery(&preserved.latest_env, 6000.0);
+        preserved
+            .replace_equipment_with_options(
+                "Bat",
+                replacement,
+                hares_equipment::StateTransferPolicy::Preserve,
+            )
+            .expect("preserve battery replacement");
+        assert_eq!(
+            actor_telemetry(&preserved, bms),
+            before,
+            "Preserve must take over the evicted BMS actor's telemetry and decision state"
+        );
+
+        let replacement = managed_battery(&fresh.latest_env, 6000.0);
+        fresh
+            .replace_equipment_with_options(
+                "Bat",
+                replacement,
+                hares_equipment::StateTransferPolicy::Fresh,
+            )
+            .expect("fresh battery replacement");
+        assert_ne!(
+            actor_telemetry(&fresh, bms),
+            before,
+            "Fresh must not carry the evicted BMS actor's state into the rebuilt actor"
+        );
+    }
+
+    /// An L1 to L2 EVSE upgrade changes the driver seed's charging power:
+    /// `Preserve` takes over the driver's RNG stream and state, while
+    /// `Fresh` allocates a new stream and starts a fresh driver.
+    #[test]
+    fn state_transfer_replacing_an_ev_l1_to_l2_gates_driver_takeover_on_preserve() {
+        let mut preserved = bestest_dwelling();
+        let mut fresh = bestest_dwelling();
+        for dwelling in [&mut preserved, &mut fresh] {
+            let ev = driven_ev_with_power("EV1", &dwelling.latest_env, 1800.0);
+            dwelling.add_equipment(ev).expect("add L1 EV");
+            net_power_w(dwelling, 20);
+        }
+        let stream = driver_stream(&preserved, "EV1");
+        let before = actor_telemetry(&preserved, "EvDriver:EV1");
+
+        preserved
+            .replace_equipment_with_options(
+                "EV1",
+                driven_ev_with_power("EV1", &preserved.latest_env, 7200.0),
+                hares_equipment::StateTransferPolicy::Preserve,
+            )
+            .expect("preserve L1 to L2 upgrade");
+        assert_eq!(
+            driver_stream(&preserved, "EV1"),
+            stream,
+            "Preserve takes over the evicted driver's RNG stream"
+        );
+        assert_eq!(
+            actor_telemetry(&preserved, "EvDriver:EV1"),
+            before,
+            "Preserve carries the evicted driver's state between steps"
+        );
+
+        fresh
+            .replace_equipment_with_options(
+                "EV1",
+                driven_ev_with_power("EV1", &fresh.latest_env, 7200.0),
+                hares_equipment::StateTransferPolicy::Fresh,
+            )
+            .expect("fresh L1 to L2 upgrade");
+        assert_ne!(
+            driver_stream(&fresh, "EV1"),
+            stream,
+            "Fresh must allocate a new driver stream instead of taking over the evicted actor"
+        );
+    }
+
+    /// A fresh driver attached to an EV added mid-run adopts the joining
+    /// equipment's actual SOC, not the constructor's 1.0 default: with a
+    /// LowSoc gate at 0.6 and configured SOC 0.4, the driver must believe
+    /// 0.4 and charge immediately.
+    #[test]
+    fn state_transfer_mid_run_added_ev_seeds_driver_soc_from_equipment() {
+        let mut dwelling = dwelling_at_900s();
+        net_power_w(&mut dwelling, 40);
+        let env = dwelling.latest_env.clone();
+        let strategy = serde_json::to_string(&ChargingStrategy::LowSoc {
+            threshold: 0.6,
+            target_soc: 0.9,
+        })
+        .expect("charging strategy serializes");
+        let config: hares_equipment::EvConfig = serde_json::from_value(serde_json::json!({
+            "capacity_j": 216000000.0,
+            "charging_level": "L2",
+            "max_charging_power_w": 7200.0,
+            "initial_soc": 0.4,
+            "battery_temp_c": 20.0,
+            "heater_power_w": 0.0,
+            "charging_strategy": strategy,
+        }))
+        .expect("EvConfig");
+        let config = EquipmentConfig::from_typed("MidRunEV".to_string(), "EV".to_string(), config)
+            .expect("typed EV config");
+        let mut ev = EquipmentRegistry::new()
+            .create("EV", config.clone())
+            .expect("create EV");
+        ev.init(&config, &env).expect("init EV");
+        dwelling.add_equipment(ev).expect("add the mid-run EV");
+
+        dwelling.step().expect("step with the added EV");
+        let telemetry = dwelling.telemetry().expect("telemetry");
+        let idx = telemetry
+            .equipment_names
+            .iter()
+            .position(|name| name == "MidRunEV")
+            .expect("the added EV is in telemetry");
+        assert!(
+            telemetry.equipment_power_w[idx] > 0.0,
+            "the fresh mid-run driver must adopt the EV's configured SOC (0.4, below the \
+             0.6 LowSoc gate) and charge; got {} W",
+            telemetry.equipment_power_w[idx]
+        );
     }
 
     /// An actor bound to `Target` that sends a power setpoint while

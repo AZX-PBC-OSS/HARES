@@ -1019,3 +1019,201 @@ class TestManualEvTariffAndRoster:
         dw.step()
         assert not [n for n in dw.telemetry().actors() if n.startswith("EvDriver:")]
         assert dw.health().rejected_control_signals == 0
+
+
+class TestEvContinuityAndMidRunInitialization:
+    def test_replace_ev_l1_to_l2_takes_over_driver_only_with_transfer_state(self):
+        from hares import EV, EvDriverMode
+
+        def built() -> object:
+            dw = make_dwelling(
+                duration_s=2 * 86400, time_res_s=900, seed=42, verbosity=0, metrics=False
+            )
+            dw.initialize()
+            dw.add_ev(
+                EV(
+                    "EV1",
+                    capacity_j=270_000_000,
+                    max_charging_power_w=1800,
+                    driver_mode=EvDriverMode.Auto,
+                )
+            )
+            for _ in range(20):
+                dw.step()
+            return dw
+
+        driver = "EvDriver:EV1"
+        preserved = built()
+        fresh = built()
+        before_preserved = preserved.telemetry().actors()[driver]
+        before_fresh = fresh.telemetry().actors()[driver]
+        assert before_preserved == before_fresh
+
+        preserved.replace_equipment(
+            "EV1",
+            EV(
+                "EV1",
+                capacity_j=270_000_000,
+                max_charging_power_w=7200,
+                driver_mode=EvDriverMode.Auto,
+            ),
+            transfer_state=True,
+        )
+        assert preserved.telemetry().actors()[driver] == before_preserved, (
+            "Preserve must carry the evicted EvDriver's phase, SOC belief, and RNG state"
+        )
+
+        fresh.replace_equipment(
+            "EV1",
+            EV(
+                "EV1",
+                capacity_j=270_000_000,
+                max_charging_power_w=7200,
+                driver_mode=EvDriverMode.Auto,
+            )
+        )
+        assert fresh.telemetry().actors()[driver] != before_fresh, (
+            "Fresh must start a new driver rather than carrying the evicted actor's state"
+        )
+
+    def test_add_ev_with_driver_mid_day_suppresses_addition_day_commute(self):
+        from hares import EvArchetypeId, VehicleId
+
+        dw = make_dwelling(
+            duration_s=2 * 86400, time_res_s=900, seed=42, verbosity=0, metrics=False
+        )
+        dw.initialize()
+        for _ in range(31):
+            dw.step()
+        dw.add_ev_with_driver(
+            VehicleId.tesla_model_y_lr(),
+            EvArchetypeId.daily_commuter_l1(),
+            seed=42,
+        )
+
+        addition_day_phase = []
+        for _ in range(65):
+            dw.step()
+            addition_day_phase.append(
+                dw.telemetry().actors()["EvDriver:Tesla Model Y LR AWD"]["phase"]
+            )
+        assert all(phase not in (1.0, 2.0) for phase in addition_day_phase), (
+            "an explicitly supplied fresh driver must not roll an addition-day commute, "
+            f"phases {addition_day_phase}"
+        )
+
+        next_day_phase = []
+        for _ in range(96):
+            dw.step()
+            next_day_phase.append(
+                dw.telemetry().actors()["EvDriver:Tesla Model Y LR AWD"]["phase"]
+            )
+        assert any(phase in (1.0, 2.0) for phase in next_day_phase), (
+            "the explicitly supplied driver must still schedule future-day commutes, "
+            f"phases {next_day_phase}"
+        )
+
+    def test_registry_driver_added_mid_day_suppresses_addition_day_commute(self):
+        from hares import EV, EvDriverMode
+
+        dw = make_dwelling(
+            duration_s=2 * 86400, time_res_s=900, seed=42, verbosity=0, metrics=False
+        )
+        dw.initialize()
+        for _ in range(31):
+            dw.step()
+        dw.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270_000_000,
+                max_charging_power_w=7680,
+                initial_soc=0.4,
+                battery_temp_c=20.0,
+                heater_power_w=0.0,
+                driver_mode=EvDriverMode.Manual,
+            )
+        )
+        dw.add_actor_by_name(
+            "EvDriver", "RegistryDriver", {"target": "EV1", "seed": 42}
+        )
+
+        addition_day_phase = []
+        for _ in range(65):
+            dw.step()
+            addition_day_phase.append(dw.telemetry().actors()["RegistryDriver"]["phase"])
+        assert all(phase not in (1.0, 2.0) for phase in addition_day_phase), (
+            "a registry-built fresh driver must not roll an addition-day commute, "
+            f"phases {addition_day_phase}"
+        )
+
+        next_day_phase = []
+        for _ in range(96):
+            dw.step()
+            next_day_phase.append(dw.telemetry().actors()["RegistryDriver"]["phase"])
+        assert any(phase in (1.0, 2.0) for phase in next_day_phase), (
+            "the registry-built driver must still schedule future-day commutes, "
+            f"phases {next_day_phase}"
+        )
+
+    def test_add_ev_mid_day_seeds_configured_soc_without_a_phantom_commute(self):
+        from hares import EV
+
+        dw = make_dwelling(
+            duration_s=2 * 86400,
+            time_res_s=900,
+            seed=42,
+            verbosity=0,
+            metrics=False,
+        )
+        dw.initialize()
+        for _ in range(48):  # noon of the first day
+            dw.step()
+        dw.add_ev(
+            EV(
+                "EV1",
+                capacity_j=270_000_000,
+                max_charging_power_w=7680,
+                initial_soc=0.1,
+                battery_temp_c=20.0,
+                heater_power_w=0.0,
+            )
+        )
+        added = next(eq for eq in dw.equipment() if eq.name == "EV1").telemetry()
+        assert added["soc"] == pytest.approx(
+            0.1, abs=1e-9
+        ), "a mid-day added EV must seed its actual configured SOC"
+
+        addition_day_soc: list[float] = []
+        addition_day_phase: list[float] = []
+        dw.step()
+        tel = dw.telemetry().equipment()
+        addition_day_soc.append(tel["soc"][tel["names"].index("EV1")])
+        addition_day_phase.append(dw.telemetry().actors()["EvDriver:EV1"]["phase"])
+        assert dw.telemetry().actors()["EvDriver:EV1"]["range_anxiety_active"] == 1.0, (
+            "the driver must adopt the EV's low configured SOC instead of its constructor's "
+            "full-charge default"
+        )
+        for _ in range(47):  # rest of the addition day
+            dw.step()
+            tel = dw.telemetry().equipment()
+            addition_day_soc.append(tel["soc"][tel["names"].index("EV1")])
+            addition_day_phase.append(
+                dw.telemetry().actors()["EvDriver:EV1"]["phase"]
+            )
+        assert min(addition_day_soc) >= 0.1 - 1e-6, (
+            "no phantom same-day departure may drive the newly added EV down, got "
+            f"{min(addition_day_soc)}"
+        )
+        assert all(phase not in (1.0, 2.0) for phase in addition_day_phase), (
+            "the newly added EV must stay home on its addition day, never Driving/Away; "
+            f"phases {addition_day_phase}"
+        )
+
+        next_day_phase = []
+        for _ in range(96):
+            dw.step()
+            next_day_phase.append(dw.telemetry().actors()["EvDriver:EV1"]["phase"])
+        assert any(phase in (1.0, 2.0) for phase in next_day_phase), (
+            "the next day's commute still runs, phases "
+            f"{next_day_phase}"
+        )

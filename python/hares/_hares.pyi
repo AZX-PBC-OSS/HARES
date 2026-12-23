@@ -5695,11 +5695,14 @@ class Dwelling:
 
         ``transfer_state=False`` (the default) initializes the replacement
         fresh from its own configuration. ``transfer_state=True`` transfers
-        supported first-law continuity state from the evicted equipment (for
-        storage water heaters, the volume-weighted mean tank temperature and
-        draw-schedule position) before the roster commits; an unsupported or
-        cross-domain replacement, or an invalid state, raises and leaves the
-        dwelling unchanged."""
+        supported first-law continuity state from the evicted equipment before
+        the roster commits: a storage water heater carries its volume-weighted
+        mean tank temperature and draw-schedule position, a battery carries
+        its stored energy and pack state, and an EV carries its pack and DER
+        state while adopting the replacement charger hardware. An unsupported
+        or cross-domain replacement, a chemistry change, infeasible SOC
+        bounds, removing a latched DER 1547 trip, or any other invalid state
+        raises and leaves the dwelling unchanged."""
         ...
     def hvac_controller(self, name: str) -> ResolvedHvacControllerDict | None:
         """The live HVAC controller metadata and configured switching band of

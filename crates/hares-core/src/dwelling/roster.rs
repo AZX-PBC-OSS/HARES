@@ -560,9 +560,12 @@ impl Dwelling {
     /// actor's own when it cannot act on its targets
     /// ([`Actor::validate_equipment`]). On `Err` the actor roster and
     /// schedule are exactly as before the call.
-    pub fn add_actor(&mut self, actor: Box<dyn Actor>) -> Result<()> {
+    pub fn add_actor(&mut self, mut actor: Box<dyn Actor>) -> Result<()> {
         self.ensure_actor_names_free(std::slice::from_ref(&actor))?;
         self.ensure_actor_rng_pairs_free(std::slice::from_ref(&actor), &[])?;
+        if self.clock.current_step > 0 {
+            actor.initialize_mid_run(&self.equipment_refs(), &self.latest_env);
+        }
         let mut change = self.actor_change(vec![true; self.actors.len()]);
         change.supplied.push(actor);
         let plan =
@@ -801,6 +804,7 @@ impl Dwelling {
             rng: &self.rng,
             next_stream: change.next_ev_driver_stream,
             rebuilt,
+            mid_run_environment: (self.clock.current_step > 0).then_some(&self.latest_env),
         };
         let built_in = build_actors_from_seeds(
             equipment,
@@ -1075,7 +1079,7 @@ impl Dwelling {
     fn add_equipment_with_actors_impl(
         &mut self,
         mut eq: Box<dyn Equipment>,
-        actors: Vec<Box<dyn Actor>>,
+        mut actors: Vec<Box<dyn Actor>>,
         initialize: bool,
     ) -> Result<()> {
         if self.recording_started() && (initialize || eq.publishes_declared_telemetry_columns()) {
@@ -1152,6 +1156,13 @@ impl Dwelling {
                     self.initialize_host_equipment(eq.as_mut(), None)?;
                 }
                 self.ensure_actor_names_free(&actors)?;
+                let mut equipment = self.equipment_refs();
+                equipment.push(eq.as_ref());
+                if self.clock.current_step > 0 {
+                    for actor in &mut actors {
+                        actor.initialize_mid_run(&equipment, &self.latest_env);
+                    }
+                }
                 let mut change = self.actor_change(vec![true; self.actors.len()]);
                 change.supplied = actors;
                 self.seed_built_in_actors(
@@ -1161,8 +1172,6 @@ impl Dwelling {
                     &[],
                 )?;
                 self.ensure_actor_rng_pairs_free(&change.supplied, &change.built_in)?;
-                let mut equipment = self.equipment_refs();
-                equipment.push(eq.as_ref());
                 let plan =
                     self.plan_roster_caches(&equipment, &change.prospective(&self.actors))?;
                 Ok((next_equipment_id, change, plan))

@@ -545,8 +545,12 @@ Every typed equipment config class can enter a roster from Python:
   configuration by default. Passing `transfer_state=True` preserves supported
   first-law continuity from the evicted unit before the roster commits: a
   storage water heater replacement carries the volume-weighted mean tank
-  temperature and draw-schedule positions, while an unsupported, cross-domain,
-  or invalid state raises and leaves the dwelling unchanged.
+  temperature and draw-schedule positions, a battery carries its stored energy
+  and pack state (conserving joules across a capacity change with a fresh
+  degradation anchor), and an EV carries its pack and DER state while adopting
+  the replacement charger hardware. An unsupported, cross-domain, or invalid
+  state (including a battery or EV chemistry change, infeasible SOC bounds, or
+  removing a latched DER 1547 trip) raises and leaves the dwelling unchanged.
 
 The accepted classes are the union `hares.BlueprintEquipmentInput` for
 blueprints and the wider `hares.EquipmentInput` for live mutations: all typed

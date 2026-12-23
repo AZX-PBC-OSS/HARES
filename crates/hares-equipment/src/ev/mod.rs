@@ -36,6 +36,7 @@ pub mod catalog;
 mod charging_curve;
 mod checkpoint;
 mod config;
+mod continuity;
 mod telemetry;
 
 pub use charging_curve::{ChargingCurveLut, parse_pybamm_lut_csv};
@@ -43,6 +44,7 @@ pub(crate) use checkpoint::EvRollbackExtra;
 pub use config::{
     EV_AC_MAX_CHARGING_POWER_W, EV_L1_DEFAULT_CHARGING_POWER_W, EvConfig, parse_charging_level,
 };
+pub use continuity::EvContinuityState;
 
 use checkpoint::EvCheckpoint;
 use config::*;
@@ -2680,6 +2682,332 @@ impl Ev {
     }
 }
 
+impl Ev {
+    /// Builds the serialized checkpoint payload from the live vehicle state.
+    fn checkpoint(&self) -> EvCheckpoint {
+        let home = self.connection_state == EvConnectionState::HomePluggedIn;
+        let heater_supplied = home
+            || (self.connection_state == EvConnectionState::AwayPluggedIn
+                && self.away_charger_power_w > 0.0);
+        EvCheckpoint {
+            soc: self.soc,
+            connection_state: self.connection_state,
+            away_charger_power_w: self.away_charger_power_w,
+            // A checkpoint normalizes outputs its restored connection
+            // cannot supply without rewriting the live last-step outcome.
+            active_power_w: if home { self.active_power_w } else { 0.0 },
+            power_limit_w: self.power_limit_w,
+            power_setpoint_w: self.power_setpoint_w,
+            power_setpoint_min_soc: self.power_setpoint_min_soc,
+            power_setpoint_max_soc: self.power_setpoint_max_soc,
+            dr_level: self.dr_level,
+            dr_duration_remaining_s: self.dr_duration_remaining_s,
+            soc_target: self.soc_target,
+            soc_target_min: self.soc_target_min,
+            soc_target_max: self.soc_target_max,
+            battery_temp_c: self.battery_temp_c,
+            ready_soc: self.ready_soc,
+            ready_by_hour: self.ready_by_hour,
+            ready_by_soc: self.ready_by_soc,
+            v2l_enabled: self.v2l_enabled,
+            v2l_soc_reserve: self.v2l_soc_reserve,
+            v2l_max_discharge_w: self.v2l_max_discharge_w,
+            v2g_enabled: self.v2g_enabled,
+            v2g_soc_reserve: self.v2g_soc_reserve,
+            v2g_max_discharge_w: self.v2g_max_discharge_w,
+            degradation: self.degradation.clone(),
+            rainflow: self.rainflow.clone(),
+            last_daily_update_day: self.last_daily_update_day,
+            q_setpoint_var: self.q_setpoint_var,
+            q_setpoint_source: self.q_setpoint_source,
+            power_factor: self.power_factor,
+            reactive_mode: self.reactive_mode,
+            charger_capacity_va: self.charger_capacity_va,
+            inverter_priority_override: self.inverter_priority_override,
+            drive_shortfall_j: self.drive_shortfall_j,
+            pending_drive_j: self.pending_drive_j,
+            reactive_power_var: if home { self.reactive_power_var } else { 0.0 },
+            heater_draw_w: if heater_supplied {
+                self.heater_draw_w
+            } else {
+                0.0
+            },
+            reactive_online: self.reactive_online,
+            q_source: self.q_source,
+            v2l_active: home && self.v2l_active,
+            v2l_power_w: if home { self.v2l_power_w } else { 0.0 },
+            away_charge_actual_w: self.away_charge_actual_w,
+            last_mode: if home {
+                self.last_mode
+            } else {
+                OperatingMode::Off
+            },
+            der1547: self.der1547.as_ref().map(Der1547Controller::snapshot),
+            der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
+            der1547_unconfigured_warned: self.der1547_unconfigured_warned,
+            der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
+        }
+    }
+
+    /// Validates a decoded checkpoint and applies it to the live vehicle.
+    ///
+    /// Every validation runs before any mutation, so a rejected checkpoint
+    /// leaves the live inverter, pack state and controller exactly as they
+    /// were. Shared by checkpoint restore and `Preserve` continuity.
+    fn apply_checkpoint(&mut self, cp: EvCheckpoint) -> crate::Result<()> {
+        // Validate the live DER payload before anything mutates: a rejected
+        // checkpoint leaves the live inverter, pack state and controller
+        // exactly as they were.
+        let owner = self.descriptor.name.as_str();
+        if !(cp.power_factor.is_finite() && cp.power_factor > 0.0 && cp.power_factor <= 1.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint power_factor {} is not a displacement power \
+                 factor in (0, 1]",
+                cp.power_factor
+            )));
+        }
+        if cp.q_setpoint_var.is_some_and(|q_var| !q_var.is_finite()) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint q_setpoint_var {:?} is not a finite \
+                 reactive-power setpoint",
+                cp.q_setpoint_var
+            )));
+        }
+        let reactive_authority_valid = match cp.reactive_mode {
+            ReactiveControlMode::ExternalQ => {
+                cp.q_setpoint_var.is_some()
+                    && matches!(
+                        cp.q_setpoint_source,
+                        Q_SOURCE_REACTIVE_SETPOINT | Q_SOURCE_POWER_SETPOINT
+                    )
+            }
+            ReactiveControlMode::Automatic | ReactiveControlMode::PowerFactor => {
+                cp.q_setpoint_var.is_none() && cp.q_setpoint_source == 0
+            }
+        };
+        if !reactive_authority_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint reactive authority is inconsistent: mode \
+                 {:?}, q_setpoint_var {:?}, q_setpoint_source {}",
+                cp.reactive_mode, cp.q_setpoint_var, cp.q_setpoint_source
+            )));
+        }
+        if !(cp.charger_capacity_va.is_finite() && cp.charger_capacity_va > 0.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint charger_capacity_va {} VA is not a finite \
+                 positive apparent-power rating",
+                cp.charger_capacity_va
+            )));
+        }
+        let checkpoint_active_rating_w = enabled_export_rating_w(
+            cp.v2g_enabled,
+            cp.v2g_max_discharge_w,
+            cp.v2l_enabled,
+            cp.v2l_max_discharge_w,
+        );
+        if !(checkpoint_active_rating_w.is_finite() && checkpoint_active_rating_w >= 0.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint active-power rating ({checkpoint_active_rating_w} W) \
+                 is not a finite non-negative export rating"
+            )));
+        }
+        if cp.der1547.is_some() && cp.charger_capacity_va < checkpoint_active_rating_w {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint charger_capacity_va {} VA is below the \
+                 active-power rating ({checkpoint_active_rating_w} W) required by the \
+                 grid-code layer",
+                cp.charger_capacity_va
+            )));
+        }
+        let der1547 = match cp.der1547 {
+            Some(snapshot) => {
+                let settings = snapshot.settings.to_settings();
+                config::validate_der_capability(cp.v2g_enabled, cp.v2l_enabled, &settings, owner)?;
+                let mut controller = Der1547Controller::new(
+                    &settings,
+                    Der1547Technology::EnergyStorage,
+                    DerRating {
+                        p_max_w: checkpoint_active_rating_w,
+                        s_rated_va: cp.charger_capacity_va,
+                    },
+                    owner,
+                    self.service_nominal_freq_hz,
+                )?;
+                controller.restore_snapshot(snapshot, owner)?;
+                Some(controller)
+            }
+            None => None,
+        };
+        let volt_var_configured = der1547
+            .as_ref()
+            .is_some_and(|controller| controller.tables().volt_var.is_some());
+        let q_source_valid = if cp.reactive_online {
+            cp.q_source
+                == reactive_q_source_code(
+                    cp.reactive_mode,
+                    cp.q_setpoint_source,
+                    cp.power_factor,
+                    volt_var_configured,
+                )
+        } else {
+            cp.q_source == 0.0
+        };
+        if !q_source_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: EV checkpoint reactive source {} is inconsistent with mode {:?} \
+                 and reactive-online state {}",
+                cp.q_source, cp.reactive_mode, cp.reactive_online
+            )));
+        }
+        self.soc = cp.soc;
+        self.connection_state = cp.connection_state;
+        self.away_charger_power_w = cp.away_charger_power_w;
+        self.active_power_w = cp.active_power_w;
+        self.power_limit_w = cp.power_limit_w;
+        self.power_setpoint_w = cp.power_setpoint_w;
+        self.power_setpoint_min_soc = cp.power_setpoint_min_soc;
+        self.power_setpoint_max_soc = cp.power_setpoint_max_soc;
+        self.dr_level = cp.dr_level;
+        self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
+        self.soc_target = cp.soc_target;
+        self.soc_target_min = cp.soc_target_min;
+        self.soc_target_max = cp.soc_target_max;
+        self.battery_temp_c = cp.battery_temp_c;
+        // The heater draw is checkpointed and restored verbatim (the same
+        // lossless pattern the reactive flow uses): its basis — the
+        // charge-leg/heater split of the port total — is transient step
+        // state, not derivable at restore, and zeroing it would pair the
+        // restored `Heating` mode (which `classify_mode` only ever
+        // produces with a nonzero draw) with a zero heater column while
+        // the port total still carries the heater's AC-equivalent — a
+        // state no live step publishes. `heater_active` is derived from
+        // the restored draw (draw > 0) — the pairing the step's own
+        // value-carrying telemetry contract makes canonical (active
+        // exactly when drawing).
+        self.heater_draw_w = cp.heater_draw_w;
+        self.heater_active = cp.heater_draw_w > 0.0;
+        self.ready_soc = cp.ready_soc;
+        self.ready_by_hour = cp.ready_by_hour;
+        self.ready_by_soc = cp.ready_by_soc;
+        self.v2l_enabled = cp.v2l_enabled;
+        self.v2l_soc_reserve = cp.v2l_soc_reserve;
+        self.v2l_max_discharge_w = cp.v2l_max_discharge_w;
+        self.v2g_enabled = cp.v2g_enabled;
+        self.v2g_soc_reserve = cp.v2g_soc_reserve;
+        self.v2g_max_discharge_w = cp.v2g_max_discharge_w;
+        self.der_active_rating_w = checkpoint_active_rating_w;
+        self.degradation = cp.degradation;
+        self.rainflow = cp.rainflow;
+        self.last_daily_update_day = cp.last_daily_update_day;
+        self.q_setpoint_var = cp.q_setpoint_var;
+        self.q_setpoint_source = cp.q_setpoint_source;
+        self.set_power_factor(cp.power_factor);
+        self.reactive_mode = cp.reactive_mode;
+        self.reactive_online = cp.reactive_online;
+        self.charger_capacity_va = cp.charger_capacity_va;
+        self.inverter_priority_override = cp.inverter_priority_override;
+        self.drive_shortfall_j = cp.drive_shortfall_j;
+        self.pending_drive_j = cp.pending_drive_j;
+        self.last_mode = cp.last_mode;
+        // The grid-code layer restores the live configuration the
+        // checkpoint was taken under (profile, run state and voltage-response
+        // filters), or removes the layer when the checkpoint carries none.
+        self.der1547 = der1547;
+        // The previous target's transient outcome belongs to its own step,
+        // not to the checkpoint being restored.
+        self.der1547_step_outcome = None;
+        self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;
+        self.der1547_unconfigured_warned = cp.der1547_unconfigured_warned;
+        self.der1547_unconfigured_in_excursion = cp.der1547_unconfigured_in_excursion;
+
+        // `battery_capacity_j` is static config set by `init`, not
+        // stored in the checkpoint (the caller must call `init` before
+        // `load_state`). Recompute the usable capacity from the rated
+        // capacity, the restored SOH, and the restored pack temperature's
+        // derate so SOC arithmetic resumes with the aged, thermally-scaled
+        // divisor. Mirrors Battery::load_state (battery/mod.rs).
+        self.refresh_usable_capacity();
+
+        // The V2L columns are checkpointed and restored verbatim (the
+        // same lossless pattern as the heater draw and reactive flow): the
+        // step keys `v2l_active` on dispatch **presence** (a negative
+        // setpoint latched with V2L/V2G enabled), not on the computed
+        // export — so it stays true at the reserve floor and under export
+        // DR while the export computes to exactly zero, and the mode is
+        // `Off` in those corners (zero pack net rate). Deriving either
+        // column from checkpointed state — `last_mode`, the port sign —
+        // therefore diverges from the saved state exactly where the
+        // dwelling's islanding reads them: `island_source_available`
+        // gates on both the dispatch-presence flag and the delivered
+        // export, so a faithful restore needs both columns verbatim;
+        // this corner is what proved the earlier `last_mode` derivation
+        // unfaithful.
+        self.v2l_active = cp.v2l_active;
+        self.v2l_power_w = cp.v2l_power_w;
+        // The away session's actual intake is checkpointed and restored
+        // verbatim (the same lossless pattern): it is the charge-side
+        // counterpart of `v2l_power_w` — the documented way away charging
+        // is observed (`AWAY_CHARGE_POWER_KW`) — and its basis (the away
+        // charge leg) is not derivable at restore (the away state
+        // publishes zero port power, so no checkpointed column
+        // reconstructs it). Leaving it zeroed would misreport an active
+        // away session as drawing nothing until the next step recomputes
+        // the leg — the same restored-state-disagrees-with-saved-state
+        // family the heater draw, reactive flow, and V2L dispatch state
+        // fixes closed.
+        self.away_charge_actual_w = cp.away_charge_actual_w;
+        // The ohmic loss and pack-side net rate are step outcomes the
+        // next step recomputes from live state; the heater draw and the
+        // reactive flow are step-published values restored verbatim (the
+        // lossless pattern — see the comments at their restore sites).
+        // The step keys the reactive computation on the **inverter leg** —
+        // the charge/export conversion only, because the DC-fed pack
+        // heater is resistive and produces no vars and consumes no kVA
+        // headroom — and that basis is not derivable at restore (the
+        // heater draw that splits the port total into leg + heater
+        // AC-equivalent is transient step state). Recomputing over the
+        // restored port total — the heater-inclusive basis — would
+        // attribute the heater's watts to the inverter: inflating the
+        // power-factor baseline in idle preconditioning (vars from a
+        // resistive load) and zeroing the kVA headroom a commanded
+        // q-setpoint needs at a bound-binding session. The verbatim
+        // restore keeps the published (mode, flows) pair both
+        // guard-valid and faithful to the step-published values.
+        self.reactive_power_var = cp.reactive_power_var;
+        self.ohmic_loss_w = 0.0;
+        self.pack_net_charge_w = 0.0;
+        self.q_source = cp.q_source;
+        self.der1547_vv_q_pu = 0.0;
+        self.der1547_vw_limit_pu = 0.0;
+
+        self.write_telemetry();
+        self.core_output = {
+            CoreOutput {
+                flows: CoreFlows {
+                    electric_w: Some(ElectricPower::Bidirectional(self.active_power_w)),
+                    reactive_power_var: Some(self.reactive_power_var),
+                    fuel_w: None,
+                    thermal_output_w: None,
+                    sensible_cooling_w: None,
+                    latent_cooling_w: None,
+                },
+                state: CoreState {
+                    operating_mode: Some(self.last_mode),
+                    soc: Soc::try_from(self.soc).ok(),
+                    speed_index: None,
+                    setpoint_c: None,
+                },
+                performance: CorePerformance::default(),
+            }
+        };
+        // A restore lands on a fresh step boundary; any coordinated-site
+        // scratch is per-step runtime state and must not survive it.
+        self.site_export_allowance_w = f64::INFINITY;
+        self.local_net_w = None;
+        Ok(())
+    }
+}
+
 impl Equipment for Ev {
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         vec![
@@ -3277,6 +3605,17 @@ impl Equipment for Ev {
         )))
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(continuity::capture(self))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        continuity::apply(self, state)
+    }
+
     fn actor_seed(&self) -> Option<crate::ActorSeed> {
         // A Manual EV registers no built-in driver: an external controller
         // owns every ControlSignal (the `BmsMode::Manual` contract). The EV
@@ -3341,72 +3680,7 @@ impl Equipment for Ev {
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
-        let home = self.connection_state == EvConnectionState::HomePluggedIn;
-        let heater_supplied = home
-            || (self.connection_state == EvConnectionState::AwayPluggedIn
-                && self.away_charger_power_w > 0.0);
-        try_save_versioned(
-            &EvCheckpoint {
-                soc: self.soc,
-                connection_state: self.connection_state,
-                away_charger_power_w: self.away_charger_power_w,
-                // A checkpoint normalizes outputs its restored connection
-                // cannot supply without rewriting the live last-step outcome.
-                active_power_w: if home { self.active_power_w } else { 0.0 },
-                power_limit_w: self.power_limit_w,
-                power_setpoint_w: self.power_setpoint_w,
-                power_setpoint_min_soc: self.power_setpoint_min_soc,
-                power_setpoint_max_soc: self.power_setpoint_max_soc,
-                dr_level: self.dr_level,
-                dr_duration_remaining_s: self.dr_duration_remaining_s,
-                soc_target: self.soc_target,
-                soc_target_min: self.soc_target_min,
-                soc_target_max: self.soc_target_max,
-                battery_temp_c: self.battery_temp_c,
-                ready_soc: self.ready_soc,
-                ready_by_hour: self.ready_by_hour,
-                ready_by_soc: self.ready_by_soc,
-                v2l_enabled: self.v2l_enabled,
-                v2l_soc_reserve: self.v2l_soc_reserve,
-                v2l_max_discharge_w: self.v2l_max_discharge_w,
-                v2g_enabled: self.v2g_enabled,
-                v2g_soc_reserve: self.v2g_soc_reserve,
-                v2g_max_discharge_w: self.v2g_max_discharge_w,
-                degradation: self.degradation.clone(),
-                rainflow: self.rainflow.clone(),
-                last_daily_update_day: self.last_daily_update_day,
-                q_setpoint_var: self.q_setpoint_var,
-                q_setpoint_source: self.q_setpoint_source,
-                power_factor: self.power_factor,
-                reactive_mode: self.reactive_mode,
-                charger_capacity_va: self.charger_capacity_va,
-                inverter_priority_override: self.inverter_priority_override,
-                drive_shortfall_j: self.drive_shortfall_j,
-                pending_drive_j: self.pending_drive_j,
-                reactive_power_var: if home { self.reactive_power_var } else { 0.0 },
-                heater_draw_w: if heater_supplied {
-                    self.heater_draw_w
-                } else {
-                    0.0
-                },
-                reactive_online: self.reactive_online,
-                q_source: self.q_source,
-                v2l_active: home && self.v2l_active,
-                v2l_power_w: if home { self.v2l_power_w } else { 0.0 },
-                away_charge_actual_w: self.away_charge_actual_w,
-                last_mode: if home {
-                    self.last_mode
-                } else {
-                    OperatingMode::Off
-                },
-                der1547: self.der1547.as_ref().map(Der1547Controller::snapshot),
-                der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
-                der1547_unconfigured_warned: self.der1547_unconfigured_warned,
-                der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
-            },
-            Self::checkpoint_version(),
-            "Ev",
-        )
+        try_save_versioned(&self.checkpoint(), Self::checkpoint_version(), "Ev")
     }
 
     fn save_rollback_state(&self) -> crate::Result<EquipmentRollback> {
@@ -3459,256 +3733,7 @@ impl Equipment for Ev {
             "Ev",
             self.descriptor().id,
         )?;
-        // Validate the live DER payload before anything mutates: a rejected
-        // checkpoint leaves the live inverter, pack state and controller
-        // exactly as they were.
-        let owner = self.descriptor.name.as_str();
-        if !(cp.power_factor.is_finite() && cp.power_factor > 0.0 && cp.power_factor <= 1.0) {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint power_factor {} is not a displacement power \
-                 factor in (0, 1]",
-                cp.power_factor
-            )));
-        }
-        if cp.q_setpoint_var.is_some_and(|q_var| !q_var.is_finite()) {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint q_setpoint_var {:?} is not a finite \
-                 reactive-power setpoint",
-                cp.q_setpoint_var
-            )));
-        }
-        let reactive_authority_valid = match cp.reactive_mode {
-            ReactiveControlMode::ExternalQ => {
-                cp.q_setpoint_var.is_some()
-                    && matches!(
-                        cp.q_setpoint_source,
-                        Q_SOURCE_REACTIVE_SETPOINT | Q_SOURCE_POWER_SETPOINT
-                    )
-            }
-            ReactiveControlMode::Automatic | ReactiveControlMode::PowerFactor => {
-                cp.q_setpoint_var.is_none() && cp.q_setpoint_source == 0
-            }
-        };
-        if !reactive_authority_valid {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint reactive authority is inconsistent: mode \
-                 {:?}, q_setpoint_var {:?}, q_setpoint_source {}",
-                cp.reactive_mode, cp.q_setpoint_var, cp.q_setpoint_source
-            )));
-        }
-        if !(cp.charger_capacity_va.is_finite() && cp.charger_capacity_va > 0.0) {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint charger_capacity_va {} VA is not a finite \
-                 positive apparent-power rating",
-                cp.charger_capacity_va
-            )));
-        }
-        let checkpoint_active_rating_w = enabled_export_rating_w(
-            cp.v2g_enabled,
-            cp.v2g_max_discharge_w,
-            cp.v2l_enabled,
-            cp.v2l_max_discharge_w,
-        );
-        if !(checkpoint_active_rating_w.is_finite() && checkpoint_active_rating_w >= 0.0) {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint active-power rating ({checkpoint_active_rating_w} W) \
-                 is not a finite non-negative export rating"
-            )));
-        }
-        if cp.der1547.is_some() && cp.charger_capacity_va < checkpoint_active_rating_w {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint charger_capacity_va {} VA is below the \
-                 active-power rating ({checkpoint_active_rating_w} W) required by the \
-                 grid-code layer",
-                cp.charger_capacity_va
-            )));
-        }
-        let der1547 = match cp.der1547 {
-            Some(snapshot) => {
-                let settings = snapshot.settings.to_settings();
-                config::validate_der_capability(cp.v2g_enabled, cp.v2l_enabled, &settings, owner)?;
-                let mut controller = Der1547Controller::new(
-                    &settings,
-                    Der1547Technology::EnergyStorage,
-                    DerRating {
-                        p_max_w: checkpoint_active_rating_w,
-                        s_rated_va: cp.charger_capacity_va,
-                    },
-                    owner,
-                    self.service_nominal_freq_hz,
-                )?;
-                controller.restore_snapshot(snapshot, owner)?;
-                Some(controller)
-            }
-            None => None,
-        };
-        let volt_var_configured = der1547
-            .as_ref()
-            .is_some_and(|controller| controller.tables().volt_var.is_some());
-        let q_source_valid = if cp.reactive_online {
-            cp.q_source
-                == reactive_q_source_code(
-                    cp.reactive_mode,
-                    cp.q_setpoint_source,
-                    cp.power_factor,
-                    volt_var_configured,
-                )
-        } else {
-            cp.q_source == 0.0
-        };
-        if !q_source_valid {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: EV checkpoint reactive source {} is inconsistent with mode {:?} \
-                 and reactive-online state {}",
-                cp.q_source, cp.reactive_mode, cp.reactive_online
-            )));
-        }
-        self.soc = cp.soc;
-        self.connection_state = cp.connection_state;
-        self.away_charger_power_w = cp.away_charger_power_w;
-        self.active_power_w = cp.active_power_w;
-        self.power_limit_w = cp.power_limit_w;
-        self.power_setpoint_w = cp.power_setpoint_w;
-        self.power_setpoint_min_soc = cp.power_setpoint_min_soc;
-        self.power_setpoint_max_soc = cp.power_setpoint_max_soc;
-        self.dr_level = cp.dr_level;
-        self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
-        self.soc_target = cp.soc_target;
-        self.soc_target_min = cp.soc_target_min;
-        self.soc_target_max = cp.soc_target_max;
-        self.battery_temp_c = cp.battery_temp_c;
-        // The heater draw is checkpointed and restored verbatim (the same
-        // lossless pattern the reactive flow uses): its basis — the
-        // charge-leg/heater split of the port total — is transient step
-        // state, not derivable at restore, and zeroing it would pair the
-        // restored `Heating` mode (which `classify_mode` only ever
-        // produces with a nonzero draw) with a zero heater column while
-        // the port total still carries the heater's AC-equivalent — a
-        // state no live step publishes. `heater_active` is derived from
-        // the restored draw (draw > 0) — the pairing the step's own
-        // value-carrying telemetry contract makes canonical (active
-        // exactly when drawing).
-        self.heater_draw_w = cp.heater_draw_w;
-        self.heater_active = cp.heater_draw_w > 0.0;
-        self.ready_soc = cp.ready_soc;
-        self.ready_by_hour = cp.ready_by_hour;
-        self.ready_by_soc = cp.ready_by_soc;
-        self.v2l_enabled = cp.v2l_enabled;
-        self.v2l_soc_reserve = cp.v2l_soc_reserve;
-        self.v2l_max_discharge_w = cp.v2l_max_discharge_w;
-        self.v2g_enabled = cp.v2g_enabled;
-        self.v2g_soc_reserve = cp.v2g_soc_reserve;
-        self.v2g_max_discharge_w = cp.v2g_max_discharge_w;
-        self.der_active_rating_w = checkpoint_active_rating_w;
-        self.degradation = cp.degradation;
-        self.rainflow = cp.rainflow;
-        self.last_daily_update_day = cp.last_daily_update_day;
-        self.q_setpoint_var = cp.q_setpoint_var;
-        self.q_setpoint_source = cp.q_setpoint_source;
-        self.set_power_factor(cp.power_factor);
-        self.reactive_mode = cp.reactive_mode;
-        self.reactive_online = cp.reactive_online;
-        self.charger_capacity_va = cp.charger_capacity_va;
-        self.inverter_priority_override = cp.inverter_priority_override;
-        self.drive_shortfall_j = cp.drive_shortfall_j;
-        self.pending_drive_j = cp.pending_drive_j;
-        self.last_mode = cp.last_mode;
-        // The grid-code layer restores the live configuration the
-        // checkpoint was taken under (profile, run state and voltage-response
-        // filters), or removes the layer when the checkpoint carries none.
-        self.der1547 = der1547;
-        // The previous target's transient outcome belongs to its own step,
-        // not to the checkpoint being restored.
-        self.der1547_step_outcome = None;
-        self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;
-        self.der1547_unconfigured_warned = cp.der1547_unconfigured_warned;
-        self.der1547_unconfigured_in_excursion = cp.der1547_unconfigured_in_excursion;
-
-        // `battery_capacity_j` is static config set by `init`, not
-        // stored in the checkpoint (the caller must call `init` before
-        // `load_state`). Recompute the usable capacity from the rated
-        // capacity, the restored SOH, and the restored pack temperature's
-        // derate so SOC arithmetic resumes with the aged, thermally-scaled
-        // divisor. Mirrors Battery::load_state (battery/mod.rs).
-        self.refresh_usable_capacity();
-
-        // The V2L columns are checkpointed and restored verbatim (the
-        // same lossless pattern as the heater draw and reactive flow): the
-        // step keys `v2l_active` on dispatch **presence** (a negative
-        // setpoint latched with V2L/V2G enabled), not on the computed
-        // export — so it stays true at the reserve floor and under export
-        // DR while the export computes to exactly zero, and the mode is
-        // `Off` in those corners (zero pack net rate). Deriving either
-        // column from checkpointed state — `last_mode`, the port sign —
-        // therefore diverges from the saved state exactly where the
-        // dwelling's islanding reads them: `island_source_available`
-        // gates on both the dispatch-presence flag and the delivered
-        // export, so a faithful restore needs both columns verbatim;
-        // this corner is what proved the earlier `last_mode` derivation
-        // unfaithful.
-        self.v2l_active = cp.v2l_active;
-        self.v2l_power_w = cp.v2l_power_w;
-        // The away session's actual intake is checkpointed and restored
-        // verbatim (the same lossless pattern): it is the charge-side
-        // counterpart of `v2l_power_w` — the documented way away charging
-        // is observed (`AWAY_CHARGE_POWER_KW`) — and its basis (the away
-        // charge leg) is not derivable at restore (the away state
-        // publishes zero port power, so no checkpointed column
-        // reconstructs it). Leaving it zeroed would misreport an active
-        // away session as drawing nothing until the next step recomputes
-        // the leg — the same restored-state-disagrees-with-saved-state
-        // family the heater draw, reactive flow, and V2L dispatch state
-        // fixes closed.
-        self.away_charge_actual_w = cp.away_charge_actual_w;
-        // The ohmic loss and pack-side net rate are step outcomes the
-        // next step recomputes from live state; the heater draw and the
-        // reactive flow are step-published values restored verbatim (the
-        // lossless pattern — see the comments at their restore sites).
-        // The step keys the reactive computation on the **inverter leg** —
-        // the charge/export conversion only, because the DC-fed pack
-        // heater is resistive and produces no vars and consumes no kVA
-        // headroom — and that basis is not derivable at restore (the
-        // heater draw that splits the port total into leg + heater
-        // AC-equivalent is transient step state). Recomputing over the
-        // restored port total — the heater-inclusive basis — would
-        // attribute the heater's watts to the inverter: inflating the
-        // power-factor baseline in idle preconditioning (vars from a
-        // resistive load) and zeroing the kVA headroom a commanded
-        // q-setpoint needs at a bound-binding session. The verbatim
-        // restore keeps the published (mode, flows) pair both
-        // guard-valid and faithful to the step-published values.
-        self.reactive_power_var = cp.reactive_power_var;
-        self.ohmic_loss_w = 0.0;
-        self.pack_net_charge_w = 0.0;
-        self.q_source = cp.q_source;
-        self.der1547_vv_q_pu = 0.0;
-        self.der1547_vw_limit_pu = 0.0;
-
-        self.write_telemetry();
-        self.core_output = {
-            CoreOutput {
-                flows: CoreFlows {
-                    electric_w: Some(ElectricPower::Bidirectional(self.active_power_w)),
-                    reactive_power_var: Some(self.reactive_power_var),
-                    fuel_w: None,
-                    thermal_output_w: None,
-                    sensible_cooling_w: None,
-                    latent_cooling_w: None,
-                },
-                state: CoreState {
-                    operating_mode: Some(self.last_mode),
-                    soc: Soc::try_from(self.soc).ok(),
-                    speed_index: None,
-                    setpoint_c: None,
-                },
-                performance: CorePerformance::default(),
-            }
-        };
-        // A restore lands on a fresh step boundary; any coordinated-site
-        // scratch is per-step runtime state and must not survive it.
-        self.site_export_allowance_w = f64::INFINITY;
-        self.local_net_w = None;
-        Ok(())
+        self.apply_checkpoint(cp)
     }
 
     fn checkpoint_version() -> u32 {

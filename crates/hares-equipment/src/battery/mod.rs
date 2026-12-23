@@ -6,6 +6,7 @@
 
 pub mod catalog;
 pub mod config;
+mod continuity;
 pub(crate) mod degradation;
 pub(crate) mod hybrid;
 pub mod ocv;
@@ -34,6 +35,7 @@ use crate::{
 };
 
 pub use config::BatteryConfig;
+pub use continuity::BatteryContinuityState;
 pub use ocv::{OcvTable, UNegTable};
 
 use degradation::{DegradationState, RainflowCounter};
@@ -294,7 +296,7 @@ impl CapacityDerateModel {
 // Serializable battery state for checkpointing
 // ---------------------------------------------------------------------------
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct BatteryCheckpoint {
     soc: f64,
     cell_temp_c: f64,
@@ -462,6 +464,13 @@ pub struct Battery {
     standby_power_w: f64,
     min_soc: f64,
     max_soc: f64,
+    /// The configured `initial_soc`, before clamping, so a changed-capacity
+    /// continuity transfer computes its added charge from the configured
+    /// starting point.
+    configured_initial_soc: Option<f64>,
+    /// Whether the config pinned `initial_cell_temp_c`; an unset one lets a
+    /// changed-capacity continuity transfer keep the donor pack temperature.
+    initial_cell_temp_configured: bool,
     /// Maximum charge power drawn from the grid (kW). None = unlimited.
     /// OCHRE `import_limit`: clamps battery charging to prevent excessive grid import.
     import_limit_w: Option<f64>,
@@ -742,6 +751,8 @@ impl Battery {
             standby_power_w: DEFAULT_STANDBY_POWER_W,
             min_soc: DEFAULT_MIN_SOC,
             max_soc: DEFAULT_MAX_SOC,
+            configured_initial_soc: None,
+            initial_cell_temp_configured: false,
             import_limit_w: None,
             export_limit_w: None,
             charge_efficiency: default_one_way_eta(),
@@ -1589,6 +1600,8 @@ impl Battery {
         self.standby_power_w = c.standby_power_w.unwrap_or(DEFAULT_STANDBY_POWER_W);
         self.min_soc = c.min_soc.unwrap_or(DEFAULT_MIN_SOC);
         self.max_soc = c.max_soc.unwrap_or(DEFAULT_MAX_SOC);
+        self.configured_initial_soc = c.initial_soc;
+        self.initial_cell_temp_configured = c.initial_cell_temp_c.is_some();
         self.import_limit_w = c.import_limit_w;
         self.export_limit_w = c.export_limit_w;
         self.heater_power_w = c.heater_power_w.unwrap_or(DEFAULT_HEATER_POWER_W);
@@ -3341,6 +3354,350 @@ impl Battery {
     }
 }
 
+impl Battery {
+    /// Builds the serialized checkpoint payload from the live pack state.
+    fn checkpoint(&self) -> BatteryCheckpoint {
+        BatteryCheckpoint {
+            soc: self.soc,
+            cell_temp_c: self.cell_temp_c,
+            heater_active: self.heater_active,
+            // A disconnected checkpoint restores with zero flow, so an
+            // active mode becomes Standby. Preserve an already idle Off
+            // or Standby and leave the live last-step outcome untouched.
+            mode: if !self.grid_connected
+                && matches!(
+                    self.mode,
+                    OperatingMode::Charging | OperatingMode::Discharging
+                ) {
+                OperatingMode::Standby
+            } else {
+                self.mode
+            },
+            degradation: self.degradation.clone(),
+            rainflow: self.rainflow.clone(),
+            self_consumption_enabled: self.self_consumption_enabled,
+            solar_only_charging: self.solar_only_charging,
+            grid_connected: self.grid_connected,
+            power_setpoint_w: self.power_setpoint_w,
+            soc_target: self.soc_target,
+            soc_target_min: self.soc_target_min,
+            soc_target_max: self.soc_target_max,
+            last_daily_update_day: self.last_daily_update_day,
+            import_limit_w: self.import_limit_w,
+            export_limit_w: self.export_limit_w,
+            dr_level: self.dr_level,
+            dr_duration_remaining_s: self.dr_duration_remaining_s,
+            external_power_limit_w: self.external_power_limit_w,
+            q_setpoint_var: self.q_setpoint_var,
+            q_setpoint_source: self.q_setpoint_source,
+            power_factor: self.power_factor,
+            reactive_mode: self.reactive_mode,
+            reactive_online: self.reactive_online,
+            q_source: self.telemetry.get(tk::Q_SOURCE).unwrap_or(0.0),
+            inverter_capacity_va: self.inverter_capacity_va,
+            inverter_priority_override: self.inverter_priority_override,
+            der1547: self.der1547.as_ref().map(Der1547Controller::snapshot),
+            der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
+            der1547_unconfigured_warned: self.der1547_unconfigured_warned,
+            der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
+            dc_pv_soiling_state: self.harvest.soiling_state().cloned(),
+            charge_power_limit_w: self.charge_power_limit_w,
+        }
+    }
+
+    /// Validates a decoded checkpoint and applies it to the live pack.
+    ///
+    /// Every validation runs before any mutation, so a rejected checkpoint
+    /// leaves the live inverter, pack state and controller exactly as they
+    /// were. Shared by checkpoint restore and `Preserve` continuity.
+    fn apply_checkpoint(&mut self, cp: BatteryCheckpoint) -> crate::Result<()> {
+        // Validate the whole payload before anything mutates: a rejected
+        // checkpoint leaves the live inverter, pack state and controller
+        // exactly as they were.
+        let owner = self.descriptor.name.as_str();
+        if !(cp.power_factor.is_finite() && cp.power_factor > 0.0 && cp.power_factor <= 1.0) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: Battery checkpoint power_factor {} is not a displacement power \
+                 factor in (0, 1]",
+                cp.power_factor
+            )));
+        }
+        if cp.q_setpoint_var.is_some_and(|q_var| !q_var.is_finite()) {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: Battery checkpoint q_setpoint_var {:?} is not a finite \
+                 reactive-power setpoint",
+                cp.q_setpoint_var
+            )));
+        }
+        let reactive_authority_valid = match cp.reactive_mode {
+            ReactiveControlMode::ExternalQ => {
+                cp.q_setpoint_var.is_some()
+                    && matches!(
+                        cp.q_setpoint_source,
+                        Q_SOURCE_REACTIVE_SETPOINT | Q_SOURCE_POWER_SETPOINT
+                    )
+            }
+            ReactiveControlMode::Automatic | ReactiveControlMode::PowerFactor => {
+                cp.q_setpoint_var.is_none() && cp.q_setpoint_source == 0
+            }
+        };
+        if !reactive_authority_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: Battery checkpoint reactive authority is inconsistent: mode \
+                 {:?}, q_setpoint_var {:?}, q_setpoint_source {}",
+                cp.reactive_mode, cp.q_setpoint_var, cp.q_setpoint_source
+            )));
+        }
+        if !(cp.inverter_capacity_va.is_finite()
+            && cp.inverter_capacity_va >= self.der_active_rating_w)
+        {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: Battery checkpoint inverter_capacity_va {} VA is not a finite \
+                 apparent-power rating of at least the active-power rating ({} W)",
+                cp.inverter_capacity_va, self.der_active_rating_w
+            )));
+        }
+        let der1547 = match cp.der1547 {
+            Some(snapshot) => {
+                let settings = snapshot.settings.to_settings();
+                let mut controller = Der1547Controller::new(
+                    &settings,
+                    Der1547Technology::EnergyStorage,
+                    self.der_rating(cp.inverter_capacity_va),
+                    owner,
+                    self.service_nominal_freq_hz,
+                )?;
+                controller.restore_snapshot(snapshot, owner)?;
+                Some(controller)
+            }
+            None => None,
+        };
+        let volt_var_configured = der1547
+            .as_ref()
+            .is_some_and(|controller| controller.tables().volt_var.is_some());
+        let q_source_valid = if cp.reactive_online {
+            cp.q_source
+                == reactive_q_source_code(
+                    cp.reactive_mode,
+                    cp.q_setpoint_source,
+                    cp.power_factor,
+                    volt_var_configured,
+                )
+        } else {
+            cp.q_source == 0.0
+        };
+        if !q_source_valid {
+            return Err(HaresError::Equipment(format!(
+                "{owner}: Battery checkpoint reactive source {} is inconsistent with mode {:?} \
+                 and reactive-online state {}",
+                cp.q_source, cp.reactive_mode, cp.reactive_online
+            )));
+        }
+        self.soc = cp.soc;
+        self.cell_temp_c = cp.cell_temp_c;
+        self.heater_active = cp.heater_active;
+        self.mode = cp.mode;
+        self.degradation = cp.degradation;
+        self.rainflow = cp.rainflow;
+        self.self_consumption_enabled = cp.self_consumption_enabled;
+        self.solar_only_charging = cp.solar_only_charging;
+        self.grid_connected = cp.grid_connected;
+        self.power_setpoint_w = cp.power_setpoint_w;
+        self.soc_target = cp.soc_target;
+        self.soc_target_min = cp.soc_target_min;
+        self.soc_target_max = cp.soc_target_max;
+        self.last_daily_update_day = cp.last_daily_update_day;
+        self.import_limit_w = cp.import_limit_w;
+        self.export_limit_w = cp.export_limit_w;
+        self.dr_level = cp.dr_level;
+        self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
+        self.external_power_limit_w = cp.external_power_limit_w;
+        self.charge_power_limit_w = cp.charge_power_limit_w;
+        self.q_setpoint_var = cp.q_setpoint_var;
+        self.q_setpoint_source = cp.q_setpoint_source;
+        self.set_power_factor(cp.power_factor);
+        self.reactive_mode = cp.reactive_mode;
+        self.reactive_online = cp.reactive_online;
+        self.inverter_capacity_va = cp.inverter_capacity_va;
+        self.inverter_priority_override = cp.inverter_priority_override;
+        self.der1547 = der1547;
+        self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;
+        self.der1547_unconfigured_warned = cp.der1547_unconfigured_warned;
+        self.der1547_unconfigured_in_excursion = cp.der1547_unconfigured_in_excursion;
+
+        // Restore the DC-coupled PV soiling state and clear the ephemeral
+        // prepared-PV scratch: a restored battery re-harvests on its next step
+        // rather than replaying a stale pre-checkpoint harvest.
+        self.harvest.restore_soiling(
+            self.harvest.soiling_config().cloned(),
+            cp.dc_pv_soiling_state,
+        );
+        self.prepared_harvest_w = None;
+        self.prepared_pv_availability_w = None;
+        self.power_attribution = None;
+        self.site_export_allowances = EquipmentSiteExportAllowances::default();
+
+        // Recompute capacity_kwh_nominal from rated capacity and restored SOH.
+        let soh = 1.0 - self.degradation.capacity_fade_fraction();
+        self.capacity_j_nominal = self.capacity_j_rated * soh;
+
+        // The checkpoint does not carry the step's power — the Battery's
+        // power is control-state-dependent (self-consumption follows the
+        // live net load, which the restore has not yet seen) — so the
+        // restore-instant output publishes zero electric flow. A restored
+        // active power mode (`Charging`/`Discharging`) paired with zero
+        // flows is a mode/flow guard violation (Rule 1: active mode with
+        // no flow), so the truthful restore-instant mode for a battery
+        // with nothing flowing is its own idle state, `Standby`; the next
+        // step re-derives the mode from actual power. (The EV's restore
+        // instead recomputes the latched flow itself — its port power IS
+        // latched state; the Battery's is not. A var-only Battery
+        // checkpoint can never carry an active mode — its classifier keys
+        // on the power sign alone and reports `Standby` at zero real
+        // power — so no var face exists to restore here.)
+        if matches!(
+            self.mode,
+            OperatingMode::Charging | OperatingMode::Discharging
+        ) {
+            self.mode = OperatingMode::Standby;
+        }
+
+        // Recompute all derived telemetry from restored state so no fields are stale.
+        self.telemetry.set(tk::SOC, self.soc);
+        self.telemetry.set(tk::CELL_TEMP_C, self.cell_temp_c);
+        self.telemetry
+            .set(tk::CYCLE_COUNT, self.rainflow.total_cycles());
+        self.telemetry.set(
+            tk::CAPACITY_FADE_PCT,
+            self.degradation.capacity_fade_fraction() * 100.0,
+        );
+        self.telemetry
+            .set(tk::DISCHARGE_DERATE, self.discharge_derate_factor());
+        self.telemetry.set(
+            tk::CAPACITY_DERATE,
+            self.capacity_derate_model.evaluate(self.cell_temp_c),
+        );
+        // active_power_w, ohmic_loss_w, heater_power_w are operational -- reset to
+        // idle defaults; they will be updated on the next step() call.
+        self.telemetry.set(
+            tk::HEATER_POWER_W,
+            if self.heater_active {
+                self.heater_power_w
+            } else {
+                0.0
+            },
+        );
+        self.telemetry
+            .set(tk::STANDBY_POWER_W, self.standby_power_w);
+        self.telemetry.set(tk::OPERATING_MODE, self.mode.as_code());
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.active_power_kw,
+            tk::ACTIVE_POWER_KW,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.ohmic_loss_w,
+            tk::OHMIC_LOSS_W,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.terminal_voltage_v,
+            tk::TERMINAL_VOLTAGE_V,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.current_a,
+            tk::CURRENT_A,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.reactive_power_kvar,
+            tk::REACTIVE_POWER_KVAR,
+            0.0,
+        );
+        let (tripped, reason, ride_through_s, enter_service_s, fw_adj_pu) = self
+            .der1547
+            .as_ref()
+            .map(|controller| {
+                let state = controller.state();
+                (
+                    state.tripped,
+                    state.trip_reason,
+                    state.max_accumulator_s(),
+                    state.es_s,
+                    state.last_fw_adj_pu,
+                )
+            })
+            .unwrap_or((false, 0, 0.0, 0.0, 0.0));
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_tripped,
+            tk::DER1547_TRIPPED,
+            f64::from(tripped),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_trip_reason,
+            tk::DER1547_TRIP_REASON,
+            f64::from(reason),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_ride_through_s,
+            tk::DER1547_RIDE_THROUGH_S,
+            ride_through_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_enter_service_s,
+            tk::DER1547_ENTER_SERVICE_S,
+            enter_service_s,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_fw_adj_pu,
+            tk::DER1547_FW_ADJ_PU,
+            fw_adj_pu,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_unconfigured_excursions,
+            tk::DER1547_UNCONFIGURED_EXCURSIONS,
+            f64::from(self.der1547_unconfigured_excursions),
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.q_source,
+            tk::Q_SOURCE,
+            cp.q_source,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_vv_q_pu,
+            tk::DER1547_VV_Q_PU,
+            0.0,
+        );
+        self.telemetry.set_existing_cached(
+            &mut self.telemetry_caches.der1547_vw_limit_pu,
+            tk::DER1547_VW_LIMIT_PU,
+            0.0,
+        );
+        // Telemetry fields are recomputed on next step; not restored from checkpoint.
+        // active_power_w, ohmic_loss_w, terminal_voltage_v, current_a reset to idle
+        // defaults above and will be updated on the next step() call.
+        self.core_output = CoreOutput {
+            flows: CoreFlows {
+                electric_w: Some(ElectricPower::Bidirectional(0.0)),
+                reactive_power_var: Some(0.0),
+                fuel_w: None,
+                thermal_output_w: None,
+                sensible_cooling_w: None,
+                latent_cooling_w: None,
+            },
+            state: CoreState {
+                operating_mode: Some(self.mode),
+                soc: Soc::try_from(self.soc).ok(),
+                speed_index: None,
+                setpoint_c: None,
+            },
+            performance: CorePerformance::default(),
+        };
+        Ok(())
+    }
+}
+
 impl Equipment for Battery {
     fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
         vec![
@@ -4216,6 +4573,17 @@ impl Equipment for Battery {
         )))
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(continuity::capture(self))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        continuity::apply(self, state)
+    }
+
     fn actor_seed(&self) -> Option<crate::ActorSeed> {
         if matches!(self.bms_mode, BmsMode::Manual) {
             return None;
@@ -4259,56 +4627,7 @@ impl Equipment for Battery {
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
-        try_save_versioned(
-            &BatteryCheckpoint {
-                soc: self.soc,
-                cell_temp_c: self.cell_temp_c,
-                heater_active: self.heater_active,
-                // A disconnected checkpoint restores with zero flow, so an
-                // active mode becomes Standby. Preserve an already idle Off
-                // or Standby and leave the live last-step outcome untouched.
-                mode: if !self.grid_connected
-                    && matches!(
-                        self.mode,
-                        OperatingMode::Charging | OperatingMode::Discharging
-                    ) {
-                    OperatingMode::Standby
-                } else {
-                    self.mode
-                },
-                degradation: self.degradation.clone(),
-                rainflow: self.rainflow.clone(),
-                self_consumption_enabled: self.self_consumption_enabled,
-                solar_only_charging: self.solar_only_charging,
-                grid_connected: self.grid_connected,
-                power_setpoint_w: self.power_setpoint_w,
-                soc_target: self.soc_target,
-                soc_target_min: self.soc_target_min,
-                soc_target_max: self.soc_target_max,
-                last_daily_update_day: self.last_daily_update_day,
-                import_limit_w: self.import_limit_w,
-                export_limit_w: self.export_limit_w,
-                dr_level: self.dr_level,
-                dr_duration_remaining_s: self.dr_duration_remaining_s,
-                external_power_limit_w: self.external_power_limit_w,
-                q_setpoint_var: self.q_setpoint_var,
-                q_setpoint_source: self.q_setpoint_source,
-                power_factor: self.power_factor,
-                reactive_mode: self.reactive_mode,
-                reactive_online: self.reactive_online,
-                q_source: self.telemetry.get(tk::Q_SOURCE).unwrap_or(0.0),
-                inverter_capacity_va: self.inverter_capacity_va,
-                inverter_priority_override: self.inverter_priority_override,
-                der1547: self.der1547.as_ref().map(Der1547Controller::snapshot),
-                der1547_unconfigured_excursions: self.der1547_unconfigured_excursions,
-                der1547_unconfigured_warned: self.der1547_unconfigured_warned,
-                der1547_unconfigured_in_excursion: self.der1547_unconfigured_in_excursion,
-                dc_pv_soiling_state: self.harvest.soiling_state().cloned(),
-                charge_power_limit_w: self.charge_power_limit_w,
-            },
-            Self::checkpoint_version(),
-            "Battery",
-        )
+        try_save_versioned(&self.checkpoint(), Self::checkpoint_version(), "Battery")
     }
 
     fn save_rollback_state(&self) -> crate::Result<EquipmentRollback> {
@@ -4341,290 +4660,7 @@ impl Equipment for Battery {
             "Battery",
             self.descriptor().id,
         )?;
-        // Validate the whole payload before anything mutates: a rejected
-        // checkpoint leaves the live inverter, pack state and controller
-        // exactly as they were.
-        let owner = self.descriptor.name.as_str();
-        if !(cp.power_factor.is_finite() && cp.power_factor > 0.0 && cp.power_factor <= 1.0) {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: Battery checkpoint power_factor {} is not a displacement power \
-                 factor in (0, 1]",
-                cp.power_factor
-            )));
-        }
-        if cp.q_setpoint_var.is_some_and(|q_var| !q_var.is_finite()) {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: Battery checkpoint q_setpoint_var {:?} is not a finite \
-                 reactive-power setpoint",
-                cp.q_setpoint_var
-            )));
-        }
-        let reactive_authority_valid = match cp.reactive_mode {
-            ReactiveControlMode::ExternalQ => {
-                cp.q_setpoint_var.is_some()
-                    && matches!(
-                        cp.q_setpoint_source,
-                        Q_SOURCE_REACTIVE_SETPOINT | Q_SOURCE_POWER_SETPOINT
-                    )
-            }
-            ReactiveControlMode::Automatic | ReactiveControlMode::PowerFactor => {
-                cp.q_setpoint_var.is_none() && cp.q_setpoint_source == 0
-            }
-        };
-        if !reactive_authority_valid {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: Battery checkpoint reactive authority is inconsistent: mode \
-                 {:?}, q_setpoint_var {:?}, q_setpoint_source {}",
-                cp.reactive_mode, cp.q_setpoint_var, cp.q_setpoint_source
-            )));
-        }
-        if !(cp.inverter_capacity_va.is_finite()
-            && cp.inverter_capacity_va >= self.der_active_rating_w)
-        {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: Battery checkpoint inverter_capacity_va {} VA is not a finite \
-                 apparent-power rating of at least the active-power rating ({} W)",
-                cp.inverter_capacity_va, self.der_active_rating_w
-            )));
-        }
-        let der1547 = match cp.der1547 {
-            Some(snapshot) => {
-                let settings = snapshot.settings.to_settings();
-                let mut controller = Der1547Controller::new(
-                    &settings,
-                    Der1547Technology::EnergyStorage,
-                    self.der_rating(cp.inverter_capacity_va),
-                    owner,
-                    self.service_nominal_freq_hz,
-                )?;
-                controller.restore_snapshot(snapshot, owner)?;
-                Some(controller)
-            }
-            None => None,
-        };
-        let volt_var_configured = der1547
-            .as_ref()
-            .is_some_and(|controller| controller.tables().volt_var.is_some());
-        let q_source_valid = if cp.reactive_online {
-            cp.q_source
-                == reactive_q_source_code(
-                    cp.reactive_mode,
-                    cp.q_setpoint_source,
-                    cp.power_factor,
-                    volt_var_configured,
-                )
-        } else {
-            cp.q_source == 0.0
-        };
-        if !q_source_valid {
-            return Err(HaresError::Equipment(format!(
-                "{owner}: Battery checkpoint reactive source {} is inconsistent with mode {:?} \
-                 and reactive-online state {}",
-                cp.q_source, cp.reactive_mode, cp.reactive_online
-            )));
-        }
-        self.soc = cp.soc;
-        self.cell_temp_c = cp.cell_temp_c;
-        self.heater_active = cp.heater_active;
-        self.mode = cp.mode;
-        self.degradation = cp.degradation;
-        self.rainflow = cp.rainflow;
-        self.self_consumption_enabled = cp.self_consumption_enabled;
-        self.solar_only_charging = cp.solar_only_charging;
-        self.grid_connected = cp.grid_connected;
-        self.power_setpoint_w = cp.power_setpoint_w;
-        self.soc_target = cp.soc_target;
-        self.soc_target_min = cp.soc_target_min;
-        self.soc_target_max = cp.soc_target_max;
-        self.last_daily_update_day = cp.last_daily_update_day;
-        self.import_limit_w = cp.import_limit_w;
-        self.export_limit_w = cp.export_limit_w;
-        self.dr_level = cp.dr_level;
-        self.dr_duration_remaining_s = cp.dr_duration_remaining_s;
-        self.external_power_limit_w = cp.external_power_limit_w;
-        self.charge_power_limit_w = cp.charge_power_limit_w;
-        self.q_setpoint_var = cp.q_setpoint_var;
-        self.q_setpoint_source = cp.q_setpoint_source;
-        self.set_power_factor(cp.power_factor);
-        self.reactive_mode = cp.reactive_mode;
-        self.reactive_online = cp.reactive_online;
-        self.inverter_capacity_va = cp.inverter_capacity_va;
-        self.inverter_priority_override = cp.inverter_priority_override;
-        self.der1547 = der1547;
-        self.der1547_unconfigured_excursions = cp.der1547_unconfigured_excursions;
-        self.der1547_unconfigured_warned = cp.der1547_unconfigured_warned;
-        self.der1547_unconfigured_in_excursion = cp.der1547_unconfigured_in_excursion;
-
-        // Restore the DC-coupled PV soiling state and clear the ephemeral
-        // prepared-PV scratch: a restored battery re-harvests on its next step
-        // rather than replaying a stale pre-checkpoint harvest.
-        self.harvest.restore_soiling(
-            self.harvest.soiling_config().cloned(),
-            cp.dc_pv_soiling_state,
-        );
-        self.prepared_harvest_w = None;
-        self.prepared_pv_availability_w = None;
-        self.power_attribution = None;
-        self.site_export_allowances = EquipmentSiteExportAllowances::default();
-
-        // Recompute capacity_kwh_nominal from rated capacity and restored SOH.
-        let soh = 1.0 - self.degradation.capacity_fade_fraction();
-        self.capacity_j_nominal = self.capacity_j_rated * soh;
-
-        // The checkpoint does not carry the step's power — the Battery's
-        // power is control-state-dependent (self-consumption follows the
-        // live net load, which the restore has not yet seen) — so the
-        // restore-instant output publishes zero electric flow. A restored
-        // active power mode (`Charging`/`Discharging`) paired with zero
-        // flows is a mode/flow guard violation (Rule 1: active mode with
-        // no flow), so the truthful restore-instant mode for a battery
-        // with nothing flowing is its own idle state, `Standby`; the next
-        // step re-derives the mode from actual power. (The EV's restore
-        // instead recomputes the latched flow itself — its port power IS
-        // latched state; the Battery's is not. A var-only Battery
-        // checkpoint can never carry an active mode — its classifier keys
-        // on the power sign alone and reports `Standby` at zero real
-        // power — so no var face exists to restore here.)
-        if matches!(
-            self.mode,
-            OperatingMode::Charging | OperatingMode::Discharging
-        ) {
-            self.mode = OperatingMode::Standby;
-        }
-
-        // Recompute all derived telemetry from restored state so no fields are stale.
-        self.telemetry.set(tk::SOC, self.soc);
-        self.telemetry.set(tk::CELL_TEMP_C, self.cell_temp_c);
-        self.telemetry
-            .set(tk::CYCLE_COUNT, self.rainflow.total_cycles());
-        self.telemetry.set(
-            tk::CAPACITY_FADE_PCT,
-            self.degradation.capacity_fade_fraction() * 100.0,
-        );
-        self.telemetry
-            .set(tk::DISCHARGE_DERATE, self.discharge_derate_factor());
-        self.telemetry.set(
-            tk::CAPACITY_DERATE,
-            self.capacity_derate_model.evaluate(self.cell_temp_c),
-        );
-        // active_power_w, ohmic_loss_w, heater_power_w are operational -- reset to
-        // idle defaults; they will be updated on the next step() call.
-        self.telemetry.set(
-            tk::HEATER_POWER_W,
-            if self.heater_active {
-                self.heater_power_w
-            } else {
-                0.0
-            },
-        );
-        self.telemetry
-            .set(tk::STANDBY_POWER_W, self.standby_power_w);
-        self.telemetry.set(tk::OPERATING_MODE, self.mode.as_code());
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.active_power_kw,
-            tk::ACTIVE_POWER_KW,
-            0.0,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.ohmic_loss_w,
-            tk::OHMIC_LOSS_W,
-            0.0,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.terminal_voltage_v,
-            tk::TERMINAL_VOLTAGE_V,
-            0.0,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.current_a,
-            tk::CURRENT_A,
-            0.0,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.reactive_power_kvar,
-            tk::REACTIVE_POWER_KVAR,
-            0.0,
-        );
-        let (tripped, reason, ride_through_s, enter_service_s, fw_adj_pu) = self
-            .der1547
-            .as_ref()
-            .map(|controller| {
-                let state = controller.state();
-                (
-                    state.tripped,
-                    state.trip_reason,
-                    state.max_accumulator_s(),
-                    state.es_s,
-                    state.last_fw_adj_pu,
-                )
-            })
-            .unwrap_or((false, 0, 0.0, 0.0, 0.0));
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_tripped,
-            tk::DER1547_TRIPPED,
-            f64::from(tripped),
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_trip_reason,
-            tk::DER1547_TRIP_REASON,
-            f64::from(reason),
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_ride_through_s,
-            tk::DER1547_RIDE_THROUGH_S,
-            ride_through_s,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_enter_service_s,
-            tk::DER1547_ENTER_SERVICE_S,
-            enter_service_s,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_fw_adj_pu,
-            tk::DER1547_FW_ADJ_PU,
-            fw_adj_pu,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_unconfigured_excursions,
-            tk::DER1547_UNCONFIGURED_EXCURSIONS,
-            f64::from(self.der1547_unconfigured_excursions),
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.q_source,
-            tk::Q_SOURCE,
-            cp.q_source,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_vv_q_pu,
-            tk::DER1547_VV_Q_PU,
-            0.0,
-        );
-        self.telemetry.set_existing_cached(
-            &mut self.telemetry_caches.der1547_vw_limit_pu,
-            tk::DER1547_VW_LIMIT_PU,
-            0.0,
-        );
-        // Telemetry fields are recomputed on next step; not restored from checkpoint.
-        // active_power_w, ohmic_loss_w, terminal_voltage_v, current_a reset to idle
-        // defaults above and will be updated on the next step() call.
-        self.core_output = CoreOutput {
-            flows: CoreFlows {
-                electric_w: Some(ElectricPower::Bidirectional(0.0)),
-                reactive_power_var: Some(0.0),
-                fuel_w: None,
-                thermal_output_w: None,
-                sensible_cooling_w: None,
-                latent_cooling_w: None,
-            },
-            state: CoreState {
-                operating_mode: Some(self.mode),
-                soc: Soc::try_from(self.soc).ok(),
-                speed_index: None,
-                setpoint_c: None,
-            },
-            performance: CorePerformance::default(),
-        };
-        Ok(())
+        self.apply_checkpoint(cp)
     }
 
     /// Read-only pre-flight: the capability gate plus the same hardware-limit
@@ -5235,7 +5271,7 @@ mod tests {
     use crate::hvac::thermostat::{ThermalSetpoints, ThermostatFsm};
     use crate::{Equipment, EquipmentConfig};
 
-    fn base_env() -> EnvironmentState {
+    pub(super) fn base_env() -> EnvironmentState {
         EnvironmentState {
             ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
             zones: vec![ZoneState {
@@ -5283,13 +5319,13 @@ mod tests {
         }
     }
 
-    fn warm_env() -> EnvironmentState {
+    pub(super) fn warm_env() -> EnvironmentState {
         let mut env = base_env();
         env.weather.outdoor_temp_c = 25.0;
         env
     }
 
-    fn battery_config(overrides: &[(&str, f64)]) -> EquipmentConfig {
+    pub(super) fn battery_config(overrides: &[(&str, f64)]) -> EquipmentConfig {
         let mut cfg = BatteryConfig {
             backed_buses: None,
             der_1547: None,
@@ -5373,7 +5409,10 @@ mod tests {
         EquipmentConfig::from_typed("Test Battery".to_string(), "Battery".to_string(), cfg).unwrap()
     }
 
-    fn typed_battery_config(chemistry: Option<&str>, bms_mode: Option<BmsMode>) -> EquipmentConfig {
+    pub(super) fn typed_battery_config(
+        chemistry: Option<&str>,
+        bms_mode: Option<BmsMode>,
+    ) -> EquipmentConfig {
         let cfg = BatteryConfig {
             backed_buses: None,
             der_1547: None,

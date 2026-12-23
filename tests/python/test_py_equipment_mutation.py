@@ -3276,3 +3276,265 @@ def test_replace_water_heater_preserve_fails_closed_atomically():
             # Intentional positional call checks keyword-only enforcement.
             True,  # type: ignore[reportCallIssue]
         )
+
+
+def test_replace_battery_preserve_transfers_state_and_conserves_capacity_change():
+    from hares import Battery
+
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "TestBat"
+    dw.add_battery(
+        Battery(
+            target,
+            capacity_j=36_000_000,
+            initial_soc=0.6,
+            bms_mode="Manual",
+            standby_power_w=0.0,
+            self_discharge_pct_per_day=0.0,
+        )
+    )
+    dw.step()
+    donor = _equipment_telemetry(dw, target)
+    donor_soc = donor["soc"]
+    donor_fade = donor["capacity_fade_pct"]
+
+    dw.replace_equipment(
+        target,
+        Battery(
+            target,
+            capacity_j=36_000_000,
+            initial_soc=0.2,
+            bms_mode="Manual",
+            standby_power_w=0.0,
+            self_discharge_pct_per_day=0.0,
+        ),
+        transfer_state=True,
+    )
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["soc"] == donor_soc
+    assert preserved["capacity_fade_pct"] == donor_fade
+
+    dw.replace_equipment(
+        target,
+        Battery(
+            target,
+            capacity_j=36_000_000,
+            initial_soc=0.2,
+            bms_mode="Manual",
+            standby_power_w=0.0,
+            self_discharge_pct_per_day=0.0,
+        )
+    )
+    fresh = _equipment_telemetry(dw, target)
+    assert fresh["soc"] == pytest.approx(0.2, abs=1e-9)
+
+
+def test_replace_battery_preserve_expansion_conserves_stored_joules():
+    from hares import Battery
+
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "GrowBat"
+    old_capacity_j = 36_000_000.0
+    new_capacity_j = 54_000_000.0
+    dw.add_battery(
+        Battery(
+            target,
+            capacity_j=old_capacity_j,
+            initial_soc=0.5,
+            bms_mode="Manual",
+        )
+    )
+    dw.replace_equipment(
+        target,
+        Battery(
+            target,
+            capacity_j=new_capacity_j,
+            initial_soc=0.4,
+            max_charge_w=6000.0,
+            bms_mode="Manual",
+        ),
+        transfer_state=True,
+    )
+    expected_soc = (0.5 * old_capacity_j + 0.4 * (new_capacity_j - old_capacity_j)) / new_capacity_j
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["soc"] == pytest.approx(expected_soc, rel=1e-12, abs=1e-12)
+    assert preserved["capacity_fade_pct"] == 0.0
+
+
+def test_replace_battery_preserve_feasible_shrink_conserves_stored_joules():
+    from hares import Battery
+
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "ShrinkBat"
+    old_capacity_j = 36_000_000.0
+    new_capacity_j = 24_000_000.0
+    dw.add_battery(
+        Battery(target, capacity_j=old_capacity_j, initial_soc=0.5, bms_mode="Manual")
+    )
+
+    dw.replace_equipment(
+        target,
+        Battery(target, capacity_j=new_capacity_j, initial_soc=0.4, bms_mode="Manual"),
+        transfer_state=True,
+    )
+
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["soc"] == pytest.approx(0.75, abs=1e-12)
+    assert preserved["soc"] * new_capacity_j == pytest.approx(
+        0.5 * old_capacity_j, abs=1e-6
+    )
+    assert preserved["capacity_fade_pct"] == 0.0
+
+
+def test_replace_battery_preserve_rejects_infeasible_shrink_and_chemistry_change():
+    from hares import Battery, BatteryChemistry
+
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "BadBat"
+    dw.add_battery(
+        Battery(target, capacity_j=36_000_000, initial_soc=0.9, bms_mode="Manual")
+    )
+    before = dw.save_state()
+    with pytest.raises(HaresEquipmentError, match="SOC"):
+        dw.replace_equipment(
+            target,
+            Battery(target, capacity_j=18_000_000, initial_soc=0.5, bms_mode="Manual"),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before
+
+    with pytest.raises(HaresEquipmentError, match="chemistry"):
+        dw.replace_equipment(
+            target,
+            Battery(
+                target,
+                capacity_j=36_000_000,
+                initial_soc=0.5,
+                chemistry=BatteryChemistry.Lfp,
+                bms_mode="Manual",
+            ),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before
+
+
+def test_replace_ev_preserve_l1_to_l2_transfers_state_and_adopts_l2_rating():
+    from hares import EV, ChargingLevel, EvDriverMode
+
+    dw = make_dwelling(
+        duration_s=7200,
+        time_res_s=900,
+        metrics=False,
+        verbosity=-1,
+        start_time="2019-07-01T12:00:00",
+    )
+    target = "TestEV"
+    common = {
+        "capacity_j": 270_000_000,
+        "initial_soc": 0.9,
+        "heater_power_w": 0.0,
+        "driver_mode": EvDriverMode.Manual,
+    }
+    dw.add_ev(
+        EV(
+            target,
+            capacity_j=270_000_000,
+            max_charging_power_w=1800.0,
+            charging_level=ChargingLevel.L1,
+            charger_capacity_va=1800.0,
+            initial_soc=0.35,
+            battery_temp_c=20.0,
+            heater_power_w=0.0,
+            driver_mode=EvDriverMode.Manual,
+        )
+    )
+    dw.step()
+    donor = _equipment_telemetry(dw, target)
+    donor_soc = donor["soc"]
+    donor_temp = donor["battery_temp_c"]
+    donor_connection = donor["connection_state"]
+
+    dw.replace_equipment(
+        target,
+        EV(
+            target,
+            capacity_j=270_000_000,
+            max_charging_power_w=7200.0,
+            charging_level=ChargingLevel.L2,
+            charger_capacity_va=7200.0,
+            initial_soc=0.9,
+            battery_temp_c=5.0,
+            heater_power_w=0.0,
+            driver_mode=EvDriverMode.Manual,
+        ),
+        transfer_state=True,
+    )
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["soc"] == donor_soc
+    assert preserved["battery_temp_c"] == donor_temp
+    assert preserved["connection_state"] == donor_connection
+
+    dw.step()
+    tel = dw.telemetry().equipment()
+    idx = tel["names"].index(target)
+    assert tel["power_w"][idx] > 5000.0, (
+        f"the L2 upgrade must charge near the 7.2 kW rating, got {tel['power_w'][idx]} W"
+    )
+
+    dw.replace_equipment(
+        target,
+        EV(
+            target,
+            **{**common, "capacity_j": 270_000_000, "initial_soc": 0.2},
+            max_charging_power_w=7200.0,
+            charging_level=ChargingLevel.L2,
+            charger_capacity_va=7200.0,
+            battery_temp_c=5.0,
+        ),
+    )
+    fresh = _equipment_telemetry(dw, target)
+    assert fresh["soc"] == pytest.approx(0.2, abs=0.02)
+
+
+def test_replace_ev_preserve_rejects_infeasible_capacity_and_chemistry_change():
+    from hares import EV, BatteryChemistry, EvDriverMode
+
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "BadEV"
+    dw.add_ev(
+        EV(
+            target,
+            capacity_j=270_000_000,
+            initial_soc=0.9,
+            chemistry=BatteryChemistry.Nmc,
+            driver_mode=EvDriverMode.Manual,
+        )
+    )
+    before = dw.save_state()
+    with pytest.raises(HaresEquipmentError, match="SOC"):
+        dw.replace_equipment(
+            target,
+            EV(
+                target,
+                capacity_j=135_000_000,
+                initial_soc=0.5,
+                chemistry=BatteryChemistry.Nmc,
+                driver_mode=EvDriverMode.Manual,
+            ),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before
+
+    with pytest.raises(HaresEquipmentError, match="chemistry"):
+        dw.replace_equipment(
+            target,
+            EV(
+                target,
+                capacity_j=270_000_000,
+                initial_soc=0.5,
+                chemistry=BatteryChemistry.Lfp,
+                driver_mode=EvDriverMode.Manual,
+            ),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before

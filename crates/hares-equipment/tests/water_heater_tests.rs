@@ -2559,7 +2559,9 @@ fn water_heater_continuity_transfers_mean_verbatim_and_warns_above_high_limit() 
     let state = donor
         .capture_continuity_state()
         .expect("a storage water heater captures continuity state");
-    let EquipmentContinuityState::WaterHeater(water_heater) = &state;
+    let EquipmentContinuityState::WaterHeater(water_heater) = &state else {
+        panic!("a storage water heater captures the water-heater continuity domain");
+    };
     assert_eq!(water_heater.mean_tank_temp_c, 70.0);
     assert_eq!(water_heater.draw_source_state, None);
     assert_eq!(water_heater.mains_source_state, None);
