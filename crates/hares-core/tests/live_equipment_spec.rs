@@ -2535,6 +2535,105 @@ fn live_autosized_hvac_matches_blueprint_capacity_after_warmup_and_stepping() {
 }
 
 #[test]
+fn live_autosized_cooling_matches_blueprint_with_iterative_exterior_skins() {
+    let warmup = hares_input::WarmupConfig {
+        min_days: 1,
+        max_days: 1,
+        ..Default::default()
+    };
+    let mut config = base_config_with(&base_fixture(), Duration::hours(6), None);
+    config.settings.sim_config.warmup = hares_input::Warmup::Converge(warmup);
+
+    type CoolingCase<'a> = (&'a str, &'a str, &'a [&'a str]);
+    let cases: &[CoolingCase<'_>] = &[
+        ("GSHP Cooler", "Auto GSHP Cooler", &["autosize_cooling"]),
+        (
+            "Air Conditioner",
+            "Auto Air Conditioner",
+            &["autosize_cooling"],
+        ),
+        ("Room AC", "Auto Room AC", &["autosize_cooling"]),
+    ];
+
+    let rated_capacity = |dwelling: &Dwelling, instance: &str| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == instance)
+            .unwrap_or_else(|| panic!("{instance} must be live"))
+            .resolved_parameters()
+            .into_iter()
+            .find(|parameter| parameter.name == "rated_capacity_w")
+            .unwrap_or_else(|| panic!("{instance} must report rated_capacity_w"))
+            .value
+    };
+    let assert_parity =
+        |live: &Dwelling, blueprint: &Dwelling, class: &str, instance: &str, phase: &str| {
+            let actual = rated_capacity(live, instance);
+            let expected = rated_capacity(blueprint, instance);
+            assert_eq!(
+                actual.to_bits(),
+                expected.to_bits(),
+                "{class}: {phase} live autosized rated_capacity_w must match blueprint assembly \
+             bitwise: live={actual}, blueprint={expected}"
+            );
+        };
+
+    for (class, instance, flags) in cases {
+        let spec = common::autosized_equipment_spec(class, instance, flags);
+
+        let mut builder =
+            DwellingBlueprintBuilder::from_config(config.clone()).expect("blueprint builder");
+        builder.remove_equipment_by_end_use(std::slice::from_ref(&EndUse::HVAC_COOLING));
+        builder
+            .add_equipment_spec(spec.clone())
+            .expect("blueprint accepts autosized cooling spec");
+        let built = builder.build().expect("blueprint dwelling builds");
+        assert!(
+            built
+                .thermal_solver()
+                .config()
+                .exterior_surfaces
+                .iter()
+                .any(|surface| surface.rad_frac > 0.0),
+            "{class}: fixture must configure at least one iterative exterior skin \
+             (rad_frac > 0.0) so the design-day parity test exercises the skin warm start"
+        );
+
+        let mut pre_step_live =
+            Dwelling::from_config(config.clone()).expect("pre-step live dwelling builds");
+        pre_step_live
+            .remove_equipment_by_end_use(std::slice::from_ref(&EndUse::HVAC_COOLING))
+            .expect("pre-step live clears existing cooling HVAC");
+        pre_step_live
+            .add_equipment_spec(spec.clone())
+            .expect("pre-step live accepts autosized cooling spec");
+        assert_parity(
+            &pre_step_live,
+            &built,
+            class,
+            instance,
+            "pre-step (post-warmup)",
+        );
+
+        let mut post_step_live =
+            Dwelling::from_config(config.clone()).expect("post-step live dwelling builds");
+        post_step_live
+            .remove_equipment_by_end_use(std::slice::from_ref(&EndUse::HVAC_COOLING))
+            .expect("post-step live clears existing cooling HVAC");
+        for _ in 0..8 {
+            post_step_live
+                .step()
+                .expect("live step advances thermal state");
+        }
+        post_step_live
+            .add_equipment_spec(spec)
+            .expect("post-step live accepts autosized cooling spec");
+        assert_parity(&post_step_live, &built, class, instance, "post-step");
+    }
+}
+
+#[test]
 fn removing_or_trait_replacing_a_furnace_reverts_paired_ac_shared_airflow() {
     let home = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
     let mut config = base_config_with(&home.join("building.xml"), Duration::hours(1), None);

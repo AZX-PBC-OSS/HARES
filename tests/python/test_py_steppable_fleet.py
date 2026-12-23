@@ -756,7 +756,7 @@ def test_snapshot_frame_versions_and_bitwise_round_trip() -> None:
     state = fleet.snapshot_state()
     assert state[:8] == b"HARESFS\0"
     assert struct.unpack_from("<H", state, 8)[0] == 3
-    assert struct.unpack_from("<I", state, 12)[0] == 36
+    assert struct.unpack_from("<I", state, 12)[0] == 40
     forward = [step_keys(fleet) for _ in range(2)]
     fleet.restore_state(state)
     assert fleet.current_step() == 1

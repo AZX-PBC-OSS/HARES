@@ -375,6 +375,20 @@ pub struct ThermalSolver {
     /// Per-exterior-surface converged surface temperatures [°C] for LWR continuity.
     /// Indexed parallel to `config.exterior_surfaces`.
     exterior_surface_temps: Vec<f64>,
+    /// Construction-time exterior-surface warm starts [°C], parallel to
+    /// `exterior_surface_temps`. Captured once at `new` so
+    /// `clone_with_state` restores the assembly reference's warm starts
+    /// rather than a live run's (not serialized; checkpoint schema unchanged).
+    initial_exterior_surface_temps: Vec<f64>,
+    /// Construction-time interior-surface warm starts [°C], parallel to
+    /// `interior_surface_temps`, restored by `clone_with_state`.
+    initial_interior_surface_temps: Vec<Vec<f64>>,
+    /// Construction-time interior-surface previous-iteration warm starts
+    /// [°C], parallel to `interior_surface_prev_temps`.
+    initial_interior_surface_prev_temps: Vec<Vec<f64>>,
+    /// Construction-time per-zone prior temperatures [°C] for LWR telemetry,
+    /// restored by `clone_with_state`.
+    initial_prev_zone_temps_c: HashMap<ZoneId, f64>,
     /// Persistent save buffer for `exterior_surface_temps`: input builds copy
     /// the temperatures in before mutation; prepare restores them after its
     /// environment capture, and either phase restores them after a failure
@@ -1150,12 +1164,16 @@ impl ThermalSolver {
         self.x.as_slice()
     }
 
-    /// Clones the solver with its state vector replaced by `state`.
+    /// Clones the solver as an assembly-time reference with `state` in `x`.
     ///
     /// Validates the vector length and every entry before mutating the
     /// clone, so a malformed reference state is rejected without touching
-    /// the live solver. Cached products derived from the current `x` are
-    /// invalidated on the clone.
+    /// the live solver. Runtime-derived warm starts (exterior-skin and
+    /// interior-surface temperatures, previous-zone telemetry), per-step
+    /// buffers, coupling lists, Woodbury factorization, airflow/environment
+    /// caches, and ideal-capacity tracking reset to their construction-time
+    /// values, so design-day autosizing on the clone matches a freshly
+    /// assembled solver bitwise regardless of the live run's history.
     pub fn clone_with_state(&self, state: &[f64]) -> Result<Self> {
         if state.len() != self.x.len() {
             return Err(ThermalSolverError::InvalidStateVector(format!(
@@ -1175,9 +1193,73 @@ impl ThermalSolver {
         }
         let mut clone = self.clone();
         clone.x.copy_from_slice(state);
-        clone.invalidate_shared_prefix();
-        clone.env_cache_valid = false;
+        clone.reset_to_initial_reference();
         Ok(clone)
+    }
+
+    /// Resets every runtime-derived warm start, per-step buffer, coupling
+    /// cache, and solve-tracking field to its construction-time value. The
+    /// state vector `x` is left to the caller.
+    fn reset_to_initial_reference(&mut self) {
+        self.exterior_surface_temps
+            .clone_from(&self.initial_exterior_surface_temps);
+        for (live, initial) in self
+            .interior_surface_temps
+            .iter_mut()
+            .zip(&self.initial_interior_surface_temps)
+        {
+            live.clone_from(initial);
+        }
+        for (live, initial) in self
+            .interior_surface_prev_temps
+            .iter_mut()
+            .zip(&self.initial_interior_surface_prev_temps)
+        {
+            live.clone_from(initial);
+        }
+        self.prev_zone_temps_c
+            .clone_from(&self.initial_prev_zone_temps_c);
+        self.last_u.fill(0.0);
+        self.floor_buoyancy_pre_u.fill(0.0);
+        self.raw_coupling_buf.clear();
+        self.coupling_buf.clear();
+        self.last_coupling.clear();
+        self.diag_coupling_buf.clear();
+        self.legacy_coupling_buf.clear();
+        if let Some(diag) = &mut self.last_diag_coupling {
+            diag.clear();
+        }
+        self.lwr_coupling_buf.clear();
+        self.skin_damping_buf.clear();
+        self.infiltration_buf.clear();
+        self.active_flow_model = None;
+        self.coupling_is_inert = false;
+        self.coupling_inputs_reusable = false;
+        self.invalidate_woodbury_factorization();
+        self.invalidate_shared_prefix();
+        self.env_cache_valid = false;
+        self.airflow_cache.invalidate();
+        for prep in &mut self.prepared_exterior_surfaces {
+            prep.clear_memo();
+        }
+        self.input_phase = ThermalInputPhase::Unprepared;
+        self.non_hvac_zone_input_w.clear();
+        self.non_port_zone_input_w.clear();
+        self.non_port_zone_input_buf.clear();
+        self.non_hvac_port_input_w.fill(0.0);
+        self.non_hvac_port_input_buf.fill(0.0);
+        self.prepared_non_hvac_port_sources.clear();
+        self.late_non_hvac_port_input_delta.fill(0.0);
+        self.ideal_background_buf.fill(0.0);
+        self.ideal_capacity_failure_counts.clear();
+        self.last_good_capacity_w.clear();
+        self.ideal_capacity_degraded_zones.clear();
+        self.ideal_capacity_degraded_warned_zones.clear();
+        self.ideal_capacity_warned_zones.clear();
+        self.lwr_linearised_warned_zones.clear();
+        self.last_prepared_natural_vent_flow_m3_s = 0.0;
+        self.last_prepared_duct_step_context =
+            hares_physics::duct_model::DuctStepContext::default();
     }
 
     /// The non-air RC thermal mass node ids this solver's state vector
@@ -2232,6 +2314,7 @@ impl ThermalSolver {
         let latent_buf = Vec::with_capacity(wiring.zone_output_indices.len());
         let exterior_surface_temps =
             vec![env.weather.outdoor_temp_c; config.exterior_surfaces.len()];
+        let initial_exterior_surface_temps = exterior_surface_temps.clone();
         let ext_temps_save_buf = vec![0.0; config.exterior_surfaces.len()];
         let n_lwr_zones = config.interior_lwr_zones.len();
         let max_interior_surfaces = config
@@ -2285,6 +2368,10 @@ impl ThermalSolver {
             interior_surface_prev_temps.push(zone_temps.clone());
             interior_surface_temps.push(zone_temps);
         }
+        let initial_interior_surface_temps = interior_surface_temps.clone();
+        let initial_interior_surface_prev_temps = interior_surface_prev_temps.clone();
+        let initial_prev_zone_temps_c: HashMap<ZoneId, f64> =
+            env.zones.iter().map(|z| (z.id, z.temperature_c)).collect();
 
         let mut zone_temps_buf: Vec<(ZoneId, f64)> = wiring
             .zone_output_indices
@@ -2545,6 +2632,10 @@ impl ThermalSolver {
             last_diag_coupling,
             latent_buf,
             exterior_surface_temps,
+            initial_exterior_surface_temps,
+            initial_interior_surface_temps,
+            initial_interior_surface_prev_temps,
+            initial_prev_zone_temps_c,
             ext_temps_save_buf,
             env_cache: EnvInputSnapshot {
                 identity: EnvIdentity {
@@ -16694,6 +16785,137 @@ mod tests {
             "stepping with the fallback capacity share must land on target: \
              got {}, target={target_c}",
             x_next[0]
+        );
+    }
+
+    #[test]
+    fn clone_with_state_resets_design_day_warm_starts_bitwise() {
+        let c_zone = 250_000.0_f64;
+        let c_wall = 500_000.0_f64;
+        let g_zone_wall = 300.0_f64;
+        let g_zone_out = 50.0_f64;
+        let g_wall_out = 20.0_f64;
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                -(g_zone_wall + g_zone_out) / c_zone,
+                g_zone_wall / c_zone,
+                g_zone_wall / c_wall,
+                -(g_zone_wall + g_wall_out) / c_wall,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(
+            2,
+            3,
+            &[
+                g_zone_out / c_zone,
+                1.0 / c_zone,
+                0.0,
+                g_wall_out / c_wall,
+                0.0,
+                1.0 / c_wall,
+            ],
+        );
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 3600.0, &mapping)
+            .expect("minimal design-day model");
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ..StateSpaceWiring::default()
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 1,
+                state_index: 1,
+                input_index: 2,
+                area_m2: 20.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.5,
+                rad_res_k_w: 0.01,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 20.0,
+                absorptance: 0.7,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 25.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 35.0);
+        let fresh = ThermalSolver::new(model, wiring, config, 3600.0, &env, 24.0)
+            .expect("fresh design-day solver");
+        assert!(
+            fresh
+                .config()
+                .exterior_surfaces
+                .iter()
+                .any(|surface| surface.rad_frac > 0.0),
+            "the fixture must configure an iterative exterior skin (rad_frac > 0.0)"
+        );
+        let initial_state = fresh.state_vector().to_vec();
+        let site = super::SiteLocation::default();
+        let expected = fresh
+            .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, site, 0.0)
+            .expect("fresh design-day cooling capacity");
+
+        let mut live = fresh.clone();
+        live.exterior_surface_temps.fill(41.3);
+        live.last_u.fill(7.0);
+        live.floor_buoyancy_pre_u.fill(3.0);
+
+        let reference = live
+            .clone_with_state(&initial_state)
+            .expect("clone_with_state accepts the initial state");
+        assert_eq!(
+            reference.state_vector().len(),
+            initial_state.len(),
+            "the reference clone keeps the initial state dimension"
+        );
+        for (index, (actual, initial)) in reference
+            .exterior_surface_temps
+            .iter()
+            .zip(&fresh.exterior_surface_temps)
+            .enumerate()
+        {
+            assert_eq!(
+                actual.to_bits(),
+                initial.to_bits(),
+                "exterior warm start {index} must reset to the assembly value"
+            );
+        }
+        assert!(
+            reference.last_u.iter().all(|&value| value.to_bits() == 0),
+            "the reference clone must clear the previous input vector"
+        );
+        assert!(
+            reference
+                .floor_buoyancy_pre_u
+                .iter()
+                .all(|&value| value.to_bits() == 0),
+            "the reference clone must clear the buoyancy background input"
+        );
+
+        let actual = reference
+            .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, site, 0.0)
+            .expect("reference design-day cooling capacity");
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "clone_with_state must match the fresh solver's cooling design day bitwise: \
+             reference={actual}, fresh={expected}"
         );
     }
 

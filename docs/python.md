@@ -572,7 +572,11 @@ against its old `EquipmentId`; recompile with
 `Dwelling.observation_plan(fields)`.
 Checkpoints restore onto the same equipment roster, port layout, and
 report/metrics layout they were saved with; reconstruction onto a different
-roster or output layout is not supported.
+roster or output layout is not supported. Live HVAC autosizing sizes against
+an assembly-reference clone whose runtime warm starts (exterior-skin and
+interior-surface temperatures and per-step coupling caches) reset to their
+construction-time values, so a unit added or replaced after warmup or stepping
+matches blueprint assembly bitwise.
 
 Heat-pump heater wrappers `ASHPHeater` and `MSHPHeater` expose keyword-only
 `cop`, `hp_lockout_temp_c`, and `er_lockout_temp_c`; `cop` maps to the `COP`
@@ -2113,7 +2117,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   read-back. Gas, electric-resistance, and heat-pump storage water heaters now
   publish the configured `ua_w_per_k` and, when set, `jacket_r_value_m2_k_w`
   in the resolved-parameter read-back (the tank heat-loss values the physics
-  already used; numeric outputs, frames, and metrics are unchanged). All
+  already used; numeric outputs, frames, and metrics are unchanged). Live HVAC
+  autosizing resets the assembly-reference clone's runtime warm starts to their
+  construction-time values before design-day sizing, so a unit added or
+  replaced after warmup or stepping matches blueprint assembly bitwise. All
   twelve golden manifests were re-captured cleanly from the final source
   revision with bitwise-identical payloads: `consumer_shape_900s`,
   `der_pv_battery_900s`,

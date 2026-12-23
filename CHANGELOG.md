@@ -29,7 +29,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   reconcile surviving schedule columns and shared wet-appliance hot-water
   draws, revert or re-pair shared forced-air blower design airflow across every
   mutation entrance, size heating, cooling, and water-heater capacities against
-  the assembly reference, preserve configured heat-pump lockout, backup, and
+  the assembly reference, resetting the reference clone's runtime warm starts
+  to their assembly values, preserve configured heat-pump lockout, backup, and
   compressor-fraction telemetry, and retain fluid-loop temperatures only for
   loops whose fluid type is unchanged. Post-step port extension stays
   monotonic, report schemas stay frozen while metrics and end-use accounting
@@ -37,8 +38,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   Checkpoints restore onto the same equipment roster, port layout, and
   report/metrics layout they were saved with; reconstruction onto a different
   roster or output layout is not supported.
-  `CHECKPOINT_VERSION` (`36`), the per-equipment checkpoint versions,
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`), and `HARESFS\0 ENVELOPE_VERSION`
+  `CHECKPOINT_VERSION` (`40`), the per-equipment checkpoint versions,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`9`), and `HARESFS\0 ENVELOPE_VERSION`
   (`3`) are unchanged. The numeric log is in [docs/python.md](docs/python.md)
   under "Numeric changes".
 
