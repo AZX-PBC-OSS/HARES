@@ -57,6 +57,18 @@ enum PvReevalPhase {
     AfterThermalDelivery,
 }
 
+/// Which late-arrival policy the pre-thermal port refresh uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreThermalRefreshMode {
+    /// Legacy pipeline: retain the previous step's late delta, which carries
+    /// the thermal-stage non-HVAC gains (duct and water-heater jacket losses).
+    LegacyRetainLateDelta,
+    /// Coordinated pipeline and direct refresh: clear the stale late delta,
+    /// including deferred source and storage gains that are not thermal-stage
+    /// loads.
+    CoordinatedClearLateDelta,
+}
+
 /// How an interlock ideal-capacity reconciliation pass records observed
 /// dispatch signals.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1350,22 +1362,32 @@ impl StepPipeline {
     }
 
     /// Refresh the thermal solver's prepared non-HVAC port background to the
-    /// exact current ports after non-HVAC equipment has stepped, clear the
-    /// previous step's late-arrival delta, and re-solve and re-dispatch ideal
+    /// exact current ports after non-HVAC equipment has stepped, apply the
+    /// caller's late-delta policy, and re-solve and re-dispatch ideal
     /// capacities when the initial solve was deferred or the background changed.
     ///
-    /// The legacy pipeline calls this at the start of the thermal leg, after
-    /// independent and electrical equipment have deposited their gains. The
-    /// coordinated pipeline calls it once before the first thermal entry in
-    /// its ordinary-loads pass (or at the end of that pass when no thermal
-    /// entry ran). Sequential HVAC groups then solve live against the
-    /// refreshed background.
+    /// The legacy pipeline calls this at the start of the thermal leg with
+    /// `LegacyRetainLateDelta`, retaining the previous step's thermal-stage
+    /// non-HVAC late estimate. The coordinated pipeline calls it once before
+    /// the first thermal entry in its ordinary-loads pass (or at the end of
+    /// that pass when no thermal entry ran) with `CoordinatedClearLateDelta`,
+    /// clearing deferred source and storage late gains. Sequential HVAC groups
+    /// then solve live against the refreshed background.
     // Keep the refresh bookkeeping out of the inlined step body.
     #[inline(never)]
-    fn refresh_pre_thermal_ports_and_ideal_capacities(&mut self, d: &mut Dwelling) -> Result<()> {
-        let changed = d
-            .thermal_solver
-            .refresh_prepared_port_inputs(&d.ports, &d.latest_env);
+    fn refresh_pre_thermal_ports_and_ideal_capacities(
+        &mut self,
+        d: &mut Dwelling,
+        mode: PreThermalRefreshMode,
+    ) -> Result<()> {
+        let changed = match mode {
+            PreThermalRefreshMode::LegacyRetainLateDelta => d
+                .thermal_solver
+                .refresh_prepared_port_inputs_retaining_late_delta(&d.ports, &d.latest_env),
+            PreThermalRefreshMode::CoordinatedClearLateDelta => d
+                .thermal_solver
+                .refresh_prepared_port_inputs(&d.ports, &d.latest_env),
+        };
         let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
         if !changed && nv_closes {
             return Ok(());
@@ -1973,7 +1995,10 @@ impl StepPipeline {
         // only .step() is called here. Thermal equipment commits heating/cooling
         // power to ports with full visibility of same-step PV generation and
         // storage dispatch from Phases 1–2.
-        self.refresh_pre_thermal_ports_and_ideal_capacities(d)?;
+        self.refresh_pre_thermal_ports_and_ideal_capacities(
+            d,
+            PreThermalRefreshMode::LegacyRetainLateDelta,
+        )?;
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if d.equipment[idx].descriptor().stage != ExecutionStage::Thermal {
@@ -2576,7 +2601,10 @@ impl StepPipeline {
             if !refreshed_before_thermal
                 && d.equipment[idx].descriptor().stage == ExecutionStage::Thermal
             {
-                self.refresh_pre_thermal_ports_and_ideal_capacities(d)?;
+                self.refresh_pre_thermal_ports_and_ideal_capacities(
+                    d,
+                    PreThermalRefreshMode::CoordinatedClearLateDelta,
+                )?;
                 refreshed_before_thermal = true;
             }
             if d.sequential_member_done[idx] {
@@ -2626,7 +2654,10 @@ impl StepPipeline {
             )?;
         }
         if !refreshed_before_thermal {
-            self.refresh_pre_thermal_ports_and_ideal_capacities(d)?;
+            self.refresh_pre_thermal_ports_and_ideal_capacities(
+                d,
+                PreThermalRefreshMode::CoordinatedClearLateDelta,
+            )?;
         }
         Ok(())
     }

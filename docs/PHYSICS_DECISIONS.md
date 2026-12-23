@@ -6197,12 +6197,21 @@ stages the per-column delta into the prepared background (or the
 floor-buoyancy pre-transfer vector, leaving the projected `last_u` to the
 upcoming integrate), clears the late-arrival delta, and leaves the shared
 prefix to refill on the next ideal solve while the cached `N·x`, the airflow
-and environment captures, and the Woodbury factorization stay intact. The legacy pipeline calls it at the start of the thermal leg; the
-coordinated pipeline calls it once before the first thermal entry in
-`coordinated_ordinary_loads` and re-dispatches the re-solved ideal capacities
-through the existing reconciliation path. Sequential HVAC groups then solve
-against the refreshed background. Observer dispatch captures include the
-pre-thermal refreshed ideal-capacity signals alongside any earlier solve. The
+and environment captures, and the Woodbury factorization stay intact. The
+legacy pipeline calls `refresh_prepared_port_inputs_retaining_late_delta` at
+the start of the thermal leg, and the coordinated pipeline calls the clearing
+refresh once before the first thermal entry in `coordinated_ordinary_loads`
+(or at the end of that pass when no thermal entry ran) and re-dispatches the
+re-solved ideal capacities through the existing reconciliation path. In the
+legacy pipeline, the thermal-stage equipment that steps after the refresh
+deposits duct and water-heater jacket losses as late non-HVAC gains, so
+retaining the previous step's late-arrival estimate keeps those thermal-stage
+loads in the ideal-capacity solve while the background still updates to the
+current pre-thermal gains; the coordinated pipeline clears the stale late
+delta because its deferred source and storage gains are not thermal-stage
+loads. Sequential HVAC groups then solve against the refreshed background.
+Observer dispatch captures include the pre-thermal refreshed ideal-capacity
+signals alongside any earlier solve. The
 42-home EnergyPlus Tier 1B oracle
 shows the repaired one-step cooling-dropout count on the troublesome ResStock
 homes dropping from 172 to 0 (bldg 2344), 164 to 0 (bldg 3243), 85 to 16

@@ -9087,8 +9087,10 @@ destination = "memory"
         // dispatch order over the pre-pass's conflict list.
         // Steady-step dispatch for cz6b_pv_battery_ev: 2 cycling HVAC units
         // (ASHP Heater, ASHP Cooler) × 2 thermal-port zones (Indoor + vented-attic
-        // duct zone) NonHvacZoneInput signals, plus IdealCapacity (ASHP Heater),
-        // SelfConsumption (Battery), and SOCTarget (Electric Vehicle) = 7 signals.
+        // duct zone) NonHvacZoneInput signals, two IdealCapacity dispatches for
+        // the ASHP Heater (the Step 1e natural-ventilation-interlock solve and
+        // the pre-thermal port refresh re-solve), SelfConsumption (Battery),
+        // and SOCTarget (Electric Vehicle) = 8 signals.
         let snapshots = dwelling.drain_observations();
         let last = snapshots
             .last()
@@ -9100,10 +9102,11 @@ destination = "memory"
             .expect("the dispatch capture");
         assert_eq!(
             post.signals.len(),
-            7,
-            "the step's seven dispatched signals (4 NonHvacZoneInput across \
-             2 thermal-port zones × 2 cycling HVAC units + IdealCapacity + \
-             SelfConsumption + SOCTarget)"
+            8,
+            "the step's eight dispatched signals (4 NonHvacZoneInput across \
+             2 thermal-port zones × 2 cycling HVAC units + 2 IdealCapacity \
+             solves, Step 1e and pre-thermal refresh, + SelfConsumption + \
+             SOCTarget)"
         );
         assert!(
             post.signals.iter().all(|s| s.delivered),
@@ -9116,6 +9119,14 @@ destination = "memory"
                 .count(),
             4,
             "two cycling HVAC units × two thermal-port zones (Indoor + attic duct zone)"
+        );
+        assert_eq!(
+            post.signals
+                .iter()
+                .filter(|s| matches!(s.signal, ControlSignal::IdealCapacity { .. }))
+                .count(),
+            2,
+            "the ASHP Heater's Step 1e solve and pre-thermal refresh re-solve"
         );
         assert!(
             post.same_tier_conflicts.is_empty(),

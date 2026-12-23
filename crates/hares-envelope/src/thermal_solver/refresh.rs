@@ -17,6 +17,12 @@ fn non_hvac_source_bits(thermal: &hares_types::ThermalAccumulator) -> (u64, u64,
     )
 }
 
+#[derive(Clone, Copy)]
+enum LateDeltaMode {
+    Clear,
+    Retain,
+}
+
 impl ThermalSolver {
     pub(super) fn record_prepared_non_hvac_ports(&mut self, ports: &PortSlots) {
         self.prepared_non_hvac_port_sources.clear();
@@ -37,7 +43,9 @@ impl ThermalSolver {
     /// so without this refresh the ideal solve would predict their gains from
     /// the previous step's `late_non_hvac_port_input_delta`; when a transient
     /// load turns off, that stale subtraction overcools the zone past the
-    /// thermostat cut-out and drops cooling for a full step.
+    /// thermostat cut-out and drops cooling for a full step. Clearing the late
+    /// delta suits the coordinated pipeline, whose deferred source and storage
+    /// gains are not thermal-stage loads.
     ///
     /// Returns `false` when the solver is not in the prepared phase or the
     /// current non-HVAC port vector already matches the prepared one with no
@@ -47,16 +55,47 @@ impl ThermalSolver {
     /// the projected `last_u` is left to the upcoming integrate, which rebuilds
     /// it from the step's full ports; the cached `N·x`, the airflow and
     /// environment captures, and the Woodbury factorization stay intact.
-    // Keep the port-refresh traversal out of the step-pipeline callers.
-    #[inline(never)]
     pub fn refresh_prepared_port_inputs(
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
     ) -> bool {
+        self.refresh_prepared_port_inputs_with_late_delta(ports, env, LateDeltaMode::Clear)
+    }
+
+    /// Refresh the prepared step's non-HVAC port background while retaining
+    /// the previous step's late-arrival delta.
+    ///
+    /// The legacy pipeline calls this at the start of its thermal leg. After
+    /// the refresh establishes the current pre-thermal baseline, the retained
+    /// late delta carries the previous step's thermal-stage non-HVAC gains
+    /// (duct losses and water-heater jacket losses) into the ideal-capacity
+    /// solve instead of dropping them. Because the retained delta is
+    /// intentional, an unchanged port background returns `false` without
+    /// clearing it or triggering a redundant ideal solve; a changed background
+    /// updates the prepared share and returns `true`, exactly as the clearing
+    /// refresh does. Direct solver callers and the coordinated pipeline use
+    /// [`Self::refresh_prepared_port_inputs`].
+    pub fn refresh_prepared_port_inputs_retaining_late_delta(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+    ) -> bool {
+        self.refresh_prepared_port_inputs_with_late_delta(ports, env, LateDeltaMode::Retain)
+    }
+
+    // Keep the port-refresh traversal out of the step-pipeline callers.
+    #[inline(never)]
+    fn refresh_prepared_port_inputs_with_late_delta(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        mode: LateDeltaMode,
+    ) -> bool {
         if self.input_phase != ThermalInputPhase::Prepared {
             return false;
         }
+        let clears_late_delta = matches!(mode, LateDeltaMode::Clear);
         let had_late_delta = self
             .late_non_hvac_port_input_delta
             .iter()
@@ -74,7 +113,7 @@ impl ThermalSolver {
                         && current.2 == shortwave
                 })
         {
-            if !had_late_delta {
+            if !clears_late_delta || !had_late_delta {
                 return false;
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
@@ -87,7 +126,7 @@ impl ThermalSolver {
                 && thermal.shortwave_gain_w == 0.0
         });
         if no_current_port_gains && self.non_hvac_port_input_w.iter().all(|&value| value == 0.0) {
-            if !had_late_delta {
+            if !clears_late_delta || !had_late_delta {
                 return false;
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
@@ -129,10 +168,10 @@ impl ThermalSolver {
             .zip(self.non_hvac_port_input_w.iter())
             .any(|(&new, &old)| new != old);
         self.record_prepared_non_hvac_ports(ports);
-        if !ports_changed && !had_late_delta {
-            return false;
-        }
         if !ports_changed {
+            if !clears_late_delta || !had_late_delta {
+                return false;
+            }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
             return true;
@@ -150,7 +189,9 @@ impl ThermalSolver {
         }
         self.non_hvac_port_input_w
             .copy_from(&self.non_hvac_port_input_buf);
-        self.late_non_hvac_port_input_delta.fill(0.0);
+        if clears_late_delta {
+            self.late_non_hvac_port_input_delta.fill(0.0);
+        }
         self.shared_prefix_valid = false;
         true
     }

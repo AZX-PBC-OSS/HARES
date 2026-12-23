@@ -17193,4 +17193,80 @@ mod tests {
             "each target still runs its target-dependent tail"
         );
     }
+
+    /// The legacy pre-thermal refresh updates the prepared background to the
+    /// current gains while retaining the previous thermal-stage late delta,
+    /// returns false on a repeated unchanged refresh, and the clearing refresh
+    /// still drops the retained delta.
+    #[test]
+    fn refresh_prepared_port_inputs_retaining_late_delta_keeps_it_across_recompute() {
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver = ThermalSolver::new(
+            discrete_floor_model(),
+            discrete_floor_wiring(),
+            config,
+            60.0,
+            &env,
+            24.0,
+        )
+        .unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 20.0]);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let prepared = solver.snapshot_state();
+        solver.late_non_hvac_port_input_delta.fill(50.0);
+        let mut current_ports = ports.clone();
+        current_ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
+
+        assert!(
+            solver.refresh_prepared_port_inputs_retaining_late_delta(&current_ports, &env),
+            "changed pre-thermal ports must refresh the prepared background"
+        );
+        let refreshed = solver.snapshot_state();
+        assert!(
+            refreshed
+                .late_non_hvac_port_input_delta
+                .iter()
+                .all(|&delta| delta == 50.0),
+            "the retaining refresh must keep the previous thermal-stage late delta"
+        );
+        assert_ne!(
+            refreshed.non_hvac_port_input_w, prepared.non_hvac_port_input_w,
+            "the retaining refresh must publish the current non-HVAC port vector"
+        );
+        assert_ne!(
+            refreshed.floor_buoyancy_pre_u, prepared.floor_buoyancy_pre_u,
+            "the retaining refresh must advance the pre-buoyancy background by the current gains"
+        );
+
+        assert!(
+            !solver.refresh_prepared_port_inputs_retaining_late_delta(&current_ports, &env),
+            "an unchanged retained refresh must not re-solve"
+        );
+        assert_eq!(
+            solver.snapshot_state(),
+            refreshed,
+            "the unchanged retaining refresh must preserve the retained delta and background"
+        );
+
+        assert!(
+            solver.refresh_prepared_port_inputs(&current_ports, &env),
+            "a nonzero retained late delta still triggers the clearing refresh"
+        );
+        assert!(
+            solver
+                .snapshot_state()
+                .late_non_hvac_port_input_delta
+                .iter()
+                .all(|&delta| delta == 0.0),
+            "the clearing refresh must drop the retained late delta"
+        );
+    }
 }

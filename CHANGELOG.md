@@ -133,12 +133,15 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   BESTEST gross wall and terrain geometry, and the transient load-drop-off
   cooling dropout. The dwelling pipeline now refreshes the solver's prepared
   non-HVAC port background to the exact current ports after independent and
-  electrical equipment step, clears the previous step's late-arrival delta,
-  and re-solves and re-dispatches ideal capacities before thermal equipment
-  runs in both the legacy and coordinated pipelines; a transient appliance
-  turning off no longer overcools the zone past the thermostat cut-out and
-  drops cooling for a full step. Observer dispatch captures include the
-  pre-thermal refreshed ideal-capacity signals alongside any earlier solve. A
+  electrical equipment step and re-solves and re-dispatches ideal capacities
+  before thermal equipment runs in both the legacy and coordinated pipelines;
+  the legacy pipeline retains the previous step's thermal-stage late-arrival
+  estimate while the coordinated pipeline clears the stale late delta, so a
+  transient appliance turning off no longer overcools the zone past the
+  thermostat cut-out and drops cooling for a full step without dropping duct
+  and water-heater jacket losses from the legacy ideal solve. Observer
+  dispatch captures include the pre-thermal refreshed ideal-capacity signals
+  alongside any earlier solve. A
   direct solver caller that does not run the refresh keeps the late-arrival
   netting path. `IdealHvac` resolves both bounds of a non-degenerate comfort
   band in one step, delivering the signed
