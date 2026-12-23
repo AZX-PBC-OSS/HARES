@@ -16,17 +16,21 @@
 //! The selection never replaces or weakens the drift locks or the general
 //! regression harness: those targets are untouched and keep running.
 //!
-//! RED state at the parent `5d5a73d0` (the post-gains-split baseline,
-//! measured 2026-11-05): exactly four of the five asserted metrics sit
-//! outside their bands - Case 395 annual heating (4385.626148 against the
-//! 4565 floor), Case 900 annual heating (1342.637964 against the 1379
-//! floor), Case 600FF peak zone temperature (70.248155 against the 68.4
-//! ceiling), Case 900FF minimum zone temperature (2.379882 against the
-//! 2.2 ceiling) - and Case 600's annual heating load verifies its
-//! closure in band (4033.911883 in [3993, 4504], the gains-split's
-//! withdrawn baseline). The values are the re-measure the drift-lock
-//! table records; the strict harness prints them at full precision on
-//! every run.
+//! Re-measured on the combined tree after restoring the gross south wall and
+//! the flat-open rural site terrain on the active fixtures and the dual-bound
+//! ideal HVAC comfort-band solve: the asserted metrics that remain outside
+//! their B8 bands are Case 600 annual heating 5410.422523 against the 4504
+//! ceiling, Case 640 annual heating 3460.409826 against the 2682 ceiling,
+//! Case 900 annual heating 2349.655291 against the 1814 ceiling, Case 920
+//! annual heating 4236.722657 against the 3607 ceiling, Case 195 annual
+//! heating 4359.941261 against the 4217 ceiling, Case 650 annual cooling
+//! 5134.539058 against the 4945 ceiling, Case 950 annual cooling 756.984461
+//! against the 707 ceiling, Case 900FF peak zone temperature 43.104398
+//! against the 43.3 floor, and Case 900FF minimum zone temperature -0.124288
+//! against the 0.6 floor. Case 600 and Case 900 annual cooling now sit inside
+//! their B8 bands, as do Case 395 heating and the 600FF free-float extremes,
+//! so those rows leave the strict residual selection. The bands are
+//! unchanged; each remaining residual is the attribution study's object.
 //!
 //! Band provenance is the standard's, unchanged: ANSI/ASHRAE 140-2023
 //! Annex B8 Tables B8-1, B8-2 and B8-5 (the rows pinned in
@@ -54,11 +58,9 @@ struct StrictCheck {
     metric: BestestMetric,
 }
 
-/// The five asserted metrics: the four out-of-band residuals plus Case
-/// 600's heating closure. Every other metric of every case stays with the
-/// drift-lock harness and the bands it already runs against; 600 cooling's
-/// post-gains-split residual is P1's own record (the closure-hypothesis
-/// kill the drift-lock table carries), not this selection's.
+/// The nine asserted metrics currently outside their B8 bands. Every other
+/// metric of every case stays with the drift-lock checks and the bands they
+/// already run against.
 fn strict_checks() -> Vec<StrictCheck> {
     use BestestMetric::*;
     vec![
@@ -67,15 +69,31 @@ fn strict_checks() -> Vec<StrictCheck> {
             metric: AnnualHeatingLoadKwh,
         },
         StrictCheck {
-            case_id: "395",
-            metric: AnnualHeatingLoadKwh,
+            case_id: "640",
+            metric: AnnualHeatingEnergyKwh,
         },
         StrictCheck {
             case_id: "900",
             metric: AnnualHeatingLoadKwh,
         },
         StrictCheck {
-            case_id: "600FF",
+            case_id: "920",
+            metric: AnnualHeatingLoadKwh,
+        },
+        StrictCheck {
+            case_id: "195",
+            metric: AnnualHeatingLoadKwh,
+        },
+        StrictCheck {
+            case_id: "650",
+            metric: AnnualCoolingLoadKwh,
+        },
+        StrictCheck {
+            case_id: "950",
+            metric: AnnualCoolingLoadKwh,
+        },
+        StrictCheck {
+            case_id: "900FF",
             metric: PeakZoneTempC,
         },
         StrictCheck {
@@ -205,7 +223,7 @@ fn strict_b8_case_600_annual_heating_load_is_in_band() {
      no production number, so the tests stay red until a separately evidenced \
      physics row closes each residual; select with --run-ignored only"]
 #[test]
-fn strict_b8_case_395_annual_heating_load_is_in_band() {
+fn strict_b8_case_640_annual_heating_energy_is_in_band() {
     assert_strict(&strict_checks()[1]);
 }
 
@@ -223,7 +241,7 @@ fn strict_b8_case_900_annual_heating_load_is_in_band() {
      no production number, so the tests stay red until a separately evidenced \
      physics row closes each residual; select with --run-ignored only"]
 #[test]
-fn strict_b8_case_600ff_peak_zone_temp_is_in_band() {
+fn strict_b8_case_920_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[3]);
 }
 
@@ -232,15 +250,49 @@ fn strict_b8_case_600ff_peak_zone_temp_is_in_band() {
      no production number, so the tests stay red until a separately evidenced \
      physics row closes each residual; select with --run-ignored only"]
 #[test]
-fn strict_b8_case_900ff_min_zone_temp_is_in_band() {
+fn strict_b8_case_195_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[4]);
 }
 
-/// The strict selection is exactly the five entries the header names: the
-/// four out-of-band residuals plus Case 600's heating closure. A sixth
-/// entry (Case 600's cooling, out of band at the parent on its own
-/// recorded disposition) would silently grow the strict surface past the
-/// dispatch's RED set; a missing entry would hide a residual.
+#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
+     are the residual-attribution study's measured object and the study moves \
+     no production number, so the tests stay red until a separately evidenced \
+     physics row closes each residual; select with --run-ignored only"]
+#[test]
+fn strict_b8_case_650_annual_cooling_load_is_in_band() {
+    assert_strict(&strict_checks()[5]);
+}
+
+#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
+     are the residual-attribution study's measured object and the study moves \
+     no production number, so the tests stay red until a separately evidenced \
+     physics row closes each residual; select with --run-ignored only"]
+#[test]
+fn strict_b8_case_950_annual_cooling_load_is_in_band() {
+    assert_strict(&strict_checks()[6]);
+}
+
+#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
+     are the residual-attribution study's measured object and the study moves \
+     no production number, so the tests stay red until a separately evidenced \
+     physics row closes each residual; select with --run-ignored only"]
+#[test]
+fn strict_b8_case_900ff_peak_zone_temp_is_in_band() {
+    assert_strict(&strict_checks()[7]);
+}
+
+#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
+     are the residual-attribution study's measured object and the study moves \
+     no production number, so the tests stay red until a separately evidenced \
+     physics row closes each residual; select with --run-ignored only"]
+#[test]
+fn strict_b8_case_900ff_min_zone_temp_is_in_band() {
+    assert_strict(&strict_checks()[8]);
+}
+
+/// The strict selection is exactly the nine entries the header names. An
+/// extra entry would silently grow the strict surface past the named residual
+/// set; a missing entry would hide a residual.
 #[test]
 fn strict_selection_is_exactly_the_named_residual_set() {
     use BestestMetric::*;
@@ -250,14 +302,17 @@ fn strict_selection_is_exactly_the_named_residual_set() {
         named,
         vec![
             ("600", AnnualHeatingLoadKwh),
-            ("395", AnnualHeatingLoadKwh),
+            ("640", AnnualHeatingEnergyKwh),
             ("900", AnnualHeatingLoadKwh),
-            ("600FF", PeakZoneTempC),
+            ("920", AnnualHeatingLoadKwh),
+            ("195", AnnualHeatingLoadKwh),
+            ("650", AnnualCoolingLoadKwh),
+            ("950", AnnualCoolingLoadKwh),
+            ("900FF", PeakZoneTempC),
             ("900FF", MinZoneTempC),
         ]
     );
-    // Case 600's heating closure is the one green member: its band assert
-    // ran green at the parent (4033.911883 in [3993, 4504]).
+    // Case 600 enters once, with the annual heating band row.
     let six_hundreds: Vec<&StrictCheck> = checks.iter().filter(|c| c.case_id == "600").collect();
     assert_eq!(
         six_hundreds.len(),

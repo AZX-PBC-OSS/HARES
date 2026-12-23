@@ -38,6 +38,9 @@ pub(super) struct HvacInterlockSnapshot {
     pub(super) committed_mode_active: bool,
     /// The unit's ideal-capacity target at the last reconciled pass.
     pub(super) ideal_target: Option<(hares_types::ZoneId, f64)>,
+    /// The unit's dual-bound comfort band at the last reconciled pass, when
+    /// its comfort band is non-degenerate and both bounds are solver-driven.
+    pub(super) ideal_band_targets: Option<(hares_types::ZoneId, f64, f64)>,
 }
 
 /// Where the PV-time actor re-evaluation runs relative to thermal delivery.
@@ -52,6 +55,18 @@ enum PvReevalPhase {
     /// governs storage/sources this step and cannot retroactively alter thermal
     /// delivery.
     AfterThermalDelivery,
+}
+
+/// Which late-arrival policy the pre-thermal port refresh uses.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PreThermalRefreshMode {
+    /// Legacy pipeline: retain the previous step's late delta, which carries
+    /// the thermal-stage non-HVAC gains (duct and water-heater jacket losses).
+    LegacyRetainLateDelta,
+    /// Coordinated pipeline and direct refresh: clear the stale late delta,
+    /// including deferred source and storage gains that are not thermal-stage
+    /// loads.
+    CoordinatedClearLateDelta,
 }
 
 /// How an interlock ideal-capacity reconciliation pass records observed
@@ -336,6 +351,10 @@ pub(super) struct StepPipeline {
     /// The step's interval, read once in the environment leg and handed
     /// to the equipment steps and the solvers.
     dt: StdDuration,
+    /// Whether the scheduled actor pass left the ideal-capacity solve for the
+    /// pre-thermal refresh. When true the refresh cannot skip its capacity
+    /// pass just because the prepared port background is unchanged.
+    ideal_capacity_solve_deferred: bool,
 }
 
 impl StepPipeline {
@@ -896,6 +915,7 @@ impl StepPipeline {
                         direct_call,
                         committed_mode_active: false,
                         ideal_target: d.equipment[idx].ideal_target(),
+                        ideal_band_targets: d.equipment[idx].ideal_band_targets(),
                     });
                 }
             }
@@ -906,7 +926,7 @@ impl StepPipeline {
         // indoor HVAC unit is already calling, so the ideal-capacity solve is
         // sized against the closed-window airflow. The delivery-call bit feeds
         // the observe telemetry only and never the physics.
-        let mut close_windows = nv_closes && direct_call_1c;
+        let close_windows = nv_closes && direct_call_1c;
         d.step_close_windows_for_hvac = close_windows;
         d.step_hvac_delivery_call = direct_call_1c;
         if !preview_calls || direct_call_1c {
@@ -989,40 +1009,26 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    d.solver_feedback_actor
-                        .collect_and_solve(&d.equipment, &mut d.thermal_solver);
-                    // One-way latch: when the open-window solve produced
-                    // natural-ventilation flow and an ideal unit will deliver,
-                    // close the windows once and re-solve. The latch never
-                    // re-opens on the same step if the closed solve drops to
-                    // zero, which would oscillate.
-                    if nv_closes
-                        && !close_windows
-                        && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0
-                        && d.solver_feedback_actor.any_indoor_hvac_will_deliver(
-                            &d.equipment,
-                            &d.latest_env,
-                            &d.roster.is_indoor_hvac,
-                        )
-                    {
-                        close_windows = true;
-                        d.step_close_windows_for_hvac = true;
-                        d.step_hvac_delivery_call = true;
-                        prepare_thermal_inputs_and_sync_ducts(
-                            &mut d.thermal_solver,
-                            &d.ports,
-                            &d.latest_env,
-                            &mut d.equipment,
-                            AirflowControl {
-                                close_windows_for_hvac: true,
-                                hvac_delivery_call: true,
-                                actual_dehumidifier_active: None,
-                            },
-                        )?;
+                    // When the predictive interlock already closed the windows
+                    // the early solve runs before dispatch; otherwise the solve
+                    // is deferred to the pre-thermal refresh so it runs once
+                    // against the current non-HVAC ports. The refresh also owns
+                    // the open-window delivery latch, so it can close the windows
+                    // and re-solve before thermal delivery.
+                    let interlock_consumes_solve = nv_closes && close_windows;
+                    if interlock_consumes_solve {
                         d.solver_feedback_actor
                             .collect_and_solve(&d.equipment, &mut d.thermal_solver);
+                        self.ideal_capacity_solve_deferred = false;
+                    } else {
+                        d.solver_feedback_actor
+                            .collect_shares(&d.equipment, &d.thermal_solver);
+                        self.ideal_capacity_solve_deferred = true;
                     }
-                    // Step 1f: decide and queue solver feedback signals.
+                    // Step 1f: decide and queue solver feedback signals. The
+                    // open-window delivery latch lives in the pre-thermal
+                    // refresh, after the deferred solve has read the current
+                    // non-HVAC ports.
                     d.solver_feedback_actor
                         .decide(&d.latest_env, &mut d.actor_dispatch_buf);
                     for req in d.actor_dispatch_buf.drain(..) {
@@ -1291,12 +1297,14 @@ impl StepPipeline {
                         direct_call_2a = true;
                     }
                     let target_2a = d.equipment[idx].ideal_target();
-                    if snap.ideal_target != target_2a {
+                    let band_2a = d.equipment[idx].ideal_band_targets();
+                    if snap.ideal_target != target_2a || snap.ideal_band_targets != band_2a {
                         any_ideal_target_changed = true;
                     }
                     snap.committed_mode_active = mode_active;
                     snap.direct_call = unit_direct_call;
                     snap.ideal_target = target_2a;
+                    snap.ideal_band_targets = band_2a;
                 }
             }
         }
@@ -1330,6 +1338,102 @@ impl StepPipeline {
             self.obs_phases.post_dispatch = Some(std::mem::take(&mut self.dispatch_capture_buf));
         }
 
+        Ok(())
+    }
+
+    /// Refresh the thermal solver's prepared non-HVAC port background to the
+    /// exact current ports after non-HVAC equipment has stepped, apply the
+    /// caller's late-delta policy, and re-solve and re-dispatch ideal
+    /// capacities when the initial solve was deferred or the background changed.
+    /// The deferred path also owns the open-window delivery latch, closing the
+    /// windows and re-solving once when the refreshed solve can deliver.
+    ///
+    /// The legacy pipeline calls this at the start of the thermal leg with
+    /// `LegacyRetainLateDelta`, retaining the previous step's thermal-stage
+    /// non-HVAC late estimate. The coordinated pipeline calls it once before
+    /// the first thermal entry in its ordinary-loads pass (or at the end of
+    /// that pass when no thermal entry ran) with `CoordinatedClearLateDelta`,
+    /// clearing deferred source and storage late gains. Sequential HVAC groups
+    /// then solve live against the refreshed background.
+    // Keep the refresh bookkeeping out of the inlined step body.
+    #[inline(never)]
+    fn refresh_pre_thermal_ports_and_ideal_capacities(
+        &mut self,
+        d: &mut Dwelling,
+        mode: PreThermalRefreshMode,
+    ) -> Result<()> {
+        let changed = match mode {
+            PreThermalRefreshMode::LegacyRetainLateDelta => d
+                .thermal_solver
+                .refresh_prepared_port_inputs_retaining_late_delta(&d.ports, &d.latest_env),
+            PreThermalRefreshMode::CoordinatedClearLateDelta => d
+                .thermal_solver
+                .refresh_prepared_port_inputs(&d.ports, &d.latest_env),
+        };
+        let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
+        if !changed && nv_closes && !self.ideal_capacity_solve_deferred {
+            return Ok(());
+        }
+        d.solver_feedback_actor
+            .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+        // One-way open-window delivery latch: when the refreshed solve
+        // produces natural-ventilation flow and an ideal unit will deliver,
+        // close the windows once and re-solve. The latch never re-opens on
+        // the same step if the closed solve drops to zero, which would
+        // oscillate.
+        if (changed || self.ideal_capacity_solve_deferred)
+            && nv_closes
+            && !d.step_close_windows_for_hvac
+            && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0
+            && d.solver_feedback_actor.any_indoor_hvac_will_deliver(
+                &d.equipment,
+                &d.latest_env,
+                &d.roster.is_indoor_hvac,
+            )
+        {
+            d.step_close_windows_for_hvac = true;
+            d.step_hvac_delivery_call = true;
+            prepare_thermal_inputs_and_sync_ducts(
+                &mut d.thermal_solver,
+                &d.ports,
+                &d.latest_env,
+                &mut d.equipment,
+                AirflowControl {
+                    close_windows_for_hvac: true,
+                    hvac_delivery_call: true,
+                    actual_dehumidifier_active: None,
+                },
+            )?;
+            d.solver_feedback_actor
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+        }
+        d.actor_dispatch_buf.clear();
+        d.solver_feedback_actor
+            .decide_ideal_capacities_only(&mut d.actor_dispatch_buf);
+        if !d.actor_dispatch_buf.is_empty() {
+            #[cfg(feature = "observe")]
+            if d.observer_buf.is_some() {
+                for req in d.actor_dispatch_buf.drain(..) {
+                    d.control_dispatcher.queue(req);
+                }
+                let signals = &mut self
+                    .obs_phases
+                    .post_dispatch
+                    .as_mut()
+                    .expect("the observed dispatch phase is captured before thermal equipment")
+                    .signals;
+                d.dispatch_ideal_reconciliation_pass_observed_into(signals)?;
+            } else {
+                d.dispatch_ideal_reconciliation_batch()?;
+            }
+            #[cfg(not(feature = "observe"))]
+            d.dispatch_ideal_reconciliation_batch()?;
+            for &idx in &d.roster.equipment_execution_order {
+                if d.roster.is_indoor_hvac.get(idx).copied().unwrap_or(false) {
+                    d.equipment[idx].refresh_ideal_capacity_staging(&d.latest_env);
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1820,11 +1924,13 @@ impl StepPipeline {
                         direct_call_pv = true;
                     }
                     let target_pv = d.equipment[idx].ideal_target();
-                    if snap.ideal_target != target_pv {
+                    let band_pv = d.equipment[idx].ideal_band_targets();
+                    if snap.ideal_target != target_pv || snap.ideal_band_targets != band_pv {
                         any_ideal_target_changed = true;
                     }
                     snap.direct_call = unit_direct_call;
                     snap.ideal_target = target_pv;
+                    snap.ideal_band_targets = band_pv;
                 }
                 let redispatched = self.reconcile_indoor_hvac_interlock(
                     d,
@@ -1876,6 +1982,10 @@ impl StepPipeline {
         // only .step() is called here. Thermal equipment commits heating/cooling
         // power to ports with full visibility of same-step PV generation and
         // storage dispatch from Phases 1–2.
+        self.refresh_pre_thermal_ports_and_ideal_capacities(
+            d,
+            PreThermalRefreshMode::LegacyRetainLateDelta,
+        )?;
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if d.equipment[idx].descriptor().stage != ExecutionStage::Thermal {
@@ -1990,9 +2100,20 @@ impl StepPipeline {
             let dual_axis =
                 d.equipment[idx].thermostat_axes() == Some(hares_types::ThermostatAxes::Both);
             let other_axis_is_planned = d.roster.sequential_hvac.memberships(idx).len() > 1;
-            let target = d.equipment[idx]
-                .ideal_target()
-                .map(|(_, target_c)| target_c);
+            let target =
+                if let Some((_, heating_c, cooling_c)) = d.equipment[idx].ideal_band_targets() {
+                    match axis_category {
+                        ThermalCategory::HvacHeating => Some(heating_c),
+                        ThermalCategory::HvacCooling => Some(cooling_c),
+                        _ => d.equipment[idx]
+                            .ideal_target()
+                            .map(|(_, target_c)| target_c),
+                    }
+                } else {
+                    d.equipment[idx]
+                        .ideal_target()
+                        .map(|(_, target_c)| target_c)
+                };
             let request = match target {
                 Some(target_c) => {
                     if last_target != Some(target_c) {
@@ -2458,10 +2579,20 @@ impl StepPipeline {
             .filter(|&idx| d.equipment[idx].has_integrated_dc_pv())
             .map(|idx| Self::prepared_shared_dc_pv_for_step(d, idx))
             .sum();
+        let mut refreshed_before_thermal = false;
         for _oi in 0..d.roster.equipment_execution_order.len() {
             let idx = d.roster.equipment_execution_order[_oi];
             if Self::is_deferred_site_equipment(d, idx) {
                 continue;
+            }
+            if !refreshed_before_thermal
+                && d.equipment[idx].descriptor().stage == ExecutionStage::Thermal
+            {
+                self.refresh_pre_thermal_ports_and_ideal_capacities(
+                    d,
+                    PreThermalRefreshMode::CoordinatedClearLateDelta,
+                )?;
+                refreshed_before_thermal = true;
             }
             if d.sequential_member_done[idx] {
                 continue;
@@ -2507,6 +2638,12 @@ impl StepPipeline {
                 } else {
                     ObserverBucket::Nonthermal
                 },
+            )?;
+        }
+        if !refreshed_before_thermal {
+            self.refresh_pre_thermal_ports_and_ideal_capacities(
+                d,
+                PreThermalRefreshMode::CoordinatedClearLateDelta,
             )?;
         }
         Ok(())

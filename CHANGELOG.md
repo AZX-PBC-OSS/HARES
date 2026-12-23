@@ -129,6 +129,110 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   validate the decoded controller, band, hysteresis and any duration before
   mutating any field.
 
+- Fixed: pre-thermal non-HVAC port refresh, dual-bound ideal comfort control,
+  BESTEST gross wall and terrain geometry, and the transient load-drop-off
+  cooling dropout. The dwelling pipeline now refreshes the solver's prepared
+  non-HVAC port background to the exact current ports after independent and
+  electrical equipment step and re-solves and re-dispatches ideal capacities
+  before thermal equipment runs in both the legacy and coordinated pipelines;
+  the legacy pipeline retains the previous step's thermal-stage late-arrival
+  estimate while the coordinated pipeline clears the stale late delta, so a
+  transient appliance turning off no longer overcools the zone past the
+  thermostat cut-out and drops cooling for a full step without dropping duct
+  and water-heater jacket losses from the legacy ideal solve. The legacy
+  Step 1e ideal-capacity solve runs only when the predictive interlock already
+  closed the windows; open-window steps defer that solve to the pre-thermal
+  refresh, which runs its deferred capacity pass even when the prepared
+  background is unchanged and owns the open-window delivery latch that closes
+  the windows and re-solves once when ideal delivery is available.
+  Both ideal-capacity solves in one prepared step reuse the target-independent
+  scalar-tail gain/effective-gain and single-surface floor-buoyancy
+  response/fold coefficients through a same-step cache invalidated on prepare,
+  integrate, model, or coupling changes, and the heat-pump heater's
+  post-dispatch staging refresh advances the compressor availability
+  hysteresis that the no-call committing pass skips so a late ideal request
+  stages against the same availability state as one arriving before control
+  dispatch. Observer
+  dispatch captures include the pre-thermal refreshed ideal-capacity signals
+  alongside any earlier solve. A
+  direct solver caller that does not run the refresh keeps the late-arrival
+  netting path. `IdealHvac` resolves both bounds of a non-degenerate comfort
+  band in one step, delivering the signed
+  capacity of the bound the uncontrolled step would cross, reports the
+  operating mode matching the signed delivery, and dynamic-ducted heating
+  holds off a step whose duct latent exchange outweighs its sensible
+  delivery instead of publishing a negative heating output. The ten active
+  BESTEST fixtures declare the gross 21.6 m2 south wall (leaving 9.6 m2 net
+  opaque wall after the 12.0 m2 of south windows) and the flat-open rural
+  site terrain the standard specifies, and `SyntheticTomlConfig` accepts an
+  optional `site_type` selecting the terrain class. The combined tree
+  re-measures Case 600 cooling 6064.25 kWh and Case 900 cooling 2332.23 kWh
+  inside their Annex B8 bands, Case 650 cooling 5134.54 kWh and Case 950
+  cooling 756.98 kWh above their ceilings, Case 600 heating 5410.42 kWh,
+  Case 640 heating energy 3460.41 kWh, Case 900 heating 2349.66 kWh, Case 920
+  heating 4236.72 kWh, Case 195 heating 4359.94 kWh, Case 395 heating
+  4935.94 kWh and cooling 15.76 kWh, Case 600FF peak 67.15 C and minimum
+  -13.56 C, and Case 900FF peak 43.10 C and minimum -0.12 C. The rebuilt
+  42-home EnergyPlus Tier 1B oracle shows the transient cooling-dropout
+  explosion across the evaluated ResStock homes eliminated (for example
+  bldg 2344 from 172 to 0 and bldg 3243 from 164 to 0 one-step dropouts) and
+  26 of 38 evaluated homes improving 15-minute electric RMSE relative to the
+  prior branch head, with no new systematic annual heating or cooling bias.
+  Eleven frame and fleet golden manifests are re-captured cleanly with
+  `git_dirty=false` under default and `-F dst` `compare-all`;
+  `resstock_2025_fleet` stays bitwise identical.
+
+- Fixed: the thermal step couples its state-dependent conductances exactly
+  through the discrete operator, and the ideal-capacity solve nets the
+  current step's non-port environmental zone-column injection. Infiltration,
+  natural ventilation, the scheduled-ventilation residual, and the linearized
+  exterior longwave conductance of `rad_frac == 0` surfaces ride
+  `ColumnCoupling` records applied through a full-column Woodbury
+  exponential-backward-Euler operator, replacing the zone air row's post-step
+  diagonal blend that left every surface row integrating against a partially
+  coupled air node within the step. The zone air balance closes to
+  `zone_air_balance_residual_w < 1e-10 W` on the coupled and legacy paths
+  alike, zero-coupling steps keep the previous bitwise path, and the
+  coarse-timestep (3600 s versus 300 s) load contraction shrinks
+  (the committed-fixture drift measures `+0.13` percent winter heating and
+  `+0.87` percent summer cooling, within the 2 percent bound).
+  `solve_ideal_capacity_for_target` now
+  also subtracts the window solar, exterior-skin, and interior script-F
+  longwave written onto the zone sensible column by the step's input build,
+  plus the current step's non-HVAC port input vector (the prepare build's
+  convective, radiant, and shortwave port contributions across every input
+  column, less the HVAC categories, and the previous integrate's late-arrival
+  delta including late radiant and shortwave surface injections), so sunlit
+  conditioned zones and prepared or late equipment gain ramps land on their
+  target (the 14-day BESTEST sweeps stay within the unconditional 5 percent
+  bound; worst Case 640 heating drift is 3.54 percent). The ideal controller
+  resolves both comfort bounds through the dual-bound band solve so a mid-band
+  step crossing either bound delivers the matching signed capacity instead of
+  free-floating past it. The factorization
+  is pivoted LU without a Cholesky assumption and fails closed on singular or
+  non-finite coupling records, including at snapshot restore; the DC-gain
+  autosizers propagate numerical failures as the typed
+  `ThermalSolverError::AutosizeFailed` error.
+  `ThermalSnapshot.last_coupling` is retyped to the coupling records with an
+  optional `last_diag_coupling` beside it, and the snapshot (schema `9`)
+  carries the prepare non-HVAC port input vector, the late-arrival delta, the
+  per-zone non-port environmental zone-column injection, and the explicit
+  three-phase input state (unprepared, prepared, or integrated), so
+  post-integrate, standalone-integrate, and restored solves do not count late
+  gains twice: `CHECKPOINT_VERSION` advances from `36` to `40` and
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`, with no per-equipment
+  checkpoint or Python API changes. Checkpoints written by v36 and older
+  builds are rejected at load with a version-mismatch error and no migration
+  path. All twelve golden manifests are re-captured cleanly from the combined
+  tree with `git_dirty=false`: every product digest moves, the eleven
+  dwelling and fleet manifests move aggregate metrics, and
+  `resstock_2025_fleet` moves its aggregate and homes products without
+  per-home metric rows. The numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes", the physics
+  rationale in [docs/PHYSICS_DECISIONS.md](docs/PHYSICS_DECISIONS.md), and
+  the divergence record in
+  [docs/alignment/DIVERGENCES.md](docs/alignment/DIVERGENCES.md) D-067.
+
 - Fixed: partial-fraction Room AC cooling, cooling ideal-capacity
   net-sensible delivery, and residual ideal cooling condensation. A virtual
   cooling residual now condenses against its 10 C supply air with exact
@@ -149,9 +253,10 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   net-sensible served-zone demand and checkpoints now carry the source step's
   delivered capacity, fan heat, operating mode, and runtime ideal-capacity
   mode so restore reproduces both ideal and curve-corrected non-ideal steps;
-  `DefaultsDigest` is unchanged. `IdealHvac` checkpoints also preserve
-  target-direction hold-off instead of restoring a suppressed opposite-sign
-  request as delivered heating or cooling, and `IdealHvac` `THERMAL_OUTPUT_W`
+  `DefaultsDigest` is unchanged. `IdealHvac` checkpoints preserve the signed
+  band-resolved request across an immediate restore and re-save, delivery is
+  suppressed when control clears the comfort target, and `IdealHvac`
+  `THERMAL_OUTPUT_W`
   is fan-inclusive (`coil_w + fan_heat_w`). All 13 Rust OCHRE parity fixtures and the Python
   48 h trace are unchanged, eight cooling-active `frame_golden` manifests
   are recaptured, and the four zero-cooling manifests stay bitwise

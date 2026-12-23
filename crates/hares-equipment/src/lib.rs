@@ -934,6 +934,16 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Returns the zone and both bounds `(heating_c, cooling_c)` of a
+    /// non-degenerate comfort band whose ideal capacity is solver-driven on
+    /// either side. The solver resolves the heating bound first and the
+    /// cooling bound when the step would otherwise cross it, so a zone inside
+    /// the band can be heated or cooled in the same step. The default is
+    /// `None`: single-bound equipment keeps using [`Self::ideal_target`].
+    fn ideal_band_targets(&self) -> Option<(hares_types::ZoneId, f64, f64)> {
+        None
+    }
+
     /// Pure preview of this HVAC unit's direct space-conditioning call under
     /// the step's prepared or committed control state.
     ///

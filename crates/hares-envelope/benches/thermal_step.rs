@@ -2,13 +2,16 @@
 //! gate for the solver-step performance rule ("zero per-step cost, or a
 //! benches/ before/after number").
 //!
-//! Three groups:
+//! Four groups:
 //!
 //! * `thermal_step`: the single-call `resolve` entry point.
 //! * `prepare_solve_integrate`: the split two-phase sequence
 //!   (`prepare_inputs` then `integrate`) around the dispatch boundary.
 //! * `window_distribution`: the multi-window solar pass, where each window
 //!   of a zone reuses the zone's once-per-step stamped beam weights.
+//! * `scheduled_variant`: a scheduled-flow step whose variants are baked at
+//!   nominal density, so runtime steps carry a signed residual coupling and
+//!   switch variants across a multi-rate schedule.
 //!
 //! Covers the orchestration the raw `rc_solver` bench does not:
 //! `build_input_vector` (slot-map irradiance lookup, solar distribution,
@@ -40,9 +43,11 @@ use std::time::Duration;
 
 use chrono::TimeZone;
 use criterion::{Criterion, criterion_group, criterion_main};
+use hares_envelope::VentilationFlowModel;
 use hares_envelope::thermal_solver::{
-    BoundaryCategory, ExteriorSurfaceInfo, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
-    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, InteriorSolarSurfaceInfo,
+    InteriorSolarZoneConfig, MechanicalVentilationParams, StateSpaceWiring, ThermalSolver,
+    ThermalSolverConfig, WindowSolarProperties,
 };
 use hares_envelope::{OutputMapping, StateSpaceModel};
 use hares_physics::solar::GlazingCurve;
@@ -193,6 +198,37 @@ fn window_env() -> EnvironmentState {
 }
 
 fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
+    bench_solver_with_infiltration(env, Vec::new())
+}
+
+fn airflow_solver(env: &EnvironmentState) -> ThermalSolver {
+    bench_solver_with_infiltration(env, vec![(ZONE, InfiltrationMethod::Ach { ach: 0.5 })])
+}
+
+/// The slab's LWR coupling keeps `last_coupling` non-empty even without
+/// infiltration, so the airflow benchmarks must identify the zone column
+/// explicitly rather than merely checking that any coupling exists.
+fn assert_airflow_coupling(solver: &ThermalSolver) {
+    let state_idx = solver.wiring().zone_state_indices[&ZONE];
+    let input_col = solver.wiring().zone_sensible_input_indices[&ZONE];
+    assert!(
+        solver
+            .snapshot_state()
+            .last_coupling
+            .iter()
+            .any(|coupling| {
+                coupling.state_idx == state_idx
+                    && coupling.input_col == input_col
+                    && coupling.conductance_w_k > 0.0
+            }),
+        "the benchmark must carry the nonzero infiltration coupling, not only slab LWR"
+    );
+}
+
+fn bench_solver_with_infiltration(
+    env: &EnvironmentState,
+    infiltration: Vec<(ZoneId, InfiltrationMethod)>,
+) -> ThermalSolver {
     // States: 0=zone air, 1..=4 = outer nodes of roof/walls, 5 = slab node.
     // Inputs: 0=outdoor, 1=ground, 2..=5 ext-surface injections,
     // 6=interior-surface (unused placeholder), 7=zone sensible.
@@ -311,12 +347,92 @@ fn bench_solver(env: &EnvironmentState) -> ThermalSolver {
 
     let config = ThermalSolverConfig {
         exterior_surfaces: surfaces,
+        infiltration,
         ..ThermalSolverConfig::new(ZONE)
     };
-    // Infiltration left empty: the semi-implicit coupling path is exercised
-    // every step by the linearized slab LWR branch anyway.
+    // The original control leaves infiltration empty; the airflow cases pass
+    // the 0.5 ACH infiltration that drives the full-column Woodbury coupling.
 
     ThermalSolver::new(model, wiring, config, 900.0, env, 22.0).expect("bench solver")
+}
+
+/// The two-state scheduled-ventilation fixture: one zone air node and one
+/// mass node, with each schedule rate folded into its discretized variant at
+/// the nominal dry-air density production bakes (distinct from the runtime
+/// environment's operating density). Every runtime step therefore carries a
+/// signed nonzero residual coupling and switches variants when the schedule
+/// rate changes. The flow schedule column is the single column in the
+/// environment payload.
+fn scheduled_variant_solver(env: &EnvironmentState, flow_rates_m3_s: &[f64]) -> ThermalSolver {
+    let c_air = 360_000.0;
+    let c_mass = 900_000.0;
+    let g_film = 90.0;
+    let dt = 900.0;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -g_film / c_air,
+            g_film / c_air,
+            g_film / c_mass,
+            -g_film / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]);
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping).unwrap();
+    // Production bakes the forced conductance at nominal dry-air density
+    // (`solver_builder`: site pressure, annual mean ambient, zero humidity),
+    // not at the runtime operating density, so the per-step residual column
+    // is nonzero.
+    let nominal_ambient_c = env.weather.outdoor_temp_c - 15.0;
+    let density = hares_physics::air_properties::moist_air_density_kg_m3(
+        env.weather.pressure_pa(),
+        nominal_ambient_c,
+        0.0,
+    );
+    let flow_models: Vec<VentilationFlowModel> = flow_rates_m3_s
+        .iter()
+        .map(|&flow_m3_s| {
+            let g_fan = density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+            let mut a_c_variant = a_c.clone();
+            a_c_variant[(0, 0)] -= g_fan / c_air;
+            let mut b_c_variant = b_c.clone();
+            b_c_variant[(0, 0)] += g_fan / c_air;
+            VentilationFlowModel {
+                flow_m3_s,
+                forced_conductance_w_k: g_fan,
+                model: StateSpaceModel::from_continuous(&a_c_variant, &b_c_variant, dt, &mapping)
+                    .unwrap(),
+            }
+        })
+        .collect();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: HashMap::from([(ZONE, c_air)]),
+        ..Default::default()
+    };
+    let config = ThermalSolverConfig {
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 0.0 })],
+        ventilation: MechanicalVentilationParams {
+            flow_schedule_col: Some(0),
+            flow_models,
+            // Balanced (zero recovery) makes the sensible flow the schedule
+            // value itself, so the residual coupling isolates the nominal
+            // versus runtime density difference.
+            balanced: true,
+            ..MechanicalVentilationParams::default()
+        },
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    ThermalSolver::new(model, wiring, config, dt, env, 22.0).expect("scheduled variant solver")
 }
 
 /// One conditioned zone with four cardinal windows and four interior solar
@@ -471,6 +587,28 @@ fn thermal_step_benchmark(c: &mut Criterion) {
         });
     });
 
+    group.bench_function("full_step_6_surfaces_15min_with_infiltration", |b| {
+        let mut solver = airflow_solver(&env);
+        for _ in 0..20 {
+            solver
+                .resolve(&ports, &env, std::time::Duration::from_secs(900), &mut out)
+                .expect("warmup airflow resolve");
+            out.clear();
+        }
+        assert_airflow_coupling(&solver);
+        b.iter(|| {
+            solver
+                .resolve(
+                    black_box(&ports),
+                    black_box(&env),
+                    black_box(std::time::Duration::from_secs(900)),
+                    black_box(&mut out),
+                )
+                .expect("airflow resolve");
+            out.clear();
+        });
+    });
+
     group.finish();
 }
 
@@ -501,6 +639,31 @@ fn prepare_solve_integrate_benchmark(c: &mut Criterion) {
             solver
                 .prepare_inputs(black_box(&ports), black_box(&env))
                 .expect("prepare");
+            solver
+                .integrate(black_box(&ports), black_box(&env), black_box(&mut out))
+                .expect("integrate");
+            out.clear();
+        });
+    });
+
+    group.bench_function("six_surfaces_with_infiltration_15min", |b| {
+        let mut solver = airflow_solver(&env);
+        for _ in 0..20 {
+            solver.prepare_inputs(&ports, &env).expect("warmup prepare");
+            let capacity = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
+            black_box(capacity);
+            solver
+                .integrate(&ports, &env, &mut out)
+                .expect("warmup integrate");
+            out.clear();
+        }
+        assert_airflow_coupling(&solver);
+        b.iter(|| {
+            solver
+                .prepare_inputs(black_box(&ports), black_box(&env))
+                .expect("prepare");
+            let capacity = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
+            black_box(capacity);
             solver
                 .integrate(black_box(&ports), black_box(&env), black_box(&mut out))
                 .expect("integrate");
@@ -552,6 +715,81 @@ fn window_distribution_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
+/// The scheduled-flow nonzero-residual fixture: variants are baked at nominal
+/// dry-air density, so runtime steps assemble a signed residual column and
+/// switch variants across a multi-rate schedule, as production does.
+fn scheduled_variant_benchmark(c: &mut Criterion) {
+    let mut group = c.benchmark_group("scheduled_variant");
+    group.sample_size(200);
+
+    let flow_rates_m3_s = [0.1_f64, 0.2_f64];
+    let mut env_low = bench_env();
+    env_low
+        .domains
+        .schedule
+        .payload_mut()
+        .push(flow_rates_m3_s[0]);
+    let mut env_high = bench_env();
+    env_high
+        .domains
+        .schedule
+        .payload_mut()
+        .push(flow_rates_m3_s[1]);
+    let ports = PortSlots::default();
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    group.bench_function("nonzero_residual_scheduled_variant_15min", |b| {
+        let mut solver = scheduled_variant_solver(&env_low, &flow_rates_m3_s);
+        for _ in 0..10 {
+            solver
+                .resolve(
+                    &ports,
+                    &env_low,
+                    std::time::Duration::from_secs(900),
+                    &mut out,
+                )
+                .expect("warmup scheduled low-rate resolve");
+            out.clear();
+            solver
+                .resolve(
+                    &ports,
+                    &env_high,
+                    std::time::Duration::from_secs(900),
+                    &mut out,
+                )
+                .expect("warmup scheduled high-rate resolve");
+            out.clear();
+        }
+        let last_coupling = solver.snapshot_state().last_coupling;
+        assert!(
+            !last_coupling.is_empty(),
+            "the scheduled variant fixture must carry a nonzero residual column coupling"
+        );
+        assert!(
+            last_coupling
+                .iter()
+                .any(|coupling| coupling.conductance_w_k != 0.0),
+            "the residual scheduled-flow coupling must have nonzero conductance"
+        );
+        let mut toggle = false;
+        b.iter(|| {
+            let env = if toggle { &env_high } else { &env_low };
+            toggle = !toggle;
+            solver
+                .resolve(
+                    black_box(&ports),
+                    black_box(env),
+                    black_box(std::time::Duration::from_secs(900)),
+                    black_box(&mut out),
+                )
+                .expect("scheduled resolve");
+            out.clear();
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
@@ -560,5 +798,6 @@ criterion_group! {
     targets = thermal_step_benchmark,
     prepare_solve_integrate_benchmark,
     window_distribution_benchmark,
+    scheduled_variant_benchmark,
 }
 criterion_main!(benches);

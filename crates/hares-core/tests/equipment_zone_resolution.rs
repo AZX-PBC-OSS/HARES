@@ -1731,12 +1731,18 @@ fn explicit_dse_override_serves_solved_load_and_reports_outdoor_discard() {
     ];
 
     for (name, hpxml, schedule, weather, offset, month, container, dse_key, is_cooling) in cases {
-        let same_zone_override = serde_json::json!({
+        let mut same_zone_override = serde_json::json!({
             name: { container: { dse_key: 0.8, "duct_zone_id": 1 } }
         });
-        let unity_dse_override = serde_json::json!({
+        let mut unity_dse_override = serde_json::json!({
             name: { container: { dse_key: 1.0, "duct_zone_id": serde_json::Value::Null } }
         });
+        if name == "Air Conditioner" {
+            // Keep the cooling demand below the coil's nameplate so the test
+            // isolates the DSE routing contract from capacity saturation.
+            same_zone_override["Air Conditioner"]["capacity_w"] = serde_json::json!(20_000.0);
+            unity_dse_override["Air Conditioner"]["capacity_w"] = serde_json::json!(20_000.0);
+        }
 
         let (served, meter, solver_duct, equip_duct) = run_with_override(
             hpxml.clone(),

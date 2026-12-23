@@ -291,10 +291,12 @@ pub fn cycling_load_fraction(zone_temp_c: f64, released_c: f64, full_c: f64) -> 
 /// carries the non-HVAC gains' effect, and those gains also enter the zone
 /// through their own ports in the same step. The HVAC's own share of the
 /// delivery therefore excludes them: the delivery is the band estimate less
-/// the share, the same netting `solve_ideal_capacity_for_target` applies to
-/// its capacity. Netting shifts the controller's settling point up by the
-/// share over the effective capacity, which is what aligns the cycling
-/// path's hold with the ideal path's.
+/// the share, the same non-HVAC convective port netting
+/// `solve_ideal_capacity_for_target` applies to its capacity (the ideal solve
+/// additionally nets the current step's non-port environmental zone-column
+/// injection, which cycling equipment does not see here). Netting shifts the
+/// controller's settling point up by the share over the effective capacity,
+/// which is what aligns the cycling path's hold with the ideal path's.
 ///
 /// A saturated band estimate (1.0) stays 1.0: the unit is at capacity, so
 /// there is no part-load estimate to correct and the thermostat's

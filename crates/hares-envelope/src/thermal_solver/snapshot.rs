@@ -7,14 +7,16 @@ use hares_types::ZoneId;
 use nalgebra::DVector;
 use serde::{Deserialize, Serialize};
 
-use super::ThermalSolver;
-use super::config::{Result, ThermalSolverError};
-use crate::state_space::ZERO_GAIN_EPSILON;
+use super::config::{FilmCoefficientModel, Result, ThermalSolverError};
+use super::{ThermalSolver, validate_direct_coupling_site, validate_legacy_divisor};
+use crate::state_space::{
+    ColumnCoupling, RCOND_THRESHOLD, StateSpaceError, WoodburyScratch, ZERO_GAIN_EPSILON,
+};
 
 /// The schema version of the serialized [`ThermalSnapshot`], independent of
-/// the dwelling checkpoint's `CHECKPOINT_VERSION`: branches whose checkpoint
-/// schema changes share a `CHECKPOINT_VERSION` reconcile it with one bump at
-/// their fold, while this version tracks this struct's own layout.
+/// the dwelling checkpoint's `CHECKPOINT_VERSION`: this version tracks this
+/// struct's own layout, and `hares_core::checkpoint::DwellingCheckpoint`
+/// embeds it alongside its own format version.
 ///
 /// v1: the ventilation recovery effectiveness the next step reads, the
 /// ideal-capacity failure counts and last-good capacities its degraded
@@ -46,7 +48,46 @@ use crate::state_space::ZERO_GAIN_EPSILON;
 /// override is latched solver state that outlives a step, so a checkpoint or
 /// building-state restore must hand the resumed solver the written run's
 /// override rather than the rebuilding solver's default.
-pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 5;
+///
+/// v6: `last_coupling` carries typed column couplings of the full-column
+/// Woodbury operator, and the experimental `PerStepTarp` diagonal couplings
+/// travel separately in the optional `last_diag_coupling`.
+///
+/// v7: the snapshot carried the prepare build's non-HVAC port share of the
+/// zone sensible input column and the previous integrate's late-arrival
+/// equipment share, the two step-scoped terms the ideal-capacity solve nets
+/// so a checkpoint restored on a step boundary delivers the same HVAC share
+/// as the continuous run. Schema v6 serialized only the previous integrate's
+/// convective cycling share.
+///
+/// v8: the two port-share fields become the full non-HVAC port input vectors
+/// across every input column: the prepare build's port-only vector and the
+/// previous integrate's late-arrival delta, so late radiant and shortwave
+/// surface injections also travel with the checkpoint and the restored solve
+/// matches the continuous run bit for bit.
+///
+/// v9: the snapshot records the per-zone non-port environmental zone-column
+/// injection and the step's [`ThermalInputPhase`] (unprepared, prepared, or
+/// integrated) in place of two independent booleans, preventing a
+/// post-integrate, standalone-integrate, or restored ideal solve from adding
+/// gains twice and making the redundant fourth state unrepresentable.
+pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 9;
+
+/// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
+/// port baseline, and the late-arrival delta).
+///
+/// `Unprepared` covers a fresh solver or one whose prepare/integrate has never
+/// committed. `Prepared` means `prepare_inputs` committed this step's build
+/// and an ideal-capacity solve adds the previous integrate's late delta to
+/// the prepared background. `Integrated` means `integrate` committed `last_u`
+/// with the late gains already included, so a solve before the next prepare
+/// must not add the delta again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ThermalInputPhase {
+    Unprepared,
+    Prepared,
+    Integrated,
+}
 
 /// Captured thermal state for checkpoint save/restore: every piece of
 /// mutable solver state that a step's or an ideal-capacity solve's result
@@ -56,12 +97,8 @@ pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 5;
 ///
 /// Its serialized form is part of the dwelling checkpoint schema
 /// (`hares_core::checkpoint::DwellingCheckpoint`): a layout change bumps
-/// [`THERMAL_SNAPSHOT_SCHEMA_VERSION`] here and is folded into the next
-/// `CHECKPOINT_VERSION` bump there, which a schema test in that crate
-/// enforces. When branches whose checkpoint changes share the current
-/// `CHECKPOINT_VERSION` fold, that version is bumped once to a fresh value
-/// carrying every change, and this struct's own version is unaffected, so
-/// the reconciliation is trivial.
+/// [`THERMAL_SNAPSHOT_SCHEMA_VERSION`] here and the next `CHECKPOINT_VERSION`
+/// bump there, which a schema test in that crate enforces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ThermalSnapshot {
     /// The [`THERMAL_SNAPSHOT_SCHEMA_VERSION`] the snapshot was written
@@ -76,9 +113,12 @@ pub struct ThermalSnapshot {
     pub lwr_t_prev_c: Vec<f64>,
     pub interior_surface_temps: Vec<Vec<f64>>,
     pub interior_surface_prev_temps: Vec<Vec<f64>>,
-    /// Coupling tuples `(state_idx, d_implicit, forcing)` of the last
-    /// prepared or integrated step.
-    pub last_coupling: Vec<(usize, f64, f64)>,
+    /// Typed column couplings of the last prepared or integrated step.
+    pub last_coupling: Vec<ColumnCoupling>,
+    /// Legacy diagonal coupling tuples `(state_idx, d_implicit, forcing)`
+    /// for the experimental `PerStepTarp` correction, `None` when no
+    /// diagonal correction model is configured.
+    pub last_diag_coupling: Option<Vec<(usize, f64, f64)>>,
     /// The last step's active ventilation-flow model variant (an index into
     /// the configured variants), or `None` when the base model governed.
     /// The next step's ideal-capacity solve runs before the envelope
@@ -97,10 +137,35 @@ pub struct ThermalSnapshot {
     /// Last successfully solved ideal capacity (W) per zone, sorted by zone:
     /// the degraded fallback once failures reach the threshold.
     pub last_good_capacity_w: Vec<(ZoneId, f64)>,
-    /// Per-zone non-HVAC share of the zone sensible input column (W) from
-    /// the last integrate, sorted by zone: the estimate the next
-    /// ideal-capacity solve subtracts.
+    /// Per-zone non-HVAC convective port share of the zone sensible input
+    /// column (W) from the last integrate, sorted by zone. Cycling equipment
+    /// nets this share out of its band-position duty.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
+    /// Per-zone non-port environmental zone-column injection (W) from the
+    /// last committed prepare or integrate, sorted by zone: window solar air
+    /// share, window sky-longwave correction, opaque exterior-skin share, and
+    /// interior ScriptF longwave air fraction. The ideal-capacity solve nets
+    /// it out of the absolute zone-column delivery.
+    pub non_port_zone_input_w: Vec<(ZoneId, f64)>,
+    /// Non-HVAC port-only input vector from the most recent prepare build,
+    /// or from a standalone integrate with no current prepare, one value per
+    /// input column (W): convective, radiant, and shortwave port contributions
+    /// less the HVAC categories. The ideal-capacity solve adds the late-arrival
+    /// delta to a prepared background and nets the zone column's prepared plus
+    /// late shares. A standalone integrated background carries its own vector
+    /// with a zero late delta.
+    pub non_hvac_port_input_w: Vec<f64>,
+    /// Late-arrival non-HVAC port input delta for the next step, one value
+    /// per input column (W): the last integrate's port-only vector less that
+    /// step's prepare port-only vector, including late radiant and shortwave
+    /// surface injections.
+    pub late_non_hvac_port_input_delta: Vec<f64>,
+    /// The input lifecycle phase: whether `last_u` is an unprepared,
+    /// prepared, or integrated background. A prepared background needs the
+    /// late delta added and a prepared port baseline differenced; an
+    /// integrated background already contains it, and an unprepared solver
+    /// carries no late delta at all.
+    pub input_phase: ThermalInputPhase,
     /// Runtime operable-window opening-fraction override applied in place of
     /// the policy's configured fraction while `Some`, as last set by
     /// [`ThermalSolver::set_natural_ventilation_open_fraction_override`].
@@ -108,15 +173,12 @@ pub struct ThermalSnapshot {
     pub natural_ventilation_open_fraction_override: Option<f64>,
 }
 
-/// A positive coupling's forcing is its implicit coefficient `d` times a
-/// reference temperature: `d·(T_drive + x_i)` for infiltration and exterior
-/// longwave, `d·T_other` for interior convection, each term an envelope
-/// temperature [°C]. A restored coupling whose implied reference
-/// `|forcing| / d` exceeds this bound cannot come from envelope
-/// temperatures and drives the coupled solve toward overflow; within it,
-/// the coupled update `(forcing − d·x_i)/(1 + d)` stays within the
-/// reference and state magnitudes. Zero-damping input-column forcing has no
-/// implied reference temperature and is instead bounded directly.
+/// Upper bound on the reference temperatures a restored coupling may carry
+/// [°C]. A Woodbury column record's `driving_temp_c` is that reference and
+/// must stay within this bound; a legacy diagonal record stores `forcing =
+/// d·T_ref`, so its implied `|forcing| / d` must stay within it too. Beyond
+/// the bound the reference cannot come from envelope temperatures and the
+/// coupled solve trends toward overflow.
 const MAX_COUPLING_REFERENCE_TEMPERATURE_C: f64 = 1.0e4;
 
 /// Validate and canonicalize an operable-window open-fraction override: a
@@ -197,6 +259,7 @@ impl ThermalSolver {
             interior_surface_temps: self.interior_surface_temps.clone(),
             interior_surface_prev_temps: self.interior_surface_prev_temps.clone(),
             last_coupling: self.last_coupling.clone(),
+            last_diag_coupling: self.last_diag_coupling.clone(),
             active_flow_model: self.active_flow_model,
             sensible_recovery_efficiency: self.config.ventilation.sensible_recovery_efficiency,
             latent_recovery_efficiency: self.config.ventilation.latent_recovery_efficiency,
@@ -204,6 +267,18 @@ impl ThermalSolver {
             ideal_capacity_failure_counts: sorted_zone_pairs(&self.ideal_capacity_failure_counts),
             last_good_capacity_w: sorted_zone_pairs(&self.last_good_capacity_w),
             non_hvac_zone_input_w: sorted_zone_pairs(&self.non_hvac_zone_input_w),
+            non_port_zone_input_w: {
+                let mut pairs = self.non_port_zone_input_w.clone();
+                pairs.sort_unstable_by_key(|&(zone, _)| zone);
+                pairs
+            },
+            non_hvac_port_input_w: self.non_hvac_port_input_w.iter().copied().collect(),
+            late_non_hvac_port_input_delta: self
+                .late_non_hvac_port_input_delta
+                .iter()
+                .copied()
+                .collect(),
+            input_phase: self.input_phase,
             natural_ventilation_open_fraction_override: self
                 .natural_ventilation_open_fraction_override,
         }
@@ -213,10 +288,13 @@ impl ThermalSolver {
     /// `schema_version` is this build's, every vector has this solver's
     /// dimensions and finite entries, every coupling keeps the coupled solve
     /// finite and leaves every zone's ideal-capacity gain as solvable as the
-    /// uncoupled model makes it, the recovery efficiencies and the optional
-    /// open-fraction override are in `[0, 1]`, the active flow variant names
-    /// one of this solver's configured variants, and the fallback state names
-    /// only zones this solver solves, in zone order. Reads the solver only.
+    /// uncoupled model makes it, diagonal records appear only when PerStepTarp
+    /// is configured, a positive restored ventilation flow satisfies the same
+    /// direct-column invariant as the runtime setter, the recovery efficiencies
+    /// and optional open-fraction override are in `[0, 1]`, the active flow
+    /// variant names one of this solver's configured variants, and the fallback
+    /// state names only zones
+    /// this solver solves, in zone order. Reads the solver only.
     pub fn validate_snapshot(&self, snap: &ThermalSnapshot) -> Result<()> {
         if snap.schema_version != THERMAL_SNAPSHOT_SCHEMA_VERSION {
             return Err(invalid(format!(
@@ -267,7 +345,49 @@ impl ThermalSolver {
             &snap.interior_surface_prev_temps,
             &self.interior_surface_prev_temps,
         )?;
-        self.validate_couplings(&snap.last_coupling)?;
+        if snap.last_coupling.len() > self.max_column_couplings {
+            return Err(invalid(format!(
+                "last_coupling carries {} records, exceeding this solver's preallocated \
+                 capacity {}",
+                snap.last_coupling.len(),
+                self.max_column_couplings
+            )));
+        }
+        if let Some(diag) = &snap.last_diag_coupling
+            && diag.len() > self.max_diag_couplings
+        {
+            return Err(invalid(format!(
+                "last_diag_coupling carries {} records, exceeding this solver's preallocated \
+                 capacity {}",
+                diag.len(),
+                self.max_diag_couplings
+            )));
+        }
+        let legacy_diag_active = snap
+            .last_diag_coupling
+            .as_ref()
+            .is_some_and(|diag| !diag.is_empty());
+        self.validate_column_couplings(
+            &snap.last_coupling,
+            snap.active_flow_model,
+            !legacy_diag_active,
+        )?;
+        if let Some(diag) = &snap.last_diag_coupling {
+            self.validate_diag_couplings(diag, snap.active_flow_model)?;
+            if !diag.is_empty() {
+                self.validate_combined_legacy_couplings(
+                    &snap.last_coupling,
+                    diag,
+                    snap.active_flow_model,
+                )?;
+                if self.config.film_coefficient_model != FilmCoefficientModel::PerStepTarp {
+                    return Err(invalid(
+                        "last_diag_coupling is non-empty but PerStepTarp is not configured"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
         validate_recovery_efficiencies(
             snap.sensible_recovery_efficiency,
             snap.latent_recovery_efficiency,
@@ -277,6 +397,18 @@ impl ThermalSolver {
                 "ventilation_flow_m3_s {} must be finite and >= 0",
                 snap.ventilation_flow_m3_s
             )));
+        }
+        if snap.ventilation_flow_m3_s > 0.0 {
+            let zone = self.config.indoor_zone_id;
+            if let (Some(&state_idx), Some(&input_idx)) = (
+                self.wiring.zone_state_indices.get(&zone),
+                self.wiring.zone_sensible_input_indices.get(&zone),
+            ) {
+                validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                    format!("restored ventilation flow for zone {zone:?}")
+                })
+                .map_err(|err| invalid(err.to_string()))?;
+            }
         }
         validate_open_fraction_override(snap.natural_ventilation_open_fraction_override)
             .map_err(|err| invalid(err.to_string()))?;
@@ -290,42 +422,253 @@ impl ThermalSolver {
         })?;
         self.validate_zone_pairs("non_hvac_zone_input_w", &snap.non_hvac_zone_input_w, |w| {
             w.is_finite()
-        })
+        })?;
+        self.validate_zone_pairs("non_port_zone_input_w", &snap.non_port_zone_input_w, |w| {
+            w.is_finite()
+        })?;
+        check_len(
+            "non_hvac_port_input_w",
+            snap.non_hvac_port_input_w.len(),
+            self.last_u.len(),
+        )?;
+        check_finite("non_hvac_port_input_w", &snap.non_hvac_port_input_w)?;
+        check_len(
+            "late_non_hvac_port_input_delta",
+            snap.late_non_hvac_port_input_delta.len(),
+            self.last_u.len(),
+        )?;
+        check_finite(
+            "late_non_hvac_port_input_delta",
+            &snap.late_non_hvac_port_input_delta,
+        )?;
+        if snap.input_phase == ThermalInputPhase::Unprepared {
+            for (field, non_empty) in [
+                (
+                    "non_port_zone_input_w",
+                    !snap.non_port_zone_input_w.is_empty(),
+                ),
+                (
+                    "non_hvac_zone_input_w",
+                    !snap.non_hvac_zone_input_w.is_empty(),
+                ),
+                ("last_coupling", !snap.last_coupling.is_empty()),
+                (
+                    "last_diag_coupling",
+                    snap.last_diag_coupling
+                        .as_ref()
+                        .is_some_and(|diag| !diag.is_empty()),
+                ),
+            ] {
+                if non_empty {
+                    return Err(invalid(format!(
+                        "{field} must be empty while the snapshot is Unprepared"
+                    )));
+                }
+            }
+            for (field, values) in [
+                (
+                    "non_hvac_port_input_w",
+                    snap.non_hvac_port_input_w.as_slice(),
+                ),
+                (
+                    "late_non_hvac_port_input_delta",
+                    snap.late_non_hvac_port_input_delta.as_slice(),
+                ),
+                ("floor_buoyancy_pre_u", snap.floor_buoyancy_pre_u.as_slice()),
+            ] {
+                if values.iter().any(|&value| value != 0.0) {
+                    return Err(invalid(format!(
+                        "{field} must be zero while the snapshot is Unprepared"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
-    fn validate_couplings(&self, couplings: &[(usize, f64, f64)]) -> Result<()> {
-        let n = self.x.len();
+    fn validate_column_couplings(
+        &self,
+        couplings: &[ColumnCoupling],
+        active_flow_model: Option<usize>,
+        require_woodbury: bool,
+    ) -> Result<()> {
+        let active_model = match active_flow_model {
+            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+            None => &self.model,
+        };
+        let n_states = active_model.state_dim();
+        let n_inputs = active_model.input_dim();
+        for (i, coupling) in couplings.iter().enumerate() {
+            let valid = coupling.state_idx < n_states
+                && coupling.input_col < n_inputs
+                && coupling.conductance_w_k.is_finite()
+                && coupling.driving_temp_c.is_finite()
+                && coupling.driving_temp_c.abs() <= MAX_COUPLING_REFERENCE_TEMPERATURE_C;
+            if !valid {
+                return Err(invalid(format!(
+                    "last_coupling[{i}] = ({}, {}, {}, {}): the state index must be below \
+                     {n_states}, the input column below {n_inputs}, the conductance \
+                     finite, and the driving temperature within \
+                     +/-{MAX_COUPLING_REFERENCE_TEMPERATURE_C} C",
+                    coupling.state_idx,
+                    coupling.input_col,
+                    coupling.conductance_w_k,
+                    coupling.driving_temp_c
+                )));
+            }
+            validate_direct_coupling_site(
+                active_model,
+                coupling.state_idx,
+                coupling.input_col,
+                || format!("last_coupling[{i}]"),
+            )
+            .map_err(|err| invalid(err.to_string()))?;
+        }
+        if !require_woodbury || couplings.is_empty() {
+            // PerStepTarp selects the combined legacy diagonal operator, so
+            // the column-only Woodbury system is not the one restore will use.
+            return Ok(());
+        }
+        if couplings.len() == 1 {
+            // Allocation-free scalar validation for the common single
+            // coupling case: a restore must not construct a Woodbury scratch
+            // on the heap just to reject a non-invertible or zero-gain state.
+            let coupling = couplings[0];
+            let b_eff = active_model.b_eff();
+            let b_at_site = b_eff[(coupling.state_idx, coupling.input_col)];
+            let pivot = 1.0 + coupling.conductance_w_k * b_at_site;
+            if !pivot.is_finite() {
+                return Err(invalid(format!(
+                    "last_coupling does not define an invertible Woodbury system: {}",
+                    StateSpaceError::NonFiniteCouplingMatrix {
+                        row: 0,
+                        col: 0,
+                        value: pivot,
+                    }
+                )));
+            }
+            let scale = 1.0_f64.max(pivot.abs());
+            if pivot.abs() <= RCOND_THRESHOLD * scale {
+                return Err(invalid(format!(
+                    "last_coupling does not define an invertible Woodbury system: {}",
+                    StateSpaceError::SingularCouplingMatrix { pivot, scale }
+                )));
+            }
+            let c_mat = active_model.c();
+            let d_mat = active_model.d();
+            let n = active_model.state_dim();
+            for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
+                let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
+                    continue;
+                };
+                let mut uncoupled = d_mat[(output_idx, input_idx)];
+                for i in 0..n {
+                    uncoupled += c_mat[(output_idx, i)] * b_eff[(i, input_idx)];
+                }
+                let rhs = -coupling.conductance_w_k * b_eff[(coupling.state_idx, input_idx)];
+                if !rhs.is_finite() {
+                    return Err(invalid(format!(
+                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {}",
+                        StateSpaceError::NonFiniteCouplingValue {
+                            stage: "coupling_rhs",
+                            index: 0,
+                            value: rhs,
+                        }
+                    )));
+                }
+                let dq = rhs / pivot;
+                if !dq.is_finite() {
+                    return Err(invalid(format!(
+                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {}",
+                        StateSpaceError::NonFiniteCouplingValue {
+                            stage: "dq",
+                            index: 0,
+                            value: dq,
+                        }
+                    )));
+                }
+                let mut coupled = d_mat[(output_idx, input_idx)];
+                for i in 0..n {
+                    let mut gain_i = b_eff[(i, input_idx)];
+                    gain_i += dq * b_eff[(i, coupling.input_col)];
+                    coupled += c_mat[(output_idx, i)] * gain_i;
+                }
+                if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
+                    return Err(invalid(format!(
+                        "last_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
+                         which no solve can divide by (uncoupled gain {uncoupled})"
+                    )));
+                }
+            }
+            return Ok(());
+        }
+        let mut scratch = WoodburyScratch::new(n_states, couplings.len());
+        active_model
+            .factor_column_couplings(couplings, &mut scratch)
+            .map_err(|err| {
+                invalid(format!(
+                    "last_coupling does not define an invertible Woodbury system: {err}"
+                ))
+            })?;
+
+        let zero_damping = DVector::zeros(n_states);
+        let mut gain = DVector::zeros(n_states);
+        for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
+            let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
+                continue;
+            };
+            let uncoupled = active_model.identity_coupled_effective_gain(
+                output_idx,
+                input_idx,
+                &zero_damping,
+                &mut gain,
+            );
+            let coupled = active_model
+                .column_coupled_effective_gain(output_idx, input_idx, &mut gain, &mut scratch)
+                .map_err(|err| {
+                    invalid(format!(
+                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {err}"
+                    ))
+                })?;
+            if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
+                return Err(invalid(format!(
+                    "last_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
+                     which no solve can divide by (uncoupled gain {uncoupled})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_diag_couplings(
+        &self,
+        couplings: &[(usize, f64, f64)],
+        active_flow_model: Option<usize>,
+    ) -> Result<()> {
+        let active_model = match active_flow_model {
+            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+            None => &self.model,
+        };
+        let n = active_model.state_dim();
         let mut d_agg = DVector::<f64>::zeros(n);
         for (i, &(state_idx, d, forcing)) in couplings.iter().enumerate() {
-            // A positive coefficient damps its state and carries its
-            // temperature-scaled forcing (`|forcing| <= d × T_ref`). A
-            // zero-coefficient entry is an explicit input-column forcing
-            // onto another state row (the multi-state response of an
-            // infiltration heat transfer); it is valid when the forcing
-            // itself is bounded.
-            let forcing_bound = if d == 0.0 {
-                MAX_COUPLING_REFERENCE_TEMPERATURE_C
-            } else {
-                d * MAX_COUPLING_REFERENCE_TEMPERATURE_C
-            };
             let in_range = state_idx < n
                 && d.is_finite()
                 && d >= 0.0
                 && forcing.is_finite()
-                && forcing.abs() <= forcing_bound;
+                && forcing.abs() <= d * MAX_COUPLING_REFERENCE_TEMPERATURE_C;
             if !in_range {
                 return Err(invalid(format!(
-                    "last_coupling[{i}] = ({state_idx}, {d}, {forcing}): the state index \
+                    "last_diag_coupling[{i}] = ({state_idx}, {d}, {forcing}): the state index \
                      must be below {n}, the coefficient d finite and non-negative, and \
-                     |forcing| at most {MAX_COUPLING_REFERENCE_TEMPERATURE_C} K \
-                     (scaled by d when d > 0)"
+                     |forcing| at most d x {MAX_COUPLING_REFERENCE_TEMPERATURE_C} C"
                 )));
             }
             d_agg[state_idx] += d;
         }
         if let Some(i) = d_agg.iter().position(|d| !d.is_finite()) {
             return Err(invalid(format!(
-                "last_coupling aggregates to a non-finite coefficient at state {i}"
+                "last_diag_coupling aggregates to a non-finite coefficient at state {i}"
             )));
         }
 
@@ -335,19 +678,73 @@ impl ThermalSolver {
             let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
                 continue;
             };
-            let uncoupled = self.model.identity_coupled_effective_gain(
+            let uncoupled = active_model.identity_coupled_effective_gain(
                 output_idx,
                 input_idx,
                 &no_coupling,
                 &mut gain,
             );
-            let coupled = self
-                .model
+            let coupled = active_model
                 .identity_coupled_effective_gain(output_idx, input_idx, &d_agg, &mut gain);
             if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
                 return Err(invalid(format!(
-                    "last_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
+                    "last_diag_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
                      which no solve can divide by (uncoupled gain {uncoupled})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates the diagonal operator selected when diagonal corrections
+    /// are present. The individual Woodbury and diagonal checks cannot see a
+    /// singular divisor formed only by their sum.
+    fn validate_combined_legacy_couplings(
+        &self,
+        columns: &[ColumnCoupling],
+        diag: &[(usize, f64, f64)],
+        active_flow_model: Option<usize>,
+    ) -> Result<()> {
+        let active_model = match active_flow_model {
+            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+            None => &self.model,
+        };
+        let n = active_model.state_dim();
+        let mut d_agg = DVector::<f64>::zeros(n);
+        for coupling in columns {
+            let d = coupling.conductance_w_k
+                * active_model.b_eff()[(coupling.state_idx, coupling.input_col)];
+            if !d.is_finite() {
+                return Err(invalid(format!(
+                    "combined legacy coupling has a non-finite coefficient at state {}",
+                    coupling.state_idx
+                )));
+            }
+            d_agg[coupling.state_idx] += d;
+        }
+        for &(state_idx, d, _) in diag {
+            d_agg[state_idx] += d;
+        }
+        validate_legacy_divisor(d_agg.as_slice()).map_err(invalid)?;
+
+        let no_coupling = DVector::zeros(n);
+        let mut gain = DVector::zeros(n);
+        for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
+            let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
+                continue;
+            };
+            let uncoupled = active_model.identity_coupled_effective_gain(
+                output_idx,
+                input_idx,
+                &no_coupling,
+                &mut gain,
+            );
+            let coupled = active_model
+                .identity_coupled_effective_gain(output_idx, input_idx, &d_agg, &mut gain);
+            if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
+                return Err(invalid(format!(
+                    "combined legacy coupling damps zone {zone:?}'s ideal-capacity gain to \
+                     {coupled}, which no solve can divide by (uncoupled gain {uncoupled})"
                 )));
             }
         }
@@ -388,6 +785,11 @@ impl ThermalSolver {
     /// they gate repeated log lines and describe the most recent solve, and
     /// a restored solver has not solved yet, so its first failing solve
     /// logs at warn level again.
+    ///
+    /// The non-port environmental zone-column injection, the prepare non-HVAC
+    /// port input vector, the late-arrival delta, and the input phase are all
+    /// restored from the snapshot, so a checkpointed run resumes the ideal
+    /// capacity solve bit-identically.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
         self.validate_snapshot(snap)?;
 
@@ -413,16 +815,28 @@ impl ThermalSolver {
                 .copy_from_slice(&snap.floor_buoyancy_pre_u);
         }
         self.last_coupling.clone_from(&snap.last_coupling);
-        // The floor buoyancy projection aggregates the semi-implicit diagonal
-        // from `coupling_buf`, so a solve before the next prepare must see the
+        // The floor buoyancy projection aggregates the coupled operator from
+        // `coupling_buf`, so a solve before the next prepare must see the
         // restored coupling there; `last_coupling` alone is not enough.
         self.coupling_buf.clone_from(&snap.last_coupling);
-        self.coupling_d_buf.clear();
-        for &(row, d, _) in &snap.last_coupling {
-            if d.to_bits() != 0 {
-                self.coupling_d_buf.push((row, d));
+        self.raw_coupling_buf.clear();
+        self.coupling_is_inert = false;
+        self.coupling_inputs_reusable = false;
+        // Restore runs on a clone of the live solver, whose vectors carry
+        // only their live-length capacities; reserve here, outside the timed
+        // step, so the restored solver's first build never allocates.
+        self.ensure_coupling_buffer_capacities();
+        match &snap.last_diag_coupling {
+            Some(diag) => {
+                self.diag_coupling_buf.clone_from(diag);
+                self.last_diag_coupling = Some(diag.clone());
+            }
+            None => {
+                self.diag_coupling_buf.clear();
+                self.last_diag_coupling = None;
             }
         }
+        self.invalidate_woodbury_factorization();
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self
@@ -454,6 +868,17 @@ impl ThermalSolver {
         self.non_hvac_zone_input_w.clear();
         self.non_hvac_zone_input_w
             .extend(snap.non_hvac_zone_input_w.iter().copied());
+        self.non_port_zone_input_w.clear();
+        self.non_port_zone_input_w
+            .extend_from_slice(&snap.non_port_zone_input_w);
+        self.non_port_zone_input_buf.clear();
+        self.non_hvac_port_input_w
+            .copy_from_slice(&snap.non_hvac_port_input_w);
+        self.prepared_non_hvac_port_sources.clear();
+        self.non_hvac_port_input_buf.fill(0.0);
+        self.late_non_hvac_port_input_delta
+            .copy_from_slice(&snap.late_non_hvac_port_input_delta);
+        self.input_phase = snap.input_phase;
         self.ideal_capacity_degraded_zones.clear();
         self.ideal_capacity_warned_zones.clear();
         self.ideal_capacity_degraded_warned_zones.clear();

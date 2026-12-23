@@ -28,8 +28,8 @@ pub enum BoundaryCategory {
 ///
 /// The TARP model (Walton 1983) is the EnergyPlus default for interior
 /// convection and scales with the cube root of surface-to-air ΔT.
-/// Per-step recomputation fixes the frozen-film-coefficient defect documented
-/// in T-0082 (interior film coefficients must recompute per timestep).
+/// Per-step recomputation fixes the frozen-film-coefficient defect for
+/// diagnostics (interior film coefficients must recompute per timestep).
 ///
 /// Note: the A-matrix conductance still uses the frozen init-time film
 /// resistance; this diagnostic-only fix reports the physically correct
@@ -244,9 +244,9 @@ pub struct MechanicalVentilationParams {
     /// `flow_schedule_m3_s` column. Each variant's continuous matrices carry
     /// that flow's sensible conductance on the zone air node before
     /// discretization, so the step's within-step dynamics move the surface
-    /// nodes against the fan-pinned zone air; the per-step semi-implicit
-    /// coupling then carries only the residual. Empty (the default) on the
-    /// constants' path, where the whole airflow conductance rides the
+    /// nodes against the fan-pinned zone air; the per-step full-column
+    /// Woodbury coupling then carries only the residual. Empty (the default)
+    /// on the constants' path, where the whole airflow conductance rides the
     /// per-step coupling.
     pub flow_models: Vec<VentilationFlowModel>,
 }
@@ -1349,18 +1349,16 @@ pub enum ThermalSolverError {
         zone_id: ZoneId,
         capacitance_j_k: f64,
     },
-    /// A coupling site's B_eff coefficient does not keep the coupled solve's
-    /// divisor finite and positive. The identity-coupled solve divides a
-    /// coupled state's update by `1 + d_i` where `d_i = h·b` with a
-    /// non-negative per-step conductance `h` (infiltration, linearised
-    /// exterior LWR) and the model's coefficient `b` at that site, so `b`
-    /// must be finite and non-negative; anything else lets `1 + d_i` reach
-    /// zero, go negative or become non-finite. Checked once at construction.
+    /// A coupling site's coefficient is non-finite or negative, or its column
+    /// does not directly drive the observed state. Scheduled-flow residuals can
+    /// make `h` signed, but B_eff must remain finite and non-negative, and any
+    /// continuous injection must directly drive the observed state. Checked
+    /// once at construction for the base model and every scheduled-flow variant.
     #[error(
-        "{site}: the coupled solve divides state {state_index}'s update by 1 + d_i \
-         where d_i = h·b with a non-negative per-step conductance h and this site's \
-         B_eff coefficient b = {coefficient}, which is not finite and non-negative, \
-         so the divisor is not guaranteed finite and positive"
+        "{site}: state {state_index}'s coupling column has coefficient \
+         b = {coefficient}, which must be finite and non-negative and the column \
+         must directly inject into the observed state, so the physical column \
+         orientation and legacy diagonal divisor are not guaranteed"
     )]
     CouplingCoefficientInvalid {
         site: String,
@@ -1398,6 +1396,9 @@ pub enum ThermalSolverError {
     /// An operable-window open-fraction override outside the unit interval.
     #[error("natural-ventilation open-fraction override {value} must be finite and in [0, 1]")]
     InvalidOpenFractionOverride { value: f64 },
+    /// A DC-gain autosizing solve failed for `zone`.
+    #[error("autosizing failed for zone {zone:?}: {detail}")]
+    AutosizeFailed { zone: ZoneId, detail: String },
 }
 
 pub type Result<T> = std::result::Result<T, ThermalSolverError>;
@@ -1555,14 +1556,18 @@ pub struct EnvelopeComponentGains {
     /// Net sensible heat delivered from internal-mass surfaces to zone air (W).
     pub internal_mass_heat_gain_w: f64,
     /// Zone air heat-balance residual (W) for the indoor zone:
-    /// `C_zone·ΔT/dt − u[zone] − active matrix exchange − exact coupling`.
-    /// The matrix exchange uses the active model's discrete state equation
-    /// (A_d−I row + environmental B_d columns). The coupling term reads the
-    /// semi-implicit entries that actually stepped, so airflow-isolated zones
-    /// close to machine precision without double-counting a scheduled flow
-    /// variant's folded conductance. On production zones, the port input's
-    /// within-step discretization and surface-injection conduction remain as
-    /// reporting terms outside this airflow-focused closure. Diagnostic only.
+    /// `stored_w - scale * ((A_d - I)[zone, :] x_prev + B_eff[zone, :] u_eff)`
+    /// with `stored_w = C_zone * (T_next - T_prev) / dt`, `scale = C_zone / dt`,
+    /// and the effective input `u_eff = u + sum_k q_k e_{c_k}` on the Woodbury
+    /// path. On the legacy `PerStepTarp` path the direct zone input is
+    /// `u[zone_in] + (scale * B_eff[zone, zone_in] - 1) * u[zone_in]`, plus
+    /// the diagonal terms `scale * (f - d * (T_prev + T_next))`. The matrix
+    /// exchange uses the active model's discrete state equation
+    /// (A_d - I row + environmental B_d columns). The coupling terms read the
+    /// committed corrections that actually stepped, so the zone closes to
+    /// machine precision without double-counting a scheduled flow variant's
+    /// folded conductance or omitting the direct input's within-step RC
+    /// absorption. Diagnostic only.
     pub zone_air_balance_residual_w: f64,
     /// Absorbed opaque exterior solar (W) -- the full skin-absorbed flux
     /// `α·A·POA`, summed over both application paths. The non-iterative
@@ -1651,7 +1656,7 @@ pub struct EnvelopeComponentGains {
     /// Interior-convection injections whose per-step TARP correction was
     /// withheld this step because the TARP coefficient did not exceed the
     /// frozen static film (`delta_h <= 0`, Walton 1983 NBSSIR 83-2655
-    /// Eqs. 90-92 against the ASHRAE Simple value): the T-0034 documented
+    /// Eqs. 90-92 against the ASHRAE Simple value): the documented PerStepTarp
     /// limitation's per-step reach. Zero whenever the film model is not
     /// `PerStepTarp` - the production default's own state, the frozen
     /// film the A-matrix carries - so a zero count is the disabled

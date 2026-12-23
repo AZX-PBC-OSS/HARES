@@ -1,7 +1,8 @@
 //! SolverFeedbackActor: bridges thermal solver to IdealHvac equipment.
 //!
-//! Collects ideal capacity targets from equipment (via `ideal_target()`),
-//! calls the solver to back-compute the required capacity, and dispatches
+//! Collects ideal capacity targets from equipment (via `ideal_target()` or
+//! `ideal_band_targets()`), calls the solver to back-compute the required
+//! capacity, and dispatches
 //! `IdealCapacity` signals through the standard Actor::decide() interface.
 //!
 //! It also dispatches each zone's non-HVAC share of the sensible input
@@ -72,10 +73,12 @@ impl SolverFeedbackActor {
 
     /// Collect ideal targets from equipment and solve for capacities.
     ///
-    /// For each equipment with `ideal_target() -> Some((zone, target_c))`,
-    /// calls the solver to compute the required capacity and queues it
-    /// for dispatch. After solving, checks whether the solver declared
-    /// the capacity as degraded (last-good fallback) and records the flag.
+    /// For each equipment with an ideal target or comfort band, calls the
+    /// solver to compute the required capacity and queues it for dispatch.
+    /// A non-degenerate band resolves its heating bound first and its cooling
+    /// bound when the heating solve is not positive. After solving, checks
+    /// whether the solver declared the capacity as degraded (last-good
+    /// fallback) and records the flag.
     pub fn collect_and_solve(
         &mut self,
         equipment: &[Box<dyn Equipment>],
@@ -100,8 +103,32 @@ impl SolverFeedbackActor {
     ) {
         self.pending.clear();
         for (idx, eq) in equipment.iter().enumerate() {
-            if let Some((zone, target_c)) = eq.ideal_target() {
-                let solved_capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
+            let resolved = if let Some((zone, heating_c, cooling_c)) = eq.ideal_band_targets() {
+                // Dual-bound comfort band: try the heating bound first. A
+                // positive solve lands the zone at heating_c; otherwise solve
+                // the cooling bound through the cached shared prefix and
+                // Woodbury factorization, and deliver its negative capacity
+                // only when the uncontrolled step would cross cooling_c. An
+                // in-band release resolves to zero delivery on the heating
+                // bound.
+                let q_heat = solver.solve_ideal_capacity_for_target(zone, heating_c);
+                if q_heat > 0.0 {
+                    Some((heating_c, q_heat, zone))
+                } else {
+                    let q_cool = solver.solve_ideal_capacity_for_target(zone, cooling_c);
+                    if q_cool < 0.0 {
+                        Some((cooling_c, q_cool, zone))
+                    } else {
+                        Some((heating_c, 0.0, zone))
+                    }
+                }
+            } else {
+                eq.ideal_target().map(|(zone, target_c)| {
+                    let solved_capacity_w = solver.solve_ideal_capacity_for_target(zone, target_c);
+                    (target_c, solved_capacity_w, zone)
+                })
+            };
+            if let Some((target_c, solved_capacity_w, zone)) = resolved {
                 // A sequential group member is evaluated against its own
                 // active-axis share of the real load, not the whole solved
                 // load or its share on the other axis. The signed solve

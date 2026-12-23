@@ -222,15 +222,20 @@ silently dropped.
 ## The ideal dispatch delivers the HVAC's own share of the zone sensible column
 
 The ideal-capacity solve returns the zone sensible input column's absolute
-value: the total convective gain the zone needs to land on the target. The
-column mixes the HVAC delivery with every other convective gain (appliances,
-plug loads, jacket losses), so the capacity handed to the HVAC equipment is
-the column's value minus the non-HVAC share, estimated by the previous step's
-split (`solve_ideal_capacity_for_target`,
-`crates/hares-envelope/src/thermal_solver/stepping.rs`). Before the fix the
-dispatch was short by the previous step's HVAC delivery (the solve subtracted
-the whole previous column), which left the zone permanently below its heating
-setpoint and the BESTEST 900 case 12 % under its annual heating energy.
+value: the total zone gain the zone needs to land on the target. The column
+mixes the HVAC delivery with every other gain (appliances, plug loads,
+jacket losses, radiant and shortwave air shares) and the non-port
+environmental injections written onto it during the input build (window
+solar, exterior-skin share, interior ScriptF longwave), so the capacity
+handed to the HVAC equipment is the column's value minus the current step's
+non-port environmental injection and its non-HVAC port share
+(`solve_ideal_capacity_for_target`,
+`crates/hares-envelope/src/thermal_solver/stepping.rs`; see "The
+ideal-capacity solve nets the current step's environmental and non-HVAC port
+zone-column injections"). Before the first fix the dispatch was short by the
+previous step's HVAC delivery (the solve subtracted the whole previous
+column), which left the zone permanently below its heating setpoint and the
+BESTEST 900 case 12 % under its annual heating energy.
 
 Reference: OCHRE's ideal solve returns `h_desired` with the stated contract
 "h_desired should be equal to self.delivered_heat"
@@ -2511,9 +2516,14 @@ couples every surface), so the stored and conduction terms have no zone
 addressing a per-zone first law could use. The per-zone rows carry the
 terms the zones' own wiring addresses: the port delivery into the zone and
 the zone air node's own storage (`zones[].zone_air_stored_wh`). A per-zone
-residual computed from the zone air balance alone would be the semi-implicit
+residual computed from the zone air balance alone read the semi-implicit
 coupling split's artifact (legitimately order 100-900 W on freefloat-class
-swings at hourly steps), not a closure violation, so none is reported.
+swings at hourly steps) until the full-column Woodbury coupling closed the
+zone air balance to machine precision (see "Zone airflow and exterior
+longwave conductances couple through the full-column Woodbury
+exponential-backward-Euler operator" below); the report keeps the system row because
+the shared-mass terms have no zone addressing, not because the zone balance
+is off.
 
 Why the report exists at all: the per-step tolerance `max(1 W, 1e-6*gross)`
 admits each step's residual silently, and integrated over a year the
@@ -2537,12 +2547,15 @@ own `tolerance_gross_wh`, the fleet's ppm mean a mean of per-home ratios,
 not a fleet-wide denominator) and the warm-up days-run per dwelling
 (`hares-fleet`'s `FleetResult::energy_closure_telemetry`).
 
-Alternative rejected: reporting the zone-air balance residual the solver
-already computes per zone (`energy_balance_residuals`, the
-`|C_zone*dT/dt - q_port|` check). It is intentionally loose: without the
-matrix-exchange and airflow terms it reads kW during transients on
-multi-node models, and integrating it would report wall-mass redistribution
-as a conservation violation. The system identity integrates the exact
+Alternative rejected: reporting the phase's loose first-law sanity check
+(`energy_balance_residuals`, the `|C_zone*dT/dt - q_port|` comparison)
+instead of the exact discrete zone-air closure
+(`zone_air_balance_residual_w`). `energy_balance_residuals` intentionally
+omits the matrix-exchange and airflow terms, so it reads kW during transients
+on multi-node models and integrating it would report wall-mass
+redistribution as a conservation violation; `zone_air_balance_residual_w`
+closes the discrete operator exactly but is a per-zone diagnostic, not an
+integrated system account. The system identity integrates the exact
 three-term balance instead.
 
 ## The generated family's behavioral diversity is per-home draws on the 301 profiles
@@ -3462,56 +3475,42 @@ Reference: EnergyPlus `Adiabatic` (`HeatBalanceSurfaceManager.cc`), ISO
 characteristics the tests measure), and the reference tools'
 adiabatic-subsurface removal above.
 
-## The ideal controller targets the band's bounds inclusively, with the
-## sign filter carrying the band's freedom
+## The ideal controller enforces both bounds of a non-degenerate comfort band
 
-The ideal-capacity HVAC's per-step target is whichever comfort setpoint
-bounds the zone: the heating bound at or below `heating_c`, the cooling
-bound at or above `cooling_c`, and, strictly inside a non-degenerate
-band, still the heating bound, with the delivery's sign filter
-deciding. The bounds are inclusive and the middle targets the lower
-bound because a delivered step lands the zone exactly on (or, on a
-solve mismatch, a hair above) the bound it solved for: a strict,
-temperature-gated target then reads that landing as "in comfort",
-delivers nothing on the following step, and the zone air node, whose
-discharge time constant to the surface cluster is minutes against the
-hourly step, collapses onto the surfaces' colder temperature. The
-BESTEST conditioned cases ran exactly that two-step limit cycle
-(the 600's winter: the zone oscillating 20.0 → below 13 with heating on
-every other hour), an annual mean zone temperature 3-4 K under the
-declared setpoints, and heating loads 18-25 percent under the ASHRAE
-140 band floors: the ledger's under-heating class.
+The ideal-capacity HVAC's per-step target is resolved against both bounds of a
+non-degenerate comfort band. `IdealHvac::ideal_band_targets` advertises the
+heating and cooling bounds while the band is armed, and `SolverFeedbackActor`
+solves the heating bound first; when that solve is not positive it solves the
+cooling bound through the cached shared prefix and Woodbury factorization and
+delivers the cooling capacity only when the uncontrolled step would cross it.
+An in-band step that crosses neither bound resolves to zero delivery on the
+heating bound, so the band's freedom to float is preserved. A degenerate band
+(the standard's "20,20 bang-bang" clamp, Case 195) has no outside direction,
+so the signed solve delivers both ways, heating when the envelope loses and
+cooling when it gains.
 
-The corrected form is EnergyPlus's ideal-load semantics
-(EnergyPlus Engineering Reference, "Zone HVAC Ideal Loads Air System":
-the system supplies the load required to maintain the setpoint): the
-solve's capacity to land at the heating bound is positive exactly when
-the uncontrolled step would cross the bound, so a positive capacity is
-the hold and a negative one means the zone stays in the band on its own;
-the delivery drops it and the band's freedom to float (the deadband
-case's own subject: BESTEST 395's "20,27") is untouched. A degenerate
-band (the standard's "20,20 bang-bang" clamp, Case 195) has no outside
-direction: the solve's signed load delivers both ways, heating when the
-envelope loses and cooling when it gains. The sign filter follows the
-armed target's bound in EVERY thermostat mode: the FSM mode is an
-observability state in ideal mode, and a sticky Cooling mode inside its
-own hysteresis still carries the mid-band heating-bound target whose
-negative solve means the zone stays above the heating bound, never that
-the heating-bound capacity should be delivered as cooling. Without
-that reading a cooling-mode unit that settles below its setpoint
-delivers the heating bound's negative capacity as a large cooling load
-and drives the zone to the heating setpoint. The solver feedback
-re-solves every step while the target is Some (it always is, in ideal
-mode), so the armed capacity is always the step's own solve; the
-equipment's control update never gates on the armed value.
+The earlier form targeted only the heating bound from strictly inside the
+band and relied on a sign filter, later with a 1e-9 C slack at the cooling
+edge, to discard the cooling-bound solve. The strict pre-step gate produced a
+two-step limit cycle on BESTEST 600 (the zone oscillating 20.0 to below 13 C
+with heating on every other hour), an annual mean 3-4 K under the declared
+setpoints, and heating loads 18-25 percent under the ASHRAE 140 band floors.
+The single-target form still left a mid-band step that crossed the cooling
+bound uncooled until the next step. Resolving both bounds in one step keeps
+the landing inclusive without the slack and without dropping either crossing.
 
-The alternative rejected: keeping the strict pre-step gate (the
-original form) preserves a deadband's "freedom" only by construction;
-its measured cost is the limit cycle above, and the 195/600/640/900
-heating floors it cannot reach. Source: EnergyPlus Engineering
-Reference "Zone HVAC Ideal Loads Air System"; ASHRAE 140-2017
-§5.2.3.1.2's "20,20 bang-bang" thermostat definition (Case 195),
-§5.2.3.16 (Case 395).
+`IdealHvac` delivers the signed capacity of the resolved bound while its
+cached target is armed and delivers zero when the target is cleared by
+forced-off, outage, unavailable-period, or control-error paths. The reported
+operating mode follows the signed delivery when nonzero, so a hysteresis-held
+opposite FSM mode cannot publish cooling under a heating mode. Dynamic-ducted
+heating holds off a step whose duct moisture exchange makes net delivered
+thermal nonpositive rather than publishing a negative heating output and
+negative equivalent-battery capacity.
+
+Reference: EnergyPlus Engineering Reference, "Zone HVAC Ideal Loads Air
+System"; ASHRAE 140-2017 §5.2.3.1.2 (Case 195's "20,20 bang-bang" thermostat)
+and §5.2.3.16 (Case 395's "20,27" deadband).
 
 ## The synthetic fixture's declared setpoint pair reaches the thermostat
 ## verbatim
@@ -3593,11 +3592,12 @@ for each distinct non-zero rate in the schedule's table, a discretized model
 variant whose continuous matrices carry that rate's sensible conductance on
 the indoor zone's air row (and its outdoor driving column) before the
 zero-order-hold discretization. The step selects the variant by exact bit
-match with the schedule's per-step read; the per-step semi-implicit airflow
-coupling keeps only the residual (the operating density's ratio and the
+match with the schedule's per-step read; the per-step full-column Woodbury
+airflow coupling keeps only the residual (the operating density's ratio and the
 infiltration and natural-ventilation shares). The constants' ventilation
-path (no declared schedule column) is unchanged: its whole conductance rides
-the per-step coupling as before.
+path (no declared schedule column) keeps the same split: its whole
+conductance rides the per-step coupling as before, now through the
+full-column Woodbury operator rather than the legacy diagonal blend.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +
@@ -4001,7 +4001,7 @@ still under the floor) and cooling 2414.283991 to 2621.722660 kWh; Case
 -11.946046 °C; Case 900FF peak 45.528453 to 46.998743 °C (now over the
 ceiling) and minimum 2.379882 to 2.764613 °C. The windowless in-depth
 controls are bitwise unchanged at both commits: 195 heating 3979.967248
-and cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
+and cooling 601.819095, 395 heating 4385.568651 and cooling 11.081156.
 
 ## A slab floor's ground coupling is the ISO 13370 reduced annual-harmonic model
 
@@ -4862,7 +4862,8 @@ prepared interior distribution as the runtime, and design-day equipment
 autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
 runs the same projection and ideal-capacity fold against a scratch copy of
 the solver, so design-day sizing includes the upward transfer the runtime
-delivers (the linear `dc_gain_autosize` entry points stay unchanged).
+delivers (the `dc_gain_autosize` entry points do not apply the floor-buoyancy
+projection).
 
 ## An inter-zone boundary's exterior face radiates to the adjacent zone's star node, and the enclosed-zone ScriptF wiring includes the garage
 
@@ -5039,9 +5040,10 @@ runtime fraction for crankcase suppression and the companion interlock.
 `IdealHvac` applies the same net-sensible inversion
 (`shr - rated_eir * fan_power_ratio`) in `step_inner` for ideal-capacity
 cooling, and `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w` in
-`thermal_flows_for_delivered`). `save_state` applies the same
-target-direction filter as the step, so a request suppressed to zero by the
-comfort target restores as zero. `IdealHvac` checkpoints carry the source
+`thermal_flows_for_delivered`). Control passes clear the signed request when
+they disarm the comfort target, and `save_state` persists the current request
+directly so an immediate restore and re-save cannot erase it. `IdealHvac`
+checkpoints carry the source
 step's delivered coil capacity, fan heat, operating mode, and runtime
 ideal-capacity mode, so restore reproduces the source step's sensible and
 latent split and fan-heat accounting bit-for-bit for both ideal and
@@ -6006,3 +6008,253 @@ multi-location warning and fallback, autosize rebuild preservation),
 `crates/hares-core/src/dwelling/autosize.rs`, and the assembled HPXML
 integration tests in `crates/hares-core/tests/ducted_ideal_capacity.rs`,
 `duct_leakage_percent.rs`, and `equipment_zone_resolution.rs`.
+
+---
+
+## Zone airflow and exterior longwave conductances couple through the full-column Woodbury exponential-backward-Euler operator
+
+The thermal step's state-dependent conductances are coupled exactly through
+the discrete operator instead of a post-step diagonal blend. Each per-step
+conductance between a state node and a fixed driving temperature enters the
+step as a `ColumnCoupling` record (state index, direct input column,
+conductance, driving temperature) in `crates/hares-envelope/src/state_space.rs`;
+`stepping.rs::build_coupling` collects them from the airflow paths
+(infiltration, natural ventilation, and the scheduled-ventilation residual
+that the active flow variant's discretized matrices do not already carry)
+and from the linearized exterior longwave conductance of `rad_frac == 0`
+surfaces. Records sharing a `(state, column)` site coalesce additively with
+signed-cancellation safety: groups merge only on bitwise-identical driving
+temperatures, and a group drops only when both its net conductance and its
+net `h * T_drive` sums are zero, so opposite-sign records never cancel
+silently.
+
+The coupled step applies a full-column Woodbury correction to the
+zero-order-hold base step: with `x_raw = A_d x + B_d u` computed once, the
+correction solves `M q = H (T_drive - x_raw[I])` with `M = I + H B_d[I, C]`
+and applies `x_next = x_raw + U q` in deterministic saxpy order. This is a
+full-column Woodbury exponential-backward-Euler coupling (`theta = 1.0`),
+not an exact matrix exponential of the newly coupled system. Its steady
+state is the continuous network's exact DC fixed point (the coupled step
+maps the coupled equilibrium to itself, measured below `1e-9` percent
+across conductances `50..5000 W/K` and timesteps `60..36000 s`), but its
+dynamic response is first-order in `dt`. Treating the conductance as
+step-constant does not remove that dynamic error, and no result should be
+read as more accurate than first order on a single step.
+
+The factorization never assumes a Cholesky form. `B_d[I, C]` need not be
+symmetric or positive semidefinite, and scheduled-flow variants carry signed
+residual conductances (the variant's discretized matrices withhold their
+share of the zone's airflow conductance, and the coupling carries the
+remainder, which can be negative) that can leave `M` indefinite.
+The scratch factors `M` through closed-form `m = 0/1/2` fast paths (the
+two-by-two determinant path falls back to LU on a badly scaled or non-finite
+determinant) and deterministic partial-pivoting LU for `m >= 3`, every path
+checking finite pivots against a scale-aware singularity threshold and
+failing closed with a typed error naming the pivot and scale. The per-step
+validation applies the same checks to the restored snapshot records, so a
+singular or non-finite persisted coupling fails closed at restore.
+
+The zone air balance closes exactly on the coupled paths:
+`zone_air_balance_residual_w` reads the committed step's own discrete
+operator rows with the committed coupling corrections absorbed into the
+effective input vector and stays below `1e-10 W` on free-float and
+conditioned steps, on both the Woodbury and the legacy `PerStepTarp`
+diagonal paths. Airflow diagnostics report the same split they always did
+(residual plus the variant's baked share summing to the committed total),
+evaluated at the committed post-step temperature.
+
+The persisted state layout is versioned explicitly: `ThermalSnapshot.last_coupling`
+is retyped to the coupling records with an optional `last_diag_coupling` beside
+it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+advances from `5` to `9`, and `CHECKPOINT_VERSION` advances from `36` to
+`40` (the port-share repair below adds the prepare non-HVAC port input
+vector, the full-column late-arrival delta, the non-port environmental
+zone-column injection, and the explicit three-phase input state (unprepared,
+prepared, integrated) to schema v9). Zero-coupling steps keep the previous bitwise path. Cases 195 and 395 carry
+no active column coupling, so they are structural zero-column-coupling
+controls; both are re-measured with the combined operator. On the combined
+tree the committed-fixture 3600 s versus 300 s drift measures `+0.1324`
+percent winter heating and `+0.8718` percent summer cooling
+(`tests/bestest/timestep_sweep.rs`), within the 2 percent bound, and the
+14-day BESTEST sweeps stay within the unconditional 5 percent bound (worst
+Case 640 heating drift is 3.54 percent). All twelve golden manifests are clean
+with `git_dirty=false` under default and `-F dst` `compare-all`; the eleven
+moved frame and fleet manifests are re-captured from the committed tree while
+`resstock_2025_fleet` stays bitwise identical (movements in `docs/python.md`
+under "Numeric changes"; alignment record in
+`docs/alignment/DIVERGENCES.md` D-067). The ten active BESTEST cases are
+re-measured on the combined tree: Case 600 heating `5410.42` and cooling
+`6064.25` kWh, Case 640 heating energy `3460.41` kWh, Case 650 cooling
+`5134.54` kWh, Case 900 heating `2349.66` and cooling `2332.23` kWh, Case
+920 heating `4236.72` and cooling `2843.15` kWh, Case 950 cooling `756.98`
+kWh, Case 195 heating `4359.94` and cooling `706.59` kWh, Case 395 heating
+`4935.94` and cooling `15.76` kWh, Case 600FF peak `67.15` C and minimum
+`-13.56` C, and Case 900FF peak `43.10` C and minimum `-0.12` C. No band
+was widened.
+
+## The ideal-capacity solve nets the current step's environmental and non-HVAC port input vectors
+
+`solve_ideal_capacity_for_target` solves for the absolute zone sensible
+input column value that lands the zone on its target. The input build writes
+the non-port environmental injections onto that column before the ports: the
+window solar air share, the window sky-longwave correction, the iterative
+opaque exterior-skin share, and the interior script-F longwave air fraction.
+Previously the solve subtracted only the previous integrate's non-HVAC
+convective port share, so the environmental share entered the column twice
+and IdealHVAC under-cooled by that amount, overshooting the setpoint by
+`g_zone(dt) * env_u_z` (`+1.77 K` at 3600 s versus `+0.72 K` at 300 s on
+sunlit Case 600). `build_input_vector` now stages those column values and
+commits them only after every fallible step of the build succeeds; the solve
+subtracts that zero-lag term together with the non-HVAC port share. The
+exterior and interior ScriptF radiative warm starts are likewise saved before
+a speculative prepare or integrate and restored if that phase fails, so a
+retry cannot inherit surface state from the rejected build. The public
+`DomainSolver::resolve` entry point also runs its prepare and integrate phases
+as one transaction: a failure in either phase restores the committed state
+captured at resolve entry, including the non-port environmental share and
+other solve-read state, rather than leaving the just-committed prepare in
+place.
+
+The first port-share repair also exposed that the previous integrate's
+convective-only share was both stale and incomplete: the production pipeline
+deposits occupancy gains before `prepare_inputs`, so an ordinary gain ramp
+made the previous step's estimate wrong on the measured step, and the
+radiant and shortwave passes add their own air-node shares to the zone
+column that the convective-only estimate never included. `build_input_vector`
+now derives the prepare build's non-HVAC port share after the convective,
+radiant, and shortwave passes: the column's added watts less the HVAC
+convective categories (heating, cooling, dehumidification, and residual
+ideal). `build_input_vector` derives the complete non-HVAC port-only input
+vector across every input column after the convective, radiant, and shortwave
+passes: convective and radiant contributions less the HVAC categories, plus
+the shortwave pass (always `InternalGain`). Equipment gains deposited after
+prepare (plug loads, appliances, generators, batteries) are unavailable when
+the solve runs, so integrate also derives and persists the late-arrival delta
+(the integrated port-only vector less that step's prepared vector, including
+late radiant and shortwave surface injections), and the solve adds the
+previous delta to a prepared background and nets the zone column's prepared
+plus late shares. An integrated background already contains that delta, so a
+solve between integrate and the next prepare does not add it again. That
+full-column late estimate lands repeated late radiant and shortwave gains on
+target just as the zone-column terms do. When floor buoyancy surfaces are
+configured, the ideal solve's background and both buoyancy capacity folds
+read that prepared-plus-late background, so late radiant and shortwave slab
+gains net the same way and a restored snapshot matches the live solve bit for
+bit. The previous integrate's
+convective-only map stays the cycling-duty input (`netted_cycling_duty`).
+`ThermalSnapshot` schema `9` serializes the prepare non-HVAC port input
+vector, the full-column late-arrival delta, and the per-zone non-port
+environmental zone-column injection alongside the explicit three-phase
+input state (unprepared, prepared, or integrated), so a checkpoint preserves
+the solve phase and a standalone integrate without an immediately preceding
+prepare cannot donate its gains as late arrivals to the next prepare or reuse
+an older prepared baseline. Standalone integration publishes its integrated
+port vector with a zero late delta, so an ideal solve before the next prepare
+nets the same gains as its background. Because the non-port environmental
+injection travels with the snapshot, a restored prepared or integrated
+snapshot solves bit-identically to the live run without a fresh prepare.
+`THERMAL_SNAPSHOT_SCHEMA_VERSION` advances from `6` to `9` and
+`CHECKPOINT_VERSION` from `37` to `40` over this change (schema
+`7`/version `38` counted only the zone-column shares, schema `8`/version `39`
+added the full-column vectors, and schema `9`/version `40` added the non-port
+environmental zone-column injection and the explicit three-phase input
+state).
+
+With the combined live exterior convection, ideal-capacity netting, and
+floor-buoyancy late-gain repairs, the re-measured BESTEST rows in
+`tests/bestest/mod.rs` are the values above; Cases 195 and 395 remain
+structural zero-column-coupling controls (no active column couplings), and no
+ASHRAE 140 band was widened.
+The 14-day BESTEST sweep suite (`tests/bestest/timestep_sweep.rs`) bounds every
+refinement unconditionally within 5 percent of the finest limit (worst
+3600-to-300 drift: Case 640 heating 3.54 percent) and keeps monotonicity as a
+diagnostic only; the opt-in annual provenance test remains available with
+`cargo test --release -p hares-core --test bestest
+timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
+-- --exact --ignored --nocapture`. The eleven moved frame and fleet golden
+manifests were re-captured cleanly from the committed tree with
+`git_dirty=false` under default and `-F dst` `compare-all`; `resstock_2025_fleet`
+stays bitwise identical. Environmental, prepared, and
+late-arrival target landing is pinned by
+`crates/hares-envelope/tests/ideal_capacity_netting.rs` (including the
+sunlit-zone snapshot restore cases), with additional delivery checks in
+`crates/hares-core/tests/dr_recovery_metering.rs`,
+`tests/bestest/mod.rs`, and `tests/bestest/timestep_sweep.rs`.
+
+## The dwelling pipeline refreshes prepared non-HVAC port gains before thermal equipment
+
+`solve_ideal_capacity_for_target` reads the prepared background plus the
+previous integrate's full-column late-arrival delta, so a direct solver caller
+that deposits equipment gains between prepare and integrate still lands on
+target. In the dwelling pipeline the prepared background predates the
+`ExecutionStage::Independent` and `ExecutionStage::Electrical` equipment
+(plug loads, appliances, batteries, generators), so predicting their current
+gains from the previous step made a transient load turning off overcool the
+zone below the thermostat cut-out and drop ideal cooling for a full step.
+`ThermalSolver::refresh_prepared_port_inputs` recomputes the current non-HVAC
+port-only vector through the same injection traversal as the prepare build,
+stages the per-column delta into the prepared background (or the
+floor-buoyancy pre-transfer vector, leaving the projected `last_u` to the
+upcoming integrate), clears the late-arrival delta, and leaves the shared
+prefix to refill on the next ideal solve while the cached `N·x`, the airflow
+and environment captures, and the Woodbury factorization stay intact. The
+legacy pipeline calls `refresh_prepared_port_inputs_retaining_late_delta` at
+the start of the thermal leg, and the coordinated pipeline calls the clearing
+refresh once before the first thermal entry in `coordinated_ordinary_loads`
+(or at the end of that pass when no thermal entry ran) and re-dispatches the
+re-solved ideal capacities through the existing reconciliation path. In the
+legacy pipeline, the thermal-stage equipment that steps after the refresh
+deposits duct and water-heater jacket losses as late non-HVAC gains, so
+retaining the previous step's late-arrival estimate keeps those thermal-stage
+loads in the ideal-capacity solve while the background still updates to the
+current pre-thermal gains; the coordinated pipeline clears the stale late
+delta because its deferred source and storage gains are not thermal-stage
+loads. Sequential HVAC groups then solve against the refreshed background.
+Observer dispatch captures include the pre-thermal refreshed ideal-capacity
+signals alongside any earlier solve. The legacy Step 1e ideal-capacity solve
+runs only when the predictive interlock already closed the windows; open-window
+steps defer that solve to the pre-thermal refresh, which always runs its
+deferred ideal-capacity pass when the scheduled phase left it for later and
+owns the open-window delivery latch that closes the windows and re-solves once
+when ideal delivery is available. Repeated ideal-capacity solves in
+one prepared step reuse the target-independent scalar-tail gain and
+effective-gain and the single-surface floor-buoyancy transfer response and
+fold coefficients through a cache invalidated on prepare, integrate, active
+model, or coupling changes; the reused values are bitwise identical to
+recomputation. The heat-pump heater's post-dispatch staging refresh advances
+the compressor availability hysteresis that the no-call committing pass
+skips, so a late ideal request stages against the same availability state as
+one arriving before control dispatch. The
+42-home EnergyPlus Tier 1B oracle
+shows the repaired one-step cooling-dropout count on the troublesome ResStock
+homes dropping from 172 to 0 (bldg 2344), 164 to 0 (bldg 3243), 85 to 16
+(bldg 54372), and 42 to 3 (bldg 30808), with 26 of 38 evaluated homes
+improving 15-minute electric RMSE relative to the prior branch head.
+
+## BESTEST fixtures carry the gross south wall and the flat-open rural terrain
+
+ASHRAE 140 Section 7.2.1 defines the base building's gross south wall as
+21.6 m2 (8.0 m by 2.7 m), matching the north wall; the synthetic builder
+deducts attached window areas from the declared wall, so the active fixtures
+now declare the gross 21.6 m2 and the seven south-glazed cases assemble a
+9.6 m2 net opaque south wall while Cases 195, 395, and 920 carry the full
+21.6 m2 opaque wall. The same section specifies a flat, open, unobstructed
+site; the fixtures now declare `site_type = "rural"`, which flows through the
+existing HPXML `SiteType` to the rural wind profile and raises the local wind
+factor and live exterior convectance from the suburban default. On the
+combined tree the BESTEST cases re-measure at Case 600 heating 5410.42 kWh
+and cooling 6064.25 kWh, Case 640 heating energy 3460.41 kWh, Case 650
+cooling 5134.54 kWh, Case 900 heating 2349.66 kWh and cooling 2332.23 kWh,
+Case 920 heating 4236.72 kWh and cooling 2843.15 kWh, Case 950 cooling
+756.98 kWh, Case 195 heating 4359.94 kWh and cooling 706.59 kWh, Case 395
+heating 4935.94 kWh and cooling 15.76 kWh, Case 600FF peak 67.15 C and
+minimum -13.56 C, and Case 900FF peak 43.10 C and minimum -0.12 C. No ASHRAE
+140 band is widened. Case 600 and Case 900 cooling sit inside Annex B8 and
+Annex A3 Case 600 cooling is within [5000, 6830] kWh; Case 900 cooling is
+17.8 kWh below the Annex A3 floor, Case 650 and Case 950 cooling remain
+above their B8 ceilings, the windowed heating rows remain above their B8
+ceilings, and Case 900FF peak sits 0.2 C below its B8 floor. The annual
+3600/900/300 s sweeps converge within the five-percent bound for every case,
+including Case 650 (5134.54/5108.80/5120.86 kWh) and Case 950
+(756.98/749.72/750.77 kWh), and the night-ventilation schedule carries the
+standard's 1800-0700 fan window with the density-corrected 0.4731 m3/s rate.

@@ -93,6 +93,53 @@ fn south_wall_c_wall_matches_fixture() {
     );
 }
 
+/// The ten active BESTEST fixtures assemble their gross south wall (21.6 m²
+/// minus the attached 12.0 m² of south windows on the glazed cases, leaving
+/// 9.6 m² net opaque wall on Case 600 and the 21.6 m² opaque wall on the
+/// windowless/in-depth cases) and declare ASHRAE 140's flat-open rural
+/// terrain, so every assembled exterior surface carries a rural wind factor.
+#[test]
+fn active_fixtures_assemble_with_gross_south_wall_and_rural_terrain() {
+    const ACTIVE_CASES: [&str; 10] = [
+        "195", "395", "600", "600ff", "640", "650", "900", "900ff", "920", "950",
+    ];
+    for case in ACTIVE_CASES {
+        let path = fixture_root().join(format!("{case}.toml"));
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case}: {err}"));
+        let resolved = dwelling.resolved_model();
+        let south_wall = resolved
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "south-wall")
+            .unwrap_or_else(|| panic!("{case}: assembled network has no south-wall"));
+        let expected_net_area_m2 = if matches!(case, "195" | "395" | "920") {
+            21.6
+        } else {
+            9.6
+        };
+        assert!(
+            (south_wall.area_m2 - expected_net_area_m2).abs() < 1e-9,
+            "{case}: south-wall net area {:.3} m², expected {expected_net_area_m2} m²",
+            south_wall.area_m2
+        );
+
+        let surfaces = &dwelling.thermal_solver().config().exterior_surfaces;
+        assert!(
+            !surfaces.is_empty(),
+            "{case}: the assembled solver carries no exterior surfaces"
+        );
+        for surface in surfaces {
+            assert!(
+                surface.local_wind_factor > 0.60,
+                "{case}: surface {} has local_wind_factor {:.4}, below the rural terrain range",
+                surface.surface_id,
+                surface.local_wind_factor
+            );
+        }
+    }
+}
+
 /// Reparse 600.toml and independently verify that the north, east, and west
 /// walls share identical material-layer properties with the south wall.
 /// This confirms that all four wall boundaries in the fixture describe the

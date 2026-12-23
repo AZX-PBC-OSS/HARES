@@ -909,6 +909,23 @@ impl ExteriorConvectionPrepared {
         }
     }
 
+    /// Natural-convection slopes when the composition has no forced term and
+    /// preserves the natural coefficient unchanged, so callers can evaluate
+    /// the same natural-only rule without rechecking the forced composition.
+    #[must_use]
+    #[inline(always)]
+    pub fn natural_slopes_if_unforced(&self) -> Option<(f64, f64)> {
+        (self.forced_square == 0.0 && self.roughness_factor.is_finite())
+            .then_some((self.natural_slope_pos, self.natural_slope_neg))
+    }
+
+    /// The prepared natural-convection slopes, regardless of the forced term.
+    #[must_use]
+    #[inline(always)]
+    pub fn natural_slopes(&self) -> (f64, f64) {
+        (self.natural_slope_pos, self.natural_slope_neg)
+    }
+
     /// Total exterior convection coefficient only, for calls that do not need
     /// the derivative (bracket endpoint checks and post-solve injection).
     #[must_use]

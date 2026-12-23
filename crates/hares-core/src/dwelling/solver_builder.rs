@@ -2169,7 +2169,7 @@ pub(crate) fn build_default_solvers(
         // only the zone row's post-step diagonal. OCHRE's
         // `linearize_infiltration` mode (Envelope.py
         // `add_infiltration_resistances`) puts the same conductance in its RC
-        // network; the per-step semi-implicit coupling keeps the residual.
+        // network; the full-column Woodbury coupling keeps the residual.
         // The conductance uses the construction-time operating density (the
         // ISA pressure at the site elevation, the annual-mean ambient, dry
         // air); the per-step density's ratio and the infiltration and

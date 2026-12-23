@@ -14,19 +14,17 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    InfiltrationMethod, MechanicalVentilationParams, NaturalVentilationConfig,
-    NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel, StateSpaceWiring,
-    ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, MechanicalVentilationParams,
+    NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, OutputMapping, StateSpaceModel,
+    StateSpaceWiring, ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
 };
+#[cfg(debug_assertions)]
+use hares_envelope::{FilmCoefficientModel, InteriorConvectionInjection};
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
 };
-use nalgebra::DMatrix;
-// The receipt cases below are the import's only users, and they exist only
-// under debug assertions (the accessor has no release counterpart).
-#[cfg(debug_assertions)]
-use nalgebra::DVector;
+use nalgebra::{DMatrix, DVector};
 
 mod common;
 
@@ -278,9 +276,8 @@ fn build_1r1c_solver_at(
 ///
 ///   |C × (T_next - T_curr) / dt  −  (Q_hvac + Q_solar − Q_cond)| < 0.01 W
 ///
-/// This is the closure criterion from ticket 048. The test exercises the code
-/// path that ticket 048 proposes to instrument — if the B_d wiring or port
-/// injection is wrong, the per-step residual will be systematically nonzero.
+/// If the B_d wiring or port injection is wrong, the per-step residual will
+/// be systematically nonzero.
 ///
 /// Note: "solar" gain is delivered as convective sensible via the port
 /// (input index 1 in the 1R1C model), identical to how the real solver
@@ -324,7 +321,7 @@ fn test_energy_balance_closure_hvac_solar_100_steps() {
         t_zone = zone_temp(&update);
         env.zones[0].temperature_c = t_zone;
 
-        // Per-step energy balance closure check (ticket 048 criterion).
+        // Per-step energy balance closure check.
         //
         // First law for the zone air node over one timestep:
         //   C × (T_next − T_prev) / dt  ≈  Q_net_injected − Q_cond
@@ -338,7 +335,7 @@ fn test_energy_balance_closure_hvac_solar_100_steps() {
         // (verified analytically). We therefore use a 0.1 W threshold, which
         // is tight enough to catch sign errors or missing port injections
         // (which would yield residuals of hundreds of watts) while tolerating
-        // the known ZOH–trapezoid discretisation difference.
+        // the known ZOH-trapezoid discretisation difference.
         let delta_stored_w = C * (t_zone - t_before) / DT_S;
         let t_avg = 0.5 * (t_before + t_zone);
         let q_cond_trap = UA * (t_avg - t_outdoor);
@@ -553,7 +550,8 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
                balanced: bool,
                ach: f64,
                natural_ventilation: bool,
-               scheduled_flow: Option<f64>|
+               scheduled_flow: Option<f64>,
+               conditioned: bool|
      -> (f64, f64) {
         let t_initial = 22.0;
         // Reverse-stack natural ventilation drives the AFN against a warmer
@@ -589,7 +587,10 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
 
         let mut solver =
             build_airflow_solver_at(&env, t_initial, dt_s, config, multi_node, scheduled_flow);
-        let ports = one_zone_ports();
+        let mut ports = one_zone_ports();
+        if conditioned {
+            ports.thermal[0].sensible_gain_w = 1500.0;
+        }
 
         let mut worst_residual = 0.0_f64;
         let mut worst_identity = 0.0_f64;
@@ -614,20 +615,30 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
             for &balanced in &[true, false] {
                 for &ach in &[5.0_f64, 10.0, 20.0] {
                     for &scheduled_flow in &[None, Some(0.4731)] {
-                        let (residual, identity) =
-                            run(dt_s, multi_node, balanced, ach, false, scheduled_flow);
-                        assert!(
-                            residual <= 1e-8,
-                            "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
-                             ACH {ach}, scheduled_flow {scheduled_flow:?}: residual \
-                             {residual:.3e} W exceeds 1e-8 W"
-                        );
-                        assert!(
-                            identity < 1e-9,
-                            "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
-                             ACH {ach}, scheduled_flow {scheduled_flow:?}: component identity \
-                             {identity:.3e} W exceeds 1e-9 W"
-                        );
+                        for &conditioned in &[false, true] {
+                            let (residual, identity) = run(
+                                dt_s,
+                                multi_node,
+                                balanced,
+                                ach,
+                                false,
+                                scheduled_flow,
+                                conditioned,
+                            );
+                            assert!(
+                                residual <= 1e-10,
+                                "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
+                                 ACH {ach}, scheduled_flow {scheduled_flow:?}, conditioned \
+                                 {conditioned}: residual {residual:.3e} W exceeds 1e-10 W"
+                            );
+                            assert!(
+                                identity < 1e-9,
+                                "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, \
+                                 ACH {ach}, scheduled_flow {scheduled_flow:?}, conditioned \
+                                 {conditioned}: component identity {identity:.3e} W exceeds \
+                                 1e-9 W"
+                            );
+                        }
                     }
                 }
             }
@@ -636,24 +647,315 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
 
     // Reverse-stack natural ventilation: the operable-window AFN flow joins
     // the same coupling, so the closure must hold with the windows open
-    // against a warmer outdoor.
+    // against a warmer outdoor, free-floating and conditioned.
     for &dt_s in &[900.0_f64, 3600.0] {
         for &multi_node in &[false, true] {
             for &balanced in &[true, false] {
-                let (residual, identity) = run(dt_s, multi_node, balanced, 0.0, true, None);
-                assert!(
-                    residual <= 1e-8,
-                    "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
-                     ventilation: residual {residual:.3e} W exceeds 1e-8 W"
-                );
-                assert!(
-                    identity < 1e-9,
-                    "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
-                     ventilation: component identity {identity:.3e} W exceeds 1e-9 W"
-                );
+                for &conditioned in &[false, true] {
+                    let (residual, identity) =
+                        run(dt_s, multi_node, balanced, 0.0, true, None, conditioned);
+                    assert!(
+                        residual <= 1e-10,
+                        "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
+                         ventilation, conditioned {conditioned}: residual {residual:.3e} W \
+                         exceeds 1e-10 W"
+                    );
+                    assert!(
+                        identity < 1e-9,
+                        "dt {dt_s} s, multi_node {multi_node}, balanced {balanced}, natural \
+                         ventilation, conditioned {conditioned}: component identity \
+                         {identity:.3e} W exceeds 1e-9 W"
+                    );
+                }
             }
         }
     }
+}
+
+/// A production step through the real input assembly tracks an independent
+/// exact-ZOH oracle with the physical airflow conductance folded into the
+/// continuous RC operator. This checks the solver wiring against continuous
+/// physics rather than only against its own residual formula.
+#[test]
+fn multi_node_airflow_step_tracks_independent_exact_zoh_oracle() {
+    let dt_s = 300.0;
+    let t_initial = 22.0;
+    let t_outdoor = 2.0;
+    let zone_heat_w = 1500.0;
+    let ach = 0.5;
+    let mut env = one_zone_env(t_initial, t_outdoor);
+    env.time_res = chrono::Duration::seconds(dt_s as i64);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let mut solver = build_airflow_solver_at(&env, t_initial, dt_s, config, true, None);
+    let previous = DVector::from_vec(solver.state_vector().to_vec());
+
+    let c_air = 129_262.0;
+    let c_mass = 1.0e6;
+    let g_film = 300.0;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -g_film / c_air,
+            g_film / c_air,
+            g_film / c_mass,
+            -g_film / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]);
+    let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+        env.weather.pressure_pa(),
+        t_outdoor,
+        env.weather.outdoor_humidity_ratio,
+    );
+    let airflow_w_k =
+        rho * (ach * env.zones[0].volume_m3 / 3600.0) * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+    let mut a_exact = a_c.clone();
+    a_exact[(0, 0)] -= airflow_w_k / c_air;
+    let mut b_exact = b_c.clone();
+    b_exact[(0, 0)] += airflow_w_k / c_air;
+    let a_d_exact = matrix_exp(&(a_exact.clone() * dt_s)).unwrap();
+    let b_d_exact = a_exact
+        .clone()
+        .lu()
+        .solve(&((&a_d_exact - DMatrix::identity(2, 2)) * &b_exact))
+        .expect("the independent exact-ZOH operator solves");
+    let input = DVector::from_vec(vec![t_outdoor, zone_heat_w]);
+    let expected = &a_d_exact * &previous + &b_d_exact * &input;
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let base_model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping).unwrap();
+    let b_zone = base_model.b_eff()[(0, 1)];
+    let damping = airflow_w_k * b_zone;
+    let forcing = airflow_w_k * t_outdoor * b_zone + damping * previous[0];
+    let mut diagonal_only = DVector::zeros(previous.len());
+    base_model.step_with_identity_coupling_into(
+        &previous,
+        &input,
+        &mut diagonal_only,
+        &[(0, damping, forcing)],
+    );
+    let scale = expected.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    let diagonal_error = (diagonal_only[0] - expected[0]).abs() / scale;
+
+    let mut ports = one_zone_ports();
+    ports.thermal[0].sensible_gain_w = zone_heat_w;
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(dt_s as u64))
+        .unwrap();
+
+    for row in 0..expected.len() {
+        let relative_error = (solver.state_vector()[row] - expected[row]).abs() / scale;
+        assert!(
+            relative_error < 0.0025,
+            "state {row}: production {} vs exact-ZOH {} (relative error {:.5}%)",
+            solver.state_vector()[row],
+            expected[row],
+            relative_error * 100.0
+        );
+    }
+    let production_error = (solver.state_vector()[0] - expected[0]).abs() / scale;
+    assert!(
+        production_error < diagonal_error,
+        "full-column coupling must track exact-ZOH better than the legacy diagonal path: \
+         production {:.5}%, diagonal-only {:.5}%",
+        production_error * 100.0,
+        diagonal_error * 100.0
+    );
+    assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
+}
+
+/// A scheduled-flow variant built at a higher air density than the runtime
+/// weather carries a negative residual conductance. The production coupling
+/// path must preserve that sign and track the exact ZOH operator more closely
+/// than the legacy diagonal split, including the mass node's within-step response.
+#[test]
+fn negative_scheduled_flow_residual_preserves_dc_and_improves_dynamics() {
+    let dt_s = 900.0;
+    let flow_m3_s = 0.4731;
+    let construction_env = one_zone_env(22.0, -10.0);
+    let mut runtime_env = construction_env.clone();
+    runtime_env.time_res = chrono::Duration::seconds(dt_s as i64);
+    runtime_env.weather.pressure_kpa = 85.0;
+    runtime_env.weather.outdoor_temp_c = 35.0;
+    runtime_env.domains.schedule.payload_mut().push(flow_m3_s);
+
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let mut solver =
+        build_airflow_solver_at(&construction_env, 22.0, dt_s, config, true, Some(flow_m3_s));
+    let previous = DVector::from_vec(solver.state_vector().to_vec());
+    solver
+        .resolve_new(
+            &one_zone_ports(),
+            &runtime_env,
+            Duration::from_secs(dt_s as u64),
+        )
+        .unwrap();
+
+    let snapshot = solver.snapshot_state();
+    assert_eq!(snapshot.active_flow_model, Some(0));
+    assert_eq!(snapshot.last_coupling.len(), 1);
+    let residual = snapshot.last_coupling[0].conductance_w_k;
+    assert!(
+        residual < 0.0,
+        "the lower runtime density must leave a negative residual, got {residual} W/K"
+    );
+
+    let c_air = 129_262.0;
+    let c_mass = 1.0e6;
+    let g_film = 300.0;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -g_film / c_air,
+            g_film / c_air,
+            g_film / c_mass,
+            -g_film / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(2, 2, &[0.0, 1.0 / c_air, 0.0, 0.0]);
+    let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+        runtime_env.weather.pressure_pa(),
+        runtime_env.weather.outdoor_temp_c,
+        runtime_env.weather.outdoor_humidity_ratio,
+    );
+    let runtime_airflow_w_k = rho * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+    let forced = solver.config().ventilation.flow_models[0].forced_conductance_w_k;
+    assert!(
+        (residual - (runtime_airflow_w_k - forced)).abs() < 1e-12,
+        "the emitted residual must be the runtime total minus the variant's baked share"
+    );
+
+    let mut a_exact = a_c.clone();
+    a_exact[(0, 0)] -= runtime_airflow_w_k / c_air;
+    let mut b_exact = b_c.clone();
+    b_exact[(0, 0)] += runtime_airflow_w_k / c_air;
+    let a_d_exact = matrix_exp(&(a_exact.clone() * dt_s)).unwrap();
+    let b_d_exact = a_exact
+        .clone()
+        .lu()
+        .solve(&((&a_d_exact - DMatrix::identity(2, 2)) * &b_exact))
+        .expect("the independent exact-ZOH operator solves");
+    let input = DVector::from_vec(vec![runtime_env.weather.outdoor_temp_c, 0.0]);
+    // Exact ZOH is the independent dynamic reference, not a bitwise target:
+    // the production operator has an exact DC fixed point but first-order dynamics.
+    let expected = &a_d_exact * &previous + &b_d_exact * &input;
+    let x_dc = (-a_exact)
+        .lu()
+        .solve(&(&b_exact * &input))
+        .expect("the runtime coupled DC fixed point solves");
+    let active_model = &solver.config().ventilation.flow_models[0].model;
+    let mut dc_next = DVector::zeros(previous.len());
+    let mut dc_scratch = hares_envelope::WoodburyScratch::new(previous.len(), 1);
+    active_model
+        .step_with_column_coupling_into(
+            &x_dc,
+            &input,
+            &snapshot.last_coupling,
+            &mut dc_scratch,
+            &mut dc_next,
+        )
+        .expect("the negative-residual DC step succeeds");
+    let dc_scale = x_dc.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    let dc_error = (0..x_dc.len())
+        .map(|row| (dc_next[row] - x_dc[row]).abs() / dc_scale * 100.0)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        dc_error < 1e-9,
+        "the negative-residual step must preserve the exact DC fixed point: \
+         next={dc_next:?}, expected={x_dc:?}, relative error {dc_error:.3e}%"
+    );
+
+    let b_zone = active_model.b_eff()[(0, 1)];
+    let damping = residual * b_zone;
+    let forcing = residual * runtime_env.weather.outdoor_temp_c * b_zone + damping * previous[0];
+    let mut diagonal = DVector::zeros(previous.len());
+    active_model.step_with_identity_coupling_into(
+        &previous,
+        &input,
+        &mut diagonal,
+        &[(0, damping, forcing)],
+    );
+    let scale = expected.iter().fold(1.0_f64, |acc, v| acc.max(v.abs()));
+    let production_error = (0..expected.len())
+        .map(|row| (solver.state_vector()[row] - expected[row]).abs() / scale)
+        .fold(0.0_f64, f64::max);
+    let diagonal_error = (0..expected.len())
+        .map(|row| (diagonal[row] - expected[row]).abs() / scale)
+        .fold(0.0_f64, f64::max);
+    assert!(
+        production_error < diagonal_error,
+        "full-column production {:?} vs exact-ZOH {expected:?} (max relative error \
+         {production_error:.3e}) must improve on the legacy diagonal result {diagonal:?} \
+         (max relative error {diagonal_error:.3e})",
+        solver.state_vector()
+    );
+    assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
+}
+
+/// Full runtime heat recovery can reduce the current sensible airflow to zero
+/// while the scheduled variant still carries its construction-time fan
+/// conductance. The residual must remain present to cancel that baked share.
+#[test]
+fn zero_sensible_airflow_cancels_the_scheduled_variant_conductance() {
+    let flow_m3_s = 0.4731;
+    let mut env = one_zone_env(22.0, 2.0);
+    env.domains.schedule.payload_mut().push(flow_m3_s);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        ventilation: MechanicalVentilationParams {
+            balanced: true,
+            sensible_recovery_efficiency: 0.0,
+            ..MechanicalVentilationParams::default()
+        },
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let mut solver = build_airflow_solver_at(&env, 22.0, DT_S, config, true, Some(flow_m3_s));
+    let previous = DVector::from_vec(solver.state_vector().to_vec());
+    solver.set_ventilation_recovery(1.0, 0.0).unwrap();
+
+    solver
+        .resolve_new(&one_zone_ports(), &env, Duration::from_secs(DT_S as u64))
+        .unwrap();
+
+    let snapshot = solver.snapshot_state();
+    assert_eq!(snapshot.active_flow_model, Some(0));
+    let forced = solver.config().ventilation.flow_models[0].forced_conductance_w_k;
+    assert!(forced > 0.0);
+    let required = hares_envelope::ColumnCoupling {
+        state_idx: 0,
+        input_col: 1,
+        conductance_w_k: -forced,
+        driving_temp_c: env.weather.outdoor_temp_c,
+    };
+    assert!(
+        snapshot.last_coupling.contains(&required),
+        "zero current airflow must emit the negative residual that cancels the baked \
+         conductance; records: {:?}",
+        snapshot.last_coupling
+    );
+    assert_eq!(solver.component_gains().combined_airflow_sensible_w, 0.0);
+
+    let active_model = &solver.config().ventilation.flow_models[0].model;
+    let input = DVector::from_vec(solver.last_u_debug().to_vec());
+    let mut expected = DVector::zeros(previous.len());
+    let mut scratch = hares_envelope::WoodburyScratch::new(previous.len(), 1);
+    active_model
+        .step_with_column_coupling_into(&previous, &input, &[required], &mut scratch, &mut expected)
+        .expect("the cancelling residual defines a finite coupled step");
+    assert_eq!(solver.state_vector(), expected.as_slice());
+    assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
 }
 
 /// The reported airflow component gains are evaluated at the committed
@@ -724,6 +1026,85 @@ fn airflow_component_gains_close_at_the_committed_zone_temperature() {
             "step {step}: per-zone infiltration gain {per_zone_w:.6} W must also use \
              the committed temperature, whose physical gain is {at_committed:.6} W"
         );
+    }
+}
+
+/// Airflow diagnostics keep the committed total, the residual conductance
+/// carried by the Woodbury coupling, and the scheduled-flow variant's baked
+/// conductance additive when a flow variant is active, and report zero baked
+/// component when the base model governs. Exterior LWR never enters these
+/// fields.
+#[test]
+fn airflow_diagnostics_split_residual_and_baked_conductance() {
+    let t_initial = 22.0;
+    let t_outdoor = 2.0;
+    let ach = 5.0;
+    let flow_m3_s = 0.4731_f64;
+    for scheduled_flow in [None, Some(flow_m3_s)] {
+        let mut env = one_zone_env(t_initial, t_outdoor);
+        if let Some(flow) = scheduled_flow {
+            env.domains.schedule.payload_mut().push(flow);
+        }
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach })],
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 200,
+                state_index: 0,
+                input_index: 1,
+                area_m2: 20.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 20.0 * 5.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver =
+            build_airflow_solver_at(&env, t_initial, DT_S, config, false, scheduled_flow);
+        let ports = one_zone_ports();
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(DT_S as u64))
+            .unwrap();
+        let t_next = zone_temp(&update);
+        let snapshot = solver.snapshot_state();
+        let coupling = snapshot
+            .last_coupling
+            .iter()
+            .find(|c| {
+                c.state_idx == 0
+                    && c.input_col == 1
+                    && c.driving_temp_c.to_bits() == t_outdoor.to_bits()
+            })
+            .expect("the airflow coupling must be present beside the exterior LWR coupling");
+        let delta_t = coupling.driving_temp_c - t_next;
+        let q_residual = coupling.conductance_w_k * delta_t;
+        let q_baked = match scheduled_flow {
+            Some(_) => {
+                assert_eq!(snapshot.active_flow_model, Some(0));
+                let forced = solver.config().ventilation.flow_models[0].forced_conductance_w_k;
+                forced * delta_t
+            }
+            None => 0.0,
+        };
+        let total = solver.component_gains().combined_airflow_sensible_w;
+        assert!(
+            (total - (q_residual + q_baked)).abs() < 1e-9,
+            "scheduled_flow={scheduled_flow:?}: total {total:.9} W must equal residual \
+             {q_residual:.9} W plus baked {q_baked:.9} W"
+        );
+        if scheduled_flow.is_none() {
+            assert_eq!(q_baked, 0.0, "the base model bakes no airflow flux");
+        }
     }
 }
 
@@ -889,11 +1270,181 @@ fn massless_window_direct_external_path_closes_energy_accounts() {
         "the network receipt must match the independent dense response"
     );
     assert!(
+        (solver.port_receipt_uncoupled_w() - solver.port_receipt_w()).abs() < 1e-12,
+        "an uncoupled step's uncoupled receipt must equal the applied receipt"
+    );
+    assert!(
         (solver.port_receipt_w() + solver.port_receipt_gap_w() - 1_000.0).abs() < 1e-9,
         "receipt plus direct external and within-step losses must equal the metered source"
     );
     assert!(
         solver.port_receipt_gap_w() > 0.0,
         "the direct external fraction must remain visible as an explained loss"
+    );
+}
+
+/// Builds the two-node fixture for the coupled port-receipt oracle: zone
+/// air (state 0, input column 1) and wall mass (state 1, input column 2),
+/// both with live capacitances so the receipt sums over both state rows.
+#[cfg(debug_assertions)]
+fn build_coupled_receipt_fixture(
+    config: ThermalSolverConfig,
+    indoor_temp_c: f64,
+) -> (ThermalSolver, StateSpaceModel, Vec<f64>) {
+    let (model, wiring, capacitances) = common::two_node_zone_wall_model(DT_S, false);
+    let mut env = one_zone_env(indoor_temp_c, 5.0);
+    env.time_res = chrono::Duration::seconds(DT_S as i64);
+    let solver = ThermalSolver::new(model.clone(), wiring, config, DT_S, &env, indoor_temp_c)
+        .expect("coupled receipt fixture constructs");
+    (solver, model, capacitances)
+}
+
+#[cfg(debug_assertions)]
+fn port_vector_for_1000_w() -> DVector<f64> {
+    let mut u_port = DVector::zeros(3);
+    u_port[1] = 1_000.0;
+    u_port
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn coupled_woodbury_port_receipt_matches_the_operator_loss_identity() {
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 5.0 })],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let (mut solver, model, capacitances) = build_coupled_receipt_fixture(config, 21.0);
+    let mut env = one_zone_env(21.0, 5.0);
+    env.time_res = chrono::Duration::seconds(DT_S as i64);
+    let mut ports = one_zone_ports();
+    ports.thermal[0].sensible_gain_w = 1_000.0;
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+        .unwrap();
+
+    let snapshot = solver.snapshot_state();
+    assert!(
+        !snapshot.last_coupling.is_empty(),
+        "the fixture must exercise Woodbury column coupling"
+    );
+    let u_port = port_vector_for_1000_w();
+    let v = model.b_eff() * &u_port;
+    let uncoupled_expected: f64 = capacitances
+        .iter()
+        .zip(v.iter())
+        .map(|(c, v_i)| c * v_i / DT_S)
+        .sum();
+    let uncoupled_receipt = solver.port_receipt_uncoupled_w();
+    assert!(
+        (uncoupled_receipt - uncoupled_expected).abs() < 1e-9,
+        "port_receipt_uncoupled_w must equal the independent B_d u_port account: \
+         {uncoupled_receipt} vs {uncoupled_expected}"
+    );
+
+    let b_eff = model.b_eff();
+    let m = snapshot.last_coupling.len();
+    let mut matrix = DMatrix::<f64>::zeros(m, m);
+    let mut rhs = DVector::<f64>::zeros(m);
+    for (k, c_k) in snapshot.last_coupling.iter().enumerate() {
+        for (l, c_l) in snapshot.last_coupling.iter().enumerate() {
+            let identity = if k == l { 1.0 } else { 0.0 };
+            matrix[(k, l)] = identity + c_k.conductance_w_k * b_eff[(c_k.state_idx, c_l.input_col)];
+        }
+        rhs[k] = -c_k.conductance_w_k * v[c_k.state_idx];
+    }
+    let dq = matrix
+        .lu()
+        .solve(&rhs)
+        .expect("coupling matrix is invertible");
+    let mut bd_dq = DVector::<f64>::zeros(model.state_dim());
+    for (k, c_k) in snapshot.last_coupling.iter().enumerate() {
+        for row in 0..model.state_dim() {
+            bd_dq[row] += dq[k] * b_eff[(row, c_k.input_col)];
+        }
+    }
+    let expected_loss: f64 = capacitances
+        .iter()
+        .zip(bd_dq.iter())
+        .map(|(c, term)| -c * term / DT_S)
+        .sum();
+    let measured_loss = uncoupled_receipt - solver.port_receipt_w();
+    assert!(
+        (measured_loss - expected_loss).abs() < 1e-9,
+        "the coupled receipt loss must equal the exact Woodbury operator identity: \
+         measured {measured_loss} W vs expected {expected_loss} W"
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn coupled_per_step_tarp_port_receipt_matches_the_diagonal_identity() {
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 5.0 })],
+        film_coefficient_model: FilmCoefficientModel::PerStepTarp,
+        interior_convection_injections: vec![InteriorConvectionInjection {
+            surface_state_index: 1,
+            zone_state_index: 0,
+            area_m2: 20.0,
+            tilt_deg: 0.0,
+            static_r_film_int_m2_k_w: 1.0,
+            c_surface_j_k: 500_000.0,
+            c_zone_j_k: 200_000.0,
+        }],
+        ..ThermalSolverConfig::new(ZONE)
+    };
+    let (mut solver, model, capacitances) = build_coupled_receipt_fixture(config, 30.0);
+    let mut env = one_zone_env(30.0, 5.0);
+    env.time_res = chrono::Duration::seconds(DT_S as i64);
+    let mut ports = one_zone_ports();
+    ports.thermal[0].sensible_gain_w = 1_000.0;
+    for _ in 0..4 {
+        solver
+            .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+            .unwrap();
+    }
+
+    let snapshot = solver.snapshot_state();
+    let diag_records = snapshot
+        .last_diag_coupling
+        .as_ref()
+        .expect("PerStepTarp must serialize its diagonal records");
+    assert!(
+        !diag_records.is_empty(),
+        "the fixture must activate the PerStepTarp diagonal correction"
+    );
+    let u_port = port_vector_for_1000_w();
+    let v = model.b_eff() * &u_port;
+    let uncoupled_expected: f64 = capacitances
+        .iter()
+        .zip(v.iter())
+        .map(|(c, v_i)| c * v_i / DT_S)
+        .sum();
+    let uncoupled_receipt = solver.port_receipt_uncoupled_w();
+    assert!(
+        (uncoupled_receipt - uncoupled_expected).abs() < 1e-9,
+        "port_receipt_uncoupled_w must equal the independent B_d u_port account: \
+         {uncoupled_receipt} vs {uncoupled_expected}"
+    );
+
+    let mut damping = vec![0.0_f64; model.state_dim()];
+    for cc in &snapshot.last_coupling {
+        damping[cc.state_idx] += cc.conductance_w_k * model.b_eff()[(cc.state_idx, cc.input_col)];
+    }
+    for &(state_idx, d, _) in diag_records {
+        damping[state_idx] += d;
+    }
+    let expected_loss: f64 = capacitances
+        .iter()
+        .zip(v.iter())
+        .zip(damping.iter())
+        .map(|((c, v_i), d)| c * v_i / DT_S * d / (1.0 + d))
+        .sum();
+    let measured_loss = uncoupled_receipt - solver.port_receipt_w();
+    assert!(
+        (measured_loss - expected_loss).abs() < 1e-9,
+        "the PerStepTarp receipt loss must equal the closed-form diagonal identity: \
+         measured {measured_loss} W vs expected {expected_loss} W"
     );
 }

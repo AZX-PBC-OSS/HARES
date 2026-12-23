@@ -94,7 +94,7 @@ fn run_single_case(case: &BestestCase) {
         );
         if !check.passed {
             // Drift lock: out-of-band metrics must sit on their measured
-            // baseline (±1%) — a drift-LOCK, not a conformance claim. Any
+            // baseline (±1%): a drift-LOCK, not a conformance claim. Any
             // physics change moves these numbers deliberately and
             // reviewably; silent drift is what the lock exists to prevent.
             match drift_baseline(check.case_id, check.metric) {
@@ -136,82 +136,87 @@ fn run_single_case(case: &BestestCase) {
 }
 
 /// The explicit-material zero-ULP lock: every metric `run_case` produces for
-/// the ten active BESTEST cases, pinned to its exact `f64::to_bits()` value
-/// measured after the live DOE-2 exterior-convection skin solve. BESTEST
-/// boundaries carry explicit `material_layers`, so declared-assembly-R film
-/// stripping never reaches them, but their outdoor opaque surfaces still take
-/// the terrain/height-corrected static baseline film and the per-step dynamic
-/// exterior-convection delta. Re-measure these pins deliberately whenever
-/// exterior or ground physics change.
+/// the ten active BESTEST cases, pinned to its exact `f64::to_bits()` value in
+/// the current production operator (combined live exterior convection,
+/// dynamic-duct, full-column Woodbury coupling, dual-bound ideal HVAC comfort
+/// control, pre-thermal non-HVAC port refresh, and the South-wall/terrain
+/// fixture corrections). Cases 195 and 395 carry no active column coupling, so
+/// they are structural zero-column-coupling controls; both were re-measured
+/// with the combined operator. The airflow-bearing cases are re-measured
+/// whenever a deliberate physics change moves them. Re-measure a pin only with
+/// a measured cause. Retaining the legacy pipeline's thermal-stage late delta
+/// in the pre-thermal refresh moved Case 600 heating and Case 900 heating by
+/// one ULP and Case 900 minimum zone temperature by one ULP; the other active
+/// pins are bitwise unchanged.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
         // Case 600
-        ("600", AnnualHeatingLoadKwh) => 0x40b2feeaeb1da42f,
-        ("600", AnnualCoolingLoadKwh) => 0x40b650926ad7a45f,
-        ("600", AnnualHeatingEnergyKwh) => 0x40b2feeaeb1da42f,
-        ("600", PeakZoneTempC) => 0x40428c4550de210d,
-        ("600", MinZoneTempC) => 0x4034144c1bb33e38,
+        ("600", AnnualHeatingLoadKwh) => 0x40b5226c2a7c8926,
+        ("600", AnnualCoolingLoadKwh) => 0x40b7b03ff4f926e3,
+        ("600", AnnualHeatingEnergyKwh) => 0x40b5226c2a7c8926,
+        ("600", PeakZoneTempC) => 0x403b000000000006,
+        ("600", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 900
-        ("900", AnnualHeatingLoadKwh) => 0x409e46dbb7608f39,
-        ("900", AnnualCoolingLoadKwh) => 0x40a2af119abde072,
-        ("900", AnnualHeatingEnergyKwh) => 0x409e46dbb7608f39,
-        ("900", PeakZoneTempC) => 0x403efbfdc81fccd5,
-        ("900", MinZoneTempC) => 0x4033ff15b70131a0,
+        ("900", AnnualHeatingLoadKwh) => 0x40a25b4f823cc41a,
+        ("900", AnnualCoolingLoadKwh) => 0x40a238756aa947ed,
+        ("900", AnnualHeatingEnergyKwh) => 0x40a25b4f823cc41a,
+        ("900", PeakZoneTempC) => 0x403b000000000004,
+        ("900", MinZoneTempC) => 0x4033fffffffffffc,
         // Case 600FF
         ("600FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("600FF", PeakZoneTempC) => 0x40522186c45d9b4d,
-        ("600FF", MinZoneTempC) => 0xc02b64bbacde891a,
+        ("600FF", PeakZoneTempC) => 0x4050c9871fe7ef25,
+        ("600FF", MinZoneTempC) => 0xc02b1ed2f15dea22,
         // Case 900FF
         ("900FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("900FF", PeakZoneTempC) => 0x4046d6634994abd5,
-        ("900FF", MinZoneTempC) => 0xbfd11afc987dd38e,
+        ("900FF", PeakZoneTempC) => 0x40458d5ce5d95f33,
+        ("900FF", MinZoneTempC) => 0xbfbfd1597ec8d030,
         // Case 640
-        ("640", AnnualHeatingLoadKwh) => 0x40a8408ee722d5a7,
-        ("640", AnnualCoolingLoadKwh) => 0x40b5a45e106a3b3a,
-        ("640", AnnualHeatingEnergyKwh) => 0x40a8408ee722d5a7,
-        ("640", PeakZoneTempC) => 0x404271066cb20d72,
-        ("640", MinZoneTempC) => 0x402430a8ff8d5116,
+        ("640", AnnualHeatingLoadKwh) => 0x40ab08d1d4c4d3c1,
+        ("640", AnnualCoolingLoadKwh) => 0x40b6ebb87a973afd,
+        ("640", AnnualHeatingEnergyKwh) => 0x40ab08d1d4c4d3c1,
+        ("640", PeakZoneTempC) => 0x403b000000000006,
+        ("640", MinZoneTempC) => 0x4023fffffffffffe,
         // Case 650
         ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("650", AnnualCoolingLoadKwh) => 0x40b30955059af632,
+        ("650", AnnualCoolingLoadKwh) => 0x40b40e89ffb3896e,
         ("650", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("650", PeakZoneTempC) => 0x40437503ba6e832e,
-        ("650", MinZoneTempC) => 0xc02f53f55bc13d22,
+        ("650", PeakZoneTempC) => 0x4041af24bd345df5,
+        ("650", MinZoneTempC) => 0xc02f36579c4b923f,
         // Case 950
         ("950", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("950", AnnualCoolingLoadKwh) => 0x408885b9f1e2fede,
+        ("950", AnnualCoolingLoadKwh) => 0x4087a7e02d1cdc1b,
         ("950", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("950", PeakZoneTempC) => 0x40411d336ee0f62c,
-        ("950", MinZoneTempC) => 0xc029f8a79cb3d501,
+        ("950", PeakZoneTempC) => 0x4040cc42d2bc1941,
+        ("950", MinZoneTempC) => 0xc029285ff5687020,
         // Case 195
-        ("195", AnnualHeatingLoadKwh) => 0x40adbdb776dd52f0,
-        ("195", AnnualCoolingLoadKwh) => 0x40855c052ca404a8,
-        ("195", AnnualHeatingEnergyKwh) => 0x40adbdb776dd52f0,
-        ("195", PeakZoneTempC) => 0x4034000000000002,
-        ("195", MinZoneTempC) => 0x4033fffffffffffe,
+        ("195", AnnualHeatingLoadKwh) => 0x40b107f0f673c823,
+        ("195", AnnualCoolingLoadKwh) => 0x408614c08bcfeb90,
+        ("195", AnnualHeatingEnergyKwh) => 0x40b107f0f673c823,
+        ("195", PeakZoneTempC) => 0x4034000000000003,
+        ("195", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 395
-        ("395", AnnualHeatingLoadKwh) => 0x40b1a9bf0b1085cf,
-        ("395", AnnualCoolingLoadKwh) => 0x4020e3288af3603f,
-        ("395", AnnualHeatingEnergyKwh) => 0x40b1a9bf0b1085cf,
-        ("395", PeakZoneTempC) => 0x403c2e2c1a3a8bd3,
+        ("395", AnnualHeatingLoadKwh) => 0x40b347f079730c69,
+        ("395", AnnualCoolingLoadKwh) => 0x402f84230be8d321,
+        ("395", AnnualHeatingEnergyKwh) => 0x40b347f079730c69,
+        ("395", PeakZoneTempC) => 0x403b000000000002,
         ("395", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 920
-        ("920", AnnualHeatingLoadKwh) => 0x40af421d1157b34a,
-        ("920", AnnualCoolingLoadKwh) => 0x40a5c304967b7d55,
-        ("920", AnnualHeatingEnergyKwh) => 0x40af421d1157b34a,
-        ("920", PeakZoneTempC) => 0x40400d5baf90c2da,
-        ("920", MinZoneTempC) => 0x4033fc9c0c12e5f6,
+        ("920", AnnualHeatingLoadKwh) => 0x40b08cb90009eae4,
+        ("920", AnnualCoolingLoadKwh) => 0x40a6364e29112e92,
+        ("920", AnnualHeatingEnergyKwh) => 0x40b08cb90009eae4,
+        ("920", PeakZoneTempC) => 0x403b000000000004,
+        ("920", MinZoneTempC) => 0x4033fffffffffffd,
         _ => return None,
     })
 }
 
 /// Drift-lock baselines, measured 2026-09-11
-/// (post I-02 metrics rework + exact parallel rad_res). Every out-of-band
+/// (after the metrics rework and exact parallel rad_res). Every out-of-band
 /// metric of every core case is listed; in-band metrics are enforced
 /// strictly by the band itself.
 ///
@@ -279,7 +284,7 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// 3167.274253 → 3218.034154 and cooling 2676.002725 → 2696.103031 (in
 /// band), 950 cooling 648.128364 → 629.396857 (in band). The no-change
 /// controls are bitwise at both commits: 195 heating 3979.967248 and
-/// cooling 601.819095, 395 heating 4385.626148 and cooling 11.988883.
+/// cooling 601.819095, 395 heating 4385.568651 and cooling 11.081156.
 ///
 /// Re-measured 2026-12-12 (the window absorbed-inward solar double-N_i and
 /// diffuse back-absorption fix): `SHGC - τ` is already the inward-flowing
@@ -293,97 +298,105 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// peak 45.53 → 47.00 (now 1.00 K over the ceiling, baseline added), 900FF
 /// min 2.38 → 2.76 (further over). The windowless in-depth controls are
 /// bitwise at both commits: 195 heating 3979.967248 and cooling 601.819095,
-/// 395 heating 4385.626148 and cooling 11.988883.
+/// 395 heating 4385.568651 and cooling 11.081156.
+/// Re-measured 2026-12-19 (full-column Woodbury coupling on infiltration and
+/// rad_frac == 0 exterior LWR): the direct-column correction restores the
+/// within-step mass response to airflow, raising heating loads and lowering
+/// cooling loads and free-float peaks. The annual sweeps quoted at that
+/// change were pre-netting and are superseded by the 2026-12-20 re-measure
+/// below. The zero-column in-depth
+/// controls 195 and 395 are bitwise unchanged. Case 600 heating 4004.54 -> 4796.92 (over
+/// the ceiling), cooling 5708.17 -> 5376.50 (under the floor); 640 heating
+/// 2515.43 -> 3065.45 (over the ceiling); 900 heating 1255.41 -> 1974.31
+/// (still out, now above the ceiling), cooling 2621.72 -> 2192.79 (under the
+/// floor); 600FF peak 73.26 -> 70.27 (still over, improved), min -11.95 ->
+/// -12.79 (in band); 900FF peak 47.00 -> 44.74 (in band, baseline withdrawn),
+/// min 2.76 -> -0.15 (under the floor); 920 heating 3129.50 -> 4104.69 (over
+/// the ceiling); 650 cooling 4739.64 -> 4536.83 and 950 cooling 682.21 ->
+/// 685.11 (both in band). The remaining out-of-band rows are pinned at their
+/// measured baselines; no band widened.
+/// Re-measured 2026-12-20 (the ideal-capacity solve nets the prepare
+/// build's full non-HVAC port input vector, including radiant and shortwave
+/// surface contributions, plus the full-column late-arrival delta estimated
+/// by the last integrate, alongside the current step's non-port environmental
+/// injection, and the ideal controller's inclusive cooling bound carries a
+/// 1e-9 C round-off slack): the conditioned rows move with the corrected
+/// delivery and bound. Case 600 heating 4799.57 -> 4731.26, cooling 5896.65
+/// -> 5941.88; 640 heating energy 3030.18 -> 2977.37, cooling 5708.90 ->
+/// 5756.88; 650 cooling 5018.40 -> 5067.89; 900 heating 1969.53 -> 1949.73,
+/// cooling 2497.96 -> 2521.84; 920 heating 4035.94 -> 4008.20, cooling
+/// 2768.23 -> 2787.25; 950 cooling 843.25 -> 856.82; 395 heating 4385.57 ->
+/// 4385.63, cooling 11.08 -> 12.60. Case 600, 640, 900, and 920 cooling sit
+/// inside their bands and retire their baselines; Case 600/640/900/920
+/// heating, 650/950 cooling, and 395 heating remain out of band on their
+/// refreshed baselines. The free-float cases 600FF and 900FF and the in-depth
+/// control 195 are bitwise unchanged. Annual 3600/900/300 s sweeps over the
+/// committed `600.toml` and `900.toml` fixtures (`duration = 31536000`, start
+/// `2024-01-01T00:00:00-07:00`) measure Case 600 heating
+/// 4731.26/4719.54/4726.87 kWh and cooling 5941.88/6044.99/6073.13 kWh, and
+/// Case 900 heating 1949.73/1928.64/1926.12 kWh and cooling
+/// 2521.84/2542.61/2553.32 kWh under this netting; all sit within 3 percent
+/// of the 300 s limit. Reproduce them with `cargo test --release -p
+/// hares-core --test bestest
+/// timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep
+/// -- --exact --ignored --nocapture`; the annual check is ignored by default,
+/// while the routine regression suite runs 14-day windows.
 ///
-/// Re-measured 2026-12-19 (terrain/height-corrected static DOE-2 exterior
-/// films and per-step dynamic MoWITT forced, TARP buoyancy, and roughness
-/// exterior convection on every outdoor opaque surface): cooling rises in
-/// every case whose exterior walls and roof reject more heat at the live
-/// wind and surface-temperature regime, and the high-mass in-depth controls
-/// move with it. 600 heating 4004.5 → 4048.2 and cooling 5708.2 → 6029.1
-/// (both in band), 640 heating energy 2543.7 → 2533.5 (in band), 920
-/// heating 3218.0 → 3030.6 and cooling 2696.1 → 3046.7 (both in band), 195
-/// heating 3980.0 → 3806.0 (now 145.0 kWh under the floor; baseline added)
-/// and cooling 601.8 → 683.6 (in band), 395 heating 4385.6 → 4519.9 (still
-/// 45.1 kWh under the floor) and cooling 11.99 → 8.53 (in band), 900 heating
-/// 1255.4 → 1222.0 (157.0 kWh under the floor) and cooling 2621.7 → 2841.1
-/// (127.1 kWh over the ceiling; baseline added), 650 cooling 4739.6 → 5032.9
-/// (87.9 kWh over the ceiling; baseline added), 950 cooling 682.2 → 777.1
-/// (70.1 kWh over the ceiling; baseline added), 600FF peak 73.26 → 74.96
-/// (6.56 K over) and min -11.95 → -12.79 (in band), 900FF peak 47.00 →
-/// 48.01 (2.01 K over) and min 2.765 → 2.766 (0.57 K over).
-/// The inclusive 90.001 degree EnergyPlus windward-incidence boundary then
-/// moves the grazing-wind cases to 600 heating 4048.6 and cooling 6027.7,
-/// 640 heating energy 2533.9, 920 heating 3031.4 and cooling 3046.0, 195
-/// heating 3806.6 and cooling 683.2, 395 heating 4519.9 and cooling 8.58,
-/// 900 heating 1222.5 and cooling 2840.0, 650 cooling 5031.1, 950 cooling
-/// 776.9, 600FF peak 74.97 and min -12.7873, and 900FF peak 48.008 and min
-/// 2.7650. These are the same live-convection physics with the reference's
-/// inclusive right-angle branch, not a band or tolerance change.
+/// Re-measured 2026-12-21 on the combined live exterior convection,
+/// dynamic-duct, and full-column Woodbury physics: the committed 14-day
+/// fixture drift is `+0.1324` percent winter heating and `+0.8718` percent
+/// summer cooling, and the current BESTEST pins are Case 600 heating
+/// `4765.88` / cooling `6271.22` kWh, Case 640 heating energy `2994.21` kWh,
+/// Case 650 cooling `5352.44` kWh, Case 900 heating `1905.05` / cooling
+/// `2744.87` kWh, Case 920 heating `3896.28` / cooling `2985.79` kWh, Case
+/// 950 cooling `958.58` kWh, Case 195 heating `3800.19` / cooling `692.36`
+/// kWh, Case 395 heating `4515.75` / cooling `9.18` kWh, Case 600FF peak
+/// `71.67` C / minimum `-13.58` C, and Case 900FF peak `45.71` C / minimum
+/// `-0.19` C. No band widened.
 ///
-/// Re-measured 2026-12-20 (the input-column infiltration coupling): the
-/// infiltration heat transfer now applies its full `B_eff` input-column
-/// discrete response to every coupled state, not only the zone-air row's
-/// diagonal entry. The old diagonal-only entry under-injected the
-/// infiltration heat into the coupled mass at the BESTEST timestep, so
-/// restoring the physical heat transfer raises heating loads and lowers
-/// cooling loads: 600 heating 4050.4 -> 4862.9 (over the ceiling) and
-/// cooling 6027.4 -> 5712.6 (in band), 640 heating energy 2534.8 ->
-/// 3104.3 (over the ceiling) and cooling 5829.7 -> 5540.4 (in band), 650
-/// cooling 5031.1 -> 4873.3 (IN BAND, baseline withdrawn), 900 heating
-/// 1222.5 -> 1937.7 (over the ceiling) and cooling 2840.0 -> 2391.5
-/// (IN BAND), 600FF peak 74.97 -> 72.52 and min -12.79 -> -13.70 (in
-/// band), 900FF peak 48.01 -> 45.67 (IN BAND, baseline withdrawn) and min
-/// 2.765 -> -0.267 (under the floor), 920 heating 3031.4 -> 4001.1 (over
-/// the ceiling) and cooling 3046.0 -> 2785.5 (in band), 950 cooling
-/// 950 cooling 776.9 -> 784.7 (further over the ceiling). The windowless
-/// in-depth controls 195 and 395 have zero infiltration and are untouched by
-/// the infiltration spread itself, while the inclusive 90.001 degree windward
-/// boundary and skin-damping threshold in the same change moved 195 heating
-/// 3806.0 -> 3806.9 (cooling 683.6 -> 683.5) and 395 heating 4519.9 -> 4521.7
-/// (cooling 8.40 -> 8.44). Replacing the hand-rolled cube-root seed with exact
-/// `libm::cbrt` then moves 600 heating by 2 ULPs (`0x40b2feeaeb1da42d` ->
-/// `0x40b2feeaeb1da42f`, 0.0000 kWh at 4 dp); all other nine cases stay 0-ULP
-/// unchanged. This is the corrected physics, not a band or tolerance change.
+/// Re-measured 2026-12-22 on the combined tree after restoring the gross
+/// 21.6 m2 `south-wall` (9.6 m2 net opaque south wall on the seven
+/// south-glazed cases) and flat-open `site_type = "rural"` terrain on all ten
+/// active fixtures, the dual-bound ideal HVAC comfort-band solve, and the
+/// pre-thermal non-HVAC port refresh. The re-measured rows are: 600 heating
+/// 5410.42 (above the 4504 ceiling,
+/// cooling 6064.25 now IN BAND and its baseline withdrawn), 640 heating
+/// energy 3460.41 (above the 2682 ceiling), 650 cooling 5134.54 (above the
+/// 4945 ceiling), 195 heating 4359.94 (above the 4217 ceiling, cooling
+/// 706.59 in band), 395 heating 4935.94 (IN BAND, baseline withdrawn;
+/// cooling 15.76 in band), 900 heating 2349.66 (above the 1814 ceiling,
+/// cooling 2332.23 IN BAND and its baseline withdrawn), 920 heating 4236.72
+/// (above the 3607 ceiling, cooling 2843.15 in band), 950 cooling 756.98
+/// (above the 707 ceiling), 600FF peak 67.15 and min -13.56 (both IN BAND,
+/// baseline withdrawn), 900FF peak 43.10 (below the 43.3 floor, baseline
+/// added) and min -0.12 (below the 0.6 floor). Nine out-of-band rows remain,
+/// each locked below; no band widened.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
-        // 600: heating 4862.9 vs band 3993-4504 (358.9 kWh over the
-        // ceiling) on the corrected input-column infiltration heat; cooling
-        // 5712.6 stays in band.
-        ("600", AnnualHeatingLoadKwh) => 4862.917650,
-        // 640: heating energy 3104.3 vs band 2403-2682 (422.3 kWh over the
-        // ceiling) on the corrected input-column infiltration heat.
-        ("640", AnnualHeatingEnergyKwh) => 3104.279107,
-        // 650: cooling now IN BAND (4873.3 in 4186-4945) after the
-        // corrected infiltration heat; heating stays exactly zero.
-        // 195: heating 3806.9 vs band 3951-4217 (144.1 kWh under the floor)
-        // on dynamic exterior convection; cooling 683.5 stays in band.
-        ("195", AnnualHeatingLoadKwh) => 3806.858329,
-        // 395: heating 4521.7 vs band 4565-5145 (43.3 kWh under the floor;
-        // cooling 8.44 in [4, 21]). The in-depth emittance-0.9 row carries
-        // the modeling-choice aggregate the function doc names, now reduced
-        // by the exterior-convection correction.
-        ("395", AnnualHeatingLoadKwh) => 4521.746263,
-        // 900: heating 1937.7 vs band 1379-1814 (123.7 kWh over the ceiling)
-        // on the corrected input-column infiltration heat; cooling 2391.5
-        // stays in band.
-        ("900", AnnualHeatingLoadKwh) => 1937.714567,
-        // 920: heating 4001.1 vs band 2956-3607 (394.1 kWh over the ceiling)
-        // on the corrected input-column infiltration heat; cooling 2785.5
-        // stays in band.
-        ("920", AnnualHeatingLoadKwh) => 4001.056773,
-        // 600FF: peak 72.52 vs band 62.4-68.4 (min -13.70 in band: strict);
-        // the corrected infiltration heat lowers the peak from 74.97.
-        ("600FF", PeakZoneTempC) => 72.523851,
-        // 900FF: peak now IN BAND (45.67 in 43.3-46.0); min -0.267 vs band
-        // 0.6-2.2 (0.867 K under the floor) after the corrected infiltration
-        // heat on the heavyweight envelope.
-        ("900FF", MinZoneTempC) => -0.267272,
-        // 950: cooling 784.7 vs band 586-707 (77.7 kWh over the ceiling) on
-        // the corrected input-column infiltration heat; heating stays exactly
-        // zero.
-        ("950", AnnualCoolingLoadKwh) => 784.715793,
+        // 600: heating 5410.42 vs band [3993, 4504], over the ceiling;
+        // cooling 6064.25 stays in [5432, 6162].
+        ("600", AnnualHeatingLoadKwh) => 5410.422523292049,
+        // 640: heating energy 3460.41 vs band [2403, 2682], over the ceiling;
+        // cooling 5867.72 has no B8 cooling band.
+        ("640", AnnualHeatingEnergyKwh) => 3460.409826422547,
+        // 650: cooling 5134.54 vs band [4186, 4945], over the ceiling.
+        ("650", AnnualCoolingLoadKwh) => 5134.53905794244,
+        // 195: heating 4359.94 vs band [3951, 4217], over the ceiling;
+        // cooling 706.59 stays in [592, 712]. The emittance-0.1 twin of 395.
+        ("195", AnnualHeatingLoadKwh) => 4359.9412605632415,
+        // 900: heating 2349.66 vs band [1379, 1814], over the ceiling;
+        // cooling 2332.23 stays in [2267, 2714].
+        ("900", AnnualHeatingLoadKwh) => 2349.6552905072576,
+        // 920: heating 4236.72 vs band [2956, 3607], over the ceiling;
+        // cooling 2843.15 stays in [2549, 3128].
+        ("920", AnnualHeatingLoadKwh) => 4236.7226568411315,
+        // 950: cooling 756.98 vs band [586, 707], over the ceiling.
+        ("950", AnnualCoolingLoadKwh) => 756.9844610457106,
+        // 900FF: peak 43.10 vs band [43.3, 46.0], below the floor;
+        // minimum -0.12 vs [0.6, 2.2], below the floor.
+        ("900FF", PeakZoneTempC) => 43.10439751733647,
+        ("900FF", MinZoneTempC) => -0.12428817124674718,
         _ => return None,
     })
 }
@@ -436,7 +449,7 @@ fn annex_a3_acceptance_contract_is_selected() {
 // BESTEST Case 600: lightweight conditioned building, annual loads.
 // Wood-frame walls (no significant thermal mass), insulated floor over
 // crawlspace, double-pane south-facing glazing. Low thermal capacitance means
-// zone air responds almost instantaneously to solar gains and infiltration —
+// zone air responds almost instantaneously to solar gains and infiltration:
 // heating and cooling loads are dominated by steady-state U-value heat
 // transfer rather than transient storage. This makes Case 600 the baseline
 // against which high-mass Case 900 is compared: the load difference between
@@ -446,18 +459,8 @@ fn annex_a3_acceptance_contract_is_selected() {
 // 140-2023 Annex B8 Table B8-1), annual cooling load [5432, 6162] kWh
 // (Table B8-2).
 //
-// Root-cause fixes applied (T-0301): free-float initialization uses outdoor
-// temperature (not 21°C default) when HVAC setpoints are absent; internal gains
-// use the standard's radiant fraction (ASHRAE 140-2017 Addendum a Section
-// 5.2.1.7: the 200 W gains are 60% radiative, 40% convective).
-// T-0352 corrected a TOML parse bug: internal_gains_radiant_fraction was silently
-// dropped because the keys appeared after a [section] header and were absorbed
-// into that section's table. The radiant fraction is now correctly parsed and
-// applied: 200 W × 0.6 = 120 W radiant to surfaces, 80 W convective to zone air.
-// IGNORED at the 140-2017 pins: annual_heating=3205 vs band [4296,5709]
-// kWh (below) and annual_cooling=5892 vs band [6137,7964] kWh (below).
-// Additional physics fixes
-// are needed; the radiant split alone does not account for the gap.
+// Drift lock: annual heating sits above its band ceiling on a measured
+// baseline; annual cooling is in band. See `drift_baseline`.
 #[test]
 // Drift lock: band deviations are locked at measured baselines
 // (±1%), see `drift_baseline`.
@@ -469,22 +472,15 @@ fn bestest_case_600() {
 // BESTEST Case 900: heavyweight conditioned building, annual loads.
 // 100 mm concrete walls, 80 mm concrete floor slab, 1.007 m floor insulation
 // (R≈25 m²·K/W). The floor slab's time constant τ≈33 days means annual results
-// are acutely sensitive to initialization — the slab carries thermal memory
+// are acutely sensitive to initialization: the slab carries thermal memory
 // across seasons; concrete inner nodes retain excess heat long after zone air
 // has equilibrated, shifting the seasonal load balance. Denver TMY3 climate
 // (large diurnal swing, cold winter) drives both heating and cooling loads.
 // Reference bands from ASHRAE 140-2023 Annex B8: annual heating load
 // [1379, 1814] kWh (Table B8-1), annual cooling load [2267, 2714] kWh
-// (Table B8-2). ASHRAE 140 bands
-// are published oracles and must NOT be widened.
-// Window interior LWR correction (q × (1 − radiation_frac) to zone air) offsets
-// the exterior LWR cooling regression, reducing heating load back within the
-// ASHRAE band. E+ Eng.Ref "Inside Surface Heat Balance".
-//
-// Root-cause fixes applied (T-0301): see Case 600 comment.
-// T-0352: corrected TOML parse bug that silently dropped the radiant fraction.
-// IGNORED at the 140-2017 pins: annual_heating=987 vs band [1170,2041]
-// kWh (below). Annual cooling passes [2132,3415] kWh band.
+// (Table B8-2). ASHRAE 140 bands are published oracles and must NOT be
+// widened; the current out-of-band heating row is drift-locked at its
+// measured baseline while annual cooling is in band.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_900() {
@@ -493,7 +489,7 @@ fn bestest_case_900() {
 }
 
 // BESTEST Case 600FF: lightweight free-float envelope (no HVAC).
-// Same wood-frame construction as Case 600 but with the thermostat removed —
+// Same wood-frame construction as Case 600 but with the thermostat removed:
 // zone temperature floats freely under solar, infiltration, and internal gain
 // driving. Low thermal mass → short time constant (minutes to an hour), so
 // the zone air temperature tracks the outdoor dry-bulb closely with only
@@ -505,10 +501,8 @@ fn bestest_case_900() {
 // temperature [62.4, 68.4]°C, minimum zone temperature [-13.8, -9.9]°C
 // (ASHRAE 140-2023 Annex B8 Table B8-5).
 //
-// Root-cause fixes applied (T-0301): see Case 600 comment.
-// T-0352: corrected TOML parse bug that silently dropped the radiant fraction.
-// IGNORED at the 140-2017 pins: peak_zone_temp=72.3 vs band
-// [64.9,69.5]°C (above). Min temp (min=-12.0°C vs [-18.8,0.0]) passes.
+// Peak 67.15 C and minimum -13.56 C both sit inside their bands on zero-ULP
+// pins; no drift baseline remains.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_600ff() {
@@ -518,7 +512,7 @@ fn bestest_case_600ff() {
 
 // BESTEST Case 900FF: heavyweight free-float envelope (no HVAC).
 // 100 mm concrete walls and 80 mm concrete floor slab on 1.007 m insulation
-// (R≈25 m²·K/W) create a long thermal time constant — concrete stores heat
+// (R≈25 m²·K/W) create a long thermal time constant: concrete stores heat
 // during the day and releases it overnight, damping the diurnal swing. With
 // no HVAC to mask modeling errors, this is the most demanding BESTEST case:
 // the minimum zone temperature is acutely sensitive to how the model handles
@@ -531,11 +525,11 @@ fn bestest_case_600ff() {
 // mass effect. Metrics: peak zone temperature [43.3, 46.0]°C, minimum zone
 // temperature [0.6, 2.2]°C (ASHRAE 140-2023 Annex B8 Table B8-5). ASHRAE 140
 // bands are published oracles and must NOT be widened.
-// Root-cause fixes applied (T-0301): free-float init now uses outdoor temp
+// Root-cause fixes applied: free-float init now uses outdoor temp
 // and internal gains use the standard's radiant fraction (ASHRAE 140-2017
-// Addendum a Section 5.2.1.7: 60% radiative, 40% convective).  T-0352
+// Addendum a Section 5.2.1.7: 60% radiative, 40% convective). A follow-up
 // corrected a TOML parse bug that silently dropped the radiant fraction
-// before T-0301's fix could take effect.  However, the 21-day warmup already
+// before that fix could take effect. However, the 21-day warmup already
 // washes out initial-condition effects, and the radiant fraction alone is
 // insufficient to restore min_zone_temp into the ASHRAE band.
 // IGNORED at the 140-2017 pins: peak_zone_temp=46.2 vs band
@@ -553,22 +547,20 @@ fn bestest_case_900ff() {
 // BESTEST Case 640: setback thermostat on lightweight building.
 // Identical to Case 600 construction (wood-frame, low thermal mass) but with
 // a 10 °C night setback: heating setpoint drops from 20 °C to 10 °C from
-// 23:00–07:00. The thermostat schedule means the building is allowed to
-// cool overnight, and must recover each morning — the pick-up load during
+// 23:00-07:00. The thermostat schedule means the building is allowed to
+// cool overnight, and must recover each morning: the pick-up load during
 // the morning warm-up is a significant fraction of annual heating energy.
 // Low thermal mass is critical here: in a lightweight building the zone
 // temperature drops quickly during setback and rises quickly on recovery,
 // so the annual heating energy reduction from setback is modest but
-// predictable. Comparing Case 640 heating energy (~30–45% below Case 600)
+// predictable. Comparing Case 640 heating energy (~30-45% below Case 600)
 // against the reference band validates that the model correctly handles
 // thermostat scheduling, setpoint switching, and the transient thermal
 // response during recovery. Metric: annual heating energy [2403, 2682] kWh
 // (ASHRAE 140-2023 Annex B8 Table B8-1).
 //
-// Root-cause fixes applied (T-0301): see Case 600 comment.
-// T-0352: corrected TOML parse bug that silently dropped the radiant fraction.
-// IGNORED at the 140-2017 pins: annual_heating_energy=2134 vs band
-// [2751,3803] kWh (below).
+// Drift lock: the full-column airflow correction moved annual heating energy
+// above the band ceiling; see `drift_baseline`.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_640() {
@@ -578,22 +570,48 @@ fn bestest_case_640() {
 
 // Cases 920, 195 and 395: the fixtures and their ASHRAE 140-2023 Annex B8
 // bands are committed (`cases.rs`, `reference_bands.rs`), and the annual
-// band tests below run. The under-heating class's root causes landed with
-// their witnesses: the synthetic fixture's declared setpoint pair reaching
-// the thermostat verbatim (`synthetic_fixtures_declared_setpoints_reach_
-// the_equipment`), the ideal controller holding the declared bound
-// (`ideal_controller_holds_the_declared_heating_bound`), and the interior
-// film's frozen regime keyed on the tilt's geometry. Cases 195 (heating
-// 3979.967248, cooling 601.819095), 920 (heating 3218.034154, cooling
-// 2696.103031) and 395's cooling (11.988883) land in band. Case 395's
-// heating runs 4385.626148 against the
-// floor 4565 (4.0 percent under, the signed distance prints on every run)
-// on a drift lock: the modeling-choice aggregate (the star-mesh interior
-// LWR form against E+'s MRT form, and the Kusuda-Achenbach ground mean)
-// whose disposition is the operator's. The 195 and 395 figures are bitwise
-// the parent's (the pair is the gains family's zero-gain control; the
-// figures the block printed before the 2026-11-05 re-measure predate the
-// economizer's landing). No band widened.
+// band tests below run. Case 195 (heating 4359.941261, cooling 706.594017)
+// has cooling in band and heating above the ceiling on a measured drift
+// baseline; Case 395 (heating 4935.939353, cooling 15.758080) has both rows
+// in band on its zero-ULP pins; 920 cooling (2843.152657) lands in band while
+// its heating (4236.722657) sits above the ceiling on a drift lock. Both 195
+// and 395 are structural zero-column-coupling controls; both were re-measured
+// with the combined physics. No band widened.
+
+/// Cases 195 and 395 carry zero infiltration, no windows, and only
+/// `rad_frac > 0` exterior surfaces, so their active column-coupling list is
+/// empty on every step. That emptiness makes them structural controls for the
+/// uncoupled operator: a nonzero LWR column coupling would move the pins.
+/// Both cases were re-measured with the combined physics and carry current
+/// zero-ULP pins (Case 195 also carries its out-of-band heating baseline).
+#[test]
+fn in_depth_cases_are_zero_column_coupling_controls() {
+    for id in ["195", "395"] {
+        let case = in_depth_cases()
+            .into_iter()
+            .find(|c| c.id == id)
+            .unwrap_or_else(|| panic!("case {id} is in the in-depth set"));
+        let mut dwelling =
+            Dwelling::from_toml_config_with_reports(&case.fixture_path(), Some(Vec::new()))
+                .unwrap_or_else(|err| panic!("in-depth case {id} builds: {err}"));
+        dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("in-depth case {id} steps: {err}"));
+        let snapshot = dwelling.thermal_solver().snapshot_state();
+        assert!(
+            snapshot.last_coupling.is_empty(),
+            "case {id}: the zero-column control must carry no active column coupling, got {:?}",
+            snapshot.last_coupling
+        );
+        assert!(
+            snapshot
+                .last_diag_coupling
+                .as_ref()
+                .is_none_or(Vec::is_empty),
+            "case {id}: the production AshraeSimple control carries no diagonal coupling either"
+        );
+    }
+}
 
 /// The synthetic fixture's declared thermostat pair reaches the equipment
 /// verbatim. ASHRAE 140's in-depth cases pin their thermostat as part of the
@@ -681,10 +699,10 @@ fn ideal_controller_holds_the_declared_heating_bound() {
 
 // Case 950: the fixture is committed, build-tracked (below), and the annual
 // band test runs. The scheduled-ventilation surface lands (Case 650 runs
-// against its bands in-band, the surface's proof), and Case 950 (Case 650
-// with the high-mass materials) runs its annual cooling load in band
-// [586, 707] (ASHRAE 140-2023 Annex B8 Table B8-2) with the heating load
-// exactly zero. The case's divergence was the engine's airflow coupling
+// against its bands, the surface's proof), and Case 950 (Case 650 with the
+// high-mass materials) runs its annual cooling load above the [586, 707]
+// band ceiling (ASHRAE 140-2023 Annex B8 Table B8-2) on a drift lock, with
+// the heating load exactly zero. The case's divergence was the engine's airflow coupling
 // form: the mechanical ventilation's conductance rode only the zone air
 // row's post-step semi-implicit diagonal, so within the zero-order-hold step
 // the surface nodes integrated against a fan-free air node: the air
@@ -700,10 +718,10 @@ fn ideal_controller_holds_the_declared_heating_bound() {
 // matrices on the zone air row (and its outdoor driving column) before
 // discretization, the exact ZOH of the linear airflow coupling (OCHRE's
 // `linearize_infiltration` mode puts the same conductance in its RC
-// network); the per-step semi-implicit coupling keeps only the residual: the
-// operating density's ratio and the infiltration and natural-ventilation
-// shares. See docs/PHYSICS_DECISIONS.md, "Scheduled ventilation flow joins
-// the discretized RC model".
+// network); the per-step full-column Woodbury coupling keeps only the
+// residual: the operating density's ratio and the infiltration and
+// natural-ventilation shares. See docs/PHYSICS_DECISIONS.md, "Scheduled
+// ventilation flow joins the discretized RC model".
 
 #[test]
 fn bestest_extended_cases_are_tracked() {
@@ -908,7 +926,8 @@ fn case_920_carries_no_occupancy_gain_above_its_declared_internal_gains() {
 // load is exactly zero (heating is always OFF; every example program
 // reports zero), and the annual cooling load, with the fan's outdoor air
 // purging the day's stored heat every night, is the metric:
-// [4186, 4945] kWh (ASHRAE 140-2023 Annex B8 Table B8-2).
+// [4186, 4945] kWh (ASHRAE 140-2023 Annex B8 Table B8-2); the current
+// out-of-band cooling row is drift-locked at its measured baseline.
 #[test]
 fn bestest_case_650() {
     let case = core_cases().into_iter().find(|c| c.id == "650").unwrap();
@@ -1015,8 +1034,8 @@ fn run_case(case: &BestestCase) -> CaseObservation {
 
 /// On a free-float case (no HVAC, so no thermostat timing mismatch), the
 /// complete zone air heat-balance residual must stay bounded at all times.
-/// Matrix exchange and semi-implicit coupling are accounted exactly; the
-/// remaining production residual is limited to the documented port-
+/// Matrix exchange and full-column Woodbury coupling are accounted exactly;
+/// the remaining production residual is limited to the documented port-
 /// discretization and surface-injection reporting terms. A persistent O(kW)
 /// residual beyond that envelope indicates mis-wiring.
 #[test]
@@ -1049,8 +1068,8 @@ fn case_600ff_zone_air_balance_residual_bounded() {
     }
     let mean_abs = sum_abs / n.max(1) as f64;
     eprintln!(
-        "[residual-ff] 600FF zone air balance residual: max |r| = {max_abs:.3} W \
-         (step {max_step}), mean |r| = {mean_abs:.3} W over {n} steps"
+        "[residual-ff] 600FF zone air balance residual: max |r| = {max_abs:.6e} W \
+         (step {max_step}), mean |r| = {mean_abs:.6e} W over {n} steps"
     );
     // The simulated year: the 600FF fixture runs 2024, a leap year whose
     // Feb 29 is not simulated over this typical file, so the engine's own
@@ -1059,21 +1078,19 @@ fn case_600ff_zone_air_balance_residual_bounded() {
         n, 8736,
         "600FF should run the full simulated year (the engine's own step count)"
     );
-    // Current fixture measurement (2026-12-18): max 1247 W, mean 225 W. The
-    // remaining residual is the documented port-discretization and surface-
-    // injection reporting terms, not the already-accounted matrix exchange or
-    // semi-implicit coupling. The bounds leave headroom for those terms while
-    // still catching a gross boundary flux leaking into zone terms.
+    // Full-column Woodbury coupling absorbs the committed corrections and the
+    // zone-column within-step absorption into the balance terms, so the
+    // discrete operator closure is machine precision on the free-float year.
     assert!(
-        max_abs < 1500.0,
-        "freefloat zone air balance residual max {max_abs:.2} W at step {max_step} \
-         (mean {mean_abs:.2} W) exceeds the documented production reporting \
-         envelope; suspect a mis-wired or mislabeled gain"
+        max_abs < 1e-10,
+        "freefloat zone air balance residual max {max_abs:.3e} W at step {max_step} \
+         (mean {mean_abs:.3e} W) exceeds the discrete operator closure; suspect \
+         a mis-wired or mislabeled gain"
     );
     assert!(
-        mean_abs < 600.0,
-        "freefloat zone air balance residual mean {mean_abs:.2} W exceeds the \
-         documented reconciliation envelope"
+        mean_abs < 1e-10,
+        "freefloat zone air balance residual mean {mean_abs:.3e} W exceeds the \
+         discrete operator closure"
     );
 }
 

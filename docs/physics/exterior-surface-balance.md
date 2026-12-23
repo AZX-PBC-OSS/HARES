@@ -91,7 +91,8 @@ implicitly so it cannot oscillate on a light outer node at long timesteps.
 
 The zone-air heat balance closes over inside-face and direct-injection
 terms only. Summing outside-face quantities into a zone budget was the
-I-02 defect (+141 MWh/yr phantom gain with physical indoor temperatures).
+earlier reporting defect (~141 MWh/yr phantom gain with physical indoor
+temperatures).
 
 ## Implementation map
 
@@ -112,9 +113,10 @@ I-02 defect (+141 MWh/yr phantom gain with physical indoor temperatures).
   RC node without an A-matrix rebuild.
 - Exterior direct-node path (rad_frac == 0, no half-layer): same file,
   exact T⁴ factorization `q_lw ≡ h_rad·(T_eff − T_surf)` routed through
-  the semi-implicit coupling (`build_coupling`), plus the explicit live
-  convection delta `(h_live·A − 1/R_f)·(T_air − T_node)` in `u`. The
-  semi-implicit diagonal carries only positive radiative damping.
+  the full-column Woodbury coupling (`build_coupling`), unconditionally stable,
+  plus the explicit live convection delta
+  `(h_live·A − G_base)·(T_air − T_node)` in `u`. The coupling carries only
+  positive radiative damping.
 - Interior ScriptF path: same file, `apply_interior_longwave_inputs` —
   same skin algebra against the zone air node.
 - Production wiring: `hares-core::dwelling::solver_builder` consumes

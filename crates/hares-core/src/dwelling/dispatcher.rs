@@ -234,13 +234,36 @@ impl ControlDispatcher {
         warnings: &mut WarningLog,
         rejected_control_signals: &mut RejectionGate,
     ) -> Result<u64, HaresError> {
-        self.drain_tiers_with_priority(
-            equipment,
-            warnings,
-            rejected_control_signals,
-            false,
-            |_, _, _, _, _| {},
-        )
+        // The final solver-derived replacement pass is authoritative: its
+        // signals arrive after controls have committed, so priority rejection
+        // does not apply. Record the ledger entry for any later pass but skip
+        // the conflict scans this pass would never reject on.
+        for (tier_idx, tier_que) in self.by_tier.iter_mut().enumerate() {
+            for request in tier_que.drain(..) {
+                self.seen_targets.push((request.target.clone(), tier_idx));
+                route_request(&request, equipment, warnings, rejected_control_signals)?;
+            }
+        }
+        Ok(0)
+    }
+
+    /// Apply a solver-derived ideal-capacity batch directly without routing
+    /// it through the tier queues: the batch is computed from the committed
+    /// controls after Step 2, so its Schedule-tier signals are authoritative
+    /// replacements. They bypass the cross-pass priority ledger: Schedule is
+    /// the lowest tier, so no later pass can be suppressed by them, and any
+    /// higher-tier signal in a later pass must still overwrite them.
+    pub(super) fn dispatch_ideal_reconciliation_batch(
+        &mut self,
+        requests: &mut Vec<DispatchRequest>,
+        equipment: &mut [Box<dyn Equipment>],
+        warnings: &mut WarningLog,
+        rejected_control_signals: &mut RejectionGate,
+    ) -> Result<u64, HaresError> {
+        for request in requests.drain(..) {
+            route_request(&request, equipment, warnings, rejected_control_signals)?;
+        }
+        Ok(0)
     }
 
     #[cfg(feature = "observe")]

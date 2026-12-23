@@ -4916,15 +4916,20 @@ impl CoolingCore {
             self.operating_mode = OperatingMode::Off;
             return;
         }
+        if !self.use_ideal {
+            return;
+        }
         // An arrived ideal request is authoritative: a zero or wrong-sign
         // request holds the coil off rather than falling through to the
         // committed thermostat duty. A cooling-sign request whose routing
         // inverts to zero (a non-positive DSE) holds off the same way.
-        let pre_dse_ideal_net_sensible_w = self.hvac.pre_dse_capacity_w(self.ideal_capacity_w);
-        if self.use_ideal
-            && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w >= -f64::EPSILON)
-                || (self.ideal_capacity_w < -f64::EPSILON
-                    && pre_dse_ideal_net_sensible_w >= -f64::EPSILON))
+        if self.ideal_capacity_signal_arrived && self.ideal_capacity_w >= -f64::EPSILON {
+            self.rest_staging();
+            self.operating_mode = OperatingMode::Off;
+            return;
+        }
+        if self.ideal_capacity_w < -f64::EPSILON
+            && self.hvac.pre_dse_capacity_w(self.ideal_capacity_w) >= -f64::EPSILON
         {
             self.rest_staging();
             self.operating_mode = OperatingMode::Off;

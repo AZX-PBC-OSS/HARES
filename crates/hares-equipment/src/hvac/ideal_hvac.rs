@@ -41,8 +41,8 @@ use crate::config::{constructor_equipment_id, constructor_zone_id};
 /// the persisted runtime control fraction replaced the conflated
 /// load-fraction field; the static `space_fraction` is config-derived and
 /// never serialized. Bumped to 3 when the persisted cooling request switched
-/// from gross coil capacity to a target-filtered net-sensible served-zone
-/// demand, and the checkpoint began carrying the source step's delivered
+/// from gross coil capacity to a net-sensible served-zone demand, and the
+/// checkpoint began carrying the source step's delivered
 /// capacity, fan heat, operating mode, and resolved ideal-capacity mode so
 /// restore reproduces both ideal and non-ideal steps. Bumped to 4 when the
 /// checkpoint gained the controller snapshot and its explicit-band provenance
@@ -124,8 +124,8 @@ pub struct IdealHvac {
     ideal_capacity_degraded: bool,
     current_target_c: f64,
     ideal_capacity_mode: IdealCapacityMode,
-    /// Signed coil capacity delivered by the last completed step after target
-    /// filtering, net-sensible inversion, minimum-capacity clamping, and bus
+    /// Signed coil capacity delivered by the last completed step after the
+    /// armed-target gate, net-sensible inversion, minimum-capacity clamping, and bus
     /// availability [W]. Persisted so restore republishes the source step's
     /// flow split without re-deriving it from the armed request.
     last_delivered_capacity_w: f64,
@@ -588,23 +588,13 @@ impl IdealHvac {
 
         let mut capacity_w = if self.use_ideal_cached {
             // Ideal capacity mode: the solve's signed capacity drives
-            // directly, and the cached target's bound is the authority on
-            // the delivery's direction. A heating-bound target delivers only
-            // a heating capacity (a negative solve means the uncontrolled
-            // step would land ABOVE the heating bound, where the band's
-            // freedom to float is the case's own subject), a cooling-bound
-            // target only a cooling one, and a degenerate band (the
-            // standard's "20,20" clamp: heating_c == cooling_c) has no
-            // outside direction, so the solve's signed load delivers both
-            // ways. The FSM's mode is an observability state here: a sticky
-            // Cooling mode inside its hysteresis still carries the mid-band
-            // heating-bound target, and its negative solve means the zone
-            // stays above the heating bound, never that the heating bound's
-            // capacity should be delivered as cooling. The solver feedback
-            // re-solves every step while the target is Some (it always is,
-            // in ideal mode), so the armed capacity is always this step's
-            // own solve. With no target (the control error or outage path
-            // that clears it) the capacity is already zero.
+            // directly while the cached target is armed. A non-degenerate
+            // band resolves whichever bound the uncontrolled step would
+            // cross; a degenerate band (the standard's "20,20" clamp)
+            // delivers the signed solve both ways. The FSM's mode is an
+            // observability state, not a direction clamp. Solver feedback
+            // re-solves every step while the target is armed, and a target
+            // cleared by an outage or control error suppresses delivery.
             let delivered = self.ideal_capacity_w * self.ctrl_load_fraction;
             self.capacity_allowed_by_ideal_target(delivered)
         } else {
@@ -746,12 +736,16 @@ impl IdealHvac {
             && self.ctrl_load_fraction > 0.0;
         let operating_mode = if declared_standby {
             OperatingMode::Standby
+        } else if capacity_w > 0.0 {
+            OperatingMode::Heating
+        } else if capacity_w < 0.0 {
+            OperatingMode::Cooling
         } else {
+            // The FSM mode can lag the delivered capacity after a runtime
+            // setpoint override or hysteresis hold; a nonzero signed capacity
+            // publishes the matching mode above. With no delivery the FSM
+            // still names the off/standby state.
             match self.thermostat_fsm.mode {
-                ThermostatMode::Heating if capacity_w > 0.0 => OperatingMode::Heating,
-                ThermostatMode::Cooling if capacity_w < 0.0 => OperatingMode::Cooling,
-                ThermostatMode::Deadband if capacity_w > 0.0 => OperatingMode::Heating,
-                ThermostatMode::Deadband if capacity_w < 0.0 => OperatingMode::Cooling,
                 ThermostatMode::Deadband => OperatingMode::Off,
                 _ if fan_power_w > 0.0 => OperatingMode::On,
                 _ => OperatingMode::Standby,
@@ -934,32 +928,20 @@ impl IdealHvac {
         };
     }
 
-    /// Restrict a signed ideal request to the direction allowed by the cached
-    /// comfort target. The same filter applies at delivery and when saving the
-    /// restore-instant request, so a target-suppressed solve checkpoints as the
-    /// zero delivery the step actually produced without additional state.
+    /// Gate a signed ideal request on the cached comfort target being armed.
+    /// An armed non-degenerate band preserves its resolved bound's sign.
     fn capacity_allowed_by_ideal_target(&self, delivered_w: f64) -> f64 {
         if !self.use_ideal_cached {
             return delivered_w;
         }
-        match self.cached_ideal_target {
-            Some((_, target_c)) => {
-                let setpoints = self.thermostat_fsm.effective_setpoints();
-                if setpoints.heating_c < setpoints.cooling_c {
-                    if target_c == setpoints.heating_c {
-                        delivered_w.max(0.0)
-                    } else {
-                        delivered_w.min(0.0)
-                    }
-                } else {
-                    delivered_w
-                }
-            }
-            None => match self.thermostat_fsm.mode {
-                ThermostatMode::Heating => delivered_w.max(0.0),
-                ThermostatMode::Cooling => delivered_w.min(0.0),
-                ThermostatMode::Deadband => delivered_w,
-            },
+        // The solver dispatches the signed capacity for whichever bound the
+        // band solve resolved, so with an armed target the request delivers as
+        // sent. With no target (forced off, outage, unavailable period, or a
+        // control error) no capacity may be delivered from stale state.
+        if self.cached_ideal_target.is_some() {
+            delivered_w
+        } else {
+            0.0
         }
     }
 
@@ -1415,6 +1397,8 @@ impl Equipment for IdealHvac {
         if self.control_error.is_some() {
             self.thermostat_fsm.clear_control_preparation();
             self.cached_ideal_target = None;
+            self.ideal_capacity_w = 0.0;
+            self.ideal_capacity_degraded = false;
             return OperatingMode::Off;
         }
 
@@ -1478,6 +1462,8 @@ impl Equipment for IdealHvac {
                 self.thermostat_fsm.clear_control_preparation();
                 self.control_error = Some(err);
                 self.cached_ideal_target = None;
+                self.ideal_capacity_w = 0.0;
+                self.ideal_capacity_degraded = false;
                 return OperatingMode::Off;
             }
         };
@@ -1570,7 +1556,11 @@ impl Equipment for IdealHvac {
                 runtime_setpoints: self.thermostat_fsm.runtime_setpoints,
                 ideal_capacity_mode: self.ideal_capacity_mode,
                 used_ideal_capacity: self.use_ideal_cached,
-                ideal_capacity_w: self.capacity_allowed_by_ideal_target(self.ideal_capacity_w),
+                // Control passes clear this request when they disarm the target.
+                // Persist it directly: restore intentionally leaves the transient
+                // target disarmed until the next control pass, and an immediate
+                // re-save must not erase the restored request.
+                ideal_capacity_w: self.ideal_capacity_w,
                 delivered_capacity_w: self.last_delivered_capacity_w,
                 fan_heat_w: self.last_fan_heat_w,
                 operating_mode: self.last_operating_mode,
@@ -1737,6 +1727,19 @@ impl Equipment for IdealHvac {
 
     fn ideal_target(&self) -> Option<(ZoneId, f64)> {
         self.cached_ideal_target
+    }
+
+    fn ideal_band_targets(&self) -> Option<(ZoneId, f64, f64)> {
+        if !self.use_ideal_cached {
+            return None;
+        }
+        let (zone, _) = self.cached_ideal_target?;
+        let setpoints = self.thermostat_fsm.effective_setpoints();
+        (setpoints.heating_c < setpoints.cooling_c).then_some((
+            zone,
+            setpoints.heating_c,
+            setpoints.cooling_c,
+        ))
     }
 
     fn preview_hvac_call(&self, env: &EnvironmentState) -> bool {
@@ -2350,6 +2353,9 @@ mod tests {
         let mut restored = IdealHvac::new(cfg.clone());
         restored.init(&cfg, &environment).unwrap();
         restored.load_state(&state).unwrap();
+        // The pipeline resolves control before every step, arming the comfort
+        // target after a restore just as it does after init.
+        restored.update_control(&environment);
         restored
             .apply_control_unchecked(&ControlSignal::IdealCapacity {
                 capacity_w: 5_000.0,
@@ -2848,22 +2854,19 @@ mod tests {
         }
     }
 
-    /// A checkpoint saved after a heating-bound target suppressed a negative
-    /// solve restores the same zero delivery instead of reviving it as cooling.
+    /// A checkpoint saved after a band-resolved cooling delivery restores the
+    /// same published output, and the restored unit delivers again once the
+    /// pipeline re-arms the band target.
     #[test]
-    fn restored_checkpoint_preserves_target_direction_holdoff() {
-        let cfg = ideal_config("IH-restore-direction", 20.0, 26.0);
-        let env_hot = env(27.5, 300, 0);
+    fn restored_checkpoint_preserves_band_resolved_cooling_delivery() {
+        let cfg = ideal_config("IH-restore-band", 20.0, 26.0);
+        let env_band = env(25.9, 300, 0);
         let mut eq = IdealHvac::new(cfg.clone());
-        eq.init(&cfg, &env_hot).unwrap();
-        eq.update_control(&env_hot);
-        assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Cooling);
-
-        let env_strip = env(25.9, 300, 60);
-        eq.update_control(&env_strip);
-        assert_eq!(eq.ideal_target(), Some((ZoneId(1), 20.0)));
+        eq.init(&cfg, &env_band).unwrap();
+        eq.update_control(&env_band);
+        assert_eq!(eq.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
         eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
-            capacity_w: -5_000.0,
+            capacity_w: -500.0,
             degraded: false,
         })
         .unwrap();
@@ -2872,34 +2875,51 @@ mod tests {
             humidity: vec![HumidityAccumulator::new(ZoneId(1))],
             ..PortSlots::default()
         };
-        eq.step(&env_strip, Duration::from_secs(300), &mut ports)
+        eq.step(&env_band, Duration::from_secs(300), &mut ports)
             .unwrap();
-        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
+        assert!((ports.thermal[0].sensible_gain_w + 500.0).abs() < 1e-9);
         let expected_flows = eq.core_output().flows.clone();
         let expected_mode = eq.core_output().state.operating_mode;
-        assert_eq!(expected_flows.thermal_output_w, Some(0.0));
+        assert!(expected_flows.sensible_cooling_w.is_some());
         let state = eq.save_state().unwrap();
 
         let mut restored = IdealHvac::new(cfg.clone());
-        restored.init(&cfg, &env_strip).unwrap();
+        restored.init(&cfg, &env_band).unwrap();
         restored.load_state(&state).unwrap();
         let restored_flows = restored.core_output().flows.clone();
         assert_opt_f64_bits_eq(
             restored_flows.thermal_output_w,
             expected_flows.thermal_output_w,
-            "restore must preserve the target-suppressed zero thermal output",
+            "restore must preserve the band-resolved cooling thermal output",
         );
         assert_opt_f64_bits_eq(
             restored_flows.sensible_cooling_w,
             expected_flows.sensible_cooling_w,
-            "restore must not invent sensible cooling from a suppressed request",
-        );
-        assert_opt_f64_bits_eq(
-            restored_flows.latent_cooling_w,
-            expected_flows.latent_cooling_w,
-            "restore must not invent latent cooling from a suppressed request",
+            "restore must preserve the band-resolved sensible cooling flow",
         );
         assert_eq!(restored.core_output().state.operating_mode, expected_mode);
+        assert_eq!(
+            restored.save_state().unwrap(),
+            state,
+            "an immediate checkpoint re-save must preserve the restored request"
+        );
+
+        restored.update_control(&env_band);
+        restored
+            .apply_control_unchecked(&ControlSignal::IdealCapacity {
+                capacity_w: -500.0,
+                degraded: false,
+            })
+            .unwrap();
+        let mut restored_ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        restored
+            .step(&env_band, Duration::from_secs(300), &mut restored_ports)
+            .unwrap();
+        assert!((restored_ports.thermal[0].sensible_gain_w + 500.0).abs() < 1e-9);
     }
 
     #[test]
@@ -3903,153 +3923,152 @@ mod tests {
         );
     }
 
-    // The Deadband's delivery is the freshest solve, sign-filtered by the
-    // cached target's bound: the dispatch REPLACES the armed capacity
-    // (the solver feedback re-solves every step while the target is Some;
-    // it always is, in ideal mode, so no stale capacity survives a step),
-    // and the mid-band's heating-bound target drops a negative solve (the
-    // zone floats). The old shape this test replaced stepped on an armed
-    // capacity with no re-solve: an ordering the real step never runs
-    // (the control update sits between the solve's dispatch and the step).
+    /// The dual-bound comfort band advertises both bounds from anywhere in a
+    /// non-degenerate band, and `None` for non-ideal or degenerate bands.
     #[test]
-    fn deadband_delivers_freshest_solve_sign_filtered() {
-        let mut cfg = config("IH");
+    fn ideal_band_targets_reports_both_bounds_from_inside_the_band() {
+        let mid = init_ideal("IH-band-mid", 20.0, 26.0, 23.0);
+        assert_eq!(mid.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
+        assert_eq!(mid.ideal_target(), Some((ZoneId(1), 20.0)));
+
+        let cold = init_ideal("IH-band-cold", 20.0, 26.0, 15.0);
+        assert_eq!(cold.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
+
+        let hot = init_ideal("IH-band-hot", 20.0, 26.0, 28.0);
+        assert_eq!(hot.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
+
+        let degenerate = init_ideal("IH-band-degenerate", 20.0, 20.0, 20.0);
+        assert_eq!(degenerate.ideal_band_targets(), None);
+
+        let mut cfg = config("IH-band-non-ideal");
         cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
         cfg.test_extras_mut()
             .insert("heating_setpoint_c".into(), 20.0.into());
         cfg.test_extras_mut()
             .insert("cooling_setpoint_c".into(), 26.0.into());
-        cfg.test_extras_mut()
-            .insert("ideal_capacity_mode".into(), "on".into());
-
+        let env = env(23.0, 60, 0);
         let mut eq = IdealHvac::new(cfg.clone());
-        // Zone cold → enters Heating.
-        let env_cold = env(18.0, 60, 0);
+        eq.init(&cfg, &env).unwrap();
+        eq.update_control(&env);
+        assert_eq!(eq.ideal_band_targets(), None);
+    }
+
+    /// With an armed band target, step delivers the signed capacity the solver
+    /// dispatched for the resolved bound even while the FSM is in Deadband.
+    #[test]
+    fn ideal_step_delivers_signed_capacity_for_the_resolved_band_bound() {
+        let mut eq = init_ideal("IH-band-signed", 20.0, 26.0, 23.0);
+        assert_eq!(eq.thermostat_fsm.mode, super::ThermostatMode::Deadband);
+        assert_eq!(eq.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
+        let environment = env(23.0, 300, 0);
+
+        for (request_w, label) in [(600.0, "heating"), (-500.0, "cooling")] {
+            eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(300), &mut ports)
+                .unwrap();
+            assert!(
+                (ports.thermal[0].sensible_gain_w - request_w).abs() < 1e-9,
+                "{label}: the signed band capacity must deliver as sent, got {} W",
+                ports.thermal[0].sensible_gain_w
+            );
+        }
+    }
+
+    /// A signed delivery publishes the operating mode matching its sign even
+    /// when the FSM's hysteresis still holds the opposite mode.
+    #[test]
+    fn ideal_step_reports_the_mode_matching_the_signed_capacity() {
+        let cfg = ideal_config("IH-band-mode", 20.0, 26.0);
+        let env_cold = env(18.0, 300, 0);
+        let mut eq = IdealHvac::new(cfg.clone());
         eq.init(&cfg, &env_cold).unwrap();
         eq.update_control(&env_cold);
-        assert_eq!(eq.thermostat_fsm.mode, super::ThermostatMode::Heating);
-
-        // Solver dispatches capacity while in Heating.
-        let signal = hares_types::ControlSignal::IdealCapacity {
-            capacity_w: 5000.0,
-            degraded: false,
-        };
-        eq.apply_control_unchecked(&signal).unwrap();
-        assert!((eq.ideal_capacity_w - 5000.0).abs() < 1e-9);
-
-        // Zone warms past turn-off threshold (20.0 + 1.0*0.2 = 20.2) → Deadband.
-        let env_warm = env(21.0, 60, 0);
-        eq.update_control(&env_warm);
+        assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Heating);
+        let env_strip = env(20.1, 300, 60);
+        eq.update_control(&env_strip);
         assert_eq!(
             eq.thermostat_fsm.mode,
-            super::ThermostatMode::Deadband,
-            "zone at 21°C should be in Deadband"
+            ThermostatMode::Heating,
+            "20.1 C stays inside the heating hysteresis strip"
         );
-
-        // The next solve's product replaces the armed capacity: the zone
-        // at 21 sits in the band's middle, the solve lands negative (the
-        // uncontrolled step stays above the heating bound), and the
-        // delivery drops it.
-        let fresh = hares_types::ControlSignal::IdealCapacity {
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
             capacity_w: -500.0,
             degraded: false,
-        };
-        eq.apply_control_unchecked(&fresh).unwrap();
-        assert!((eq.ideal_capacity_w + 500.0).abs() < 1e-9);
-
+        })
+        .unwrap();
         let mut ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             humidity: vec![HumidityAccumulator::new(ZoneId(1))],
             ..PortSlots::default()
         };
-        eq.step(&env_warm, std::time::Duration::from_secs(60), &mut ports)
+        eq.step(&env_strip, Duration::from_secs(300), &mut ports)
             .unwrap();
-
+        assert_eq!(ports.thermal[0].sensible_gain_w, -500.0);
         assert_eq!(
-            ports.thermal[0].sensible_gain_w, 0.0,
-            "Deadband must output 0W, got {}",
-            ports.thermal[0].sensible_gain_w
+            eq.core_output().state.operating_mode,
+            Some(OperatingMode::Cooling)
         );
     }
 
-    // Bug 3a: Cooling mode must clamp positive ideal_capacity_w to 0W.
+    /// Without an armed target the ideal unit delivers nothing, even when a
+    /// capacity signal arrives after the unavailable-period control pass.
+    /// A failed control pass clears the armed request before it can be
+    /// delivered or carried into a checkpoint.
     #[test]
-    fn cooling_mode_clamps_positive_ideal_capacity_to_zero() {
-        let mut cfg = config("IH");
-        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
-        cfg.test_extras_mut()
-            .insert("heating_setpoint_c".into(), 20.0.into());
-        cfg.test_extras_mut()
-            .insert("cooling_setpoint_c".into(), 24.0.into());
-        cfg.test_extras_mut()
-            .insert("ideal_capacity_mode".into(), "on".into());
-
+    fn control_error_clears_the_armed_capacity_before_checkpoint() {
+        let cfg = ideal_config("IH-control-error", 20.0, 26.0);
+        let mut environment = env(23.0, 300, 0);
         let mut eq = IdealHvac::new(cfg.clone());
-        let env_hot = env(28.0, 60, 0);
-        eq.init(&cfg, &env_hot).unwrap();
-        eq.update_control(&env_hot);
-        assert_eq!(eq.thermostat_fsm.mode, super::ThermostatMode::Cooling);
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w: 600.0,
+            degraded: true,
+        })
+        .unwrap();
+        environment.zones.clear();
 
-        // Solver mistakenly returns positive capacity (e.g. outdoor dropped).
-        let signal = hares_types::ControlSignal::IdealCapacity {
-            capacity_w: 3000.0,
-            degraded: false,
-        };
-        eq.apply_control_unchecked(&signal).unwrap();
-
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
-        eq.step(&env_hot, std::time::Duration::from_secs(60), &mut ports)
-            .unwrap();
-
-        assert_eq!(
-            ports.thermal[0].sensible_gain_w, 0.0,
-            "Cooling mode must not output positive capacity, got {}",
-            ports.thermal[0].sensible_gain_w
-        );
+        assert_eq!(eq.update_control(&environment), OperatingMode::Off);
+        assert_eq!(eq.ideal_capacity_w, 0.0);
+        assert!(!eq.ideal_capacity_degraded);
+        let state = eq.save_state().unwrap();
+        let mut restored = IdealHvac::new(cfg.clone());
+        restored.init(&cfg, &env(23.0, 300, 0)).unwrap();
+        restored.load_state(&state).unwrap();
+        assert_eq!(restored.ideal_capacity_w, 0.0);
     }
 
-    // Bug 3b: Heating mode must clamp negative ideal_capacity_w to 0W.
     #[test]
-    fn heating_mode_clamps_negative_ideal_capacity_to_zero() {
-        let mut cfg = config("IH");
-        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
-        cfg.test_extras_mut()
-            .insert("heating_setpoint_c".into(), 20.0.into());
-        cfg.test_extras_mut()
-            .insert("cooling_setpoint_c".into(), 26.0.into());
-        cfg.test_extras_mut()
-            .insert("ideal_capacity_mode".into(), "on".into());
-
+    fn ideal_step_delivers_zero_without_an_armed_target() {
+        let cfg = ideal_config("IH-band-off", 20.0, 26.0);
+        let mut environment = env(23.0, 300, 0);
+        environment.unavailable_periods.no_space_heating = true;
         let mut eq = IdealHvac::new(cfg.clone());
-        let env_cold = env(18.0, 60, 0);
-        eq.init(&cfg, &env_cold).unwrap();
-        eq.update_control(&env_cold);
-        assert_eq!(eq.thermostat_fsm.mode, super::ThermostatMode::Heating);
-
-        // Solver returns negative capacity (zone overshot, cooling needed).
-        let signal = hares_types::ControlSignal::IdealCapacity {
-            capacity_w: -2000.0,
+        eq.init(&cfg, &environment).unwrap();
+        eq.update_control(&environment);
+        assert_eq!(eq.ideal_band_targets(), None);
+        eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
+            capacity_w: 600.0,
             degraded: false,
-        };
-        eq.apply_control_unchecked(&signal).unwrap();
-
+        })
+        .unwrap();
         let mut ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             humidity: vec![HumidityAccumulator::new(ZoneId(1))],
             ..PortSlots::default()
         };
-        eq.step(&env_cold, std::time::Duration::from_secs(60), &mut ports)
+        eq.step(&environment, Duration::from_secs(300), &mut ports)
             .unwrap();
-
-        assert_eq!(
-            ports.thermal[0].sensible_gain_w, 0.0,
-            "Heating mode must not output negative capacity, got {}",
-            ports.thermal[0].sensible_gain_w
-        );
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
     }
 
     #[test]
@@ -5509,12 +5528,11 @@ mod tests {
 
     #[test]
     fn ideal_target_targets_the_heating_bound_from_the_band_middle() {
-        // Zone at 23°C, between heating 20°C and cooling 26°C: the target
-        // is the heating bound, the carrier of the hold prediction. The
-        // solve's capacity to land at the heating bound is positive
-        // exactly when the uncontrolled step would cross the bound, and
-        // the delivery's sign filter drops a negative solve so the band's
-        // freedom to float is untouched (E+'s ideal-load semantics).
+        // Zone at 23°C, between heating 20°C and cooling 26°C: the shared
+        // target is the heating bound, the carrier of the hold prediction.
+        // The band solve tries this bound first, then checks the cooling
+        // bound when the heating solve is not positive, preserving free
+        // float only when the step crosses neither bound.
         let eq = init_ideal("IH-comfort-zone", 20.0, 26.0, 23.0);
         let target = eq.ideal_target();
         assert!(
@@ -5527,6 +5545,18 @@ mod tests {
             (temp - 20.0).abs() < 1e-9,
             "target must be heating bound 20.0, got {temp}"
         );
+    }
+
+    #[test]
+    fn ideal_target_keeps_the_cooling_bound_at_the_cooling_setpoint() {
+        // At the cooling setpoint the shared target names the cooling bound,
+        // while the band target keeps both bounds available anywhere inside
+        // the band so the solver can resolve whichever side the step crosses.
+        let at_bound = init_ideal("IH-cooling-landing", 20.0, 26.0, 26.0);
+        assert_eq!(at_bound.ideal_target(), Some((ZoneId(1), 26.0)));
+        let in_band = init_ideal("IH-cooling-below-band", 20.0, 26.0, 26.0 - 1e-6);
+        assert_eq!(in_band.ideal_target(), Some((ZoneId(1), 20.0)));
+        assert_eq!(in_band.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
     }
 
     #[test]
@@ -5592,110 +5622,43 @@ mod tests {
     }
 
     #[test]
-    fn stale_ideal_capacity_cleared_when_zone_reenters_band() {
-        // When zone warms from cold (needs heat) into the band's middle,
-        // the control update re-points the target at the heating bound
-        // (the hold prediction's carrier) and the solver feedback's
-        // re-solve retires the previous solve's capacity before the step
-        // delivers: the target is always Some in ideal mode, so no stale
-        // capacity survives a step. This pin keeps the observable: after
-        // the re-solve dispatches the fresh (negative; the zone floats)
-        // solve, the delivery is zero.
-        let cfg = ideal_config("IH-stale", 20.0, 26.0);
-
-        let env_cold = env(15.0, 300, 0);
+    fn in_band_zero_capacity_delivers_no_thermal_output() {
+        // A zone that stays inside the band resolves to zero capacity from the
+        // dual-bound solve; the step must deliver no thermal output.
+        let cfg = ideal_config("IH-in-band-zero", 20.0, 26.0);
+        let env_mid = env(23.0, 300, 0);
         let mut eq = IdealHvac::new(cfg.clone());
-        eq.init(&cfg, &env_cold).unwrap();
-        eq.update_control(&env_cold);
-        assert!(
-            eq.ideal_target().is_some(),
-            "cold zone must have ideal target"
-        );
-
-        // The zone warms to the band's middle; the re-solve's fresh value
-        // is negative (the uncontrolled landing stays above the bound).
-        let env_warm = env(23.0, 300, 60);
-        eq.update_control(&env_warm);
-        let target = eq.ideal_target();
-        assert!(
-            target.is_some() && (target.unwrap().1 - 20.0).abs() < 1e-9,
-            "band-middle zone targets the heating bound; got {target:?}"
-        );
-        eq.ideal_capacity_w = -500.0;
+        eq.init(&cfg, &env_mid).unwrap();
+        eq.update_control(&env_mid);
+        assert_eq!(eq.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
+        eq.ideal_capacity_w = 0.0;
 
         let mut ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             humidity: vec![HumidityAccumulator::new(ZoneId(1))],
             ..PortSlots::default()
         };
-        eq.step(&env_warm, std::time::Duration::from_secs(300), &mut ports)
+        eq.step(&env_mid, std::time::Duration::from_secs(300), &mut ports)
             .unwrap();
-        let gain = ports.thermal[0].sensible_gain_w;
-        assert_eq!(
-            gain, 0.0,
-            "the band's middle must not deliver a negative solve's \
-             capacity (the zone floats); got {gain}W"
-        );
+        assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
     }
 
-    /// The delivery's direction follows the target bound, not the FSM mode.
-    /// A Cooling FSM that has settled inside its own hysteresis carries the
-    /// mid-band heating-bound target; the solve's capacity to reach that
-    /// bound from a temperature far above it is negative, and delivering it
-    /// as cooling would drive the zone down the whole band to the heating
-    /// setpoint. E+'s ideal-load form delivers the load that maintains the
-    /// bound (heat when the uncontrolled step would cross the heating bound,
-    /// cool only at the cooling bound); the heating-bound solve below the
-    /// cooling bound is the band's freedom to float on the cooling side.
+    /// The band target stays available inside the cooling hysteresis strip,
+    /// so the solver can still resolve the cooling bound there instead of
+    /// being stuck on the mid-band heating target.
     #[test]
-    fn cooling_mode_drops_the_mid_band_heating_bound_solve() {
+    fn ideal_band_targets_stay_available_in_the_cooling_hysteresis_strip() {
         let cfg = ideal_config("IH-cooling-strip", 20.0, 26.0);
-        // Enter Cooling through the FSM's turn-on threshold
-        // (26 + 1.0 * (1 - 0.2) = 26.8 C).
         let env_hot = env(27.5, 300, 0);
         let mut eq = IdealHvac::new(cfg.clone());
         eq.init(&cfg, &env_hot).unwrap();
         eq.update_control(&env_hot);
-        assert_eq!(
-            eq.thermostat_fsm.mode,
-            ThermostatMode::Cooling,
-            "a zone above the cooling turn-on enters Cooling"
-        );
+        assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Cooling);
 
-        // Just below the cooling bound but inside the Cooling hysteresis:
-        // the turn-off is 26 - 1.0 * 0.2 = 25.8 C, so 25.9 C stays Cooling,
-        // and the mid-band target is the heating bound (25.9 < 26).
         let env_strip = env(25.9, 300, 60);
         eq.update_control(&env_strip);
-        assert_eq!(
-            eq.thermostat_fsm.mode,
-            ThermostatMode::Cooling,
-            "25.9 C is above the 25.8 C turn-off"
-        );
-        let target = eq.ideal_target();
-        assert!(
-            target.is_some() && (target.unwrap().1 - 20.0).abs() < 1e-9,
-            "the hysteresis strip carries the heating bound; got {target:?}"
-        );
-
-        // The solve for the heating bound from 25.9 C is negative: the
-        // uncontrolled step ends far above the bound. This is what
-        // collect_and_solve arms from this target.
-        eq.ideal_capacity_w = -5_000.0;
-
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
-        eq.step(&env_strip, std::time::Duration::from_secs(300), &mut ports)
-            .unwrap();
-        let gain = ports.thermal[0].sensible_gain_w;
-        assert_eq!(
-            gain, 0.0,
-            "a heating-bound target must not deliver its negative solve as \
-             cooling (the band's freedom to float); got {gain}W"
-        );
+        assert_eq!(eq.thermostat_fsm.mode, ThermostatMode::Cooling);
+        assert_eq!(eq.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
     }
 
     #[test]

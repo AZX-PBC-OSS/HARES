@@ -3545,7 +3545,7 @@ the references' differing scopes.
 
 - **Quantity:** what `ControlSignal::IdealCapacity` means for cooling and how equipment converts it to coil capacity when coil SHR is below one or fan heat is nonzero.
 - **Reference behavior:** OCHRE solves ideal capacity across the duct split and inverts the served-zone demand with `shr - eir * fan_power_ratio` for cooling (`vendors/OCHRE/ochre/Equipment/HVAC.py:411-429`), reporting `delivered_heat = capacity * shr + fan_power` (`HVAC.py:543`). HARES's previous cooling ideal path treated the request as total coil capacity, so it over-sized latent and under-delivered net sensible whenever SHR was below one or fan heat was nonzero.
-- **HARES behavior (since this change):** `ControlSignal::IdealCapacity` remains signed post-DSE served-zone net sensible watts. `crates/hares-equipment/src/hvac/ideal_cooling.rs` solves the exact piecewise inverse of `D(T, s, E, H) = s * max(T - E, 0) + min(T, E) - H` across single-speed and below-low cycling, variable-speed ideal (the exact bracket root of `N(f) = request` with `T = b(f)` clamped to the capacity ceiling, covering free-cooling, capped, and DX-plus-economizer pieces and selecting the lowest-stage root on a non-monotonic bracket), and discrete multi-stage ideal modes (including economizer free-cooling and DX crossings and the distinct single-speed and multi-stage cap-versus-startup order) for all six DX cooling classes (`AirConditioner`, `RoomAC`, `ASHP Cooler`, `MSHP Cooler`, `GSHP Cooler`, `WSHP Cooler`), using stack-bounded stage `CoilResult`s, the cubic blower affinity law, a non-mutating startup preview, and the post-economizer compressor runtime fraction. `IdealHvac` applies the same `shr - rated_eir * fan_power_ratio` inversion in `step_inner` for ideal-capacity cooling, giving 0-ULP parity at the default `shr = 1.0, fan_power_ratio = 0.0`; its `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w`). `save_state` applies the step's target-direction filter, so target-suppressed requests restore as zero, and checkpoints persist the source step's delivered capacity, fan heat, operating mode, and runtime ideal-capacity mode so restore reproduces the sensible and latent split and fan-heat accounting for ideal and curve-corrected non-ideal steps alike. `IdealHvac` checkpoints advance from version `2` to `3` to refuse earlier gross-capacity payloads rather than reinterpret them.
+- **HARES behavior (since this change):** `ControlSignal::IdealCapacity` remains signed post-DSE served-zone net sensible watts. `crates/hares-equipment/src/hvac/ideal_cooling.rs` solves the exact piecewise inverse of `D(T, s, E, H) = s * max(T - E, 0) + min(T, E) - H` across single-speed and below-low cycling, variable-speed ideal (the exact bracket root of `N(f) = request` with `T = b(f)` clamped to the capacity ceiling, covering free-cooling, capped, and DX-plus-economizer pieces and selecting the lowest-stage root on a non-monotonic bracket), and discrete multi-stage ideal modes (including economizer free-cooling and DX crossings and the distinct single-speed and multi-stage cap-versus-startup order) for all six DX cooling classes (`AirConditioner`, `RoomAC`, `ASHP Cooler`, `MSHP Cooler`, `GSHP Cooler`, `WSHP Cooler`), using stack-bounded stage `CoilResult`s, the cubic blower affinity law, a non-mutating startup preview, and the post-economizer compressor runtime fraction. `IdealHvac` applies the same `shr - rated_eir * fan_power_ratio` inversion in `step_inner` for ideal-capacity cooling, giving 0-ULP parity at the default `shr = 1.0, fan_power_ratio = 0.0`; its `THERMAL_OUTPUT_W` is fan-inclusive (`coil_w + fan_heat_w`). `save_state` persists the current signed band-resolved request directly, including across an immediate restore and re-save, and checkpoints persist the source step's delivered capacity, fan heat, operating mode, and runtime ideal-capacity mode so restore reproduces the sensible and latent split and fan-heat accounting for ideal and curve-corrected non-ideal steps alike. `IdealHvac` checkpoints advance from version `2` to `3` to refuse earlier gross-capacity payloads rather than reinterpret them.
 - **Justification:** class (b). HARES's cooling ideal-capacity path was defective relative to the net-sensible dispatch contract and the OCHRE and EnergyPlus delivery identity; the exact inversion restores served-zone closure without changing the signed `IdealCapacity` contract or any non-ideal cycling path.
 - **Measured impact:** the eight cooling-active golden manifests re-capture and the four zero-cooling manifests stay bitwise identical in the default `frame_golden compare-all` run; `-F dst` selects only `full_year_900s_dst`. The exact movements are in `docs/python.md` under "Numeric changes". `AC_CHECKPOINT_VERSION` stays `7`, `IDEAL_HVAC_CHECKPOINT_VERSION` advances from `2` to `3`, all 13 Rust OCHRE parity fixtures and the Python 48 h trace are unchanged, and `whole_step_allocation` stays at zero hot-step allocations.
 - **Pinning tests:** `crates/hares-equipment/src/hvac/ideal_cooling.rs` algebraic proofs, `crates/hares-equipment/src/hvac/air_conditioner.rs` and `ideal_hvac.rs` ideal-capacity and checkpoint-restore tests, `crates/hares-equipment/tests/hvac_tests.rs` six-class wrapper test, `crates/hares-core/tests/hvac_load_fraction_assembly.rs` committed ResStock Room AC run, `crates/hares-core/tests/whole_step_allocation.rs`, `cargo nextest run -p hares-core --test parity --locked`, and `frame_golden compare-all`.
@@ -3728,3 +3728,101 @@ the references' differing scopes.
 - **Justification:** class (b). Applying outdoor makeup on a pressurized duct zone is non-conservative and double-counts outdoor air in the zone heat balance; the direction-aware form follows the physical flow sign and preserves the First Law at both signs.
 - **Measured impact:** the direction-aware behavior is pinned by the symmetric pressurized and depressurized duct-model cases (`direction_aware_makeup_is_zero_when_pressurized_and_exact_when_depressurized`); its energy effect is folded into the dynamic-duct movement and the re-captured golden manifests listed in `docs/python.md` under "Numeric changes". No schema or checkpoint format changes.
 - **Pinning tests:** `crates/hares-physics/src/duct_model.rs` (the First-Law closure, pressurized zero-makeup, depressurized exact-makeup, PLR/RTF composition, general mechanical imbalance, inverse round-trip, and negative-delivery cold-snap tests), `crates/hares-core/tests/duct_step_context_plumbing.rs`, and the assembled dynamic-duct integration tests in `crates/hares-core/tests/duct_leakage_percent.rs` and `crates/hares-core/tests/ducted_ideal_capacity.rs`.
+
+---
+
+## D-067: Zone airflow and exterior longwave conductances couple exactly through the step operator
+
+- **Quantity:** how the state-dependent airflow conductances (infiltration,
+  natural ventilation, the scheduled-ventilation residual) and the
+  linearized exterior longwave conductance of `rad_frac == 0` surfaces enter
+  the discrete thermal step.
+- **Reference behavior:** OCHRE evaluates infiltration and ventilation heat
+  gain from the zone's pre-step temperature and injects it as an explicit
+  gain (`Envelope.py update_infiltration`, called with `zone.temperature` at
+  `Envelope.py:1231-1235` and summed into the zone's inputs at `:1236`),
+  with an opt-in `linearize_infiltration` mode that folds a linearized
+  EXT-to-zone resistor into the RC network before discretization
+  (`Envelope.py add_infiltration_resistances`); exterior longwave uses the
+  previous step's surface temperature (option 1, `Envelope.py:287`).
+- **HARES behavior (since this change):** the same conductances ride
+  `ColumnCoupling` records applied through the full-column Woodbury
+  exponential-backward-Euler operator (exact DC fixed point, first-order
+  dynamic order, pivoted-LU factorization without a Cholesky assumption, exact
+  zone-air balance closure), see `docs/PHYSICS_DECISIONS.md`, "Zone airflow
+  and exterior longwave conductances couple through the full-column Woodbury
+  exponential-backward-Euler operator". Eliminated-skin damping above the
+  0.15 dimensionless feedback-gain threshold is routed through the same
+  column operator with the current node temperature as its driving
+  temperature, so it remains zero at its fixed point; the experimental
+  `PerStepTarp` diagonal correction keeps the legacy combined diagonal solve.
+- **Justification:** class (b) at the root: HARES's previous per-step blend
+  rode the zone air row's post-step diagonal, left every surface row
+  integrating against a partially coupled air node within the step, and
+  produced the coarse-timestep load contraction documented in
+  `docs/PHYSICS_DECISIONS.md`, "The scheduled ventilation flow's
+  conductance joins the discretized RC model"; class (a) against OCHRE, whose explicit pre-step
+  gain carries the same within-step splitting error the deeper coupling
+  removes.
+- **Measured impact:** on the committed `bldg0112631-up00.xml` fixture the
+  combined tree's 3600 s versus 300 s drift measures `+0.1324` percent winter
+  heating and `+0.8718` percent summer cooling, within the 2 percent bound
+  (`tests/bestest/timestep_sweep.rs`). All twelve golden manifests are clean
+  (`git_dirty: false`) under default and `-F dst` `compare-all`; the eleven
+  moved frame and fleet manifests are re-captured cleanly from the committed
+  tree while `resstock_2025_fleet` stays bitwise identical (movements in
+  `docs/python.md` under "Numeric changes"). `solve_ideal_capacity_for_target` nets the current
+  step's non-port environmental zone-column injection (window solar,
+  exterior-skin share, and interior ScriptF longwave) alongside the prepare
+  build's full non-HVAC port input vector (convective, radiant, and shortwave
+  port contributions across every input column, less the HVAC categories) and
+  the previous integrate's full-column late-arrival delta; floor-buoyancy
+  capacity folds read the prepared-plus-late background. The dwelling
+  pipeline refreshes the prepared non-HVAC port background to the current
+  ports before thermal equipment runs; the legacy pipeline retains the
+  previous thermal-stage late-arrival estimate while the coordinated
+  pipeline clears the stale late delta (direct solver callers retain the
+  delta path), and the ideal controller resolves both comfort bounds through
+  the dual-bound band solve. Legacy Step 1e solves only when the predictive
+  interlock already closed the windows; open-window steps defer the capacity
+  solve to the refresh, which owns the open-window delivery latch that closes
+  the windows and re-solves once when ideal delivery is available, and
+  same-step repeated solves reuse target-independent scalar-tail gain and
+  single-surface floor-buoyancy response/fold coefficients by exact cache. The heater staging refresh advances compressor
+  availability hysteresis before staging a late ideal request.
+  The ten active BESTEST cases are re-measured on the combined tree after
+  the gross 21.6 m2 south wall and rural terrain fixture corrections: Case
+  600 heating `5410.42` and cooling `6064.25` kWh, Case 640 heating energy
+  `3460.41` kWh, Case 650 cooling `5134.54` kWh, Case 900 heating `2349.66`
+  and cooling `2332.23` kWh, Case 920 heating `4236.72` and cooling
+  `2843.15` kWh, Case 950 cooling `756.98` kWh, Case 195 heating `4359.94`
+  and cooling `706.59` kWh, Case 395 heating `4935.94` and cooling `15.76`
+  kWh, Case 600FF peak `67.15` C and minimum `-13.56` C, and Case 900FF peak
+  `43.10` C and minimum `-0.12` C. Cases 195 and 395 remain structural
+  zero-column-coupling controls, and no ASHRAE 140 band was widened. The prepare non-HVAC port input vector, the full-column
+  late-arrival delta (including late radiant and shortwave surface
+  injections), the per-zone non-port environmental zone-column injection, and
+  the explicit three-phase input state (unprepared, prepared, or integrated)
+  travel in `ThermalSnapshot` schema `9`, advancing `CHECKPOINT_VERSION` from
+  `36` to `40` and `THERMAL_SNAPSHOT_SCHEMA_VERSION` from `5` to `9`; only
+  an integrate immediately after prepare differences against that baseline, a
+  standalone integrate does not reuse an older prepared baseline, and a
+  restored prepared or integrated snapshot solves bit-identically without a
+  fresh prepare. Checkpoints written by v36 and older builds are rejected at
+  load with a version-mismatch error and no migration path. The 13 Rust OCHRE
+  parity fixtures and the rebuilt-release Python OCHRE suite pass without
+  tolerance changes.
+- **Pinning tests:** `crates/hares-envelope/tests/state_space_tests.rs`
+  (exact DC fixed point, 30-day benchmark, stiff vented attic, coalescing
+  guard) and the inline `crates/hares-envelope/src/state_space.rs` test
+  module (singular fail-closed, committed-buffer isolation, scalar tail
+  validation), `crates/hares-envelope/tests/solver_energy_conservation.rs`,
+  `crates/hares-envelope/tests/ideal_capacity_netting.rs` (ideal-capacity
+  target landing under solar, interior longwave, current-prepare, and
+  late-arrival port injections including radiant and shortwave surface
+  shares, and sunlit-zone snapshot restore),
+  `crates/hares-envelope/tests/design_day_autosizing.rs`,
+  `crates/hares-equipment/src/hvac/ideal_hvac.rs` (dual-bound comfort-band
+  landing), `crates/hares-core/tests/dr_recovery_metering.rs`,
+  `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
+  `frame_golden compare-all` (default and `-F dst`).

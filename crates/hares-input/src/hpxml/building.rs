@@ -9,6 +9,7 @@ use quick_xml::XmlVersion;
 use quick_xml::events::BytesStart;
 use quick_xml::events::Event;
 use quick_xml::events::attributes::AttrError;
+use serde::Deserialize;
 
 use hares_types::{DstWindow, Warning, normalize_ascii, parse_trimmed_f64};
 
@@ -33,7 +34,8 @@ use crate::envelope_lut::resolve_boundary_name;
 /// `urban`. OpenStudio-HPXML defaults a missing element to `suburban`
 /// ("HPXML Site", Workflow Inputs); HARES resolves the missing case the
 /// same way in `site_type_to_terrain`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum SiteType {
     Rural,
     Suburban,

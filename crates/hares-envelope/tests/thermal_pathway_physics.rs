@@ -9,8 +9,9 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-    OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, InteriorLwrZoneConfig,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo, OutputMapping,
+    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -28,61 +29,7 @@ const DT_S: f64 = 300.0;
 // ---------------------------------------------------------------------------
 
 fn make_env(zone_temp: f64, outdoor_temp: f64, ground_temp: f64) -> EnvironmentState {
-    EnvironmentState {
-        ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
-        zones: vec![ZoneState {
-            id: ZONE,
-            temperature_c: zone_temp,
-            humidity_ratio: 0.008,
-            volume_m3: 200.0,
-        }],
-        weather: WeatherState {
-            outdoor_temp_c: outdoor_temp,
-            outdoor_humidity_ratio: 0.004,
-            outdoor_wet_bulb_c: outdoor_temp - 5.0,
-            outdoor_enthalpy_j_kg: 22_800.0,
-            wind_speed_m_s: 2.0,
-            wind_dir_deg: 0.0,
-            ground_temp_c: ground_temp,
-            sky_temp_c: outdoor_temp - 10.0,
-            pressure_kpa: 101.325,
-            solar_irradiance: vec![],
-            ghi_w_m2: 0.0,
-            dni_w_m2: 0.0,
-            dhi_w_m2: 0.0,
-            solar_altitude_deg: 0.0,
-            solar_azimuth_deg: 180.0,
-            mains_temp_c: 15.0,
-            rainfall_m: 0.0,
-            ground_albedo: 0.2,
-            ground_t_mean_c: ground_temp,
-            ground_t_amplitude_c: 0.0,
-            ground_phase_day: 35.0,
-            day_of_year: 1.0,
-        },
-        grid: GridState {
-            voltage_pu: 1.0,
-            frequency_hz: 60.0,
-            nominal_frequency_hz: 60.0,
-            island_bus_voltage_pu: None,
-            main_energized_fraction: 1.0,
-            sub_buses: Vec::new(),
-        },
-        schedule_row: None,
-        unavailable_periods: hares_types::UnavailablePeriodState::default(),
-        domains: hares_types::DomainSlots::default(),
-        equipment_telemetry: std::collections::HashMap::new(),
-        dst_offset_secs: 0,
-        current_time: FixedOffset::east_opt(0)
-            .unwrap()
-            .with_ymd_and_hms(2026, 1, 15, 12, 0, 0)
-            .single()
-            .expect("valid timestamp"),
-        time_res: chrono::Duration::seconds(DT_S as i64),
-        price_signal: Default::default(),
-        electrical: Default::default(),
-        equipment_core: Default::default(),
-    }
+    common::design_day_env(zone_temp, outdoor_temp, ground_temp)
 }
 
 fn zone_temp(update: &hares_types::DomainUpdate) -> f64 {
@@ -1338,6 +1285,263 @@ fn floor_buoyancy_ideal_cooling_capacity_lands_on_target() {
     );
 }
 
+/// On a floor-buoyancy dwelling with non-zero late convective and radiant gains
+/// deposited after prepare, the next step's ideal-capacity solve must include
+/// the late delta in both its shared prefix and its floor-buoyancy fold, match
+/// a restored post-prepare snapshot bit for bit, and land on target when the
+/// solved capacity and late gains are integrated, with and without Woodbury
+/// coupling.
+#[test]
+fn floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise() {
+    for ventilation_flow_m3_s in [0.0, 0.05] {
+        let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+        solver.set_ventilation_flow(ventilation_flow_m3_s).unwrap();
+
+        let mut pre_prepare_ports = common::radiant_ports(1200.0);
+        pre_prepare_ports.thermal[0].add(
+            400.0,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::InternalGain,
+        );
+        let mut late_ports = pre_prepare_ports.clone();
+        late_ports.thermal[0].add(
+            300.0,
+            800.0,
+            0.0,
+            hares_types::ThermalCategory::InternalGain,
+        );
+
+        // Step 1 establishes a non-zero late_non_hvac_port_input_delta carrying
+        // both late convective (zone column) and late radiant (slab surface column)
+        // gains.
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+        solver.integrate(&late_ports, &env, &mut out).unwrap();
+
+        // Step 2 prepares with pre-prepare gains only, then solves with buoyancy
+        // active for both the live solver and a snapshot restored immediately
+        // after prepare.
+        solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+        let prepared_snapshot = solver.snapshot_state();
+        let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        restored.restore_state(&prepared_snapshot).unwrap();
+
+        let target_c = 22.0;
+        let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+        let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+        assert!(
+            live_capacity_w.is_finite() && live_capacity_w < 0.0,
+            "warm sunlit slab zone must require finite cooling, got {live_capacity_w} W"
+        );
+        assert_eq!(
+            live_capacity_w.to_bits(),
+            restored_capacity_w.to_bits(),
+            "post-prepare ideal solve must match a restored snapshot bit for bit: \
+         live={live_capacity_w} W, restored={restored_capacity_w} W"
+        );
+
+        let mut live_delivery = late_ports.clone();
+        live_delivery.thermal[0].add(
+            live_capacity_w,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::HvacCooling,
+        );
+        solver.integrate(&live_delivery, &env, &mut out).unwrap();
+        let integrated_zone_input = solver.last_u_debug()[wiring.zone_col];
+        assert!(
+            integrated_zone_input > live_capacity_w + 700.0,
+            "upward floor buoyancy must remain active during integration: \
+         zone_input={integrated_zone_input} W, pre_transfer={} W",
+            live_capacity_w + 700.0
+        );
+        let live_actual_c = zone_temp(&out);
+        assert!(
+            (live_actual_c - target_c).abs() < 1e-9,
+            "live floor-buoyancy ideal solve must net late convective and radiant gains \
+         and land on target: target={target_c}, actual={live_actual_c}, \
+         capacity={live_capacity_w}"
+        );
+
+        let mut restored_delivery = late_ports;
+        restored_delivery.thermal[0].add(
+            restored_capacity_w,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::HvacCooling,
+        );
+        let mut restored_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        restored
+            .integrate(&restored_delivery, &env, &mut restored_out)
+            .unwrap();
+        let restored_actual_c = zone_temp(&restored_out);
+        assert!(
+            (restored_actual_c - target_c).abs() < 1e-9,
+            "restored floor-buoyancy ideal solve must fold late radiant gains and land \
+             on target: flow={ventilation_flow_m3_s}, target={target_c}, \
+             actual={restored_actual_c}, capacity={restored_capacity_w}"
+        );
+        assert_eq!(
+            solver.snapshot_state().last_coupling.is_empty(),
+            ventilation_flow_m3_s == 0.0,
+            "the positive-flow case must exercise the Woodbury operator"
+        );
+    }
+}
+
+/// A failed integrate must leave the last committed prepare usable by the next
+/// ideal solve, including its buoyancy background and coupling operator.
+#[test]
+fn failed_integrate_preserves_committed_floor_buoyancy_capacity_inputs() {
+    let (mut solver, env, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+    common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+    solver.set_ventilation_flow(0.05).unwrap();
+
+    let mut ports = common::radiant_ports(1200.0);
+    ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let committed_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
+    assert!(committed_capacity_w.is_finite() && committed_capacity_w < 0.0);
+    let committed_snapshot = solver.snapshot_state();
+
+    let mut changed_env = env.clone();
+    changed_env.weather.outdoor_temp_c = -10.0;
+    ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .integrate(&ports, &changed_env, &mut out)
+        .expect_err("a non-finite integrated input must fail the coupled step");
+
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed integrate must preserve every checkpointed committed state field"
+    );
+    let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 22.0);
+    assert_eq!(
+        recovered_capacity_w.to_bits(),
+        committed_capacity_w.to_bits(),
+        "a failed integrate must preserve the committed buoyancy background and coupling: \
+         before={committed_capacity_w}, after={recovered_capacity_w}"
+    );
+}
+
+#[test]
+fn failed_integrate_preserves_committed_exterior_warm_start() {
+    let (mut solver, mut env) = common::prepared_iterative_exterior_solver();
+    let committed_snapshot = solver.snapshot_state();
+    let mut ports = common::radiant_ports(0.0);
+    ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    env.weather.outdoor_temp_c = -10.0;
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .integrate(&ports, &env, &mut out)
+        .expect_err("the coupled step must reject the non-finite input");
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed integrate must not advance the checkpointed exterior warm start"
+    );
+}
+
+#[test]
+fn failed_resolve_preserves_committed_simulation_state() {
+    let (mut solver, mut env) = common::prepared_iterative_exterior_solver();
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .resolve(
+            &PortSlots::default(),
+            &env,
+            Duration::from_secs(3600),
+            &mut out,
+        )
+        .unwrap();
+    let committed_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 21.0);
+    assert!(committed_capacity_w.is_finite());
+    let committed_snapshot = solver.snapshot_state();
+    let mut retry_reference = solver.clone();
+
+    let mut ports = common::radiant_ports(0.0);
+    ports.thermal[0].add(
+        f64::INFINITY,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+    env.weather.outdoor_temp_c = -10.0;
+    solver
+        .resolve(&ports, &env, Duration::from_secs(3600), &mut out)
+        .expect_err("the coupled step must reject the non-finite input");
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed resolve must leave the simulation state untouched"
+    );
+    let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, 21.0);
+    assert_eq!(
+        recovered_capacity_w.to_bits(),
+        committed_capacity_w.to_bits(),
+        "a failed resolve must preserve the non-port environmental share: \
+         before={committed_capacity_w}, after={recovered_capacity_w}"
+    );
+
+    let mut retried_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    let mut reference_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver
+        .resolve(
+            &PortSlots::default(),
+            &env,
+            Duration::from_secs(3600),
+            &mut retried_out,
+        )
+        .unwrap();
+    retry_reference
+        .resolve(
+            &PortSlots::default(),
+            &env,
+            Duration::from_secs(3600),
+            &mut reference_out,
+        )
+        .unwrap();
+    assert_eq!(
+        solver.snapshot_state(),
+        retry_reference.snapshot_state(),
+        "a corrected retry must match a solver that never saw the failed step"
+    );
+    assert_eq!(
+        retried_out, reference_out,
+        "a corrected retry must publish the same zone temperatures as the reference"
+    );
+}
+
+#[test]
+fn failed_prepare_preserves_committed_exterior_warm_start() {
+    let (mut solver, mut env) = common::prepared_iterative_exterior_solver();
+    let committed_snapshot = solver.snapshot_state();
+    env.weather.outdoor_temp_c = -10.0;
+    env.weather.pressure_kpa = f64::NAN;
+    solver
+        .prepare_inputs(&PortSlots::default(), &env)
+        .expect_err("invalid air density must fail the prepare");
+    assert_eq!(
+        solver.snapshot_state(),
+        committed_snapshot,
+        "a failed prepare must not advance the checkpointed exterior warm start"
+    );
+}
+
 /// The projection is contraction-stable at 60 s, 300 s and 3600 s timesteps:
 /// the corrected surface-air difference never amplifies, so a long run under a
 /// strong radiant source stays bounded and the transfer remains a cooling
@@ -1552,6 +1756,7 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
     let a_row = solver.a_d_zone_row_debug().unwrap();
     let b_row = solver.b_d_zone_row_debug().unwrap();
     let mut worst_accounting_error_w = 0.0_f64;
+    let mut worst_closure_w = 0.0_f64;
     for _ in 0..48 {
         let previous = solver.state_vector().to_vec();
         // A simultaneous direct zone-sensible input must be read exactly once
@@ -1568,7 +1773,9 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
         let u = solver.last_u_debug();
         let next = solver.state_vector()[zone_row];
         let stored_w = c_zone * (next - previous[zone_row]) / DT_S;
-        let matrix_exchange_w = c_zone / DT_S
+        let scale = c_zone / DT_S;
+        let b_zz = b_row[wiring.zone_col];
+        let matrix_exchange_w = scale
             * (a_row
                 .iter()
                 .zip(&previous)
@@ -1584,17 +1791,210 @@ fn zone_air_balance_residual_closes_with_direct_norton_surface_columns() {
                     .enumerate()
                     .filter(|(col, _)| *col != wiring.zone_col)
                     .map(|(_, (&coefficient, &input))| coefficient * input)
-                    .sum::<f64>());
-        let dense_residual_w = stored_w - u[wiring.zone_col] - matrix_exchange_w;
+                    .sum::<f64>())
+            + (scale * b_zz - 1.0) * u[wiring.zone_col];
+        let direct_input_w = u[wiring.zone_col];
+        let dense_residual_w = stored_w - direct_input_w - matrix_exchange_w;
         let accounting_error_w =
             solver.component_gains().zone_air_balance_residual_w - dense_residual_w;
         worst_accounting_error_w = worst_accounting_error_w.max(accounting_error_w.abs());
+        worst_closure_w = worst_closure_w.max(dense_residual_w.abs());
     }
     assert!(
         worst_accounting_error_w < 1e-6,
-        "the diagnostic must match the independent zone-row accounting without \
-         double-counting zone-sensible input: worst {worst_accounting_error_w:.6} W"
+        "the diagnostic must match the independent zone-row accounting including \
+         the within-step direct-input absorption: worst {worst_accounting_error_w:.6} W"
     );
+    assert!(
+        worst_closure_w < 1e-10,
+        "the exact discrete zone-row closure must hold to machine precision: \
+         worst {worst_closure_w:.3e} W"
+    );
+}
+
+/// Independently reconstructs the coupled zone-air closure from the
+/// committed coupling records and post-step state: the Woodbury corrections
+/// `q_k` are solved from the same `M = I + H B_d[I, C]` operator the step
+/// applies, folded into the effective input vector, and compared against the
+/// reported residual. Both a zone-column (infiltration) and a non-zone-column
+/// (opaque exterior LWR) coupling must be active, and omitting either one must
+/// move the zone-row residual materially.
+#[test]
+fn coupled_zone_air_balance_residual_closes_against_an_independent_oracle() {
+    let c_zone = 200_000.0_f64;
+    let c_wall = 500_000.0_f64;
+    let g_zone_wall = 2_000.0_f64;
+    let g_zone_out = 50.0_f64;
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -(g_zone_wall + g_zone_out) / c_zone,
+            g_zone_wall / c_zone,
+            g_zone_wall / c_wall,
+            -g_zone_wall / c_wall,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        2,
+        3,
+        &[
+            g_zone_out / c_zone,
+            1.0 / c_zone,
+            0.0,
+            0.0,
+            0.0,
+            1.0 / c_wall,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 1,
+        node_to_output: vec![(0, 0, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
+        ..StateSpaceWiring::default()
+    };
+    let env = make_env(21.0, -10.0, -10.0);
+    for conditioned in [false, true] {
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 1.0 })],
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 200,
+                state_index: 1,
+                input_index: 2,
+                area_m2: 200.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 200.0 * 5.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZONE)
+        };
+        let mut solver =
+            ThermalSolver::new(model.clone(), wiring.clone(), config, DT_S, &env, 21.0).unwrap();
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZONE)],
+            ..Default::default()
+        };
+        if conditioned {
+            ports.thermal[0].sensible_gain_w = 2_000.0;
+        }
+        let (zone_row, zone_col, _) = solver.zone_wiring_debug();
+        for step in 0..4 {
+            let previous = solver.state_vector().to_vec();
+            solver
+                .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
+                .unwrap();
+            let snapshot = solver.snapshot_state();
+            assert!(
+                snapshot
+                    .last_coupling
+                    .iter()
+                    .any(|cc| cc.input_col == zone_col),
+                "step {step}: the fixture must carry a zone-column coupling"
+            );
+            assert!(
+                snapshot
+                    .last_coupling
+                    .iter()
+                    .any(|cc| cc.input_col != zone_col),
+                "step {step}: the fixture must carry a non-zone-column exterior LWR coupling"
+            );
+            let u = solver.last_u_debug().to_vec();
+            let next = solver.state_vector().to_vec();
+            let x_raw = model.n_mat() * DVector::from_vec(previous.clone())
+                + model.b_eff() * DVector::from_vec(u.clone());
+            let couplings = &snapshot.last_coupling;
+            let m = couplings.len();
+            let mut matrix = DMatrix::<f64>::zeros(m, m);
+            let mut rhs = DVector::<f64>::zeros(m);
+            for (k, c_k) in couplings.iter().enumerate() {
+                for (l, c_l) in couplings.iter().enumerate() {
+                    let identity = if k == l { 1.0 } else { 0.0 };
+                    matrix[(k, l)] = identity
+                        + c_k.conductance_w_k * model.b_eff()[(c_k.state_idx, c_l.input_col)];
+                }
+                rhs[k] = c_k.conductance_w_k * (c_k.driving_temp_c - x_raw[c_k.state_idx]);
+            }
+            let q = matrix
+                .lu()
+                .solve(&rhs)
+                .expect("coupling matrix is invertible");
+
+            let dense_residual = |skip: Option<bool>| {
+                let mut u_eff = DVector::from_vec(u.clone());
+                for (k, c_k) in couplings.iter().enumerate() {
+                    let is_zone_column = c_k.input_col == zone_col;
+                    if skip == Some(is_zone_column) {
+                        continue;
+                    }
+                    u_eff[c_k.input_col] += q[k];
+                }
+                let a_row = solver.a_d_zone_row_debug().unwrap();
+                let b_row = solver.b_d_zone_row_debug().unwrap();
+                let scale = c_zone / DT_S;
+                let stored_w = c_zone * (next[zone_row] - previous[zone_row]) / DT_S;
+                let exchange_w = scale
+                    * (a_row
+                        .iter()
+                        .zip(&previous)
+                        .enumerate()
+                        .map(|(row, (&coefficient, &temperature))| {
+                            let diagonal = if row == zone_row { 1.0 } else { 0.0 };
+                            (coefficient - diagonal) * temperature
+                        })
+                        .sum::<f64>()
+                        + b_row
+                            .iter()
+                            .zip(u_eff.iter())
+                            .map(|(&coefficient, &input)| coefficient * input)
+                            .sum::<f64>());
+                stored_w - exchange_w
+            };
+
+            let oracle = dense_residual(None);
+            let diagnostic = solver.component_gains().zone_air_balance_residual_w;
+            assert!(
+                oracle.abs() < 1e-10,
+                "conditioned={conditioned} step {step}: the coupled zone row must close \
+                 to machine precision, got {oracle:.3e} W"
+            );
+            assert!(
+                (diagnostic - oracle).abs() < 1e-9,
+                "conditioned={conditioned} step {step}: the diagnostic {diagnostic:.3e} W \
+                 must match the independent oracle {oracle:.3e} W"
+            );
+            let without_zone = dense_residual(Some(true)).abs();
+            let without_surface = dense_residual(Some(false)).abs();
+            assert!(
+                without_zone > 1.0,
+                "conditioned={conditioned} step {step}: omitting the zone coupling must \
+                 move the residual materially, got {without_zone:.3e} W"
+            );
+            assert!(
+                without_surface > 1.0,
+                "conditioned={conditioned} step {step}: omitting the exterior LWR coupling \
+                 must move the residual materially, got {without_surface:.3e} W"
+            );
+        }
+    }
 }
 
 /// The checkpoint carries both the corrected input vector and the raw
@@ -1837,4 +2237,260 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
         (u[2] + u[3] + u[1] - 4000.0).abs() < 1e-9,
         "the two surface columns plus the zone column must equal the injected 4000 W"
     );
+}
+
+/// Multi-slab dwellings run the fixed-point floor-buoyancy capacity fold.
+/// When late convective and radiant gains arrive after prepare, the fixed-point
+/// fold must read the prepared-plus-late background and land on target after
+/// integration, matching a post-prepare restored snapshot bit for bit.
+#[test]
+fn multi_slab_floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise() {
+    use hares_envelope::FloorBuoyancySurface;
+
+    let build_solver = || {
+        let (cz, ca, cb) = (500_000.0_f64, 200_000.0, 200_000.0);
+        let (ua, ub, uo) = (100.0_f64, 100.0, 50.0);
+        let a_c = DMatrix::from_row_slice(
+            3,
+            3,
+            &[
+                -(ua + ub + uo) / cz,
+                ua / cz,
+                ub / cz,
+                ua / ca,
+                -ua / ca,
+                0.0,
+                ub / cb,
+                0.0,
+                -ub / cb,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(
+            3,
+            4,
+            &[
+                uo / cz,
+                1.0 / cz,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / ca,
+                0.0,
+                0.0,
+                0.0,
+                0.0,
+                1.0 / cb,
+            ],
+        );
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, DT_S, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZONE, 0)]),
+            zone_output_indices: HashMap::from([(ZONE, 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: HashMap::from([(ZONE, cz)]),
+            ..Default::default()
+        };
+        let tilt_deg = 180.0_f64;
+        let c_up = 9.482 / (7.238 - 1.0);
+        let h_static = 0.948;
+        let surface = |surface_col: usize, cross_col: usize| FloorBuoyancySurface {
+            surface_input_col: surface_col,
+            zone_state_row: 0,
+            zone_input_col: 1,
+            diagnostic_index: None,
+            area_m2: 20.0,
+            c_up_w_m2_k43: c_up,
+            h_static_w_m2_k: h_static,
+            x_thresh_k: (h_static / c_up).powi(3),
+            r_th_k_w: 0.01,
+            temp_from_state: Vec::new(),
+            temp_from_ext: vec![(0, 1.0)],
+            cross_surface_inputs: vec![(cross_col, 0.005)],
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            interior_solar_zones: vec![InteriorSolarZoneConfig {
+                zone_id: ZONE,
+                surfaces: vec![
+                    InteriorSolarSurfaceInfo {
+                        input_index: Some(2),
+                        area_m2: 20.0,
+                        solar_absorptance: 0.9,
+                        radiation_frac: 1.0,
+                        is_floor: true,
+                        tilt_deg,
+                        azimuth_deg: 180.0,
+                    },
+                    InteriorSolarSurfaceInfo {
+                        input_index: Some(3),
+                        area_m2: 20.0,
+                        solar_absorptance: 0.9,
+                        radiation_frac: 1.0,
+                        is_floor: true,
+                        tilt_deg,
+                        azimuth_deg: 180.0,
+                    },
+                ],
+            }],
+            floor_buoyancy_surfaces: vec![surface(2, 3), surface(3, 2)],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = make_env(24.0, 30.0, 30.0);
+        env.time_res = chrono::Duration::seconds(DT_S as i64);
+        let solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 24.0).unwrap();
+        (solver, env)
+    };
+
+    let (mut solver, env) = build_solver();
+    let mut pre_prepare_ports = common::radiant_ports(2000.0);
+    pre_prepare_ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+    let mut late_ports = pre_prepare_ports.clone();
+    late_ports.thermal[0].add(
+        300.0,
+        2000.0,
+        0.0,
+        hares_types::ThermalCategory::InternalGain,
+    );
+
+    let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+    solver.integrate(&late_ports, &env, &mut out).unwrap();
+
+    solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+    let prepared_snapshot = solver.snapshot_state();
+    let (mut restored, _) = build_solver();
+    restored.restore_state(&prepared_snapshot).unwrap();
+
+    let target_c = 22.0;
+    let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+    let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+    assert_eq!(
+        live_capacity_w.to_bits(),
+        restored_capacity_w.to_bits(),
+        "multi-slab post-prepare ideal solve must match a restored snapshot bit for bit: \
+         live={live_capacity_w} W, restored={restored_capacity_w} W"
+    );
+
+    let mut live_delivery = late_ports.clone();
+    live_delivery.thermal[0].add(
+        live_capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+    solver.integrate(&live_delivery, &env, &mut out).unwrap();
+    let integrated_zone_input = solver.last_u_debug()[1];
+    assert!(
+        integrated_zone_input > live_capacity_w + 700.0,
+        "upward floor buoyancy must remain active across the multi-slab integration: \
+         zone_input={integrated_zone_input} W, pre_transfer={} W",
+        live_capacity_w + 700.0
+    );
+    let live_actual_c = zone_temp(&out);
+    assert!(
+        (live_actual_c - target_c).abs() < 1e-8,
+        "multi-slab fixed-point buoyancy fold must net late convective and radiant gains \
+         and land on target: target={target_c}, actual={live_actual_c}, \
+         capacity={live_capacity_w}"
+    );
+
+    let mut restored_delivery = late_ports;
+    restored_delivery.thermal[0].add(
+        restored_capacity_w,
+        0.0,
+        0.0,
+        hares_types::ThermalCategory::HvacCooling,
+    );
+    let mut restored_out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+    restored
+        .integrate(&restored_delivery, &env, &mut restored_out)
+        .unwrap();
+    let restored_actual_c = zone_temp(&restored_out);
+    assert!(
+        (restored_actual_c - target_c).abs() < 1e-8,
+        "restored multi-slab fixed-point buoyancy fold must fold late radiant gains \
+         and land on target: target={target_c}, actual={restored_actual_c}, \
+         capacity={restored_capacity_w}"
+    );
+}
+
+/// Refreshing the prepared ports on a floor-buoyancy solver stages the updated
+/// pre-buoyancy vector and recomputes the upward projection atomically: the
+/// refreshed solve matches a restored snapshot bit for bit, lands the zone on
+/// target after integrating the refreshed non-HVAC gains, and leaves no late
+/// delta for the next step.
+#[test]
+fn floor_buoyancy_refresh_prepared_port_inputs_lands_on_target_and_restores_bitwise() {
+    for ventilation_flow_m3_s in [0.0, 0.05] {
+        let (mut solver, env, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
+        solver.set_ventilation_flow(ventilation_flow_m3_s).unwrap();
+
+        let pre_prepare_ports = {
+            let mut ports = common::radiant_ports(1200.0);
+            ports.thermal[0].add(400.0, 0.0, 0.0, hares_types::ThermalCategory::InternalGain);
+            ports
+        };
+        let mut refreshed_ports = pre_prepare_ports.clone();
+        refreshed_ports.thermal[0].add(
+            300.0,
+            800.0,
+            0.0,
+            hares_types::ThermalCategory::InternalGain,
+        );
+
+        solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
+        assert!(
+            solver.refresh_prepared_port_inputs(&refreshed_ports, &env),
+            "changed post-prepare gains must refresh"
+        );
+        let snapshot = solver.snapshot_state();
+        let (mut restored, _, _) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
+        restored.restore_state(&snapshot).unwrap();
+
+        let target_c = 22.0;
+        let live_capacity_w = solver.solve_ideal_capacity_for_target(ZONE, target_c);
+        let restored_capacity_w = restored.solve_ideal_capacity_for_target(ZONE, target_c);
+        assert!(
+            live_capacity_w.is_finite() && live_capacity_w < 0.0,
+            "the warm slab zone must require cooling, got {live_capacity_w} W"
+        );
+        assert_eq!(
+            live_capacity_w.to_bits(),
+            restored_capacity_w.to_bits(),
+            "the refreshed floor-buoyancy snapshot must solve identically on restore: \
+             live={live_capacity_w} W, restored={restored_capacity_w} W"
+        );
+
+        let mut delivery_ports = refreshed_ports;
+        delivery_ports.thermal[0].add(
+            live_capacity_w,
+            0.0,
+            0.0,
+            hares_types::ThermalCategory::HvacCooling,
+        );
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        solver.integrate(&delivery_ports, &env, &mut out).unwrap();
+        let actual_c = zone_temp(&out);
+        assert!(
+            (actual_c - target_c).abs() < 1e-9,
+            "the refreshed floor-buoyancy solve must land on target: flow={ventilation_flow_m3_s}, \
+             target={target_c}, actual={actual_c}, capacity={live_capacity_w}"
+        );
+        assert!(
+            solver
+                .snapshot_state()
+                .late_non_hvac_port_input_delta
+                .iter()
+                .all(|&delta| delta == 0.0),
+            "the refreshed baseline must leave no late delta after integrate"
+        );
+    }
 }

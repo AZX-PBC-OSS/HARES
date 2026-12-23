@@ -1168,7 +1168,10 @@ fn an_island_suppresses_only_the_sequential_residual() {
     let (_dir, path) = home_with_heating_fraction("0.4");
     let (_full_dir, full_path) = home_with_heating_fraction("1.0");
     let build = |hpxml: &Path| {
-        let mut dwelling = Dwelling::from_config(config(hpxml, 1, 15, 10, 3, None))
+        // The midnight January start keeps a heating load on every step of
+        // the three-hour island comparison; by mid-morning the fixture's
+        // internal gains can satisfy the zone and zero the real heater.
+        let mut dwelling = Dwelling::from_config(config(hpxml, 1, 15, 0, 3, None))
             .expect("the partial-fraction dwelling builds");
         let battery_config = EquipmentConfig::from_typed(
             "Battery".to_string(),
@@ -2633,10 +2636,10 @@ fn compressor_only_ashp_overrides() -> Option<serde_json::Value> {
 /// step, proving the transient reset rather than a sticky signal. Both the
 /// controlled and reference dwellings carry the first step's curtailed state,
 /// so the comparison is not confounded by the colder zone the first step left.
-/// The January start hour is chosen so the recovery step still carries a
-/// heating load: an exact-Schur slab delivers more of the internal radiant
-/// gain directly to the zone air, and a later hour leaves the zone satisfied
-/// with a zero recovery load, which would make the comparison vacuous.
+/// The midnight January start keeps a heating load on the recovery step: an
+/// exact-Schur slab delivers more of the internal radiant gain directly to the
+/// zone air, and by mid-morning the fixture's gains can satisfy the zone,
+/// leaving a zero recovery load that would make the comparison vacuous.
 #[test]
 fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
     let hpxml = fixture("base-hvac-multiple.xml");
@@ -2645,7 +2648,7 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
         &hpxml,
         1,
         15,
-        9,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2654,7 +2657,7 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
         &hpxml,
         1,
         15,
-        9,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2663,7 +2666,7 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
         &hpxml,
         1,
         15,
-        9,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2748,11 +2751,17 @@ fn actor_load_fraction_scales_the_assembled_heat_pump_and_recovers_next_step() {
 fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
     let hpxml = fixture("base-hvac-multiple.xml");
 
+    // Midnight in January: the corrected ideal-capacity netting includes the
+    // radiant air share, and at the sunny 10:00 window the fixture's internal
+    // and solar gains exceed the zone's losses, leaving the signed ideal
+    // demand on the cooling side. Starting at midnight keeps a real heating
+    // demand on the second step so the transient-curtailment assertion tests
+    // the actor contract rather than the schedule hour.
     let mut controlled = Dwelling::from_config(config(
         &hpxml,
         1,
         15,
-        10,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2761,7 +2770,7 @@ fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
         &hpxml,
         1,
         15,
-        10,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -2770,7 +2779,7 @@ fn actor_zero_load_fraction_holds_the_heat_pump_off_for_one_step() {
         &hpxml,
         1,
         15,
-        10,
+        0,
         2,
         compressor_only_ashp_overrides(),
     ))
@@ -3152,6 +3161,18 @@ fn standalone_cooling_system_leads_heating_backed_ideal_hvac_in_cooling_cascade(
 
     let mut saw_capacity_limited_cascade = false;
     for _ in 0..4 {
+        // Lower the cooling setpoint below the afternoon zone temperature so
+        // the standalone AC leaves its hysteresis deadband and calls cooling
+        // alongside the trailing Ideal HVAC.
+        let cooling_call = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: None,
+            cooling_setpoint_c: Some(21.0),
+            deadband_c: None,
+        };
+        for name in ["Air Conditioner", "Ideal HVAC"] {
+            dwelling.apply_control(name, cooling_call.clone());
+        }
+        reference.apply_control("Ideal HVAC", cooling_call);
         dwelling.step().expect("cooling step runs");
         reference.step().expect("reference cooling step runs");
         let ac_sensible = core_output(&dwelling, "Air Conditioner")

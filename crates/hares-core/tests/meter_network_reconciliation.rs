@@ -20,8 +20,9 @@
 //! 3. the network solve's receipt: the port-only input vector's
 //!    capacitance-weighted account through the same operator the balance
 //!    block applies to the full input vector (the discrete `B_d` when the
-//!    step is uncoupled, its semi-implicit `(I + D)⁻¹·B_d` form when the
-//!    step carries coupling entries), `ThermalSolver::port_receipt_w`.
+//!    step is uncoupled, the full-column Woodbury response when column
+//!    couplings are active, or the legacy diagonal response under
+//!    PerStepTarp), `ThermalSolver::port_receipt_w`.
 //!
 //! The meters-minus-receipt gap is exact, explained, and bounded. The
 //! explanation is the receipt's own account: a port joule's response is
@@ -33,13 +34,15 @@
 //! boundary-conduction time-constant ratio), and the solver publishes the
 //! explained gap as the port input total minus the receipt, beside the
 //! receipt. The reconciliation pins the exact residual (meters minus
-//! receipt minus the gap) to zero, and bounds the gap itself at 5 percent
-//! of the metered delivery. A dropped or duplicated port entry in the
-//! input mapping moves the exact residual by its whole share and fails at
-//! once; a dropped or duplicated input-matrix column moves the gap by that
-//! column's whole share and fails the scale pin when the share exceeds the
-//! bound. A change smaller than the bound is indistinguishable from the
-//! physical within-step conduction the scale pin admits, by construction.
+//! receipt minus the gap) to zero, and bounds the uncoupled conduction
+//! account (meters minus `port_receipt_uncoupled_w`) at 5 percent of the
+//! metered delivery. A dropped or duplicated port entry in the input
+//! mapping moves the exact residual by its whole share and fails at once;
+//! a dropped or duplicated input-matrix column moves the uncoupled account
+//! by that column's whole share and fails the 5 percent scale pin when the
+//! share exceeds the bound. A change smaller than the bound is
+//! indistinguishable from the physical within-step conduction the scale pin
+//! admits, by construction.
 //!
 //! The short-wave pass's glazing back-out is the second explained part.
 //! The pass pools the port's visible gain with the transmitted diffuse
@@ -66,7 +69,7 @@
 //!
 //! No OCHRE corpus fixture is mounted here: every run is the engine's own
 //! (two synthetic RC dwellings and four HPXML assemblies on the example
-//! schedule), and no probe holds more than a handful of dwellings.
+//! schedule), and no run holds more than a handful of dwellings.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -185,15 +188,12 @@ impl DeliveredBaseline {
 ///   pinned twice: the exact residual (meters minus receipt minus the
 ///   explained gap, the port input total minus the receipt plus the
 ///   short-wave glazing back-out) must be zero to the products' float
-///   rounding, and the explained gap itself must stay within the physical
-///   scale the column shape admits (the `(1 − e^{−x})/x` storage share
-///   bounds each column's within-step loss at `x/2`, plus the coupling
-///   damping on a coupled step; the bound here is 5 percent of the
-///   metered delivery, above the measured 2.1 percent). A dropped or
-///   duplicated port entry in the input mapping moves the exact residual
-///   by its whole share; a dropped or duplicated input-matrix column
-///   moves the gap by that column's whole share and fails the scale pin
-///   when the share exceeds the bound.
+///   rounding, and the uncoupled conduction account (meters minus the
+///   uncoupled `B_d` receipt) must stay within 5 percent of the metered
+///   delivery. The coupled receipt's own within-step coupling loss is
+///   checked exactly by the residual pin and the coupling-loss identities in
+///   `solver_energy_conservation`, leaving the 5 percent bound to catch a
+///   dropped or duplicated input-matrix column without fitted margin.
 /// - the end-uses' assignment: the per-zone rows' delivered deltas against
 ///   the system row's (the zones' own wiring closing on the system's).
 ///
@@ -213,6 +213,7 @@ fn step_and_reconcile(
     let closure = &dwelling.health().energy_closure;
     let metered_wh = closure.system.delivered_end_use_wh - baseline.system;
     let receipt_wh = dwelling.thermal_solver().port_receipt_w() * dt_s / 3600.0;
+    let uncoupled_receipt_wh = dwelling.thermal_solver().port_receipt_uncoupled_w() * dt_s / 3600.0;
     let gap_wh = dwelling.thermal_solver().port_receipt_gap_w() * dt_s / 3600.0;
     close_pair(
         metered_wh - receipt_wh,
@@ -220,11 +221,11 @@ fn step_and_reconcile(
         &format!("step {step}: the meters-minus-receipt gap against its explained gap"),
         failures,
     );
-    if (metered_wh - receipt_wh).abs() > 1e-9 + 0.05 * metered_wh.abs() {
+    if (metered_wh - uncoupled_receipt_wh).abs() > 1e-9 + 0.05 * metered_wh.abs() {
         failures.push(format!(
-            "step {step}: the meters-minus-receipt gap {} Wh exceeds the physical \
+            "step {step}: the meters-minus-uncoupled-receipt gap {} Wh exceeds the physical \
              within-step conduction scale (5% of the metered {metered_wh} Wh)",
-            metered_wh - receipt_wh
+            metered_wh - uncoupled_receipt_wh
         ));
     }
 
@@ -259,8 +260,7 @@ fn print_account(fixture: &str, steps: usize, account: &str, value: String) {
 /// the energy-closure witnesses use: one wall and one floor boundary with
 /// a material layer each (live node capacitances), constant 200 W internal
 /// gains through the thermal ports, 60 steps of 60 s. `ach` selects the
-/// infiltration rate, and with it whether the per-step semi-implicit
-/// coupling carries entries.
+/// infiltration rate, and with it whether the step carries column coupling.
 fn synthetic_rc_dwelling_toml(ach: f64) -> String {
     format!(
         r#"building_id = 999
@@ -379,13 +379,12 @@ fn network_receipt_closes_against_the_port_meters_uncoupled() {
     );
 }
 
-/// FACE: the network's receipt on the coupled assembly. The semi-implicit
-/// infiltration coupling changes the operator the step applies: the input
-/// response is `(I + D)⁻¹·B_d`, so the receipt is computed through the
-/// same damped operator the balance block uses and the damping joins the
-/// explained gap. A receipt that ignored the coupling would report the
-/// undamped `B_d` account and hide the damping; the differential witness
-/// below pins that distinction.
+/// FACE: the network's receipt on the coupled assembly. Full-column
+/// infiltration coupling changes the operator the step applies, so the
+/// receipt is computed through the same coupled response the balance block
+/// uses and the coupling's effect joins the explained gap. A receipt that
+/// ignored the coupling would report the uncoupled `B_d` account and hide
+/// that effect; the differential witness below pins the distinction.
 #[test]
 fn network_receipt_closes_against_the_port_meters_on_the_coupled_assembly() {
     let mut dwelling = synthetic_dwelling(0.5);
@@ -422,13 +421,12 @@ fn network_receipt_closes_against_the_port_meters_on_the_coupled_assembly() {
 
 /// FACE: the receipt is damped on the coupled assembly. The two synthetic
 /// dwellings carry the same 200 W port input; the only difference is the
-/// 0.5 ACH infiltration, whose semi-implicit coupling divides the air
-/// node's input response by `1 + d` with `d = h_inf·dt/C_air` (about
-/// 8e-3 here: 0.5 ACH over 129.6 m3 against the 60 s step). The coupled
-/// receipt must therefore be strictly below the uncoupled `B_d` account.
-/// This is the witness the coupled face alone cannot give: without it a
-/// receipt that silently ran the uncoupled operator would pass every
-/// identity pin (the gap is built from the same operator either way).
+/// 0.5 ACH infiltration, whose full-column coupling changes the input
+/// response. The coupled receipt must therefore be strictly below the
+/// uncoupled `B_d` account. This is the witness the coupled face alone
+/// cannot give: without it a receipt that silently ran the uncoupled
+/// operator would pass every identity pin (the gap is built from the same
+/// operator either way).
 #[test]
 fn the_coupled_receipt_is_damped_below_the_uncoupled_account() {
     let mut totals = Vec::new();
@@ -466,7 +464,7 @@ fn the_coupled_receipt_is_damped_below_the_uncoupled_account() {
     assert!(
         damping_share > 1e-4,
         "the coupled receipt must carry the coupling's damping: {coupled_receipt} against {uncoupled_receipt} \
-         (share {damping_share}, the derived d is about 8e-3, so a damped receipt sits about 1e-3 below)"
+         (share {damping_share}; a positive share means the coupled receipt sits strictly below the uncoupled account)"
     );
 }
 

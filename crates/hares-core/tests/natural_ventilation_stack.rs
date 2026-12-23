@@ -1504,8 +1504,8 @@ fn add_partial_dual_axis_unit(dwelling: &mut Dwelling, heating_c: f64, cooling_c
             zone_id: Some(1),
             heating_capacity_w: Some(50_000.0),
             cooling_capacity_w: Some(50_000.0),
-            fraction_heating_load_served: Some(0.001),
-            fraction_cooling_load_served: Some(0.001),
+            fraction_heating_load_served: Some(0.01),
+            fraction_cooling_load_served: Some(0.01),
             ideal_capacity_mode: Some(
                 hares_equipment::hvac::heating_config::IdealCapacityModeConfig::On,
             ),
@@ -1541,8 +1541,8 @@ fn dual_axis_unit_closes_windows_on_its_active_axis_share() {
     let registry = EquipmentRegistry::new();
 
     // The full cooling system leads the cooling sequence. The dual-axis unit's
-    // subsequent 0.001 declaration therefore has a zero cooling share, while
-    // it remains the only real heating member and carries a 0.001 heating share.
+    // subsequent 0.01 declaration therefore has a zero cooling share, while
+    // it remains the only real heating member and carries a 0.01 heating share.
     let cooling_typed: RoomAcConfig = serde_json::from_value(serde_json::json!({
         "zone_id": 1,
         "capacity_w": 10_000.0,

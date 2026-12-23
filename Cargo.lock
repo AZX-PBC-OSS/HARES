@@ -1012,6 +1012,7 @@ dependencies = [
  "crc",
  "hares-control",
  "hares-core",
+ "hares-envelope",
  "hares-equipment",
  "hares-fleet",
  "hares-input",

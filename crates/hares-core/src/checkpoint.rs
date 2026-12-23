@@ -240,7 +240,31 @@ use serde::{Deserialize, Serialize};
 /// both latched runtime controls survive checkpoint restore. The new fields
 /// change the checkpoint schema. Checkpoints written by v35 builds are
 /// rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 36;
+///
+/// v37: the thermal snapshot (schema v6) carries typed full-column coupling
+/// records and a separate optional legacy diagonal coupling list for the
+/// experimental per-step film correction. Checkpoints written by v36 builds
+/// are rejected by the version gate.
+///
+/// v38: the thermal snapshot (schema v7) carried the prepare build's non-HVAC
+/// port share and the previous integrate's late-arrival equipment share that
+/// the ideal-capacity solve nets, so a resumed dwelling delivers the same
+/// HVAC share as the continuous run. Checkpoints written by v37 builds are
+/// rejected by the version gate.
+///
+/// v39: the thermal snapshot (schema v8) carries the full-column non-HVAC
+/// port input vectors (prepare vector and late-arrival delta), including late
+/// radiant and shortwave surface injections, so a resumed solve matches the
+/// continuous run bit for bit. Checkpoints written by v38 builds are rejected
+/// by the version gate.
+///
+/// v40: the thermal snapshot (schema v9) records the per-zone non-port
+/// environmental zone-column injection and its explicit three-phase input
+/// state (unprepared, prepared, or integrated), so a solve after integrate,
+/// standalone integrate, or restore does not add the late port delta twice
+/// and an unprepared snapshot cannot carry step-scoped state. Checkpoints
+/// written by v39 and older builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 40;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1035,12 +1059,19 @@ impl DwellingCheckpoint {
         Ok(())
     }
 
+    /// Initial JSON buffer capacity for [`Self::to_json_bytes`]. A typical
+    /// dwelling checkpoint is about 16.4 KiB, so 17 KiB covers it in one
+    /// allocation without reserving the full doubled 32 KiB buffer per home.
+    const CHECKPOINT_JSON_INITIAL_CAPACITY: usize = 17 * 1024;
+
     /// Validates the JSON-checked checkpoint sections (see
     /// [`Self::validate_for_json`]) and serializes the checkpoint to JSON bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, HaresError> {
         self.validate_for_json()?;
-        serde_json::to_vec(self)
-            .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))
+        let mut bytes = Vec::with_capacity(Self::CHECKPOINT_JSON_INITIAL_CAPACITY);
+        serde_json::to_writer(&mut bytes, self)
+            .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))?;
+        Ok(bytes)
     }
 
     /// Persist checkpoint atomically with SHA-256 integrity checksum.
@@ -1214,6 +1245,7 @@ mod tests {
             interior_surface_temps: vec![],
             interior_surface_prev_temps: vec![],
             last_coupling: vec![],
+            last_diag_coupling: None,
             active_flow_model: None,
             sensible_recovery_efficiency: 0.0,
             latent_recovery_efficiency: 0.0,
@@ -1221,6 +1253,10 @@ mod tests {
             ideal_capacity_failure_counts: vec![],
             last_good_capacity_w: vec![],
             non_hvac_zone_input_w: vec![],
+            non_port_zone_input_w: vec![],
+            non_hvac_port_input_w: vec![],
+            late_non_hvac_port_input_delta: vec![],
+            input_phase: hares_envelope::ThermalInputPhase::Unprepared,
             natural_ventilation_open_fraction_override: None,
         }
     }
@@ -1260,7 +1296,21 @@ mod tests {
                 lwr_t_prev_c: vec![15.0, 18.0],
                 interior_surface_temps: vec![vec![20.0, 21.0], vec![22.0]],
                 interior_surface_prev_temps: vec![vec![19.5, 20.5], vec![21.5]],
-                last_coupling: vec![(0, 0.25, 3.5), (1, 0.0, -1.25)],
+                last_coupling: vec![
+                    hares_envelope::ColumnCoupling {
+                        state_idx: 0,
+                        input_col: 0,
+                        conductance_w_k: 0.25,
+                        driving_temp_c: 3.5,
+                    },
+                    hares_envelope::ColumnCoupling {
+                        state_idx: 1,
+                        input_col: 1,
+                        conductance_w_k: 0.0,
+                        driving_temp_c: -1.25,
+                    },
+                ],
+                last_diag_coupling: Some(vec![(0, 0.5, 1.25), (1, 0.0, -0.5)]),
                 active_flow_model: Some(1),
                 sensible_recovery_efficiency: 0.34,
                 latent_recovery_efficiency: 0.12,
@@ -1268,6 +1318,10 @@ mod tests {
                 ideal_capacity_failure_counts: vec![(ZoneId(1), 2)],
                 last_good_capacity_w: vec![(ZoneId(1), 5537.98)],
                 non_hvac_zone_input_w: vec![(ZoneId(1), 412.5)],
+                non_port_zone_input_w: vec![(ZoneId(1), 287.25)],
+                non_hvac_port_input_w: vec![512.5],
+                late_non_hvac_port_input_delta: vec![37.25],
+                input_phase: hares_envelope::ThermalInputPhase::Integrated,
                 natural_ventilation_open_fraction_override: Some(0.4),
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
@@ -1465,9 +1519,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 36;
+    const PINNED_VERSION: u32 = 40;
     const PINNED_SCHEMA_SHA256: &str =
-        "c0e9e07d68a1e516a49b47ca3ff9fca01cff14f7a5ed1e20ca01df27873c5b47";
+        "595330040ce466480e9a3bf870cc8fcb5b28bc491a8df5ef4e8240cfb10ff782";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -1502,6 +1556,10 @@ mod tests {
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<hares_types::BusbarRule>()
+                .map(|_| ())?;
+            // The thermal snapshot's explicit input lifecycle phase.
+            tracer
+                .trace_simple_type::<hares_envelope::ThermalInputPhase>()
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<DwellingCheckpoint>()

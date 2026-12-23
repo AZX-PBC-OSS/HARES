@@ -1809,6 +1809,10 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     payload_tracer
         .trace_simple_type::<hares_types::BusbarRule>()
         .expect("trace BusbarRule");
+    // The thermal snapshot's explicit input lifecycle phase.
+    payload_tracer
+        .trace_simple_type::<hares_envelope::ThermalInputPhase>()
+        .expect("trace ThermalInputPhase");
     trace_runtime_sidecar_enums(&mut payload_tracer).expect("trace runtime sidecar enums");
     payload_tracer
         .trace_simple_type::<crate::fleet::snapshot::FleetDwellingPayload>()

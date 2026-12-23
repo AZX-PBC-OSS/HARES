@@ -393,15 +393,15 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
     );
 }
 
-/// The June gas-water-heater window: after the warm-in (64 steps, landing
+/// The June gas-water-heater window: after the warm-in (65 steps, landing
 /// on the first cooling step), the window's 96 steps allocate exactly 7, all
 /// on that first cooling step. The fixture declares
 /// `<DSTObserved>true</DSTObserved>` and the window runs inside the US
 /// window, so the civil clock shifts the schedule an hour. Overhang shading
 /// lowers the window's solar gain, and the exact-Schur slab distributes its
 /// absorbed solar through the full radiation network, delivering more of it
-/// directly to zone air, so the mild June cooling load first turns on 65
-/// steps into the window; the warm-in is re-pinned to that step.
+/// directly to zone air, so the mild June cooling load first turns on after 65
+/// warm-in steps; the warm-in is re-pinned to that step.
 /// The dense `Telemetry` storage makes that step's SHR registration and
 /// snapshot adoption explicit, with the resolved per-stage curves keeping
 /// the curve-index clamp at zero (so no clamp-source record is written):
@@ -424,7 +424,7 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 fn the_june_gas_water_heater_steps_pin_their_named_event_writes() {
     let mut dwelling = june_gas_water_heater_dwelling();
     let mut step_result = StepResult::default();
-    step_n(&mut dwelling, &mut step_result, 64, "warm-in");
+    step_n(&mut dwelling, &mut step_result, 65, "warm-in");
     let clamps_before = dwelling.health().curve_index_clamps;
     let before = thread_allocations().expect("the counting allocator is installed");
     step_n(&mut dwelling, &mut step_result, 1, "first cooling");

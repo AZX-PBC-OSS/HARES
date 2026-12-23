@@ -16,6 +16,7 @@ license = "BSD-3-Clause"
 # nested checkout (such as a worktree inside the main repository) as part of
 # the parent workspace.
 [workspace]
+resolver = "3"
 
 [package.metadata]
 cargo-fuzz = true

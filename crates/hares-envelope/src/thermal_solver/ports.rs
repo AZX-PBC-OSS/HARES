@@ -8,6 +8,30 @@ use nalgebra::DVector;
 
 use super::ThermalSolver;
 
+const HVAC_CATEGORIES: [hares_types::ThermalCategory; 4] = [
+    hares_types::ThermalCategory::HvacHeating,
+    hares_types::ThermalCategory::HvacCooling,
+    hares_types::ThermalCategory::HvacDehumidification,
+    hares_types::ThermalCategory::ResidualIdealHvac,
+];
+
+/// The port accumulator's non-HVAC sensible and radiant gains, using the same
+/// category subtraction for prepare, refresh, and their change detector.
+pub(super) fn non_hvac_sensible_radiant(thermal: &hares_types::ThermalAccumulator) -> (f64, f64) {
+    let hvac_sensible: f64 = HVAC_CATEGORIES
+        .iter()
+        .map(|&category| thermal.sensible_for_category(category))
+        .sum();
+    let hvac_radiant: f64 = HVAC_CATEGORIES
+        .iter()
+        .map(|&category| thermal.radiant_for_category(category))
+        .sum();
+    (
+        thermal.sensible_gain_w - hvac_sensible,
+        (thermal.radiant_gain_w - hvac_radiant).max(0.0),
+    )
+}
+
 impl ThermalSolver {
     /// Accumulates per-zone convective sensible heat gains from equipment ports
     /// into the input vector at the corresponding zone sensible input indices.
@@ -70,66 +94,75 @@ impl ThermalSolver {
     /// equipment resides.
     pub(super) fn apply_port_radiant_inputs(&mut self, u: &mut DVector<f64>, ports: &PortSlots) {
         for thermal in &ports.thermal {
-            let radiant_w = thermal.radiant_gain_w;
-            if radiant_w <= 0.0 {
-                continue;
-            }
+            self.apply_port_radiant_gain(u, thermal.zone, thermal.radiant_gain_w);
+        }
+    }
 
-            let zone_id = thermal.zone;
-            let zone_air_idx = self
-                .zone_coupling_indices
-                .iter()
-                .find(|(z, _, _)| *z == zone_id)
-                .map(|&(_, _, idx)| idx)
-                .or_else(|| {
-                    self.wiring
-                        .zone_sensible_input_indices
-                        .get(&zone_id)
-                        .copied()
-                });
+    /// Distributes one zone's radiant port gain to its interior surfaces and
+    /// air node. Shared by the full port pass and the non-HVAC port-only
+    /// vector the ideal-capacity solve estimates late surface gains from.
+    fn apply_port_radiant_gain(
+        &mut self,
+        u: &mut DVector<f64>,
+        zone_id: hares_types::ZoneId,
+        radiant_w: f64,
+    ) {
+        if radiant_w <= 0.0 {
+            return;
+        }
+        let zone_air_idx = self
+            .zone_coupling_indices
+            .iter()
+            .find(|(z, _, _)| *z == zone_id)
+            .map(|&(_, _, idx)| idx)
+            .or_else(|| {
+                self.wiring
+                    .zone_sensible_input_indices
+                    .get(&zone_id)
+                    .copied()
+            });
 
-            // Prefer interior_lwr_zones (ScriptF mode, has full surface info
-            // with emissivity and driving_temp), fall back to
-            // interior_solar_zones (StarMesh mode, has area/absorptance/
-            // radiation_frac).
-            if let Some(zone_cfg) = self
-                .config
-                .interior_lwr_zones
-                .iter()
-                .find(|z| z.zone_id == zone_id)
-            {
-                distribute_radiant_lwr_surfaces(
-                    u,
-                    radiant_w,
-                    zone_air_idx,
-                    &zone_cfg.surfaces,
-                    &mut self.radiant_weights_buf,
-                );
-                continue;
-            }
+        // Prefer interior_lwr_zones (ScriptF mode, has full surface info
+        // with emissivity and driving_temp), fall back to
+        // interior_solar_zones (StarMesh mode, has area/absorptance/
+        // radiation_frac).
+        if let Some(zone_cfg) = self
+            .config
+            .interior_lwr_zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+        {
+            distribute_radiant_lwr_surfaces(
+                u,
+                radiant_w,
+                zone_air_idx,
+                &zone_cfg.surfaces,
+                &mut self.radiant_weights_buf,
+            );
+            return;
+        }
 
-            if let Some(zone_cfg) = self
-                .config
-                .interior_solar_zones
-                .iter()
-                .find(|z| z.zone_id == zone_id)
-            {
-                distribute_radiant_solar_surfaces(
-                    u,
-                    radiant_w,
-                    zone_air_idx,
-                    &zone_cfg.surfaces,
-                    &mut self.radiant_weights_buf,
-                );
-                continue;
-            }
+        if let Some(zone_cfg) = self
+            .config
+            .interior_solar_zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+        {
+            distribute_radiant_solar_surfaces(
+                u,
+                radiant_w,
+                zone_air_idx,
+                &zone_cfg.surfaces,
+                &mut self.radiant_weights_buf,
+            );
+            return;
+        }
 
-            // No surface info for this zone: dump all radiant gain to zone air.
-            if let Some(idx) = zone_air_idx
-                && idx < u.len()
-            {
-                u[idx] += radiant_w;
-            }
+        // No surface info for this zone: dump all radiant gain to zone air.
+        if let Some(idx) = zone_air_idx
+            && idx < u.len()
+        {
+            u[idx] += radiant_w;
         }
     }
 }
@@ -197,6 +230,300 @@ impl ThermalSolver {
                     // exact pin (meters minus receipt == the explained
                     // gap) goes red on the dropped joule instead of
                     // letting it hide inside the glazing back-out.
+                }
+            }
+        }
+        (injected_w, glazing_out_w)
+    }
+}
+
+impl ThermalSolver {
+    /// Applies the full thermal-port passes to `u` and, in the same traversal,
+    /// builds the non-HVAC port-only input vector `non_hvac_u`. Every add per
+    /// vector follows the same arithmetic order as the separate passes.
+    #[inline(never)]
+    pub(super) fn apply_port_inputs_and_non_hvac(
+        &mut self,
+        u: &mut DVector<f64>,
+        non_hvac_u: &mut DVector<f64>,
+        ports: &PortSlots,
+        is_winter: bool,
+    ) {
+        if ports.thermal.is_empty() {
+            return;
+        }
+        for thermal in &ports.thermal {
+            let idx = self
+                .zone_coupling_indices
+                .iter()
+                .find(|(z, _, _)| *z == thermal.zone)
+                .map(|&(_, _, idx)| idx)
+                .or_else(|| {
+                    self.wiring
+                        .zone_sensible_input_indices
+                        .get(&thermal.zone)
+                        .copied()
+                });
+            if let Some(idx) = idx
+                && idx < u.len()
+            {
+                u[idx] += thermal.sensible_gain_w;
+                non_hvac_u[idx] += non_hvac_sensible_radiant(thermal).0;
+            } else {
+                #[cfg(feature = "observe")]
+                tracing::warn!(
+                    zone = %thermal.zone,
+                    sensible_w = thermal.sensible_gain_w,
+                    "thermal contribution dropped: zone has no sensible input index in solver wiring"
+                );
+            }
+        }
+        for thermal in &ports.thermal {
+            let full_w = thermal.radiant_gain_w;
+            let non_hvac_w = non_hvac_sensible_radiant(thermal).1;
+            self.apply_port_radiant_pair(u, non_hvac_u, thermal.zone, full_w, non_hvac_w);
+        }
+        self.apply_port_shortwave_inputs_pair(u, non_hvac_u, ports, is_winter);
+    }
+
+    fn apply_port_radiant_pair(
+        &mut self,
+        u_full: &mut DVector<f64>,
+        u_non_hvac: &mut DVector<f64>,
+        zone_id: hares_types::ZoneId,
+        full_w: f64,
+        non_hvac_w: f64,
+    ) {
+        let full_active = full_w > 0.0;
+        let non_hvac_active = non_hvac_w > 0.0;
+        if !full_active && !non_hvac_active {
+            return;
+        }
+        let zone_air_idx = self
+            .zone_coupling_indices
+            .iter()
+            .find(|(z, _, _)| *z == zone_id)
+            .map(|&(_, _, idx)| idx)
+            .or_else(|| {
+                self.wiring
+                    .zone_sensible_input_indices
+                    .get(&zone_id)
+                    .copied()
+            });
+
+        if let Some(zone_cfg) = self
+            .config
+            .interior_lwr_zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+        {
+            self.radiant_weights_buf.clear();
+            self.radiant_weights_buf
+                .resize(zone_cfg.surfaces.len(), 0.0);
+            let mut total_weight = 0.0;
+            for (i, s) in zone_cfg.surfaces.iter().enumerate() {
+                let w = if s.driving_temp.is_none() {
+                    s.area_m2 * s.emissivity
+                } else {
+                    0.0
+                };
+                self.radiant_weights_buf[i] = w;
+                total_weight += w;
+            }
+            let mut air_full = 0.0;
+            let mut air_non_hvac = 0.0;
+            let same_gain =
+                full_active && non_hvac_active && full_w.to_bits() == non_hvac_w.to_bits();
+            if total_weight > 0.0 {
+                for (s, &w) in zone_cfg
+                    .surfaces
+                    .iter()
+                    .zip(self.radiant_weights_buf.iter())
+                {
+                    if w > 0.0 {
+                        if same_gain {
+                            let q = full_w * w / total_weight;
+                            if s.input_index < u_full.len() {
+                                let contribution = q * s.radiation_frac;
+                                u_full[s.input_index] += contribution;
+                                if s.input_index < u_non_hvac.len() {
+                                    u_non_hvac[s.input_index] += contribution;
+                                }
+                            }
+                            let air = q * (1.0 - s.radiation_frac);
+                            air_full += air;
+                            air_non_hvac += air;
+                        } else {
+                            if full_active {
+                                let q = full_w * w / total_weight;
+                                if s.input_index < u_full.len() {
+                                    u_full[s.input_index] += q * s.radiation_frac;
+                                }
+                                air_full += q * (1.0 - s.radiation_frac);
+                            }
+                            if non_hvac_active {
+                                let q = non_hvac_w * w / total_weight;
+                                if s.input_index < u_non_hvac.len() {
+                                    u_non_hvac[s.input_index] += q * s.radiation_frac;
+                                }
+                                air_non_hvac += q * (1.0 - s.radiation_frac);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if full_active {
+                    air_full = full_w;
+                }
+                if non_hvac_active {
+                    air_non_hvac = non_hvac_w;
+                }
+            }
+            if let Some(idx) = zone_air_idx {
+                if full_active && idx < u_full.len() {
+                    u_full[idx] += air_full;
+                }
+                if non_hvac_active && idx < u_non_hvac.len() {
+                    u_non_hvac[idx] += air_non_hvac;
+                }
+            }
+            return;
+        }
+
+        if let Some(zone_cfg) = self
+            .config
+            .interior_solar_zones
+            .iter()
+            .find(|z| z.zone_id == zone_id)
+        {
+            self.radiant_weights_buf.clear();
+            self.radiant_weights_buf
+                .resize(zone_cfg.surfaces.len(), 0.0);
+            let mut total_weight = 0.0;
+            for (i, s) in zone_cfg.surfaces.iter().enumerate() {
+                let w = if s.input_index.is_some() {
+                    s.area_m2 * s.solar_absorptance
+                } else {
+                    0.0
+                };
+                self.radiant_weights_buf[i] = w;
+                total_weight += w;
+            }
+            let mut air_full = 0.0;
+            let mut air_non_hvac = 0.0;
+            let same_gain =
+                full_active && non_hvac_active && full_w.to_bits() == non_hvac_w.to_bits();
+            if total_weight > 0.0 {
+                for (s, &w) in zone_cfg
+                    .surfaces
+                    .iter()
+                    .zip(self.radiant_weights_buf.iter())
+                {
+                    if w > 0.0 && s.input_index.is_some() {
+                        if same_gain {
+                            let q = full_w * w / total_weight;
+                            let contribution = q * s.radiation_frac;
+                            if let Some(idx) = s.input_index {
+                                if idx < u_full.len() {
+                                    u_full[idx] += contribution;
+                                }
+                                if idx < u_non_hvac.len() {
+                                    u_non_hvac[idx] += contribution;
+                                }
+                            }
+                            let air = q * (1.0 - s.radiation_frac);
+                            air_full += air;
+                            air_non_hvac += air;
+                        } else {
+                            if full_active {
+                                let q = full_w * w / total_weight;
+                                if let Some(idx) = s.input_index
+                                    && idx < u_full.len()
+                                {
+                                    u_full[idx] += q * s.radiation_frac;
+                                }
+                                air_full += q * (1.0 - s.radiation_frac);
+                            }
+                            if non_hvac_active {
+                                let q = non_hvac_w * w / total_weight;
+                                if let Some(idx) = s.input_index
+                                    && idx < u_non_hvac.len()
+                                {
+                                    u_non_hvac[idx] += q * s.radiation_frac;
+                                }
+                                air_non_hvac += q * (1.0 - s.radiation_frac);
+                            }
+                        }
+                    }
+                }
+            } else {
+                if full_active {
+                    air_full = full_w;
+                }
+                if non_hvac_active {
+                    air_non_hvac = non_hvac_w;
+                }
+            }
+            if let Some(idx) = zone_air_idx {
+                if full_active && idx < u_full.len() {
+                    u_full[idx] += air_full;
+                }
+                if non_hvac_active && idx < u_non_hvac.len() {
+                    u_non_hvac[idx] += air_non_hvac;
+                }
+            }
+            return;
+        }
+
+        if let Some(idx) = zone_air_idx {
+            if full_active && idx < u_full.len() {
+                u_full[idx] += full_w;
+            }
+            if non_hvac_active && idx < u_non_hvac.len() {
+                u_non_hvac[idx] += non_hvac_w;
+            }
+        }
+    }
+
+    fn apply_port_shortwave_inputs_pair(
+        &mut self,
+        u_full: &mut DVector<f64>,
+        u_non_hvac: &mut DVector<f64>,
+        ports: &PortSlots,
+        is_winter: bool,
+    ) -> (f64, f64) {
+        let mut injected_w = 0.0;
+        let mut glazing_out_w = 0.0;
+        for thermal in &ports.thermal {
+            let shortwave_w = thermal.shortwave_gain_w;
+            if shortwave_w <= 0.0 {
+                continue;
+            }
+            let distributed = self.distribute_transmitted_solar_pair(
+                u_full,
+                u_non_hvac,
+                thermal.zone,
+                is_winter,
+                0.0,
+                shortwave_w,
+                0.0,
+                0.0,
+            );
+            match distributed {
+                Some((injected, glazing_out)) => {
+                    injected_w += injected;
+                    glazing_out_w += glazing_out;
+                }
+                None => {
+                    if let Some(&idx) = self.wiring.zone_sensible_input_indices.get(&thermal.zone)
+                        && idx < u_full.len()
+                    {
+                        u_full[idx] += shortwave_w;
+                        if idx < u_non_hvac.len() {
+                            u_non_hvac[idx] += shortwave_w;
+                        }
+                        injected_w += shortwave_w;
+                    }
                 }
             }
         }

@@ -6630,6 +6630,20 @@ impl Dwelling {
         self.finish_dispatch_pass(gate, dispatched)
     }
 
+    /// Applies the solver-derived ideal-capacity batch already staged in
+    /// `actor_dispatch_buf` directly, without a round trip through the tier
+    /// queues.
+    fn dispatch_ideal_reconciliation_batch(&mut self) -> Result<()> {
+        let mut gate = self.rejection_gate();
+        let dispatched = self.control_dispatcher.dispatch_ideal_reconciliation_batch(
+            &mut self.actor_dispatch_buf,
+            &mut self.equipment,
+            &mut self.warnings,
+            &mut gate,
+        );
+        self.finish_dispatch_pass(gate, dispatched)
+    }
+
     /// One observed dispatch pass under the run's health policy: the
     /// dispatched signals append to `signals` (the step's merge target,
     /// cleared once per step by its holder) and the pass's own same-tier
@@ -9069,12 +9083,22 @@ destination = "memory"
             delta,
         );
 
+        assert_eq!(
+            dwelling
+                .thermal_solver()
+                .last_prepared_natural_vent_flow_m3_s(),
+            0.0,
+            "this fixture's steady step has no open-window natural-ventilation flow, so \
+             the interlock consumes no early ideal-capacity solve"
+        );
         // The captured content is unchanged: every pass's signals in
         // dispatch order over the pre-pass's conflict list.
         // Steady-step dispatch for cz6b_pv_battery_ev: 2 cycling HVAC units
         // (ASHP Heater, ASHP Cooler) × 2 thermal-port zones (Indoor + vented-attic
-        // duct zone) NonHvacZoneInput signals, plus IdealCapacity (ASHP Heater),
-        // SelfConsumption (Battery), and SOCTarget (Electric Vehicle) = 7 signals.
+        // duct zone) NonHvacZoneInput signals, one IdealCapacity dispatch for
+        // the ASHP Heater (the pre-thermal port refresh solve, since the
+        // zero-flow interlock defers the Step 1e solve), SelfConsumption
+        // (Battery), and SOCTarget (Electric Vehicle) = 7 signals.
         let snapshots = dwelling.drain_observations();
         let last = snapshots
             .last()
@@ -9088,8 +9112,8 @@ destination = "memory"
             post.signals.len(),
             7,
             "the step's seven dispatched signals (4 NonHvacZoneInput across \
-             2 thermal-port zones × 2 cycling HVAC units + IdealCapacity + \
-             SelfConsumption + SOCTarget)"
+             2 thermal-port zones × 2 cycling HVAC units + 1 IdealCapacity \
+             pre-thermal refresh solve, + SelfConsumption + SOCTarget)"
         );
         assert!(
             post.signals.iter().all(|s| s.delivered),
@@ -9102,6 +9126,14 @@ destination = "memory"
                 .count(),
             4,
             "two cycling HVAC units × two thermal-port zones (Indoor + attic duct zone)"
+        );
+        assert_eq!(
+            post.signals
+                .iter()
+                .filter(|s| matches!(s.signal, ControlSignal::IdealCapacity { .. }))
+                .count(),
+            1,
+            "the ASHP Heater's pre-thermal refresh solve when the zero-flow interlock defers Step 1e"
         );
         assert!(
             post.same_tier_conflicts.is_empty(),
@@ -22853,10 +22885,10 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: a day's temperature residual lies in (0.4, 0.5] (the day-7
-    /// daily-max residual 0.408 and daily-min residual 0.484), so the looser
-    /// tolerance stops one day earlier. The measured day counts are pinned
-    /// exactly.
+    /// 900FF: after the gross south wall and rural terrain fixture
+    /// corrections its day-temperature residual separates at 0.2 C versus
+    /// 0.1 C, so the looser tolerance stops two days earlier. The measured
+    /// day counts are pinned exactly for the combined operator.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -22887,18 +22919,18 @@ latent_gain_fraction = 0.08
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        let days_at_05 = bestest_days(0.5);
-        let days_at_04 = bestest_days(0.4);
+        let days_at_02 = bestest_days(0.2);
+        let days_at_01 = bestest_days(0.1);
         assert_eq!(
-            days_at_05, 7,
-            "the temperature tolerance 0.5 accepts the day-7 residuals (dmax 0.408, dmin 0.484)"
+            days_at_02, 9,
+            "the temperature tolerance 0.2 accepts the day-9 residuals"
         );
         assert_eq!(
-            days_at_04, 8,
-            "the default 0.4 rejects the day-7 daily-min residual 0.484 and runs one more day"
+            days_at_01, 11,
+            "the tighter 0.1 tolerance rejects the day-9 residuals and runs two more days"
         );
         assert!(
-            days_at_05 < days_at_04,
+            days_at_02 < days_at_01,
             "the looser tolerance stops earlier"
         );
     }
@@ -22957,7 +22989,7 @@ latent_gain_fraction = 0.08
 
     /// The minimum-day-count test's candidate is the leap fixture: with live
     /// exterior convection and dynamic HPXML duct losses the warm-up transient
-    /// converges on day 2; min_days = 5 still runs exactly five days.
+    /// converges on day 3; min_days = 5 still runs exactly five days.
     #[test]
     fn warmup_min_days_is_honoured() {
         let default_days = {
@@ -22975,13 +23007,13 @@ latent_gain_fraction = 0.08
                     ..
                 } => {
                     assert!(converged);
-                    assert_eq!(*days_run, 2, "the leap candidate converges on day 2");
+                    assert_eq!(*days_run, 3, "the leap candidate converges on day 3");
                     *days_run
                 }
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        assert_eq!(default_days, 2);
+        assert_eq!(default_days, 3);
 
         let config = parity_candidate(
             "cz4a_ashp_hpwh",
@@ -24117,8 +24149,9 @@ occupancy = 1.0
         );
     }
 
-    /// A NaN sensible gain into an unconditioned zone during warm-up fails
-    /// the run: the zone NaN check covers every zone, warm-up included.
+    /// A NaN sensible gain into a conditioned dwelling during warm-up fails
+    /// closed in the coupled input path: the Woodbury input validator rejects
+    /// the NaN before it can corrupt the state.
     #[test]
     fn nan_zone_temperature_during_warmup_fails() {
         let mut dwelling = bestest_dwelling();
@@ -24138,11 +24171,42 @@ occupancy = 1.0
             .expect_err("a NaN zone temperature during warm-up must fail the run");
 
         assert!(
+            matches!(&err, HaresError::Envelope(_)),
+            "the coupled input validator must reject the non-finite zone input: {err:?}"
+        );
+    }
+
+    /// An uncoupled dwelling propagates a NaN sensible gain into the zone
+    /// temperature during warm-up, and the step pipeline's
+    /// `zone_temperature_nan` invariant fires for the unconditioned warm-up
+    /// zone.
+    #[test]
+    fn nan_zone_temperature_during_warmup_fails_uncoupled_pipeline_invariant() {
+        let mut dwelling = Dwelling::from_toml_config_with_reports(
+            &bestest_fixture_path("195.toml"),
+            Some(Vec::new()),
+        )
+        .expect("build uncoupled 195 dwelling");
+        dwelling.zone_is_conditioned = vec![false];
+        let mut eq = NanThermalGainEquipment::new("NanGain", ZoneId(1));
+        eq.init(&EquipmentConfig::default(), &dwelling.latest_env)
+            .expect("init");
+        replace_equipment_for_test(&mut dwelling, vec![Box::new(eq)]);
+
+        let err = dwelling
+            .run_warmup_converged(&hares_input::WarmupConfig {
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            })
+            .expect_err("a NaN zone temperature during warm-up must fail the run");
+
+        assert!(
             matches!(
                 &err,
-                HaresError::InvariantViolation { check_name, .. } if check_name == "zone_temperature_nan"
+                HaresError::InvariantViolation { check_name, .. }
+                    if *check_name == "zone_temperature_nan"
             ),
-            "got: {err:?}"
+            "the warm-up pipeline must trip zone_temperature_nan, got: {err:?}"
         );
     }
 

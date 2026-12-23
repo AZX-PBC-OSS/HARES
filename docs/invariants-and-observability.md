@@ -260,6 +260,7 @@ StepSnapshot
 ├── timestamp: DateTime<FixedOffset>
 └── phases: PhaseSnapshots
     ├── post_environment:          Option<EnvironmentCapture>
+    ├── post_dispatch:             Option<DispatchCapture>
     ├── post_nonthermal_equipment: Option<EquipmentPhaseCapture>
     ├── post_thermal_equipment:    Option<EquipmentPhaseCapture>
     ├── post_solvers:              Option<SolverCapture>
@@ -273,6 +274,15 @@ the starting conditions before equipment runs.
 
 - Outdoor conditions: `outdoor_temp_c`, `ghi_w_m2`, `wind_speed_m_s`, `mains_temp_c`
 - Zone state vectors: `zone_temps_c`, `zone_humidity_ratios` (both `Vec<(ZoneId, f64)>`)
+
+#### DispatchCapture
+
+Captured after control dispatch and updated by later ideal-capacity
+reconciliation before thermal delivery. `signals` records every dispatched
+control signal in dispatch order with its target, priority, and delivery
+outcome, including any earlier ideal-capacity solve when the interlock runs
+one and the pre-thermal refresh. `same_tier_conflicts` records same-priority
+requests whose outcome depends on their FIFO order.
 
 #### EquipmentPhaseCapture
 

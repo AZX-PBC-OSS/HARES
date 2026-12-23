@@ -231,15 +231,26 @@ def test_input_identity_against_the_fixture_toml() -> None:
             assert boundary["solar_absorptance"] == script.SOLAR_ABSORPTANCE
             assert boundary["emittance"] == script.EMITTANCE
 
-    # Boundary areas and orientations: four walls, the roof, the floor.
+    # Boundary areas and orientations: four walls, the roof, the floor. The
+    # fixture declares each wall's gross area; the attached south windows
+    # deduct 12.0 m2 from the 21.6 m2 gross wall, leaving the 9.6 m2 net opaque
+    # south wall the OCHRE construction carries.
     walls = {b["id"]: b for b in fixture["boundaries"] if b["boundary_type"] == "Wall"}
     expected_walls = {
-        "south-wall": 9.6,
+        "south-wall": 21.6,
         "north-wall": 21.6,
         "east-wall": 16.2,
         "west-wall": 16.2,
     }
     assert {k: v["area_m2"] for k, v in walls.items()} == expected_walls
+    south_windows_area = sum(
+        window["area_m2"]
+        for window in fixture["windows"]
+        if window.get("attached_to_wall_id") == "south-wall"
+    )
+    assert walls["south-wall"]["area_m2"] - south_windows_area == pytest.approx(
+        script.WALL_AREAS_M2[0]
+    )
     assert [walls[k]["azimuth_deg"] for k in expected_walls] == [
         float(a) for a in script.WALL_AZIMUTHS_DEG
     ]

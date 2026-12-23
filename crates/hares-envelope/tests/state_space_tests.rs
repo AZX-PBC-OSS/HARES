@@ -7,8 +7,9 @@
 use std::collections::HashMap;
 
 use hares_envelope::{
-    BoundaryInput, BuildingRC, ExteriorTarget, InteriorLwrMethod, LayerInput, NodeId,
-    OutputMapping, RCNetwork, StateSpaceModel, ZoneInput, assemble_building_rc,
+    BoundaryInput, BuildingRC, ColumnCoupling, ExteriorTarget, InteriorLwrMethod, LayerInput,
+    NodeId, OutputMapping, RCNetwork, ScalarSolveTarget, SolveScratch, StateSpaceModel,
+    WoodburyScratch, ZoneInput, assemble_building_rc, coalesce_column_couplings,
     derive_zone_capacitances, discretize_auto, discretize_zoh, eigenvalue_check, matrix_exp,
     parallel_resistance,
 };
@@ -534,4 +535,703 @@ fn discretization_matches_direct_lu_reference_on_star_mesh_and_lwr_networks() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Full-column Woodbury coupling oracles
+// ---------------------------------------------------------------------------
+
+fn exact_zoh_matrices(
+    a_c: &DMatrix<f64>,
+    b_c: &DMatrix<f64>,
+    dt: f64,
+) -> (DMatrix<f64>, DMatrix<f64>) {
+    let a_d = matrix_exp(&(a_c * dt)).expect("exact matrix exponential");
+    let identity = DMatrix::<f64>::identity(a_c.nrows(), a_c.ncols());
+    let rhs = (&a_d - &identity) * b_c;
+    let b_d = a_c.clone().lu().solve(&rhs).expect("exact ZOH solve");
+    (a_d, b_d)
+}
+
+/// Two-node RC model with a direct zone-air injection column at input 0 and
+/// direct mass injection at input 2. Input 1 drives the outdoor ambient via
+/// the envelope conductances.
+fn two_node_coupling_model(
+    dt: f64,
+    c_zone: f64,
+    c_mass: f64,
+    g_zone_mass: f64,
+    g_zone_out: f64,
+    g_mass_out: f64,
+) -> (StateSpaceModel, DMatrix<f64>, DMatrix<f64>) {
+    let a_c = DMatrix::from_row_slice(
+        2,
+        2,
+        &[
+            -(g_zone_mass + g_zone_out) / c_zone,
+            g_zone_mass / c_zone,
+            g_zone_mass / c_mass,
+            -(g_zone_mass + g_mass_out) / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        2,
+        3,
+        &[
+            1.0 / c_zone,
+            g_zone_out / c_zone,
+            0.0,
+            0.0,
+            g_mass_out / c_mass,
+            1.0 / c_mass,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 2,
+        node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+        input_to_output: vec![],
+    };
+    let model =
+        StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping).expect("two-node model builds");
+    (model, a_c, b_c)
+}
+
+fn dense_column_coupling_step(
+    model: &StateSpaceModel,
+    x: &DVector<f64>,
+    u: &DVector<f64>,
+    couplings: &[ColumnCoupling],
+) -> DVector<f64> {
+    let x_raw = model.n_mat() * x + model.b_eff() * u;
+    let m = couplings.len();
+    if m == 0 {
+        return x_raw;
+    }
+    let mut matrix = DMatrix::<f64>::identity(m, m);
+    for k in 0..m {
+        for l in 0..m {
+            matrix[(k, l)] += couplings[k].conductance_w_k
+                * model.b_eff()[(couplings[k].state_idx, couplings[l].input_col)];
+        }
+    }
+    let mut rhs = DVector::zeros(m);
+    for k in 0..m {
+        rhs[k] = couplings[k].conductance_w_k
+            * (couplings[k].driving_temp_c - x_raw[couplings[k].state_idx]);
+    }
+    let q = matrix.lu().solve(&rhs).expect("dense oracle solves");
+    let mut x_next = x_raw;
+    for k in 0..m {
+        let col = couplings[k].input_col;
+        for row in 0..model.state_dim() {
+            x_next[row] += q[k] * model.b_eff()[(row, col)];
+        }
+    }
+    x_next
+}
+
+#[test]
+fn column_coupling_is_exact_dc_fixed_point_across_conductance_and_timestep() {
+    let c_zone = 1.2e6;
+    let c_mass = 1.5e7;
+    let (_, a_c, b_c) = two_node_coupling_model(60.0, c_zone, c_mass, 300.0, 50.0, 30.0);
+    let u = DVector::from_row_slice(&[2000.0, -5.0, 0.0]);
+    let t_out = u[1];
+    for h in [50.0_f64, 200.0, 1000.0, 5000.0] {
+        let zone_only = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: h,
+            driving_temp_c: t_out,
+        }];
+        let both = [
+            ColumnCoupling {
+                state_idx: 0,
+                input_col: 0,
+                conductance_w_k: h,
+                driving_temp_c: t_out,
+            },
+            ColumnCoupling {
+                state_idx: 1,
+                input_col: 2,
+                conductance_w_k: h,
+                driving_temp_c: t_out,
+            },
+        ];
+        for (couplings, coupled_mass) in [(&zone_only[..], false), (&both[..], true)] {
+            let mut a_exact = a_c.clone();
+            a_exact[(0, 0)] -= h / c_zone;
+            let mut force = &b_c * &u;
+            force[0] += h * t_out / c_zone;
+            if coupled_mass {
+                a_exact[(1, 1)] -= h / c_mass;
+                force[1] += h * t_out / c_mass;
+            }
+            let x_dc = (-a_exact)
+                .lu()
+                .solve(&force)
+                .expect("DC equilibrium solves");
+            let scale = x_dc.iter().fold(1.0_f64, |acc, value| acc.max(value.abs()));
+            for dt in [60.0_f64, 300.0, 900.0, 3600.0, 36000.0] {
+                let (model, _, _) = two_node_coupling_model(dt, c_zone, c_mass, 300.0, 50.0, 30.0);
+                let mut scratch = WoodburyScratch::new(model.state_dim(), couplings.len());
+                let mut out = DVector::zeros(model.state_dim());
+                model
+                    .step_with_column_coupling_into(&x_dc, &u, couplings, &mut scratch, &mut out)
+                    .expect("DC fixed point step succeeds");
+                let max_error = (0..out.len())
+                    .map(|row| (out[row] - x_dc[row]).abs())
+                    .fold(0.0_f64, f64::max);
+                assert!(
+                    max_error / scale * 100.0 < 1e-9,
+                    "H={h} dt={dt} coupled_mass={coupled_mass}: relative error {:.3e}%",
+                    max_error / scale * 100.0
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn two_node_thirty_day_benchmark_tracks_exact_zoh_dynamics() {
+    let c_zone = 1.0e8;
+    let c_mass = 4.0e8;
+    let h = 50.0;
+    let dt_cases = [3600.0_f64, 1800.0, 900.0, 300.0];
+    for dt in dt_cases {
+        let (model, a_c, b_c) = two_node_coupling_model(dt, c_zone, c_mass, 250.0, 40.0, 25.0);
+        let mut a_exact = a_c.clone();
+        a_exact[(0, 0)] -= h / c_zone;
+        let mut b_exact = b_c.clone();
+        b_exact[(0, 1)] += h / c_zone;
+        let (a_d_exact, b_d_exact) = exact_zoh_matrices(&a_exact, &b_exact, dt);
+        let mut x_exact = DVector::from_row_slice(&[22.0, 18.0]);
+        let mut x_coupled = x_exact.clone();
+        let mut scratch = WoodburyScratch::new(2, 1);
+        let mut out = DVector::zeros(2);
+        let steps = (30.0 * 86400.0 / dt).round() as usize;
+        for step in 0..steps {
+            let t = step as f64 * dt;
+            let phase = 2.0 * std::f64::consts::PI * t / 86400.0;
+            let outdoor = 10.0 + 12.0 * phase.sin();
+            let heat = 500.0 + 300.0 * (phase + 1.0).sin();
+            let u = DVector::from_row_slice(&[heat, outdoor, 0.0]);
+            x_exact = &a_d_exact * &x_exact + &b_d_exact * &u;
+            let coupling = [ColumnCoupling {
+                state_idx: 0,
+                input_col: 0,
+                conductance_w_k: h,
+                driving_temp_c: outdoor,
+            }];
+            model
+                .step_with_column_coupling_into(&x_coupled, &u, &coupling, &mut scratch, &mut out)
+                .expect("benchmark step succeeds");
+            x_coupled.copy_from(&out);
+        }
+        let scale = x_exact
+            .iter()
+            .fold(1.0_f64, |acc, value| acc.max(value.abs()));
+        let max_error = (0..2)
+            .map(|row| (x_coupled[row] - x_exact[row]).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_error / scale * 100.0 < 0.01,
+            "dt={dt}: relative error {:.5}% exceeds 0.01%",
+            max_error / scale * 100.0
+        );
+    }
+}
+
+fn stiff_three_node_model(dt: f64) -> (StateSpaceModel, DMatrix<f64>, DMatrix<f64>) {
+    let c_zone = 1.2e5;
+    let c_attic = 3.0e4;
+    let c_mass = 8.0e6;
+    let g_za = 150.0;
+    let g_zm = 200.0;
+    let g_am = 100.0;
+    let g_zo = 20.0;
+    let g_ao = 150.0;
+    let g_mo = 20.0;
+    let a_c = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            -(g_za + g_zm + g_zo) / c_zone,
+            g_za / c_zone,
+            g_zm / c_zone,
+            g_za / c_attic,
+            -(g_za + g_am + g_ao) / c_attic,
+            g_am / c_attic,
+            g_zm / c_mass,
+            g_am / c_mass,
+            -(g_zm + g_am + g_mo) / c_mass,
+        ],
+    );
+    let b_c = DMatrix::from_row_slice(
+        3,
+        3,
+        &[
+            1.0 / c_zone,
+            0.0,
+            g_zo / c_zone,
+            0.0,
+            1.0 / c_attic,
+            g_ao / c_attic,
+            0.0,
+            0.0,
+            g_mo / c_mass,
+        ],
+    );
+    let mapping = OutputMapping {
+        output_count: 3,
+        node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0), (2, 2, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt, &mapping)
+        .expect("stiff attic model builds");
+    (model, a_c, b_c)
+}
+
+#[test]
+fn stiff_three_node_vented_attic_multi_coupling_matches_exact_dynamics() {
+    let dt = 3600.0_f64;
+    let c_zone = 1.2e5;
+    let c_attic = 3.0e4;
+    let t_out = 10.0;
+    for ratio in [10.0_f64, 100.0] {
+        let h_zone = ratio * c_zone / dt;
+        let h_attic = ratio * c_attic / dt;
+        let (model, a_c, b_c) = stiff_three_node_model(dt);
+        let couplings = [
+            ColumnCoupling {
+                state_idx: 0,
+                input_col: 0,
+                conductance_w_k: h_zone,
+                driving_temp_c: t_out,
+            },
+            ColumnCoupling {
+                state_idx: 1,
+                input_col: 1,
+                conductance_w_k: h_attic,
+                driving_temp_c: t_out,
+            },
+        ];
+        let mut a_exact = a_c.clone();
+        a_exact[(0, 0)] -= h_zone / c_zone;
+        a_exact[(1, 1)] -= h_attic / c_attic;
+        let (a_d_exact, b_d_exact) = exact_zoh_matrices(&a_exact, &b_c, dt);
+        let u_exact = DVector::from_row_slice(&[h_zone * t_out, h_attic * t_out, t_out]);
+        let u = DVector::from_row_slice(&[0.0, 0.0, t_out]);
+        let mut x_exact = DVector::from_row_slice(&[30.0, 45.0, 20.0]);
+        let mut x_coupled = x_exact.clone();
+        let mut scratch = WoodburyScratch::new(3, 2);
+        let mut out = DVector::zeros(3);
+        let mut running_max = 45.0_f64;
+        for _ in 0..48 {
+            x_exact = &a_d_exact * &x_exact + &b_d_exact * &u_exact;
+            model
+                .step_with_column_coupling_into(&x_coupled, &u, &couplings, &mut scratch, &mut out)
+                .expect("stiff coupled step succeeds");
+            x_coupled.copy_from(&out);
+            for &value in x_coupled.iter() {
+                assert!(value.is_finite(), "ratio={ratio}: non-finite state {value}");
+                assert!(
+                    value >= t_out - 1e-9 && value <= 45.0 + 1e-9,
+                    "ratio={ratio}: state {value} overshoots the physical range"
+                );
+            }
+            let step_max = x_coupled.iter().fold(f64::NEG_INFINITY, |a, &b| a.max(b));
+            assert!(
+                step_max <= running_max + 1e-9,
+                "ratio={ratio}: temperature maximum increased from {running_max} to {step_max}"
+            );
+            running_max = running_max.max(step_max);
+        }
+        let scale = x_exact
+            .iter()
+            .fold(1.0_f64, |acc, value| acc.max(value.abs()));
+        let max_error = (0..3)
+            .map(|row| (x_coupled[row] - x_exact[row]).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_error / scale * 100.0 < 0.25,
+            "ratio={ratio}: relative error {:.4}% exceeds 0.25%",
+            max_error / scale * 100.0
+        );
+
+        let homogeneous = [
+            ColumnCoupling {
+                driving_temp_c: 0.0,
+                ..couplings[0]
+            },
+            ColumnCoupling {
+                driving_temp_c: 0.0,
+                ..couplings[1]
+            },
+        ];
+        let mut q_scratch = WoodburyScratch::new(3, 2);
+        model
+            .factor_column_couplings(&homogeneous, &mut q_scratch)
+            .expect("homogeneous factor succeeds");
+        let zero_u = DVector::zeros(3);
+        let mut step_map = DMatrix::zeros(3, 3);
+        let mut column = DVector::zeros(3);
+        for basis in 0..3 {
+            let mut x = DVector::zeros(3);
+            x[basis] = 1.0;
+            let n_x = model.n_mat() * &x;
+            model
+                .step_with_column_coupling_from_nx_into(&n_x, &zero_u, &mut column, &mut q_scratch)
+                .expect("homogeneous step succeeds");
+            for row in 0..3 {
+                step_map[(row, basis)] = column[row];
+            }
+        }
+        let eigenvalues = step_map.complex_eigenvalues();
+        assert!(
+            eigenvalues.iter().any(|lambda| lambda.re > 1e-6),
+            "ratio={ratio}: expected a persistent real mode, got {eigenvalues:?}"
+        );
+        for lambda in eigenvalues.iter() {
+            assert!(
+                lambda.im.abs() <= 1e-9,
+                "ratio={ratio}: complex eigenvalue {lambda:?}"
+            );
+            assert!(
+                lambda.re >= -1e-12 && lambda.re < 1.0,
+                "ratio={ratio}: eigenvalue {lambda:?} outside (0, 1) with numerical tolerance"
+            );
+        }
+    }
+}
+
+fn coupling_oracle_model() -> StateSpaceModel {
+    StateSpaceModel::from_discrete(
+        DMatrix::from_row_slice(2, 2, &[0.80, 0.05, 0.02, 0.75]),
+        DMatrix::from_row_slice(2, 2, &[0.10, 0.02, 0.03, 0.12]),
+        DMatrix::identity(2, 2),
+        DMatrix::zeros(2, 2),
+    )
+    .expect("coupling oracle model builds")
+}
+
+#[test]
+fn duplicate_pair_block_and_signed_coalescing_match_dense_oracle() {
+    let model = coupling_oracle_model();
+    let x = DVector::from_row_slice(&[22.0, 19.0]);
+    let u = DVector::from_row_slice(&[1.5, -0.5]);
+
+    let psd_block = [
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 5.0,
+            driving_temp_c: 10.0,
+        },
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 6.0,
+            driving_temp_c: 15.0,
+        },
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 4.0,
+            driving_temp_c: 20.0,
+        },
+    ];
+    let mut coalesced = Vec::with_capacity(psd_block.len());
+    coalesce_column_couplings(&psd_block, 2, 2, &mut coalesced)
+        .expect("PSD block coalescing succeeds");
+    assert_eq!(
+        coalesced.len(),
+        3,
+        "distinct temperatures must stay separate"
+    );
+    let expected = dense_column_coupling_step(&model, &x, &u, &coalesced);
+    let mut scratch = WoodburyScratch::new(2, 3);
+    let mut out = DVector::zeros(2);
+    model
+        .step_with_column_coupling_into(&x, &u, &coalesced, &mut scratch, &mut out)
+        .expect("PSD block step succeeds");
+    for row in 0..2 {
+        assert!(
+            (out[row] - expected[row]).abs() <= 1e-9,
+            "PSD block row {row}: actual={} expected={}",
+            out[row],
+            expected[row]
+        );
+    }
+
+    let cancellation_guard = [
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 100.0,
+            driving_temp_c: 20.0,
+        },
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: -100.0,
+            driving_temp_c: 10.0,
+        },
+        ColumnCoupling {
+            state_idx: 1,
+            input_col: 1,
+            conductance_w_k: -0.5,
+            driving_temp_c: 15.0,
+        },
+    ];
+    let mut coalesced = Vec::with_capacity(cancellation_guard.len());
+    coalesce_column_couplings(&cancellation_guard, 2, 2, &mut coalesced)
+        .expect("cancellation guard coalescing succeeds");
+    assert_eq!(coalesced.len(), 3);
+    let net_product: f64 = coalesced
+        .iter()
+        .map(|coupling| coupling.conductance_w_k * coupling.driving_temp_c)
+        .sum();
+    assert!(
+        net_product.abs() > 1.0,
+        "distinct driving temperatures must not cancel their net h*T_drive"
+    );
+    let expected = dense_column_coupling_step(&model, &x, &u, &coalesced);
+    let mut scratch = WoodburyScratch::new(2, 3);
+    model
+        .step_with_column_coupling_into(&x, &u, &coalesced, &mut scratch, &mut out)
+        .expect("signed residual step succeeds");
+    for row in 0..2 {
+        assert!(
+            (out[row] - expected[row]).abs() <= 1e-9,
+            "signed residual row {row}: actual={} expected={}",
+            out[row],
+            expected[row]
+        );
+    }
+}
+
+#[test]
+fn coalescing_preserves_the_raw_coupling_operator() {
+    let model = coupling_oracle_model();
+    let coupling = |state_idx, input_col, conductance_w_k, driving_temp_c| ColumnCoupling {
+        state_idx,
+        input_col,
+        conductance_w_k,
+        driving_temp_c,
+    };
+    let raw = [
+        coupling(0, 0, 2.0, 20.0),
+        coupling(0, 0, 3.0, 20.0),
+        coupling(0, 0, 4.0, 15.0),
+        coupling(0, 0, -4.0, 25.0),
+        coupling(1, 1, 7.0, 10.0),
+        coupling(1, 1, -7.0, 10.0),
+        coupling(0, 0, 1.0, -0.0),
+        coupling(0, 0, 1.0, 0.0),
+    ];
+    let mut coalesced = Vec::with_capacity(raw.len());
+    coalesce_column_couplings(&raw, 2, 2, &mut coalesced).expect("coalescing succeeds");
+    assert_eq!(coalesced.len(), 5);
+
+    let x = DVector::from_row_slice(&[22.0, 19.0]);
+    let u = DVector::from_row_slice(&[1.5, -0.5]);
+    let expected = dense_column_coupling_step(&model, &x, &u, &raw);
+    let mut scratch = WoodburyScratch::new(2, coalesced.len());
+    let mut out = DVector::zeros(2);
+    model
+        .step_with_column_coupling_into(&x, &u, &coalesced, &mut scratch, &mut out)
+        .expect("coalesced step succeeds");
+    for row in 0..2 {
+        assert_close(out[row], expected[row], 1e-10, "coalesced operator");
+    }
+}
+
+#[test]
+fn general_lu_matches_dense_oracle_when_multiple_rows_require_pivoting() {
+    // With unit conductances and diagonal coupling sites, M = I + B. The
+    // nonnegative off-diagonal entries force a row swap at both LU pivots.
+    let model = StateSpaceModel::from_discrete(
+        DMatrix::identity(3, 3) * 0.5,
+        DMatrix::from_row_slice(3, 3, &[0.0, 5.0, 0.0, 4.0, 0.0, 5.0, 3.0, 0.0, 0.0]),
+        DMatrix::identity(3, 3),
+        DMatrix::zeros(3, 3),
+    )
+    .expect("pivoting model builds");
+    let couplings = [
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 1.0,
+            driving_temp_c: 10.0,
+        },
+        ColumnCoupling {
+            state_idx: 1,
+            input_col: 1,
+            conductance_w_k: 1.0,
+            driving_temp_c: 20.0,
+        },
+        ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: 1.0,
+            driving_temp_c: 30.0,
+        },
+    ];
+    let x = DVector::zeros(3);
+    let u = DVector::zeros(3);
+    let expected = dense_column_coupling_step(&model, &x, &u, &couplings);
+    let mut scratch = WoodburyScratch::new(3, 3);
+    let mut out = DVector::zeros(3);
+    model
+        .step_with_column_coupling_into(&x, &u, &couplings, &mut scratch, &mut out)
+        .expect("pivoted step succeeds");
+    for row in 0..3 {
+        assert_close(out[row], expected[row], 1e-12, "pivoted step");
+    }
+
+    let v = DVector::from_row_slice(&[0.5, -1.5, 2.0]);
+    let expected = dense_column_response_integration(&model, &v, &couplings);
+    model
+        .column_coupling_response_into(&v, &mut out, &mut scratch)
+        .expect("pivoted response succeeds");
+    for row in 0..3 {
+        assert_close(out[row], expected[row], 1e-12, "pivoted response");
+    }
+}
+
+#[test]
+fn unified_coupled_response_matches_step_perturbation_and_closes_scalar_solves() {
+    let model = coupling_oracle_model();
+    let x = DVector::from_row_slice(&[22.0, 19.0]);
+    let u = DVector::from_row_slice(&[1.5, -0.5]);
+    let v = DVector::from_row_slice(&[0.5, -1.5]);
+    let all = [
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 2.0,
+            driving_temp_c: 10.0,
+        },
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 1.5,
+            driving_temp_c: 15.0,
+        },
+        ColumnCoupling {
+            state_idx: 1,
+            input_col: 1,
+            conductance_w_k: 1.0,
+            driving_temp_c: 20.0,
+        },
+        ColumnCoupling {
+            state_idx: 0,
+            input_col: 1,
+            conductance_w_k: 0.5,
+            driving_temp_c: 5.0,
+        },
+    ];
+    let target = ScalarSolveTarget {
+        y_target: 3.5,
+        output_index: 0,
+        input_index: 0,
+    };
+    for m in 0..=all.len() {
+        let couplings = &all[..m];
+        let mut scratch = WoodburyScratch::new(2, all.len());
+        model
+            .factor_column_couplings(couplings, &mut scratch)
+            .expect("factor succeeds");
+        let mut response = DVector::zeros(2);
+        model
+            .column_coupling_response_into(&v, &mut response, &mut scratch)
+            .expect("response succeeds");
+        let expected_response = dense_column_response_integration(&model, &v, couplings);
+        for row in 0..2 {
+            assert!(
+                (response[row] - expected_response[row]).abs() <= 1e-12,
+                "m={m} row={row}: response actual={} expected={}",
+                response[row],
+                expected_response[row]
+            );
+        }
+
+        let b_col: DVector<f64> = model.b_eff().column(1).into_owned();
+        let mut response_b = DVector::zeros(2);
+        model
+            .column_coupling_response_into(&b_col, &mut response_b, &mut scratch)
+            .expect("column response succeeds");
+        let mut u_plus = u.clone();
+        u_plus[1] += 1.0;
+        let mut out_a = DVector::zeros(2);
+        let mut out_b = DVector::zeros(2);
+        model
+            .step_with_column_coupling_into(&x, &u, couplings, &mut scratch, &mut out_a)
+            .expect("base step succeeds");
+        model
+            .step_with_column_coupling_into(&x, &u_plus, couplings, &mut scratch, &mut out_b)
+            .expect("perturbed step succeeds");
+        for row in 0..2 {
+            assert!(
+                ((out_b[row] - out_a[row]) - response_b[row]).abs() <= 1e-12,
+                "m={m} row={row}: step perturbation does not match response"
+            );
+        }
+
+        let mut solve = SolveScratch::new(2);
+        let solved = model
+            .solve_for_scalar_input_column_coupled(
+                &x,
+                &u,
+                target,
+                couplings,
+                &mut solve,
+                &mut scratch,
+            )
+            .expect("scalar solve succeeds");
+        let mut u_solved = u.clone();
+        u_solved[0] = solved;
+        let mut x_next = DVector::zeros(2);
+        model
+            .step_with_column_coupling_into(&x, &u_solved, couplings, &mut scratch, &mut x_next)
+            .expect("round-trip step succeeds");
+        let y = model.output(&x_next, &u_solved)[0];
+        assert!(
+            (y - target.y_target).abs() <= 1e-9,
+            "m={m}: scalar solve closed at {y}, target {}",
+            target.y_target
+        );
+    }
+}
+
+fn dense_column_response_integration(
+    model: &StateSpaceModel,
+    v: &DVector<f64>,
+    couplings: &[ColumnCoupling],
+) -> DVector<f64> {
+    let m = couplings.len();
+    if m == 0 {
+        return v.clone();
+    }
+    let mut matrix = DMatrix::<f64>::identity(m, m);
+    for k in 0..m {
+        for l in 0..m {
+            matrix[(k, l)] += couplings[k].conductance_w_k
+                * model.b_eff()[(couplings[k].state_idx, couplings[l].input_col)];
+        }
+    }
+    let mut rhs = DVector::zeros(m);
+    for k in 0..m {
+        rhs[k] = -couplings[k].conductance_w_k * v[couplings[k].state_idx];
+    }
+    let dq = matrix.lu().solve(&rhs).expect("dense response solves");
+    let mut out = v.clone();
+    for k in 0..m {
+        let col = couplings[k].input_col;
+        for row in 0..model.state_dim() {
+            out[row] += dq[k] * model.b_eff()[(row, col)];
+        }
+    }
+    out
 }
