@@ -848,6 +848,46 @@ impl Equipment for HeatPumpHeaterCore {
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
         self.hvac.take_warnings(out);
     }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::super::continuity::capture(&self.hvac.thermostat_fsm))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.cycle_on_steps = 0;
+        self.cycle_off_steps = 0;
+        self.defrost_active = false;
+        self.defrost_time_fraction = 0.0;
+        self.defrost_accumulator_s = 0.0;
+        self.defrost_cycle_tracker = DefrostCycleTracker::new();
+        self.pan_heater_on = false;
+        self.last_er_off_at = None;
+        self.er_was_on = false;
+        self.prev_base_setpoint = self.hvac.effective_setpoints().heating_c;
+        self.er_lockout_remaining_s = 0.0;
+        self.prev_zone_temp_c = f64::NAN;
+        self.er_soft_lockout = false;
+        self.soft_lockout_elapsed_s = 0.0;
+        self.step_er_allowed_by_lockout = false;
+        self.last_backup_er_w = None;
+        self.crankcase_heater_w = 0.0;
+        self.companion_compressor_rtf = 0.0;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.ctrl_load_fraction = 1.0;
+        self.last_nominal_draw_w = None;
+        super::super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
+    }
 }
 
 delegate_equipment!(ASHPHeater, core, HeatPumpHeaterCore);
@@ -13045,6 +13085,7 @@ mod tests {
         eq.telemetry().get(tk::BACKUP_ER_KW).unwrap_or(0.0)
     }
 
+    mod continuity_tests;
     mod crankcase_tests;
     mod defrost_power_tests;
 

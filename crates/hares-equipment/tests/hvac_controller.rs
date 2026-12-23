@@ -620,3 +620,75 @@ fn checkpoint_round_trip_preserves_event_band_configured_band_and_dr_timer() {
         }
     }
 }
+
+#[test]
+fn thermostat_hvac_classes_capture_and_apply_hvac_continuity_immediately() {
+    let registry = EquipmentRegistry::new();
+    let signal = ControlSignal::ThermalSetpoint {
+        heating_setpoint_c: Some(20.0),
+        cooling_setpoint_c: Some(26.0),
+        deadband_c: Some(1.0),
+    };
+    for spec in THERMOSTAT_HVAC_CLASSES {
+        let env = hvac_env(
+            if spec.cooling_unit { 27.0 } else { 18.0 },
+            spec.cooling_unit,
+        );
+        let cfg = hvac_config(spec.class, HvacControllerMetadata::default());
+        let mut donor = init_unit(&registry, spec.class, &cfg, &env);
+        donor
+            .apply_control(&signal)
+            .unwrap_or_else(|err| panic!("{}: donor setpoint signal rejected: {err}", spec.class));
+        let donor_setpoints = donor
+            .thermostat_setpoint_state()
+            .expect("every thermostat HVAC class reports its setpoint state");
+
+        let state = donor.capture_continuity_state().unwrap_or_else(|| {
+            panic!(
+                "{}: thermostat HVAC class must capture continuity",
+                spec.class
+            )
+        });
+
+        let mut replacement = init_unit(&registry, spec.class, &cfg, &env);
+        replacement
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{}: compatible HVAC continuity must apply: {err}",
+                    spec.class
+                )
+            });
+        assert_eq!(
+            replacement.thermostat_setpoint_state(),
+            Some(donor_setpoints),
+            "{}: setpoints and event band transfer",
+            spec.class
+        );
+        for (key, value) in replacement.telemetry().iter() {
+            assert!(
+                value.is_finite(),
+                "{}: immediate continuity telemetry {key} must be finite, got {value}",
+                spec.class
+            );
+        }
+
+        let foreign = hares_equipment::EquipmentContinuityState::WaterHeater(
+            hares_equipment::WaterHeaterContinuityState {
+                mean_tank_temp_c: 50.0,
+                draw_source_state: None,
+                mains_source_state: None,
+                appliance_draw_source_state: None,
+            },
+        );
+        let err = replacement
+            .apply_continuity_state(&foreign)
+            .expect_err("a water-heater state cannot apply to an HVAC unit");
+        assert!(
+            err.to_string().contains("water heater")
+                && err.to_string().contains("does not support"),
+            "{}: cross-domain rejection names the domain: {err}",
+            spec.class
+        );
+    }
+}

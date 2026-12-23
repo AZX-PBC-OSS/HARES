@@ -857,6 +857,17 @@ impl Equipment for AirConditioner {
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
         self.core.hvac.take_warnings(out);
     }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.core.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.core.apply_continuity_state(state)
+    }
 }
 
 impl Equipment for RoomAC {
@@ -1061,6 +1072,17 @@ impl Equipment for RoomAC {
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
         self.core.hvac.take_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.core.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.core.apply_continuity_state(state)
     }
 }
 
@@ -1325,6 +1347,44 @@ impl CoolingCore {
             .ideal_stage_cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+    }
+
+    pub(super) fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+    }
+
+    pub(super) fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.cycle_on_steps = 0;
+        self.cycle_off_steps = 0;
+        self.crankcase_heater_on = false;
+        self.crankcase_heater_w = 0.0;
+        self.last_cooling_rtf = 0.0;
+        self.last_compressor_w = 0.0;
+        self.last_nominal_draw_w = None;
+        self.last_adp_c = 0.0;
+        self.last_bypass_factor = 0.0;
+        self.cooling_oat_locked_out = false;
+        self.damper_position_fraction = 0.0;
+        self.economizer_oa_flow_m3_s = 0.0;
+        self.economizer_free_cooling_w = 0.0;
+        self.use_ideal = false;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.preview_thermostat_mode = None;
+        self.step_cooling_call = false;
+        self.ctrl_load_fraction = 1.0;
+        self.clear_ideal_stage_cache();
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {

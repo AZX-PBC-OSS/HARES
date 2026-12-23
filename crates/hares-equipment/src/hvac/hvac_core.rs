@@ -669,6 +669,33 @@ impl HvacEquipment {
         self.control_forced_off = false;
     }
 
+    /// Resets every elapsed equipment-local timer and transient step marker on
+    /// a replacement that received preserved thermostat continuity.
+    ///
+    /// Configured values (the startup Cd, speed-staging bounds, and thermostat
+    /// `min_on_time_s` / `min_off_time_s`) stay on the replacement; only
+    /// elapsed counters and previous-step state reset to the freshly
+    /// initialized baseline.
+    pub(crate) fn reset_continuity_timers(&mut self) {
+        self.runtime.duty_cycle = 0.0;
+        self.runtime.plf_state = 1.0;
+        self.runtime.startup.time_since_start_min = 0.0;
+        self.runtime.startup.was_on = false;
+        self.runtime.startup.reset_count = 0;
+        self.runtime.last_speed_index = 0;
+        self.runtime.last_speed_frac = 0.0;
+        self.runtime.time_at_current_speed_s = 0.0;
+        self.runtime.prev_zone_temp_c = None;
+        self.runtime.dr_setpoint_offset_c = 0.0;
+        self.runtime.non_hvac_input_w = 0.0;
+        self.runtime.heating_capacity_fractions.clear();
+        self.runtime.cooling_capacity_fractions.clear();
+        self.control_forced_off = false;
+        self.clear_control_preparation();
+        self.clear_duct_step_context();
+        let _ = self.take_control_error();
+    }
+
     /// Schedule column indices referenced by the thermostat's setpoint
     /// sources. The live roster retains these named slots across a handoff.
     #[must_use]

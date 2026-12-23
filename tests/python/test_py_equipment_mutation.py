@@ -3538,3 +3538,103 @@ def test_replace_ev_preserve_rejects_infeasible_capacity_and_chemistry_change():
             transfer_state=True,
         )
     assert dw.save_state() == before
+
+
+def test_replace_hvac_preserve_transfers_thermostat_state_and_resets_timers():
+    dw = make_dwelling(duration_s=7200, time_res_s=900, metrics=False, verbosity=-1)
+    target = "Gas Furnace"
+    dw.apply_control(
+        target,
+        hares.ControlSignal.thermal_setpoint(heat_c=21.0, cool_c=25.0, deadband_c=0.5),
+    )
+    dw.step()
+    dw.step()
+    donor = _equipment_telemetry(dw, target)
+    assert donor["heating_setpoint_c"] == pytest.approx(21.0, abs=1e-9)
+    assert donor["runtime_heating_setpoint_c"] == pytest.approx(21.0, abs=1e-9)
+    assert math.isfinite(donor["mode_duration_s"])
+
+    dw.replace_equipment(
+        target,
+        hares.ASHPHeater(
+            target,
+            autosize=True,
+            capacity_w=8000.0,
+            cop=4.0,
+            hp_lockout_temp_c=-5.0,
+            er_lockout_temp_c=3.5,
+            backup_capacity_w=5000.0,
+            zone_id=1,
+        ),
+        transfer_state=True,
+    )
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["heating_setpoint_c"] == pytest.approx(21.0, abs=1e-9)
+    assert preserved["runtime_heating_setpoint_c"] == pytest.approx(21.0, abs=1e-9)
+    assert preserved["cooling_setpoint_c"] == pytest.approx(
+        donor["cooling_setpoint_c"], abs=1e-9
+    )
+    for key in (
+        "min_on_time_s",
+        "min_off_time_s",
+        "mode_duration_s",
+        "time_since_start_min",
+        "startup_multiplier",
+        "defrost_accumulated_frost_s",
+        "defrost_elapsed_s",
+    ):
+        assert math.isfinite(preserved[key]), f"{key} must be finite immediately"
+    assert preserved["mode_duration_s"] == 0.0
+    assert preserved["time_since_start_min"] == 0.0
+    assert preserved["defrost_accumulated_frost_s"] == 0.0
+    assert preserved["defrost_elapsed_s"] == 0.0
+    assert preserved["startup_multiplier"] == 1.0
+
+    result = dw.step()
+    assert math.isfinite(result["net_electric_power_w"])
+
+    dw.replace_equipment(
+        target,
+        hares.ASHPHeater(
+            target,
+            autosize=True,
+            capacity_w=8000.0,
+            cop=4.0,
+            hp_lockout_temp_c=-5.0,
+            er_lockout_temp_c=3.5,
+            backup_capacity_w=5000.0,
+            zone_id=1,
+        ),
+    )
+    dw.step()
+    fresh = _equipment_telemetry(dw, target)
+    assert fresh["runtime_heating_setpoint_c"] == 0.0, (
+        "the default Fresh policy must not carry the donor runtime override"
+    )
+
+
+def test_replace_hvac_preserve_rejects_incompatible_runtime_event_band_atomically():
+    dw = make_dwelling(duration_s=3600, time_res_s=900, metrics=False, verbosity=-1)
+    dw.clear_equipment()
+    target = "Ideal Donor"
+    dw.add_equipment(
+        hares.IdealHVAC(target, autosize=True, deadband_c=1.0, zone_id=1)
+    )
+    dw.apply_control(
+        target,
+        hares.ControlSignal.thermal_setpoint(heat_c=20.0, cool_c=26.0, deadband_c=0.0),
+    )
+    dw.step()
+    before_state = dw.save_state()
+    before_model = dw.resolved_model()
+
+    with pytest.raises(HaresEquipmentError, match="Cycling"):
+        dw.replace_equipment(
+            target,
+            hares.GasFurnace(target, autosize=True, afue=0.9, zone_id=1),
+            transfer_state=True,
+        )
+    assert dw.save_state() == before_state
+    assert dw.resolved_model() == before_model
+    survivor = next(eq for eq in dw.equipment() if eq.name == target)
+    assert survivor.descriptor.equipment_type == "Ideal HVAC"

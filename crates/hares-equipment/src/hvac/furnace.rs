@@ -914,6 +914,28 @@ impl Equipment for ElectricFurnace {
         self.hvac.take_warnings(out);
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.last_nominal_draw_w = None;
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &FurnaceState {
@@ -1888,6 +1910,27 @@ impl Equipment for GasFurnace {
 
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
         self.hvac.take_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(&self.hvac.thermostat_fsm))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(&mut self.hvac, state, &self.descriptor)?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {

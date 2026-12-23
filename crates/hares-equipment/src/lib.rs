@@ -115,8 +115,8 @@ pub use config::{
     typed_payload_reads, validate_typed_payload, validate_typed_payload_detailed,
 };
 pub use continuity::{
-    BatteryContinuityState, EquipmentContinuityState, EvContinuityState, StateTransferPolicy,
-    WaterHeaterContinuityState,
+    BatteryContinuityState, EquipmentContinuityState, EvContinuityState, HvacContinuityState,
+    StateTransferPolicy, WaterHeaterContinuityState,
 };
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547ControllerSnapshot, Der1547Overrides,

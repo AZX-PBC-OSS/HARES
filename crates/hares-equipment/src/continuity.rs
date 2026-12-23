@@ -12,6 +12,7 @@ use hares_types::{EquipmentDescriptor, HaresError, ScheduleSourceState};
 
 pub use crate::battery::BatteryContinuityState;
 pub use crate::ev::EvContinuityState;
+pub use crate::hvac::HvacContinuityState;
 
 /// How a live equipment replacement initializes the incoming unit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -41,6 +42,8 @@ pub enum EquipmentContinuityState {
     Battery(BatteryContinuityState),
     /// Electrochemical and DER continuity for an electric vehicle.
     Ev(EvContinuityState),
+    /// Thermostat setpoint and schedule continuity for HVAC equipment.
+    Hvac(HvacContinuityState),
 }
 
 impl EquipmentContinuityState {
@@ -51,6 +54,7 @@ impl EquipmentContinuityState {
             Self::WaterHeater(_) => "water heater",
             Self::Battery(_) => "battery",
             Self::Ev(_) => "EV",
+            Self::Hvac(_) => "HVAC",
         }
     }
 }

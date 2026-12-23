@@ -11,7 +11,7 @@
 //! `HvacStageTable`, its `setpoints_reconciled` entry, its built-in actors
 //! and the staged schedule install together.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use hares_equipment::{
     DetachedEquipment, Equipment, EquipmentRegistry, SetpointReconciliation, StateTransferPolicy,
@@ -64,8 +64,9 @@ fn protected_schedule_column_indices(
 }
 
 /// Retires the schedule-managed derived columns exclusively owned by
-/// `removed_specs`, leaving base columns and columns still referenced by
-/// surviving specs or trait-object equipment untouched.
+/// `removed_specs` or their equipment's actual live sources, leaving base
+/// columns and columns still referenced by surviving specs or trait-object
+/// equipment untouched.
 ///
 /// The retired slots go onto the schedule's free list (or are trimmed when
 /// trailing), so a replacement's schedule injection reuses the evictee's
@@ -74,16 +75,18 @@ fn protected_schedule_column_indices(
 pub(super) fn retire_live_spec_derived_columns(
     schedule: &mut ScheduleTimeSeries,
     removed_specs: &[&EquipmentSpec],
+    removed_schedule_indices: &[usize],
     protected_specs: &[&EquipmentSpec],
     protected_equipment: &[&dyn Equipment],
 ) {
-    if removed_specs.is_empty() {
+    if removed_specs.is_empty() && removed_schedule_indices.is_empty() {
         return;
     }
     let protected = protected_schedule_column_indices(protected_specs, protected_equipment);
     let removed: HashSet<usize> = removed_specs
         .iter()
         .flat_map(|spec| referenced_schedule_column_indices(spec))
+        .chain(removed_schedule_indices.iter().copied())
         .collect();
     for index in removed {
         if protected.contains(&index) {
@@ -220,9 +223,11 @@ fn managed_derived_column_indices(
         .collect()
 }
 
-/// Detach the derived columns exclusively owned by `spec` and copy columns
-/// shared with surviving specs, so every returned box retains all of its
-/// schedule data. With `reserve_slots`, exclusively owned original indices
+/// Detach the derived columns exclusively owned by `spec` or its equipment's
+/// actual live sources, and copy columns shared with surviving referrers, so
+/// every returned box retains all of its schedule data. The actual sources
+/// matter when Preserve installed a donor's source over the candidate spec's
+/// shadowed one. With `reserve_slots`, exclusively owned original indices
 /// stay reserved until the returned box is dropped or rejoins; without it,
 /// those slots are immediately reusable by a replacement candidate and the
 /// old box relocates if it later returns. Shared originals stay live for
@@ -231,12 +236,23 @@ pub(super) fn detach_live_spec_derived_columns_for_handoff(
     schedule: &mut ScheduleTimeSeries,
     spec: EquipmentSpec,
     override_root: Value,
+    removed_schedule_indices: &[usize],
     protected_specs: &[&EquipmentSpec],
     protected_equipment: &[&dyn Equipment],
     reserve_slots: bool,
 ) -> DetachedScheduleAttachment {
     let protected = protected_schedule_column_indices(protected_specs, protected_equipment);
-    let indices = managed_derived_column_indices(schedule, &spec);
+    let indices: Vec<usize> = managed_derived_column_indices(schedule, &spec)
+        .into_iter()
+        .chain(
+            removed_schedule_indices
+                .iter()
+                .copied()
+                .filter(|index| schedule.is_managed_derived_column(*index)),
+        )
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
     let exclusive_count = indices
         .iter()
         .filter(|index| !protected.contains(index))
@@ -520,7 +536,7 @@ impl Dwelling {
                 warnings: Vec::new(),
             });
         }
-        let prepared = self.prepare_live_spec(spec, None)?;
+        let prepared = self.prepare_live_spec(spec, None, StateTransferPolicy::Fresh)?;
         let planned = self.plan_spec_add(&prepared);
         let (change, plan) = match planned {
             Ok(value) => value,
@@ -613,7 +629,7 @@ impl Dwelling {
                 warnings: Vec::new(),
             });
         }
-        let mut prepared = self.prepare_live_spec(spec, Some(name))?;
+        let mut prepared = self.prepare_live_spec(spec, Some(name), policy)?;
         if let Err(err) = super::state_transfer::transfer_continuity_state(
             self.equipment[pos].as_ref(),
             prepared.equipment.as_mut(),
@@ -638,7 +654,7 @@ impl Dwelling {
                 ));
             }
         };
-        Ok(self.commit_spec_replace(prepared, pos, name, change, plan))
+        Ok(self.commit_spec_replace(prepared, pos, name, policy, change, plan))
     }
 
     pub(super) fn local_override_root(&self) -> Value {
@@ -1200,11 +1216,13 @@ impl Dwelling {
     /// roster is touched. `replace_name` carries the target equipment's name
     /// on the replacement path so boiler-loop coupling, water-heater
     /// apportionment, and shared blower design airflow are resolved against
-    /// the surviving roster rather than the equipment being evicted.
+    /// the surviving roster rather than the equipment being evicted. `policy`
+    /// also protects an HVAC donor's live setpoint columns under `Preserve`.
     fn prepare_live_spec(
         &self,
         mut spec: EquipmentSpec,
         replace_name: Option<&str>,
+        policy: StateTransferPolicy,
     ) -> Result<PreparedLiveSpec> {
         let bp = &self.blueprint;
         let defaults = bp.inputs.defaults.store();
@@ -1304,6 +1322,12 @@ impl Dwelling {
         let mut staged_schedule = self.environment.schedule().clone();
         let mut detached_evicted = None;
         if let Some(target_name) = replace_name {
+            let evicted_schedule_indices = self
+                .equipment
+                .iter()
+                .find(|equipment| equipment.descriptor().name == target_name)
+                .map(|equipment| equipment.schedule_column_indices())
+                .unwrap_or_default();
             if let Some(evicted_spec) = self.live_equipment_specs.get(target_name) {
                 let mut protected: Vec<&EquipmentSpec> = self
                     .live_equipment_specs
@@ -1314,10 +1338,22 @@ impl Dwelling {
                 // A candidate that explicitly reuses one of the evicted unit's
                 // derived columns keeps that column alive for its own injection.
                 protected.push(&spec);
+                // HVAC Preserve copies the donor's live sources after schedule
+                // injection. Protect those actual references, not just the
+                // retained spec's, so their derived columns stay active for
+                // the replacement while the evicted box receives copies.
+                let preserve_hvac_sources = policy == StateTransferPolicy::Preserve
+                    && self
+                        .equipment
+                        .iter()
+                        .find(|equipment| equipment.descriptor().name == target_name)
+                        .is_some_and(|equipment| equipment.thermostat_axes().is_some());
                 let surviving_equipment: Vec<&dyn Equipment> = self
                     .equipment
                     .iter()
-                    .filter(|equipment| equipment.descriptor().name != target_name)
+                    .filter(|equipment| {
+                        preserve_hvac_sources || equipment.descriptor().name != target_name
+                    })
                     .map(AsRef::as_ref)
                     .collect();
                 detached_evicted = Some(DetachedRosterAttachment::SpecBacked(Box::new(
@@ -1325,6 +1361,7 @@ impl Dwelling {
                         &mut staged_schedule,
                         evicted_spec.clone(),
                         self.live_override_root_for(target_name),
+                        &evicted_schedule_indices,
                         &protected,
                         &surviving_equipment,
                         false,
@@ -1951,6 +1988,7 @@ impl Dwelling {
         mut prepared: PreparedLiveSpec,
         pos: usize,
         name: &str,
+        policy: StateTransferPolicy,
         change: super::roster::ActorRosterChange,
         plan: super::roster::RosterPlan,
     ) -> Box<dyn Equipment> {
@@ -1966,11 +2004,25 @@ impl Dwelling {
         prepared.equipment.mark_initialized();
         let new_display_name = prepared.equipment.descriptor().name.clone();
         let stage_table = prepared.stage_table.take();
-        let entry = ResolvedEquipment::from_equipment(
+        let mut entry = ResolvedEquipment::from_equipment(
             prepared.equipment.as_ref(),
             prepared.heating_setpoint,
             prepared.cooling_setpoint,
         );
+        // Preserved HVAC continuity carries the donor's live setpoint schedule
+        // sources onto the replacement, so the resolved provenance reports
+        // those same sources rather than the incoming spec's shadowed ones.
+        if policy == StateTransferPolicy::Preserve
+            && let Some(axes) = prepared.equipment.thermostat_axes()
+            && let Some(previous) = self.resolved.equipment.get(pos)
+        {
+            if axes.serves(hares_types::ThermostatAxis::Heating) {
+                entry.heating_setpoint = previous.heating_setpoint.clone();
+            }
+            if axes.serves(hares_types::ThermostatAxis::Cooling) {
+                entry.cooling_setpoint = previous.cooling_setpoint.clone();
+            }
+        }
 
         self.next_equipment_id = prepared.next_equipment_id;
         for warning in drained {

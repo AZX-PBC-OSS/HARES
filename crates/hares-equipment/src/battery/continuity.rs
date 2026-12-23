@@ -151,7 +151,7 @@ mod tests {
     use crate::battery::tests::{base_env, battery_config, typed_battery_config, warm_env};
     use crate::{Equipment, EquipmentConfig};
 
-    const KWH_J: f64 = 3.6e6;
+    const JOULES_PER_KILOWATT_HOUR: f64 = 3.6e6;
 
     fn battery(config: EquipmentConfig, env: &hares_types::EnvironmentState) -> Battery {
         let mut battery = Battery::new(config.clone());
@@ -159,8 +159,8 @@ mod tests {
         battery
     }
 
-    fn capacity_config(capacity_kwh: f64, initial_soc: f64) -> EquipmentConfig {
-        let capacity_j = capacity_kwh * KWH_J;
+    fn capacity_config(capacity_kilowatt_hours: f64, initial_soc: f64) -> EquipmentConfig {
+        let capacity_j = capacity_kilowatt_hours * JOULES_PER_KILOWATT_HOUR;
         battery_config(&[
             (super::super::KEY_CAPACITY_J, capacity_j),
             (super::super::KEY_INITIAL_SOC, initial_soc),
@@ -171,7 +171,10 @@ mod tests {
     fn same_capacity_same_chemistry_preserves_the_checkpoint_bit_stably() {
         let env = warm_env();
         let config = battery_config(&[
-            (super::super::KEY_CAPACITY_J, 10.0 * KWH_J),
+            (
+                super::super::KEY_CAPACITY_J,
+                10.0 * JOULES_PER_KILOWATT_HOUR,
+            ),
             (super::super::KEY_INITIAL_SOC, 0.6),
             (super::super::KEY_INITIAL_CELL_TEMP_C, 33.5),
         ]);
@@ -247,7 +250,7 @@ mod tests {
             .apply_continuity_state(&state)
             .expect("expanded pack preserve applies");
 
-        let new_nominal = 15.0 * KWH_J;
+        let new_nominal = 15.0 * JOULES_PER_KILOWATT_HOUR;
         assert_eq!(
             replacement.soc.to_bits(),
             0.5_f64.to_bits(),
@@ -303,7 +306,10 @@ mod tests {
         donor.soc = 0.5;
         donor.cell_temp_c = 31.25;
         let replacement_config = battery_config(&[
-            (super::super::KEY_CAPACITY_J, 15.0 * KWH_J),
+            (
+                super::super::KEY_CAPACITY_J,
+                15.0 * JOULES_PER_KILOWATT_HOUR,
+            ),
             (super::super::KEY_INITIAL_SOC, 0.5),
             (super::super::KEY_INITIAL_CELL_TEMP_C, 14.0),
         ]);
@@ -326,14 +332,14 @@ mod tests {
             .apply_continuity_state(&state)
             .expect("feasible shrink applies");
 
-        let expected = (0.7 * 10.0 * KWH_J) / (8.0 * KWH_J);
+        let expected = (0.7 * 10.0 * JOULES_PER_KILOWATT_HOUR) / (8.0 * JOULES_PER_KILOWATT_HOUR);
         assert_eq!(replacement.soc.to_bits(), expected.to_bits());
         assert_eq!(
             replacement
                 .stored_energy_j()
                 .expect("stored energy")
                 .to_bits(),
-            (0.7 * 10.0 * KWH_J).to_bits(),
+            (0.7 * 10.0 * JOULES_PER_KILOWATT_HOUR).to_bits(),
             "a shrink never destroys stored joules while the SOC stays feasible"
         );
     }
@@ -365,14 +371,20 @@ mod tests {
     fn low_out_of_bounds_conserved_soc_fails_closed() {
         let env = warm_env();
         let donor_config = battery_config(&[
-            (super::super::KEY_CAPACITY_J, 10.0 * KWH_J),
+            (
+                super::super::KEY_CAPACITY_J,
+                10.0 * JOULES_PER_KILOWATT_HOUR,
+            ),
             (super::super::KEY_MIN_SOC, 0.05),
             (super::super::KEY_INITIAL_SOC, 0.05),
         ]);
         let mut donor = battery(donor_config, &env);
         donor.soc = 0.05;
         let replacement_config = battery_config(&[
-            (super::super::KEY_CAPACITY_J, 20.0 * KWH_J),
+            (
+                super::super::KEY_CAPACITY_J,
+                20.0 * JOULES_PER_KILOWATT_HOUR,
+            ),
             (super::super::KEY_MIN_SOC, 0.15),
             (super::super::KEY_INITIAL_SOC, 0.0),
         ]);

@@ -5,6 +5,7 @@ pub mod air_conditioner;
 pub mod baseboard;
 pub mod boiler;
 pub(super) mod coil_physics;
+mod continuity;
 pub mod cooling_config;
 #[cfg(test)]
 pub(crate) mod cooling_conservation;
@@ -31,6 +32,7 @@ pub(super) mod speed_control;
 pub(super) mod staging;
 pub(super) mod thermostat;
 
+pub use continuity::HvacContinuityState;
 pub use cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };

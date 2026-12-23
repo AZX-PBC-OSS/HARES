@@ -455,6 +455,17 @@ impl Equipment for HpCooler {
     fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
         self.inner.drain_warnings(out);
     }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.inner.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.inner.apply_continuity_state(state)
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1071,6 +1082,19 @@ impl Equipment for GshpCooler {
     fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
         self.inner.drain_warnings(out);
     }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.inner.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.inner.apply_continuity_state(state)?;
+        self.last_nominal_draw_w = None;
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1645,6 +1669,19 @@ impl Equipment for WshpCooler {
 
     fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
         self.inner.drain_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.inner.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.inner.apply_continuity_state(state)?;
+        self.last_nominal_draw_w = None;
+        Ok(())
     }
 }
 

@@ -625,6 +625,9 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     // usage sites, the declared-variable declarations, and the
     // reporting-unit record fields)
     "crates/hares-equipment/src/battery/config.rs",
+    // Battery continuity copies the donor's published telemetry reporting
+    // names (telemetry-key constants).
+    "crates/hares-equipment/src/battery/continuity.rs",
     "crates/hares-equipment/src/battery/mod.rs",
     "crates/hares-equipment/src/ev/config.rs",
     "crates/hares-equipment/src/ev/mod.rs",

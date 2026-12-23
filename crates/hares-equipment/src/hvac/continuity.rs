@@ -1,0 +1,586 @@
+//! HVAC thermostat setpoint and schedule continuity across live replacement.
+//!
+//! Every thermostat-owning HVAC unit (the cycling furnace, boiler, baseboard,
+//! air-conditioner, heat-pump and cooler families, and [`IdealHvac`]) shares
+//! one typed continuity contract: the live thermostat setpoints, resolved
+//! schedule values, and setpoint schedule sources with their mutable positions
+//! transfer verbatim, while every equipment-local elapsed timer
+//! (anti-short-cycle, defrost, startup, lockout, speed staging) and the
+//! thermostat mode reset to the freshly initialized state. Solver state lives
+//! in the thermal and humidity solvers owned by the dwelling, so replacement
+//! never touches it.
+//!
+//! Compatibility is checked before any replacement state mutates: a
+//! transferred `runtime_setpoints` band must fit the replacement thermostat's
+//! `ThermostatBandClass`, the transferred setpoint pair must preserve the
+//! replacement's required minimum gap, and the transferred schedule literals
+//! must satisfy the thermostat plausibility band.
+
+use hares_types::{
+    EquipmentDescriptor, OperatingMode, ScheduleSource, Telemetry, telemetry_keys as tk,
+};
+
+use crate::hvac::thermostat::{
+    RuntimeSetpointOverride, ScheduleSetpoints, ThermalSetpoints, ThermostatFsm,
+};
+use crate::{EquipmentContinuityState, HvacEquipment};
+
+/// The validated thermostat continuity state of an HVAC unit.
+///
+/// The replacement keeps its own configured thermostat band, cycle-time
+/// bounds (`min_on_time_s`, `min_off_time_s`), capacity ladder, duct
+/// configuration, and equipment identity; only the live thermostat state
+/// transfers.
+#[derive(Clone, Debug)]
+pub struct HvacContinuityState {
+    /// The live static setpoint pair.
+    pub static_setpoints: ThermalSetpoints,
+    /// The resolved schedule setpoint pair at replacement time, when the donor
+    /// carries a schedule.
+    pub schedule_setpoints: Option<ScheduleSetpoints>,
+    /// The active runtime control override (including any explicit event
+    /// deadband), when one is in force.
+    pub runtime_setpoints: Option<RuntimeSetpointOverride>,
+    /// The donor's heating setpoint schedule source, carrying its definition
+    /// and mutable position (cursor, draw count, RNG state).
+    pub heating_setpoint_source: Option<ScheduleSource>,
+    /// The donor's cooling setpoint schedule source, carrying its definition
+    /// and mutable position.
+    pub cooling_setpoint_source: Option<ScheduleSource>,
+}
+
+impl PartialEq for HvacContinuityState {
+    fn eq(&self, other: &Self) -> bool {
+        self.static_setpoints == other.static_setpoints
+            && self.schedule_setpoints == other.schedule_setpoints
+            && self.runtime_setpoints == other.runtime_setpoints
+            && schedule_sources_equal(
+                self.heating_setpoint_source.as_ref(),
+                other.heating_setpoint_source.as_ref(),
+            )
+            && schedule_sources_equal(
+                self.cooling_setpoint_source.as_ref(),
+                other.cooling_setpoint_source.as_ref(),
+            )
+    }
+}
+
+fn schedule_sources_equal(a: Option<&ScheduleSource>, b: Option<&ScheduleSource>) -> bool {
+    if a != b {
+        return false;
+    }
+    match (a, b) {
+        (
+            Some(ScheduleSource::Stochastic { rng: a, .. }),
+            Some(ScheduleSource::Stochastic { rng: b, .. }),
+        ) => a.get_word_pos() == b.get_word_pos(),
+        (
+            Some(ScheduleSource::TimeWindows { rng_state: a, .. }),
+            Some(ScheduleSource::TimeWindows { rng_state: b, .. }),
+        ) => {
+            a.as_ref().map(|state| state.rng.get_word_pos())
+                == b.as_ref().map(|state| state.rng.get_word_pos())
+        }
+        _ => true,
+    }
+}
+
+/// Captures a thermostat's live setpoints, resolved schedule values, and
+/// schedule sources with their mutable positions.
+pub(super) fn capture(fsm: &ThermostatFsm) -> EquipmentContinuityState {
+    EquipmentContinuityState::Hvac(HvacContinuityState {
+        static_setpoints: fsm.static_setpoints,
+        schedule_setpoints: fsm.schedule_setpoints,
+        runtime_setpoints: fsm.runtime_setpoints,
+        heating_setpoint_source: fsm.heating_setpoint_source.clone(),
+        cooling_setpoint_source: fsm.cooling_setpoint_source.clone(),
+    })
+}
+
+/// Applies captured HVAC continuity to a replacement built on the shared
+/// [`HvacEquipment`] core and resets its equipment-local elapsed timers.
+pub(super) fn apply(
+    hvac: &mut HvacEquipment,
+    state: &EquipmentContinuityState,
+    descriptor: &EquipmentDescriptor,
+) -> crate::Result<()> {
+    apply_thermostat(&mut hvac.thermostat_fsm, state, descriptor)?;
+    hvac.reset_continuity_timers();
+    Ok(())
+}
+
+/// Applies captured HVAC continuity to an owner that carries its thermostat
+/// directly (for example [`IdealHvac`](super::IdealHvac)).
+pub(super) fn apply_thermostat(
+    fsm: &mut ThermostatFsm,
+    state: &EquipmentContinuityState,
+    descriptor: &EquipmentDescriptor,
+) -> crate::Result<()> {
+    let EquipmentContinuityState::Hvac(state) = state else {
+        return Err(crate::continuity::continuity_mismatch_error(
+            descriptor, state,
+        ));
+    };
+    let mut candidate = fsm.clone();
+    candidate.heating_setpoint_source = state.heating_setpoint_source.clone();
+    candidate.cooling_setpoint_source = state.cooling_setpoint_source.clone();
+    candidate.apply_preserved_continuity(state)?;
+    *fsm = candidate;
+    Ok(())
+}
+
+/// Publishes the transferred thermostat state and reset elapsed timers into
+/// the replacement's immediate telemetry snapshot, leaving keys the owning
+/// class does not declare untouched. Every written value is finite.
+pub(super) fn publish_continuity_telemetry(telemetry: &mut Telemetry, fsm: &ThermostatFsm) {
+    let effective = fsm.effective_setpoints();
+    let scheduled = fsm
+        .static_setpoints
+        .with_schedule_override(fsm.schedule_setpoints);
+    let (runtime_heating_c, runtime_cooling_c) =
+        fsm.runtime_setpoints.map_or((0.0, 0.0), |runtime| {
+            (
+                runtime.heating_c.unwrap_or(0.0),
+                runtime.cooling_c.unwrap_or(0.0),
+            )
+        });
+    for (key, value) in [
+        (tk::HEATING_SETPOINT_C, effective.heating_c),
+        (tk::COOLING_SETPOINT_C, effective.cooling_c),
+        (tk::SCHEDULE_HEATING_SETPOINT_C, scheduled.heating_c),
+        (tk::SCHEDULE_COOLING_SETPOINT_C, scheduled.cooling_c),
+        (tk::RUNTIME_HEATING_SETPOINT_C, runtime_heating_c),
+        (tk::RUNTIME_COOLING_SETPOINT_C, runtime_cooling_c),
+        (tk::MIN_ON_TIME_S, fsm.min_on_time_s),
+        (tk::MIN_OFF_TIME_S, fsm.min_off_time_s),
+        (tk::OPERATING_MODE, OperatingMode::Off.as_code()),
+        (tk::DUTY_CYCLE, 0.0),
+        (tk::PART_LOAD_RATIO, 0.0),
+        (tk::PART_LOAD_FACTOR, 1.0),
+        (tk::TIME_AT_CURRENT_SPEED_S, 0.0),
+        (tk::MODE_DURATION_S, 0.0),
+        (tk::STARTUP_MULTIPLIER, 1.0),
+        (tk::TIME_SINCE_START_MIN, 0.0),
+        (tk::STARTUP_TIMER_RESET_COUNT, 0.0),
+        (tk::DEFROST_ACTIVE, 0.0),
+        (tk::DEFROST_TIME_FRACTION, 0.0),
+        (tk::DEFROST_ACCUMULATED_FROST_S, 0.0),
+        (tk::DEFROST_ELAPSED_S, 0.0),
+        (tk::DEFROST_CYCLE_STATE, 0.0),
+        (tk::DEFROST_CAPACITY_MULTIPLIER, 1.0),
+    ] {
+        if telemetry.contains_key(key) {
+            telemetry.set(key, value);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use hares_types::{
+        EquipmentDescriptor, EquipmentId, HaresError, ScheduleSource, telemetry_keys as tk,
+    };
+
+    use hares_types::{
+        EnvironmentState, GridState, UnavailablePeriodState, WeatherState, ZoneId, ZoneState,
+    };
+
+    use super::{HvacContinuityState, apply_thermostat, capture, publish_continuity_telemetry};
+    use crate::EquipmentContinuityState;
+    use crate::hvac::thermostat::{
+        RuntimeSetpointOverride, ScheduleSetpoints, ThermalSetpoints, ThermostatConfig,
+        ThermostatFsm, ThermostatMode,
+    };
+
+    fn test_env() -> EnvironmentState {
+        EnvironmentState {
+            ambient_other_space_c: hares_types::AmbientOtherSpaceTemps::default(),
+            zones: vec![ZoneState {
+                id: ZoneId(1),
+                temperature_c: 21.0,
+                humidity_ratio: 0.008,
+                volume_m3: 200.0,
+            }],
+            weather: WeatherState {
+                outdoor_temp_c: 5.0,
+                outdoor_humidity_ratio: 0.005,
+                outdoor_wet_bulb_c: 3.0,
+                outdoor_enthalpy_j_kg: 15_000.0,
+                wind_speed_m_s: 2.0,
+                wind_dir_deg: 0.0,
+                ground_temp_c: 10.0,
+                sky_temp_c: 5.0,
+                pressure_kpa: 101.325,
+                solar_irradiance: Vec::new(),
+                ghi_w_m2: 0.0,
+                dni_w_m2: 0.0,
+                dhi_w_m2: 0.0,
+                solar_altitude_deg: 0.0,
+                solar_azimuth_deg: 180.0,
+                mains_temp_c: 10.0,
+                rainfall_m: 0.0,
+                ground_albedo: 0.2,
+                ground_t_mean_c: 10.0,
+                ground_t_amplitude_c: 0.0,
+                ground_phase_day: 35.0,
+                day_of_year: 1.0,
+            },
+            grid: GridState {
+                voltage_pu: 1.0,
+                frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
+            },
+            schedule_row: None,
+            unavailable_periods: UnavailablePeriodState::default(),
+            domains: hares_types::DomainSlots::default(),
+            equipment_telemetry: std::collections::HashMap::new(),
+            equipment_core: Default::default(),
+            dst_offset_secs: 0,
+            current_time: chrono::DateTime::parse_from_rfc3339("2026-01-15T12:00:00+00:00")
+                .expect("timestamp"),
+            time_res: chrono::Duration::seconds(60),
+            price_signal: Default::default(),
+            electrical: Default::default(),
+        }
+    }
+
+    fn descriptor(name: &str) -> EquipmentDescriptor {
+        EquipmentDescriptor {
+            id: EquipmentId(1),
+            name: name.to_string(),
+            end_use: hares_types::EndUse::HVAC_HEATING,
+            equipment_type: std::borrow::Cow::Borrowed("Gas Furnace"),
+            zone: Some(hares_types::ZoneId(1)),
+            fuel: hares_types::FuelType::Electric,
+            stage: hares_types::ExecutionStage::Thermal,
+            control_capabilities: hares_types::ControlCapabilities::empty(),
+            core_capabilities: hares_types::CoreCapabilities::empty(),
+            telemetry_fields: Vec::new(),
+            zone_type: None,
+        }
+    }
+
+    fn fsm() -> ThermostatFsm {
+        let mut fsm = ThermostatFsm::new(ThermalSetpoints {
+            heating_c: 20.0,
+            cooling_c: 24.0,
+        });
+        fsm.thermostat = ThermostatConfig {
+            hysteresis_c: 1.0,
+            min_cycle_time_s: 60.0,
+            ..ThermostatConfig::default()
+        };
+        fsm.validate_configuration(&test_env())
+            .expect("configuration is valid");
+        fsm.min_on_time_s = 120.0;
+        fsm.min_off_time_s = 180.0;
+        fsm
+    }
+
+    fn hvac_state(runtime_setpoints: Option<RuntimeSetpointOverride>) -> EquipmentContinuityState {
+        EquipmentContinuityState::Hvac(HvacContinuityState {
+            static_setpoints: ThermalSetpoints {
+                heating_c: 21.0,
+                cooling_c: 26.0,
+            },
+            schedule_setpoints: Some(ScheduleSetpoints {
+                heating_c: Some(22.0),
+                cooling_c: Some(25.0),
+                no_space_heating: false,
+                no_space_cooling: false,
+            }),
+            runtime_setpoints,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        })
+    }
+
+    #[test]
+    fn hvac_continuity_applies_setpoints_and_resets_thermostat_timers() {
+        let mut replacement = fsm();
+        replacement.mode = ThermostatMode::Heating;
+        replacement.mode_start_at =
+            Some(chrono::DateTime::parse_from_rfc3339("2026-01-15T12:00:00+00:00").unwrap());
+        replacement.last_mode_switch_at = replacement.mode_start_at;
+        let state = hvac_state(Some(RuntimeSetpointOverride {
+            heating_c: Some(23.0),
+            cooling_c: None,
+            deadband_c: Some(0.5),
+        }));
+        apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
+            .expect("compatible state applies");
+
+        assert_eq!(replacement.mode, ThermostatMode::Deadband);
+        assert_eq!(replacement.mode_start_at, None);
+        assert_eq!(replacement.last_mode_switch_at, None);
+        assert_eq!(
+            replacement.static_setpoints,
+            ThermalSetpoints {
+                heating_c: 21.0,
+                cooling_c: 26.0
+            }
+        );
+        assert_eq!(
+            replacement.schedule_setpoints,
+            Some(ScheduleSetpoints {
+                heating_c: Some(22.0),
+                cooling_c: Some(25.0),
+                no_space_heating: false,
+                no_space_cooling: false,
+            })
+        );
+        assert_eq!(
+            replacement.effective_setpoints(),
+            ThermalSetpoints {
+                heating_c: 23.0,
+                cooling_c: 25.0
+            }
+        );
+        assert_eq!(replacement.thermostat.hysteresis_c, 0.5);
+        assert_eq!(replacement.min_on_time_s, 120.0);
+        assert_eq!(replacement.min_off_time_s, 180.0);
+        assert_eq!(replacement.configured_hysteresis_c(), 1.0);
+    }
+
+    #[test]
+    fn hvac_continuity_rejects_event_band_outside_replacement_band_class() {
+        let mut replacement = fsm();
+        let state = hvac_state(Some(RuntimeSetpointOverride {
+            heating_c: Some(20.0),
+            cooling_c: Some(26.0),
+            deadband_c: Some(0.0),
+        }));
+        let before = replacement.clone();
+        let err = apply_thermostat(&mut replacement, &state, &descriptor("Cycling"))
+            .expect_err("an ideal-only zero event band cannot apply to a cycling thermostat");
+        assert!(
+            matches!(err, HaresError::ThermostatBand { .. }),
+            "unexpected error variant: {err:?}"
+        );
+        assert_eq!(
+            replacement, before,
+            "a rejected transfer leaves the FSM unchanged"
+        );
+    }
+
+    #[test]
+    fn hvac_continuity_accepts_same_band_class_and_ignores_unused_schedule_absence() {
+        let mut replacement = fsm();
+        let mut state = hvac_state(Some(RuntimeSetpointOverride {
+            heating_c: Some(24.0),
+            cooling_c: Some(24.5),
+            deadband_c: None,
+        }));
+        let EquipmentContinuityState::Hvac(ref mut hvac) = state else {
+            unreachable!()
+        };
+        hvac.heating_setpoint_source = Some(ScheduleSource::Constant(21.0));
+        assert!(
+            apply_thermostat(&mut replacement, &state, &descriptor("Replacement")).is_ok(),
+            "union of heating and cooling schedule presence is compatible for stateless sources"
+        );
+        assert_eq!(replacement.effective_setpoints().heating_c, 24.0);
+        assert_eq!(replacement.effective_setpoints().cooling_c, 24.5);
+    }
+
+    #[test]
+    fn hvac_continuity_rejects_runtime_gap_below_replacement_minimum() {
+        let mut replacement = fsm();
+        replacement.thermostat.deadband_offset = 0.9;
+        replacement
+            .validate_configuration(&test_env())
+            .expect("offset 0.9 is valid");
+        let state = hvac_state(Some(RuntimeSetpointOverride {
+            heating_c: Some(24.0),
+            cooling_c: Some(24.5),
+            deadband_c: None,
+        }));
+        let before = replacement.clone();
+        let err = apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
+            .expect_err("a 0.5 C runtime gap is below the replacement's 1.6 C minimum");
+        assert!(
+            err.to_string().contains("gap"),
+            "rejection names the setpoint gap: {err}"
+        );
+        assert_eq!(
+            replacement, before,
+            "a rejected transfer leaves the FSM unchanged"
+        );
+    }
+
+    #[test]
+    fn hvac_continuity_transfers_schedule_source_definition_and_cursor() {
+        let mut donor = fsm();
+        donor.heating_setpoint_source = Some(hares_types::ScheduleSource::Shared {
+            data: std::sync::Arc::from([20.0, 21.0, 22.0]),
+            cursor: 2,
+            boundary: hares_types::BoundaryPolicy::Clamp,
+        });
+        let state = capture(&donor);
+        let EquipmentContinuityState::Hvac(ref hvac) = state else {
+            unreachable!()
+        };
+        assert_eq!(
+            hvac.heating_setpoint_source, donor.heating_setpoint_source,
+            "capture carries the full source definition and cursor"
+        );
+
+        let mut replacement = fsm();
+        replacement.heating_setpoint_source = Some(hares_types::ScheduleSource::Constant(18.0));
+        apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
+            .expect("the donor schedule source applies");
+        match &replacement.heating_setpoint_source {
+            Some(hares_types::ScheduleSource::Shared {
+                data,
+                cursor,
+                boundary,
+            }) => {
+                assert_eq!(data.as_ref(), [20.0, 21.0, 22.0]);
+                assert_eq!(*cursor, 2);
+                assert_eq!(*boundary, hares_types::BoundaryPolicy::Clamp);
+            }
+            other => panic!("the replacement keeps the donor's schedule source, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn hvac_continuity_preserves_stateful_schedule_rng_positions() {
+        use rand::SeedableRng;
+
+        let stochastic = |mean| hares_types::ScheduleSource::Stochastic {
+            kind: hares_types::DistributionKind::Gaussian { mean, std_dev: 0.1 },
+            seed: [7_u8; 32],
+            draw_count: 0,
+            rng: rand_chacha::ChaCha8Rng::from_seed([7_u8; 32]),
+            clamp_min: None,
+            clamp_max: None,
+        };
+        let noisy = |value| {
+            hares_types::ScheduleSource::noisy_time_windows(
+                vec![hares_types::TimeWindow::with_noise(
+                    hares_types::DayFilter::Any,
+                    0,
+                    1440,
+                    value,
+                    hares_types::DistributionKind::Gaussian {
+                        mean: 0.0,
+                        std_dev: 0.1,
+                    },
+                    None,
+                    None,
+                )],
+                None,
+                [3_u8; 32],
+            )
+        };
+        for (heating, cooling) in [
+            (stochastic(21.0), stochastic(24.0)),
+            (noisy(21.0), noisy(24.0)),
+        ] {
+            let mut donor = fsm();
+            donor.heating_setpoint_source = Some(heating);
+            donor.cooling_setpoint_source = Some(cooling);
+            let mut env = test_env();
+            donor
+                .resolve_profile_setpoints(&env)
+                .expect("the donor advances its schedules before capture");
+            let state = capture(&donor);
+            let mut replacement = fsm();
+            apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
+                .expect("stateful schedules apply");
+
+            env.current_time += chrono::Duration::seconds(60);
+            donor
+                .resolve_profile_setpoints(&env)
+                .expect("the donor draws next");
+            replacement
+                .resolve_profile_setpoints(&env)
+                .expect("the replacement draws next");
+
+            assert_eq!(
+                replacement.schedule_setpoints, donor.schedule_setpoints,
+                "the replacement's next draws continue the donor's RNG streams exactly"
+            );
+            assert_eq!(capture(&replacement), capture(&donor));
+        }
+    }
+
+    #[test]
+    fn hvac_continuity_rejects_non_finite_schedule_literals_atomically() {
+        let mut replacement = fsm();
+        let before = replacement.clone();
+        let state = EquipmentContinuityState::Hvac(HvacContinuityState {
+            static_setpoints: ThermalSetpoints {
+                heating_c: 20.0,
+                cooling_c: 24.0,
+            },
+            schedule_setpoints: None,
+            runtime_setpoints: None,
+            heating_setpoint_source: Some(hares_types::ScheduleSource::Constant(f64::NAN)),
+            cooling_setpoint_source: None,
+        });
+        let err = apply_thermostat(&mut replacement, &state, &descriptor("Replacement"))
+            .expect_err("a non-finite schedule literal must fail closed");
+        assert!(
+            err.to_string().contains("heating setpoint"),
+            "rejection names the offending schedule literal: {err}"
+        );
+        assert_eq!(
+            replacement, before,
+            "a rejected schedule transfer leaves the FSM unchanged"
+        );
+    }
+
+    #[test]
+    fn hvac_continuity_publishes_finite_immediate_telemetry() {
+        let fsm = fsm();
+        let mut telemetry = hares_types::Telemetry::with_capacity(24);
+        for key in [
+            tk::HEATING_SETPOINT_C,
+            tk::COOLING_SETPOINT_C,
+            tk::SCHEDULE_HEATING_SETPOINT_C,
+            tk::SCHEDULE_COOLING_SETPOINT_C,
+            tk::RUNTIME_HEATING_SETPOINT_C,
+            tk::RUNTIME_COOLING_SETPOINT_C,
+            tk::MIN_ON_TIME_S,
+            tk::MIN_OFF_TIME_S,
+            tk::OPERATING_MODE,
+            tk::DUTY_CYCLE,
+            tk::PART_LOAD_RATIO,
+            tk::PART_LOAD_FACTOR,
+            tk::TIME_AT_CURRENT_SPEED_S,
+            tk::MODE_DURATION_S,
+            tk::STARTUP_MULTIPLIER,
+            tk::TIME_SINCE_START_MIN,
+            tk::STARTUP_TIMER_RESET_COUNT,
+            tk::DEFROST_ACTIVE,
+            tk::DEFROST_TIME_FRACTION,
+            tk::DEFROST_ACCUMULATED_FROST_S,
+            tk::DEFROST_ELAPSED_S,
+            tk::DEFROST_CYCLE_STATE,
+            tk::DEFROST_CAPACITY_MULTIPLIER,
+        ] {
+            telemetry.insert(key, 0.0);
+        }
+        publish_continuity_telemetry(&mut telemetry, &fsm);
+        for key in [
+            tk::HEATING_SETPOINT_C,
+            tk::COOLING_SETPOINT_C,
+            tk::MIN_ON_TIME_S,
+            tk::MIN_OFF_TIME_S,
+            tk::STARTUP_MULTIPLIER,
+            tk::TIME_SINCE_START_MIN,
+        ] {
+            let value = telemetry.get(key).expect("key present");
+            assert!(value.is_finite(), "{key} must be finite, got {value}");
+        }
+        assert_eq!(telemetry.get(tk::MIN_ON_TIME_S), Some(120.0));
+        assert_eq!(telemetry.get(tk::MIN_OFF_TIME_S), Some(180.0));
+        assert_eq!(telemetry.get(tk::STARTUP_MULTIPLIER), Some(1.0));
+        assert_eq!(telemetry.get(tk::TIME_SINCE_START_MIN), Some(0.0));
+        assert_eq!(telemetry.get(tk::MODE_DURATION_S), Some(0.0));
+    }
+}

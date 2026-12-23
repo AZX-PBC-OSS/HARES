@@ -547,10 +547,16 @@ Every typed equipment config class can enter a roster from Python:
   storage water heater replacement carries the volume-weighted mean tank
   temperature and draw-schedule positions, a battery carries its stored energy
   and pack state (conserving joules across a capacity change with a fresh
-  degradation anchor), and an EV carries its pack and DER state while adopting
-  the replacement charger hardware. An unsupported, cross-domain, or invalid
-  state (including a battery or EV chemistry change, infeasible SOC bounds, or
-  removing a latched DER 1547 trip) raises and leaves the dwelling unchanged.
+  degradation anchor), an EV carries its pack and DER state while adopting
+  the replacement charger hardware, and an HVAC unit carries its live
+  thermostat setpoints and setpoint schedules while resetting its
+  equipment-local cycle, defrost, startup, and lockout timers and preserving
+  the replacement's configured `min_on_time_s` and `min_off_time_s`. Thermal
+  and humidity solver state is never perturbed by the replacement. An
+  unsupported, cross-domain, or invalid state (including a battery or EV
+  chemistry change, infeasible SOC bounds, removing a latched DER 1547 trip,
+  or HVAC `runtime_setpoints` incompatible with the replacement thermostat
+  class or required setpoint gap) raises and leaves the dwelling unchanged.
 
 The accepted classes are the union `hares.BlueprintEquipmentInput` for
 blueprints and the wider `hares.EquipmentInput` for live mutations: all typed

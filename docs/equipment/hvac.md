@@ -742,6 +742,23 @@ Asymmetric offset (OCHRE default 0.2):
 
 Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
+### Replacement Continuity
+
+Every thermostat-owning HVAC class supports `StateTransferPolicy::Preserve`
+(Rust) and `replace_equipment(..., transfer_state=True)` (Python). A
+replacement carries the donor's live thermostat setpoints, scheduled and
+runtime setpoint tiers, and setpoint schedules with their mutable positions
+across the swap. The replacement keeps its own configured thermostat band,
+`min_on_time_s`, and `min_off_time_s`; its elapsed anti-short-cycle, defrost,
+startup, speed-staging, and electric-resistance lockout timers reset to the
+freshly initialized baseline, its thermostat mode starts in `Deadband`, and
+its immediate telemetry snapshot is finite. Thermal solver state and humidity
+ratios belong to the dwelling solvers and are unchanged by the replacement.
+A transferred runtime event band must fit the replacement thermostat's
+`ThermostatBandClass`, and the preserved setpoint pair must satisfy the
+replacement's required minimum gap; incompatible state fails closed before the
+roster commits, leaving the dwelling bitwise unchanged.
+
 ---
 
 ## Dehumidifier

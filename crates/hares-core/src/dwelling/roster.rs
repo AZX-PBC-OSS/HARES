@@ -1462,6 +1462,11 @@ impl Dwelling {
     pub fn clear_equipment(&mut self) -> Result<()> {
         let change = self.equipment_change_actors(&[], |_| true);
         let plan = self.plan_roster_caches(&[], &change.prospective(&self.actors))?;
+        let removed_schedule_indices: Vec<usize> = self
+            .equipment
+            .iter()
+            .flat_map(|equipment| equipment.schedule_column_indices())
+            .collect();
         self.equipment.clear();
         let removed_specs: Vec<EquipmentSpec> = self
             .live_equipment_specs
@@ -1472,11 +1477,12 @@ impl Dwelling {
         self.resolved.equipment.clear();
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
-        if !removed_specs.is_empty() {
+        if !removed_specs.is_empty() || !removed_schedule_indices.is_empty() {
             let removed: Vec<&EquipmentSpec> = removed_specs.iter().collect();
             super::live_spec::retire_live_spec_derived_columns(
                 self.environment.schedule_mut(),
                 &removed,
+                &removed_schedule_indices,
                 &[],
                 &[],
             );
@@ -1550,6 +1556,7 @@ impl Dwelling {
                         &mut staged,
                         spec.clone(),
                         self.live_override_root_for(name),
+                        &removed_equipment.schedule_column_indices(),
                         &surviving,
                         &surviving_equipment,
                         true,
@@ -1658,6 +1665,13 @@ impl Dwelling {
             super::live_spec::is_wet_appliance_name(desc.equipment_type.as_ref())
                 || super::live_spec::is_wet_appliance_name(&desc.name)
         });
+        let removed_schedule_indices: Vec<usize> = self
+            .equipment
+            .iter()
+            .zip(&removed)
+            .filter(|(_, is_removed)| **is_removed)
+            .flat_map(|(equipment, _)| equipment.schedule_column_indices())
+            .collect();
         let mut removed_specs: Vec<EquipmentSpec> = Vec::new();
         for (equipment, is_removed) in self.equipment.iter().zip(&removed) {
             if *is_removed
@@ -1666,42 +1680,46 @@ impl Dwelling {
                 removed_specs.push(spec.clone());
             }
         }
-        let staged_removal =
-            if !removed_specs.is_empty() || removed_water_heaters > 0 || removed_wet_appliance {
-                let mut staged = self.environment.schedule().clone();
-                if !removed_specs.is_empty() {
-                    let removed_refs: Vec<&EquipmentSpec> = removed_specs.iter().collect();
-                    let surviving: Vec<&EquipmentSpec> = self
-                        .live_equipment_specs
-                        .iter()
-                        .filter(|(surviving, _)| {
-                            !removed_names.iter().any(|removed| removed == *surviving)
-                        })
-                        .map(|(_, spec)| spec)
-                        .collect();
-                    let surviving_equipment: Vec<&dyn Equipment> = self
-                        .equipment
-                        .iter()
-                        .filter(|equipment| !removed_names.contains(&equipment.descriptor().name))
-                        .map(AsRef::as_ref)
-                        .collect();
-                    super::live_spec::retire_live_spec_derived_columns(
-                        &mut staged,
-                        &removed_refs,
-                        &surviving,
-                        &surviving_equipment,
-                    );
-                }
-                self.reconcile_removed_end_uses_schedules(
-                    &removed_names,
-                    removed_water_heaters,
-                    removed_wet_appliance,
+        let staged_removal = if !removed_specs.is_empty()
+            || !removed_schedule_indices.is_empty()
+            || removed_water_heaters > 0
+            || removed_wet_appliance
+        {
+            let mut staged = self.environment.schedule().clone();
+            if !removed_specs.is_empty() || !removed_schedule_indices.is_empty() {
+                let removed_refs: Vec<&EquipmentSpec> = removed_specs.iter().collect();
+                let surviving: Vec<&EquipmentSpec> = self
+                    .live_equipment_specs
+                    .iter()
+                    .filter(|(surviving, _)| {
+                        !removed_names.iter().any(|removed| removed == *surviving)
+                    })
+                    .map(|(_, spec)| spec)
+                    .collect();
+                let surviving_equipment: Vec<&dyn Equipment> = self
+                    .equipment
+                    .iter()
+                    .filter(|equipment| !removed_names.contains(&equipment.descriptor().name))
+                    .map(AsRef::as_ref)
+                    .collect();
+                super::live_spec::retire_live_spec_derived_columns(
                     &mut staged,
-                )?;
-                Some(staged)
-            } else {
-                None
-            };
+                    &removed_refs,
+                    &removed_schedule_indices,
+                    &surviving,
+                    &surviving_equipment,
+                );
+            }
+            self.reconcile_removed_end_uses_schedules(
+                &removed_names,
+                removed_water_heaters,
+                removed_wet_appliance,
+                &mut staged,
+            )?;
+            Some(staged)
+        } else {
+            None
+        };
         let shared_airflow = self.plan_roster_shared_airflow(
             |candidate| removed_names.iter().any(|removed| removed == candidate),
             None,
@@ -1871,6 +1889,15 @@ impl Dwelling {
                 new_equipment.descriptor().name
             )));
         }
+        // HVAC continuity replaces a detached candidate's schedule sources,
+        // so the candidate attachment's old column remaps do not apply to the
+        // donor sources installed below.
+        let preserve_hvac_continuity = policy == StateTransferPolicy::Preserve
+            && self
+                .equipment
+                .iter()
+                .find(|equipment| equipment.descriptor().name == name)
+                .is_some_and(|equipment| equipment.thermostat_axes().is_some());
         let planned = self
             .equipment
             .iter()
@@ -1934,8 +1961,12 @@ impl Dwelling {
                     Some(attachment)
                 }
                 Ok(Some(super::live_spec::DetachedRosterAttachment::Specless(attachment))) => {
-                    if let Err(err) =
-                        attachment.validate(new_equipment.as_ref(), self.environment.schedule())
+                    // HVAC Preserve has already replaced the candidate's old
+                    // sources with the current donor's, so that obsolete
+                    // attachment imposes no destination-layout requirement.
+                    if !preserve_hvac_continuity
+                        && let Err(err) =
+                            attachment.validate(new_equipment.as_ref(), self.environment.schedule())
                     {
                         return Err(reject_candidate(err, new_equipment.as_mut()));
                     }
@@ -1975,12 +2006,16 @@ impl Dwelling {
                 let mut surviving_equipment: Vec<&dyn Equipment> = self
                     .equipment
                     .iter()
-                    .filter(|equipment| equipment.descriptor().name != name)
+                    .filter(|equipment| {
+                        preserve_hvac_continuity || equipment.descriptor().name != name
+                    })
                     .map(AsRef::as_ref)
                     .collect();
                 // A plain trait-object replacement may read the same derived
                 // column as its target. Protect the incoming reference too,
                 // or detaching the target would zero the replacement's input.
+                // HVAC Preserve also protects the donor's actual references,
+                // which continuity has already installed on the candidate.
                 surviving_equipment.push(new_equipment.as_ref());
                 Some(super::live_spec::DetachedRosterAttachment::SpecBacked(
                     Box::new(
@@ -1988,6 +2023,7 @@ impl Dwelling {
                             &mut staged,
                             evicted_spec.clone(),
                             self.live_override_root_for(name),
+                            &self.equipment[pos].schedule_column_indices(),
                             &protected,
                             &surviving_equipment,
                             false,
@@ -2015,7 +2051,7 @@ impl Dwelling {
                 } else {
                     (None, None, Vec::new(), None)
                 };
-            if !candidate_remaps.is_empty() {
+            if !preserve_hvac_continuity && !candidate_remaps.is_empty() {
                 match new_equipment.remap_schedule_columns(&candidate_remaps) {
                     Ok(true) => {}
                     Ok(false) => {
@@ -2176,7 +2212,7 @@ impl Dwelling {
         // The replacement's read-back may describe a different equipment
         // (name, identity, end use, resolved parameters and live DER
         // metadata), so rebuild its whole entry.
-        self.resolved.equipment[pos] = match candidate_setpoints {
+        let mut entry = match candidate_setpoints {
             Some((heating_setpoint, cooling_setpoint)) => ResolvedEquipment::from_equipment(
                 self.equipment[pos].as_ref(),
                 heating_setpoint,
@@ -2187,6 +2223,21 @@ impl Dwelling {
                 self.resolved.equipment.get(pos),
             ),
         };
+        // Preserved HVAC continuity carries the donor's live setpoint schedule
+        // sources onto the replacement, so the resolved provenance reports
+        // those same sources even when the replacement takes a new name.
+        if policy == StateTransferPolicy::Preserve
+            && let Some(axes) = self.equipment[pos].thermostat_axes()
+            && let Some(previous) = self.resolved.equipment.get(pos)
+        {
+            if axes.serves(hares_types::ThermostatAxis::Heating) {
+                entry.heating_setpoint = previous.heating_setpoint.clone();
+            }
+            if axes.serves(hares_types::ThermostatAxis::Cooling) {
+                entry.cooling_setpoint = previous.cooling_setpoint.clone();
+            }
+        }
+        self.resolved.equipment[pos] = entry;
         self.commit_actor_change(change);
         self.install_roster_caches(plan);
         // Name-based filtering cannot distinguish replacement-in-kind from

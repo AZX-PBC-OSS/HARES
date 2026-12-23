@@ -879,6 +879,106 @@ impl ThermostatFsm {
         Ok(())
     }
 
+    /// Validates and installs a preserved thermostat setpoint/schedule
+    /// snapshot on an initialized replacement, then resets the elapsed
+    /// thermostat timers and mode to the freshly initialized state.
+    ///
+    /// The replacement's configured thermostat band (`configured_hysteresis_c`),
+    /// configured band provenance, and `min_on_time_s` / `min_off_time_s` are
+    /// never replaced. A transferred runtime event band and the effective
+    /// setpoint pair are validated against the replacement's
+    /// [`ThermostatBandClass`] and required setpoint gap before any state
+    /// commits; a rejection leaves the FSM unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] for an out-of-band setpoint or unpaired
+    /// event deadband, [`HaresError::ThermostatBand`] for a band outside the
+    /// replacement class, and [`HaresError::Control`] when the effective
+    /// cooling-heating gap is below the replacement's required separation.
+    pub(crate) fn apply_preserved_continuity(
+        &mut self,
+        state: &super::continuity::HvacContinuityState,
+    ) -> crate::Result<()> {
+        let mut candidate = self.clone();
+        let configured_band = self.configured_hysteresis_c;
+        let replacement_required_gap_c = self.configured_explicit_band_c.unwrap_or_else(|| {
+            ThermostatConfig {
+                hysteresis_c: configured_band,
+                ..self.thermostat
+            }
+            .min_setpoint_gap_c()
+        });
+
+        candidate.static_setpoints = state.static_setpoints;
+        candidate.schedule_setpoints = state.schedule_setpoints;
+        candidate.runtime_setpoints = state.runtime_setpoints;
+        candidate.validate_setpoint_band()?;
+        if let Some(schedule) = state.schedule_setpoints {
+            if let Some(value) = schedule.heating_c {
+                Self::validate_setpoint_value("heating", HEATING_DISABLED_SETPOINT_C, value)?;
+            }
+            if let Some(value) = schedule.cooling_c {
+                Self::validate_setpoint_value("cooling", COOLING_DISABLED_SETPOINT_C, value)?;
+            }
+        }
+
+        let event_band_c = state
+            .runtime_setpoints
+            .and_then(|runtime| runtime.deadband_c);
+        if let Some(runtime) = state.runtime_setpoints {
+            if let Some(value) = runtime.heating_c {
+                Self::validate_setpoint_value("heating", HEATING_DISABLED_SETPOINT_C, value)?;
+            }
+            if let Some(value) = runtime.cooling_c {
+                Self::validate_setpoint_value("cooling", COOLING_DISABLED_SETPOINT_C, value)?;
+            }
+            if runtime.deadband_c.is_some()
+                && runtime.heating_c.is_none()
+                && runtime.cooling_c.is_none()
+            {
+                return Err(HaresError::Equipment(
+                    "continuity runtime_setpoints carries an event deadband without a named \
+                     setpoint"
+                        .to_string(),
+                ));
+            }
+        }
+        if let Some(band_c) = event_band_c {
+            validate_thermostat_band_c(candidate.thermostat.band_class, "deadband_c", band_c)?;
+        }
+
+        candidate.thermostat.hysteresis_c = event_band_c.unwrap_or(configured_band);
+        let effective = candidate.effective_setpoints();
+        let required_gap_c = event_band_c.unwrap_or(replacement_required_gap_c);
+        let gap_c = effective.cooling_c - effective.heating_c;
+        if gap_c < required_gap_c {
+            return Err(HaresError::Control(format!(
+                "preserved setpoints heating {} C and cooling {} C have a {gap_c} C gap below \
+                 the replacement's required {required_gap_c} C {band_class:?} thermostat separation",
+                effective.heating_c,
+                effective.cooling_c,
+                band_class = candidate.thermostat.band_class,
+            )));
+        }
+
+        candidate.mode = ThermostatMode::Deadband;
+        candidate.mode_start_at = None;
+        candidate.last_mode_switch_at = None;
+        candidate.profile_setpoints_resolved_at = None;
+        candidate.setpoint_violation_count = 0;
+        candidate.cross_tier_deadband_events = 0;
+        candidate.cross_tier_warned = false;
+        candidate.pending_cross_tier_warning = None;
+        #[cfg(feature = "observe")]
+        {
+            candidate.deadband_collision_count = 0;
+        }
+        candidate.deadband_collision_warned = false;
+        *self = candidate;
+        Ok(())
+    }
+
     pub fn effective_setpoints(&self) -> ThermalSetpoints {
         self.static_setpoints
             .with_schedule_override(self.schedule_setpoints)

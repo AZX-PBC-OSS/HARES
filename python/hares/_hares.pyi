@@ -5698,11 +5698,18 @@ class Dwelling:
         supported first-law continuity state from the evicted equipment before
         the roster commits: a storage water heater carries its volume-weighted
         mean tank temperature and draw-schedule position, a battery carries
-        its stored energy and pack state, and an EV carries its pack and DER
-        state while adopting the replacement charger hardware. An unsupported
-        or cross-domain replacement, a chemistry change, infeasible SOC
-        bounds, removing a latched DER 1547 trip, or any other invalid state
-        raises and leaves the dwelling unchanged."""
+        its stored energy and pack state, an EV carries its pack and DER
+        state while adopting the replacement charger hardware, and an HVAC
+        unit carries its live thermostat setpoints and setpoint schedules
+        while resetting its equipment-local cycle, defrost,
+        startup, and lockout timers and preserving the replacement's
+        configured ``min_on_time_s`` and ``min_off_time_s`` without
+        perturbing thermal or humidity solver state. An unsupported or
+        cross-domain replacement, a chemistry change, infeasible SOC bounds,
+        removing a latched DER 1547 trip, an HVAC ``runtime_setpoints`` value
+        incompatible with the replacement thermostat class or setpoint gap,
+        or any other invalid state raises and leaves the dwelling
+        unchanged."""
         ...
     def hvac_controller(self, name: str) -> ResolvedHvacControllerDict | None:
         """The live HVAC controller metadata and configured switching band of
