@@ -5421,13 +5421,16 @@ impl HeatPumpHeaterCore {
         let setpoint = base_setpoint + self.dr_setpoint_offset_c;
         // Reuse the committing pass's resolved lockout eligibility rather than
         // re-reading the post-commit clocks, which the commit has already
-        // advanced past the decision it applied.
+        // advanced past the decision it applied. The ideal request can arrive
+        // after `update_control` returned on its no-call path, so advance the
+        // compressor availability hysteresis the committing pass would have.
+        let hp_available = self.update_hp_availability(env.weather.outdoor_temp_c);
         let control = self.resolve_heating_staging(
             env,
             zone.temperature_c,
             setpoint,
             self.step_er_allowed_by_lockout,
-            self.hp_available,
+            hp_available,
         );
         self.hvac.runtime.last_speed_index = control.speed_index;
         self.hvac.runtime.last_speed_frac = control.speed_frac;
@@ -16902,6 +16905,74 @@ mod ideal_capacity_tests {
             Equipment::take_health_counts(&mut eq).curve_index_clamps,
             1,
             "the wrapper must forward take_health_counts to the heater core"
+        );
+    }
+
+    /// A late ideal request outside the committing control pass must advance
+    /// the compressor availability hysteresis before selecting the staging:
+    /// otherwise a unit whose previous step left the compressor locked out
+    /// stays locked out after the outdoor air is back above the lockout.
+    #[test]
+    fn refresh_ideal_capacity_staging_advances_hp_availability_hysteresis() {
+        let cfg = variable_speed_heating_config_with(|typed| {
+            typed.hp_lockout_temp_c = Some(0.0);
+        });
+        let mut init_env = make_env(22.0, 900);
+        init_env.weather.outdoor_temp_c = -1.0;
+        let mut eq = ASHPHeater::new(cfg.clone());
+        eq.init(&cfg, &init_env).unwrap();
+        assert!(
+            !eq.core.hp_available,
+            "init below lockout leaves the HP unavailable"
+        );
+
+        let env = {
+            let mut e = make_env(22.0, 900);
+            e.weather.outdoor_temp_c = 0.25;
+            e
+        };
+        // The committing pass runs without an ideal request while the zone is
+        // in the deadband, so it returns before the availability update.
+        let _ = eq.update_control(&env);
+        assert!(
+            !eq.core.hp_available,
+            "a no-call committing pass leaves the availability hysteresis untouched"
+        );
+
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        eq.refresh_ideal_capacity_staging(&env);
+        assert!(
+            eq.core.hp_available,
+            "a late ideal request above the lockout must release the HP availability hysteresis"
+        );
+        assert_eq!(
+            eq.core.operating_mode,
+            OperatingMode::HeatingHP,
+            "the released compressor availability stages the request on the HP"
+        );
+
+        // A repeated refresh in the same step must leave the hysteresis and
+        // staging unchanged.
+        let mode = eq.core.operating_mode;
+        let bracket = (
+            eq.core.hvac.runtime.last_speed_index,
+            eq.core.hvac.runtime.last_speed_frac,
+            eq.core.hvac.runtime.duty_cycle,
+        );
+        eq.refresh_ideal_capacity_staging(&env);
+        assert!(eq.core.hp_available, "availability refresh is idempotent");
+        assert_eq!(eq.core.operating_mode, mode);
+        assert_eq!(
+            (
+                eq.core.hvac.runtime.last_speed_index,
+                eq.core.hvac.runtime.last_speed_frac,
+                eq.core.hvac.runtime.duty_cycle,
+            ),
+            bracket
         );
     }
 
