@@ -31,6 +31,8 @@ use crate::schedule_helpers::{
 use crate::{Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_versioned};
 use hares_physics::zip::{PowerFactorCache, ResolvedZip, ZipLoad};
 
+mod continuity;
+
 /// Format version of `EventBasedLoadState` and `WetApplianceState`.
 const EVENT_LOAD_CHECKPOINT_VERSION: u32 = 5;
 /// ChaCha8 words consumed by one `f64` start draw.
@@ -551,6 +553,9 @@ struct CyclePhase {
 /// Event-based stochastic load with an Idle -> Active -> Cooldown cycle.
 pub struct EventBasedLoad {
     descriptor: EquipmentDescriptor,
+    /// The declared equipment class (`Cooking Range`, `Microwave`, ...),
+    /// distinct from the shared `EventBasedLoad` descriptor type.
+    equipment_class: String,
     ports: Vec<PortDeclaration>,
     telemetry: Telemetry,
     core_output: CoreOutput,
@@ -669,6 +674,7 @@ impl EventBasedLoad {
     #[must_use]
     pub fn new(config: EquipmentConfig) -> Self {
         let equipment_name = config.name.clone();
+        let equipment_class = config.ochre_class.clone();
         let unavailable_mask = crate::UnavailablePeriodMask::for_equipment(&equipment_name);
         let descriptor = EquipmentDescriptor {
             id: EquipmentId(constructor_equipment_id(&config)),
@@ -690,6 +696,7 @@ impl EventBasedLoad {
         let ports = ports_for_zone(descriptor.zone);
         Self {
             descriptor,
+            equipment_class,
             ports,
             telemetry: default_event_load_telemetry(),
             core_output: CoreOutput::default(),
@@ -1060,6 +1067,17 @@ impl Equipment for EventBasedLoad {
                 stream: draws.stream.stream,
                 word_pos: draws.rng.get_word_pos(),
             })
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        continuity::capture_event_based_load(self)
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        continuity::apply_event_based_load(self, state)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -1855,6 +1873,17 @@ impl Equipment for WetAppliance {
                 stream: draws.stream.stream,
                 word_pos: draws.rng.get_word_pos(),
             })
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        continuity::capture_wet_appliance(self)
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        continuity::apply_wet_appliance(self, state)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {

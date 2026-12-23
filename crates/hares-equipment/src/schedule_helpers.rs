@@ -77,6 +77,46 @@ pub(crate) fn remap_schedule_sources(
     true
 }
 
+/// Preflights restoring `saved` onto `source` without mutating either,
+/// failing closed when the saved position is stateless but the live source is
+/// stateful (a stateless donor has no cursor to carry into the replacement) or
+/// when the two source shapes disagree.
+pub(crate) fn preflight_continuity_source(
+    equipment_name: &str,
+    source: &ScheduleSource,
+    saved: &ScheduleSourceState,
+) -> crate::Result<()> {
+    if matches!(saved, ScheduleSourceState::Stateless)
+        && !matches!(source.capture_state(), ScheduleSourceState::Stateless)
+    {
+        return Err(HaresError::Equipment(format!(
+            "{equipment_name}: continuity schedule state cannot be restored: the donor state is \
+             stateless but the replacement's {} source is stateful",
+            source.kind_name()
+        )));
+    }
+    let mut probe = source.clone();
+    probe.restore_state(saved).map_err(|err| {
+        HaresError::Equipment(format!(
+            "{equipment_name}: continuity schedule state cannot be restored: {err}"
+        ))
+    })
+}
+
+/// Restores a preflighted continuity position onto `source`, naming the
+/// equipment and the source mismatch in any failure.
+pub(crate) fn restore_continuity_source(
+    equipment_name: &str,
+    source: &mut ScheduleSource,
+    saved: &ScheduleSourceState,
+) -> crate::Result<()> {
+    source.restore_state(saved).map_err(|err| {
+        HaresError::Equipment(format!(
+            "{equipment_name}: continuity schedule state cannot be restored: {err}"
+        ))
+    })
+}
+
 /// Restores an optional schedule source's captured position. The saved
 /// state and the live source must agree on existing: a checkpoint
 /// carrying a state for a source the equipment lacks, or a stateful

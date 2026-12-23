@@ -128,6 +128,25 @@ Multi-phase cycles (e.g., washer: fill -> wash -> spin), the powers in W (SI):
   volume (`daily_hot_water_m3` on the spec) and drawn untempered through the
   water heater's appliance draw source
 
+### Replacement Continuity
+
+Every event-driven load (`Cooking Range`, `Microwave`, generic `EventBasedLoad`)
+and wet appliance (`Clothes Dryer`, `Clothes Washer`, `Dishwasher`) supports
+`StateTransferPolicy::Preserve` (Rust); the typed `Cooking Range` and
+`Clothes Dryer` Python configs expose the same path through
+`replace_equipment(..., transfer_state=True)`. A replacement carries the
+donor's active cycle clock proportionally onto its own
+phase duration: when the phase durations match, the exact donor clock carries
+over bit-stably; when they differ, the donor's phase fraction maps onto the
+replacement's duration. The donor's random stream identity and word position
+and its event-window and event-probability schedule cursors carry across with
+the cycle clock, so subsequent event arrivals and draws continue the donor's
+sequence. An inactive donor transfers the idle state, a cooldown with no
+cooldown phase on the replacement completes to idle, and negative, non-finite,
+out-of-range, or cross-appliance state fails closed before the roster commits,
+leaving the dwelling bitwise unchanged. The default `Fresh` policy keeps the
+replacement's freshly initialized cycle, stream position, and schedule cursors.
+
 ### Control Signals
 
 | Signal | Effect |

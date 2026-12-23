@@ -7,7 +7,10 @@
 
 use hares_types::{HaresError, ScheduleSource, ScheduleSourceState, Warning};
 
-use crate::schedule_helpers::{capture_schedule_source_state, restore_optional_source};
+use crate::schedule_helpers::{
+    capture_schedule_source_state, preflight_continuity_source, restore_continuity_source,
+    restore_optional_source,
+};
 use crate::{EquipmentContinuityState, WaterHeaterContinuityState};
 
 use super::tank::StratifiedTank;
@@ -112,17 +115,8 @@ fn preflight_optional_source(
     source: &Option<ScheduleSource>,
     saved: &Option<ScheduleSourceState>,
 ) -> crate::Result<()> {
-    // `TimeWindows` restores `Stateless` without inspecting its RNG state. A
-    // stateless donor has no cursor to carry into a stateful replacement, so
-    // reject instead of silently keeping the replacement's initial RNG position.
-    if let (Some(source), Some(ScheduleSourceState::Stateless)) = (source.as_ref(), saved)
-        && !matches!(source.capture_state(), ScheduleSourceState::Stateless)
-    {
-        return Err(HaresError::Equipment(format!(
-            "{equipment_name}: continuity schedule state cannot be restored: the donor state is \
-             stateless but the replacement's {} source is stateful",
-            source.kind_name()
-        )));
+    if let (Some(source), Some(saved)) = (source.as_ref(), saved.as_ref()) {
+        return preflight_continuity_source(equipment_name, source, saved);
     }
     let mut probe = source.clone();
     restore_optional_source(&mut probe, saved.clone()).map_err(|err| {
@@ -137,6 +131,9 @@ fn restore_preflighted_source(
     source: &mut Option<ScheduleSource>,
     saved: &Option<ScheduleSourceState>,
 ) -> crate::Result<()> {
+    if let (Some(source), Some(saved)) = (source.as_mut(), saved.as_ref()) {
+        return restore_continuity_source(equipment_name, source, saved);
+    }
     restore_optional_source(source, saved.clone()).map_err(|err| {
         HaresError::Equipment(format!(
             "{equipment_name}: continuity schedule state cannot be restored: {err}"

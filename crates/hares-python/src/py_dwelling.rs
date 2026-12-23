@@ -2334,7 +2334,10 @@ impl PyDwelling {
     /// equipment-local cycle, defrost, startup, and lockout timers and
     /// preserving the replacement's configured `min_on_time_s` and
     /// `min_off_time_s` without perturbing thermal or humidity solver state.
-    /// An unsupported donor or replacement, a cross-domain pair, a chemistry
+    /// A cooking range or clothes dryer carries its active cycle clock
+    /// proportionally onto the replacement's phase duration, along with its
+    /// random-stream position and event-schedule cursors. An unsupported donor
+    /// or replacement, a cross-domain or cross-appliance pair, a chemistry
     /// change, infeasible SOC bounds, removing a latched DER 1547 trip, an
     /// HVAC `runtime_setpoints` value incompatible with the replacement
     /// thermostat class or setpoint gap, or any other invalid state raises

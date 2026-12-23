@@ -3638,3 +3638,267 @@ def test_replace_hvac_preserve_rejects_incompatible_runtime_event_band_atomicall
     assert dw.resolved_model() == before_model
     survivor = next(eq for eq in dw.equipment() if eq.name == target)
     assert survivor.descriptor.equipment_type == "Ideal HVAC"
+
+
+def _cooking_range(
+    name: str,
+    *,
+    fuel_type,
+    active_power_w: float,
+    active_duration_s: float,
+    is_induction: bool = False,
+):
+    return hares.CookingRange(
+        name,
+        fuel_type=fuel_type,
+        is_induction=is_induction,
+        active_power_w=active_power_w,
+        active_duration_s=active_duration_s,
+        cooldown_duration_s=900.0,
+        sensible_gain_fraction=0.0,
+        latent_gain_fraction=0.0,
+    )
+
+
+def _clothes_dryer(
+    name: str,
+    *,
+    fuel_type,
+    active_power_w: float,
+    active_duration_s: float,
+    vented: bool = True,
+):
+    return hares.ClothesDryer(
+        name,
+        fuel_type=fuel_type,
+        vented=vented,
+        active_power_w=active_power_w,
+        active_duration_s=active_duration_s,
+        sensible_gain_fraction=0.0,
+        latent_gain_fraction=0.0,
+    )
+
+
+def _active_gas_cooking_range_dwelling():
+    dw = make_dwelling(
+        duration_s=6 * 3600, time_res_s=900, metrics=False, verbosity=-1
+    )
+    target = "Cooking Range"
+    dw.replace_equipment(
+        target,
+        _cooking_range(
+            target,
+            fuel_type=hares.FuelType.Gas,
+            active_power_w=1500.0,
+            active_duration_s=3600.0,
+        ),
+    )
+    dw.apply_control(
+        target, hares.ControlSignal.mode_override(hares.OperatingMode.On)
+    )
+    dw.step()
+    dw.apply_control(target, hares.ControlSignal.mode_override_release())
+    dw.step()
+    assert _equipment_telemetry(dw, target)["state"] == 1.0
+    return dw
+
+
+def _active_gas_clothes_dryer_dwelling():
+    dw = make_dwelling(
+        duration_s=6 * 3600, time_res_s=900, metrics=False, verbosity=-1
+    )
+    target = "Clothes Dryer"
+    dw.replace_equipment(
+        target,
+        _clothes_dryer(
+            target,
+            fuel_type=hares.FuelType.Gas,
+            active_power_w=2500.0,
+            active_duration_s=3600.0,
+        ),
+    )
+    dw.apply_control(
+        target, hares.ControlSignal.mode_override(hares.OperatingMode.On)
+    )
+    dw.step()
+    dw.apply_control(target, hares.ControlSignal.mode_override_release())
+    dw.step()
+    assert _equipment_telemetry(dw, target)["cycle_phase"] == 1.0
+    return dw
+
+
+def test_replace_cooking_range_preserve_transfers_cycle_and_scales_phase_clock():
+    dw = _active_gas_cooking_range_dwelling()
+    target = "Cooking Range"
+    donor = _equipment_telemetry(dw, target)
+
+    dw.replace_equipment(
+        target,
+        _cooking_range(
+            target,
+            fuel_type=hares.FuelType.Electric,
+            active_power_w=1800.0,
+            active_duration_s=1800.0,
+            is_induction=True,
+        ),
+        transfer_state=True,
+    )
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["state"] == donor["state"] == 1.0, (
+        "the induction range immediately reports the preserved active phase"
+    )
+
+    # The donor carries 2700 of 3600 s (75%) remaining; on the 1800 s
+    # replacement that is 1350 s: two 900 s steps stay inside the active
+    # phase (the second crossing into cooldown after it), and the third step
+    # publishes the cooldown phase.
+    for _ in range(2):
+        step = dw.step()
+        assert math.isfinite(step["net_electric_power_w"])
+        assert _equipment_telemetry(dw, target)["state"] == 1.0
+    dw.step()
+    assert _equipment_telemetry(dw, target)["state"] == 2.0, (
+        "the proportional cycle clock reaches cooldown by the third step"
+    )
+
+    fresh_dw = _active_gas_cooking_range_dwelling()
+    fresh_dw.replace_equipment(
+        target,
+        _cooking_range(
+            target,
+            fuel_type=hares.FuelType.Electric,
+            active_power_w=1800.0,
+            active_duration_s=1800.0,
+            is_induction=True,
+        ),
+    )
+    fresh = _equipment_telemetry(fresh_dw, target)
+    assert fresh["state"] == 0.0, (
+        "the default Fresh replacement starts idle instead of carrying the cycle"
+    )
+
+
+def test_replace_cooking_range_preserve_keeps_rng_event_continuation():
+    dw_control = make_dwelling(
+        duration_s=24 * 3600,
+        time_res_s=3600,
+        metrics=False,
+        verbosity=-1,
+        start_time="2019-01-01T00:00:00",
+    )
+    dw_preserved = make_dwelling(
+        duration_s=24 * 3600,
+        time_res_s=3600,
+        metrics=False,
+        verbosity=-1,
+        start_time="2019-01-01T00:00:00",
+    )
+    target = "Cooking Range"
+    donor = _cooking_range(
+        target,
+        fuel_type=hares.FuelType.Gas,
+        active_power_w=1500.0,
+        active_duration_s=900.0,
+    )
+    for dw in (dw_control, dw_preserved):
+        dw.replace_equipment(target, donor)
+        for _ in range(8):
+            dw.step()
+
+    dw_preserved.replace_equipment(target, donor, transfer_state=True)
+    for step in range(16):
+        control_step = dw_control.step()
+        preserved_step = dw_preserved.step()
+        assert preserved_step == control_step, (
+            f"step {step}: the preserved range must continue the donor's stochastic "
+            "event sequence and draws identically"
+        )
+
+
+def test_replace_clothes_dryer_preserve_transfers_cycle_and_scales_clock():
+    dw = _active_gas_clothes_dryer_dwelling()
+    target = "Clothes Dryer"
+    donor = _equipment_telemetry(dw, target)
+
+    dw.replace_equipment(
+        target,
+        _clothes_dryer(
+            target,
+            fuel_type=hares.FuelType.Electric,
+            active_power_w=1000.0,
+            active_duration_s=1800.0,
+            vented=False,
+        ),
+        transfer_state=True,
+    )
+    preserved = _equipment_telemetry(dw, target)
+    assert preserved["cycle_phase"] == donor["cycle_phase"] == 1.0, (
+        "the heat-pump dryer immediately reports the preserved cycle phase"
+    )
+
+    # The donor carries 900 of 3600 s (25%) elapsed; on the 1800 s
+    # replacement that is 450 s: the first 900 s step stays in phase 1, the
+    # second runs out the phase, and the third publishes the idle cycle.
+    for _ in range(2):
+        step = dw.step()
+        assert math.isfinite(step["net_electric_power_w"])
+        assert _equipment_telemetry(dw, target)["cycle_phase"] == 1.0
+    dw.step()
+    assert _equipment_telemetry(dw, target)["cycle_phase"] == 0.0, (
+        "the proportional cycle clock finishes the 1800 s phase by the third step"
+    )
+
+    fresh_dw = _active_gas_clothes_dryer_dwelling()
+    fresh_dw.replace_equipment(
+        target,
+        _clothes_dryer(
+            target,
+            fuel_type=hares.FuelType.Electric,
+            active_power_w=1000.0,
+            active_duration_s=1800.0,
+            vented=False,
+        ),
+    )
+    fresh = _equipment_telemetry(fresh_dw, target)
+    assert fresh["cycle_phase"] == 0.0, (
+        "the default Fresh replacement starts idle instead of carrying the cycle"
+    )
+
+
+def test_replace_appliance_preserve_rejects_cross_appliance_mismatch_atomically():
+    range_dw = _active_gas_cooking_range_dwelling()
+    range_before = range_dw.save_state()
+    range_model = range_dw.resolved_model()
+    with pytest.raises(HaresEquipmentError, match="appliance"):
+        range_dw.replace_equipment(
+            "Cooking Range",
+            _clothes_dryer(
+                "Cooking Range",
+                fuel_type=hares.FuelType.Electric,
+                active_power_w=1000.0,
+                active_duration_s=3600.0,
+            ),
+            transfer_state=True,
+        )
+    assert range_dw.save_state() == range_before
+    assert range_dw.resolved_model() == range_model
+    assert "Cooking Range" in range_dw.equipment_names()
+
+    dryer_dw = _active_gas_clothes_dryer_dwelling()
+    dryer_before = dryer_dw.save_state()
+    dryer_model = dryer_dw.resolved_model()
+    with pytest.raises(HaresEquipmentError, match="appliance"):
+        dryer_dw.replace_equipment(
+            "Clothes Dryer",
+            _cooking_range(
+                "Clothes Dryer",
+                fuel_type=hares.FuelType.Electric,
+                active_power_w=1800.0,
+                active_duration_s=3600.0,
+                is_induction=True,
+            ),
+            transfer_state=True,
+        )
+    assert dryer_dw.save_state() == dryer_before
+    assert dryer_dw.resolved_model() == dryer_model
+    assert "Clothes Dryer" in dryer_dw.equipment_names()
