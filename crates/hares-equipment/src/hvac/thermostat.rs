@@ -993,31 +993,26 @@ impl ThermostatFsm {
                 Self::validate_setpoint_value("cooling", COOLING_DISABLED_SETPOINT_C, value)?;
             }
         }
-        let candidate_runtime = candidate.runtime_setpoints.unwrap_or_default();
         let donor_runtime = state.runtime_setpoints.unwrap_or_default();
         let mut merged_runtime = RuntimeSetpointOverride {
             heating_c: if transfer_heating {
                 donor_runtime.heating_c
             } else {
-                candidate_runtime.heating_c
+                None
             },
             cooling_c: if transfer_cooling {
                 donor_runtime.cooling_c
             } else {
-                candidate_runtime.cooling_c
+                None
             },
             deadband_c: None,
         };
-        let donor_transferred_active = (transfer_heating && donor_runtime.heating_c.is_some())
-            || (transfer_cooling && donor_runtime.cooling_c.is_some());
         let runtime_active =
             merged_runtime.heating_c.is_some() || merged_runtime.cooling_c.is_some();
-        merged_runtime.deadband_c = if !runtime_active {
-            None
-        } else if donor_transferred_active {
+        merged_runtime.deadband_c = if runtime_active {
             donor_runtime.deadband_c
         } else {
-            candidate_runtime.deadband_c
+            None
         };
         let event_band_c = merged_runtime.deadband_c;
         candidate.runtime_setpoints = runtime_active.then_some(merged_runtime);

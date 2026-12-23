@@ -1234,8 +1234,31 @@ impl Equipment for GasWH {
             },
             &mut self.warnings,
         )?;
+        let burner_efficiency = self.telemetry.get(tk::BURNER_EFFICIENCY);
+        let burner_efficiency_source = self.telemetry.get(tk::BURNER_EFFICIENCY_SOURCE);
+        self.setpoint_c = self.configured_setpoint_c;
+        self.deadband_c = self.configured_deadband_c;
+        self.duty_cycle = 1.0;
+        self.mode_override = None;
+        self.burner_on = false;
+        self.dr_setpoint_offset_c = 0.0;
+        self.dr_load_fraction = 1.0;
+        self.dr_duration_remaining_s = None;
+        self.dr_level = DRLevel::Normal;
+        self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
+        self.draw_tracker = super::DrawVolumeTracker::new();
+        self.telemetry = default_telemetry();
+        self.tank.register_node_telemetry(&mut self.telemetry);
         self.telemetry.insert(tk::TANK_AVG_TEMP_C, mean_tank_temp_c);
-        self.tank.update_node_telemetry(&mut self.telemetry);
+        if let Some(value) = burner_efficiency {
+            self.telemetry.set(tk::BURNER_EFFICIENCY, value);
+        }
+        if let Some(value) = burner_efficiency_source {
+            self.telemetry.set(tk::BURNER_EFFICIENCY_SOURCE, value);
+        }
+        self.telemetry_caches = GasWhTelemetryCaches::default();
+        self.core_output = CoreOutput::default();
         Ok(())
     }
 

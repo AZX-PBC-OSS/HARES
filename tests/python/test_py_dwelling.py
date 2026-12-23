@@ -1001,6 +1001,7 @@ class TestDuctSealingMutation:
         from conftest import make_dwelling
 
         from hares import DuctDistributionDict
+        from hares._hares import HaresEquipmentError
 
         dw = make_dwelling(duration_s=300, time_res_s=60)
         before = dw.duct_distribution("Gas Furnace")
@@ -1008,7 +1009,7 @@ class TestDuctSealingMutation:
         assert set(before) == set(get_type_hints(DuctDistributionDict))
         assert before["mode"] in {"static", "dynamic", "legacy"}
         assert dw.duct_distribution("Electric Resistance Water Heater") is None
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(HaresEquipmentError, match="not found"):
             dw.duct_distribution("NoSuch")
 
         before_params = next(
@@ -1051,6 +1052,8 @@ class TestDuctSealingMutation:
     def test_invalid_duct_sealing_updates_fail_closed_without_mutating(self):
         from conftest import make_dwelling
 
+        from hares._hares import HaresEquipmentError
+
         dw = make_dwelling(duration_s=300, time_res_s=60)
         before_model = dw.resolved_model()
         before = {
@@ -1058,9 +1061,9 @@ class TestDuctSealingMutation:
             for name in ("Gas Furnace", "Air Conditioner")
         }
 
-        with pytest.raises(ValueError, match="at least one"):
+        with pytest.raises(HaresEquipmentError, match="at least one"):
             dw.update_duct_sealing("Gas Furnace")
-        with pytest.raises(ValueError, match="at least one"):
+        with pytest.raises(HaresEquipmentError, match="at least one"):
             dw.seal_all_ducts()
         with pytest.raises(TypeError, match="unexpected keyword argument 'unknown'"):
             dw.update_duct_sealing("Gas Furnace", unknown=1.0)  # pyright: ignore[reportCallIssue]
@@ -1092,12 +1095,12 @@ class TestDuctSealingMutation:
         }
         for field, values in bad_values.items():
             for value in values:
-                with pytest.raises(ValueError, match=field):
+                with pytest.raises(HaresEquipmentError, match=field):
                     dw.update_duct_sealing("Gas Furnace", **{field: value})
 
-        with pytest.raises(ValueError, match="not found"):
+        with pytest.raises(HaresEquipmentError, match="not found"):
             dw.update_duct_sealing("NoSuch", dse=0.8)
-        with pytest.raises(ValueError, match="no duct distribution"):
+        with pytest.raises(HaresEquipmentError, match="no duct distribution"):
             dw.update_duct_sealing(
                 "Electric Resistance Water Heater", dse=0.8
             )
@@ -1109,6 +1112,8 @@ class TestDuctSealingMutation:
     def test_seal_all_ducts_is_atomic_and_counts_only_effective_changes(self):
         from conftest import make_dwelling
 
+        from hares._hares import HaresEquipmentError
+
         dw = make_dwelling(duration_s=300, time_res_s=60)
         ducted = [
             name
@@ -1119,7 +1124,7 @@ class TestDuctSealingMutation:
         assert "Air Conditioner" in ducted
         before = {name: dw.duct_distribution(name) for name in ducted}
 
-        with pytest.raises(ValueError, match="dse"):
+        with pytest.raises(HaresEquipmentError, match="dse"):
             dw.seal_all_ducts(dse=1.5)
         for name in ducted:
             assert dw.duct_distribution(name) == before[name]

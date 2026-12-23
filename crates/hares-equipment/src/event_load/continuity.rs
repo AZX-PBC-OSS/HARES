@@ -12,7 +12,7 @@
 //! the replacement's phase duration. Non-finite or out-of-range donor clocks
 //! are rejected before any state changes.
 
-use hares_types::{HaresError, telemetry_keys as tk};
+use hares_types::{CoreOutput, HaresError, telemetry_keys as tk};
 
 use crate::continuity::{
     ApplianceContinuityState, EquipmentContinuityState, EventBasedLoadContinuityState,
@@ -23,7 +23,9 @@ use crate::schedule_helpers::{
 };
 
 use super::{
-    EventBasedLoad, EventPhase, StartDraws, WetAppliance, cycle_phase_ordinal, phase_ordinal,
+    EventBasedLoad, EventLoadTelemetryCaches, EventPhase, StartDraws, WetAppliance,
+    cycle_phase_ordinal, default_event_load_telemetry, default_wet_appliance_telemetry,
+    phase_ordinal,
 };
 
 /// Captures an event-based load's phase clock, random-stream position, and
@@ -154,7 +156,16 @@ pub(super) fn apply_event_based_load(
     load.event_window_source = event_window_source;
     load.event_probability_source = event_probability_source;
     load.start_draws = Some(StartDraws::at(state.rng_stream, state.rng_draws));
+    load.load_fraction = 1.0;
+    load.runtime_usage_multiplier = 1.0;
+    load.forced_mode = None;
+    load.power_setpoint_override = None;
+    load.delay_remaining_s = 0.0;
+    load.replay.reset();
+    load.telemetry = default_event_load_telemetry();
     load.telemetry.set(tk::STATE, phase_ordinal(phase));
+    load.telemetry_caches = EventLoadTelemetryCaches::default();
+    load.core_output = CoreOutput::default();
     Ok(())
 }
 
@@ -203,9 +214,17 @@ pub(super) fn apply_wet_appliance(
     appliance.event_window_source = event_window_source;
     appliance.event_probability_source = event_probability_source;
     appliance.start_draws = Some(StartDraws::at(state.rng_stream, state.rng_draws));
+    appliance.load_fraction = 1.0;
+    appliance.runtime_usage_multiplier = 1.0;
+    appliance.forced_mode = None;
+    appliance.delay_remaining_s = 0.0;
+    appliance.replay.reset();
+    appliance.telemetry = default_wet_appliance_telemetry();
     appliance
         .telemetry
         .set(tk::CYCLE_PHASE, cycle_phase_ordinal(active, phase_index));
+    appliance.telemetry_caches = EventLoadTelemetryCaches::default();
+    appliance.core_output = CoreOutput::default();
     Ok(())
 }
 
@@ -1163,5 +1182,243 @@ mod tests {
         };
         assert_eq!(mapped.phase_duration_s, 4_800.0);
         assert_eq!(mapped.elapsed_in_phase_s.to_bits(), 1_200.0_f64.to_bits());
+    }
+
+    #[test]
+    fn reused_event_load_candidate_resets_prior_controls_and_output_on_preserve() {
+        let env = env();
+
+        // Active donor: step until active and capture continuity.
+        let donor_cfg = event_config("Range", 3_600.0, 900.0, 0.99);
+        let mut donor = init_event(&donor_cfg, &env);
+        for _ in 0..400 {
+            if donor.telemetry().get(tk::STATE) == Some(1.0) {
+                break;
+            }
+            step_event(&mut donor, &env);
+        }
+        assert_eq!(donor.telemetry().get(tk::STATE), Some(1.0));
+        let active_state = donor
+            .capture_continuity_state()
+            .expect("active donor captures continuity");
+
+        // Fresh baseline receiving the active donor.
+        let mut fresh = init_event(&donor_cfg, &env);
+        fresh
+            .apply_continuity_state(&active_state)
+            .expect("fresh preserve applies");
+        let fresh_post_preserve_core = fresh.core_output().clone();
+        step_event(&mut fresh, &env);
+        let fresh_power = fresh
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .expect("fresh active power");
+        assert!(
+            fresh_power > 0.5,
+            "precondition: fresh candidate continues active phase with live power, got {fresh_power} kW"
+        );
+
+        // Reused candidate carrying prior-life sticky controls (mode override,
+        // load fraction, usage multiplier, event delay, power setpoint).
+        let mut reused = init_event(&donor_cfg, &env);
+        reused
+            .apply_control(&hares_types::ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::Off,
+            })
+            .expect("mode override");
+        reused
+            .apply_control(&hares_types::ControlSignal::LoadFraction { fraction: 0.25 })
+            .expect("load fraction");
+        reused
+            .apply_control(&hares_types::ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .expect("usage multiplier");
+        reused
+            .apply_control(&hares_types::ControlSignal::EventDelay { delay_s: 600.0 })
+            .expect("event delay");
+        reused
+            .apply_control(&hares_types::ControlSignal::PowerSetpoint {
+                active_power_w: 100.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("power setpoint");
+        step_event(&mut reused, &env);
+        // Re-apply per-step PowerSetpoint right before preserve to verify it
+        // clears rather than leaking into the first replacement step.
+        reused
+            .apply_control(&hares_types::ControlSignal::PowerSetpoint {
+                active_power_w: 100.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("pending power setpoint");
+
+        reused
+            .apply_continuity_state(&active_state)
+            .expect("reused preserve applies");
+        assert_eq!(
+            reused.core_output(),
+            &fresh_post_preserve_core,
+            "reused candidate core_output must match fresh baseline on preserve"
+        );
+        step_event(&mut reused, &env);
+        assert_eq!(
+            reused.telemetry().get(tk::STATE),
+            Some(1.0),
+            "reused candidate must continue the donor's active phase, not its stale ModeOverride::Off"
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(fresh_power),
+            "reused candidate must match fresh baseline power without stale LoadFraction/UsageMultiplier/PowerSetpoint"
+        );
+
+        // Idle donor onto previously active candidate: immediate telemetry and
+        // core_output must clear stale live draw.
+        let idle_cfg = event_config("Range", 3_600.0, 900.0, 0.0);
+        let idle = init_event(&idle_cfg, &env);
+        let idle_state = idle
+            .capture_continuity_state()
+            .expect("idle donor captures continuity");
+        let mut fresh_idle = init_event(&donor_cfg, &env);
+        fresh_idle
+            .apply_continuity_state(&idle_state)
+            .expect("fresh idle preserve applies");
+        let mut previously_active = init_event(&donor_cfg, &env);
+        for _ in 0..400 {
+            if previously_active.telemetry().get(tk::STATE) == Some(1.0) {
+                break;
+            }
+            step_event(&mut previously_active, &env);
+        }
+        assert!(
+            previously_active
+                .telemetry()
+                .get(tk::ACTIVE_POWER_KW)
+                .unwrap_or(0.0)
+                > 0.0
+        );
+        previously_active
+            .apply_continuity_state(&idle_state)
+            .expect("idle preserve applies");
+        assert_eq!(
+            previously_active.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(0.0),
+            "immediate snapshot after Preserve must not retain the prior run's live draw"
+        );
+        assert_eq!(
+            previously_active.core_output(),
+            fresh_idle.core_output(),
+            "immediate core_output after Preserve must match fresh baseline without prior live draw"
+        );
+    }
+
+    #[test]
+    fn reused_wet_appliance_candidate_resets_prior_controls_and_output_on_preserve() {
+        let env = env();
+        let phases = [(500.0, 1_200.0), (1_200.0, 2_400.0)];
+        let donor_cfg = wet_config("Dryer", "Clothes Dryer", &phases, 0.99);
+        let mut donor = init_wet(&donor_cfg, "Clothes Dryer", &env);
+        for _ in 0..400 {
+            if donor.active {
+                break;
+            }
+            step_wet(&mut donor, &env);
+        }
+        assert!(donor.active);
+        let active_state = donor
+            .capture_continuity_state()
+            .expect("active wet donor captures continuity");
+
+        let mut fresh = init_wet(&donor_cfg, "Clothes Dryer", &env);
+        fresh
+            .apply_continuity_state(&active_state)
+            .expect("fresh wet preserve applies");
+        let fresh_post_preserve_core = fresh.core_output().clone();
+        step_wet(&mut fresh, &env);
+        let fresh_power = fresh
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .expect("fresh wet active power");
+        assert!(
+            fresh_power > 0.2,
+            "precondition: fresh wet candidate continues active cycle, got {fresh_power} kW"
+        );
+
+        let mut reused = init_wet(&donor_cfg, "Clothes Dryer", &env);
+        reused
+            .apply_control(&hares_types::ControlSignal::ModeOverride {
+                mode: hares_types::OperatingMode::Off,
+            })
+            .expect("mode override");
+        reused
+            .apply_control(&hares_types::ControlSignal::LoadFraction { fraction: 0.25 })
+            .expect("load fraction");
+        reused
+            .apply_control(&hares_types::ControlSignal::UsageMultiplier { multiplier: 2.0 })
+            .expect("usage multiplier");
+        reused
+            .apply_control(&hares_types::ControlSignal::EventDelay { delay_s: 600.0 })
+            .expect("event delay");
+        step_wet(&mut reused, &env);
+
+        reused
+            .apply_continuity_state(&active_state)
+            .expect("reused wet preserve applies");
+        assert_eq!(
+            reused.core_output(),
+            &fresh_post_preserve_core,
+            "reused wet appliance core_output must match fresh baseline on preserve"
+        );
+        step_wet(&mut reused, &env);
+        assert!(
+            reused.active,
+            "reused wet appliance must continue donor active cycle, not its stale ModeOverride::Off"
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(fresh_power),
+            "reused wet appliance must match fresh baseline draw without stale controls"
+        );
+
+        // Idle donor onto previously active wet appliance clears stale output.
+        let idle_cfg = wet_config("Dryer", "Clothes Dryer", &phases, 0.0);
+        let idle = init_wet(&idle_cfg, "Clothes Dryer", &env);
+        let idle_state = idle
+            .capture_continuity_state()
+            .expect("idle wet donor captures continuity");
+        let mut fresh_idle = init_wet(&donor_cfg, "Clothes Dryer", &env);
+        fresh_idle
+            .apply_continuity_state(&idle_state)
+            .expect("fresh idle wet preserve applies");
+        let mut previously_active = init_wet(&donor_cfg, "Clothes Dryer", &env);
+        for _ in 0..400 {
+            if previously_active.active {
+                break;
+            }
+            step_wet(&mut previously_active, &env);
+        }
+        assert!(
+            previously_active
+                .telemetry()
+                .get(tk::ACTIVE_POWER_KW)
+                .unwrap_or(0.0)
+                > 0.0
+        );
+        previously_active
+            .apply_continuity_state(&idle_state)
+            .expect("idle wet preserve applies");
+        assert_eq!(
+            previously_active.telemetry().get(tk::ACTIVE_POWER_KW),
+            Some(0.0),
+            "immediate wet snapshot after Preserve must not retain the prior run's live draw"
+        );
+        assert_eq!(
+            previously_active.core_output(),
+            fresh_idle.core_output(),
+            "immediate wet core_output after Preserve must match fresh baseline without prior live draw"
+        );
     }
 }

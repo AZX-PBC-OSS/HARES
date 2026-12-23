@@ -2936,3 +2936,181 @@ fn water_heater_continuity_rejects_invalid_temperatures_atomically() {
         );
     }
 }
+
+#[test]
+fn reused_water_heater_candidate_resets_prior_controls_and_output_on_preserve() {
+    let env = make_env(21.0);
+    let cold_state = EquipmentContinuityState::WaterHeater(WaterHeaterContinuityState {
+        mean_tank_temp_c: 20.0,
+        draw_source_state: None,
+        mains_source_state: None,
+        appliance_draw_source_state: Some(hares_types::ScheduleSourceState::Stateless),
+    });
+
+    for kind in [
+        WhKind::Gas,
+        WhKind::Resistance,
+        WhKind::Indirect,
+        WhKind::HeatPump,
+    ] {
+        // Configured 50 C setpoint, 0.02 kg/s draw so UsageMultiplier changes are observable.
+        let cfg = kind.config(0.02, 0.0, 20.0, 50.0);
+
+        // Fresh candidate receiving the preserved cold tank.
+        let mut fresh = kind.build(&cfg, &env);
+        fresh
+            .apply_continuity_state(&cold_state)
+            .unwrap_or_else(|err| panic!("{}: fresh preserve failed: {err}", kind.label()));
+        let fresh_post_preserve_core = fresh.core_output().clone();
+        fresh.update_control(&env);
+        let mut fresh_out_ports = fresh_ports(kind, fresh.as_ref());
+        step_wh_kind(
+            kind,
+            fresh.as_mut(),
+            &env,
+            &mut fresh_out_ports,
+            60,
+            Some(75.0),
+        );
+        assert!(
+            fresh
+                .core_output()
+                .state
+                .operating_mode
+                .is_some_and(|mode| mode.is_active()),
+            "{}: precondition: fresh candidate must heat the preserved cold tank, got {:?}",
+            kind.label(),
+            fresh.core_output().state.operating_mode
+        );
+
+        // Reused candidate: first run an active heating step so operational
+        // telemetry and core_output are non-zero, then latch prior-life
+        // controls (mode override, duty cycle, DR, load fraction, usage
+        // multiplier, and lowered runtime setpoint) before Preserve.
+        let mut reused = kind.build(&cfg, &env);
+        let gas_provenance = (kind == WhKind::Gas).then(|| {
+            (
+                reused
+                    .telemetry()
+                    .get(tk::BURNER_EFFICIENCY)
+                    .expect("gas burner efficiency"),
+                reused
+                    .telemetry()
+                    .get(tk::BURNER_EFFICIENCY_SOURCE)
+                    .expect("gas burner efficiency source"),
+            )
+        });
+        reused.update_control(&env);
+        let mut prior_ports = fresh_ports(kind, reused.as_ref());
+        step_wh_kind(
+            kind,
+            reused.as_mut(),
+            &env,
+            &mut prior_ports,
+            60,
+            Some(75.0),
+        );
+        assert!(
+            reused.core_output() != &hares_types::CoreOutput::default(),
+            "{}: precondition: prior active step populates core_output",
+            kind.label()
+        );
+        assert!(
+            reused
+                .telemetry()
+                .get(tk::SKIN_LOSS_W)
+                .is_some_and(|loss_w| loss_w != 0.0),
+            "{}: precondition: prior active step populates tank skin-loss telemetry",
+            kind.label()
+        );
+        for signal in [
+            ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            },
+            ControlSignal::DutyCycle {
+                on_fraction: 0.2,
+                period_s: Some(600.0),
+                component: None,
+            },
+            ControlSignal::DemandResponse {
+                level: hares_types::DRLevel::GridEmergency,
+                duration_s: Some(600.0),
+            },
+            ControlSignal::LoadFraction { fraction: 0.2 },
+            ControlSignal::UsageMultiplier { multiplier: 2.5 },
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(15.0),
+                cooling_setpoint_c: None,
+                deadband_c: Some(8.0),
+            },
+        ] {
+            reused.apply_control(&signal).unwrap_or_else(|err| {
+                panic!("{}: prior control {signal:?} failed: {err}", kind.label())
+            });
+        }
+
+        reused
+            .apply_continuity_state(&cold_state)
+            .unwrap_or_else(|err| panic!("{}: reused preserve failed: {err}", kind.label()));
+
+        // Immediate snapshot after Preserve must clear stale operational
+        // output and telemetry while keeping static provenance and the
+        // transferred tank temperature.
+        assert_eq!(
+            reused.core_output(),
+            &fresh_post_preserve_core,
+            "{}: reused candidate core_output must match fresh baseline on preserve",
+            kind.label()
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::TANK_AVG_TEMP_C),
+            Some(20.0),
+            "{}: preserved tank temperature must publish immediately",
+            kind.label()
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::DRAW_FLOW_RATE_KG_S),
+            Some(0.0),
+            "{}: stale draw flow telemetry must clear on preserve",
+            kind.label()
+        );
+        assert_eq!(
+            reused.telemetry().get(tk::SKIN_LOSS_W),
+            Some(0.0),
+            "{}: stale tank skin-loss telemetry must clear on preserve",
+            kind.label()
+        );
+        if let Some((eff, src)) = gas_provenance {
+            assert_eq!(
+                reused.telemetry().get(tk::BURNER_EFFICIENCY),
+                Some(eff),
+                "GasWH static BURNER_EFFICIENCY must survive preserve reset"
+            );
+            assert_eq!(
+                reused.telemetry().get(tk::BURNER_EFFICIENCY_SOURCE),
+                Some(src),
+                "GasWH static BURNER_EFFICIENCY_SOURCE must survive preserve reset"
+            );
+        }
+
+        // Next step must heat the preserved cold tank identically to a fresh
+        // candidate (not stay off or throttled under prior-life controls).
+        reused.update_control(&env);
+        let mut reused_ports = fresh_ports(kind, reused.as_ref());
+        step_wh_kind(
+            kind,
+            reused.as_mut(),
+            &env,
+            &mut reused_ports,
+            60,
+            Some(75.0),
+        );
+        assert_ports_bitwise_equal(kind, &fresh_out_ports, &reused_ports);
+        assert_eq!(
+            reused.save_state().expect("reused state"),
+            fresh.save_state().expect("fresh state"),
+            "{}: reused candidate must match fresh candidate after preserve and step",
+            kind.label()
+        );
+    }
+}

@@ -1410,8 +1410,25 @@ impl Equipment for ResistanceWH {
             },
             &mut self.warnings,
         )?;
+        self.setpoint_c = self.configured_setpoint_c;
+        self.target_setpoint_c = self.configured_setpoint_c;
+        self.deadband_c = self.configured_deadband_c;
+        self.duty_cycle = 1.0;
+        self.mode_override = None;
+        self.upper_element_on = false;
+        self.lower_element_on = false;
+        self.dr_setpoint_offset_c = 0.0;
+        self.dr_load_fraction = 1.0;
+        self.dr_duration_remaining_s = None;
+        self.dr_level = DRLevel::Normal;
+        self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
+        self.draw_tracker = super::DrawVolumeTracker::new();
+        self.telemetry = default_telemetry();
+        self.tank.register_node_telemetry(&mut self.telemetry);
         self.telemetry.insert(tk::TANK_AVG_TEMP_C, mean_tank_temp_c);
-        self.tank.update_node_telemetry(&mut self.telemetry);
+        self.telemetry_caches = ResistanceWhTelemetryCaches::default();
+        self.core_output = CoreOutput::default();
         Ok(())
     }
 

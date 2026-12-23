@@ -340,10 +340,14 @@ impl StratifiedTank {
 
     /// Sets every node to `temp_c` verbatim, preserving the tank's configured
     /// node count and volumes. Used by first-law continuity replacement; the
-    /// temperature is validated finite before any node changes.
+    /// temperature is validated finite before any node changes. The prior
+    /// profile's conduction loss no longer describes the overwritten profile,
+    /// so the skin-loss channels reset to their fresh-init baseline.
     pub fn set_uniform_temperature_c(&mut self, temp_c: f64) -> Result<()> {
         validate_finite("temp_c", temp_c)?;
         self.node_temps_c.fill(temp_c);
+        self.last_skin_loss_w = 0.0;
+        self.applied_skin_loss_w = 0.0;
         Ok(())
     }
 

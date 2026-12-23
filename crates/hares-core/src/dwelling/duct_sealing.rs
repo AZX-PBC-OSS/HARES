@@ -730,6 +730,22 @@ occupancy = 0.0
         let mut dwelling = minimal_dwelling();
         add(&mut dwelling, DuctStub::ducted("Ducted", 0.9));
         dwelling.replay_blockers.clear();
+        assert_eq!(
+            dwelling
+                .update_duct_sealing(
+                    "Ducted",
+                    DuctSealingUpdate {
+                        dse: Some(0.9),
+                        ..DuctSealingUpdate::default()
+                    },
+                )
+                .expect("updating a ducted unit to its current DSE is a valid no-op"),
+            0.9
+        );
+        assert!(
+            dwelling.replay_blockers.is_empty(),
+            "a no-op update on a fresh dwelling records no replay blocker"
+        );
         let update = DuctSealingUpdate {
             dse: Some(0.75),
             ..DuctSealingUpdate::default()
@@ -864,6 +880,19 @@ occupancy = 0.0
         add(&mut dwelling, DuctStub::non_ducted("Load"));
         add(&mut dwelling, DuctStub::ducted("Cooler", 0.9));
         dwelling.replay_blockers.clear();
+        assert_eq!(
+            dwelling
+                .seal_all_ducts(DuctSealingUpdate {
+                    dse: Some(0.9),
+                    ..DuctSealingUpdate::default()
+                })
+                .expect("sealing every unit to its current DSE is a valid no-op"),
+            0
+        );
+        assert!(
+            dwelling.replay_blockers.is_empty(),
+            "a no-op fleet seal on a fresh dwelling records no replay blocker"
+        );
         let update = DuctSealingUpdate {
             dse: Some(0.85),
             ..DuctSealingUpdate::default()

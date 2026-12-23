@@ -800,6 +800,118 @@ fn preserved_hvac_reused_candidate_resets_sticky_mode_override() {
 }
 
 #[test]
+fn preserved_hvac_keeps_static_provenance_telemetry_across_reuse() {
+    let registry = EquipmentRegistry::new();
+    let heat_pump_keys: &[&str] = &[
+        tk::HP_LOCKOUT_TEMP_C,
+        tk::ER_LOCKOUT_TEMP_C,
+        tk::ER_SETPOINT_OFFSET_C,
+        tk::ER_HARD_LOCKOUT_TIME_S,
+        tk::ER_SOFT_LOCKOUT_TIME_S,
+        tk::BACKUP_CAPACITY_W,
+        tk::BACKUP_EIR,
+        tk::MIN_COMPRESSOR_FRACTION,
+        tk::BIQUADRATIC_CURVE_SOURCE,
+    ];
+    let cases: &[(&str, &[&str])] = &[
+        ("Gas Boiler", &[tk::BOILER_CP_USED_J_KG_K]),
+        ("Electric Boiler", &[tk::BOILER_CP_USED_J_KG_K]),
+        ("ASHP Heater", heat_pump_keys),
+        ("MSHP Heater", heat_pump_keys),
+    ];
+    for &(class, static_keys) in cases {
+        let env = hvac_env(15.0, false);
+        let cfg = hvac_config(class, HvacControllerMetadata::default());
+        let donor = init_unit(&registry, class, &cfg, &env);
+        let state = donor
+            .capture_continuity_state()
+            .unwrap_or_else(|| panic!("{class}: donor must capture continuity"));
+
+        let mut reused = init_unit(&registry, class, &cfg, &env);
+        reused
+            .apply_control(&ControlSignal::ModeOverride {
+                mode: OperatingMode::Off,
+            })
+            .unwrap_or_else(|err| panic!("{class}: prior-run mode override failed: {err}"));
+        reused.update_control(&env);
+        step_unit(reused.as_mut(), &env, 60);
+        let before: Vec<(&str, Option<f64>)> = static_keys
+            .iter()
+            .map(|&key| (key, reused.telemetry().get(key)))
+            .collect();
+        for &(key, value) in &before {
+            assert!(
+                value.is_some(),
+                "{class}: precondition: static channel {key} must be registered"
+            );
+        }
+
+        reused
+            .apply_continuity_state(&state)
+            .unwrap_or_else(|err| panic!("{class}: reused preserve failed: {err}"));
+        for &(key, value) in &before {
+            assert_eq!(
+                reused.telemetry().get(key),
+                value,
+                "{class}: static/provenance channel {key} must survive reused-candidate reset unchanged"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "observe")]
+#[test]
+fn preserved_hvac_keeps_cooler_static_diagnostics_across_reuse() {
+    let registry = EquipmentRegistry::new();
+    let class = "Air Conditioner";
+    let env = hvac_env(29.0, true);
+    let base_cfg = hvac_config(class, HvacControllerMetadata::default());
+    let mut typed = base_cfg
+        .typed::<hares_equipment::CentralAirConditionerConfig>()
+        .expect("typed central air conditioner config");
+    typed.stage_shrs = Some(vec![0.75]);
+    let mut cfg = EquipmentConfig::from_typed(base_cfg.name.clone(), class.to_string(), typed)
+        .expect("typed central air conditioner config");
+    cfg.zone_map = base_cfg.zone_map;
+    cfg.hvac_controller = base_cfg.hvac_controller;
+    let donor = init_unit(&registry, class, &cfg, &env);
+    let state = donor
+        .capture_continuity_state()
+        .unwrap_or_else(|| panic!("{class}: donor must capture continuity"));
+
+    let mut reused = init_unit(&registry, class, &cfg, &env);
+    reused.update_control(&env);
+    step_unit(reused.as_mut(), &env, 60);
+    let keys = [
+        "rated_shr",
+        "rated_latent_w",
+        "cooler_shr_stage_0",
+        "cooler_ao_stage_0",
+    ];
+    let before: Vec<(&str, Option<f64>)> = keys
+        .iter()
+        .map(|&key| (key, reused.telemetry().get(key)))
+        .collect();
+    for &(key, value) in &before {
+        assert!(
+            value.is_some(),
+            "{class}: precondition: static observe channel {key} must be registered"
+        );
+    }
+
+    reused
+        .apply_continuity_state(&state)
+        .expect("reused preserve applies");
+    for &(key, value) in &before {
+        assert_eq!(
+            reused.telemetry().get(key),
+            value,
+            "{class}: static observe channel {key} must survive reused-candidate reset unchanged"
+        );
+    }
+}
+
+#[test]
 fn preserved_hvac_reused_candidate_resets_controls_dr_and_telemetry() {
     let registry = EquipmentRegistry::new();
     for (class, cooling_unit) in [("Air Conditioner", true), ("ASHP Heater", false)] {
@@ -922,4 +1034,110 @@ fn preserved_hvac_reused_candidate_resets_controls_dr_and_telemetry() {
             "{class}: reused candidate delivered {reused_gain} W after reset vs fresh {fresh_gain} W"
         );
     }
+}
+
+#[test]
+fn preserved_hvac_reused_candidate_clears_prior_runtime_setpoint_and_deadband() {
+    let registry = EquipmentRegistry::new();
+    let class = "Electric Furnace";
+    let cfg = hvac_config(class, HvacControllerMetadata::default());
+    // Donor has its configured heating setpoint (21.0 C, hysteresis 1.0 C) and
+    // no runtime override. At 20.2 C zone temp, a fresh unit heats because
+    // 20.2 < 21.0 - 0.5, whereas a stale 3.0 C event deadband suppresses heat
+    // because 20.2 > 21.0 - 1.5.
+    let env = hvac_env(20.2, false);
+
+    let donor = init_unit(&registry, class, &cfg, &env);
+    let donor_sp = donor
+        .thermostat_setpoint_state()
+        .expect("furnace exposes thermostat setpoints");
+    let donor_heating_c = donor_sp
+        .effective_heating_c()
+        .expect("furnace exposes effective heating setpoint");
+    let state = donor
+        .capture_continuity_state()
+        .expect("donor captures continuity");
+
+    // Pick a zone temperature strictly between the fresh heating turn-on
+    // threshold (heating - configured_band) and the stale event-deadband
+    // threshold (heating - stale_band) so a surviving stale event deadband
+    // behaviourally suppresses transferred heat.
+    let stale_band_c = 3.0;
+    let probe_temp_c = donor_heating_c - 1.5;
+    let probe_env = hvac_env(probe_temp_c, false);
+
+    let mut fresh = init_unit(&registry, class, &cfg, &probe_env);
+    fresh
+        .apply_continuity_state(&state)
+        .expect("fresh preserve applies");
+    fresh.update_control(&probe_env);
+    let mut fresh_ports = PortSlots::from_declarations(fresh.ports());
+    fresh
+        .step(&probe_env, Duration::from_secs(60), &mut fresh_ports)
+        .expect("fresh step");
+    let fresh_gain = fresh_ports.thermal[0].sensible_gain_w;
+    assert!(
+        fresh_gain > 100.0,
+        "precondition: fresh furnace must heat at {probe_temp_c} C vs {donor_heating_c} C setpoint, got {fresh_gain} W"
+    );
+
+    // Reused candidate previously held a runtime setpoint override that pushed
+    // its unserved cooling axis and latched a 3.0 C event deadband.
+    let mut reused = init_unit(&registry, class, &cfg, &probe_env);
+    reused
+        .apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(donor_heating_c + 4.0),
+            cooling_setpoint_c: None,
+            deadband_c: Some(stale_band_c),
+        })
+        .expect("prior runtime setpoint override");
+    reused.update_control(&probe_env);
+    step_unit(reused.as_mut(), &probe_env, 60);
+
+    reused
+        .apply_continuity_state(&state)
+        .expect("reused preserve must succeed cleanly");
+    assert_eq!(
+        reused.telemetry().get(tk::RUNTIME_COOLING_SETPOINT_C),
+        Some(0.0),
+        "reused single-axis candidate must not carry a prior-life unserved cooling runtime setpoint"
+    );
+    assert_eq!(
+        reused.thermostat_setpoint_state(),
+        fresh.thermostat_setpoint_state(),
+        "reused candidate thermostat state must match fresh candidate after preserve"
+    );
+
+    reused.update_control(&probe_env);
+    let mut reused_ports = PortSlots::from_declarations(reused.ports());
+    reused
+        .step(&probe_env, Duration::from_secs(60), &mut reused_ports)
+        .expect("reused step");
+    let reused_gain = reused_ports.thermal[0].sensible_gain_w;
+    assert!(
+        reused_gain > 100.0,
+        "reused candidate must deliver transferred heat ({fresh_gain} W) instead of suppressing it under a stale {stale_band_c} C deadband; got {reused_gain} W"
+    );
+
+    // Second unserved-axis case: a reused candidate whose prior runtime
+    // cooling override sat below the donor's heating setpoint must not reject
+    // the swap or retain that override.
+    let mut reused_low_cool = init_unit(&registry, class, &cfg, &probe_env);
+    reused_low_cool
+        .apply_control(&ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(15.0),
+            cooling_setpoint_c: Some(18.0),
+            deadband_c: Some(2.5),
+        })
+        .expect("prior low cooling override");
+    reused_low_cool
+        .apply_continuity_state(&state)
+        .expect("stale unserved-axis cooling override must not reject a valid preserve swap");
+    assert_eq!(
+        reused_low_cool
+            .telemetry()
+            .get(tk::RUNTIME_COOLING_SETPOINT_C),
+        Some(0.0),
+        "stale unserved-axis cooling runtime override must be cleared"
+    );
 }

@@ -58,10 +58,10 @@ pub(super) fn capture(ev: &Ev) -> EquipmentContinuityState {
 /// Whether the donor's published output can describe the replacement.
 /// Replacement identity and preserved initial/live control fields do not
 /// affect that judgement; the parsed charging level and the independently
-/// checked hardware ratings (`charger_capacity_va`, `der_1547`) participate
-/// separately. Every other typed field participates, so newly added hardware
-/// fields fail closed by default instead of silently joining an incomplete
-/// compatibility checklist.
+/// checked hardware ratings (`power_factor`, `charger_capacity_va`,
+/// `der_1547`) participate separately. Every other typed field participates,
+/// so newly added hardware fields fail closed by default instead of silently
+/// joining an incomplete compatibility checklist.
 fn output_hardware_config_matches(donor: &EvConfig, replacement: &EvConfig) -> bool {
     let mut donor = donor.clone();
     let mut replacement = replacement.clone();
@@ -165,6 +165,11 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
     checkpoint.v2g_enabled = ev.v2g_enabled;
     checkpoint.v2g_soc_reserve = ev.v2g_soc_reserve;
     checkpoint.v2g_max_discharge_w = ev.v2g_max_discharge_w;
+    let donor_power_factor = checkpoint.power_factor;
+    if checkpoint.reactive_mode != crate::ReactiveControlMode::PowerFactor {
+        checkpoint.power_factor = ev.baseline_power_factor;
+    }
+    let power_factor_unchanged = donor_power_factor == checkpoint.power_factor;
     let donor_volt_var = checkpoint
         .der1547
         .as_ref()
@@ -181,9 +186,12 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
         .der1547
         .as_ref()
         .is_some_and(|snapshot| snapshot.settings.to_settings().volt_var.is_some());
-    if checkpoint.reactive_online && donor_volt_var != replacement_volt_var {
+    if checkpoint.reactive_online
+        && (donor_volt_var != replacement_volt_var || !power_factor_unchanged)
+    {
         // Match a live DER reconfiguration: adding or removing the Volt-VAR
-        // authority refreshes the source published by the surviving mode.
+        // authority, or adopting the replacement's configured power factor,
+        // refreshes the source published by the surviving mode.
         checkpoint.q_source = reactive_q_source_code(
             checkpoint.reactive_mode,
             checkpoint.q_setpoint_source,
@@ -193,6 +201,7 @@ pub(super) fn apply(ev: &mut Ev, state: &EquipmentContinuityState) -> crate::Res
     }
     let output_hardware_unchanged = capacity_unchanged
         && charger_unchanged
+        && power_factor_unchanged
         && der_layer_unchanged
         && state.charging_level == ev.charging_level
         && match (

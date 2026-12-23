@@ -2660,9 +2660,10 @@ class TestAssembledLiveRetrofits:
 
         result = dw.simulate()
         table = result.reports[0].table()
-        assert "Portable Heater Electric Power (kW)" not in table.columns, (
-            "the report schema stays frozen at step zero while the roster evolves"
-        )
+        assert "Assembled Portable Electric Power (kW)" not in table.columns
+        assert not any(
+            column.startswith("Assembled Portable ") for column in table.columns
+        ), "the report schema stays frozen at step zero while the roster evolves"
         nv_gain = table["Natural Ventilation Heat Gain - Indoor (W)"].to_list()
         plug_loads = table["Plug Loads End Use Electric Power (kW)"].to_list()
         hvac_electric = table["HVAC Heating End Use Electric Power (kW)"].to_list()

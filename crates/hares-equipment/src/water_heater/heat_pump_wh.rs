@@ -2341,8 +2341,31 @@ impl Equipment for HeatPumpWH {
             },
             &mut self.warnings,
         )?;
+        self.setpoint_c = self.configured_setpoint_c;
+        self.deadband_c = self.configured_deadband_c;
+        self.duty_cycle = 1.0;
+        self.hp_duty_cycle = 1.0;
+        self.er_duty_cycle = 1.0;
+        self.mode_override = None;
+        self.compressor_on = false;
+        self.backup_on = false;
+        self.compressor_on_since_s = None;
+        self.compressor_off_since_s = None;
+        self.last_nominal_draw_w = None;
+        self.dr_setpoint_offset_c = 0.0;
+        self.dr_load_fraction = 1.0;
+        self.dr_duration_remaining_s = None;
+        self.dr_level = DRLevel::Normal;
+        self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
+        self.draw_tracker = super::DrawVolumeTracker::new();
+        self.inlet_cache = None;
+        self.curve_lockout_warned = false;
+        self.telemetry = default_telemetry();
+        self.tank.register_node_telemetry(&mut self.telemetry);
         self.telemetry.insert(tk::TANK_AVG_TEMP_C, mean_tank_temp_c);
-        self.tank.update_node_telemetry(&mut self.telemetry);
+        self.telemetry_caches = HeatPumpWhTelemetryCaches::default();
+        self.core_output = CoreOutput::default();
         Ok(())
     }
 

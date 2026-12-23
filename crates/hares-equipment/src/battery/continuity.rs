@@ -60,7 +60,9 @@ pub(super) fn capture(battery: &Battery) -> EquipmentContinuityState {
 
 /// Whether the donor's published output can describe the replacement.
 /// Replacement identity and preserved initial/live control fields do not
-/// affect that judgement. Every other typed field participates, so newly added
+/// affect that judgement; the independently reconciled ratings
+/// (`power_factor`, `inverter_capacity_va`, `der_1547`) participate separately.
+/// Every other typed field participates, so newly added
 /// hardware or topology fields fail closed by default instead of silently
 /// joining an incomplete compatibility checklist.
 fn output_hardware_config_matches(donor: &BatteryConfig, replacement: &BatteryConfig) -> bool {
@@ -102,10 +104,11 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
             (None, None) => true,
             _ => false,
         };
-        let (inverter_unchanged, der_carried_with_same_inverter) =
+        let reconciled =
             reconcile_replacement_hardware(battery, state.der_rating, &mut checkpoint)?;
         battery.apply_checkpoint(checkpoint)?;
-        let output_hardware_unchanged = inverter_unchanged
+        let output_hardware_unchanged = reconciled.inverter_unchanged
+            && reconciled.power_factor_unchanged
             && der_layer_unchanged
             && match (
                 state.hardware_config.as_deref(),
@@ -142,7 +145,7 @@ pub(super) fn apply(battery: &mut Battery, state: &EquipmentContinuityState) -> 
         }
         // Restore DER responses only alongside the donor output they produced
         // and while the layer and both per-unit ratings are unchanged.
-        if output_hardware_unchanged && der_carried_with_same_inverter {
+        if output_hardware_unchanged && reconciled.der_carried_with_same_inverter {
             for key in [
                 hares_types::telemetry_keys::DER1547_VV_Q_PU,
                 hares_types::telemetry_keys::DER1547_VW_LIMIT_PU,
@@ -184,22 +187,31 @@ fn validate_replacement_soc(
     Ok(())
 }
 
-/// Reconciles the donor's connection limits, DER 1547 layer, and inverter
-/// apparent-power rating against the replacement hardware, mirroring the EV
-/// continuity contract.
+/// The reconciliation decisions that gate output and DER response restore.
+struct HardwareReconciliation {
+    inverter_unchanged: bool,
+    power_factor_unchanged: bool,
+    der_carried_with_same_inverter: bool,
+}
+
+/// Reconciles the donor's connection limits, effective power factor, DER 1547
+/// layer, and inverter apparent-power rating against the replacement hardware,
+/// mirroring the EV continuity contract.
 ///
-/// The replacement's configured connection limits and inverter rating always
-/// win, a replacement with a DER layer keeps its own configured profile and
-/// rating when the donor had one (or installs its controller when the donor
-/// had none), and a latched donor trip can never be dropped. Returns whether
-/// the inverter rating is unchanged and whether the donor's DER layer is also
-/// unchanged. The caller combines those with the typed hardware/topology
-/// configuration before restoring transient output or normalized DER telemetry.
+/// The replacement's configured connection limits, baseline power factor, and
+/// inverter rating always win when the checkpoint carries no live
+/// `PowerFactorSetpoint` override; a replacement with a DER layer keeps its own
+/// configured profile and rating when the donor had one (or installs its
+/// controller when the donor had none), and a latched donor trip can never be
+/// dropped. Returns whether the inverter rating and effective power-factor
+/// authority are unchanged and whether the donor's DER layer is also unchanged.
+/// The caller combines those with the typed hardware/topology configuration
+/// before restoring transient output or normalized DER telemetry.
 fn reconcile_replacement_hardware(
     battery: &Battery,
     donor_der_rating: Option<crate::der1547::DerRating>,
     checkpoint: &mut BatteryCheckpoint,
-) -> crate::Result<(bool, bool)> {
+) -> crate::Result<HardwareReconciliation> {
     let owner = battery.descriptor.name.as_str();
     let donor_tripped = checkpoint
         .der1547
@@ -216,6 +228,11 @@ fn reconcile_replacement_hardware(
     checkpoint.export_limit_w = battery.export_limit_w;
     let inverter_unchanged = checkpoint.inverter_capacity_va == battery.inverter_capacity_va;
     checkpoint.inverter_capacity_va = battery.inverter_capacity_va;
+    let donor_power_factor = checkpoint.power_factor;
+    if checkpoint.reactive_mode != crate::ReactiveControlMode::PowerFactor {
+        checkpoint.power_factor = battery.baseline_power_factor;
+    }
+    let power_factor_unchanged = donor_power_factor == checkpoint.power_factor;
     let donor_volt_var = checkpoint
         .der1547
         .as_ref()
@@ -234,9 +251,12 @@ fn reconcile_replacement_hardware(
         .der1547
         .as_ref()
         .is_some_and(|snapshot| snapshot.settings.to_settings().volt_var.is_some());
-    if checkpoint.reactive_online && donor_volt_var != replacement_volt_var {
+    if checkpoint.reactive_online
+        && (donor_volt_var != replacement_volt_var || !power_factor_unchanged)
+    {
         // Match a live DER reconfiguration: adding or removing the Volt-VAR
-        // authority refreshes the source published by the surviving mode.
+        // authority, or adopting the replacement's configured power factor,
+        // refreshes the source published by the surviving mode.
         checkpoint.q_source = reactive_q_source_code(
             checkpoint.reactive_mode,
             checkpoint.q_setpoint_source,
@@ -244,7 +264,11 @@ fn reconcile_replacement_hardware(
             replacement_volt_var,
         );
     }
-    Ok((inverter_unchanged, der_carried_with_same_inverter))
+    Ok(HardwareReconciliation {
+        inverter_unchanged,
+        power_factor_unchanged,
+        der_carried_with_same_inverter,
+    })
 }
 
 /// The capacity-changed transfer: conserve the donor's stored joules, add the
@@ -1312,16 +1336,17 @@ mod tests {
         let state = donor
             .capture_continuity_state()
             .expect("donor captures continuity");
-        if replacement.apply_continuity_state(&state).is_ok() {
-            assert_eq!(
-                replacement
-                    .resolved_der()
-                    .expect("replacement DER")
-                    .grid_code,
-                crate::GridCode::Ieee1547CatI,
-                "replacement's configured Cat I DER profile must not be overwritten by donor Cat II"
-            );
-        }
+        replacement
+            .apply_continuity_state(&state)
+            .expect("a different configured DER profile must reconcile");
+        assert_eq!(
+            replacement
+                .resolved_der()
+                .expect("replacement DER")
+                .grid_code,
+            crate::GridCode::Ieee1547CatI,
+            "replacement's configured Cat I DER profile must not be overwritten by donor Cat II"
+        );
     }
 
     #[test]
@@ -1443,6 +1468,230 @@ mod tests {
             replacement.telemetry().get(tk::Q_SOURCE),
             Some(0.0),
             "dropping Volt-VAR refreshes the published reactive source"
+        );
+    }
+
+    #[test]
+    fn preserve_adopts_replacement_configured_power_factor_and_keeps_live_override() {
+        let env = base_env();
+
+        // 1. Configured baseline authority (same-capacity and stepped online):
+        // donor configures 0.9 PF with no live override; replacement configures
+        // unity PF (1.0). The replacement's configured baseline must win,
+        // refresh online q_source, and drop stale donor reactive flow.
+        let mut donor = battery(continuity_config(10.0, None, None, Some(0.9)), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("donor discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(2.0));
+        assert!(
+            donor
+                .telemetry()
+                .get(tk::REACTIVE_POWER_KVAR)
+                .expect("donor Q")
+                .abs()
+                > 0.5,
+            "precondition: donor publishes non-zero Q at 0.9 PF"
+        );
+        let baseline_state = donor
+            .capture_continuity_state()
+            .expect("battery captures continuity");
+
+        let mut replacement = battery(continuity_config(10.0, None, None, Some(1.0)), &env);
+        replacement
+            .apply_continuity_state(&baseline_state)
+            .expect("preserve applies across configured PF change");
+        assert_eq!(
+            replacement.telemetry().get(tk::Q_SOURCE),
+            Some(0.0),
+            "reconciling configured PF to unity refreshes online q_source"
+        );
+        assert_eq!(
+            replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+            Some(0.0),
+            "donor reactive flow must not be restored across a configured PF authority change"
+        );
+        replacement
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("replacement discharge setpoint");
+        step_battery(&mut replacement, &env, 1.0, 60);
+        let q_kvar = replacement
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("replacement Q");
+        assert!(
+            q_kvar.abs() < 1e-6,
+            "replacement configured unity PF must win over donor baseline 0.9 PF; got {q_kvar} kvar"
+        );
+
+        // 2. Changed-capacity branch must also keep replacement configured PF.
+        let mut larger = battery(continuity_config(15.0, None, None, Some(1.0)), &env);
+        larger
+            .apply_continuity_state(&baseline_state)
+            .expect("changed-capacity preserve applies");
+        assert_eq!(larger.telemetry().get(tk::Q_SOURCE), Some(0.0));
+        larger
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("larger discharge setpoint");
+        step_battery(&mut larger, &env, 1.0, 60);
+        let larger_q = larger
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("larger Q");
+        assert!(
+            larger_q.abs() < 1e-6,
+            "changed-capacity replacement must keep its configured unity PF; got {larger_q} kvar"
+        );
+
+        // 3. Genuine live PowerFactorSetpoint override must be preserved, and
+        // releasing reactive control must restore the replacement's configured baseline.
+        let mut live_donor = battery(continuity_config(10.0, None, None, Some(0.95)), &env);
+        live_donor
+            .apply_control(&ControlSignal::PowerFactorSetpoint { power_factor: 0.85 })
+            .expect("live PF override");
+        live_donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("live donor discharge");
+        step_battery(&mut live_donor, &env, 1.0, 60);
+        let live_donor_q = live_donor.telemetry().get(tk::REACTIVE_POWER_KVAR);
+        let live_state = live_donor
+            .capture_continuity_state()
+            .expect("live donor captures continuity");
+
+        let mut live_replacement = battery(continuity_config(10.0, None, None, Some(1.0)), &env);
+        live_replacement
+            .apply_continuity_state(&live_state)
+            .expect("preserve keeps live PowerFactorSetpoint override");
+        assert_eq!(live_replacement.telemetry().get(tk::Q_SOURCE), Some(2.0));
+        assert_eq!(
+            live_replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+            live_donor_q,
+            "an unchanged live PF override keeps the donor's immediate reactive output even when configured baselines differ"
+        );
+        step_battery(&mut live_replacement, &env, 1.0, 60);
+        let live_q = live_replacement
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("live override Q");
+        assert!(
+            live_q.abs() > 0.5,
+            "transferred live PowerFactorSetpoint(0.85) must stay active; got {live_q} kvar"
+        );
+        live_replacement
+            .apply_control(&ControlSignal::ReactiveModeRelease)
+            .expect("release reactive mode");
+        step_battery(&mut live_replacement, &env, 1.0, 60);
+        let released_q = live_replacement
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("released Q");
+        assert!(
+            released_q.abs() < 1e-6,
+            "releasing reactive mode must restore replacement configured unity PF; got {released_q} kvar"
+        );
+
+        // Defaulted and explicit unity configuration have identical effective
+        // authority, so they must not discard matching immediate output.
+        let mut defaulted_donor = battery(continuity_config(10.0, None, None, None), &env);
+        defaulted_donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("defaulted-PF donor discharge");
+        step_battery(&mut defaulted_donor, &env, 1.0, 60);
+        let defaulted_state = defaulted_donor
+            .capture_continuity_state()
+            .expect("defaulted-PF donor captures continuity");
+        let mut explicit_unity = battery(continuity_config(10.0, None, None, Some(1.0)), &env);
+        explicit_unity
+            .apply_continuity_state(&defaulted_state)
+            .expect("defaulted and explicit unity PF are compatible");
+        assert_eq!(explicit_unity.telemetry().get(tk::Q_SOURCE), Some(0.0));
+        assert_eq!(
+            explicit_unity.core_output(),
+            defaulted_donor.core_output(),
+            "defaulted and explicit unity PF must preserve matching immediate output"
+        );
+    }
+
+    #[test]
+    fn preserve_adopts_non_unity_replacement_power_factor_with_unchanged_q_source() {
+        let env = base_env();
+        let configured = |power_factor| {
+            let mut typed = continuity_config(10.0, None, None, Some(power_factor))
+                .typed::<BatteryConfig>()
+                .expect("BatteryConfig");
+            typed.standby_power_w = Some(0.0);
+            EquipmentConfig::from_typed("B".to_string(), "Battery".to_string(), typed)
+                .expect("typed battery config")
+        };
+        let mut donor = battery(configured(0.9), &env);
+        donor
+            .apply_control(&ControlSignal::PowerSetpoint {
+                active_power_w: -2000.0,
+                reactive_power_var: None,
+                min_soc: None,
+                max_soc: None,
+            })
+            .expect("donor discharge setpoint");
+        step_battery(&mut donor, &env, 1.0, 60);
+        assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(2.0));
+        let state = donor
+            .capture_continuity_state()
+            .expect("battery captures continuity");
+
+        let mut replacement = battery(configured(0.95), &env);
+        replacement
+            .apply_continuity_state(&state)
+            .expect("preserve applies between non-unity configured power factors");
+        assert_eq!(
+            replacement.telemetry().get(tk::Q_SOURCE),
+            Some(2.0),
+            "both non-unity baselines publish the power-factor source"
+        );
+        assert_eq!(
+            replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+            Some(0.0),
+            "the donor's 0.9-PF flow must not survive onto the 0.95-PF replacement"
+        );
+
+        step_battery(&mut replacement, &env, 1.0, 60);
+        let active_power = replacement
+            .telemetry()
+            .get(tk::ACTIVE_POWER_KW)
+            .expect("replacement active power");
+        let reactive_power = replacement
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("replacement reactive power");
+        let expected_reactive = active_power * 0.95_f64.acos().tan();
+        assert!(
+            (reactive_power - expected_reactive).abs() < 1e-9,
+            "replacement must publish Q=P*tan(acos(0.95))={expected_reactive}, got {reactive_power} at P={active_power}"
         );
     }
 }

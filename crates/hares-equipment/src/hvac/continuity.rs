@@ -789,6 +789,45 @@ mod tests {
     }
 
     #[test]
+    fn continuity_telemetry_reset_preserves_static_provenance_channels() {
+        let fsm = fsm();
+        let mut telemetry = hares_types::Telemetry::with_capacity(24);
+        let static_channels = [
+            (tk::BOILER_CP_USED_J_KG_K, 4186.0),
+            (tk::HP_LOCKOUT_TEMP_C, -17.78),
+            (tk::ER_LOCKOUT_TEMP_C, 4.44),
+            (tk::ER_SETPOINT_OFFSET_C, 0.0),
+            (tk::ER_HARD_LOCKOUT_TIME_S, 300.0),
+            (tk::ER_SOFT_LOCKOUT_TIME_S, 600.0),
+            (tk::BACKUP_CAPACITY_W, 10_000.0),
+            (tk::BACKUP_EIR, 1.0),
+            (tk::MIN_COMPRESSOR_FRACTION, 0.2),
+            (tk::BIQUADRATIC_CURVE_SOURCE, 1.0),
+            ("rated_shr", 0.75),
+            ("rated_latent_w", 2_000.0),
+            ("cooler_shr_stage_0", 0.8),
+            ("cooler_ao_stage_0", 1.2),
+        ];
+        for &(key, value) in &static_channels {
+            telemetry.insert(key, value);
+        }
+        telemetry.insert(tk::ELECTRIC_KW, 3.0);
+        telemetry.insert(tk::PART_LOAD_FACTOR, 0.4);
+
+        publish_continuity_telemetry(&mut telemetry, &fsm);
+
+        for &(key, value) in &static_channels {
+            assert_eq!(
+                telemetry.get(key),
+                Some(value),
+                "static/provenance channel {key} must stay untouched by the reused-candidate reset"
+            );
+        }
+        assert_eq!(telemetry.get(tk::ELECTRIC_KW), Some(0.0));
+        assert_eq!(telemetry.get(tk::PART_LOAD_FACTOR), Some(1.0));
+    }
+
+    #[test]
     fn hvac_continuity_publishes_finite_immediate_telemetry() {
         let fsm = fsm();
         let mut telemetry = hares_types::Telemetry::with_capacity(24);

@@ -98,6 +98,7 @@ impl HpCooler {
         hp_cfg: &HeatPumpCoolerConfig,
         is_mshp: bool,
     ) -> crate::Result<EquipmentConfig> {
+        let is_mini_split = is_mshp || hp_cfg.common.is_mini_split;
         let eir = hp_cfg
             .common
             .cooling_eir
@@ -151,7 +152,7 @@ impl HpCooler {
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
             crankcase_heater_w: Some(hp_cfg.crankcase_heater_w.unwrap_or(0.0)),
             crankcase_heater_threshold_c: Some(hp_cfg.crankcase_heater_threshold_c.unwrap_or(
-                if is_mshp || hp_cfg.common.is_mini_split {
+                if is_mini_split {
                     MSHP_CRANKCASE_HEATER_THRESHOLD_C
                 } else {
                     ASHP_CRANKCASE_HEATER_THRESHOLD_C
@@ -159,10 +160,7 @@ impl HpCooler {
             )),
             crankcase_capacity_curve_coeffs: hp_cfg.crankcase_capacity_curve_coeffs,
             duct: hp_cfg.common.duct.clone(),
-            system_type: hp_cfg
-                .common
-                .is_mini_split
-                .then(|| "mini-split".to_string()),
+            system_type: is_mini_split.then(|| "mini-split".to_string()),
             startup_cd: None,
             plf_cd: hp_cfg.common.plf_cd,
             biquadratic_x1_min: hp_cfg.common.biquadratic_x1_min,
@@ -4974,6 +4972,53 @@ mod tests {
         crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
             &mut eq,
             "mini-split heat pump cooler",
+        );
+    }
+
+    #[test]
+    fn mshp_cooler_rejects_live_duct_sealing_even_when_is_mini_split_flag_is_false() {
+        let mut typed = dynamic_cooler_config("MSHP Cooler", dynamic_duct_config(Some(2), None))
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = false;
+        let cfg = EquipmentConfig::from_typed(
+            "MSHP Cooler".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        eq.init(&cfg, &dynamic_cooling_env()).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "class-constructed MSHP cooler with is_mini_split=false",
+        );
+
+        let mut sample_cfg =
+            crate::sample_config::sample_config_for_class("MSHP Cooler").expect("sample MSHP");
+        let mut sample_typed = sample_cfg
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("typed sample MSHP");
+        sample_typed.common.is_mini_split = false;
+        sample_cfg = EquipmentConfig::from_typed(
+            "MSHP Cooler".to_string(),
+            "MSHP Cooler".to_string(),
+            sample_typed,
+        )
+        .expect("typed MSHP config");
+        let mut zone_map = hares_types::ZoneMap::new();
+        zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+        sample_cfg.zone_map = Some(zone_map);
+        let registry = crate::EquipmentRegistry::new();
+        let mut reg_eq = registry
+            .create("MSHP Cooler", sample_cfg.clone())
+            .expect("create MSHP Cooler");
+        reg_eq
+            .init(&sample_cfg, &dynamic_cooling_env())
+            .expect("init MSHP Cooler");
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            reg_eq.as_mut(),
+            "registry-constructed MSHP cooler with is_mini_split=false",
         );
     }
 

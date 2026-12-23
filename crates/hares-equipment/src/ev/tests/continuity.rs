@@ -459,16 +459,17 @@ fn ev_preserve_keeps_replacement_configured_der_profile() {
         "precondition: replacement configures Cat I"
     );
     let state = donor.capture_continuity_state().expect("captured");
-    if replacement.apply_continuity_state(&state).is_ok() {
-        assert_eq!(
-            replacement
-                .resolved_der()
-                .expect("replacement DER")
-                .grid_code,
-            crate::GridCode::Ieee1547CatI,
-            "replacement's configured Cat I EV DER profile must not be overwritten by donor Cat II"
-        );
-    }
+    replacement
+        .apply_continuity_state(&state)
+        .expect("a different configured DER profile must reconcile");
+    assert_eq!(
+        replacement
+            .resolved_der()
+            .expect("replacement DER")
+            .grid_code,
+        crate::GridCode::Ieee1547CatI,
+        "replacement's configured Cat I EV DER profile must not be overwritten by donor Cat II"
+    );
 }
 
 #[test]
@@ -627,4 +628,226 @@ fn ev_preserve_clears_v2l_island_capability_when_hardware_changes() {
     assert!(identical.v2l_power_w > 1000.0);
     assert_eq!(identical.telemetry().get(tk::V2L_ACTIVE), Some(1.0));
     assert!(identical.island_source_available());
+}
+
+#[test]
+fn ev_preserve_adopts_replacement_configured_power_factor_and_keeps_live_override() {
+    let env = sample_env();
+
+    // 1. Configured baseline authority: donor configures 0.9 PF with no live
+    // override; replacement configures unity PF (1.0). The replacement's
+    // configured baseline must win, refresh online q_source, and drop stale
+    // donor reactive flow.
+    let donor_cfg = EvConfig {
+        power_factor: Some(0.9),
+        ..l2_config()
+    };
+    let (mut donor, _) = ev_with_config(donor_cfg, &env);
+    donor
+        .apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 3000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("donor charge setpoint");
+    step_ev(&mut donor, &env, 1.0, 60);
+    assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(2.0));
+    assert!(
+        donor
+            .telemetry()
+            .get(tk::REACTIVE_POWER_KVAR)
+            .expect("donor Q")
+            .abs()
+            > 0.5,
+        "precondition: donor EV publishes non-zero Q at 0.9 PF"
+    );
+    let baseline_state = donor
+        .capture_continuity_state()
+        .expect("EV captures continuity");
+
+    let replacement_cfg = EvConfig {
+        power_factor: Some(1.0),
+        ..l2_config()
+    };
+    let (mut replacement, _) = ev_with_config(replacement_cfg.clone(), &env);
+    replacement
+        .apply_continuity_state(&baseline_state)
+        .expect("preserve applies across configured PF change");
+    assert_eq!(
+        replacement.telemetry().get(tk::Q_SOURCE),
+        Some(0.0),
+        "reconciling EV configured PF to unity refreshes online q_source"
+    );
+    assert_eq!(
+        replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+        Some(0.0),
+        "donor EV reactive flow must not be restored across a configured PF authority change"
+    );
+    replacement
+        .apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 3000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("replacement charge setpoint");
+    step_ev(&mut replacement, &env, 1.0, 60);
+    let replacement_q = replacement
+        .telemetry()
+        .get(tk::REACTIVE_POWER_KVAR)
+        .expect("replacement Q");
+    assert!(
+        replacement_q.abs() < 1e-6,
+        "replacement configured unity PF must win over donor baseline 0.9 PF; got {replacement_q} kvar"
+    );
+
+    // 2. Genuine live PowerFactorSetpoint override must be preserved, and
+    // releasing reactive mode must restore replacement configured baseline.
+    let live_donor_cfg = EvConfig {
+        power_factor: Some(0.95),
+        ..l2_config()
+    };
+    let (mut live_donor, _) = ev_with_config(live_donor_cfg, &env);
+    live_donor
+        .apply_control(&ControlSignal::PowerFactorSetpoint { power_factor: 0.85 })
+        .expect("live EV PF override");
+    live_donor
+        .apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 3000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("live donor charge");
+    step_ev(&mut live_donor, &env, 1.0, 60);
+    let live_donor_q = live_donor.telemetry().get(tk::REACTIVE_POWER_KVAR);
+    let live_state = live_donor
+        .capture_continuity_state()
+        .expect("live EV donor captures continuity");
+
+    let (mut live_replacement, _) = ev_with_config(replacement_cfg, &env);
+    live_replacement
+        .apply_continuity_state(&live_state)
+        .expect("preserve keeps live EV PowerFactorSetpoint override");
+    assert_eq!(live_replacement.telemetry().get(tk::Q_SOURCE), Some(2.0));
+    assert_eq!(
+        live_replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+        live_donor_q,
+        "an unchanged live EV PF override keeps the donor's immediate reactive output even when configured baselines differ"
+    );
+    step_ev(&mut live_replacement, &env, 1.0, 60);
+    let live_q = live_replacement
+        .telemetry()
+        .get(tk::REACTIVE_POWER_KVAR)
+        .expect("live EV override Q");
+    assert!(
+        live_q.abs() > 0.5,
+        "transferred live EV PowerFactorSetpoint(0.85) must stay active; got {live_q} kvar"
+    );
+    live_replacement
+        .apply_control(&ControlSignal::ReactiveModeRelease)
+        .expect("release EV reactive mode");
+    step_ev(&mut live_replacement, &env, 1.0, 60);
+    let released_q = live_replacement
+        .telemetry()
+        .get(tk::REACTIVE_POWER_KVAR)
+        .expect("released EV Q");
+    assert!(
+        released_q.abs() < 1e-6,
+        "releasing EV reactive mode must restore replacement configured unity PF; got {released_q} kvar"
+    );
+
+    // Defaulted and explicit unity configuration have identical effective
+    // authority, so they must not discard matching immediate output.
+    let (mut defaulted_donor, _) = ev_with_config(l2_config(), &env);
+    defaulted_donor
+        .apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 3000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("defaulted-PF EV donor charge");
+    step_ev(&mut defaulted_donor, &env, 1.0, 60);
+    let defaulted_state = defaulted_donor
+        .capture_continuity_state()
+        .expect("defaulted-PF EV donor captures continuity");
+    let (mut explicit_unity, _) = ev_with_config(
+        EvConfig {
+            power_factor: Some(1.0),
+            ..l2_config()
+        },
+        &env,
+    );
+    explicit_unity
+        .apply_continuity_state(&defaulted_state)
+        .expect("defaulted and explicit unity EV PF are compatible");
+    assert_eq!(explicit_unity.telemetry().get(tk::Q_SOURCE), Some(0.0));
+    assert_eq!(
+        explicit_unity.core_output(),
+        defaulted_donor.core_output(),
+        "defaulted and explicit unity EV PF must preserve matching immediate output"
+    );
+}
+
+#[test]
+fn ev_preserve_adopts_non_unity_replacement_power_factor_with_unchanged_q_source() {
+    let env = sample_env();
+    let (mut donor, _) = ev_with_config(
+        EvConfig {
+            power_factor: Some(0.9),
+            ..l2_config()
+        },
+        &env,
+    );
+    donor
+        .apply_control(&ControlSignal::PowerSetpoint {
+            active_power_w: 3000.0,
+            reactive_power_var: None,
+            min_soc: None,
+            max_soc: None,
+        })
+        .expect("donor charge setpoint");
+    step_ev(&mut donor, &env, 1.0, 60);
+    assert_eq!(donor.telemetry().get(tk::Q_SOURCE), Some(2.0));
+    let state = donor
+        .capture_continuity_state()
+        .expect("EV captures continuity");
+
+    let (mut replacement, _) = ev_with_config(
+        EvConfig {
+            power_factor: Some(0.95),
+            ..l2_config()
+        },
+        &env,
+    );
+    replacement
+        .apply_continuity_state(&state)
+        .expect("EV preserve applies between non-unity configured power factors");
+    assert_eq!(
+        replacement.telemetry().get(tk::Q_SOURCE),
+        Some(2.0),
+        "both non-unity EV baselines publish the power-factor source"
+    );
+    assert_eq!(
+        replacement.telemetry().get(tk::REACTIVE_POWER_KVAR),
+        Some(0.0),
+        "the donor EV's 0.9-PF flow must not survive onto the 0.95-PF replacement"
+    );
+
+    step_ev(&mut replacement, &env, 1.0, 60);
+    let active_power = replacement
+        .telemetry()
+        .get(tk::ACTIVE_POWER_KW)
+        .expect("replacement EV active power");
+    let reactive_power = replacement
+        .telemetry()
+        .get(tk::REACTIVE_POWER_KVAR)
+        .expect("replacement EV reactive power");
+    let expected_reactive = active_power * 0.95_f64.acos().tan();
+    assert!(
+        (reactive_power - expected_reactive).abs() < 1e-9,
+        "replacement EV must publish Q=P*tan(acos(0.95))={expected_reactive}, got {reactive_power} at P={active_power}"
+    );
 }
