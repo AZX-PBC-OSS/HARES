@@ -926,7 +926,7 @@ impl StepPipeline {
         // indoor HVAC unit is already calling, so the ideal-capacity solve is
         // sized against the closed-window airflow. The delivery-call bit feeds
         // the observe telemetry only and never the physics.
-        let mut close_windows = nv_closes && direct_call_1c;
+        let close_windows = nv_closes && direct_call_1c;
         d.step_close_windows_for_hvac = close_windows;
         d.step_hvac_delivery_call = direct_call_1c;
         if !preview_calls || direct_call_1c {
@@ -1009,15 +1009,13 @@ impl StepPipeline {
                     }
 
                     // Step 1e: collect ideal targets and solve capacities.
-                    // The legacy early solve runs when the predictive interlock
-                    // already closed the windows or when open windows have
-                    // nonzero prepared airflow (the interlock delivery latch).
-                    // Only an open-window zero-flow step defers the solve to
-                    // the pre-thermal refresh so it runs once against the
-                    // current non-HVAC ports.
-                    let interlock_consumes_solve = nv_closes
-                        && (close_windows
-                            || d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0);
+                    // When the predictive interlock already closed the windows
+                    // the early solve runs before dispatch; otherwise the solve
+                    // is deferred to the pre-thermal refresh so it runs once
+                    // against the current non-HVAC ports. The refresh also owns
+                    // the open-window delivery latch, so it can close the windows
+                    // and re-solve before thermal delivery.
+                    let interlock_consumes_solve = nv_closes && close_windows;
                     if interlock_consumes_solve {
                         d.solver_feedback_actor
                             .collect_and_solve(&d.equipment, &mut d.thermal_solver);
@@ -1027,38 +1025,10 @@ impl StepPipeline {
                             .collect_shares(&d.equipment, &d.thermal_solver);
                         self.ideal_capacity_solve_deferred = true;
                     }
-                    // One-way latch: when the open-window solve produced
-                    // natural-ventilation flow and an ideal unit will deliver,
-                    // close the windows once and re-solve. The latch never
-                    // re-opens on the same step if the closed solve drops to
-                    // zero, which would oscillate.
-                    if nv_closes
-                        && !close_windows
-                        && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0
-                        && d.solver_feedback_actor.any_indoor_hvac_will_deliver(
-                            &d.equipment,
-                            &d.latest_env,
-                            &d.roster.is_indoor_hvac,
-                        )
-                    {
-                        close_windows = true;
-                        d.step_close_windows_for_hvac = true;
-                        d.step_hvac_delivery_call = true;
-                        prepare_thermal_inputs_and_sync_ducts(
-                            &mut d.thermal_solver,
-                            &d.ports,
-                            &d.latest_env,
-                            &mut d.equipment,
-                            AirflowControl {
-                                close_windows_for_hvac: true,
-                                hvac_delivery_call: true,
-                                actual_dehumidifier_active: None,
-                            },
-                        )?;
-                        d.solver_feedback_actor
-                            .collect_and_solve(&d.equipment, &mut d.thermal_solver);
-                    }
-                    // Step 1f: decide and queue solver feedback signals.
+                    // Step 1f: decide and queue solver feedback signals. The
+                    // open-window delivery latch lives in the pre-thermal
+                    // refresh, after the deferred solve has read the current
+                    // non-HVAC ports.
                     d.solver_feedback_actor
                         .decide(&d.latest_env, &mut d.actor_dispatch_buf);
                     for req in d.actor_dispatch_buf.drain(..) {
@@ -1375,6 +1345,8 @@ impl StepPipeline {
     /// exact current ports after non-HVAC equipment has stepped, apply the
     /// caller's late-delta policy, and re-solve and re-dispatch ideal
     /// capacities when the initial solve was deferred or the background changed.
+    /// The deferred path also owns the open-window delivery latch, closing the
+    /// windows and re-solving once when the refreshed solve can deliver.
     ///
     /// The legacy pipeline calls this at the start of the thermal leg with
     /// `LegacyRetainLateDelta`, retaining the previous step's thermal-stage
@@ -1404,7 +1376,12 @@ impl StepPipeline {
         }
         d.solver_feedback_actor
             .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
-        if changed
+        // One-way open-window delivery latch: when the refreshed solve
+        // produces natural-ventilation flow and an ideal unit will deliver,
+        // close the windows once and re-solve. The latch never re-opens on
+        // the same step if the closed solve drops to zero, which would
+        // oscillate.
+        if (changed || self.ideal_capacity_solve_deferred)
             && nv_closes
             && !d.step_close_windows_for_hvac
             && d.thermal_solver.last_prepared_natural_vent_flow_m3_s() > 0.0

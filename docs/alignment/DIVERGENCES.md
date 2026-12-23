@@ -3783,12 +3783,12 @@ the references' differing scopes.
   previous thermal-stage late-arrival estimate while the coordinated
   pipeline clears the stale late delta (direct solver callers retain the
   delta path), and the ideal controller resolves both comfort bounds through
-  the dual-bound band solve. Legacy Step 1e solves when the predictive
-  interlock already closed the windows or when open-window natural-ventilation
-  flow is nonzero; only an open-window zero-flow step defers the capacity
-  solve to the refresh, and same-step repeated solves reuse target-independent
-  scalar-tail gain and single-surface floor-buoyancy response/fold
-  coefficients by exact cache. The heater staging refresh advances compressor
+  the dual-bound band solve. Legacy Step 1e solves only when the predictive
+  interlock already closed the windows; open-window steps defer the capacity
+  solve to the refresh, which owns the open-window delivery latch that closes
+  the windows and re-solves once when ideal delivery is available, and
+  same-step repeated solves reuse target-independent scalar-tail gain and
+  single-surface floor-buoyancy response/fold coefficients by exact cache. The heater staging refresh advances compressor
   availability hysteresis before staging a late ideal request.
   The ten active BESTEST cases are re-measured on the combined tree after
   the gross 21.6 m2 south wall and rural terrain fixture corrections: Case

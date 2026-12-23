@@ -140,11 +140,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   transient appliance turning off no longer overcools the zone past the
   thermostat cut-out and drops cooling for a full step without dropping duct
   and water-heater jacket losses from the legacy ideal solve. The legacy
-  Step 1e ideal-capacity solve runs when the predictive interlock already
-  closed the windows or when open windows have nonzero prepared flow; only an
-  open-window zero-flow step defers that solve to the pre-thermal refresh,
-  which runs its deferred capacity pass even when the prepared background is
-  unchanged.
+  Step 1e ideal-capacity solve runs only when the predictive interlock already
+  closed the windows; open-window steps defer that solve to the pre-thermal
+  refresh, which runs its deferred capacity pass even when the prepared
+  background is unchanged and owns the open-window delivery latch that closes
+  the windows and re-solves once when ideal delivery is available.
   Both ideal-capacity solves in one prepared step reuse the target-independent
   scalar-tail gain/effective-gain and single-surface floor-buoyancy
   response/fold coefficients through a same-step cache invalidated on prepare,
