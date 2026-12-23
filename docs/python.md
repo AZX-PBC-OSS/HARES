@@ -1888,10 +1888,13 @@ Maturin builds against the Python in the active virtualenv. Verify with
   control, and BESTEST gross south-wall and rural-terrain geometry. The
   dwelling pipeline refreshes the thermal solver's prepared non-HVAC port
   background to the current ports after independent and electrical equipment
-  step, clears the stale late-arrival delta, and re-solves and re-dispatches
-  ideal capacities before thermal equipment runs in both the legacy and
-  coordinated pipelines, so a transient appliance turning off does not
-  overcool past the thermostat cut-out and drop cooling for a step. `IdealHvac`
+  step and re-solves and re-dispatches ideal capacities before thermal
+  equipment runs in both the legacy and coordinated pipelines; the legacy
+  pipeline retains the previous step's thermal-stage late-arrival estimate
+  while the coordinated pipeline clears the stale late delta, so a transient
+  appliance turning off does not overcool past the thermostat cut-out and drop
+  cooling for a step while legacy duct and water-heater jacket losses still
+  reach the ideal solve. `IdealHvac`
   resolves both bounds of a non-degenerate comfort band in one step (replacing
   the 1e-9 C round-off slack on the cooling bound) and delivers the signed
   capacity of the bound the step would cross, reports the operating mode
@@ -1949,6 +1952,33 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `full_year_900s_dst` under `-F dst` (comfort 8656.75 to 8602.00 h, duct
   loss 1517.51 to 1512.73 kWh, heating 10355.03 to 10314.86 kWh, cooling
   579.851 to 568.607 kWh).
+
+  Retaining the legacy pipeline's thermal-stage late estimate moved inputs
+  again, so the eleven moved frame and fleet manifests were re-captured once
+  more cleanly from the committed tree (`git_dirty=false`) under default and
+  `-F dst` `compare-all`; `resstock_2025_fleet` stays bitwise identical.
+  Relative to the prior recapture, representative movements are
+  `consumer_shape_900s` (duct loss 35.6597 to 35.6596 kWh, cooling 1597.8831
+  to 1597.8827 kWh), `der_pv_battery_900s` (duct loss -1.5083 to -1.5146
+  kWh), `der_pv_battery_ev_900s` (comfort 163.25 to 163.50 h, duct loss
+  -2.6845 to -2.7167 kWh, cooling 29.935 to 30.082 kWh),
+  `economizer_shoulder_season` (cooling 22.414 to 22.551 kWh, heating 228.627
+  to 228.003 kWh), `fleet_mixed_offset` (heating 1087.85 to 1075.55 kWh),
+  `fleet_same_offset_300s` (comfort 46.75 to 46.67 h, cooling 7.642 to 7.619
+  kWh), `full_year_hourly` (duct loss 1683.94 to 1684.14 kWh, cooling 826.49
+  to 825.88 kWh), `leap_year_february_900s` (heating 197.687 to 197.313 kWh,
+  duct loss 30.343 to 30.286 kWh), `month_boundary_billing_3600s` (heating
+  747.271 to 747.152 kWh, duct loss 150.630 to 150.606 kWh),
+  `weather_wrap_900s` (heating 298.561 to 298.301 kWh, duct loss 45.8265 to
+  45.7867 kWh), and `full_year_900s_dst` under `-F dst` (comfort 8602.00 to
+  8655.25 h, duct loss 1512.73 to 1518.00 kWh, heating 10314.86 to 10355.83
+  kWh, cooling 568.607 to 576.849 kWh). On the 30-day CZ4A ASHP plus HPWH
+  coarse-step check the 300 s heat-pump total is `103.5327` kWh and the
+  3600 s total is `105.5970` kWh, a `1.9938` percent gap (down from `2.2291`
+  percent; annual gap `0.4667` percent). The BESTEST zero-ULP pins refreshed
+  by one ULP for Case 600 heating, Case 900 heating, and Case 900 minimum
+  zone temperature, with the strict Annex B8 control pins matched; no ASHRAE
+  140 band or tolerance changed.
 
 - 2026-12-21: Full-column Woodbury thermal coupling, ideal-capacity input
   netting, and floor-buoyancy late-gain repair. State-dependent airflow

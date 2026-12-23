@@ -3779,9 +3779,11 @@ the references' differing scopes.
   the previous integrate's full-column late-arrival delta; floor-buoyancy
   capacity folds read the prepared-plus-late background. The dwelling
   pipeline refreshes the prepared non-HVAC port background to the current
-  ports before thermal equipment runs and clears the stale late-arrival
-  delta (direct solver callers retain the delta path), and the ideal
-  controller resolves both comfort bounds through the dual-bound band solve.
+  ports before thermal equipment runs; the legacy pipeline retains the
+  previous thermal-stage late-arrival estimate while the coordinated
+  pipeline clears the stale late delta (direct solver callers retain the
+  delta path), and the ideal controller resolves both comfort bounds through
+  the dual-bound band solve.
   The ten active BESTEST cases are re-measured on the combined tree after
   the gross 21.6 m2 south wall and rural terrain fixture corrections: Case
   600 heating `5410.42` and cooling `6064.25` kWh, Case 640 heating energy

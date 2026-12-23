@@ -144,22 +144,25 @@ fn run_single_case(case: &BestestCase) {
 /// they are structural zero-column-coupling controls; both were re-measured
 /// with the combined operator. The airflow-bearing cases are re-measured
 /// whenever a deliberate physics change moves them. Re-measure a pin only with
-/// a measured cause.
+/// a measured cause. Retaining the legacy pipeline's thermal-stage late delta
+/// in the pre-thermal refresh moved Case 600 heating and Case 900 heating by
+/// one ULP and Case 900 minimum zone temperature by one ULP; the other active
+/// pins are bitwise unchanged.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
         // Case 600
-        ("600", AnnualHeatingLoadKwh) => 0x40b5226c2a7c8925,
+        ("600", AnnualHeatingLoadKwh) => 0x40b5226c2a7c8926,
         ("600", AnnualCoolingLoadKwh) => 0x40b7b03ff4f926e3,
-        ("600", AnnualHeatingEnergyKwh) => 0x40b5226c2a7c8925,
+        ("600", AnnualHeatingEnergyKwh) => 0x40b5226c2a7c8926,
         ("600", PeakZoneTempC) => 0x403b000000000006,
         ("600", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 900
-        ("900", AnnualHeatingLoadKwh) => 0x40a25b4f823cc419,
+        ("900", AnnualHeatingLoadKwh) => 0x40a25b4f823cc41a,
         ("900", AnnualCoolingLoadKwh) => 0x40a238756aa947ed,
-        ("900", AnnualHeatingEnergyKwh) => 0x40a25b4f823cc419,
+        ("900", AnnualHeatingEnergyKwh) => 0x40a25b4f823cc41a,
         ("900", PeakZoneTempC) => 0x403b000000000004,
-        ("900", MinZoneTempC) => 0x4033fffffffffffd,
+        ("900", MinZoneTempC) => 0x4033fffffffffffc,
         // Case 600FF
         ("600FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
@@ -373,7 +376,7 @@ fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     Some(match (case_id, metric) {
         // 600: heating 5410.42 vs band [3993, 4504], over the ceiling;
         // cooling 6064.25 stays in [5432, 6162].
-        ("600", AnnualHeatingLoadKwh) => 5410.422523292048,
+        ("600", AnnualHeatingLoadKwh) => 5410.422523292049,
         // 640: heating energy 3460.41 vs band [2403, 2682], over the ceiling;
         // cooling 5867.72 has no B8 cooling band.
         ("640", AnnualHeatingEnergyKwh) => 3460.409826422547,
@@ -384,7 +387,7 @@ fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
         ("195", AnnualHeatingLoadKwh) => 4359.9412605632415,
         // 900: heating 2349.66 vs band [1379, 1814], over the ceiling;
         // cooling 2332.23 stays in [2267, 2714].
-        ("900", AnnualHeatingLoadKwh) => 2349.655290507257,
+        ("900", AnnualHeatingLoadKwh) => 2349.6552905072576,
         // 920: heating 4236.72 vs band [2956, 3607], over the ceiling;
         // cooling 2843.15 stays in [2549, 3128].
         ("920", AnnualHeatingLoadKwh) => 4236.7226568411315,

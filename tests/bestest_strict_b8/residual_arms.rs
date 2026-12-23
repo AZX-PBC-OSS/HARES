@@ -71,22 +71,24 @@ const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 /// the flat-open rural site terrain on every active fixture, the dual-bound
 /// ideal HVAC comfort-band solve, and the pre-thermal non-HVAC port refresh:
 /// all six controls moved with the corrected geometry and terrain and the
-/// exact setpoint landing. The pins are the current production runs' bitwise
-/// output; a future physics change re-bases them with its own measured
-/// movement rather than editing an arm's delta.
+/// exact setpoint landing. Retaining the legacy pipeline's thermal-stage late
+/// delta in the pre-thermal refresh moved the Case 600 heating and Case 900
+/// heating and minimum-temperature pins by one ULP. The pins are the current
+/// production runs' bitwise output; a future physics change re-bases them with
+/// its own measured movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            5410.422523292048,
+            5410.422523292049,
             6064.249831745142,
             27.00000000000002,
             19.99999999999999,
         ),
         "900" => (
-            2349.655290507257,
+            2349.6552905072576,
             2332.229329385786,
             27.000000000000014,
-            19.99999999999999,
+            19.999999999999986,
         ),
         "600FF" => (0.0, 0.0, 67.14887235307522, -13.560203116144354),
         "900FF" => (0.0, 0.0, 43.10439751733647, -0.12428817124674718),
