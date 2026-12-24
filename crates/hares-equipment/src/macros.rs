@@ -190,6 +190,10 @@ macro_rules! delegate_equipment_body {
             self.$inner.ideal_target()
         }
 
+        fn ideal_band_targets(&self) -> Option<(hares_types::ZoneId, f64, f64)> {
+            self.$inner.ideal_band_targets()
+        }
+
         fn preview_hvac_call(&self, env: &hares_types::EnvironmentState) -> bool {
             self.$inner.preview_hvac_call(env)
         }
