@@ -393,8 +393,20 @@ Direct-node surfaces (`rad_frac <= 0`) evaluate the live exterior convection
 coefficient at the current node temperature with pinned deterministic
 `libm::cbrt` and add `DeltaG * (T_air - T_node)` explicitly to
 `u[input_index]`; their semi-implicit coupling carries only positive radiative
-damping. Window `U`-factor sky correction and the Step-1
-`r_glass + Ri + Ro = 1 / U` decomposition are unchanged.
+damping.
+
+Outdoor window and skylight surfaces solve their exterior glass skin each step
+against the zone-side resistance (Step-1 interior film plus glass) and the live
+combined exterior film (DOE-2 convection at the live wind plus exact
+linearised glass longwave), memoized on exact input bits. The site-average
+combined film is the RC baseline; the conductance residual
+`(U_live - U_base) * A` enters the same full-column Woodbury coupling on the
+window's zone column, and the sky correction scales by `U_live / h_out_live`.
+The interior longwave split stays on the rated Step-1 `1 / U` decomposition,
+and design-day sizing uses the site-average baseline `u_base` because the
+sizing API carries no design-day wind speed. The Step-1
+`r_glass + Ri + Ro = 1 / U` decomposition still feeds `r_glass`,
+`Ri`, solar parameters, and the inter-zone exterior film.
 
 ### Interior Longwave Radiation
 

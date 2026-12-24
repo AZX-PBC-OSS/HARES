@@ -974,3 +974,199 @@ fn fallback_r_exterior_wall_steady_state_matches_exact_skin_balance() {
     );
     assert_exterior_diagnostics_split_honestly(&gains);
 }
+
+/// An exterior window must respond to live outdoor wind speed via DOE-2
+/// exterior convection rather than keeping its exterior film frozen at the
+/// NFRC 5.5 m/s winter design rating. With zero solar and T_sky == T_air
+/// below the warm zone temperature, a calm night (0.5 m/s) has higher exterior
+/// film resistance and must stay strictly warmer than a windy night (10.0 m/s).
+#[test]
+fn window_heat_loss_responds_to_live_exterior_wind_speed() {
+    use hares_physics::solar::window_u_factor_decomposition;
+
+    let u_factor = 3.0_f64;
+    let window_area_m2 = 12.0_f64;
+    let (r_glass, r_int, r_ext_nfrc) =
+        window_u_factor_decomposition(u_factor).expect("valid window U-factor");
+    let zone_caps = derive_zone_capacitances(
+        &[ZoneInput {
+            floor_area_m2: Some(48.0),
+            volume_m3: Some(129.6),
+            temperature_capacitance_multiplier: 1.0,
+        }],
+        101_325.0,
+    )
+    .expect("zone capacitances");
+
+    let run_window_step = |wind_speed_m_s: f64| -> (f64, f64) {
+        let mut env = base_env();
+        env.zones[0].temperature_c = 20.0;
+        env.weather.outdoor_temp_c = -15.0;
+        env.weather.sky_temp_c = -15.0;
+        env.weather.wind_speed_m_s = wind_speed_m_s;
+        env.weather.wind_dir_deg = 180.0;
+        env.weather.ghi_w_m2 = 0.0;
+        env.weather.dni_w_m2 = 0.0;
+        env.weather.dhi_w_m2 = 0.0;
+        env.weather.solar_irradiance.clear();
+
+        let bd = BoundaryInput {
+            area_m2: window_area_m2,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: Vec::new(),
+            precomputed_rc: Vec::new(),
+            fallback_r_m2_k_w: r_glass,
+            r_film_interior_m2_k_w: r_int,
+            r_film_exterior_m2_k_w: r_ext_nfrc,
+            framing_factor: None,
+            interior_emissivity: 0.84,
+            exterior_emissivity: 0.84,
+            foundation_depth_m: 0.0,
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        };
+        let (rc, _) = assemble_building_rc(&[bd], 1, &zone_caps, InteriorLwrMethod::ScriptF)
+            .expect("window assembly");
+
+        let n_states = rc.a_c.nrows();
+        let n_ext = rc.n_ext;
+        let outdoor_col = rc.outdoor_col.expect("outdoor column present");
+        let zone_state_row = rc.zone_state_rows[0];
+        let zone_col = n_ext;
+        let mut b_c = DMatrix::<f64>::zeros(n_states, n_ext + 1);
+        for row in 0..n_states {
+            for col in 0..n_ext {
+                b_c[(row, col)] = rc.b_ext[(row, col)];
+            }
+        }
+        b_c[(zone_state_row, zone_col)] = 1.0 / zone_caps[0];
+
+        let output_mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(zone_state_row, 0, 1.0)],
+            input_to_output: Vec::new(),
+        };
+        let model =
+            StateSpaceModel::from_continuous(&rc.a_c, &b_c, DT_S, &output_mapping).expect("model");
+
+        let mut wiring = StateSpaceWiring::default();
+        wiring.zone_state_indices.insert(ZONE, zone_state_row);
+        wiring.zone_output_indices.insert(ZONE, 0);
+        wiring.zone_sensible_input_indices.insert(ZONE, zone_col);
+        wiring.outdoor_temp_input_indices = vec![outdoor_col];
+        wiring.node_capacitances = rc.node_capacitances.clone();
+
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZONE,
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 1,
+                state_index: zone_state_row,
+                input_index: zone_col,
+                area_m2: window_area_m2,
+                emissivity: 0.84,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: SurfaceRoughness::VerySmooth.factor(),
+                baseline_conductance_w_k: window_area_m2 / r_ext_nfrc,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Window),
+                u_factor_w_m2_k: u_factor,
+                h_out_w_m2_k: 1.0 / r_ext_nfrc,
+                sky_dome_factor: 1.0,
+            }],
+            boundary_diagnostics: vec![
+                hares_envelope::thermal_solver::BoundaryDiagnosticInfo::SteadyState {
+                    zone_id: ZONE,
+                    ua_w_k: window_area_m2 / (1.0 / u_factor),
+                    driving_temp: hares_envelope::thermal_solver::DrivingTemp::Outdoor,
+                    category: BoundaryCategory::Window,
+                    surface_id: Some(1),
+                },
+            ],
+            ..ThermalSolverConfig::new(ZONE)
+        };
+
+        let mut solver =
+            ThermalSolver::new(model, wiring, config, DT_S, &env, 20.0).expect("solver");
+        let ports = PortSlots::default();
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(DT_S as u64))
+            .expect("step succeeds");
+        let t_c = update
+            .zone_temperatures_c
+            .iter()
+            .find(|(id, _)| *id == ZONE)
+            .map(|(_, t)| *t)
+            .expect("zone temp reported");
+        (t_c, solver.component_gains().window_heat_gain_w)
+    };
+
+    let expected_u_live = |wind_speed_m_s: f64| -> f64 {
+        let r_in_plus_glass =
+            (1.0 / u_factor - hares_physics::solar::window_exterior_film_r_nfrc(u_factor)).max(0.0);
+        let forced = hares_physics::film_coefficients::doe2_live_forced_h(
+            90.0,
+            180.0,
+            180.0,
+            wind_speed_m_s,
+            1.0,
+        );
+        let cos_tilt = 0.0_f64;
+        let t_air_c = -15.0_f64;
+        let t_zone_c = 20.0_f64;
+        let t_air_k = t_air_c + KELVIN;
+        let mut t_surface_c = t_air_c + (t_zone_c - t_air_c) / (1.0 + r_in_plus_glass / r_ext_nfrc);
+        let mut h_out_live = 1.0;
+        for _ in 0..128 {
+            let h_conv = doe2_exterior_convection_and_derivative(
+                90.0,
+                cos_tilt,
+                forced,
+                SurfaceRoughness::VerySmooth.factor(),
+                t_surface_c,
+                t_air_c,
+            )
+            .h_w_m2_k;
+            let t_surface_k = t_surface_c + KELVIN;
+            let h_rad = 0.84
+                * STEFAN_BOLTZMANN
+                * (t_surface_k * t_surface_k + t_air_k * t_air_k)
+                * (t_surface_k + t_air_k);
+            h_out_live = (h_conv + h_rad).max(1.0);
+            let next = t_air_c + (t_zone_c - t_air_c) / (1.0 + r_in_plus_glass * h_out_live);
+            if (next - t_surface_c).abs() < 1e-14 {
+                t_surface_c = next;
+                break;
+            }
+            t_surface_c = next;
+        }
+        let _ = t_surface_c;
+        1.0 / (r_in_plus_glass + 1.0 / h_out_live)
+    };
+
+    let (t_calm_c, calm_window_w) = run_window_step(0.5);
+    let (t_windy_c, windy_window_w) = run_window_step(10.0);
+    assert!(
+        t_calm_c > t_windy_c + 0.25,
+        "window exterior convection must respond to live wind speed: calm 0.5 m/s \
+         left the zone at {t_calm_c:.4} C vs windy 10.0 m/s at {t_windy_c:.4} C \
+         (delta {:.4} K; expected calm > windy by more than 0.25 K)",
+        t_calm_c - t_windy_c
+    );
+    for (wind, t_zone_c, window_w) in [
+        (0.5, t_calm_c, calm_window_w),
+        (10.0, t_windy_c, windy_window_w),
+    ] {
+        let expected_w = expected_u_live(wind) * window_area_m2 * (-15.0 - t_zone_c);
+        assert!(
+            (window_w - expected_w).abs() < 1e-6 * expected_w.abs().max(1.0),
+            "window_heat_gain_w must follow U_live * A * (T_out - T_zone): \
+             wind {wind} m/s gave {window_w:.6} W, expected {expected_w:.6} W"
+        );
+    }
+}

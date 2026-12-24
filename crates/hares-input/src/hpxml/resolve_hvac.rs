@@ -35,8 +35,9 @@ use super::building::{
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_sequence::{
-    compute_hvac_sequence_ranks, distribution_idref, heat_pump_backup_ids, is_heat_pump_backup,
-    is_ideal_hvac_heating_type, validate_aggregate_load_fraction,
+    compute_hvac_sequence_ranks, distribution_idref, heat_pump_backup_ids,
+    is_ducted_electric_resistance, is_heat_pump_backup, is_ideal_hvac_heating_type,
+    validate_aggregate_load_fraction,
 };
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
 use super::validation::ValidationError;
@@ -4244,7 +4245,14 @@ pub(super) fn resolve_hvac(
                          heating system whose type the input does not state is rejected",
             });
         };
-        let name = canonical_hvac_heating_name(&system_type, fuel)?;
+        let mut name = canonical_hvac_heating_name(&system_type, fuel)?;
+        // An ElectricResistance heating system that references an air
+        // distribution system is a central electric furnace, not a ductless
+        // baseboard: resolve it through the furnace path so the declared ducts
+        // and supply fan are modeled instead of silently discarded.
+        if name == "Electric Baseboard" && is_ducted_electric_resistance(heating) {
+            name = "Electric Furnace".to_string();
+        }
         // A separate heat-pump backup heating system serves the heat pump's
         // backup, not the zone directly, so it does not count toward the
         // zone's aggregate load fraction.
@@ -14303,6 +14311,51 @@ mod tests {
         ),
     ];
 
+    /// A ducted HPXML ElectricResistance heating system resolves as an
+    /// Electric Furnace so its declared air distribution and fan power are
+    /// modeled; a ductless ElectricResistance system remains a baseboard.
+    #[test]
+    fn ducted_electric_resistance_resolves_as_electric_furnace() {
+        let ducted = r#"<HVAC><HeatingSystem>
+            <SystemIdentifier id="hs1"/>
+            <DistributionSystem idref="HVACDistribution1"/>
+            <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+            <HeatingSystemFuel>electricity</HeatingSystemFuel>
+            <HeatingCapacity>36000</HeatingCapacity>
+            <AnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></AnnualHeatingEfficiency>
+            <extension><FanPowerWattsPerCFM>0.375</FanPowerWattsPerCFM></extension>
+        </HeatingSystem></HVAC>"#;
+        let specs = resolve_systems(ducted).expect("ducted electric resistance resolves");
+        assert_eq!(specs.len(), 1, "one heating spec");
+        let spec = &specs[0];
+        assert_eq!(spec.name, "Electric Furnace");
+        assert_eq!(
+            spec.distribution_system_idref.as_deref(),
+            Some("HVACDistribution1")
+        );
+        let cfg: ElectricFurnaceConfig = spec
+            .typed_config
+            .as_ref()
+            .expect("typed config")
+            .typed()
+            .expect("ducted electric resistance must carry ElectricFurnaceConfig");
+        assert!(
+            cfg.fan_power_w_per_m3_s.is_some(),
+            "the declared fan power must reach the electric furnace config"
+        );
+
+        let ductless = r#"<HVAC><HeatingSystem>
+            <SystemIdentifier id="hs2"/>
+            <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+            <HeatingSystemFuel>electricity</HeatingSystemFuel>
+            <HeatingCapacity>36000</HeatingCapacity>
+            <AnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></AnnualHeatingEfficiency>
+        </HeatingSystem></HVAC>"#;
+        let specs = resolve_systems(ductless).expect("ductless electric resistance resolves");
+        assert_eq!(specs.len(), 1, "one heating spec");
+        assert_eq!(specs[0].name, "Electric Baseboard");
+    }
+
     /// A single `<HeatingSystem>` fragment whose type and fuel select the
     /// heating class, wrapped in the minimal `<HVAC>` skeleton.
     fn heating_system_systems(
@@ -16873,6 +16926,29 @@ mod tests {
         )
     }
 
+    /// A ducted electric-resistance heating element with an optional shared
+    /// `HVACDistribution`.
+    fn electric_resistance_system_xml(
+        id: &str,
+        distribution: Option<&str>,
+        fraction: &str,
+    ) -> String {
+        let distribution = distribution
+            .map(|distribution| format!("<DistributionSystem idref=\"{distribution}\"/>"))
+            .unwrap_or_default();
+        format!(
+            r#"<HeatingSystem>
+                <SystemIdentifier id="{id}"/>
+                {distribution}
+                <HeatingSystemType><ElectricResistance/></HeatingSystemType>
+                <HeatingSystemFuel>electricity</HeatingSystemFuel>
+                <HeatingCapacity>40000</HeatingCapacity>
+                <AnnualHeatingEfficiency><Units>Percent</Units><Value>1.0</Value></AnnualHeatingEfficiency>
+                <FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>
+            </HeatingSystem>"#
+        )
+    }
+
     /// A central air conditioner element with an optional shared
     /// `HVACDistribution`.
     fn central_ac_system_xml(id: &str, distribution: Option<&str>, fraction: &str) -> String {
@@ -17030,6 +17106,29 @@ mod tests {
                 "a system without a DistributionSystem reference must carry None"
             );
         }
+    }
+
+    /// A ducted electric-resistance furnace pairs with central AC on its
+    /// shared distribution before unpaired heating systems, just like a gas
+    /// furnace, regardless of heating declaration order.
+    #[test]
+    fn ducted_electric_resistance_pairs_with_shared_distribution_cooling() {
+        let systems = format!(
+            r#"<HVAC><HVACPlant>
+                <PrimarySystems>
+                    <PrimaryHeatingSystem idref="hs_other"/>
+                    <PrimaryCoolingSystem idref="cs1"/>
+                </PrimarySystems>
+                {}{}{}
+            </HVACPlant></HVAC>"#,
+            gas_furnace_system_xml("hs_other", None, "0.6"),
+            electric_resistance_system_xml("hs_electric", Some("HVACDistribution1"), "0.4"),
+            central_ac_system_xml("cs1", Some("HVACDistribution1"), "1.0"),
+        );
+        let specs = resolve_systems(&systems).expect("the mixed electric furnace plant resolves");
+        assert_eq!(axis_rank(&specs, "hs_electric", false), 0);
+        assert_eq!(axis_rank(&specs, "hs_other", false), 1);
+        assert_eq!(axis_rank(&specs, "cs1", true), 0);
     }
 
     /// A standalone Central AC or Room AC named `<PrimaryCoolingSystem>` must

@@ -812,6 +812,8 @@ impl ThermalSolver {
         for prep in &mut self.prepared_exterior_surfaces {
             prep.clear_memo();
         }
+        self.window_live_delta_ua_buf.clear();
+        self.window_diagnostic_residual_w.fill(0.0);
         self.active_flow_model = snap.active_flow_model;
         self.x.copy_from_slice(&snap.x);
         self.last_u.copy_from_slice(&snap.last_u);

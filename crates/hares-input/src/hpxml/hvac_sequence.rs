@@ -77,6 +77,13 @@ pub(super) fn distribution_idref(system: &XmlNode) -> Option<&str> {
         .map(String::as_str)
 }
 
+/// Whether this heating element is the ducted electric-resistance form that
+/// resolves as an electric furnace.
+pub(super) fn is_ducted_electric_resistance(system: &XmlNode) -> bool {
+    parse_named_type(system, &HEATING_SYSTEM_TYPE).as_deref() == Some("ElectricResistance")
+        && distribution_idref(system).is_some()
+}
+
 /// The `BackupSystem/@idref` a heat pump references, when it declares a
 /// separate backup heating system.
 fn backup_system_idref(heat_pump: &XmlNode) -> Option<&str> {
@@ -120,7 +127,8 @@ pub(super) fn compute_hvac_sequence_ranks(
         if let Some(heating_idx) = heating_nodes.iter().position(|heating| {
             !is_heat_pump_backup(heating, backup_heating_ids)
                 && distribution_idref(heating) == Some(distribution)
-                && parse_named_type(heating, &HEATING_SYSTEM_TYPE).as_deref() == Some("Furnace")
+                && (parse_named_type(heating, &HEATING_SYSTEM_TYPE).as_deref() == Some("Furnace")
+                    || is_ducted_electric_resistance(heating))
         }) {
             paired_heating[heating_idx] = Some(cooling_idx);
         }

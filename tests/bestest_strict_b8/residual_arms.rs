@@ -66,32 +66,27 @@ const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-10;
 const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
-/// min C)`, printed at round-trip precision. Re-based on the combined tree
-/// after restoring the gross south wall (21.6 m² before window deduction) and
-/// the flat-open rural site terrain on every active fixture, the dual-bound
-/// ideal HVAC comfort-band solve, and the pre-thermal non-HVAC port refresh:
-/// all six controls moved with the corrected geometry and terrain and the
-/// exact setpoint landing. Retaining the legacy pipeline's thermal-stage late
-/// delta in the pre-thermal refresh moved the Case 600 heating and Case 900
-/// heating and minimum-temperature pins by one ULP. The pins are the current
-/// production runs' bitwise output; a future physics change re-bases them with
-/// its own measured movement rather than editing an arm's delta.
+/// min C)`, printed at round-trip precision. Net opaque material-layer areas
+/// and the live outdoor fenestration balance re-based the four windowed
+/// controls; Cases 195 and 395 remain bitwise unchanged. The pins are the
+/// current production runs' bitwise output; a future physics change re-bases
+/// them with its own measured movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            5410.422523292049,
-            6064.249831745142,
+            4809.959855499041,
+            6251.3504307218345,
             27.00000000000002,
-            19.99999999999999,
-        ),
-        "900" => (
-            2349.6552905072576,
-            2332.229329385786,
-            27.000000000000014,
             19.999999999999986,
         ),
-        "600FF" => (0.0, 0.0, 67.14887235307522, -13.560203116144354),
-        "900FF" => (0.0, 0.0, 43.10439751733647, -0.12428817124674718),
+        "900" => (
+            1862.9757263813262,
+            2564.343545054892,
+            27.000000000000014,
+            19.99999999999999,
+        ),
+        "600FF" => (0.0, 0.0, 70.72831004381553, -13.627818533815743),
+        "900FF" => (0.0, 0.0, 44.72847225412827, 0.7322778178862337),
         "195" => (
             4359.9412605632415,
             706.5940166705859,

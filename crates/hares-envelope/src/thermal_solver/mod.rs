@@ -724,6 +724,19 @@ pub struct ThermalSolver {
     /// - EnergyPlus `HeatBalanceSurfaceManager.cc:9575-9592` (combined film)
     /// - ASHRAE HoF 2021 Ch.4 §4.2 (linearised radiation coefficient)
     lwr_coupling_buf: Vec<(usize, usize, f64, f64)>,
+    /// Per-step live-window conductance deltas
+    /// `(surface_id, state_idx, delta_ua_w_k)` parallel to the live window
+    /// coupling entries, consumed by the boundary diagnostics to report
+    /// `U_live * A * (T_out - T_zone)`.
+    window_live_delta_ua_buf: Vec<(u32, usize, f64)>,
+    /// Construction-time association from outdoor-window `surface_id` to its
+    /// steady-state boundary diagnostic index, so each live residual lands
+    /// only on the diagnostic that owns it.
+    window_diagnostic_by_surface: HashMap<u32, usize>,
+    /// Per-step live conductance residuals [W] parallel to
+    /// `config.boundary_diagnostics`, folded into the owning window's
+    /// steady-state diagnostic.
+    window_diagnostic_residual_w: Vec<f64>,
     /// Pre-allocated buffer for eliminated-skin (`rad_frac > 0`) semi-implicit
     /// damping candidates: `(state_idx, input_idx, damping_w_k, t_node_c)`.
     /// Populated by `apply_exterior_longwave_inputs_iterative` only for surfaces
@@ -1334,6 +1347,8 @@ impl ThermalSolver {
             diag.clear();
         }
         self.lwr_coupling_buf.clear();
+        self.window_live_delta_ua_buf.clear();
+        self.window_diagnostic_residual_w.fill(0.0);
         self.skin_damping_buf.clear();
         self.infiltration_buf.clear();
         self.active_flow_model = None;
@@ -2212,13 +2227,12 @@ impl ThermalSolver {
                 };
                 validate_direct_coupling_site(coupling_model, state_idx, input_idx, || site)?;
             }
-            // Exterior coupling sites: both the direct-node longwave branch
-            // (`rad_frac <= 0`) and the eliminated-skin damping branch
-            // (`rad_frac > 0`) emit couplings at (state_index, input_index).
+            // Exterior coupling sites: the direct-node longwave branch
+            // (`rad_frac <= 0`), the eliminated-skin damping branch
+            // (`rad_frac > 0`), and the live window conductance residual all
+            // emit couplings at (state_index, input_index).
             for info in &config.exterior_surfaces {
-                if info.boundary_category == Some(config::BoundaryCategory::Window)
-                    || info.area_m2 <= 0.0
-                {
+                if info.area_m2 <= 0.0 {
                     continue;
                 }
                 let site = match variant_idx {
@@ -2347,6 +2361,82 @@ impl ThermalSolver {
                 )));
             }
         }
+        // Precompute the outdoor-window surface-to-diagnostic association.
+        // Live exterior-film conductance residuals are attributed by surface
+        // identity, never by zone, so partially configured diagnostics cannot
+        // absorb a sibling window's residual. A diagnostic for a zone with
+        // live windows must name its owning surface; `None` remains valid for
+        // diagnostic-only configurations without a live exterior surface.
+        for (diag_idx, diag) in config.boundary_diagnostics.iter().enumerate() {
+            if let config::BoundaryDiagnosticInfo::SteadyState {
+                zone_id,
+                driving_temp: config::DrivingTemp::Outdoor,
+                category: BoundaryCategory::Window,
+                surface_id: None,
+                ..
+            } = diag
+            {
+                let zone_state = wiring.zone_state_indices.get(zone_id);
+                if config.exterior_surfaces.iter().any(|info| {
+                    info.boundary_category == Some(BoundaryCategory::Window)
+                        && zone_state == Some(&info.state_index)
+                }) {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "steady-state boundary diagnostic {diag_idx} for zone {} must name \
+                         the outdoor window surface_id so its live residual can be attributed",
+                        zone_id.0
+                    )));
+                }
+            }
+        }
+        let mut window_diagnostic_by_surface = HashMap::new();
+        for (diag_idx, diag) in config.boundary_diagnostics.iter().enumerate() {
+            if let config::BoundaryDiagnosticInfo::SteadyState {
+                zone_id,
+                surface_id: Some(surface_id),
+                ..
+            } = diag
+            {
+                let matching = config.exterior_surfaces.iter().find(|info| {
+                    info.surface_id == *surface_id
+                        && info.boundary_category == Some(BoundaryCategory::Window)
+                });
+                if matching.is_none()
+                    || !matches!(
+                        diag,
+                        config::BoundaryDiagnosticInfo::SteadyState {
+                            driving_temp: config::DrivingTemp::Outdoor,
+                            category: BoundaryCategory::Window,
+                            ..
+                        }
+                    )
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "steady-state boundary diagnostic {diag_idx} names surface_id \
+                         {surface_id}, which is not a matching outdoor Window exterior surface"
+                    )));
+                }
+                if let Some(info) = matching
+                    && wiring.zone_state_indices.get(zone_id) != Some(&info.state_index)
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "steady-state boundary diagnostic {diag_idx} names window surface \
+                         {surface_id} in zone {}, but that surface is wired to zone state {}",
+                        zone_id.0, info.state_index
+                    )));
+                }
+                if window_diagnostic_by_surface
+                    .insert(*surface_id, diag_idx)
+                    .is_some()
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "duplicate steady-state boundary diagnostics for outdoor window \
+                         surface {surface_id}"
+                    )));
+                }
+            }
+        }
+        let window_diagnostic_residual_w = vec![0.0; config.boundary_diagnostics.len()];
         let (x, initial_u) = initialize_steady_state(
             &model,
             &wiring,
@@ -2937,6 +3027,9 @@ impl ThermalSolver {
             latent_pairs_buf: Vec::with_capacity(n_zones_for_latent),
             custom_payload_buf: Vec::with_capacity(n_zones_for_latent * 5),
             lwr_coupling_buf: Vec::with_capacity(n_ext_surfaces),
+            window_live_delta_ua_buf: Vec::with_capacity(n_ext_surfaces),
+            window_diagnostic_by_surface,
+            window_diagnostic_residual_w,
             skin_damping_buf: Vec::with_capacity(n_ext_surfaces),
             full_system_stored_energy_w: 0.0,
             thermal_balance_q_gains: Vec::with_capacity(n_zones_for_latent.max(1)),
@@ -3200,6 +3293,29 @@ impl ThermalSolver {
         {
             let additional = max_diag.saturating_sub(diag.len());
             diag.reserve_exact(additional);
+        }
+
+        // Exterior evaluation buffers have the same clone-of-an-empty-Vec
+        // hazard as the coupling lists. Restore calls this routine before the
+        // resumed step, so live LWR, window residuals, skin damping, and
+        // debug diagnostics all reuse their construction-time capacity.
+        let n_ext = self.config.exterior_surfaces.len();
+        if self.lwr_coupling_buf.capacity() < n_ext {
+            let additional = n_ext.saturating_sub(self.lwr_coupling_buf.len());
+            self.lwr_coupling_buf.reserve_exact(additional);
+        }
+        if self.window_live_delta_ua_buf.capacity() < n_ext {
+            let additional = n_ext.saturating_sub(self.window_live_delta_ua_buf.len());
+            self.window_live_delta_ua_buf.reserve_exact(additional);
+        }
+        if self.skin_damping_buf.capacity() < n_ext {
+            let additional = n_ext.saturating_sub(self.skin_damping_buf.len());
+            self.skin_damping_buf.reserve_exact(additional);
+        }
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        if self.ext_surface_diag_buf.capacity() < n_ext {
+            let additional = n_ext.saturating_sub(self.ext_surface_diag_buf.len());
+            self.ext_surface_diag_buf.reserve_exact(additional);
         }
     }
 
@@ -11290,6 +11406,7 @@ mod tests {
                     ua_w_k: 0.0,
                     driving_temp: DrivingTemp::Outdoor,
                     category: BoundaryCategory::Floor,
+                    surface_id: None,
                 },
                 crate::thermal_solver::BoundaryDiagnosticInfo::RCNode {
                     inner_state_index: 1,
@@ -16387,6 +16504,7 @@ mod tests {
                         crate::boundary_rc::GroundDriver::legacy_kusuda(diagnostic_depth_m),
                     ),
                     category: BoundaryCategory::Floor,
+                    surface_id: None,
                 },
             ],
             None,

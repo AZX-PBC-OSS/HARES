@@ -9,6 +9,7 @@ use hares_input::{
     Building, DefaultsStore, EnvelopeLookup, EnvelopeLookupError, EnvelopeLookupFilters,
     EnvelopeLutProvenance, FilterOutcome, LutFilterPolicy, RowSelection,
 };
+use hares_physics::constants::{CELSIUS_TO_KELVIN, linearised_h_rad};
 use hares_physics::ground::{
     ISO13370_CONCRETE_CONDUCTIVITY_W_M_K, ISO13370_DEFAULT_SLAB_THICKNESS_M,
     ISO13370_DEFAULT_WALL_THICKNESS_M, ISO13370_R_SI_M2_K_W, ISO13370_R_SI_WALL_M2_K_W,
@@ -281,7 +282,7 @@ pub(crate) fn convert_building_boundaries_with_site(
                 conductivity_w_m_k: l.conductivity_w_m_k,
                 density_kg_m3: l.density_kg_m3,
                 specific_heat_j_kg_k: l.specific_heat_j_kg_k,
-                area_m2: l.area_m2,
+                area_m2: bd.area_m2,
             })
             .collect();
         let has_valid_material_layers = material_layers.iter().any(LayerInput::is_usable);
@@ -479,6 +480,22 @@ pub(crate) fn convert_building_boundaries_with_site(
                 .and_then(|w| w.u_factor_w_m2_k);
             if let Some(u) = u_factor.filter(|&u| u > 0.0) {
                 let (r_glass, r_int, r_ext) = window_u_factor_decomposition(u)?;
+                // Outdoor fenestration uses the site's combined exterior film
+                // (DOE-2 convection at the terrain/height-corrected local wind
+                // plus linearised glass radiation at the site mean ambient) as
+                // the static baseline; the runtime solver tracks the live film
+                // per step. Step-1 Ro,w stays the rating decomposition and the
+                // inter-zone exterior face film, where no outdoor film applies.
+                let r_ext =
+                    if exterior_label == hares_physics::film_coefficients::ZoneLabel::Outdoor {
+                        let h_rad_site = linearised_h_rad(
+                            EMISSIVITY_WINDOW,
+                            (avg_ambient_c + CELSIUS_TO_KELVIN).max(1.0),
+                        );
+                        1.0 / (1.0 / r_film_ext + h_rad_site)
+                    } else {
+                        r_ext
+                    };
                 (r_glass, r_int, r_ext)
             } else {
                 return Err(HaresError::Dwelling(format!(
@@ -1668,9 +1685,12 @@ mod tests {
     use hares_types::HaresError;
 
     use super::super::conversions::tests::{load_defaults_store, minimal_building};
+    use hares_physics::constants::{CELSIUS_TO_KELVIN, linearised_h_rad};
+    use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
+
     use super::{
         BoundaryConversion, BoundaryConversionSite, DEFAULT_R_M2_K_W, EMISSIVITY_DEFAULT,
-        EMISSIVITY_RADIANT_BARRIER, Result, convert_building_boundaries,
+        EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW, Result, convert_building_boundaries,
         convert_building_boundaries_with_site,
     };
 
@@ -2210,7 +2230,6 @@ mod tests {
                     conductivity_w_m_k: 0.0,
                     density_kg_m3: 545.0,
                     specific_heat_j_kg_k: 1215.0,
-                    area_m2: 20.0,
                 });
             boundary
         };
@@ -5606,14 +5625,15 @@ mod tests {
     }
 
     /// Changing the site terrain or the building's storey height moves the
-    /// static exterior film baseline for outdoor opaque surfaces (higher local
-    /// wind lowers R_ext), while the window Step-1 r_glass/r_film_ext
-    /// decomposition and ground-contact zero exterior film stay untouched.
+    /// static exterior film baseline for outdoor opaque surfaces and outdoor
+    /// fenestration (higher local wind lowers the site convective R_ext), while
+    /// the window Step-1 r_glass/r_film_int decomposition and ground-contact
+    /// zero exterior film stay untouched.
     #[test]
-    fn site_type_and_storey_height_move_opaque_baseline_only() {
+    fn site_type_and_storey_height_move_outdoor_film_baselines() {
         use hares_physics::solar::window_u_factor_decomposition;
 
-        let (expected_r_glass, _expected_r_int, expected_window_r_ext) =
+        let (expected_r_glass, expected_r_int, _expected_window_r_ext) =
             window_u_factor_decomposition(1.8).expect("1.8 W/(m2 K) is a valid U-factor");
 
         let convert = |building: &hares_input::Building| {
@@ -5643,6 +5663,7 @@ mod tests {
         ];
         let mut wall_r_ext = Vec::new();
         let mut roof_r_ext = Vec::new();
+        let mut window_r_ext = Vec::new();
         for site_type in terrains {
             let mut building = envelope_conditions_building(1.0, 2.4384);
             building.site.site_type = Some(site_type);
@@ -5654,6 +5675,7 @@ mod tests {
 
             wall_r_ext.push(conversion.inputs[wall_index].r_film_exterior_m2_k_w);
             roof_r_ext.push(conversion.inputs[roof_index].r_film_exterior_m2_k_w);
+            window_r_ext.push(conversion.inputs[window_index].r_film_exterior_m2_k_w);
             assert_eq!(
                 conversion.inputs[window_index].fallback_r_m2_k_w.to_bits(),
                 expected_r_glass.to_bits(),
@@ -5661,10 +5683,29 @@ mod tests {
             );
             assert_eq!(
                 conversion.inputs[window_index]
+                    .r_film_interior_m2_k_w
+                    .to_bits(),
+                expected_r_int.to_bits(),
+                "{site_type:?}: window interior film is the Step-1 value"
+            );
+            let local_wind = 2.0 * conversion.exterior_conditions[window_index].local_wind_factor;
+            let (_, expected_r_ext_conv) = film_resistances(
+                90.0,
+                ZoneLabel::Conditioned,
+                ZoneLabel::Outdoor,
+                local_wind,
+                10.0,
+                10.0,
+                SurfaceRoughness::VerySmooth,
+            );
+            let h_rad = linearised_h_rad(EMISSIVITY_WINDOW, 10.0 + CELSIUS_TO_KELVIN);
+            let expected_combined = 1.0 / (1.0 / expected_r_ext_conv + h_rad);
+            assert_eq!(
+                conversion.inputs[window_index]
                     .r_film_exterior_m2_k_w
                     .to_bits(),
-                expected_window_r_ext.to_bits(),
-                "{site_type:?}: window exterior film is the Step-1 value"
+                expected_combined.to_bits(),
+                "{site_type:?}: outdoor window exterior film is the site combined film"
             );
             assert_eq!(
                 conversion.inputs[slab_index].r_film_exterior_m2_k_w, 0.0,
@@ -5675,6 +5716,12 @@ mod tests {
             assert!(
                 pair[0] < pair[1],
                 "Rural to Suburban to Urban wind lowers local wind and raises R_ext: {wall_r_ext:?}"
+            );
+        }
+        for pair in window_r_ext.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "Rural to Suburban to Urban wind raises the combined window R_ext: {window_r_ext:?}"
             );
         }
         for pair in roof_r_ext.windows(2) {
@@ -5708,9 +5755,9 @@ mod tests {
             "storey height leaves window r_glass untouched"
         );
         assert_eq!(
-            window_two.r_film_exterior_m2_k_w.to_bits(),
-            window_one.r_film_exterior_m2_k_w.to_bits(),
-            "storey height leaves window Step-1 exterior film untouched"
+            window_two.r_film_interior_m2_k_w.to_bits(),
+            window_one.r_film_interior_m2_k_w.to_bits(),
+            "storey height leaves window Step-1 interior film untouched"
         );
         assert_eq!(
             one_storey.inputs[index(&building_one, "slab")].r_film_exterior_m2_k_w,

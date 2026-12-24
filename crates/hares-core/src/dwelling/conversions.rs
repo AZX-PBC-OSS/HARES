@@ -5570,14 +5570,12 @@ pub(super) mod tests {
             conductivity_w_m_k: 0.13,
             density_kg_m3: 545.0,
             specific_heat_j_kg_k: 1215.0,
-            area_m2: 20.0,
         };
         let batt = hares_input::hpxml::MaterialLayer {
             thickness_m: 0.14,
             conductivity_w_m_k: 0.043,
             density_kg_m3: 12.0,
             specific_heat_j_kg_k: 840.0,
-            area_m2: 20.0,
         };
         let declared = hares_physics::units::r_value_ip_to_si(23.0);
         let building = hares_input::Building {
@@ -5699,7 +5697,6 @@ pub(super) mod tests {
             conductivity_w_m_k: 0.13,
             density_kg_m3: 545.0,
             specific_heat_j_kg_k: 1215.0,
-            area_m2: 20.0,
         };
         let material_building = hares_input::Building {
             boundaries: vec![Boundary {
@@ -5790,19 +5787,49 @@ pub(super) mod tests {
         let window_inputs =
             building_to_boundary_inputs(&window_building, 1, &store, 2.0, 10.0, 10.0)
                 .expect("fenestration Step 1 owns the resistance and is not rejected");
-        let (expected_r_glass, expected_r_int, expected_r_ext) =
+        let (expected_r_glass, expected_r_int, expected_r_ext_nfrc) =
             hares_physics::solar::window_u_factor_decomposition(1.8).expect("valid U-factor");
         assert_eq!(
             window_inputs[0].r_film_interior_m2_k_w.to_bits(),
             expected_r_int.to_bits()
         );
         assert_eq!(
-            window_inputs[0].r_film_exterior_m2_k_w.to_bits(),
-            expected_r_ext.to_bits()
-        );
-        assert_eq!(
             window_inputs[0].fallback_r_m2_k_w.to_bits(),
             expected_r_glass.to_bits()
+        );
+        let conversion = crate::dwelling::envelope_lut::convert_building_boundaries(
+            &window_building,
+            1,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("fenestration converts with site conditions");
+        let local_wind = 2.0 * conversion.exterior_conditions[0].local_wind_factor;
+        let (_, expected_r_ext_conv) = hares_physics::film_coefficients::film_resistances(
+            90.0,
+            hares_physics::film_coefficients::ZoneLabel::Conditioned,
+            hares_physics::film_coefficients::ZoneLabel::Outdoor,
+            local_wind,
+            10.0,
+            10.0,
+            hares_physics::film_coefficients::SurfaceRoughness::VerySmooth,
+        );
+        let h_rad = hares_physics::constants::linearised_h_rad(
+            0.84,
+            10.0 + hares_physics::constants::CELSIUS_TO_KELVIN,
+        );
+        let expected_r_ext_site = 1.0 / (1.0 / expected_r_ext_conv + h_rad);
+        assert_eq!(
+            window_inputs[0].r_film_exterior_m2_k_w.to_bits(),
+            expected_r_ext_site.to_bits(),
+            "outdoor window exterior film is the site DOE-2 plus glass-radiation film"
+        );
+        assert!(
+            (window_inputs[0].r_film_exterior_m2_k_w - expected_r_ext_nfrc).abs() > 1e-4,
+            "outdoor window exterior film must not stay frozen at the NFRC Step-1 value"
         );
 
         let mut slab = slab_boundary(None, None);
@@ -6750,7 +6777,7 @@ pub(super) mod tests {
             // r_int = 1/(0.359073·ln(1.8) + 6.949915) ≈ 0.139646
             // r_ext = 1/(0.025342·1.8 + 29.163853)    ≈ 0.034236
             // r_glass = 1/1.8 − r_int − r_ext          ≈ 0.381674
-            let (expected_r_glass, expected_r_int, expected_r_ext) =
+            let (expected_r_glass, expected_r_int, _expected_r_ext_nfrc) =
                 hares_physics::solar::window_u_factor_decomposition(u_factor)
                     .expect("valid U-factor");
 
@@ -6761,28 +6788,23 @@ pub(super) mod tests {
                 bi.r_film_interior_m2_k_w
             );
             assert!(
-                (bi.r_film_exterior_m2_k_w - expected_r_ext).abs() < 1e-5,
-                "{label}: r_film_ext must be E+ polynomial value {expected_r_ext:.6}, \
-                 got {:.6}",
-                bi.r_film_exterior_m2_k_w
-            );
-            assert!(
                 (bi.fallback_r_m2_k_w - expected_r_glass).abs() < 1e-5,
                 "{label}: fallback_r_m2_k_w must be E+ polynomial r_glass \
                  {expected_r_glass:.6}, got {:.6}",
                 bi.fallback_r_m2_k_w
             );
 
-            // At high wind speed, the TARP film_resistances() would compute
-            // a much lower exterior film R. Verify that fenestration
-            // boundaries use the E+ polynomial (≈0.034), NOT TARP which
-            // would be ≈0.01–0.02 at 15 m/s.
+            // Outdoor fenestration's exterior film follows the site DOE-2
+            // convection and glass radiation, so wind changes it.
             if label == "high-wind" {
+                let low_wind = building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+                    .expect("low-wind conversion succeeds");
                 assert!(
-                    bi.r_film_exterior_m2_k_w > 0.03,
-                    "{label}: at high wind, r_film_ext ({:.6}) should still be \
-                     E+ polynomial (~0.034), not TARP wind-dependent value",
-                    bi.r_film_exterior_m2_k_w
+                    bi.r_film_exterior_m2_k_w < low_wind[0].r_film_exterior_m2_k_w,
+                    "{label}: high wind must lower the window combined exterior film: \
+                     high={:.6}, low={:.6}",
+                    bi.r_film_exterior_m2_k_w,
+                    low_wind[0].r_film_exterior_m2_k_w
                 );
             }
         }
@@ -6863,7 +6885,6 @@ pub(super) mod tests {
             conductivity_w_m_k: 0.0,
             density_kg_m3: 545.0,
             specific_heat_j_kg_k: 1215.0,
-            area_m2: 20.0,
         };
         let building = hares_input::Building {
             boundaries: vec![Boundary {
@@ -8820,7 +8841,6 @@ pub(super) mod tests {
             conductivity_w_m_k: 0.5,
             density_kg_m3: 800.0,
             specific_heat_j_kg_k: 900.0,
-            area_m2: 20.0,
         }];
         let building = hares_input::Building {
             boundaries: vec![same_zone_wall(

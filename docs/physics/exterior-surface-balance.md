@@ -123,6 +123,28 @@ temperatures).
   `skin_rad_coupling` for exterior, interior-opaque, and window-interior
   skins.
 
+## Fenestration exterior skin
+
+Outdoor window and skylight boundaries use the same outside-face physics with
+a fixed zone-side resistance `r_in_plus_glass = 1/U - Ro,w` (the Step-1
+interior film plus glass) and the live combined exterior film
+`h_out_live = h_conv(T_so) + h_rad_live(T_so)`:
+
+```
+T_so = T_air + (T_zone - T_air) / (1 + r_in_plus_glass * h_out_live)
+```
+
+The bounded fixed point is evaluation-exact (memoized on the exact
+`(t_air, t_sky, wind_speed, wind_dir, t_zone)` bits) and uses the same DOE-2
+convection correlation and exact linearised longwave conductance as the opaque
+skin. The site-average combined film is the RC baseline; the live conductance
+residual `(U_live - U_base) * A` enters the full-column Woodbury coupling on
+the window zone column, the sky correction scales by `U_live / h_out_live`,
+and the per-step diagnostic adds only the residual owned by its configured
+`surface_id` so `window_heat_gain_w` reports `U_live * A * (T_out - T_zone)`.
+Design-day sizing keeps the site-average
+baseline `u_base` because the sizing API takes no design-day wind speed.
+
 ## Deliberate divergences from OCHRE
 
 See `docs/alignment/DIVERGENCES.md` (D-001). OCHRE uses the bare total film
@@ -144,7 +166,11 @@ conducts comparably to the film (wood siding, stucco, metal — the ASHRAE
 - `tests/exterior_skin_balance.rs` — end-to-end steady state through the
   assembled RC network, conducting and insulated regimes, ratio sweep, wind
   speed and direction sensitivity, zero-delta crossover, extreme transients,
-  and fail-closed errors.
+  window live-wind response and conduction diagnostics, and fail-closed
+  errors.
+- `thermal_solver/longwave.rs` window tests: live sky scaling, Woodbury
+  conductance residual, baseline guard fallback, memoized checkpoint restore
+  bit identity, and surface-owned diagnostic residuals.
 - `skin_rad_coupling_uses_parallel_resistance` — formula + identity
   `rad_res == rad_frac·r_outer_half/A` + routing edge cases.
 - Certified bracket and residual diagnostics in the safeguarded-Newton solve,

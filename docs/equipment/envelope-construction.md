@@ -85,7 +85,6 @@ pub struct MaterialLayer {
     pub conductivity_w_m_k: f64,
     pub density_kg_m3: f64,
     pub specific_heat_j_kg_k: f64,
-    pub area_m2: f64,
 }
 ```
 
@@ -281,9 +280,15 @@ Volume resolution: direct `volume_m3` > `floor_area_m2 * DEFAULT_HEIGHT_M` > `DE
 The interior film is convection-only, using the ASHRAE Simple/TARP orientation
 and zone-temperature rules. An outdoor exterior face adds DOE-2 forced
 convection; an adjacent-zone face uses its interior film, and a ground face has
-no air film. Fenestration instead uses the EnergyPlus Simple Window Model Step
-1 films described below. Each film resistance is divided by boundary area when
-it is added to the first (interior) or last (exterior) resistor of the RC chain.
+no air film. Outdoor fenestration combines that site convective film with
+linearised glass radiation at the site mean ambient as its RC baseline, while
+inter-zone fenestration keeps the EnergyPlus Simple Window Model Step 1
+exterior film described below; the runtime solver updates outdoor fenestration
+to the live film. Each film resistance is divided by boundary area when it is
+added to the first (interior) or last (exterior) resistor of the RC chain.
+Material layers carry no area of their own: the conversion derives every
+`LayerInput.area_m2` from the parent `Boundary.area_m2`, so subsurface
+deductions and foundation-wall splits cannot leave a stale layer area.
 
 These runtime convection-only films are distinct from the combined standard
 `AirFilm` sum stripped from a declared assembly R-value; they are not fixed
@@ -367,8 +372,13 @@ Rl,w = 1/U - Ri,w - Ro,w               (glass-only resistance)
 ```
 
 `window_u_factor_decomposition` returns `(r_glass, r_film_interior,
-r_film_exterior)` and `building_to_boundary_inputs` stores them on the
-fenestration `BoundaryInput` (`fallback_r_m2_k_w` plus the two film fields). A
+r_film_exterior)` from the shared `window_exterior_film_r_nfrc` exterior-film
+correlation. `building_to_boundary_inputs` stores `r_glass` and the Step-1
+interior film on the fenestration `BoundaryInput`; for an outdoor boundary its
+`r_film_exterior_m2_k_w` is the site-average combined film
+`1 / (1 / r_film_ext_site_conv + h_rad_glass_site)` where the convective part
+is the DOE-2 film at the terrain- and height-corrected annual local wind, and
+for an inter-zone boundary it keeps Step-1 `r_film_exterior`. A
 missing or non-positive U-factor is a hard `HaresError::Dwelling`; a value above
 `MAX_WINDOW_U_W_M2_K` (`9.6616 W/(m²·K)`, the first binary64 value where the
 Step 1 residual `1/U - Ri - Ro` is not strictly positive) is rejected as
@@ -380,15 +390,33 @@ the solver is built and warns for U-factors above
 flat-glazing guideline).
 
 The conversion and solver paths reuse the stored `r_glass` rather than
-recomputing it from film resistances. The longwave split derives from the
-shared interior film:
+recomputing it from film resistances. The interior longwave split derives from
+the rated Step-1 U-factor rather than the assembled site-film resistance:
 
 ```rust
-let r_total = diag.map(|d| d.r_total_m2_k_w).unwrap_or(0.5);
+let r_total = sb.window_solar.as_ref()
+    .filter(|ws| ws.u_factor_w_m2_k > 0.0)
+    .map(|ws| 1.0 / ws.u_factor_w_m2_k)
+    .or_else(|| diag.map(|d| d.r_total_m2_k_w))
+    .unwrap_or(0.5);
 let u_window = if r_total > 1e-9 { 1.0 / r_total } else { 2.0 };
 let res_int = hares_physics::solar::window_interior_film_r(u_window);
 let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
 ```
+
+At runtime an outdoor window solves its exterior glass skin each step against
+the zone-side resistance (interior film plus glass) and the live combined
+exterior film (DOE-2 convection at the live wind plus exact linearised glass
+longwave). The conductance residual `(U_live - U_base) * A` enters the
+full-column Woodbury coupling on the window zone column against the
+site-average baseline, the sky correction scales by `U_live / h_out_live`, and
+window exterior conduction diagnostics carry the owning window's
+`surface_id` and add only that surface's residual, so `window_heat_gain_w`
+reports `U_live * A * (T_out - T_zone)` without folding a sibling window's
+residual into a partial diagnostic. Design-day sizing
+uses the site-average baseline `u_base` because the sizing API takes no
+design-day wind speed; DC-gain autosizing still skips windows. See
+`docs/physics/exterior-surface-balance.md` and `DIVERGENCES.md` D-023/D-026.
 
 Window solar properties stored in `ThermalSolverConfig::window_properties` (`WindowSolarProperties`, populated from `solver_builder::WindowSolarData`):
 - `shgc` / `winter_shgc`: effective SHGC after interior and exterior shading (`base_shgc * interior_shading_fraction * exterior_shading_summer` and `base_shgc * winter_shading_fraction * exterior_shading_winter`)

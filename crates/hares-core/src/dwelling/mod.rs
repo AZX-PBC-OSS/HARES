@@ -23709,10 +23709,10 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: after the gross south wall and rural terrain fixture
-    /// corrections its day-temperature residual separates at 0.2 C versus
-    /// 0.1 C, so the looser tolerance stops two days earlier. The measured
-    /// day counts are pinned exactly for the combined operator.
+    /// 900FF: after the net-area material layers and live window exterior
+    /// film physics its day-temperature residual separates at 0.2 C versus
+    /// 0.1 C, so the looser tolerance stops earlier. The measured day counts
+    /// are pinned exactly for the combined operator.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -23746,8 +23746,8 @@ latent_gain_fraction = 0.08
         let days_at_02 = bestest_days(0.2);
         let days_at_01 = bestest_days(0.1);
         assert_eq!(
-            days_at_02, 9,
-            "the temperature tolerance 0.2 accepts the day-9 residuals"
+            days_at_02, 10,
+            "the temperature tolerance 0.2 accepts the day-10 residuals"
         );
         assert_eq!(
             days_at_01, 11,

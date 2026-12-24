@@ -294,6 +294,8 @@ impl ThermalSolver {
         work.coupling_buf.clear();
         work.last_coupling.clear();
         work.lwr_coupling_buf.clear();
+        work.window_live_delta_ua_buf.clear();
+        work.window_diagnostic_residual_w.fill(0.0);
         work.skin_damping_buf.clear();
         work.infiltration_buf.clear();
         work.diag_coupling_buf.clear();
@@ -3294,6 +3296,17 @@ impl ThermalSolver {
                      validated at ThermalSolver construction",
             );
         let t_zone = self.y_buf[zone_output_idx];
+        // Live window exterior-film conductance deltas augment the static
+        // steady-state window conduction when that exact surface owns a
+        // diagnostic, so window_heat_gain_w reports the solved U_live. The
+        // surface-to-diagnostic association is precomputed at construction.
+        self.window_diagnostic_residual_w.fill(0.0);
+        for &(surface_id, state_idx, delta_ua) in &self.window_live_delta_ua_buf {
+            if let Some(&diag_idx) = self.window_diagnostic_by_surface.get(&surface_id) {
+                self.window_diagnostic_residual_w[diag_idx] +=
+                    delta_ua * (self.cached_outdoor_temp_c - self.x[state_idx]);
+            }
+        }
         for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
             use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
             let (q, category) = match diag {
@@ -3361,6 +3374,7 @@ impl ThermalSolver {
                     ua_w_k,
                     driving_temp,
                     category,
+                    ..
                 } => {
                     let zone_output_idx = self
                         .wiring
@@ -3390,7 +3404,10 @@ impl ThermalSolver {
                                 )
                         }
                     };
-                    (ua_w_k * (t_driving - t_zone), *category)
+                    (
+                        ua_w_k * (t_driving - t_zone) + self.window_diagnostic_residual_w[i],
+                        *category,
+                    )
                 }
             };
             match category {

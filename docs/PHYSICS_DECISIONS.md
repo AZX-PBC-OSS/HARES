@@ -5736,7 +5736,9 @@ height, and the terrain- and height-corrected annual-average local wind
 windward/horizontal and leeward correlations with TARP natural convection and
 HARES's ASHRAE 2005 material roughness factor (D-010). Window Step-1
 `r_glass + Ri + Ro = 1 / U` decomposition, the `T_sky` estimation, and
-exterior longwave emissivity 0.9 are unchanged.
+exterior longwave emissivity 0.9 are unchanged; outdoor fenestration later
+joined the live exterior balance with a site-average combined film baseline
+and Woodbury conductance residual (D-023, D-026, D-064).
 
 Each timestep evaluates live exterior convection from the current wind and
 direction (MoWITT forced `3.26 * V^0.89` windward/horizontal and

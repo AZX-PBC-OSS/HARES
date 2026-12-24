@@ -181,3 +181,41 @@ fn all_walls_share_identical_material_layers() {
         }
     }
 }
+
+/// Glazed walls must assemble their RC thermal capacitance from the net opaque
+/// area after subtracting attached window areas, not from the gross declared
+/// wall area. On Case 900FF, the south wall has 21.6 m2 gross area minus
+/// 12.0 m2 of south windows (9.6 m2 net), so its assembled concrete wall
+/// capacitance must be 9.6 / 21.6 of the unglazed 21.6 m2 north wall.
+#[test]
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
+fn glazed_walls_assemble_rc_capacitance_at_net_opaque_area() {
+    for (case_file, wall_idx, expected_net_area_m2, areal_cap_j_m2_k) in [
+        // Case 900FF south wall: 0.009*530*900 + 0.0615*10*1400 + 0.100*1400*1000 = 145154 J/(m2*K)
+        ("900ff.toml", 0usize, 9.6_f64, 145_154.0_f64),
+        // Case 600 south wall: 0.009*530*900 + 0.066*12*840 + 0.012*950*840 = 14534.28 J/(m2*K)
+        ("600.toml", 0usize, 9.6_f64, 14_534.28_f64),
+        // Case 920 east wall: 16.2 m2 gross minus 6.0 m2 east window = 10.2 m2 net
+        ("920.toml", 2usize, 10.2_f64, 145_154.0_f64),
+    ] {
+        let path = fixture_root().join(case_file);
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case_file}: {err}"));
+        let diag = &dwelling.envelope_diagnostics().boundaries[wall_idx];
+        assert!(
+            (diag.area_m2 - expected_net_area_m2).abs() < 1e-9,
+            "{case_file}: expected net wall area {expected_net_area_m2} m2, got {:.4} m2",
+            diag.area_m2
+        );
+        let expected_cap_j_k = expected_net_area_m2 * areal_cap_j_m2_k;
+        let rel_err = (diag.capacitance_j_k - expected_cap_j_k).abs() / expected_cap_j_k;
+        assert!(
+            rel_err < 1e-3,
+            "{case_file}: glazed wall RC capacitance {:.1} J/K does not match net area \
+             ({expected_net_area_m2} m2 * {areal_cap_j_m2_k:.2} J/(m2*K) = {expected_cap_j_k:.1} J/K, \
+             relative error {:.2}%)",
+            diag.capacitance_j_k,
+            rel_err * 100.0
+        );
+    }
+}

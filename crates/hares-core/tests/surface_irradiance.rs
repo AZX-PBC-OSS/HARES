@@ -784,10 +784,17 @@ fn overhang_shading_lowers_summer_solar_and_cooling_and_zero_depth_matches_strip
             );
             let overhung_heating = column_sum(&overhung, "HVAC Heating Delivered (W)");
             let stripped_heating = column_sum(&stripped_frame, "HVAC Heating Delivered (W)");
+            // An overhang also shrinks the window's view of the cold sky, so
+            // its winter heating change can be negative even though it blocks
+            // solar. Bound the net change by the transmitted-solar reduction
+            // it intercepts rather than assuming a one-sided heating penalty.
+            let winter_solar_reduction = stripped_solar - overhung_solar;
+            let heating_change = overhung_heating - stripped_heating;
             assert!(
-                overhung_heating >= stripped_heating - 1.0,
-                "winter: an overhang cannot reduce the heating load, overhung \
-                 {overhung_heating} W vs stripped {stripped_heating} W"
+                heating_change.abs() <= winter_solar_reduction,
+                "winter: an overhang's heating-load change ({heating_change} W) must stay \
+                 within the transmitted-solar reduction it blocks ({winter_solar_reduction} W), \
+                 overhung {overhung_heating} W vs stripped {stripped_heating} W"
             );
         }
     }

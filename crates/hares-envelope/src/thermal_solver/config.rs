@@ -56,12 +56,19 @@ pub enum BoundaryDiagnosticInfo {
     /// Boundary without RC node (window, fallback-R, or massless ground
     /// surface) -- uses steady-state UA against its own zone's air.
     /// `Q = UA × (T_driving - T_zone)` where T_driving is outdoor or ground.
+    /// Outdoor windows also add their per-step live exterior-film conductance
+    /// residual, so their reported flux follows the solved live U-factor.
     SteadyState {
         /// Zone whose air temperature drives the boundary's interior side.
         zone_id: ZoneId,
         ua_w_k: f64,
         driving_temp: DrivingTemp,
         category: BoundaryCategory,
+        /// Exterior surface identity for live-residual attribution. Required
+        /// on an outdoor-window diagnostic when its zone has live exterior
+        /// windows, so the residual lands only on the boundary that owns it;
+        /// `None` elsewhere, including diagnostic-only window configurations.
+        surface_id: Option<u32>,
     },
 }
 
@@ -930,12 +937,13 @@ pub struct ExteriorSurfaceInfo {
     /// `None` means the surface is not attributed to a named component category.
     pub boundary_category: Option<BoundaryCategory>,
     /// Window U-factor [W/(m²·K)]; 0.0 for opaque surfaces (which have RC nodes).
-    /// Used by the window exterior LWR correction: when T_sky < T_air the window
-    /// radiates more to sky than the U-factor assumes, producing additional cooling.
+    /// The rated Step-1 decomposition supplies the zone-side resistance for the
+    /// live exterior-skin balance and its sky-longwave correction.
     pub u_factor_w_m2_k: f64,
-    /// Exterior combined film coefficient h_out [W/(m²·K)] for window LWR correction.
-    /// Computed from boundary input r_film_exterior at build time. 0.0 for opaque surfaces.
-    /// Used as denominator in T_eff = T_air + Δq / h_out. ASHRAE HoF 2021 Ch. 15, Table 1.
+    /// Site-average combined exterior film coefficient h_out [W/(m²·K)] for
+    /// fenestration, computed from boundary input r_film_exterior at build time.
+    /// This is the baseline whose conductance residual the live exterior-skin
+    /// balance applies. 0.0 for opaque surfaces. ASHRAE HoF 2021 Ch. 15, Table 1.
     pub h_out_w_m2_k: f64,
     /// The sky-dome diffuse view factor of the surface's geometric overhang, in
     /// `[0, 1]`; `1.0` for every opaque surface and unshaded window. The window
