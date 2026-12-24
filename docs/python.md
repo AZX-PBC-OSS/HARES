@@ -231,7 +231,13 @@ non-negative integer, or `None` for the main utility service bus): the bus its
 electrical port is wired to. A non-main bus is a backed sub-bus behind an
 inline UPS or another island source. `Dwelling.equipment()` reports each runtime
 equipment's resolved bus as the read-only `Equipment.electrical_bus_id` (`0`
-is the main bus).
+is the main bus). The equipment wrappers' integer ID keywords (`zone_id`,
+`electrical_bus_id`, `backed_buses` elements, and `boiler_loop_id`) accept a
+real integer, or `None` where the keyword is optional, and reject Python `bool`
+with `TypeError` rather than coercing `True`/`False` to `1`/`0`.
+`EquipmentDescriptor.zone` and the `PortDeclaration` ID arguments (`bus_id`,
+`zone`, `loop_id`, `node_id`, and `domain_id`) follow the same rule, as do
+`StepPorts` write IDs and `Signal.non_hvac_zone_input(zone=...)`.
 
 A battery's `backed_buses` names the buses its inverter feeds during a
 utility outage (`None` backs every declared bus: a whole-home source), and
@@ -623,9 +629,10 @@ and gain overrides. `PortableHeater` takes a required positive finite
 `local_setpoint_c`, `deadband_c` (default `1.0`), `initial_on` (default
 `false`), `zone_id`, and `electrical_bus_id`; `rated_power_w`,
 `radiant_fraction`, `local_setpoint_c`, and `deadband_c` reject Python `bool`
-with `TypeError`; it models a plug-in resistance
-heater as a `PLUG_LOADS` internal gain with a pure-resistance `V^2` ZIP row,
-unity Joule heating split into convective and radiant gains, and no central
+with `TypeError`, as do `zone_id` and `electrical_bus_id`; it models a
+plug-in resistance heater as a `PLUG_LOADS` internal gain with a
+pure-resistance `V^2` ZIP row, unity Joule heating split into convective and
+radiant gains, and no central
 HVAC, window-interlock, or seasonal COP participation. Its replacement is
 `Fresh` only: `replace_equipment(..., transfer_state=True)` fails closed. The
 physics is described in [equipment/hvac.md](equipment/hvac.md),

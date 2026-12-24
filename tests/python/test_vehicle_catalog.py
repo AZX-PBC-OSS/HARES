@@ -67,6 +67,42 @@ DRIVER_MODE_FACTORIES = [
     ],
 ]
 
+# The same complete construction surface for strict optional bus-ID handling.
+# Valid integer forwarding is pinned in test_py_public_api.py.
+ELECTRICAL_BUS_FACTORIES = [
+    pytest.param(
+        lambda bus_id: EV("Bus EV", electrical_bus_id=bus_id),
+        id="constructor",
+    ),
+    pytest.param(
+        lambda bus_id: EV.from_vehicle(
+            VehicleId.tesla_model_y_lr(), electrical_bus_id=bus_id
+        ),
+        id="from-vehicle",
+    ),
+    pytest.param(
+        lambda bus_id: EV.from_vehicle_with_archetype(
+            VehicleId.tesla_model_y_lr(),
+            EvArchetypeId.daily_commuter_l2(),
+            electrical_bus_id=bus_id,
+        ),
+        id="from-vehicle-with-archetype",
+    ),
+    pytest.param(
+        lambda bus_id: EV.by_vehicle_id(
+            "tesla_model_y_lr", electrical_bus_id=bus_id
+        ),
+        id="by-vehicle-id",
+    ),
+    *[
+        pytest.param(
+            lambda bus_id, factory=factory: factory(electrical_bus_id=bus_id),
+            id=f"shorthand-{name}",
+        )
+        for name, factory in CATALOG_SHORTHANDS
+    ],
+]
+
 
 class TestVehicleId:
     def test_catalog_has_13_vehicles(self):
@@ -120,6 +156,16 @@ class TestEvCatalogFactories:
         ev = EV("Custom", capacity_j=720000000)
         assert ev.name == "Custom"
         assert ev.capacity_j == 720000000
+
+    @pytest.mark.parametrize("factory", ELECTRICAL_BUS_FACTORIES)
+    def test_electrical_bus_id_rejects_bool_and_preserves_none(self, factory):
+        for flag in (True, False):
+            with pytest.raises(
+                TypeError, match="electrical_bus_id must be an integer, not bool"
+            ):
+                factory(flag)
+
+        assert factory(None).electrical_bus_id is None
 
 
 class TestEvCatalogPhysicsPreservation:

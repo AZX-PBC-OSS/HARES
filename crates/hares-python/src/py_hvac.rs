@@ -20,7 +20,7 @@ use pyo3::prelude::*;
 use serde_json::{Map, Value, json};
 
 use crate::py_enums::PyFuelType;
-use crate::utils::{insert_opt, make_spec};
+use crate::utils::{insert_opt, make_spec, optional_strict_u16};
 
 const BTU_PER_HR_PER_W: f64 = 3.412_141_633;
 
@@ -395,16 +395,19 @@ impl PyGasFurnace {
         autosize: bool,
         capacity_w: Option<f64>,
         afue: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         fan_power_w: Option<f64>,
         number_of_speeds: Option<u8>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         fan_power_w_per_m3_s: Option<f64>,
         fuel_type: Option<PyFuelType>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "GasFurnace: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "GasFurnace: electrical_bus_id")?;
         let fuel_type = fuel_type.unwrap_or(PyFuelType::Gas);
         if matches!(fuel_type, PyFuelType::Electric | PyFuelType::NoFuel) {
             return Err(PyValueError::new_err(format!(
@@ -588,7 +591,7 @@ impl PyAirConditioner {
         capacity_w: Option<f64>,
         eir: Option<f64>,
         seer: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         shr: Option<f64>,
         number_of_speeds: Option<u8>,
         fan_power_w: Option<f64>,
@@ -603,8 +606,11 @@ impl PyAirConditioner {
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "AirConditioner: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "AirConditioner: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
                 "AirConditioner: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
@@ -869,7 +875,7 @@ impl PyRoomAC {
         capacity_w: Option<f64>,
         eir: Option<f64>,
         eer: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         shr: Option<f64>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
@@ -878,8 +884,11 @@ impl PyRoomAC {
         rating: Option<&Bound<'_, PyAny>>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "RoomAC: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "RoomAC: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "RoomAC: capacity_w is required when autosize=False",
@@ -1110,7 +1119,7 @@ impl PyASHPHeater {
         autosize: bool,
         capacity_w: Option<f64>,
         hspf: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         is_mini_split: Option<bool>,
         backup_capacity_w: Option<f64>,
         backup_fuel: Option<String>,
@@ -1125,11 +1134,14 @@ impl PyASHPHeater {
         speed_control_mode: Option<String>,
         min_compressor_fraction: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         cop: Option<&Bound<'_, PyAny>>,
         hp_lockout_temp_c: Option<&Bound<'_, PyAny>>,
         er_lockout_temp_c: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "ASHPHeater: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ASHPHeater: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
                 "ASHPHeater: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
@@ -1456,7 +1468,7 @@ impl PyASHPCooler {
         autosize: bool,
         capacity_w: Option<f64>,
         seer: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         is_mini_split: Option<bool>,
         shr: Option<f64>,
         fan_power_w: Option<f64>,
@@ -1471,8 +1483,11 @@ impl PyASHPCooler {
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "ASHPCooler: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ASHPCooler: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
                 "ASHPCooler: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
@@ -1730,7 +1745,7 @@ impl PyMSHPCooler {
         autosize: bool,
         capacity_w: Option<f64>,
         seer: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         shr: Option<f64>,
         fan_power_w: Option<f64>,
         heating_setpoint_c: Option<f64>,
@@ -1744,8 +1759,11 @@ impl PyMSHPCooler {
         speed_control_mode: Option<String>,
         plf_cd: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "MSHPCooler: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "MSHPCooler: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
                 "MSHPCooler: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
@@ -1903,7 +1921,7 @@ impl PyMSHPHeater {
         autosize: bool,
         capacity_w: Option<f64>,
         hspf: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         backup_capacity_w: Option<f64>,
         backup_fuel: Option<String>,
         fan_power_w: Option<f64>,
@@ -1917,11 +1935,14 @@ impl PyMSHPHeater {
         speed_control_mode: Option<String>,
         min_compressor_fraction: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         cop: Option<&Bound<'_, PyAny>>,
         hp_lockout_temp_c: Option<&Bound<'_, PyAny>>,
         er_lockout_temp_c: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "MSHPHeater: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "MSHPHeater: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() && stage_capacities_w.is_none() {
             return Err(PyValueError::new_err(
                 "MSHPHeater: capacity_w is required when autosize=False unless stage_capacities_w is supplied",
@@ -2353,7 +2374,7 @@ impl PyGSHPHeater {
         autosize: bool,
         capacity_w: Option<f64>,
         cop: Option<&Bound<'_, PyAny>>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         backup_capacity_w: Option<f64>,
         backup_fuel: Option<String>,
         fan_power_w: Option<f64>,
@@ -2379,8 +2400,11 @@ impl PyGSHPHeater {
         pump_motor_efficiency: Option<&Bound<'_, PyAny>>,
         pump_system_head_loss_m: Option<&Bound<'_, PyAny>>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "GSHPHeater: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "GSHPHeater: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "GSHPHeater: capacity_w is required when autosize=False",
@@ -2646,7 +2670,7 @@ impl PyGSHPCooler {
         autosize: bool,
         capacity_w: Option<f64>,
         eer: Option<&Bound<'_, PyAny>>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         shr: Option<f64>,
         fan_power_w: Option<f64>,
         heating_setpoint_c: Option<f64>,
@@ -2669,8 +2693,11 @@ impl PyGSHPCooler {
         pump_motor_efficiency: Option<&Bound<'_, PyAny>>,
         pump_system_head_loss_m: Option<&Bound<'_, PyAny>>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "GSHPCooler: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "GSHPCooler: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "GSHPCooler: capacity_w is required when autosize=False",
@@ -2922,12 +2949,15 @@ impl PyElectricBaseboard {
         autosize: bool,
         capacity_w: Option<f64>,
         eir: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "ElectricBaseboard: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ElectricBaseboard: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "ElectricBaseboard: capacity_w is required when autosize=False",
@@ -3053,15 +3083,18 @@ impl PyIdealHVAC {
     fn new(
         name: String,
         autosize: bool,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         heating_capacity_w: Option<f64>,
         cooling_capacity_w: Option<f64>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         deadband_c: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "IdealHVAC: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "IdealHVAC: electrical_bus_id")?;
         if !autosize && heating_capacity_w.is_none() && cooling_capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "IdealHVAC: at least one of heating_capacity_w or cooling_capacity_w is required when autosize=False",
@@ -3179,13 +3212,16 @@ impl PyGasBoiler {
         autosize: bool,
         capacity_w: Option<f64>,
         afue: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         fuel_type: Option<PyFuelType>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "GasBoiler: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "GasBoiler: electrical_bus_id")?;
         let fuel_type = fuel_type.unwrap_or(PyFuelType::Gas);
         if matches!(fuel_type, PyFuelType::Electric | PyFuelType::NoFuel) {
             return Err(PyValueError::new_err(format!(
@@ -3317,13 +3353,16 @@ impl PyElectricBoiler {
         autosize: bool,
         capacity_w: Option<f64>,
         eir: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "ElectricBoiler: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ElectricBoiler: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "ElectricBoiler: capacity_w is required when autosize=False",
@@ -3467,15 +3506,18 @@ impl PyElectricFurnace {
         autosize: bool,
         capacity_w: Option<f64>,
         eir: Option<f64>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         fan_power_w: Option<f64>,
         heating_setpoint_c: Option<f64>,
         cooling_setpoint_c: Option<f64>,
         oversizing_factor: Option<f64>,
         secondary_pf: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         fan_power_w_per_m3_s: Option<f64>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "ElectricFurnace: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ElectricFurnace: electrical_bus_id")?;
         if !autosize && capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "ElectricFurnace: capacity_w is required when autosize=False",

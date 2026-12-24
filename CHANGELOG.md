@@ -13,6 +13,14 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: Python equipment wrappers reject Python `bool` for integer ID
+  keywords (`zone_id`, `electrical_bus_id`, `backed_buses` elements, and
+  `boiler_loop_id`), equipment/port declaration IDs, `StepPorts` write IDs,
+  and non-HVAC zone signal IDs with `TypeError` instead of coercing
+  `True`/`False` to `1`/`0`. Real integers
+  and `None` on optional keywords behave as before, and the checkpoint,
+  thermal snapshot, envelope, and equipment schema versions are unchanged.
+
 - Added: opt-in first-law equipment state continuity across live replacement.
   `StateTransferPolicy::{Fresh, Preserve}` in Rust and keyword-only
   `transfer_state=False` on `Dwelling.replace_equipment` in Python default to

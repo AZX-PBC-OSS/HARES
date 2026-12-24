@@ -2045,6 +2045,17 @@ def test_portable_heater_handle_and_constructor_validation() -> None:
     assert heater.electrical_bus_id is None
     assert "PortableHeater" in repr(heater)
 
+    with_ids = hares.PortableHeater(
+        "WithIds", 1500.0, zone_id=2, electrical_bus_id=2
+    )
+    assert with_ids.zone_id == 2
+    assert with_ids.electrical_bus_id == 2
+    without_ids = hares.PortableHeater(
+        "WithoutIds", 1500.0, zone_id=None, electrical_bus_id=None
+    )
+    assert without_ids.zone_id is None
+    assert without_ids.electrical_bus_id is None
+
     for bad_power in (0.0, -100.0, float("nan"), float("inf")):
         with pytest.raises(ValueError, match="rated_power_w"):
             hares.PortableHeater("Bad", bad_power)
@@ -2066,3 +2077,7 @@ def test_portable_heater_rejects_bool_for_numeric_keywords() -> None:
             hares.PortableHeater("Bad", 1500.0, local_setpoint_c=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
         with pytest.raises(TypeError, match="deadband_c"):
             hares.PortableHeater("Bad", 1500.0, deadband_c=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="zone_id must be an integer, not bool"):
+            hares.PortableHeater("Bad", 1500.0, zone_id=flag)
+        with pytest.raises(TypeError, match="electrical_bus_id must be an integer, not bool"):
+            hares.PortableHeater("Bad", 1500.0, electrical_bus_id=flag)
