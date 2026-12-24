@@ -19,7 +19,6 @@ use super::super::core_config::require_typed_with_source_context;
 use super::super::crankcase::{
     ASHP_CRANKCASE_HEATER_THRESHOLD_C, MSHP_CRANKCASE_HEATER_THRESHOLD_C,
 };
-use super::super::heating_config::HvacSetpointConfig;
 use super::super::helpers::resolve_served_zone;
 use crate::config::constructor_equipment_id;
 
@@ -140,12 +139,7 @@ impl HpCooler {
             stage_shrs: hp_cfg.stage_shrs.clone(),
             fan_power_w: hp_cfg.common.fan_power_w,
             fan_power_w_per_cfm: hp_cfg.common.fan_power_w_per_cfm,
-            setpoint: HvacSetpointConfig {
-                heating_setpoint_c: hp_cfg.common.setpoint.heating_setpoint_c,
-                heating_setpoint_source: hp_cfg.common.setpoint.heating_setpoint_source.clone(),
-                cooling_setpoint_c: hp_cfg.common.setpoint.cooling_setpoint_c,
-                cooling_setpoint_source: hp_cfg.common.setpoint.cooling_setpoint_source.clone(),
-            },
+            setpoint: hp_cfg.common.setpoint.clone(),
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
             design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
@@ -649,12 +643,7 @@ impl GshpCooler {
             stage_shrs: hp_cfg.stage_shrs.clone(),
             fan_power_w: hp_cfg.common.fan_power_w,
             fan_power_w_per_cfm: hp_cfg.common.fan_power_w_per_cfm,
-            setpoint: HvacSetpointConfig {
-                heating_setpoint_c: hp_cfg.common.setpoint.heating_setpoint_c,
-                heating_setpoint_source: hp_cfg.common.setpoint.heating_setpoint_source.clone(),
-                cooling_setpoint_c: hp_cfg.common.setpoint.cooling_setpoint_c,
-                cooling_setpoint_source: hp_cfg.common.setpoint.cooling_setpoint_source.clone(),
-            },
+            setpoint: hp_cfg.common.setpoint.clone(),
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
             design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
@@ -1306,12 +1295,7 @@ impl WshpCooler {
             stage_shrs: hp_cfg.stage_shrs.clone(),
             fan_power_w: hp_cfg.common.fan_power_w,
             fan_power_w_per_cfm: hp_cfg.common.fan_power_w_per_cfm,
-            setpoint: HvacSetpointConfig {
-                heating_setpoint_c: hp_cfg.common.setpoint.heating_setpoint_c,
-                heating_setpoint_source: hp_cfg.common.setpoint.heating_setpoint_source.clone(),
-                cooling_setpoint_c: hp_cfg.common.setpoint.cooling_setpoint_c,
-                cooling_setpoint_source: hp_cfg.common.setpoint.cooling_setpoint_source.clone(),
-            },
+            setpoint: hp_cfg.common.setpoint.clone(),
             hysteresis_c: hp_cfg.common.hysteresis_c,
             airflow_m3_s_per_w: hp_cfg.common.airflow_m3_s_per_w,
             design_airflow_m3_s: hp_cfg.common.design_airflow_m3_s,
@@ -2065,6 +2049,188 @@ mod tests {
         }
     }
 
+    /// Typed thermostat lockouts govern the public control behavior of every
+    /// heat-pump cooler wrapper instead of being reset by the adapter.
+    #[test]
+    fn heat_pump_coolers_preserve_typed_thermostat_lockout_config() {
+        fn config(
+            class: &str,
+            min_cycle_time_s: f64,
+            min_on_time_s: f64,
+            min_off_time_s: f64,
+        ) -> EquipmentConfig {
+            let mut typed = single_stage_cooler_config(class)
+                .typed::<crate::HeatPumpCoolerConfig>()
+                .unwrap()
+                .clone();
+            typed.common.setpoint.cooling_setpoint_c = Some(24.0);
+            typed.common.setpoint.min_cycle_time_s = Some(min_cycle_time_s);
+            typed.common.setpoint.min_on_time_s = Some(min_on_time_s);
+            typed.common.setpoint.min_off_time_s = Some(min_off_time_s);
+            EquipmentConfig::from_typed(class.to_string(), class.to_string(), typed).unwrap()
+        }
+
+        fn set_cooling_setpoint(eq: &mut dyn Equipment, setpoint_c: f64) {
+            eq.apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(18.0),
+                cooling_setpoint_c: Some(setpoint_c),
+                deadband_c: None,
+            })
+            .unwrap();
+        }
+
+        fn advance(
+            eq: &mut dyn Equipment,
+            env: &mut EnvironmentState,
+            seconds: i64,
+        ) -> OperatingMode {
+            env.current_time += ChronoDuration::seconds(seconds);
+            let mode = eq.update_control(env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(env, Duration::from_secs(60), &mut ports).unwrap();
+            mode
+        }
+
+        fn assert_mode(
+            eq: &mut dyn Equipment,
+            env: &mut EnvironmentState,
+            seconds: i64,
+            expected: OperatingMode,
+            class: &str,
+            stage: &str,
+        ) {
+            let actual = advance(eq, env, seconds);
+            assert_eq!(actual, expected, "{class}: {stage} at {}", env.current_time);
+        }
+
+        macro_rules! check {
+            ($class:literal, $constructor:expr) => {{
+                let cfg = config($class, 0.0, 180.0, 240.0);
+                let mut env = cooling_env(28.0, 35.0);
+                let mut eq = $constructor(cfg.clone());
+                eq.init(&cfg, &env).unwrap();
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    0,
+                    OperatingMode::Cooling,
+                    $class,
+                    "initial call",
+                );
+                set_cooling_setpoint(&mut eq, 35.0);
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Cooling,
+                    $class,
+                    "min-on 60",
+                );
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Cooling,
+                    $class,
+                    "min-on 120",
+                );
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Off,
+                    $class,
+                    "min-on release",
+                );
+                set_cooling_setpoint(&mut eq, 24.0);
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Off,
+                    $class,
+                    "min-off 60",
+                );
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Off,
+                    $class,
+                    "min-off 120",
+                );
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Off,
+                    $class,
+                    "min-off 180",
+                );
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Cooling,
+                    $class,
+                    "min-off release",
+                );
+
+                let cfg = config($class, 300.0, 0.0, 0.0);
+                let mut env = cooling_env(28.0, 35.0);
+                let mut eq = $constructor(cfg.clone());
+                eq.init(&cfg, &env).unwrap();
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    0,
+                    OperatingMode::Cooling,
+                    $class,
+                    "cycle initial call",
+                );
+                set_cooling_setpoint(&mut eq, 35.0);
+                for elapsed in [60, 120, 180, 240] {
+                    assert_mode(
+                        &mut eq,
+                        &mut env,
+                        60,
+                        OperatingMode::Cooling,
+                        $class,
+                        &format!("cycle off hold {elapsed}"),
+                    );
+                }
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Off,
+                    $class,
+                    "cycle off release",
+                );
+                set_cooling_setpoint(&mut eq, 24.0);
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    60,
+                    OperatingMode::Off,
+                    $class,
+                    "cycle on hold",
+                );
+                assert_mode(
+                    &mut eq,
+                    &mut env,
+                    240,
+                    OperatingMode::Cooling,
+                    $class,
+                    "cycle on release",
+                );
+            }};
+        }
+        check!("ASHP Cooler", HpCooler::ashp_cooler);
+        check!("GSHP Cooler", GshpCooler::new);
+        check!("WSHP Cooler", WshpCooler::new);
+    }
+
     /// A typed heat-pump cooler config with one cooling stage.
     fn single_stage_cooler_config(equipment_type: &str) -> EquipmentConfig {
         EquipmentConfig::from_typed(
@@ -2094,26 +2260,26 @@ mod tests {
         // Init at a zone inside the deadband leaves the committed latch
         // Deadband; the hot step then previews a cooling call the reset must
         // drop, falling back to the still-Deadband latch.
-        let mut cool_env = cooling_env(21.0, 35.0);
-        cool_env.time_res = ChronoDuration::seconds(900);
-        let mut hot_env = cooling_env(28.0, 35.0);
-        hot_env.time_res = ChronoDuration::seconds(900);
+        let cool_env = cooling_env(21.0, 35.0);
+        let hot_env = cooling_env(28.0, 35.0);
 
-        // The ground- and water-source types are outside the coarse-timestep
-        // auto-ideal list, so enable the supported thermostat flag on each
-        // wrapper after init; all three then take the ideal path the solver
-        // reads and the preview becomes observable.
+        // All three cooler types take the unified fine-timestep ideal path,
+        // so the preview target is observable with no thermostat override.
         macro_rules! check {
             ($equipment_type:expr, $constructor:expr) => {{
                 let cfg = single_stage_cooler_config($equipment_type);
                 let mut eq = $constructor(cfg.clone());
                 eq.init(&cfg, &cool_env).unwrap();
-                eq.inner
-                    .core
-                    .hvac
-                    .thermostat_fsm
-                    .thermostat
-                    .use_ideal_capacity = true;
+                assert!(
+                    !eq.inner
+                        .core
+                        .hvac
+                        .thermostat_fsm
+                        .thermostat
+                        .use_ideal_capacity,
+                    "{}: the fixture must not rely on the thermostat ideal override",
+                    $equipment_type
+                );
                 eq.prepare_control(&hot_env);
                 assert!(
                     eq.ideal_target().is_some(),
@@ -2131,6 +2297,92 @@ mod tests {
         check!("ASHP Cooler", HpCooler::ashp_cooler);
         check!("GSHP Cooler", GshpCooler::new);
         check!("WSHP Cooler", WshpCooler::new);
+    }
+
+    /// Direct 60 s GSHP and WSHP cooling wraps route to ideal capacity without
+    /// the thermostat override: each publishes an ideal target, delivers the
+    /// solver's net-sensible request, and keeps its source-temperature model
+    /// (rising borehole entering water for GSHP, constant loop temperature for
+    /// WSHP).
+    #[test]
+    fn gshp_and_wshp_cooling_wrappers_deliver_requests_at_fine_timestep() {
+        const REQUEST_W: f64 = -4_000.0;
+        macro_rules! check {
+            ($class:literal, $constructor:expr, $is_borehole:expr) => {{
+                let cfg = single_stage_cooler_config($class);
+                let env = cooling_env(28.0, 35.0);
+                assert_eq!(
+                    env.time_res,
+                    ChronoDuration::seconds(60),
+                    "fixture must run at a 60 s timestep"
+                );
+                let mut eq = $constructor(cfg.clone());
+                eq.init(&cfg, &env).unwrap();
+                assert!(
+                    !eq.inner
+                        .core
+                        .hvac
+                        .thermostat_fsm
+                        .thermostat
+                        .use_ideal_capacity,
+                    "{}: the 60 s routing must not need a thermostat override",
+                    $class
+                );
+                eq.prepare_control(&env);
+                assert!(
+                    eq.ideal_target().is_some(),
+                    "{}: a 60 s cooling call must expose the solver target",
+                    $class
+                );
+                eq.apply_control(&ControlSignal::IdealCapacity {
+                    capacity_w: REQUEST_W,
+                    degraded: false,
+                })
+                .unwrap();
+                assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+                let source_before = eq.inner.core.source_temp.compute(&env);
+                let mut ports = PortSlots::from_declarations(eq.ports());
+                eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+                let source_after = eq.inner.core.source_temp.compute(&env);
+
+                let zone1 = ports
+                    .thermal
+                    .iter()
+                    .find(|item| item.zone == ZoneId(1))
+                    .expect("served zone thermal port must exist");
+                assert!(
+                    (zone1.sensible_gain_w - REQUEST_W).abs() < 1e-6,
+                    "{}: served sensible delivery must close on {} W, got {} W",
+                    $class,
+                    REQUEST_W,
+                    zone1.sensible_gain_w
+                );
+                assert!(
+                    source_after.is_finite(),
+                    "{}: source temperature must stay finite",
+                    $class
+                );
+                if $is_borehole {
+                    assert!(
+                        source_after > source_before,
+                        "{}: rejected heat must raise the borehole entering water temperature from {} to {}",
+                        $class,
+                        source_before,
+                        source_after
+                    );
+                } else {
+                    assert!(
+                        (source_after - source_before).abs() < 1e-12,
+                        "{}: the WSHP source is a constant loop temperature, got {} -> {}",
+                        $class,
+                        source_before,
+                        source_after
+                    );
+                }
+            }};
+        }
+        check!("GSHP Cooler", GshpCooler::new, true);
+        check!("WSHP Cooler", WshpCooler::new, false);
     }
 
     /// Every heat-pump cooler wrapper reports the top stage of a two-stage
@@ -3007,7 +3259,7 @@ mod tests {
     }
 
     #[test]
-    fn minisplit_cooling_retains_fractional_runtime_near_setpoint() {
+    fn minisplit_cooling_delivers_fractional_runtime_from_solver_request() {
         let cfg = typed_config(
             serde_json::json!({
                 "zone_id": 1,
@@ -3020,23 +3272,41 @@ mod tests {
             "MSHP Cooler",
         );
         let mut eq = HpCooler::mshp_cooler(cfg.clone());
-        // Slightly above setpoint (24.0 C) so load_fraction=0.2.
-        // For 4-stage MSHP (fractions 0.25,0.5,0.75,1.0), this is below
-        // lowest-stage fraction, so duty should be fractional (<1).
         let env = cooling_env(24.1, 35.0);
         eq.init(&cfg, &env).unwrap();
+        assert_eq!(
+            eq.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal
+        );
         eq.apply_control(&ControlSignal::ThermalSetpoint {
             heating_setpoint_c: Some(18.0),
             cooling_setpoint_c: Some(24.0),
             deadband_c: None,
         })
         .unwrap();
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -2_000.0,
+            degraded: false,
+        })
+        .unwrap();
 
-        eq.update_control(&env);
-        let duty = eq.inner.core.hvac.runtime.duty_cycle;
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(f64::NAN);
+        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
         assert!(
-            duty > 0.0 && duty < 1.0,
-            "mini-split variable-speed cooling should preserve fractional runtime near setpoint, got duty={duty}"
+            plr > 0.0 && plr < 1.0,
+            "a solved request below the mini-split's top stage must give fractional PLR, got plr={plr}"
+        );
+        assert!(
+            rtf > 0.0 && rtf <= 1.0,
+            "the fractional PLR must produce a fractional runtime fraction, got rtf={rtf}"
+        );
+        let served_sensible_w = ports.thermal[0].sensible_gain_w;
+        assert!(
+            (served_sensible_w + 2_000.0).abs() < 1e-6,
+            "served sensible delivery must close on the -2000 W request, got {served_sensible_w}"
         );
     }
 

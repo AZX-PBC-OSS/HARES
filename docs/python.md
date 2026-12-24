@@ -2049,6 +2049,38 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-24: Every real HVAC class now runs solver-driven load-to-setpoint
+  control at every timestep, retiring the sub-300 s proportional-band duty and
+  its netted internal-gain correction. The 60 s movements recorded below come
+  from default-path measurements on this branch. In the Python OCHRE parity
+  records the OCHRE side is unchanged and the HARES actual side moves: the 24 h
+  heating energy is `24.4701` kWh (was `22.0459`, OCHRE `30.9974`), the 24 h
+  total site energy is `45.8775` kWh (was `43.4534`, OCHRE `43.0500`), the 48 h
+  thermal-trace heating energy is `22.7712` kWh (was `20.6495`, OCHRE
+  `47.052`), the worst 6 h zone divergence is `2.2492` C (was `2.1901`), the
+  48 h mean is `0.4836` C (was `0.4450`), the overnight worst is `1.1470` C
+  (was `1.0564`), and the overnight mean is `0.4600` C (was `0.4232`); the
+  window-solar records are unchanged. The Rust parity references were
+  regenerated with OCHRE HVAC on its ideal load-to-setpoint path (water
+  heaters stay on OCHRE's default path), so the comparator runs the same
+  control law on both sides: the conditioned-zone mean absolute error measures
+  `0.065004` C on `cz2a_pv_ev` (was `1.053321`), `0.065011` C on
+  `cz4a_ashp_hpwh` (was `1.053108`), and `0.081125` C on
+  `cz4a_ashp_hpwh_active` (was `1.044741`), whose pre-existing attic lock
+  re-anchors to the measured `1.619794` C (was `1.541979`), and the
+  `resstock_bldg0112631_24h` reference anchors re-anchor to the measured
+  `49.49825969060923` kWh HVAC energy and `0.18251371215560605` kW peak. The
+  `resstock_2025_fleet` golden manifest recaptures for the intended 60 s
+  control-law change (8 aggregate product digests move, metrics stay empty);
+  the other eleven manifests compare 0-ULP identical under default and
+  `-F dst`. Public control variants, `CHECKPOINT_VERSION` (`40`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`9`), the per-equipment checkpoint
+  versions, and `HARESFS\0 ENVELOPE_VERSION` (`3`) are unchanged. The existing
+  Python control-signal API is unchanged: `Signal.NonHvacZoneInput` remains
+  accepted as a documented no-op for built-in HVAC and stays usable by custom
+  equipment. The separate Kiva `initialize_from_weather_history` spring and
+  summer start defect stays in #291 PR 3 scope and none of the numbers here
+  measure it.
 - 2026-12-23: Dynamic-ducted cooling now holds off only when sensible or net
   total enthalpy delivery is non-cooling, rather than whenever humid duct
   leakage adds positive latent heat. Ideal reachability searches lower

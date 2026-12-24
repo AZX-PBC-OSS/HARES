@@ -1124,6 +1124,19 @@ impl Equipment for IdealHvac {
         let heating_source = build_setpoint_source(config, "heating")?;
         let cooling_source = build_setpoint_source(config, "cooling")?;
         let typed = config.require_typed::<IdealHvacConfig>("Ideal HVAC")?;
+        for (field, value) in [
+            ("min_cycle_time_s", typed.setpoint.min_cycle_time_s),
+            ("min_on_time_s", typed.setpoint.min_on_time_s),
+            ("min_off_time_s", typed.setpoint.min_off_time_s),
+        ] {
+            if let Some(value) = value {
+                return Err(HaresError::Equipment(format!(
+                    "{}: Ideal HVAC does not support thermostat lockout field '{field}' ({value}); \
+                     remove it from the setpoint block",
+                    config.name
+                )));
+            }
+        }
         if let Some(v) = typed.heating_capacity_w {
             self.rated_capacity_w = v.max(0.0);
         }
@@ -3237,6 +3250,45 @@ mod tests {
         );
     }
 
+    /// The shared setpoint schema carries the thermostat lockout holds for
+    /// the unified cycling classes, but Ideal HVAC leaves its thermostat
+    /// untouched and has no reader for them. A non-`None` hold would be
+    /// silently inert, so init rejects it by name instead of accepting a
+    /// configuration that does nothing.
+    #[test]
+    fn init_rejects_thermostat_lockout_holds() {
+        for field in ["min_cycle_time_s", "min_on_time_s", "min_off_time_s"] {
+            let mut setpoint = crate::HvacSetpointConfig {
+                heating_setpoint_c: Some(20.0),
+                ..Default::default()
+            };
+            match field {
+                "min_cycle_time_s" => setpoint.min_cycle_time_s = Some(120.0),
+                "min_on_time_s" => setpoint.min_on_time_s = Some(180.0),
+                "min_off_time_s" => setpoint.min_off_time_s = Some(240.0),
+                other => unreachable!("unexpected lockout field {other}"),
+            }
+            let cfg = typed_config(crate::IdealHvacConfig {
+                zone_id: Some(1),
+                setpoint,
+                ..crate::IdealHvacConfig::default()
+            });
+            let mut eq = IdealHvac::new(cfg.clone());
+            let err = eq
+                .init(&cfg, &env(18.0, 300, 0))
+                .expect_err("Ideal HVAC must reject a lockout field it cannot honor");
+            assert!(
+                matches!(err, HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            let message = err.to_string();
+            assert!(
+                message.contains(field) && message.contains("Ideal HVAC"),
+                "error must name the field and the equipment type, got: {message}"
+            );
+        }
+    }
+
     /// The static declared load fraction the init reads from the config's two
     /// fraction channels, observed through [`Equipment::hvac_load_fraction`].
     /// The fraction gates the sequential allocator and the zero-fraction
@@ -3725,6 +3777,7 @@ mod tests {
                     month_multipliers: [1.0; 12],
                     max_value: 1.0,
                 }),
+                ..crate::hvac::heating_config::HvacSetpointConfig::default()
             },
             ..Default::default()
         };

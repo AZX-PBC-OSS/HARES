@@ -1120,6 +1120,95 @@ fn simple_heaters_ideal_capacity_scales_output() {
     );
 }
 
+/// Simple heating standalone calls run full duty when heating, clear stale
+/// duty on non-heating steps, and preserve an arrived solver duty through a
+/// deadband step; every class obeys the same contract at 60 s.
+#[test]
+fn simple_heating_standalone_full_duty_and_arrived_duty_across_steps() {
+    let registry = EquipmentRegistry::new();
+    let cold = env_with_timestep(18.0, 60);
+    let mut warm = env_with_timestep(25.0, 60);
+    warm.current_time += ChronoDuration::hours(1);
+    let cases = [
+        (
+            "Electric Furnace",
+            electric_furnace_config("ef_standalone"),
+            10_000.0,
+        ),
+        ("Gas Furnace", gas_furnace_config("gf_standalone"), 10_000.0),
+        (
+            "Electric Baseboard",
+            electric_baseboard_config("bb_standalone"),
+            3_000.0,
+        ),
+        (
+            "Electric Boiler",
+            electric_boiler_config("eb_standalone"),
+            10_000.0,
+        ),
+        ("Gas Boiler", gas_boiler_config("gb_standalone"), 10_000.0),
+    ];
+
+    for (class, cfg, rated_w) in cases {
+        let mut eq = registry.create(class, cfg.clone()).unwrap();
+        eq.init(&cfg, &cold).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.25 * rated_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&cold), OperatingMode::Heating, "{class}");
+        eq.step(&cold, Duration::from_secs(60), &mut ports).unwrap();
+        let partial = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (partial - 0.25 * rated_w).abs() < 1e-6,
+            "{class}: explicit solver request must deliver a quarter duty, got {partial} W"
+        );
+
+        ports.zero();
+        assert_eq!(eq.update_control(&cold), OperatingMode::Heating, "{class}");
+        eq.step(&cold, Duration::from_secs(60), &mut ports).unwrap();
+        let full = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (full - rated_w).abs() < 1e-6,
+            "{class}: standalone heating call must deliver full duty, got {full} W"
+        );
+
+        ports.zero();
+        assert_eq!(eq.update_control(&warm), OperatingMode::Off, "{class}");
+        eq.step(&warm, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(
+            eq.telemetry().get(tk::THERMAL_OUTPUT_W),
+            Some(0.0),
+            "{class}: standalone non-heating call must clear stale duty"
+        );
+
+        let mut deadband = registry.create(class, cfg.clone()).unwrap();
+        deadband.init(&cfg, &warm).unwrap();
+        let mut deadband_ports = PortSlots::from_declarations(deadband.ports());
+        deadband
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 0.25 * rated_w,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(
+            deadband.update_control(&warm),
+            OperatingMode::Off,
+            "{class}"
+        );
+        deadband
+            .step(&warm, Duration::from_secs(60), &mut deadband_ports)
+            .unwrap();
+        let deadband_w = deadband.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (deadband_w - 0.25 * rated_w).abs() < 1e-6,
+            "{class}: arrived deadband solver duty must be preserved, got {deadband_w} W"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ashp_sub_consumption_telemetry
 //    ASHP step with fan power enabled: sub-consumption fields are present,
@@ -1321,6 +1410,7 @@ fn ashp_defaults_match_reference() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 duct: DuctConfig::default(),
@@ -1434,6 +1524,7 @@ fn ashp_defaults_match_reference() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 duct: DuctConfig::default(),
@@ -1544,6 +1635,7 @@ fn mshp_defaults_match_reference() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 duct: DuctConfig::default(),
@@ -3492,6 +3584,7 @@ fn mshp_load_above_stage1_runs_continuously() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(hares_types::MIN_THERMOSTAT_BAND_C),
                 duct: DuctConfig::default(),
@@ -4404,6 +4497,7 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
                 heating_setpoint_c: Some(21.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: None,
             airflow_m3_s_per_w: None,
@@ -4995,6 +5089,7 @@ fn mshp_binary_er_low_load_overshoot_stays_within_hysteresis() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(HYSTERESIS_C),
                 duct: DuctConfig::default(),
@@ -6154,8 +6249,8 @@ fn secondary_pf_room_ac_fan_override_alters_reactive_power_only() {
 
 /// Every DX cooling class closes unsaturated post-DSE served-zone net sensible
 /// delivery on the signed `IdealCapacity` request, caps a saturated request
-/// without oscillation, and keeps its non-ideal fine-step cycling path
-/// independent of the ideal signal.
+/// without oscillation, and applies the same solver-driven contract at fine
+/// timesteps.
 #[test]
 fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
     use hares_equipment::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
@@ -6166,6 +6261,7 @@ fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
             cooling_setpoint_c: Some(24.0),
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            ..HvacSetpointConfig::default()
         };
         match class {
             "Air Conditioner" => {
@@ -6275,33 +6371,86 @@ fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
             "{class}: saturated delivery must hold one plateau without oscillation: {first_w} vs {second_w}"
         );
 
-        // Non-ideal fine-step cycling is unchanged by an IdealCapacity signal.
+        // Fine-step cycling follows the same solver-driven contract: a fresh
+        // 60 s unit with no request runs full-duty starvation, while an
+        // explicit IdealCapacity request closes on the request with the
+        // same PLR/PLF/RTF and metering relations as the coarse step.
         let mut fine_env = env.clone();
         fine_env.time_res = ChronoDuration::seconds(60);
-        let run_fine = |with_signal: bool| {
+        let run_fine = |request_w: Option<f64>| {
             let mut fine = registry.create(class, cfg.clone()).unwrap();
             fine.init(&cfg, &fine_env).unwrap();
-            if with_signal {
+            if let Some(capacity_w) = request_w {
                 fine.apply_control(&ControlSignal::IdealCapacity {
-                    capacity_w: -2_500.0,
+                    capacity_w,
                     degraded: false,
                 })
                 .unwrap();
             }
-            fine.update_control(&fine_env);
+            assert_eq!(
+                fine.update_control(&fine_env),
+                OperatingMode::Cooling,
+                "{class}: fine-step cooling call"
+            );
             let mut ports = ports_for_zone1();
             fine.step(&fine_env, Duration::from_secs(60), &mut ports)
                 .unwrap();
+            let plr = fine
+                .telemetry()
+                .get(tk::PART_LOAD_RATIO)
+                .unwrap_or(f64::NAN);
+            let plf = fine
+                .telemetry()
+                .get(tk::PART_LOAD_FACTOR)
+                .unwrap_or(f64::NAN);
+            let rtf = fine
+                .telemetry()
+                .get(tk::RUNTIME_FRACTION)
+                .unwrap_or(f64::NAN);
+            let electric_kw = fine.telemetry().get(tk::ELECTRIC_KW).unwrap_or(f64::NAN);
+            let unsolved = fine.take_health_counts().ideal_capacity_unsolved_steps;
             (
                 ports.thermal[0].sensible_gain_w,
                 ports.electrical.net_active_w(),
+                plr,
+                plf,
+                rtf,
+                electric_kw,
+                unsolved,
             )
         };
-        let baseline = run_fine(false);
-        let signalled = run_fine(true);
+        let starved = run_fine(None);
+        assert_eq!(starved.6, 1, "{class}: a starved fine step is counted");
         assert!(
-            (baseline.0 - signalled.0).abs() < 1e-9 && (baseline.1 - signalled.1).abs() < 1e-9,
-            "{class}: fine-step non-ideal cycling must ignore IdealCapacity: {baseline:?} vs {signalled:?}"
+            (starved.4 - 1.0).abs() < 1e-9,
+            "{class}: a starved fine step runs full duty, got RTF {}",
+            starved.4
+        );
+        let solved = run_fine(Some(-2_500.0));
+        assert!(
+            (solved.0 - (-2_500.0)).abs() < 1e-6 * 2_500.0,
+            "{class}: fine-step delivery must close on -2500 W, got {} W",
+            solved.0
+        );
+        assert!(
+            solved.2 > 0.0 && solved.2 < 1.0,
+            "{class}: fine-step PLR must be fractional, got {}",
+            solved.2
+        );
+        assert!(
+            (solved.4 - (solved.2 / solved.3).clamp(0.0, 1.0)).abs() < 1e-9,
+            "{class}: fine-step RTF must be PLR/PLF, got rtf={} plr={} plf={}",
+            solved.4,
+            solved.2,
+            solved.3
+        );
+        assert!(
+            (solved.5 - solved.1).abs() < 1e-9,
+            "{class}: fine-step electric telemetry must match the electrical port"
+        );
+        assert_eq!(
+            solved.6, 0,
+            "{class}: a solved fine step is not a starvation"
         );
     }
 }

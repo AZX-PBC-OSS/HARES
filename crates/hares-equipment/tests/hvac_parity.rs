@@ -800,7 +800,7 @@ fn air_conditioner_setpoint_override() {
 }
 
 #[test]
-fn ashp_cooler_two_speed_runtime_is_partial_near_setpoint() {
+fn ashp_cooler_two_speed_runtime_is_partial_under_solver_request() {
     let cfg = hp_cooler_cfg(
         "ashp-cooler",
         2,
@@ -812,7 +812,12 @@ fn ashp_cooler_two_speed_runtime_is_partial_near_setpoint() {
     let mut eq = registry.create("ASHP Cooler", cfg.clone()).unwrap();
     let env = make_env(24.1, 35.0, 18.0);
     eq.init(&cfg, &env).unwrap();
-    eq.update_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: -1_200.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
 
     let mut ports = make_ports();
     eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
@@ -822,10 +827,15 @@ fn ashp_cooler_two_speed_runtime_is_partial_near_setpoint() {
         .get("runtime_fraction")
         .expect("runtime_fraction must exist");
     let electric_w = eq.telemetry().get("electric_kw").expect("electric_w");
+    let sensible_w = ports.thermal[0].sensible_gain_w;
 
     assert!(
         rtf > 0.0 && rtf < 0.8,
-        "two-speed ASHP cooler near setpoint must run at partial runtime, got rtf={rtf:.3}"
+        "two-speed ASHP cooler under a partial solver request must run at partial runtime, got rtf={rtf:.3}"
+    );
+    assert!(
+        (sensible_w + 1_200.0).abs() < 1e-6,
+        "two-speed ASHP cooler must deliver the -1200 W request, got sensible_w={sensible_w:.3} W"
     );
     assert!(
         electric_w > 0.0,
@@ -1114,6 +1124,17 @@ fn hvac_step_snapshot(
     eq: &mut dyn hares_equipment::Equipment,
     env: &EnvironmentState,
 ) -> HvacStepSnapshot {
+    hvac_step_snapshot_with_signal(eq, env, None)
+}
+
+fn hvac_step_snapshot_with_signal(
+    eq: &mut dyn hares_equipment::Equipment,
+    env: &EnvironmentState,
+    signal: Option<ControlSignal>,
+) -> HvacStepSnapshot {
+    if let Some(signal) = signal {
+        eq.apply_control(&signal).unwrap();
+    }
     let mode = eq.update_control(env);
     let mut ports = make_ports();
     eq.step(env, Duration::from_secs(60), &mut ports).unwrap();
@@ -1205,6 +1226,11 @@ fn ashp_heating_at_extreme_cold() {
     let mut eq = registry.create("ASHP Heater", c.clone()).unwrap();
     let env = make_env(15.0, -20.0, 9.0);
     eq.init(&c, &env).unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
     eq.update_control(&env);
 
     let mut ports = make_ports();
@@ -1888,10 +1914,9 @@ fn hvac_default_deadband_matrix_matches_ochre_thresholds() {
 // ---------------------------------------------------------------------------
 // 17. Two-speed setpoint control drops from high stage to low-stage cycling
 //
-// Staging rule: when the thermostat is already calling, load_fraction below the
-// low-speed capacity fraction should fall back to stage 0 and cycle there.
-// With the default low_speed_capacity_fraction = 0.72 and load_fraction = 0.4,
-// the expected low-stage PLR is 0.4 / 0.72 ≈ 0.5556.
+// After sustained high-load operation selects the high stage, a partial solver
+// request must reselect the low-stage cycling point. The metered runtime is
+// that request's PLR divided by the low stage's PLF, not a thermostat-band duty.
 // ---------------------------------------------------------------------------
 #[test]
 fn two_speed_ac_setpoint_matrix_transitions_from_high_to_low_stage() {
@@ -1912,12 +1937,17 @@ fn two_speed_ac_setpoint_matrix_transitions_from_high_to_low_stage() {
 
     let mut low = None;
     for minute in 6..=11 {
-        low = Some(hvac_step_snapshot(
+        // The solver's partial request drives the stage-0 cycling point.
+        low = Some(hvac_step_snapshot_with_signal(
             eq.as_mut(),
             &make_env_at_minute(24.4, 35.0, 18.0, minute),
+            Some(ControlSignal::IdealCapacity {
+                capacity_w: -1_500.0,
+                degraded: false,
+            }),
         ));
     }
-    let low = low.expect("low-stage snapshot after stage-down dwell");
+    let low = low.expect("low-stage snapshot under partial solver requests");
 
     assert_eq!(high.mode, OperatingMode::Cooling);
     assert_eq!(
@@ -1930,18 +1960,29 @@ fn two_speed_ac_setpoint_matrix_transitions_from_high_to_low_stage() {
         "high-load two-speed call should run full runtime fraction; got {}",
         high.runtime_fraction
     );
-    // The band-relative load fraction: the zero edge is the setpoint 24.0
-    // and the turn-on 24.8, so the zone 24.4 sits at (24.4-24.0)/0.8 = 0.5
-    // of the band.
-    let expected_low_plr = 0.5_f64 / 0.72_f64;
-    // Two-speed PLF Cd = 0.11; RTF = PLR / PLF where PLF = 1 - Cd * (1 - PLR).
-    let cd = 0.11;
-    let expected_rtf = expected_low_plr / (1.0 - cd * (1.0 - expected_low_plr));
+    // The -1500 W partial request cycles Stage 0 below its reachable
+    // delivery; the step's RTF is its metered PLR divided by the PLF curve.
+    let plr = eq
+        .telemetry()
+        .get("part_load_ratio")
+        .expect("part_load_ratio must exist");
+    let plf = eq
+        .telemetry()
+        .get("part_load_factor")
+        .expect("part_load_factor must exist");
     assert!(
-        (low.runtime_fraction - expected_rtf).abs() < 1e-9,
-        "load_fraction 0.6 with default low stage fraction 0.72 should cycle stage 0 at \
-         RTF=PLR/PLF≈{expected_rtf:.4}; got {}",
+        plr > 0.0 && plr < 1.0,
+        "the partial request should give Stage 0 a fractional PLR, got {plr}"
+    );
+    assert!(
+        (low.runtime_fraction - (plr / plf).clamp(0.0, 1.0)).abs() < 1e-9,
+        "cycling RTF must equal PLR / PLF: rtf={} plr={plr} plf={plf}",
         low.runtime_fraction
+    );
+    assert!(
+        (low.sensible_w + 1_500.0).abs() < 1e-6,
+        "the low-stage step must close on the -1500 W solver request, got {} W",
+        low.sensible_w
     );
     assert!(
         low.electric_w < high.electric_w,
@@ -2009,6 +2050,85 @@ fn two_speed_ac_stage_lockout_holds_low_speed_until_dwell_elapses() {
     assert!(
         snapshots[5].sensible_w.abs() > snapshots[0].sensible_w.abs() * 1.5,
         "high stage after dwell expiry must remove materially more heat"
+    );
+}
+
+#[test]
+fn two_speed_ac_solved_low_stage_dwell_permits_later_escalation() {
+    let registry = EquipmentRegistry::new();
+    let cfg = two_speed_ac_config();
+    let mut eq = registry.create("Air Conditioner", cfg.clone()).unwrap();
+    eq.init(&cfg, &make_env_at_minute(27.0, 35.0, 20.0, 0))
+        .unwrap();
+
+    for minute in 0..=5 {
+        hvac_step_snapshot_with_signal(
+            eq.as_mut(),
+            &make_env_at_minute(27.0, 35.0, 20.0, minute),
+            Some(ControlSignal::IdealCapacity {
+                capacity_w: -1_500.0,
+                degraded: false,
+            }),
+        );
+        assert_eq!(
+            eq.telemetry().get("speed_index"),
+            Some(0.0),
+            "the partial request must keep stage 0 selected at minute {minute}"
+        );
+    }
+
+    hvac_step_snapshot(eq.as_mut(), &make_env_at_minute(27.0, 35.0, 20.0, 6));
+    assert_eq!(
+        eq.telemetry().get("speed_index"),
+        Some(1.0),
+        "six continuous minutes on stage 0 satisfy the 300 s dwell, so a starved full-duty call must escalate"
+    );
+}
+
+#[test]
+fn two_speed_ac_solver_stage_change_resets_dwell_for_starved_fallback() {
+    let registry = EquipmentRegistry::new();
+    let cfg = two_speed_ac_config();
+    let mut eq = registry.create("Air Conditioner", cfg.clone()).unwrap();
+    eq.init(&cfg, &make_env_at_minute(27.0, 35.0, 20.0, 0))
+        .unwrap();
+
+    for minute in 0..=5 {
+        hvac_step_snapshot_with_signal(
+            eq.as_mut(),
+            &make_env_at_minute(27.0, 35.0, 20.0, minute),
+            Some(ControlSignal::IdealCapacity {
+                capacity_w: -50_000.0,
+                degraded: false,
+            }),
+        );
+        assert_eq!(
+            eq.telemetry().get("speed_index"),
+            Some(1.0),
+            "the solver's saturated request must select stage 1 at minute {minute}"
+        );
+    }
+
+    hvac_step_snapshot_with_signal(
+        eq.as_mut(),
+        &make_env_at_minute(27.0, 35.0, 20.0, 6),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: -1_500.0,
+            degraded: false,
+        }),
+    );
+    assert_eq!(eq.telemetry().get("speed_index"), Some(0.0));
+    assert_eq!(
+        eq.telemetry().get("time_at_current_speed_s"),
+        Some(60.0),
+        "the solver-driven move to stage 0 must restart its dwell"
+    );
+
+    hvac_step_snapshot(eq.as_mut(), &make_env_at_minute(27.0, 35.0, 20.0, 7));
+    assert_eq!(
+        eq.telemetry().get("speed_index"),
+        Some(0.0),
+        "a starved full-duty call must not inherit the previous stage's completed dwell"
     );
 }
 
@@ -2095,7 +2215,14 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
     let mut mild = registry.create("ASHP Heater", cfg.clone()).unwrap();
     mild.init(&cfg, &make_env_at_minute(17.0, 12.0, 11.0, 0))
         .unwrap();
-    let mild_step = hvac_step_snapshot(mild.as_mut(), &make_env_at_minute(17.0, 12.0, 11.0, 0));
+    let mild_step = hvac_step_snapshot_with_signal(
+        mild.as_mut(),
+        &make_env_at_minute(17.0, 12.0, 11.0, 0),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        }),
+    );
     assert_eq!(
         mild_step.mode,
         OperatingMode::HeatingHP,
@@ -2107,8 +2234,14 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
     shoulder
         .init(&cfg, &make_env_at_minute(17.0, 7.0, 11.0, 0))
         .unwrap();
-    let shoulder_step =
-        hvac_step_snapshot(shoulder.as_mut(), &make_env_at_minute(17.0, 7.0, 11.0, 0));
+    let shoulder_step = hvac_step_snapshot_with_signal(
+        shoulder.as_mut(),
+        &make_env_at_minute(17.0, 7.0, 11.0, 0),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        }),
+    );
     assert_eq!(
         shoulder_step.mode,
         OperatingMode::Off,
@@ -2124,7 +2257,14 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
     let mut cold = registry.create("ASHP Heater", cfg.clone()).unwrap();
     cold.init(&cfg, &make_env_at_minute(17.0, 0.0, 11.0, 0))
         .unwrap();
-    let cold_step = hvac_step_snapshot(cold.as_mut(), &make_env_at_minute(17.0, 0.0, 11.0, 0));
+    let cold_step = hvac_step_snapshot_with_signal(
+        cold.as_mut(),
+        &make_env_at_minute(17.0, 0.0, 11.0, 0),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        }),
+    );
     assert_eq!(
         cold_step.mode,
         OperatingMode::HeatingER,

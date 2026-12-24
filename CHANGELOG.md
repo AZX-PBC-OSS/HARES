@@ -66,6 +66,41 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   typed wrapper. Global checkpoint, thermal snapshot, and filesystem envelope
   versions are unchanged.
 
+- Fixed: the sub-300 s HVAC cycling controller, with every real HVAC class now
+  running the solver-driven load-to-setpoint path at every timestep. Air
+  conditioners, room ACs, air-source, mini-split, ground-source, and
+  water-source heat pumps (GSHP and WSHP heating and cooling previously fell
+  through timestep and speed-count routing heuristics), furnaces, boilers, and
+  baseboards invert the thermal solve's setpoint capacity into a part-load
+  ratio through their own staging rules at every resolution. The former
+  proportional-band runtime fraction and its sign-inverted netted
+  internal-gain correction, which produced permanent setpoint droop below
+  300 s and a discontinuous jump at 300 s, are retired. A latched call starved
+  of a solver request runs full duty through its staging rule in every speed
+  mode, and cooling counts `ideal_capacity_unsolved_steps` instead of failing
+  silently. An arrived zero or wrong-sign request is an authoritative off
+  step, and heating engages from the thermostat deadband when an arrived
+  request needs it. The boiler circulation pump scales with the step's duty
+  cycle at every resolution instead of the former contactor-style full draw
+  while firing below 300 s, and the solver feedback actor stops emitting dead
+  `NonHvacZoneInput` signals to every cycling unit on every step (the 900 s
+  dispatch capture drops from 7 to 3 signals; the signal stays available to
+  custom equipment and remains a documented no-op for built-in HVAC).
+  `ControlSignal`, capability bits and validation, the checkpoint version
+  (`40`), the thermal snapshot schema (`9`), the per-equipment checkpoint
+  versions, and the fleet envelope version (`3`) are unchanged. Measured on
+  this branch, default path: the 60 s delivered energy sits within 1 percent
+  of the 900 s energy on the six-hour heating and cooling resolution sweeps
+  with no 240-to-300 s cliff (0.075 and 0.038 percent), the 60 s OCHRE parity
+  conditioned-zone mean absolute error measures between 0.065 and 0.081 C on
+  the affected fixtures with references regenerated on OCHRE's ideal
+  load-to-setpoint path (about 1.05 C against the old bang-bang references),
+  eleven of the twelve golden manifests are 0-ULP unchanged, and the paired
+  benchmark gate pairs all 131 benchmarks with no confirmed regression. The Kiva
+  `initialize_from_weather_history` spring and summer start defect stays in
+  #291 PR 3 scope and is not part of this fix. The numeric log is in
+  [docs/python.md](docs/python.md) under "Numeric changes".
+
 - Added: unified typed equipment lowering and transactional live roster
   mutation. `BlueprintEquipmentInput` and `EquipmentInput` accept every typed
   HVAC, water-heater, and appliance config wrapper, and

@@ -1,8 +1,9 @@
 """Behavioral tests for the OCHRE parity reference generator.
 
-Covers both the cold-start tank temperature validator and the
-`_run_ochre_for_fixture` / `_ensure_ochre_importable` boundaries by doubling
-only the external OCHRE and pandas imports.
+Covers the cold-start tank temperature validator, the HVAC ideal-capacity
+control-law override, and the `_run_ochre_for_fixture` /
+`_ensure_ochre_importable` boundaries by doubling only the external OCHRE
+and pandas imports.
 """
 
 from __future__ import annotations
@@ -121,6 +122,28 @@ def test_run_ochre_for_fixture_passes_water_tank_kwarg_when_configured(
     assert len(captured_calls) == 1
     assert captured_calls[0]["Water Tank"] == {"Initial Temperature (C)": 40.0}
     assert captured_calls[0]["verbosity"] == 7
+
+
+def test_run_ochre_for_fixture_runs_hvac_on_the_ideal_capacity_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured_calls, expected_df = _install_ochre_boundary_double(monkeypatch)
+    fixture_dir = _write_minimal_fixture(tmp_path / "cz4a_ashp_hpwh")
+
+    result = _run_ochre_for_fixture(fixture_dir)
+
+    assert result is expected_df
+    assert len(captured_calls) == 1
+    equipment = captured_calls[0]["Equipment"]
+    assert isinstance(equipment, dict)
+    assert equipment == {
+        "HVAC Heating": {"use_ideal_capacity": True},
+        "HVAC Cooling": {"use_ideal_capacity": True},
+    }
+    # Water heaters keep OCHRE's default non-ideal path; only HVAC changes.
+    assert "Water Heating" not in equipment
+    assert "Heat Pump Water Heater" not in equipment
 
 
 def test_run_ochre_for_fixture_omits_water_tank_kwarg_when_absent(

@@ -797,12 +797,13 @@ pub struct ThermalSolver {
     /// Per-zone non-HVAC convective share of the zone sensible input column
     /// [W], read from the most recent full-step port accumulation (the
     /// integrate phase): the convective total minus its HVAC heating,
-    /// cooling, dehumidification, and residual-ideal categories. Cycling
-    /// equipment nets this share out of its band-position duty (see
-    /// `netted_cycling_duty`); the ideal-capacity solve reads the current
-    /// build's `non_hvac_port_input_w` and `late_non_hvac_port_input_delta`
-    /// instead. The prepare phase's partial accumulation (occupancy gains
-    /// only, before the equipment steps) must not clobber this estimate.
+    /// cooling, dehumidification, and residual-ideal categories. Retained
+    /// for legacy `ThermalSnapshot` schema compatibility and round-tripped
+    /// through checkpoints; built-in HVAC no longer consumes it. The
+    /// ideal-capacity solve reads the current build's `non_hvac_port_input_w`
+    /// and `late_non_hvac_port_input_delta` instead. The prepare phase's
+    /// partial accumulation (occupancy gains only, before the equipment
+    /// steps) must not clobber this estimate.
     non_hvac_zone_input_w: HashMap<ZoneId, f64>,
     /// Per-zone non-port environmental injection onto the zone sensible input
     /// column [W] (window solar, exterior longwave skins, interior ScriptF
@@ -1515,11 +1516,11 @@ impl ThermalSolver {
 
     /// The most recent committed non-HVAC convective share of the sensible
     /// input column (W) per zone: the port accumulation's total less the HVAC
-    /// categories. Cycling equipment nets this share out of its band-position
-    /// duty (see `netted_cycling_duty`). The ideal-capacity solve uses the
-    /// prepare build's non-HVAC port input vector plus the previous
-    /// integrate's full-column late-arrival delta, before handing the HVAC
-    /// share to the dispatcher.
+    /// categories. Retained for legacy `ThermalSnapshot` schema compatibility
+    /// and round-tripped through snapshots; built-in HVAC no longer consumes
+    /// it. The ideal-capacity solve uses the prepare build's non-HVAC port
+    /// input vector plus the previous integrate's full-column late-arrival
+    /// delta, before handing the HVAC share to the dispatcher.
     #[must_use]
     pub fn non_hvac_zone_inputs(&self) -> &HashMap<ZoneId, f64> {
         &self.non_hvac_zone_input_w

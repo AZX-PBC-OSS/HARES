@@ -1494,6 +1494,109 @@ fn rejected_checkpoint_restore_preserves_sequential_mode() {
     );
 }
 
+/// A partial-fraction `IdealHvac` in `Auto` mode at 60 s is load-bearing for
+/// sequential restoration: Auto alone would be non-ideal below the 300 s
+/// threshold, but the roster-frozen sequential mode forces ideal capacity
+/// control, and a checkpoint restore must re-apply it.
+#[test]
+fn auto_ideal_hvac_sequential_mode_restores_bitwise_at_60s() {
+    use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
+
+    fn build(mode: IdealCapacityModeConfig) -> Dwelling {
+        let (_dir, path) = home_with_both_fractions("0.0");
+        let mut dwelling = Dwelling::from_config(config_at_res(&path, 1, 15, 10, 2, None, 60))
+            .expect("the host dwelling builds");
+        let config = EquipmentConfig::from_typed(
+            "Ideal Heater".to_string(),
+            "Ideal HVAC".to_string(),
+            IdealHvacConfig {
+                zone_id: Some(1),
+                heating_capacity_w: Some(50_000.0),
+                cooling_capacity_w: Some(50_000.0),
+                fraction_heating_load_served: Some(0.4),
+                fraction_cooling_load_served: Some(0.4),
+                ideal_capacity_mode: Some(mode),
+                setpoint: HvacSetpointConfig {
+                    heating_setpoint_c: Some(30.0),
+                    cooling_setpoint_c: Some(35.0),
+                    ..HvacSetpointConfig::default()
+                },
+                ..Default::default()
+            },
+        )
+        .expect("the ideal config builds");
+        let mut equipment = EquipmentRegistry::new()
+            .create("Ideal HVAC", config.clone())
+            .expect("the ideal unit creates");
+        equipment
+            .init(&config, dwelling.latest_env())
+            .expect("the ideal unit initializes");
+        dwelling
+            .add_equipment(equipment)
+            .expect("the ideal unit joins the roster");
+        dwelling
+    }
+
+    let mut continuous = build(IdealCapacityModeConfig::Auto);
+    let mut explicit_on = build(IdealCapacityModeConfig::On);
+    continuous.step().expect("the Auto dwelling steps");
+    explicit_on.step().expect("the On dwelling steps");
+    let auto_heat = thermal_output_w(&continuous, "Ideal Heater");
+    assert!(auto_heat > 0.0, "the ideal unit must call for heat");
+    assert_eq!(
+        auto_heat.to_bits(),
+        thermal_output_w(&explicit_on, "Ideal Heater").to_bits(),
+        "Auto at 60 s must run ideal capacity through the sequential mode, matching On"
+    );
+
+    let checkpoint = continuous.save_checkpoint().expect("the checkpoint saves");
+    let mut resumed = build(IdealCapacityModeConfig::Auto);
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores into a fresh Auto dwelling");
+    for _ in 0..2 {
+        continuous.step().expect("the continuous step");
+        resumed.step().expect("the resumed step");
+        assert_eq!(
+            thermal_output_w(&continuous, "Ideal Heater").to_bits(),
+            thermal_output_w(&resumed, "Ideal Heater").to_bits(),
+            "the restored Auto sequential unit must match the continuous thermal output"
+        );
+        assert_eq!(
+            electric_w(&continuous, "Ideal Heater").to_bits(),
+            electric_w(&resumed, "Ideal Heater").to_bits(),
+            "the restored Auto sequential unit must match the continuous metering"
+        );
+    }
+
+    let mut offered = build(IdealCapacityModeConfig::Auto);
+    let mut untouched = build(IdealCapacityModeConfig::Auto);
+    offered.step().expect("the offered dwelling steps");
+    untouched.step().expect("the untouched dwelling steps");
+    let mut rejected = offered.save_checkpoint().expect("the checkpoint saves");
+    let state = rejected
+        .equipment_states
+        .iter_mut()
+        .find(|state| state.name == "Ideal Heater")
+        .expect("the checkpoint carries the ideal unit");
+    state.blob[..4].copy_from_slice(&0u32.to_le_bytes());
+    offered
+        .load_checkpoint(rejected)
+        .expect_err("the corrupt ideal equipment version must be rejected");
+    offered.step().expect("the offered dwelling steps on");
+    untouched.step().expect("the untouched dwelling steps on");
+    assert_eq!(
+        thermal_output_w(&offered, "Ideal Heater").to_bits(),
+        thermal_output_w(&untouched, "Ideal Heater").to_bits(),
+        "a rejected restore must preserve the Auto sequential delivery contract"
+    );
+    assert_eq!(
+        electric_w(&offered, "Ideal Heater").to_bits(),
+        electric_w(&untouched, "Ideal Heater").to_bits(),
+        "a rejected restore must preserve the Auto sequential metering contract"
+    );
+}
+
 /// The coordinated site pipeline executes the same sequential cascade and
 /// residual injection as the legacy equipment pipeline.
 #[test]

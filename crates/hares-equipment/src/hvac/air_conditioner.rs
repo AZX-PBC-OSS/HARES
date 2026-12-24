@@ -91,10 +91,10 @@ use super::staging::{
 use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, SpeedControlMode, ThermostatMode,
     helpers::{
-        HvacHelperTelemetryCaches, cycling_load_fraction, lookup_zone, netted_cycling_duty,
-        outage_forces_off, publish_high_side_curve_clamp, register_ebm_telemetry_keys,
-        resolve_served_zone, resolve_setpoints_for_control_shortcut, served_zone_ports,
-        step_equivalent_battery, unavailable_period_forces_off, write_ebm_telemetry,
+        HvacHelperTelemetryCaches, lookup_zone, outage_forces_off, publish_high_side_curve_clamp,
+        register_ebm_telemetry_keys, resolve_served_zone, resolve_setpoints_for_control_shortcut,
+        served_zone_ports, step_equivalent_battery, unavailable_period_forces_off,
+        write_ebm_telemetry,
     },
     thermostat::DrSetpoint,
 };
@@ -181,7 +181,8 @@ pub(super) struct CoolingCore {
     /// cooling the damper delivered, credited against the DX stage load.
     economizer_free_cooling_w: f64,
     // --- Ideal capacity (solver-driven) ---
-    /// Cached from last update_control; true when timestep >= 5 min.
+    /// Cached from the last control pass; every real cooling equipment class
+    /// routes to ideal capacity at every timestep.
     use_ideal: bool,
     /// Solver-provided ideal capacity [W]; set via IdealCapacity signal.
     ideal_capacity_w: f64,
@@ -408,6 +409,10 @@ pub(super) struct ResolvedEconomizer {
 /// final airstream before the coupled duct forward model runs.
 #[derive(Clone, Copy, Debug)]
 enum DynamicCoolingCommit {
+    /// The ideal solve found no feasible net-cooling point; the step holds
+    /// the coil and fan off with the same off-step bookkeeping as a forward
+    /// duct hold-off.
+    HeldOff,
     Dynamic {
         /// Selected stage airflow [m^3/s].
         flow_m3_s: f64,
@@ -444,6 +449,10 @@ struct PerformanceResult {
     /// Dynamic-duct commit data; `None` on static, unity, Room AC, and
     /// ductless paths.
     dynamic_duct: Option<DynamicCoolingCommit>,
+    /// The arrived ideal request has no feasible net-cooling operating point,
+    /// so the service boundary must roll the attempted step back to off-step
+    /// bookkeeping on both static and dynamic duct paths.
+    held_off: bool,
 }
 
 /// The coil's resolved operating point at the current conditions: the
@@ -2214,36 +2223,21 @@ impl CoolingCore {
                 self.operating_mode = OperatingMode::Off;
                 self.hvac.update_prev_zone_temp(None);
             } else {
-                // One runtime-fraction path for every cycling unit: the
-                // single-speed unit delivers the fraction of capacity the
-                // zone needs, like the multi-speed arms below; its electric
-                // draw follows the runtime fraction with the part-load
-                // degradation (EnergyPlus DXCoils.cc:9859). The ideal arms
-                // keep the raw band estimate: their delivery is the solver's
-                // netted capacity, so the share must not be netted twice.
-                let ((_, _), (cool_on, cool_off)) = self.hvac.thermostat_fsm.band_edges();
-                let ideal_band_fraction = cycling_load_fraction(zone_temp, cool_off, cool_on);
+                // A latched cooling call commands full-load duty. The
+                // variable-speed mode selects its top stage; the other ideal
+                // modes leave an arrived request's bracket to the authoritative
+                // inversion below, while a starved call selects through its
+                // staging rule at full load (part-load ratio 1.0). This duty is
+                // the fail-visible starvation fallback and the step's fan and
+                // economizer share.
                 self.hvac.runtime.duty_cycle = match self.hvac.config.speed_control_mode {
                     SpeedControlMode::VariableSpeedIdeal => {
-                        self.select_variable_speed_cooling(ideal_band_fraction)
-                            .part_load_ratio
+                        self.select_variable_speed_cooling(1.0).part_load_ratio
                     }
-                    _ if self.use_ideal => 1.0,
+                    _ if self.use_ideal && self.ideal_capacity_signal_arrived => 1.0,
                     _ => {
-                        // The cycling arm nets the zone's non-HVAC share out
-                        // of its band estimate, the same netting the ideal
-                        // solve applies to its capacity, and anchors the
-                        // fraction's zero edge at the cooling setpoint.
-                        let ((_, _), (cool_zero, cool_full)) =
-                            self.hvac.thermostat_fsm.duty_bands();
-                        let band_fraction = cycling_load_fraction(zone_temp, cool_zero, cool_full);
-                        let netted_fraction = netted_cycling_duty(
-                            band_fraction,
-                            self.hvac.runtime.non_hvac_input_w,
-                            self.hvac.rated_capacity_w(ThermostatMode::Cooling),
-                        );
                         self.hvac
-                            .select_speed_with_zone_temp(netted_fraction, Some(zone_temp), false)
+                            .select_speed_with_zone_temp(1.0, Some(zone_temp), false)
                             .part_load_ratio
                     }
                 };
@@ -2252,11 +2246,9 @@ impl CoolingCore {
                 // step's zone temperature, not the one being committed now.
                 self.hvac.update_prev_zone_temp(Some(zone_temp));
                 // The thermostat's latch owns the mode, like the heating
-                // arms: a latched hold step whose netted band estimate is
-                // zero (the zone below the setpoint) delivers nothing but
-                // keeps the latch's mode until the FSM releases at its own
-                // edge. The step's zero duty zeroes the delivery and the
-                // mode resolves idle downstream.
+                // arms, until the FSM releases at its own edge. The ideal
+                // path's arrived request or its starvation fallback resolves
+                // the step's delivery downstream.
                 self.operating_mode = OperatingMode::Cooling;
             }
         } else {
@@ -2321,6 +2313,16 @@ impl CoolingCore {
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
+        // An arrived zero, wrong-sign, or zero-after-DSE request is an
+        // authoritative off step, even though the thermostat's latched call
+        // remains Cooling until the FSM releases it. Rest the staging before
+        // the off-step bookkeeping so a request that delivers no coil or fan
+        // work cannot accumulate compressor runtime, on-cycles, speed dwell,
+        // startup state, or an open economizer call.
+        if self.operating_mode == OperatingMode::Cooling && self.ideal_request_holds_off() {
+            self.rest_staging();
+            self.operating_mode = OperatingMode::Off;
+        }
         let ebm_window = step_equivalent_battery(&self.hvac, env)?;
         self.crankcase_heater_on = false;
         self.crankcase_heater_w = 0.0;
@@ -2371,6 +2373,7 @@ impl CoolingCore {
         let mut effective_load = 1.0;
         let mut thermal_ratio = 1.0;
         let mut cooling_duct_commit: Option<DynamicCoolingCommit> = None;
+        let mut cooling_held_off = false;
         let mut duct_runtime_fraction = 0.0;
 
         let dt_min = dt.as_secs_f64() / 60.0;
@@ -2380,13 +2383,13 @@ impl CoolingCore {
         let pre_cooling_plf = self.hvac.runtime.plf_state;
         if self.operating_mode == OperatingMode::Cooling {
             // The ideal path's starvation census: an ideal step with no
-            // capacity signal this step runs the raw thermostat duty (the
-            // PLR arms below fall through to the duty cycle: 1.0 on a
-            // single-speed ideal path, the band estimate on a variable-speed
-            // one), so the delivery is unmetered to the zone's need. Counted,
-            // never silent: the starvation's cause is a mode flip downstream
-            // of the solver-feedback phase, and a rising count is the trace a
-            // dispatch-order regression leaves.
+            // capacity signal runs the full-duty fallback (1.0 for every
+            // speed mode; variable speed selects the top stage, while discrete
+            // modes preserve staging lockouts), so the delivery is unmetered
+            // to the zone's need.
+            // Counted, never silent: the starvation's cause is a mode flip
+            // downstream of the solver-feedback phase, and a rising count is
+            // the trace a dispatch-order regression leaves.
             if self.use_ideal && !self.ideal_capacity_signal_arrived {
                 self.ideal_capacity_unsolved_steps += 1;
             }
@@ -2398,6 +2401,7 @@ impl CoolingCore {
             self.hvac.config.shr = perf.shr;
             self.hvac.config.supply_air_temp_c = perf.supply_temp_c;
             cooling_duct_commit = perf.dynamic_duct;
+            cooling_held_off = perf.held_off;
             duct_runtime_fraction = perf.duct_runtime_fraction;
 
             // The economizer's damper: the step's outdoor-air flow is the
@@ -2593,6 +2597,12 @@ impl CoolingCore {
             && let Some(commit) = cooling_duct_commit
         {
             match commit {
+                DynamicCoolingCommit::HeldOff => {
+                    dynamic_delivery = Some(DynamicDuctDelivery {
+                        held_off: true,
+                        ..DynamicDuctDelivery::default()
+                    });
+                }
                 DynamicCoolingCommit::StaticFallback {
                     served_fraction,
                     duct_loss_fraction,
@@ -2675,7 +2685,7 @@ impl CoolingCore {
                 }
             }
         }
-        if dynamic_delivery.is_some_and(|delivery| delivery.held_off) {
+        if cooling_held_off || dynamic_delivery.is_some_and(|delivery| delivery.held_off) {
             served_sensible_w = 0.0;
             served_latent_w = 0.0;
             served_econ_credit_w = 0.0;
@@ -2694,6 +2704,10 @@ impl CoolingCore {
             self.hvac
                 .apply_startup_capacity_degradation(0.0, dt_min, false);
             self.hvac.update_prev_zone_temp(None);
+            self.damper_position_fraction = self
+                .economizer
+                .as_ref()
+                .map_or(0.0, |econ| econ.minimum_position_fraction);
             self.economizer_oa_flow_m3_s = 0.0;
             // The planned compressor runtime suppressed the crankcase heater
             // before the duct forward pass. Now that the step is genuinely
@@ -3835,21 +3849,13 @@ impl CoolingCore {
                 )
             } else {
                 // A fine-step preview precedes the committing stage selection.
-                // Predict that selection from the same duty and zone trend rather
-                // than reading the previous step's bracket. Committed reads and
-                // direct performance calls keep the runtime's explicit bracket.
-                let ((_, _), (cool_zero, cool_full)) = self.hvac.thermostat_fsm.duty_bands();
-                let band_fraction = cycling_load_fraction(zone.temperature_c, cool_zero, cool_full);
-                let netted_fraction = netted_cycling_duty(
-                    band_fraction,
-                    self.hvac.runtime.non_hvac_input_w,
-                    self.hvac.rated_capacity_w(ThermostatMode::Cooling),
-                );
-                let selection = self.hvac.speed_selection_with_zone_temp(
-                    netted_fraction,
-                    Some(zone.temperature_c),
-                    false,
-                );
+                // Predict the full-duty fallback selection from the same zone
+                // trend rather than reading the previous step's bracket.
+                // Committed reads and direct performance calls keep the
+                // runtime's explicit bracket.
+                let selection =
+                    self.hvac
+                        .speed_selection_with_zone_temp(1.0, Some(zone.temperature_c), false);
                 (selection.speed_index, selection.speed_frac)
             };
         // The bracket's stage count is the cooling capacity ladder's length:
@@ -4045,9 +4051,9 @@ impl CoolingCore {
         let cap_ratio = cap_eval.flow_adjusted;
         let eir_ratio_base = eir_eval.flow_adjusted;
 
-        // Derive PLR: from the solver's ideal capacity (coarse timestep) or the
-        // thermostat duty cycle (fine timestep). The duty cycle the step reads
-        // back is returned so the caller applies the runtime write. A discrete
+        // Derive PLR: from the solver's ideal capacity or the thermostat duty
+        // fallback. The duty cycle the step reads back is returned so the
+        // caller applies the runtime write. A discrete
         // multi-stage ideal bracket blends the adjacent stages' corrected
         // capacities extensively, and its full-on brackets carry the
         // capacity-weighted EIR and blended stage fan power.
@@ -4244,8 +4250,11 @@ impl CoolingCore {
         // reselected bracket (when an ideal multi-stage path chose one) and
         // the duty cycle the step's fan and economizer read.
         if let Some((speed_index, speed_frac)) = point.reselected_speed {
-            self.hvac.runtime.last_speed_index = speed_index;
-            self.hvac.runtime.last_speed_frac = speed_frac;
+            self.hvac.commit_speed_selection(SpeedSelection {
+                speed_index,
+                speed_frac,
+                part_load_ratio: point.plr,
+            });
         }
         self.hvac.runtime.duty_cycle = point.duty_cycle;
         publish_high_side_curve_clamp(
@@ -4455,8 +4464,17 @@ impl CoolingCore {
             Some(blend) => blend.fan_power_w,
             None => full_on_blower_fan_w * plr,
         };
+        let ideal_request_has_no_solution = self.use_ideal
+            && self.ideal_capacity_w < -f64::EPSILON
+            && self.hvac.pre_dse_capacity_w(self.ideal_capacity_w) < -f64::EPSILON
+            && plr <= 0.0;
         let dynamic_duct = if self.hvac.dynamic_ducts_active() {
-            if let Some(fallback) = point.ideal_duct_fallback {
+            if ideal_request_has_no_solution {
+                // The hold-off applies before selecting live or static-fallback
+                // duct delivery: both resolutions must take the same off-step
+                // bookkeeping when the inverse found no cooling work to do.
+                Some(DynamicCoolingCommit::HeldOff)
+            } else if let Some(fallback) = point.ideal_duct_fallback {
                 Some(DynamicCoolingCommit::StaticFallback {
                     served_fraction: fallback.served_fraction,
                     duct_loss_fraction: fallback.duct_loss_fraction,
@@ -4517,6 +4535,7 @@ impl CoolingCore {
             economizer_credit_w: economizer_credit_applied_w,
             duct_runtime_fraction: base_rtf,
             dynamic_duct,
+            held_off: ideal_request_has_no_solution,
         })
     }
 
@@ -5190,6 +5209,16 @@ impl CoolingCore {
         }
     }
 
+    /// Whether the current solver request authoritatively suppresses all
+    /// cooling work: an arrived zero/wrong-sign request, or a cooling-sign
+    /// request whose DSE inversion fails closed to zero.
+    fn ideal_request_holds_off(&self) -> bool {
+        self.use_ideal
+            && ((self.ideal_capacity_signal_arrived && self.ideal_capacity_w >= -f64::EPSILON)
+                || (self.ideal_capacity_w < -f64::EPSILON
+                    && self.hvac.pre_dse_capacity_w(self.ideal_capacity_w) >= -f64::EPSILON))
+    }
+
     fn refresh_ideal_capacity_staging(&mut self, _env: &EnvironmentState) {
         // A unit declared to serve none of its axis load stays in `Standby`:
         // the sequential leg's request (zero or non-zero) must never re-arm
@@ -5213,18 +5242,7 @@ impl CoolingCore {
         if !self.use_ideal {
             return;
         }
-        // An arrived ideal request is authoritative: a zero or wrong-sign
-        // request holds the coil off rather than falling through to the
-        // committed thermostat duty. A cooling-sign request whose routing
-        // inverts to zero (a non-positive DSE) holds off the same way.
-        if self.ideal_capacity_signal_arrived && self.ideal_capacity_w >= -f64::EPSILON {
-            self.rest_staging();
-            self.operating_mode = OperatingMode::Off;
-            return;
-        }
-        if self.ideal_capacity_w < -f64::EPSILON
-            && self.hvac.pre_dse_capacity_w(self.ideal_capacity_w) >= -f64::EPSILON
-        {
+        if self.ideal_request_holds_off() {
             self.rest_staging();
             self.operating_mode = OperatingMode::Off;
         }
@@ -5309,6 +5327,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -5622,6 +5641,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -5958,6 +5978,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 startup_cd: Some(explicit_cd),
                 ..room_ac_defaults()
@@ -6020,6 +6041,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 startup_cd: None,
                 ..room_ac_defaults()
@@ -6055,6 +6077,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 startup_cd: None,
                 ..room_ac_defaults()
@@ -6082,6 +6105,7 @@ mod tests {
                 heating_setpoint_c: None,
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: None,
             airflow_m3_s_per_w: None,
@@ -7476,45 +7500,73 @@ mod tests {
         );
     }
 
-    /// Single-speed AC runs the runtime fraction the zone needs: the load
-    /// fraction is the zone's position between the cooling setpoint (the
-    /// zero-delivery anchor) and the turn-on, the same one-runtime-fraction
-    /// path the multi-speed arms follow, with the span floored at 0.5 C so
-    /// a narrow hysteresis modulates over it.
+    /// A single-speed AC's fractional cooling at a fine timestep comes from
+    /// the solver's IdealCapacity request: the request sets PLR, the Stage 0
+    /// PLF curve sets the cycling degradation, RTF is PLR / PLF, and the
+    /// delivered sensible cooling closes on the request.
     #[test]
-    fn single_speed_cooling_call_uses_the_zone_needed_runtime_fraction() {
-        // Zero hysteresis so thermostat activates right at setpoint (24°C).
-        let cfg =
-            ac_config_with(|typed| typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C));
+    fn single_speed_cooling_call_delivers_the_solver_request_at_fine_timestep() {
+        let cfg = ac_config_with(|typed| {
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
+            typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
+        });
+        let environment = env(26.0, 0.010, 18.0, 35.0);
 
-        // Both environments are above setpoint so cooling is On in both cases.
-        let env_full = env(24.6, 0.010, 18.0, 35.0);
-        let env_part = env(24.2, 0.010, 18.0, 35.0);
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+        let stage0 = independent_ideal_stages(&environment, &eq.core)[0];
+        let request_w = -4_000.0;
+        let expected_plr = -request_w / (stage0.shr * stage0.capacity_w - stage0.blower_fan_w);
+        let cd = eq.core.hvac.runtime.plf_cooling_degradation_coeff;
+        let expected_plf = (1.0 - cd * (1.0 - expected_plr)).clamp(0.7, 1.0);
+        let expected_rtf = expected_plr / expected_plf;
 
-        let mut eq_full = AirConditioner::new(cfg.clone());
-        eq_full.init(&cfg, &env_full).unwrap();
-        eq_full.update_control(&env_full);
-        let duty_full = eq_full.core.hvac.runtime.duty_cycle;
-
-        let mut eq_part = AirConditioner::new(cfg.clone());
-        eq_part.init(&cfg, &env_part).unwrap();
-        eq_part.update_control(&env_part);
-        let duty_part = eq_part.core.hvac.runtime.duty_cycle;
-
-        assert!(
-            (duty_full - 1.0).abs() < 1e-9,
-            "single-speed cooling call past the floored span must use duty=1.0, got {duty_full}"
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+        assert_eq!(
+            eq.core.hvac.runtime.duty_cycle.to_bits(),
+            1.0_f64.to_bits(),
+            "the standalone control pass must command full duty"
         );
-        // The zero edge is the setpoint 24.0; the span floors at 0.5 C:
-        // (24.2 - 24.0) / 0.5 = 0.40.
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        let sensible_w = ports.thermal[0].sensible_gain_w;
         assert!(
-            (duty_part - 0.40).abs() < 1e-9,
-            "single-speed cooling call near the setpoint must use the zone-needed \
-             fraction 0.40, got {duty_part}"
+            (sensible_w - request_w).abs() < 1e-6,
+            "served-zone sensible delivery must close on {request_w} W, got {sensible_w}"
         );
         assert!(
-            duty_full > duty_part,
-            "the deeper the zone into the band, the larger the fraction"
+            (eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(f64::NAN) - expected_plr).abs()
+                < 1e-12
+        );
+        assert!(
+            (eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap_or(f64::NAN) - expected_plf).abs()
+                < 1e-12
+        );
+        assert!(
+            (eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN) - expected_rtf).abs()
+                < 1e-12
+        );
+        let electric_w = eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(f64::NAN);
+        let compressor_w = eq.telemetry().get(tk::COMPRESSOR_KW).unwrap_or(f64::NAN);
+        let fan_w = eq.telemetry().get(tk::FAN_KW).unwrap_or(f64::NAN);
+        assert!((electric_w - (compressor_w + fan_w)).abs() < 1e-9);
+        assert!((electric_w - ports.electrical.load_power_w).abs() < 1e-9);
+        assert_eq!(
+            eq.take_health_counts().ideal_capacity_unsolved_steps,
+            0,
+            "a solved step is not a starvation"
         );
     }
 
@@ -7657,40 +7709,64 @@ mod tests {
         );
     }
 
+    /// A variable-speed starved cooling call (no solver request arrived)
+    /// selects the top stage at full duty, delivers the top stage's full-on
+    /// capacity, and records the starvation in the health counter.
     #[test]
-    fn variable_speed_ideal_uses_fractional_duty_cycle() {
+    fn variable_speed_starved_cooling_call_runs_top_stage_and_records_starvation() {
         let cfg = ac_config_with(|typed| {
             typed.number_of_speeds = 4;
+            typed.stage_capacities_w = Some(vec![2_000.0, 4_000.0, 6_000.0, 8_000.0]);
+            typed.stage_eirs = Some(vec![0.25; 4]);
+            typed.stage_shrs = Some(vec![0.75; 4]);
+            typed.fan_power_w = Some(0.0);
+            typed.startup_cd = Some(0.0);
             typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
         });
-        let env_part = env(24.25, 0.010, 18.0, 35.0); // load_fraction=(24.25-23.98)/0.5=0.54
-        let env_full = env(24.60, 0.010, 18.0, 35.0); // clamped to 1.0
+        let environment = env(26.0, 0.010, 18.0, 35.0);
 
-        let mut eq_part = AirConditioner::new(cfg.clone());
-        eq_part.init(&cfg, &env_part).unwrap();
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
         assert_eq!(
-            eq_part.core.hvac.config.speed_control_mode,
+            eq.core.hvac.config.speed_control_mode,
             SpeedControlMode::VariableSpeedIdeal
         );
-        eq_part.update_control(&env_part);
-        assert!(
-            (eq_part.core.hvac.runtime.duty_cycle - 0.54).abs() < 1e-9,
-            "variable-speed ideal should preserve fractional duty cycle; got {}",
-            eq_part.core.hvac.runtime.duty_cycle
-        );
+        let top_index = eq.core.hvac.config.cooling_capacities_w.len() - 1;
+        assert!(top_index > 0, "the fixture must have a multi-stage ladder");
 
-        let mut eq_full = AirConditioner::new(cfg.clone());
-        eq_full.init(&cfg, &env_full).unwrap();
-        eq_full.update_control(&env_full);
-        assert!(
-            (eq_full.core.hvac.runtime.duty_cycle - 1.0).abs() < 1e-9,
-            "high load should clamp to full duty cycle; got {}",
-            eq_full.core.hvac.runtime.duty_cycle
+        assert_eq!(eq.update_control(&environment), OperatingMode::Cooling);
+        assert_eq!(
+            eq.core.hvac.runtime.last_speed_index, top_index,
+            "the starved fallback must select the top speed stage"
+        );
+        assert_eq!(eq.core.hvac.runtime.last_speed_frac, 0.0);
+        assert_eq!(eq.core.hvac.runtime.duty_cycle.to_bits(), 1.0_f64.to_bits());
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        eq.step(&environment, Duration::from_secs(60), &mut ports)
+            .unwrap();
+
+        assert_eq!(
+            eq.telemetry().get(tk::PART_LOAD_RATIO),
+            Some(1.0),
+            "the starved variable-speed step must deliver the top stage's full duty"
+        );
+        assert_eq!(eq.telemetry().get(tk::RUNTIME_FRACTION), Some(1.0));
+        assert_eq!(eq.telemetry().get(tk::SPEED_INDEX), Some(top_index as f64));
+        assert!(ports.thermal[0].sensible_gain_w < 0.0);
+        assert_eq!(
+            eq.take_health_counts().ideal_capacity_unsolved_steps,
+            1,
+            "the starvation is counted, never silent"
         );
     }
 
     #[test]
-    fn central_four_speed_ac_uses_variable_speed_mode() {
+    fn central_four_speed_ac_uses_variable_speed_ideal() {
         let cfg = ac_config_with(|typed| {
             typed.number_of_speeds = 4;
             typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);
@@ -7708,11 +7784,13 @@ mod tests {
             eq.core.hvac.runtime.startup.c_d, 0.0,
             "OCHRE 4-speed variable cooling should map to zero startup Cd"
         );
+        let top_index = eq.core.hvac.config.cooling_capacities_w.len() - 1;
 
         eq.update_control(&env);
+        assert_eq!(eq.core.hvac.runtime.last_speed_index, top_index);
         assert!(
-            (eq.core.hvac.runtime.duty_cycle - 0.54).abs() < 1e-9,
-            "central 4-speed variable cooling should preserve fractional duty; got {}",
+            (eq.core.hvac.runtime.duty_cycle - 1.0).abs() < 1e-9,
+            "a starved variable-speed cooling call falls back to full top-stage duty; got {}",
             eq.core.hvac.runtime.duty_cycle
         );
     }
@@ -8646,79 +8724,79 @@ mod tests {
         );
     }
 
-    /// The starved ideal step's fallback, pinned: an ideal Cooling step
-    /// with no solved capacity arriving runs the unit's raw thermostat
-    /// duty (the ideal path's PLR arm falls through to the duty cycle,
-    /// 1.0), so the step delivers the full rated capacity unmetered to
-    /// the zone's need; the health count records the starvation beside
-    /// it. The delivery is the unmetered fallback the count makes
-    /// visible, never nothing.
+    /// The starved ideal step's fallback, pinned at both fine and coarse
+    /// timesteps: an ideal Cooling step with no solved capacity arriving
+    /// runs full duty (1.0 for every speed mode), so the step delivers the
+    /// selected stage's full-load capacity unmetered to the zone's need; the
+    /// health count records the starvation beside it. The delivery is the
+    /// unmetered fallback the count makes visible, never nothing.
     #[test]
-    fn a_starved_ideal_step_delivers_the_raw_duty_and_the_count_records_it() {
+    fn a_starved_ideal_step_delivers_full_duty_and_the_count_records_it() {
         let cfg = ac_config_with(|typed| {
             typed.fan_power_w = Some(0.0);
             typed.startup_cd = None;
         });
-        // The coarse timestep puts the unit on the ideal path.
-        let mut environment = env(27.0, 0.010, 18.0, 35.0);
-        environment.time_res = ChronoDuration::seconds(900);
+        for dt_s in [60u64, 900u64] {
+            let mut environment = env(27.0, 0.010, 18.0, 35.0);
+            environment.time_res = ChronoDuration::seconds(dt_s as i64);
 
-        let mut eq = AirConditioner::new(cfg.clone());
-        eq.init(&cfg, &environment).unwrap();
-        assert_eq!(
-            eq.update_control(&environment),
-            OperatingMode::Cooling,
-            "the zone is past the cooling setpoint: the thermostat calls"
-        );
+            let mut eq = AirConditioner::new(cfg.clone());
+            eq.init(&cfg, &environment).unwrap();
+            assert_eq!(
+                eq.update_control(&environment),
+                OperatingMode::Cooling,
+                "{dt_s} s: the zone is past the cooling setpoint: the thermostat calls"
+            );
 
-        // No IdealCapacity this step: the solve never reached the unit.
-        let mut ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            humidity: vec![HumidityAccumulator::new(ZoneId(1))],
-            ..PortSlots::default()
-        };
-        eq.step(&environment, Duration::from_secs(900), &mut ports)
+            // No IdealCapacity this step: the solve never reached the unit.
+            let mut ports = PortSlots {
+                thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+                humidity: vec![HumidityAccumulator::new(ZoneId(1))],
+                ..PortSlots::default()
+            };
+            eq.step(&environment, Duration::from_secs(dt_s), &mut ports)
+                .unwrap();
+
+            let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
+            assert!(
+                (rtf - 1.0).abs() < 1e-9,
+                "{dt_s} s: the starved ideal step runs full duty, not nothing: \
+                 runtime_fraction {rtf}"
+            );
+            assert!(
+                ports.electrical.net_active_w() > 0.0,
+                "{dt_s} s: the fallback draws the unit's full rated power, got {} W",
+                ports.electrical.net_active_w()
+            );
+            let counts = eq.take_health_counts();
+            assert_eq!(
+                counts.ideal_capacity_unsolved_steps, 1,
+                "{dt_s} s: the starvation is counted, never silent"
+            );
+
+            // The next step's solve arrives: the delivery is the solved
+            // capacity's share and nothing is counted.
+            eq.update_control(&environment);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: -2_000.0,
+                degraded: false,
+            })
             .unwrap();
-
-        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
-        assert!(
-            (rtf - 1.0).abs() < 1e-9,
-            "the starved ideal step runs the raw duty, not nothing: \
-             runtime_fraction {rtf}"
-        );
-        assert!(
-            ports.electrical.net_active_w() > 0.0,
-            "the fallback draws the unit's full rated power, got {} W",
-            ports.electrical.net_active_w()
-        );
-        let counts = eq.take_health_counts();
-        assert_eq!(
-            counts.ideal_capacity_unsolved_steps, 1,
-            "the starvation is counted, never silent"
-        );
-
-        // The next step's solve arrives: the delivery is the solved
-        // capacity's share and nothing is counted.
-        eq.update_control(&environment);
-        eq.apply_control(&ControlSignal::IdealCapacity {
-            capacity_w: -2_000.0,
-            degraded: false,
-        })
-        .unwrap();
-        ports.zero();
-        eq.step(&environment, Duration::from_secs(900), &mut ports)
-            .unwrap();
-        let solved_rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
-        assert!(
-            solved_rtf < 0.5,
-            "the solved capacity's share is well under the full duty, got \
-             runtime_fraction {solved_rtf}"
-        );
-        assert_eq!(
-            eq.take_health_counts().ideal_capacity_unsolved_steps,
-            0,
-            "a solved step is not a starvation"
-        );
+            ports.zero();
+            eq.step(&environment, Duration::from_secs(dt_s), &mut ports)
+                .unwrap();
+            let solved_rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
+            assert!(
+                solved_rtf < 0.5,
+                "{dt_s} s: the solved capacity's share is well under the full duty, got \
+                 runtime_fraction {solved_rtf}"
+            );
+            assert_eq!(
+                eq.take_health_counts().ideal_capacity_unsolved_steps,
+                0,
+                "{dt_s} s: a solved step is not a starvation"
+            );
+        }
     }
 
     /// A zero-second event covers no step: the duration names the steps the
@@ -9096,6 +9174,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -10293,6 +10372,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -10857,6 +10937,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -10983,6 +11064,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -11274,6 +11356,7 @@ mod tests {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -12806,6 +12889,7 @@ mod dr_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(hares_types::MIN_THERMOSTAT_BAND_C),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -13431,6 +13515,7 @@ mod crankcase_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -13543,6 +13628,7 @@ mod crankcase_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(hares_types::MIN_THERMOSTAT_BAND_C),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -14132,30 +14218,60 @@ mod ideal_capacity_tests {
         }
     }
 
-    // At 60 s timestep (fine resolution), an IdealCapacity signal is ignored because
-    // use_ideal=false. Zone is above FSM turn-on threshold (setpoint + hysteresis = 25°C),
-    // so thermostat-driven load_fraction = (26 - 24) / 1 = 1.0 → RTF = 1.0 (full on).
+    // At 60 s timestep (fine resolution), cooling runs the same solver-driven
+    // ideal-capacity path as coarse resolution: a 4000 W net-sensible request
+    // cycles the single stage below rated capacity with the PLF-derived RTF.
     #[test]
-    fn fine_timestep_fsm_cycling_ignores_ideal_capacity_signal() {
+    fn fine_timestep_ideal_capacity_signal_produces_fractional_rtf() {
         let cfg = ac_config();
         let mut eq = AirConditioner::new(cfg.clone());
         // 26°C exceeds FSM turn-on threshold of 25°C.
         let env = make_env(26.0, 60);
         eq.init(&cfg, &env).unwrap();
-        // Signal provides half-rated load; must be ignored when use_ideal=false.
+        let stage0 = independent_ideal_stages(&env, &eq.core)[0];
+        let expected_plr = 4_000.0 / (stage0.shr * stage0.capacity_w - stage0.blower_fan_w);
+        let expected_plf = (1.0 - 0.20 * (1.0 - expected_plr)).clamp(0.7, 1.0);
+        let expected_rtf = expected_plr / expected_plf;
         eq.apply_control(&ControlSignal::IdealCapacity {
             capacity_w: -4_000.0,
             degraded: false,
         })
         .unwrap();
         eq.update_control(&env);
-        eq.step(&env, Duration::from_secs(60), &mut make_ports())
-            .unwrap();
+        let mut ports = make_ports();
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
 
-        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(-1.0);
+        let plr = eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap_or(f64::NAN);
+        let plf = eq.telemetry().get(tk::PART_LOAD_FACTOR).unwrap_or(f64::NAN);
+        let rtf = eq.telemetry().get(tk::RUNTIME_FRACTION).unwrap_or(f64::NAN);
+        let sensible_w = ports
+            .thermal
+            .iter()
+            .find(|thermal| thermal.zone == ZoneId(1))
+            .map(|thermal| thermal.sensible_gain_w)
+            .unwrap_or(f64::NAN);
         assert!(
-            (rtf - 1.0).abs() < 1e-9,
-            "FSM Cooling at 60 s must ignore IdealCapacity and produce RTF=1.0, got {rtf}"
+            (sensible_w - (-4_000.0)).abs() < 1e-6,
+            "served-zone net sensible delivery must close on the -4000 W request, got {sensible_w}"
+        );
+        assert!(
+            (plr - expected_plr).abs() < 1e-12,
+            "the net-sensible request must set PLR {expected_plr}, got {plr}"
+        );
+        assert!(
+            (plf - expected_plf).abs() < 1e-12,
+            "the Stage 0 PLF curve at PLR {expected_plr} must be {expected_plf}, got {plf}"
+        );
+        assert!(
+            (rtf - expected_rtf).abs() < 1e-12,
+            "RTF must be PLR / PLF = {expected_rtf}, got {rtf}"
+        );
+        assert!(
+            (eq.telemetry().get(tk::ELECTRIC_KW).unwrap_or(f64::NAN)
+                - ports.electrical.load_power_w)
+                .abs()
+                < 1e-9,
+            "electric telemetry must match the electrical port"
         );
     }
 
@@ -14324,6 +14440,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -14375,10 +14492,10 @@ mod ideal_capacity_tests {
         );
     }
 
-    // Companion: at a fine timestep (60 s), use_ideal is false and ideal_target() must
-    // return None — same behavior as AirConditioner (parity check).
+    // Companion: at a fine timestep (60 s), Room AC routes to ideal capacity
+    // and exposes the same ideal target as AirConditioner (parity check).
     #[test]
-    fn room_ac_ideal_target_returns_none_at_fine_timestep() {
+    fn room_ac_ideal_target_returns_some_at_fine_timestep() {
         use super::RoomAC;
         use crate::RoomAcConfig;
 
@@ -14398,6 +14515,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -14423,16 +14541,20 @@ mod ideal_capacity_tests {
         .unwrap();
 
         let mut eq = RoomAC::new(cfg.clone());
-        // Fine timestep (60 s < 300 s threshold) → use_ideal = false.
+        // Fine timestep (60 s) shares the unified ideal routing.
         let env = make_env(26.0, 60);
         eq.init(&cfg, &env).unwrap();
         eq.update_control(&env);
 
+        let target = eq.ideal_target();
         assert!(
-            eq.ideal_target().is_none(),
-            "RoomAC ideal_target() must return None at fine timestep (60 s); \
-             use_ideal=false so solver should not query this unit"
+            target.is_some(),
+            "RoomAC ideal_target() must return Some at fine timestep (60 s) \
+             when the thermostat calls for cooling"
         );
+        let (zone_id, setpoint_c) = target.unwrap();
+        assert_eq!(zone_id, ZoneId(1));
+        assert!((setpoint_c - 24.0).abs() < 0.5);
     }
 
     // Verify RoomAC and AirConditioner return identical ideal_target() outputs
@@ -14464,6 +14586,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -14512,6 +14635,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -15379,6 +15503,11 @@ mod ideal_capacity_tests {
             "pre-dispatch ideal_capacity_has_delivery must match committed cold-start delivery \
              (predicted={predicted_delivery}, committed_sensible_w={committed_sensible_w:.3})"
         );
+        assert_eq!(eq.core.run_time_s, 0.0);
+        assert_eq!(eq.core.cycle_on_steps, 0);
+        assert_eq!(eq.core.hvac.runtime.time_at_current_speed_s, 0.0);
+        assert_eq!(eq.core.hvac.runtime.startup.time_since_start_min, 0.0);
+        assert!(!eq.core.hvac.runtime.startup.was_on);
     }
 
     #[test]
@@ -15619,6 +15748,7 @@ mod defaults_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -16300,6 +16430,7 @@ mod speed_selection_parity_tests {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -16450,6 +16581,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16503,6 +16635,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16559,6 +16692,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16605,6 +16739,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16687,6 +16822,7 @@ mod speed_selection_parity_tests {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),

@@ -529,19 +529,28 @@ def test_parity_records(
 # lookup (DIVERGENCES D-065): the heating draw moves 21.8109 to 22.0459 kWh
 # and the total 43.2183 to 43.4534 kWh (the OCHRE side and the water heating
 # record are unchanged).
+# Re-captured 2026-12-24 for unified sub-300 s load-to-setpoint control: at 60 s
+# HARES holds the heating setpoint through the thermostat deadband instead of
+# letting the zone drift to the turn-on edge as OCHRE's discrete bang-bang path
+# does, so over the 24 h cold-start window the heating draw moves 22.0459 to
+# 24.4701 kWh and the total 43.4534 to 45.8775 kWh (the OCHRE side is the
+# vendor's own, unmoved; water heating, cooling, and the other end uses are
+# unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 22.0459
+PARITY_24H_HEATING_HARES_KWH = 24.4701
 PARITY_24H_COOLING_OCHRE_KWH = 0.9500
 PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 43.4534
+PARITY_24H_TOTAL_HARES_KWH = 45.8775
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 22.046 kWh over 24 h (-28.9%): HARES "
-        "converts the single-speed HSPF to its 47 F gross rated compressor COP "
+        "OCHRE 30.997 kWh against HARES 24.470 kWh over 24 h (-21.1%): HARES "
+        "holds the heating setpoint through the thermostat deadband at 60 s "
+        "while OCHRE's discrete bang-bang lets the zone drift to the turn-on "
+        "edge; HARES converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
         "seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is "
         "higher and its heating draw lower; the HPXML timed reverse-cycle "
@@ -573,7 +582,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 43.453 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 45.878 kWh over 24 h: the sum of the "
         "four declared end-use divergences above"
     ),
 }

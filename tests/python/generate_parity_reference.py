@@ -4,6 +4,14 @@ For each complete parity fixture (building.xml + schedule.csv + weather.epw + co
 runs OCHRE with the fixture simulation parameters and writes the output DataFrame to
 reference_output.parquet.
 
+OCHRE's HVAC runs on its ideal load-to-setpoint capacity path
+(`use_ideal_capacity = True` for `HVAC Heating` and `HVAC Cooling`) so the
+comparator matches HARES's unified sub-300 s control law instead of OCHRE's
+default discrete bang-bang cycling for single- and two-speed equipment below
+5 minutes. Water heaters keep OCHRE's default path: HARES's water-heater
+model is unchanged by that control law, and its cold-start reference path
+remains the baseline.
+
 Usage (from repo root):
     uv run --group ochre python tests/python/generate_parity_reference.py
 
@@ -31,6 +39,17 @@ FIXTURE_ROOT = ROOT / "tests" / "fixtures" / "parity"
 VENDOR_OCHRE = ROOT / "vendors" / "OCHRE"
 
 REQUIRED_FILES = ("building.xml", "schedule.csv", "weather.epw", "config.toml")
+
+# Comparator control-law contract: HARES's unified load-to-setpoint controller
+# holds setpoints through the deadband at sub-300 s steps. OCHRE defaults
+# `use_ideal_capacity` to False below 5 minutes for single- and two-speed
+# equipment (discrete bang-bang), so set HVAC equipment to ideal capacity
+# explicitly. Water heaters are intentionally absent here and keep OCHRE's
+# default path.
+OCHRE_HVAC_EQUIPMENT_OVERRIDES: dict[str, dict[str, bool]] = {
+    "HVAC Heating": {"use_ideal_capacity": True},
+    "HVAC Cooling": {"use_ideal_capacity": True},
+}
 
 # Pin Python's string hash seed before importing OCHRE so dict and set
 # iteration order stays deterministic across generation runs. Python reads
@@ -170,7 +189,12 @@ def _run_ochre_for_fixture(fixture_dir: Path) -> pd.DataFrame:
     # one HARES's draw uses, seeds it.
     np.random.seed(sim_cfg["master_seed"])
 
-    extra: dict = {}
+    extra: dict = {
+        "Equipment": {
+            end_use: dict(equipment_args)
+            for end_use, equipment_args in OCHRE_HVAC_EQUIPMENT_OVERRIDES.items()
+        }
+    }
     # OCHRE draws the starting indoor temperature at random within half the
     # deadband, unseeded (Envelope.py:997-1008), and HARES draws its own,
     # seeded; a window that starts cold then measures the two draws. A

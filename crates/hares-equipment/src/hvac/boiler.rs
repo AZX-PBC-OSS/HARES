@@ -109,8 +109,10 @@ pub struct ElectricBoiler {
     pump_w: f64,
     operating_mode: OperatingMode,
     run_time_s: f64,
-    /// Cached by the current control pair; true when timestep >= 5 min
-    /// so ideal_target() can participate in the solver feedback loop.
+    /// Cached by the current control pair from
+    /// `HvacEquipment::use_ideal_capacity`; simple heating always routes
+    /// through ideal-capacity control so `ideal_target()` participates in the
+    /// solver feedback loop at every timestep.
     use_ideal: bool,
     /// External ModeOverride control (sticky).
     mode_override: Option<OperatingMode>,
@@ -183,8 +185,10 @@ pub struct GasBoiler {
     non_condensing_eir_coeffs: [f64; 10],
     operating_mode: OperatingMode,
     run_time_s: f64,
-    /// Cached by the current control pair; true when timestep >= 5 min
-    /// so ideal_target() can participate in the solver feedback loop.
+    /// Cached by the current control pair from
+    /// `HvacEquipment::use_ideal_capacity`; simple heating always routes
+    /// through ideal-capacity control so `ideal_target()` participates in the
+    /// solver feedback loop at every timestep.
     use_ideal: bool,
     /// External ModeOverride control (sticky).
     mode_override: Option<OperatingMode>,
@@ -541,20 +545,13 @@ impl Equipment for ElectricBoiler {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
+        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.control_forced_off = false;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
         let duty = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-        // Fine-step control modulates heat with a fractional duty, but the
-        // circulation pump remains contactor-switched for any nonzero call.
-        let pump_duty = if dt
-            < Duration::from_secs(super::hvac_core::IDEAL_CAPACITY_TIME_RES_THRESHOLD_S as u64)
-            && duty > 0.0
-        {
-            1.0
-        } else {
-            duty
-        };
+        let pump_duty = duty;
         // The declared load fraction no longer scales the served surface; the
         // sequential allocator sets the control request and a zero fraction
         // is held in `Standby` by the control pass.
@@ -589,9 +586,9 @@ impl Equipment for ElectricBoiler {
         let last_nominal_draw_w = (nominal_component_w > 0.0).then_some(nominal_component_w);
         let thermal_output_w = self.rated_capacity_w * duty * element_multiplier;
         let element_w = thermal_output_w * self.eir;
-        // Circulation pump runs whenever the boiler delivers heat: rated
-        // draw for a discrete call, the duty-cycle share in continuous mode.
-        // The pump-motor row's voltage response multiplies that nominal draw.
+        // Circulation pump runs whenever the boiler delivers heat, drawing
+        // its duty-scaled share. The pump-motor row's voltage response
+        // multiplies that nominal draw.
         let pump_w = if thermal_output_w > 0.0 {
             pump_nominal_w * pump_multiplier
         } else {
@@ -980,7 +977,12 @@ impl Equipment for ElectricBoiler {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
+        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.control_forced_off = false;
         // The moment's assembled base restores with the draw it un-scales;
         // a non-finite or non-positive report is no base.
         self.last_nominal_draw_w = decoded
@@ -1035,6 +1037,7 @@ impl Equipment for ElectricBoiler {
             &mut self.mode_override,
             &mut self.dr_level,
             &mut self.dr_duration_remaining_s,
+            &mut self.hvac.control_forced_off,
             signal,
             "Electric Boiler",
         )? {
@@ -1078,12 +1081,19 @@ impl Equipment for ElectricBoiler {
 
     fn ideal_capacity_has_delivery(
         &self,
-        _env: &EnvironmentState,
+        env: &EnvironmentState,
         _target_c: f64,
         solved_capacity_w: f64,
     ) -> bool {
         let forced_off =
-            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level)
+                || simple_heating_forced_off(
+                    &self.hvac,
+                    env,
+                    self.electrical_bus_id(),
+                    self.mode_override,
+                    self.dr_level,
+                );
         !forced_off
             && simple_heating_ideal_capacity_has_delivery(
                 &self.hvac,
@@ -1416,20 +1426,13 @@ impl Equipment for GasBoiler {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
+        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.control_forced_off = false;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
         let plr = self.hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-        // Fine-step control modulates heat with a fractional PLR, but the
-        // circulation pump remains contactor-switched for any nonzero call.
-        let pump_plr = if dt
-            < Duration::from_secs(super::hvac_core::IDEAL_CAPACITY_TIME_RES_THRESHOLD_S as u64)
-            && plr > 0.0
-        {
-            1.0
-        } else {
-            plr
-        };
+        let pump_plr = plr;
         // The declared load fraction no longer scales the served surface; the
         // sequential allocator sets the control request and a zero fraction
         // is held in `Standby` by the control pass.
@@ -1494,8 +1497,8 @@ impl Equipment for GasBoiler {
         // unit row (the pump-motor row) at the ACTUAL bus voltage. The
         // fuel-side heat is voltage invariant.
         let bus_voltage_pu = env.grid.bus_voltage_pu(self.electrical_bus_id());
-        // The pump draws its rated power for a discrete call and its PLR
-        // share in continuous mode; voltage response multiplies that draw.
+        // The pump draws its PLR-scaled share; voltage response multiplies
+        // that draw.
         let electric_w = if thermal_output_w > 0.0 {
             self.pump_w * pump_plr * self.zip.deep_sag_real_multiplier(bus_voltage_pu)
         } else {
@@ -1860,7 +1863,12 @@ impl Equipment for GasBoiler {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
+        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.control_forced_off = false;
 
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
         self.telemetry
@@ -1913,6 +1921,7 @@ impl Equipment for GasBoiler {
             &mut self.mode_override,
             &mut self.dr_level,
             &mut self.dr_duration_remaining_s,
+            &mut self.hvac.control_forced_off,
             signal,
             "Gas Boiler",
         )? {
@@ -1956,12 +1965,19 @@ impl Equipment for GasBoiler {
 
     fn ideal_capacity_has_delivery(
         &self,
-        _env: &EnvironmentState,
+        env: &EnvironmentState,
         _target_c: f64,
         solved_capacity_w: f64,
     ) -> bool {
         let forced_off =
-            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level)
+                || simple_heating_forced_off(
+                    &self.hvac,
+                    env,
+                    self.electrical_bus_id(),
+                    self.mode_override,
+                    self.dr_level,
+                );
         !forced_off
             && simple_heating_ideal_capacity_has_delivery(
                 &self.hvac,
@@ -3139,6 +3155,57 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_restore_preserves_min_on_hold() {
+        let mut electric = ElectricBoilerConfig {
+            zone_id: Some(1),
+            loop_id: Some(1),
+            eir: 0.8,
+            capacity_w: 10_000.0,
+            ..ElectricBoilerConfig::default()
+        };
+        electric.setpoint.min_on_time_s = Some(180.0);
+        let electric =
+            EquipmentConfig::from_typed("EB".to_string(), "Electric Boiler".to_string(), electric)
+                .unwrap();
+        let mut gas = GasBoilerConfig {
+            zone_id: Some(1),
+            loop_id: Some(1),
+            afue: 0.8,
+            capacity_w: 10_000.0,
+            ..GasBoilerConfig::default()
+        };
+        gas.setpoint.min_on_time_s = Some(180.0);
+        let gas =
+            EquipmentConfig::from_typed("GB".to_string(), "Gas Boiler".to_string(), gas).unwrap();
+
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in [("Electric Boiler", electric), ("Gas Boiler", gas)] {
+            let initial = env(18.0);
+            let mut continuous = registry.create(kind, cfg.clone()).unwrap();
+            continuous.init(&cfg, &initial).unwrap();
+            assert_eq!(continuous.update_control(&initial), OperatingMode::Heating);
+            let checkpoint = continuous.save_state().unwrap();
+
+            let mut held = env(30.0);
+            held.current_time += ChronoDuration::seconds(60);
+            assert_eq!(continuous.update_control(&held), OperatingMode::Heating);
+            let mut restored = registry.create(kind, cfg.clone()).unwrap();
+            restored.init(&cfg, &held).unwrap();
+            restored.load_state(&checkpoint).unwrap();
+            assert_eq!(
+                restored.update_control(&held),
+                OperatingMode::Heating,
+                "{kind}: restore must preserve the initial on-mode timestamp"
+            );
+
+            let mut released = held;
+            released.current_time += ChronoDuration::seconds(120);
+            assert_eq!(continuous.update_control(&released), OperatingMode::Off);
+            assert_eq!(restored.update_control(&released), OperatingMode::Off);
+        }
+    }
+
+    #[test]
     fn gas_boiler_state_round_trip_preserves_outputs() {
         let cfg = gb_config(10_000.0, 0.80);
         let mut eq = GasBoiler::new(cfg.clone());
@@ -4080,23 +4147,6 @@ mod tests {
         assert_eq!(off_ports.electrical.reactive_power_var, 0.0);
     }
 
-    /// A fired gas boiler (20 kW, AFUE 0.8, 150 W pump) stepped once in
-    /// discrete cycling (1 min steps), its duty driven by the thermostat
-    /// FSM through `update_control`: returns the electric draw and the
-    /// electrical port's reactive power [W / var].
-    fn stepped_discrete_gas_boiler(env: &EnvironmentState) -> (f64, f64) {
-        let cfg = gb_config_with_fraction(20_000.0, 0.8, None, Some(150.0));
-        let mut eq = GasBoiler::new(cfg.clone());
-        eq.init(&cfg, env).unwrap();
-        let mut ports = PortSlots::from_declarations(eq.ports());
-        eq.update_control(env);
-        eq.step(env, Duration::from_secs(60), &mut ports).unwrap();
-        (
-            eq.telemetry().get(tk::ELECTRIC_KW).unwrap(),
-            ports.electrical.reactive_power_var,
-        )
-    }
-
     struct ElectricBoilerStep {
         pump_w: f64,
         total_w: f64,
@@ -4106,21 +4156,37 @@ mod tests {
     }
 
     /// A fired electric boiler (8 kW element, 200 W pump, eir 1.0) on
-    /// `bus`, stepped once at the continuous-mode boundary (300 s).
+    /// `bus`, stepped once at 300 s.
     fn stepped_electric_boiler(
         env: &EnvironmentState,
         bus: BusId,
         duty: f64,
     ) -> ElectricBoilerStep {
+        stepped_electric_boiler_at_resolution(env, bus, duty, 300)
+    }
+
+    /// A fired electric boiler driven by an explicit solver request at a
+    /// fixed timestep resolution.
+    fn stepped_electric_boiler_at_resolution(
+        env: &EnvironmentState,
+        bus: BusId,
+        duty: f64,
+        resolution_s: u64,
+    ) -> ElectricBoilerStep {
         let mut step_env = env.clone();
-        step_env.time_res = ChronoDuration::seconds(300);
+        step_env.time_res = ChronoDuration::seconds(resolution_s as i64);
         let mut cfg = eb_config_with_fraction(8_000.0, 1.0, None, Some(200.0));
         cfg.electrical_bus_id = bus;
         let mut eq = ElectricBoiler::new(cfg.clone());
         eq.init(&cfg, &step_env).unwrap();
         let mut ports = PortSlots::from_declarations(eq.ports());
-        eq.hvac.runtime.duty_cycle = duty;
-        eq.step(&step_env, Duration::from_secs(300), &mut ports)
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: duty * 8_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&step_env), OperatingMode::Heating);
+        eq.step(&step_env, Duration::from_secs(resolution_s), &mut ports)
             .unwrap();
         let electrical = ports.electrical_on_bus(bus).unwrap();
         ElectricBoilerStep {
@@ -4142,17 +4208,33 @@ mod tests {
     }
 
     /// A fired gas boiler (20 kW, AFUE 0.8, 150 W pump) on `bus`, stepped
-    /// once at the continuous-mode boundary (300 s).
+    /// once at 300 s.
     fn stepped_gas_boiler(env: &EnvironmentState, bus: BusId, plr: f64) -> GasBoilerStep {
+        stepped_gas_boiler_at_resolution(env, bus, plr, 300)
+    }
+
+    /// A fired gas boiler driven by an explicit solver request at a fixed
+    /// timestep resolution.
+    fn stepped_gas_boiler_at_resolution(
+        env: &EnvironmentState,
+        bus: BusId,
+        plr: f64,
+        resolution_s: u64,
+    ) -> GasBoilerStep {
         let mut step_env = env.clone();
-        step_env.time_res = ChronoDuration::seconds(300);
+        step_env.time_res = ChronoDuration::seconds(resolution_s as i64);
         let mut cfg = gb_config_with_fraction(20_000.0, 0.8, None, Some(150.0));
         cfg.electrical_bus_id = bus;
         let mut eq = GasBoiler::new(cfg.clone());
         eq.init(&cfg, &step_env).unwrap();
         let mut ports = PortSlots::from_declarations(eq.ports());
-        eq.hvac.runtime.duty_cycle = plr;
-        eq.step(&step_env, Duration::from_secs(300), &mut ports)
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: plr * 20_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&step_env), OperatingMode::Heating);
+        eq.step(&step_env, Duration::from_secs(resolution_s), &mut ports)
             .unwrap();
         let t = eq.telemetry();
         let electrical = ports.electrical_on_bus(bus).unwrap();
@@ -4166,10 +4248,9 @@ mod tests {
         }
     }
 
-    /// In continuous mode the electric boiler's circulation pump scales
-    /// linearly with duty: pump draw, reactive power, and the total
-    /// electrical draw are the duty share of the full-capacity values,
-    /// and an idle step draws nothing.
+    /// The electric boiler's circulation pump scales linearly with duty:
+    /// pump draw, reactive power, and the total electrical draw are the duty
+    /// share of the full-capacity values, and an idle step draws nothing.
     #[test]
     fn electric_boiler_pump_scales_linearly_with_duty() {
         const CAPACITY_W: f64 = 8_000.0;
@@ -4285,10 +4366,10 @@ mod tests {
         );
     }
 
-    /// In continuous mode the gas boiler's circulation pump scales
-    /// linearly with PLR: active draw, reactive power, and the jacket
-    /// loss (which absorbs the pump's electric dissipation) are the PLR
-    /// share of the full values, and an idle step loses nothing.
+    /// The gas boiler's circulation pump scales linearly with PLR: active
+    /// draw, reactive power, and the jacket loss (which absorbs the pump's
+    /// electric dissipation) are the PLR share of the full values, and an
+    /// idle step loses nothing.
     #[test]
     fn gas_boiler_pump_scales_linearly_with_plr() {
         const PUMP_W: f64 = 150.0;
@@ -4401,92 +4482,152 @@ mod tests {
         );
     }
 
-    /// A fractional call within the thermostat's heating band still runs
-    /// the electric boiler's contactor-switched pump at rated draw for the
-    /// discrete step; only the element's delivered heat is modulated.
+    /// The electric boiler's pump scales with the solver-set duty at every
+    /// timestep resolution, with no discontinuity at the 300 s boundary.
     #[test]
-    fn electric_boiler_pump_is_full_on_during_fractional_discrete_cycling() {
+    fn electric_boiler_pump_scales_with_duty_across_timestep_resolutions() {
         const CAPACITY_W: f64 = 8_000.0;
         const PUMP_W: f64 = 200.0;
-        let cfg = eb_config_with_fraction(CAPACITY_W, 1.0, None, Some(PUMP_W));
-        let cold_env = env(18.0);
-        let mut eq = ElectricBoiler::new(cfg.clone());
-        eq.init(&cfg, &cold_env).unwrap();
-        let mut ports = PortSlots::from_declarations(eq.ports());
-        eq.update_control(&cold_env);
-        eq.step(&cold_env, Duration::from_secs(60), &mut ports)
-            .unwrap();
-
-        let mut part_load_env = env(19.5);
-        part_load_env.current_time += ChronoDuration::minutes(1);
-        ports.zero();
-        assert_eq!(eq.update_control(&part_load_env), OperatingMode::Heating);
-        eq.step(&part_load_env, Duration::from_secs(60), &mut ports)
-            .unwrap();
-
-        let thermal_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
-        assert!(
-            thermal_w > 0.0 && thermal_w < CAPACITY_W,
-            "the fixture must exercise a fractional discrete heating call, got {thermal_w} W"
-        );
-        assert_eq!(eq.telemetry().get(tk::PUMP_POWER_KW), Some(PUMP_W));
-        let expected_q = PUMP_W * 0.84_f64.acos().tan();
-        assert!((ports.electrical.reactive_power_var - expected_q).abs() < 1e-9);
+        let base_env = env(18.0);
+        for resolution_s in [60, 240, 300] {
+            for duty in [0.25, 1.0, 0.0] {
+                let step = stepped_electric_boiler_at_resolution(
+                    &base_env,
+                    BusId::MAIN,
+                    duty,
+                    resolution_s,
+                );
+                let expected_pump_w = PUMP_W * duty;
+                assert!(
+                    (step.pump_w - expected_pump_w).abs() < 1e-9,
+                    "at {resolution_s} s, duty {duty} must draw {expected_pump_w} W, got {}",
+                    step.pump_w
+                );
+                assert!(
+                    (step.total_w - (CAPACITY_W * duty + expected_pump_w)).abs() < 1e-9,
+                    "at {resolution_s} s, duty {duty} must draw element plus pump"
+                );
+                let expected_q = expected_pump_w * 0.84_f64.acos().tan();
+                assert!(
+                    (step.reactive_var - expected_q).abs() < 1e-9,
+                    "at {resolution_s} s, duty {duty} must carry the pump's reactive draw"
+                );
+                let expected_nominal = (duty > 0.0).then_some(duty * (CAPACITY_W + PUMP_W));
+                match expected_nominal {
+                    Some(expected) => assert!(
+                        (step.nominal_w.unwrap() - expected).abs() < 1e-9,
+                        "at {resolution_s} s, duty {duty} must keep the nominal weight duty-scaled"
+                    ),
+                    None => assert_eq!(
+                        step.nominal_w, None,
+                        "at {resolution_s} s, an idle step reports no nominal draw"
+                    ),
+                }
+            }
+        }
     }
 
-    /// A fractional call within the thermostat's heating band still runs
-    /// the gas boiler's contactor-switched pump at rated draw for the
-    /// discrete step; only the burner's delivered heat is modulated.
+    /// The gas boiler's pump scales with the solver-set PLR at every timestep
+    /// resolution, with no discontinuity at the 300 s boundary.
     #[test]
-    fn gas_boiler_pump_is_full_on_during_fractional_discrete_cycling() {
-        const CAPACITY_W: f64 = 20_000.0;
+    fn gas_boiler_pump_scales_with_plr_across_timestep_resolutions() {
         const PUMP_W: f64 = 150.0;
-        let cfg = gb_config_with_fraction(CAPACITY_W, 0.8, None, Some(PUMP_W));
-        let cold_env = env(18.0);
-        let mut eq = GasBoiler::new(cfg.clone());
-        eq.init(&cfg, &cold_env).unwrap();
-        let mut ports = PortSlots::from_declarations(eq.ports());
-        eq.update_control(&cold_env);
-        eq.step(&cold_env, Duration::from_secs(60), &mut ports)
-            .unwrap();
-
-        let mut part_load_env = env(19.5);
-        part_load_env.current_time += ChronoDuration::minutes(1);
-        ports.zero();
-        assert_eq!(eq.update_control(&part_load_env), OperatingMode::Heating);
-        eq.step(&part_load_env, Duration::from_secs(60), &mut ports)
-            .unwrap();
-
-        let thermal_w = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
-        assert!(
-            thermal_w > 0.0 && thermal_w < CAPACITY_W,
-            "the fixture must exercise a fractional discrete heating call, got {thermal_w} W"
-        );
-        assert_eq!(eq.telemetry().get(tk::ELECTRIC_KW), Some(PUMP_W));
-        let expected_q = PUMP_W * 0.84_f64.acos().tan();
-        assert!((ports.electrical.reactive_power_var - expected_q).abs() < 1e-9);
+        let base_env = env(18.0);
+        for resolution_s in [60, 240, 300] {
+            for plr in [0.25, 1.0, 0.0] {
+                let step =
+                    stepped_gas_boiler_at_resolution(&base_env, BusId::MAIN, plr, resolution_s);
+                let expected_electric_w = PUMP_W * plr;
+                assert!(
+                    (step.electric_w - expected_electric_w).abs() < 1e-9,
+                    "at {resolution_s} s, PLR {plr} must draw {expected_electric_w} W, got {}",
+                    step.electric_w
+                );
+                let expected_q = expected_electric_w * 0.84_f64.acos().tan();
+                assert!(
+                    (step.reactive_var - expected_q).abs() < 1e-9,
+                    "at {resolution_s} s, PLR {plr} must carry the pump's reactive draw"
+                );
+                let expected_jacket = (step.fuel_w - step.thermal_w)
+                    * (1.0 - DEFAULT_GAS_BOILER_FLUE_LOSS_FRACTION)
+                    + step.electric_w;
+                assert!(
+                    (step.jacket_w - expected_jacket).abs() < 1e-9,
+                    "at {resolution_s} s, PLR {plr} jacket loss must carry the served pump draw"
+                );
+            }
+        }
     }
 
-    /// In discrete cycling (1 min steps) the gas boiler's pump is
-    /// contactor-switched: full rated draw while firing, nothing when
-    /// off.
+    /// The transient arrival flag is consumed by a successful step and is
+    /// cleared on the early control-error exit, checkpoint restore, and the
+    /// warm-up stochastic reset for both boiler variants.
     #[test]
-    fn gas_boiler_pump_is_full_on_or_off_in_discrete_cycling() {
-        const PUMP_W: f64 = 150.0;
-        let cold_env = env(18.0);
-        let (electric_w, _) = stepped_discrete_gas_boiler(&cold_env);
-        assert!(
-            (electric_w - PUMP_W).abs() < 1e-9,
-            "a firing discrete step draws the rated pump: {electric_w} vs {PUMP_W}"
-        );
+    fn boiler_arrival_flag_clears_on_step_error_restore_and_reset() {
+        let environment = env(18.0);
+        macro_rules! assert_flag_clears {
+            ($eq:expr) => {{
+                let eq = &mut $eq;
+                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.step(
+                    &environment,
+                    Duration::from_secs(60),
+                    &mut PortSlots::from_declarations(eq.ports()),
+                )
+                .unwrap();
+                assert!(
+                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
+                    "a completed step must consume the arrival flag"
+                );
 
-        let warm_env = env(25.0);
-        let (electric_off, q_off) = stepped_discrete_gas_boiler(&warm_env);
-        assert_eq!(
-            electric_off, 0.0,
-            "an off discrete step draws no pump power"
-        );
-        assert_eq!(q_off, 0.0);
+                let state = eq.save_state().unwrap();
+                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac
+                    .record_control_error(HaresError::Equipment("parked test error".to_string()));
+                assert!(
+                    eq.step(
+                        &environment,
+                        Duration::from_secs(60),
+                        &mut PortSlots::from_declarations(eq.ports()),
+                    )
+                    .is_err(),
+                    "the parked control error must fail the step"
+                );
+                assert!(
+                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
+                    "the early control-error exit must clear the arrival flag"
+                );
+
+                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                eq.hvac.control_forced_off = true;
+                eq.load_state(&state).unwrap();
+                assert!(
+                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
+                    "checkpoint restore must clear the arrival flag"
+                );
+                assert!(
+                    !eq.hvac.control_forced_off,
+                    "checkpoint restore must clear the prepared forced-off cache"
+                );
+
+                eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+                Equipment::reset_stochastic_state(eq);
+                assert!(
+                    !eq.hvac.runtime.ideal_capacity_signal_arrived,
+                    "the warm-up reset must clear the arrival flag"
+                );
+            }};
+        }
+
+        let electric_cfg = eb_config(8_000.0, 1.0);
+        let mut electric = ElectricBoiler::new(electric_cfg.clone());
+        electric.init(&electric_cfg, &environment).unwrap();
+        assert_flag_clears!(electric);
+
+        let gas_cfg = gb_config(10_000.0, 0.8);
+        let mut gas = GasBoiler::new(gas_cfg.clone());
+        gas.init(&gas_cfg, &environment).unwrap();
+        assert_flag_clears!(gas);
     }
 
     #[test]

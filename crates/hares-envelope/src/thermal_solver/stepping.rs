@@ -3075,14 +3075,16 @@ impl ThermalSolver {
             &mut self.non_port_zone_input_buf,
         );
         // Record each zone's non-HVAC convective share of the sensible input
-        // column for cycling duty (`non_hvac_zone_inputs`): the full port
-        // accumulation (this step's equipment has stepped) minus the HVAC
-        // categories. The sequential-allocation residual is subtracted
-        // alongside the physical HVAC categories, so the solver treats it as
-        // HVAC service rather than crediting it to a non-HVAC gain. The
-        // prepare phase's partial accumulation does not write this estimate;
-        // the ideal-capacity solve nets `non_hvac_port_input_w` plus
-        // `late_non_hvac_port_input_delta` at the zone column instead.
+        // column (`non_hvac_zone_inputs`): the full port accumulation (this
+        // step's equipment has stepped) minus the HVAC categories. The
+        // sequential-allocation residual is subtracted alongside the physical
+        // HVAC categories, so the solver treats it as HVAC service rather
+        // than crediting it to a non-HVAC gain. Retained for legacy snapshot
+        // compatibility and round-tripped through `ThermalSnapshot`; built-in
+        // HVAC no longer consumes it. The prepare phase's partial accumulation
+        // does not write this estimate; the ideal-capacity solve nets
+        // `non_hvac_port_input_w` plus `late_non_hvac_port_input_delta` at the
+        // zone column instead.
         if ports.thermal.is_empty() {
             self.non_hvac_zone_input_w.clear();
         } else {

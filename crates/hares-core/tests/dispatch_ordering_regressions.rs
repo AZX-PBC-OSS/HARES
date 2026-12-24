@@ -828,13 +828,11 @@ fn ashp_er_soft_timeout_holds_for_the_configured_steps_in_a_dwelling() {
     );
 }
 
-/// `TwoSpeedTime` cooling escalates from low to high stage across steps inside
-/// a real dwelling: the wrong-way check reads the previous step's zone
-/// temperature, so a zone still warming while cooling drives the high stage.
+/// A 60 s two-speed cooler follows the solver-driven ideal bracket: under an
+/// over-capacity call the first cooling step lands on the top stage instead of
+/// the retired non-ideal `TwoSpeedTime` low-stage cycle start.
 #[test]
-fn two_speed_time_cooling_escalates_across_steps_in_a_dwelling() {
-    // A 60 s step keeps the two-speed cooler out of the coarse-timestep
-    // auto-ideal path so its declared `TwoSpeedTime` mode runs.
+fn two_speed_cooling_follows_the_solver_bracket_at_60s_in_a_dwelling() {
     let (_dir, mut dwelling) = hvac_assembled::build_with_overrides_at(
         &assembled_two_speed_ac_hpxml(),
         40.0,
@@ -865,12 +863,15 @@ fn two_speed_time_cooling_escalates_across_steps_in_a_dwelling() {
         .map(|(_, speed)| *speed)
         .expect("the cooler must run at least one cooling step in the hot window");
     assert_eq!(
-        first_cooling_speed, 0.0,
-        "a fresh TwoSpeedTime cycle must start on the low stage, got {observations:?}"
+        first_cooling_speed, 1.0,
+        "the 60 s over-capacity call must take the solver's top stage, not a \
+         low-stage cycle start, got {observations:?}"
     );
     assert!(
-        observations.iter().any(|(_, speed)| *speed == 1.0),
-        "a zone still warming while cooling must escalate to the high stage, got {observations:?}"
+        observations
+            .iter()
+            .any(|(mode, speed)| *mode == Some(OperatingMode::Cooling) && *speed == 1.0),
+        "the assembled 60 s cooler must reach the top stage, got {observations:?}"
     );
 }
 

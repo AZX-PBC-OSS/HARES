@@ -2501,6 +2501,7 @@ fn try_build_gas_furnace_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
     };
     Ok(
@@ -2560,6 +2561,7 @@ fn try_build_electric_furnace_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
         secondary_pf: secondary_pf_from_params(params, name)?,
     };
@@ -2643,6 +2645,7 @@ fn try_build_gas_boiler_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
         // Condensing mode inferred from AFUE > 0.90 (OCHRE convention).
         // OCHRE HVAC.py GasBoiler class: `condensing = eir_max < 1 / 0.9`.
@@ -2733,6 +2736,7 @@ fn try_build_electric_boiler_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
         secondary_pf: secondary_pf_from_params(params, name)?,
     };
@@ -2776,6 +2780,7 @@ fn try_build_electric_baseboard_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
     };
     Ok(
@@ -2824,6 +2829,7 @@ fn try_build_ideal_hvac_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
         deadband_c: params.get("deadband_c").and_then(Value::as_f64),
         n_speeds: Some(n_speeds_from_params(name, params)?),
@@ -2961,6 +2967,7 @@ fn try_build_central_ac_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
         hysteresis_c: None,
         airflow_m3_s_per_w: Some(airflow_m3_s_per_w),
@@ -3099,6 +3106,7 @@ fn try_build_room_ac_config(
             heating_setpoint_source,
             cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
             cooling_setpoint_source,
+            ..HvacSetpointConfig::default()
         },
         hysteresis_c: None,
         airflow_m3_s_per_w: Some(airflow_m3_s_per_w),
@@ -3463,6 +3471,7 @@ fn try_build_heat_pump_heater_config(
                 heating_setpoint_source,
                 cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
                 cooling_setpoint_source,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: None,
             duct,
@@ -3763,6 +3772,7 @@ fn try_build_heat_pump_cooler_config(
                 heating_setpoint_source,
                 cooling_setpoint_c: static_setpoint_from_source(&cooling_setpoint_source),
                 cooling_setpoint_source,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: None,
             duct,
@@ -12974,8 +12984,10 @@ mod tests {
             humidity: vec![HumidityAccumulator::new(ZoneId(1))],
             ..PortSlots::default()
         };
+        // Cooling takes the negative capacity sign: a large cooling request
+        // drives the coil to its rated full-load state at the AHRI conditions.
         let _ = eq.apply_control_unchecked(&ControlSignal::IdealCapacity {
-            capacity_w: f64::MAX,
+            capacity_w: -20_000.0,
             degraded: false,
         });
         eq.update_control(&env);

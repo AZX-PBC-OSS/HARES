@@ -250,10 +250,10 @@ fn simple_heating_classes_refuse_previous_checkpoint_versions() {
     }
 }
 
-/// The ideal-HVAC mode toggle also survives a fresh `init` without a rank
-/// leaking across: the mode is cleared on init and the rank re-read.
+/// Re-initializing simple heating keeps the unified ideal-control routing
+/// while re-reading the configured sequence rank.
 #[test]
-fn init_clears_a_stale_sequential_mode() {
+fn init_keeps_simple_heating_on_unified_ideal_control() {
     let cfg = config_with_rank("Electric Baseboard", Some(2));
     let env = env_for_class(18.0, 8.0);
     let mut eq = EquipmentRegistry::new()
@@ -264,8 +264,8 @@ fn init_clears_a_stale_sequential_mode() {
     eq.init(&cfg, &env).unwrap();
     eq.prepare_control(&env);
     assert!(
-        eq.ideal_target().is_none(),
-        "re-init must clear the transient sequential mode"
+        eq.ideal_target().is_some(),
+        "re-init must keep simple heating on ideal control at every timestep"
     );
     assert_eq!(eq.hvac_sequence_rank(), Some(2));
 }

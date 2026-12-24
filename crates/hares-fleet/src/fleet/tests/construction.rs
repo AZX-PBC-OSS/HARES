@@ -705,6 +705,21 @@ fn from_resstock_seed_partitions_the_stochastic_draws() {
         .expect("fleet construction")
     };
     let run = |fleet: &Fleet| {
+        // This test isolates the master seed's partitioning of the stochastic
+        // draws; warm-up is orthogonal here. The unified 60 s cooling control
+        // holds the cooling setpoint inside the thermostat deadband, and this
+        // fixture's repeated-day warm-up limit-cycles near the turn-off edge,
+        // so the seed comparison runs with warm-up disabled on the same
+        // seeded configs the ResStock constructor built.
+        let configs = fleet
+            .home_configs()
+            .into_iter()
+            .map(|mut config| {
+                config.settings.sim_config.warmup = hares_input::Warmup::Disabled;
+                config
+            })
+            .collect();
+        let fleet = Fleet::from_buildings(configs).expect("the seeded configs carry unique homes");
         fleet
             .simulate(
                 &crate::fold::FleetReport {

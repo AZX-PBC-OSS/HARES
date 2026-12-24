@@ -162,6 +162,11 @@ fn er_only_operation_leaves_compressor_off_and_draws_full_crankcase() {
         mode: OperatingMode::HeatingER,
     })
     .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 4_000.0,
+        degraded: false,
+    })
+    .unwrap();
     step_once(&mut eq, &environment);
 
     assert_eq!(

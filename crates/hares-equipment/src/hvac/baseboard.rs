@@ -50,8 +50,10 @@ pub struct ElectricBaseboard {
     eir: f64,
     operating_mode: OperatingMode,
     run_time_s: f64,
-    /// Cached by the current control pair; true when timestep >= 5 min
-    /// so ideal_target() can participate in the solver feedback loop.
+    /// Cached by the current control pair from
+    /// `HvacEquipment::use_ideal_capacity`; simple heating always routes
+    /// through ideal-capacity control so `ideal_target()` participates in the
+    /// solver feedback loop at every timestep.
     use_ideal: bool,
     /// External ModeOverride control (sticky).
     mode_override: Option<OperatingMode>,
@@ -330,6 +332,8 @@ impl Equipment for ElectricBaseboard {
         dt: Duration,
         ports: &mut PortSlots,
     ) -> std::result::Result<(), HaresError> {
+        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.control_forced_off = false;
         if let Some(err) = self.hvac.take_control_error() {
             return Err(err);
         }
@@ -611,7 +615,12 @@ impl Equipment for ElectricBaseboard {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
+        self.hvac.runtime.ideal_capacity_signal_arrived = false;
+        self.hvac.control_forced_off = false;
         self.telemetry.insert(tk::ELECTRIC_KW, decoded.electric_w);
         self.telemetry
             .insert(tk::THERMAL_OUTPUT_W, decoded.thermal_output_w);
@@ -654,6 +663,7 @@ impl Equipment for ElectricBaseboard {
             &mut self.mode_override,
             &mut self.dr_level,
             &mut self.dr_duration_remaining_s,
+            &mut self.hvac.control_forced_off,
             signal,
             "Electric Baseboard",
         )? {
@@ -697,12 +707,19 @@ impl Equipment for ElectricBaseboard {
 
     fn ideal_capacity_has_delivery(
         &self,
-        _env: &EnvironmentState,
+        env: &EnvironmentState,
         _target_c: f64,
         solved_capacity_w: f64,
     ) -> bool {
         let forced_off =
-            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level);
+            simple_heating_ideal_forced_off(&self.hvac, self.mode_override, self.dr_level)
+                || simple_heating_forced_off(
+                    &self.hvac,
+                    env,
+                    self.electrical_bus_id(),
+                    self.mode_override,
+                    self.dr_level,
+                );
         !forced_off
             && simple_heating_ideal_capacity_has_delivery(
                 &self.hvac,
@@ -1059,6 +1076,44 @@ mod tests {
     }
 
     #[test]
+    fn checkpoint_restore_preserves_min_on_hold() {
+        let mut typed = ElectricBaseboardConfig {
+            zone_id: Some(1),
+            capacity_w: 3_000.0,
+            ..ElectricBaseboardConfig::default()
+        };
+        typed.setpoint.min_on_time_s = Some(180.0);
+        let cfg = EquipmentConfig::from_typed(
+            "Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            typed,
+        )
+        .unwrap();
+        let initial = env(18.0);
+        let mut continuous = ElectricBaseboard::new(cfg.clone());
+        continuous.init(&cfg, &initial).unwrap();
+        assert_eq!(continuous.update_control(&initial), OperatingMode::Heating);
+        let checkpoint = continuous.save_state().unwrap();
+
+        let mut held = env(30.0);
+        held.current_time += ChronoDuration::seconds(60);
+        assert_eq!(continuous.update_control(&held), OperatingMode::Heating);
+        let mut restored = ElectricBaseboard::new(cfg.clone());
+        restored.init(&cfg, &held).unwrap();
+        restored.load_state(&checkpoint).unwrap();
+        assert_eq!(
+            restored.update_control(&held),
+            OperatingMode::Heating,
+            "restore must preserve the initial on-mode timestamp"
+        );
+
+        let mut released = held;
+        released.current_time += ChronoDuration::seconds(120);
+        assert_eq!(continuous.update_control(&released), OperatingMode::Off);
+        assert_eq!(restored.update_control(&released), OperatingMode::Off);
+    }
+
+    #[test]
     fn state_round_trip_preserves_mode() {
         let cfg = config(3_000.0);
         let mut eq = ElectricBaseboard::new(cfg.clone());
@@ -1240,6 +1295,66 @@ mod tests {
         eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
         assert_eq!(ports.thermal[0].sensible_gain_w, 0.0);
         assert_eq!(ports.electrical.net_active_w(), 0.0);
+    }
+
+    /// The transient arrival flag is consumed by a successful step and is
+    /// cleared on the early control-error exit, checkpoint restore, and the
+    /// warm-up stochastic reset.
+    #[test]
+    fn baseboard_arrival_flag_clears_on_step_error_restore_and_reset() {
+        let environment = env(18.0);
+        let cfg = config(3_000.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &environment).unwrap();
+
+        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.step(
+            &environment,
+            Duration::from_secs(60),
+            &mut PortSlots::from_declarations(eq.ports()),
+        )
+        .unwrap();
+        assert!(
+            !eq.hvac.runtime.ideal_capacity_signal_arrived,
+            "a completed step must consume the arrival flag"
+        );
+
+        let state = eq.save_state().unwrap();
+        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.hvac
+            .record_control_error(HaresError::Equipment("parked test error".to_string()));
+        assert!(
+            eq.step(
+                &environment,
+                Duration::from_secs(60),
+                &mut PortSlots::from_declarations(eq.ports()),
+            )
+            .is_err(),
+            "the parked control error must fail the step"
+        );
+        assert!(
+            !eq.hvac.runtime.ideal_capacity_signal_arrived,
+            "the early control-error exit must clear the arrival flag"
+        );
+
+        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        eq.hvac.control_forced_off = true;
+        eq.load_state(&state).unwrap();
+        assert!(
+            !eq.hvac.runtime.ideal_capacity_signal_arrived,
+            "checkpoint restore must clear the arrival flag"
+        );
+        assert!(
+            !eq.hvac.control_forced_off,
+            "checkpoint restore must clear the prepared forced-off cache"
+        );
+
+        eq.hvac.runtime.ideal_capacity_signal_arrived = true;
+        Equipment::reset_stochastic_state(&mut eq);
+        assert!(
+            !eq.hvac.runtime.ideal_capacity_signal_arrived,
+            "the warm-up reset must clear the arrival flag"
+        );
     }
 
     #[test]

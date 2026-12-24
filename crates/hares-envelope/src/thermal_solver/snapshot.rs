@@ -138,8 +138,9 @@ pub struct ThermalSnapshot {
     /// the degraded fallback once failures reach the threshold.
     pub last_good_capacity_w: Vec<(ZoneId, f64)>,
     /// Per-zone non-HVAC convective port share of the zone sensible input
-    /// column (W) from the last integrate, sorted by zone. Cycling equipment
-    /// nets this share out of its band-position duty.
+    /// column (W) from the last integrate, sorted by zone. Retained for
+    /// legacy snapshot schema compatibility; built-in HVAC no longer
+    /// consumes it.
     pub non_hvac_zone_input_w: Vec<(ZoneId, f64)>,
     /// Per-zone non-port environmental zone-column injection (W) from the
     /// last committed prepare or integrate, sorted by zone: window solar air

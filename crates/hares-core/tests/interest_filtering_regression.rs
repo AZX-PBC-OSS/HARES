@@ -17,9 +17,9 @@ use hares_core::Dwelling;
 use hares_core::actor::{Actor, ActorInterest};
 use hares_equipment::Equipment;
 use hares_types::{
-    ControlCapabilities, CoreCapabilities, CoreOutput, CoreState, EndUse, EnvironmentState,
-    EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError, OperatingMode,
-    PortSlots, Telemetry, TelemetryField, ZoneId,
+    ControlCapabilities, ControlSignal, CoreCapabilities, CoreOutput, CoreState, EndUse,
+    EnvironmentState, EquipmentDescriptor, EquipmentId, ExecutionStage, FuelType, HaresError,
+    OperatingMode, PortSlots, Telemetry, TelemetryField, ZoneId,
 };
 
 // ---------------------------------------------------------------------------
@@ -525,6 +525,19 @@ fn equipment_mode_change_interest_wakes_the_changed_equipments_watcher() {
 
     let mut prev_furnace_calls = 0usize;
     for step in 1..=STEPS {
+        // The unified 60 s heating controller holds the setpoint every step
+        // with no mode transition of its own; a bounded forced-off window
+        // gives the watcher the mid-run transition its contract observes.
+        match step {
+            6 => dwelling.apply_control(
+                &furnace_name,
+                ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                },
+            ),
+            8 => dwelling.apply_control(&furnace_name, ControlSignal::ModeOverrideRelease),
+            _ => {}
+        }
         dwelling.step().expect("step");
         furnace_modes.push(mode_of(&dwelling, &furnace_name));
         other_modes.push(mode_of(&dwelling, &other_name));

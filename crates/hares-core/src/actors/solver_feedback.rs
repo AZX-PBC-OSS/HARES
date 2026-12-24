@@ -1,14 +1,9 @@
-//! SolverFeedbackActor: bridges thermal solver to IdealHvac equipment.
+//! SolverFeedbackActor: bridges the thermal solver to ideal-capacity equipment.
 //!
 //! Collects ideal capacity targets from equipment (via `ideal_target()` or
 //! `ideal_band_targets()`), calls the solver to back-compute the required
 //! capacity, and dispatches
 //! `IdealCapacity` signals through the standard Actor::decide() interface.
-//!
-//! It also dispatches each zone's non-HVAC share of the sensible input
-//! column (the solver's last-integrate split) to the zone's cycling
-//! equipment, so the band-position duty estimate nets the same share out
-//! of its delivery that the ideal solve nets out of its capacity.
 //!
 //! Uses equipment indices internally and pre-cached `DispatchTarget`s
 //! (set once via `set_dispatch_targets()`) to minimize per-step work.
@@ -17,12 +12,12 @@
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
 use hares_envelope::ThermalSolver;
 use hares_equipment::Equipment;
-use hares_types::{ControlSignal, EnvironmentState, TelemetryField, ZoneId};
+use hares_types::{ControlSignal, EnvironmentState, TelemetryField};
 
 use crate::Actor;
 use crate::dwelling::sequential_hvac::SequentialDeliveryScales;
 
-/// Actor that bridges thermal solver back-solve to IdealHvac equipment.
+/// Actor that bridges the thermal solver back-solve to ideal-capacity equipment.
 ///
 /// Stored as a typed field on `Dwelling` (not in the generic `actors` Vec)
 /// so the dwelling can call `collect_and_solve()` with typed access before
@@ -31,9 +26,6 @@ pub struct SolverFeedbackActor {
     /// Pre-allocated buffer for pending ideal capacity dispatches.
     /// Each entry is (equipment_index, target_c, capacity_w, degraded).
     pending: Vec<(usize, f64, f64, bool)>,
-    /// Pre-allocated buffer for pending non-HVAC share dispatches.
-    /// Each entry is (equipment_index, zone, non_hvac_input_w).
-    pending_shares: Vec<(usize, ZoneId, f64)>,
     /// Pre-cached dispatch targets indexed by equipment position.
     /// Set once at init via `set_dispatch_targets()`, avoids per-step name cloning.
     dispatch_targets: Vec<DispatchTarget>,
@@ -51,7 +43,6 @@ impl SolverFeedbackActor {
     pub fn new() -> Self {
         Self {
             pending: Vec::with_capacity(4),
-            pending_shares: Vec::with_capacity(8),
             dispatch_targets: Vec::new(),
             sequential_delivery_scales: Vec::new(),
         }
@@ -85,17 +76,13 @@ impl SolverFeedbackActor {
         solver: &mut ThermalSolver,
     ) {
         self.collect_ideal_capacities_only(equipment, solver);
-        self.collect_shares(equipment, solver);
     }
 
-    /// Re-solve only the ideal-capacity targets, leaving the pending
-    /// non-HVAC share signals untouched.
+    /// Re-solve only the ideal-capacity targets.
     ///
     /// The step pipeline's rare post-Step-2a actor-override reconciliation
     /// calls this to re-size the ideal solve under the corrected window
     /// state, then dispatches through [`Self::decide_ideal_capacities_only`].
-    /// The shares were already dispatched in the step's main pass and must
-    /// not be re-emitted.
     pub fn collect_ideal_capacities_only(
         &mut self,
         equipment: &[Box<dyn Equipment>],
@@ -168,9 +155,10 @@ impl SolverFeedbackActor {
         })
     }
 
-    /// Queue only the pending ideal-capacity signals, leaving the pending
-    /// non-HVAC shares for a later [`Actor::decide`] pass. Used by the
-    /// pipeline's reconciliation path, which already dispatched the shares.
+    /// Queue the pending ideal-capacity signals directly into `out`.
+    ///
+    /// Used by the pipeline's reconciliation path, which has already run the
+    /// step's main pass and must dispatch only the re-solved capacities.
     pub fn decide_ideal_capacities_only(&mut self, out: &mut Vec<DispatchRequest>) {
         for (idx, _target_c, capacity_w, degraded) in self.pending.drain(..) {
             let Some(target) = self.dispatch_targets.get(idx) else {
@@ -181,6 +169,10 @@ impl SolverFeedbackActor {
                 );
                 continue;
             };
+            // `Schedule` tier matches the central `From<&ControlSignal>
+            // for PriorityTier` mapping. Solver feedback operates at the
+            // normal schedule level; user overrides and grid DR signals
+            // take precedence over solver-computed ideal capacity.
             out.push(DispatchRequest {
                 target: target.clone(),
                 signal: ControlSignal::IdealCapacity {
@@ -189,32 +181,6 @@ impl SolverFeedbackActor {
                 },
                 priority: PriorityTier::Schedule,
             });
-        }
-    }
-
-    /// Collect the per-zone non-HVAC shares for every cycling-class
-    /// thermostat equipment.
-    ///
-    /// Each cycling unit receives every zone's share and keeps only its own
-    /// served zone's at apply time. The ideal controllers hold their
-    /// setpoints through the solver's own netted dispatch and the tank
-    /// thermostats are not zone-air equipment, so neither consumes the
-    /// share. The signals queue with the step's other actor signals and
-    /// apply before the dispatch pass's `update_control` re-run, so the
-    /// cycling duty sees the same share the ideal solve used.
-    pub fn collect_shares(&mut self, equipment: &[Box<dyn Equipment>], solver: &ThermalSolver) {
-        self.pending_shares.clear();
-        let shares = solver.non_hvac_zone_inputs();
-        if shares.is_empty() {
-            return;
-        }
-        for (idx, eq) in equipment.iter().enumerate() {
-            if eq.thermostat_band_class() != Some(hares_types::ThermostatBandClass::Cycling) {
-                continue;
-            }
-            for (&zone, &watts) in shares {
-                self.pending_shares.push((idx, zone, watts));
-            }
         }
     }
 
@@ -274,43 +240,7 @@ impl Actor for SolverFeedbackActor {
     }
 
     fn decide(&mut self, _env: &EnvironmentState, out: &mut Vec<DispatchRequest>) {
-        for (idx, zone, watts) in self.pending_shares.drain(..) {
-            let Some(target) = self.dispatch_targets.get(idx) else {
-                tracing::warn!(
-                    idx,
-                    len = self.dispatch_targets.len(),
-                    "dispatch_targets not synced with equipment"
-                );
-                continue;
-            };
-            out.push(DispatchRequest {
-                target: target.clone(),
-                signal: ControlSignal::NonHvacZoneInput { zone, watts },
-                priority: PriorityTier::Schedule,
-            });
-        }
-        for (idx, _target_c, capacity_w, degraded) in self.pending.drain(..) {
-            let Some(target) = self.dispatch_targets.get(idx) else {
-                tracing::warn!(
-                    idx,
-                    len = self.dispatch_targets.len(),
-                    "dispatch_targets not synced with equipment"
-                );
-                continue;
-            };
-            // `Schedule` tier — matches the central `From<&ControlSignal>
-            // for PriorityTier` mapping. Solver feedback operates at the
-            // normal schedule level; user overrides and grid DR signals
-            // take precedence over solver-computed ideal capacity.
-            out.push(DispatchRequest {
-                target: target.clone(),
-                signal: ControlSignal::IdealCapacity {
-                    capacity_w,
-                    degraded,
-                },
-                priority: PriorityTier::Schedule,
-            });
-        }
+        self.decide_ideal_capacities_only(out);
     }
 }
 

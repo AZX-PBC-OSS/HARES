@@ -70,6 +70,21 @@ The per-metric checks are:
 - `peak_hvac_power_relative_percent`: the maximum HVAC electric power.
 - `ev_soc_mae_absolute`: the EV state of charge on the four EV fixtures.
 
+## Reference generation
+
+`tests/python/generate_parity_reference.py` regenerates every
+`reference_output.parquet` from the fixture's `building.xml`, `schedule.csv`,
+`weather.epw`, and `config.toml`. OCHRE's single- and two-speed HVAC defaults to discrete bang-bang thermostat
+cycling below a 5-minute timestep (`use_ideal_capacity = False`), whereas
+HARES's unified sub-300 s controller holds the load-to-setpoint path through
+the thermostat deadband. The generator therefore sets OCHRE's
+`use_ideal_capacity = True` for `HVAC Heating` and `HVAC Cooling` only
+(`OCHRE_HVAC_EQUIPMENT_OVERRIDES`), putting both comparators on the same
+control-law premise. Water heaters keep OCHRE's default path because HARES's
+water-heater behavior is unchanged. Regeneration pins numpy's seed and
+`PYTHONHASHSEED=0`, writes sorted columns, and re-running over the corpus
+produces byte-identical parquet files.
+
 ## Water-heating resolution
 
 HARES reads its water-heating electric end-use aggregate
@@ -106,8 +121,10 @@ runs at least 30 steps in `OperatingMode::HeatPumpWH` with no
 delivers more heat than the running compressor's capacity. The fixture
 prints its observed counts on the `hpwh_active_steps` line.
 
-Its water-heating residual passes under the global `0.5 %` water-heater
-band with no per-fixture override. HARES evaluates the compressor's
+With the reference generated on OCHRE's ideal load-to-setpoint HVAC path (see
+"Reference generation"), its water-heating residual passes under the global
+`0.5 %` water-heater band with no per-fixture override: HARES and OCHRE agree
+to about 0.0007% over the cold-start hour. HARES evaluates the compressor's
 wet-bulb input at the zone wet bulb, which the CZ4A Jan 1 midnight window
 puts at 3.84-4.45 C (mean 4.06 C); the HPWH curve domain is
 `DEFAULT_INLET_WET_BULB_BOUNDS_C = (0.0, 100.0)` C in

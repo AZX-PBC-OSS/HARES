@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use chrono::Duration as ChronoDuration;
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::constants::CFM_PER_M3_S;
 use hares_types::{
@@ -537,13 +536,12 @@ pub struct HvacRuntimeState {
     /// step without mutating `runtime_setpoints` (which is reserved for
     /// `ThermalSetpoint`/`ThermalSetpointDelta` signals).
     pub dr_setpoint_offset_c: f64,
-    /// The served zone's non-HVAC share of the sensible input column (W),
-    /// dispatched every step by the solver-feedback actor. The cycling duty
-    /// arms net it out of the band-position estimate; the ideal path applies
-    /// the same correction inside the solver's capacity dispatch. Not
-    /// checkpointed: the actor re-dispatches every step, so a restored run
-    /// refills it before the next duty evaluation.
-    pub non_hvac_input_w: f64,
+    /// Whether an `IdealCapacity` signal arrived for the current step.
+    /// Simple heating equipment uses this transient flag to distinguish a
+    /// solver-driven step from a standalone direct call. Not checkpointed:
+    /// each equipment step clears it on every exit path, and restore/reset
+    /// clear it so a previous run cannot leak an arrival.
+    pub ideal_capacity_signal_arrived: bool,
     /// The capacity-fraction caches ([`capacity_fractions_for`]'s output
     /// for the config's heating and cooling capacity lists): config-frozen
     /// data. The equipment-specific inits set the capacity lists after
@@ -616,7 +614,9 @@ pub struct HvacEquipment {
     /// `prepare_control` and `update_control` from this step's outage,
     /// unavailable-period, safety-cutoff, demand-response, and override
     /// gates. Read by `ideal_capacity_has_delivery` to refuse delivery from
-    /// a unit a late solver signal cannot re-arm; never checkpointed.
+    /// a unit a late solver signal cannot re-arm; never checkpointed. Simple
+    /// heating consumes it at the step boundary and invalidates it on mode/DR
+    /// signals and restore so a request cannot inherit a superseded decision.
     pub control_forced_off: bool,
     /// HPXML per-axis source-sequence rank, read from the config at init and
     /// `None` for programmatic equipment. The sequential-allocation planner
@@ -685,6 +685,7 @@ impl HvacEquipment {
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
         self.control_forced_off = false;
+        self.runtime.ideal_capacity_signal_arrived = false;
     }
 
     /// Resets every elapsed equipment-local timer, shared control baseline
@@ -707,7 +708,7 @@ impl HvacEquipment {
         self.runtime.time_at_current_speed_s = 0.0;
         self.runtime.prev_zone_temp_c = None;
         self.runtime.dr_setpoint_offset_c = 0.0;
-        self.runtime.non_hvac_input_w = 0.0;
+        self.runtime.ideal_capacity_signal_arrived = false;
         self.runtime.heating_capacity_fractions.clear();
         self.runtime.cooling_capacity_fractions.clear();
         self.control.max_capacity_fraction = 1.0;
@@ -933,7 +934,7 @@ impl HvacEquipment {
                 time_at_current_speed_s: 0.0,
                 prev_zone_temp_c: None,
                 dr_setpoint_offset_c: 0.0,
-                non_hvac_input_w: 0.0,
+                ideal_capacity_signal_arrived: false,
                 heating_capacity_fractions: Vec::new(),
                 cooling_capacity_fractions: Vec::new(),
             },
@@ -1373,11 +1374,24 @@ impl HvacEquipment {
         }
         self.config.min_time_per_speed_s =
             extract_numeric(config, "min_time_per_speed_s").unwrap_or(300.0);
-        // 0.0 = disabled (no compressor-level on/off hold). Configure via
-        // "min_on_time_s" / "min_off_time_s" keys.
-        self.thermostat_fsm.min_on_time_s = extract_numeric(config, "min_on_time_s").unwrap_or(0.0);
-        self.thermostat_fsm.min_off_time_s =
-            extract_numeric(config, "min_off_time_s").unwrap_or(0.0);
+        // 0.0 = disabled (no compressor-level on/off hold). The thermostat's
+        // setpoint block carries the configured holds; reject a non-finite or
+        // negative value at init rather than driving the lockout clock with it.
+        let min_on_time_s = extract_numeric(config, "min_on_time_s").unwrap_or(0.0);
+        let min_off_time_s = extract_numeric(config, "min_off_time_s").unwrap_or(0.0);
+        for (key, value) in [
+            ("min_on_time_s", min_on_time_s),
+            ("min_off_time_s", min_off_time_s),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(hares_types::HaresError::Equipment(format!(
+                    "{}: {key} must be finite and >= 0.0, got {value}",
+                    config.name
+                )));
+            }
+        }
+        self.thermostat_fsm.min_on_time_s = min_on_time_s;
+        self.thermostat_fsm.min_off_time_s = min_off_time_s;
 
         // Flow-fraction quadratic coefficients: OCHRE HVAC.py `cap_ff` / `eir_ff`.
         // A single entry broadcasts across every speed stage; a multi-entry
@@ -1548,10 +1562,12 @@ impl HvacEquipment {
             let cool_turn_on = sp.cooling_c + hysteresis * (1.0 - offset);
             if self.config.equipment_type.is_heating() {
                 if zone_temp < heat_turn_on {
-                    self.thermostat_fsm.mode = ThermostatMode::Heating;
+                    self.thermostat_fsm
+                        .set_mode(ThermostatMode::Heating, env.current_time);
                 }
             } else if zone_temp > cool_turn_on {
-                self.thermostat_fsm.mode = ThermostatMode::Cooling;
+                self.thermostat_fsm
+                    .set_mode(ThermostatMode::Cooling, env.current_time);
             }
         }
 
@@ -1573,15 +1589,17 @@ impl HvacEquipment {
         if self.thermostat_fsm.apply_thermal_setpoint_signal(signal)? {
             return Ok(());
         }
-        if let ControlSignal::MaxCapacityFraction { fraction } = signal {
-            self.control.max_capacity_fraction = *fraction;
-        }
-        if let ControlSignal::NonHvacZoneInput { zone, watts } = signal {
-            // A share addressed to another zone's equipment is ignored: the
-            // dispatcher sends every zone's share to every thermostat unit.
-            if self.config.zone_id == Some(*zone) {
-                self.runtime.non_hvac_input_w = *watts;
+        match signal {
+            ControlSignal::MaxCapacityFraction { fraction } => {
+                self.control.max_capacity_fraction = *fraction;
             }
+            // Built-in HVAC runs solver-driven load-to-setpoint control at
+            // every timestep, so the legacy per-zone non-HVAC share has no
+            // built-in consumer. Accept it as a documented no-op so
+            // controllers and custom equipment using the signal stay
+            // compatible.
+            ControlSignal::NonHvacZoneInput { .. } => {}
+            _ => {}
         }
         Ok(())
     }
@@ -1622,40 +1640,31 @@ impl HvacEquipment {
             })
     }
 
-    pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+    pub fn use_ideal_capacity(&self, _env: &EnvironmentState) -> bool {
         if self.force_ideal_capacity {
             return true;
         }
-        let variable_speed_mode = matches!(
-            self.config.speed_control_mode,
-            SpeedControlMode::VariableSpeedIdeal
-        );
-        let has_four_plus_stages = self
-            .config
-            .heating_capacities_w
-            .len()
-            .max(self.config.cooling_capacities_w.len())
-            >= 4;
-        let coarse_auto =
-            env.time_res >= ChronoDuration::seconds(IDEAL_CAPACITY_TIME_RES_THRESHOLD_S);
-        // Coarse-timestep auto-ideal is only valid for equipment paths that
-        // implement ideal-capacity signal handling.
-        let supports_auto_ideal = matches!(
-            self.config.equipment_type,
-            HvacEquipmentType::AcCooler
-                | HvacEquipmentType::AshpHeatPumpCooling
-                | HvacEquipmentType::MiniSplitCool
-                | HvacEquipmentType::AshpHeatPumpOnly
-                | HvacEquipmentType::AshpHeatPumpAux
-                | HvacEquipmentType::MiniSplitHeat
-                | HvacEquipmentType::GasFurnace
-                | HvacEquipmentType::ElectricFurnace
-                | HvacEquipmentType::Baseboard
-                | HvacEquipmentType::Boiler
-                | HvacEquipmentType::Other
-        );
-        let auto_ideal =
-            (coarse_auto || variable_speed_mode || has_four_plus_stages) && supports_auto_ideal;
+        let auto_ideal = match self.config.equipment_type {
+            // Every real HVAC class runs solver-driven load-to-setpoint
+            // control at every timestep.
+            HvacEquipmentType::GasFurnace
+            | HvacEquipmentType::ElectricFurnace
+            | HvacEquipmentType::Baseboard
+            | HvacEquipmentType::Boiler
+            | HvacEquipmentType::AcCooler
+            | HvacEquipmentType::AshpHeatPumpCooling
+            | HvacEquipmentType::MiniSplitCool
+            | HvacEquipmentType::GshpHeatPumpCooling
+            | HvacEquipmentType::WshpHeatPumpCooling
+            | HvacEquipmentType::AshpHeatPumpOnly
+            | HvacEquipmentType::AshpHeatPumpAux
+            | HvacEquipmentType::MiniSplitHeat
+            | HvacEquipmentType::GshpHeatPumpHeating
+            | HvacEquipmentType::WshpHeatPumpHeating => true,
+            // `Other` is the generic placeholder with no auto-ideal path of
+            // its own; the thermostat config flag remains its opt-in.
+            HvacEquipmentType::Other => false,
+        };
         self.thermostat_fsm.thermostat.use_ideal_capacity || auto_ideal
     }
 
@@ -3008,6 +3017,82 @@ mod tests {
     }
 
     #[test]
+    fn simple_heating_always_uses_ideal_capacity_across_resolutions() {
+        for eq_type in [
+            HvacEquipmentType::GasFurnace,
+            HvacEquipmentType::ElectricFurnace,
+            HvacEquipmentType::Baseboard,
+            HvacEquipmentType::Boiler,
+        ] {
+            let env_fine = env(18.0, 60, 0);
+            let mut hvac = HvacEquipment::new(eq_type, ZoneId(1));
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?} must use ideal capacity at fine timesteps"
+            );
+            for secs in [240, 300, 900] {
+                assert!(
+                    hvac.use_ideal_capacity(&env(18.0, secs, 0)),
+                    "{eq_type:?} must use ideal capacity at {secs} s"
+                );
+            }
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = false;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: routing must not depend on the thermostat config flag"
+            );
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: ThermostatConfig::use_ideal_capacity OR semantics must stay intact"
+            );
+        }
+
+        let forced = HvacEquipment {
+            force_ideal_capacity: true,
+            ..HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1))
+        };
+        assert!(
+            forced.use_ideal_capacity(&env(26.0, 60, 0)),
+            "force_ideal_capacity must still force ideal capacity at fine timesteps"
+        );
+    }
+
+    #[test]
+    fn cooling_equipment_always_uses_ideal_capacity_across_resolutions() {
+        for eq_type in [
+            HvacEquipmentType::AcCooler,
+            HvacEquipmentType::AshpHeatPumpCooling,
+            HvacEquipmentType::MiniSplitCool,
+            HvacEquipmentType::GshpHeatPumpCooling,
+            HvacEquipmentType::WshpHeatPumpCooling,
+        ] {
+            let env_fine = env(26.0, 60, 0);
+            let mut hvac = HvacEquipment::new(eq_type, ZoneId(1));
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?} must use ideal capacity at fine timesteps"
+            );
+            for secs in [240, 300, 900] {
+                assert!(
+                    hvac.use_ideal_capacity(&env(26.0, secs, 0)),
+                    "{eq_type:?} must use ideal capacity at {secs} s"
+                );
+            }
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = false;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: routing must not depend on the thermostat config flag"
+            );
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: ThermostatConfig::use_ideal_capacity OR semantics must stay intact"
+            );
+        }
+    }
+
+    #[test]
     fn variable_speed_cooling_always_uses_ideal_capacity() {
         let env = env(26.0, 60, 0);
 
@@ -3027,14 +3112,51 @@ mod tests {
     }
 
     #[test]
-    fn four_stage_minisplit_heating_auto_enables_ideal_capacity() {
-        let env = env(17.0, 60, 0);
-        let mut minisplit_heat = HvacEquipment::new(HvacEquipmentType::MiniSplitHeat, ZoneId(1));
-        minisplit_heat.config.speed_control_mode = SpeedControlMode::MultiSpeedInterpolated;
-        minisplit_heat.config.heating_capacities_w = vec![2500.0, 5000.0, 7500.0, 10_000.0];
+    fn heat_pump_heating_always_uses_ideal_capacity_across_resolutions() {
+        for eq_type in [
+            HvacEquipmentType::AshpHeatPumpOnly,
+            HvacEquipmentType::AshpHeatPumpAux,
+            HvacEquipmentType::MiniSplitHeat,
+            HvacEquipmentType::GshpHeatPumpHeating,
+            HvacEquipmentType::WshpHeatPumpHeating,
+        ] {
+            let env_fine = env(18.0, 60, 0);
+            let mut hvac = HvacEquipment::new(eq_type, ZoneId(1));
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?} must use ideal capacity at fine timesteps"
+            );
+            for secs in [240, 300, 900] {
+                assert!(
+                    hvac.use_ideal_capacity(&env(18.0, secs, 0)),
+                    "{eq_type:?} must use ideal capacity at {secs} s"
+                );
+            }
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = false;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: routing must not depend on the thermostat config flag"
+            );
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: ThermostatConfig::use_ideal_capacity OR semantics must stay intact"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_other_equipment_honors_the_thermostat_ideal_capacity_opt_in() {
+        let env = env(20.0, 60, 0);
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
         assert!(
-            minisplit_heat.use_ideal_capacity(&env),
-            "4-stage mini-split heating must auto-enable ideal-capacity control"
+            !hvac.use_ideal_capacity(&env),
+            "Other has no auto-ideal routing"
+        );
+        hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+        assert!(
+            hvac.use_ideal_capacity(&env),
+            "ThermostatConfig::use_ideal_capacity must still opt Other into ideal capacity"
         );
     }
 
@@ -3174,6 +3296,51 @@ mod tests {
             "speed_frac=1.0 at exact upper boundary"
         );
         assert_eq!(sel.part_load_ratio, 1.0);
+    }
+
+    #[test]
+    fn cold_start_min_on_hold_uses_the_initial_mode_timestamp() {
+        for (equipment_type, initial_zone_c, release_zone_c, expected_mode) in [
+            (
+                HvacEquipmentType::GasFurnace,
+                18.0,
+                30.0,
+                ThermostatMode::Heating,
+            ),
+            (
+                HvacEquipmentType::AcCooler,
+                28.0,
+                10.0,
+                ThermostatMode::Cooling,
+            ),
+        ] {
+            let initial = env(initial_zone_c, 60, 0);
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("min_on_time_s".to_string(), 180.0.into());
+            let mut hvac = HvacEquipment::new(equipment_type, ZoneId(1));
+            hvac.init(&config, &initial).expect("cold-start init");
+            assert_eq!(hvac.thermostat_fsm.mode, expected_mode);
+            assert_eq!(
+                hvac.thermostat_fsm.mode_start_at,
+                Some(initial.current_time),
+                "{equipment_type:?}: the initial mode must start the min-on clock"
+            );
+
+            let held = env(release_zone_c, 60, 60);
+            assert_eq!(
+                hvac.update_mode(&held).expect("held mode"),
+                expected_mode,
+                "{equipment_type:?}: min-on must hold the initial mode at 60 s"
+            );
+            let released = env(release_zone_c, 60, 180);
+            assert_eq!(
+                hvac.update_mode(&released).expect("released mode"),
+                ThermostatMode::Deadband,
+                "{equipment_type:?}: min-on must release at 180 s"
+            );
+        }
     }
 
     #[test]
@@ -3853,6 +4020,34 @@ mod tests {
         );
     }
 
+    /// The thermostat lockout holds are configurable through the setpoint
+    /// block; a non-finite or negative hold is a configuration error rather
+    /// than a value that drives the short-cycle clock.
+    #[test]
+    fn init_rejects_invalid_thermostat_lockout_times() {
+        for (key, bad) in [
+            ("min_on_time_s", -1.0),
+            ("min_on_time_s", f64::NAN),
+            ("min_off_time_s", -0.5),
+            ("min_off_time_s", f64::INFINITY),
+        ] {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config.test_extras_mut().insert(key.to_string(), bad.into());
+            let err = hvac
+                .init(&config, &env(20.0, 60, 0))
+                .expect_err("an invalid lockout hold must be rejected");
+            assert!(
+                matches!(err, HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(key),
+                "error must name '{key}', got: {err}"
+            );
+        }
+    }
+
     /// The load fraction controls metered output and class-specific zone
     /// delivery, so a non-finite or out-of-range value is a configuration
     /// error rather than a value to clamp. Both channels are validated: a heating
@@ -3954,7 +4149,7 @@ mod tests {
         let hvac = HvacEquipment::new(boiler, ZoneId(1));
         assert!(
             hvac.use_ideal_capacity(&env(20.0, 3600, 0)),
-            "boilers support auto ideal capacity at coarse timesteps"
+            "boilers use ideal capacity at every timestep"
         );
     }
 

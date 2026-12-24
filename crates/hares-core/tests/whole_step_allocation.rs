@@ -1721,3 +1721,53 @@ fn the_sealed_dynamic_duct_preserved_battery_and_portable_heater_step_allocates_
         after - before,
     );
 }
+
+/// The 60 s unified-control steady-state witness: a two-stage air-source heat
+/// pump stepping at 60 s in a heating window and a cooling window allocates
+/// nothing across the asserted window while the solver-driven control,
+/// staging, and telemetry run every step.
+#[test]
+fn the_sixty_second_heat_pump_steps_allocate_nothing_in_steady_state() {
+    let hpxml = hvac_assembled::two_stage_air_source_heat_pump(12000.0);
+    for (season, outdoor_c, end_use) in [
+        ("heating", 0.0_f64, EndUse::HVAC_HEATING),
+        ("cooling", 40.0_f64, EndUse::HVAC_COOLING),
+    ] {
+        let (_dir, mut dwelling) =
+            hvac_assembled::build_at(&hpxml, outdoor_c, chrono::Duration::seconds(60));
+        let mut step_result = StepResult::default();
+        step_n(
+            &mut dwelling,
+            &mut step_result,
+            128,
+            &format!("{season} 60 s warm-in"),
+        );
+        let before = thread_allocations().expect("the counting allocator is installed");
+        let mut active_steps = 0usize;
+        for step in 0..64 {
+            dwelling.step_into(&mut step_result).unwrap_or_else(|err| {
+                panic!("{season} 60 s asserted step {step} must succeed: {err:?}")
+            });
+            let delivered = if end_use == EndUse::HVAC_HEATING {
+                step_result.hvac_heating_w
+            } else {
+                step_result.hvac_cooling_w
+            };
+            if delivered.abs() > 1e-6 {
+                active_steps += 1;
+            }
+        }
+        let after = thread_allocations().expect("the counting allocator is installed");
+        assert!(
+            active_steps > 0,
+            "{season} 60 s: the asserted window must run the unit through the solver-driven path"
+        );
+        assert_eq!(
+            after - before,
+            0,
+            "{season} 60 s: the unified-control step allocated {} times over 64 steady-state \
+             steps; solver feedback, staging, and telemetry must stay allocation-free",
+            after - before,
+        );
+    }
+}

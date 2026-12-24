@@ -776,7 +776,10 @@ def test_shortwave_port_reaches_the_zone_temperature():
             return [PortDeclaration.thermal(1)]
 
         def step(self, env, dt_s, ports):
-            ports.add_shortwave(zone=1, shortwave_w=50.0)
+            # The zone's ideal heater holds the 20 C setpoint against small
+            # gains; a 3 kW lamp raises the zone above the setpoint band so
+            # the shortwave port's temperature response is observable.
+            ports.add_shortwave(zone=1, shortwave_w=3000.0)
             return CoreOutput()
 
     baseline = average_indoor_temperature(None)

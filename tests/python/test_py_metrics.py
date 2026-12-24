@@ -535,12 +535,12 @@ class TestComfortAndUnmetHours:
     def test_zero_deadband_scores_the_bare_setpoint_band(
         self, exact_setpoint_run: RunResult
     ) -> None:
-        # The base home floats just below its 20 C heating setpoint, so the
-        # bare band scores every step unmet while the default 1 C deadband
-        # widens the heating bound past the indoor temperature.
+        # Unified load-to-setpoint control holds the 20 C heating setpoint
+        # exactly at 60 s, so the bare zero-deadband band is comfortable on
+        # every step; the table feed's explicit zero deadband scores the same.
         metrics = _run_metrics(exact_setpoint_run)
-        assert metrics.comfort_hours == 0.0
-        assert metrics.unmet_load_hours == metrics.simulation_duration_hours
+        assert metrics.comfort_hours == metrics.simulation_duration_hours
+        assert metrics.unmet_load_hours == 0.0
 
     def test_comfort_metrics_ignore_the_report_selection(self) -> None:
         """The metrics' inputs resolve from the producer surface, so a run
