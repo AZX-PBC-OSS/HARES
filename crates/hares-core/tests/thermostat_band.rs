@@ -109,6 +109,68 @@ fn ideal_hvac_cools_a_mid_band_step_crossing_the_cooling_bound() {
     );
 }
 
+/// Removing and re-adding a spec-backed dual-bound Ideal HVAC leaves it
+/// wrapped in `DetachedEquipment`; the wrapper must keep forwarding
+/// `ideal_band_targets` so the solver feedback path resolves the dual band
+/// instead of falling back to the single-bound heating target.
+#[test]
+fn detached_ideal_hvac_preserves_dual_bound_comfort_band_through_solver_feedback() {
+    let (_dir, mut dwelling, name) = ideal_hvac_dwelling(35.0, 20.0, 27.0, 3_000.0);
+    let detached = dwelling
+        .remove_equipment(&name)
+        .expect("removing IdealHvac succeeds");
+    assert!(
+        detached.as_detached_equipment().is_some(),
+        "removing a spec-backed unit returns a DetachedEquipment wrapper"
+    );
+    dwelling
+        .add_equipment(detached)
+        .expect("re-adding the detached IdealHvac succeeds");
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == name)
+            .expect("re-added IdealHvac is in the roster")
+            .as_detached_equipment()
+            .is_some(),
+        "re-added unit stays wrapped in DetachedEquipment in the live roster"
+    );
+
+    dwelling
+        .apply_control_validated(
+            &name,
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(15.0),
+                cooling_setpoint_c: Some(28.0),
+                deadband_c: None,
+            },
+            Some(hares_control::PriorityTier::Schedule),
+        )
+        .expect("the setpoint override queues");
+    let step = dwelling.step().expect("the hot step runs");
+    let zone_c = step.zone_temperatures_c[0].1;
+    let readded = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == name)
+        .expect("re-added IdealHvac is in the roster");
+    assert!(
+        step.hvac_cooling_w > 100.0,
+        "mid-band cooling crossing must deliver cooling, got {} W at {zone_c} C",
+        step.hvac_cooling_w
+    );
+    assert!(
+        (zone_c - 28.0).abs() < 0.05,
+        "detached dual-band IdealHvac must land on the cooling bound 28 C rather than falling back to the 15 C heating target, got {zone_c} C"
+    );
+    assert_eq!(
+        readded.ideal_band_targets(),
+        Some((hares_types::ZoneId(1), 15.0, 28.0)),
+        "detached IdealHvac must report both comfort-band bounds"
+    );
+}
+
 /// A zone inside its comfort band whose uncontrolled step would cross the
 /// heating bound is heated to that bound instead of free-floating below it.
 #[test]

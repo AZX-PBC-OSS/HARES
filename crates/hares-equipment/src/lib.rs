@@ -2032,6 +2032,7 @@ mod tests {
         hvac_controller_updates: Vec<HvacControllerUpdate>,
         validate_signal_rejection: Option<&'static str>,
         applied_signals: Vec<ControlSignal>,
+        ideal_band_targets: Option<(ZoneId, f64, f64)>,
     }
 
     impl MockEquipment {
@@ -2068,6 +2069,7 @@ mod tests {
                 hvac_controller_updates: Vec::new(),
                 validate_signal_rejection: None,
                 applied_signals: Vec::new(),
+                ideal_band_targets: None,
             }
         }
     }
@@ -2266,6 +2268,10 @@ mod tests {
 
         fn pv_roof_attachments(&self) -> Vec<(u32, f64)> {
             self.pv_roof_attachments.clone()
+        }
+
+        fn ideal_band_targets(&self) -> Option<(ZoneId, f64, f64)> {
+            self.ideal_band_targets
         }
     }
 
@@ -3713,5 +3719,50 @@ mod tests {
             .validate_signal(&local)
             .expect_err("the inner state-dependent validation reaches the wrapper");
         assert!(err.to_string().contains("inner state rejected"), "{err}");
+    }
+
+    #[test]
+    fn detached_equipment_and_delegate_equipment_forward_ideal_band_targets() {
+        let mut cfg = EquipmentConfig::from_typed(
+            "IH-detached".to_string(),
+            "Ideal HVAC".to_string(),
+            crate::IdealHvacConfig::default(),
+        )
+        .expect("typed IdealHvac config");
+        cfg.test_extras_mut().insert("zone_id".into(), 1.0.into());
+        cfg.test_extras_mut()
+            .insert("heating_setpoint_c".into(), 20.0.into());
+        cfg.test_extras_mut()
+            .insert("cooling_setpoint_c".into(), 26.0.into());
+        cfg.test_extras_mut()
+            .insert("capacity_w".into(), 10_000.0.into());
+        cfg.test_extras_mut()
+            .insert("ideal_capacity_mode".into(), "on".into());
+        let env = sample_env();
+        let mut inner = crate::hvac::ideal_hvac::IdealHvac::new(cfg.clone());
+        inner.init(&cfg, &env).expect("init IdealHvac");
+        inner.update_control(&env);
+        assert_eq!(inner.ideal_band_targets(), Some((ZoneId(1), 20.0, 26.0)));
+
+        let detached = crate::DetachedEquipment::new(Box::new(inner), Box::new(()));
+        assert_eq!(
+            detached.ideal_target(),
+            Some((ZoneId(1), 20.0)),
+            "DetachedEquipment forwards ideal_target"
+        );
+        assert_eq!(
+            detached.ideal_band_targets(),
+            Some((ZoneId(1), 20.0, 26.0)),
+            "DetachedEquipment must forward ideal_band_targets to the wrapped equipment"
+        );
+
+        let mut mock = MockEquipment::new(ControlCapabilities::THERMAL_SETPOINT);
+        mock.ideal_band_targets = Some((ZoneId(2), 19.0, 25.0));
+        let wrapper = WrappedMock { inner: mock };
+        assert_eq!(
+            wrapper.ideal_band_targets(),
+            Some((ZoneId(2), 19.0, 25.0)),
+            "delegate_equipment! must forward ideal_band_targets to the wrapped equipment"
+        );
     }
 }
