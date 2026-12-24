@@ -544,6 +544,12 @@ pub struct HvacRuntimeState {
     /// checkpointed: the actor re-dispatches every step, so a restored run
     /// refills it before the next duty evaluation.
     pub non_hvac_input_w: f64,
+    /// Whether an `IdealCapacity` signal arrived for the current step.
+    /// Simple heating equipment uses this transient flag to distinguish a
+    /// solver-driven step from a standalone direct call. Not checkpointed:
+    /// each equipment step clears it on every exit path, and restore/reset
+    /// clear it so a previous run cannot leak an arrival.
+    pub ideal_capacity_signal_arrived: bool,
     /// The capacity-fraction caches ([`capacity_fractions_for`]'s output
     /// for the config's heating and cooling capacity lists): config-frozen
     /// data. The equipment-specific inits set the capacity lists after
@@ -616,7 +622,9 @@ pub struct HvacEquipment {
     /// `prepare_control` and `update_control` from this step's outage,
     /// unavailable-period, safety-cutoff, demand-response, and override
     /// gates. Read by `ideal_capacity_has_delivery` to refuse delivery from
-    /// a unit a late solver signal cannot re-arm; never checkpointed.
+    /// a unit a late solver signal cannot re-arm; never checkpointed. Simple
+    /// heating consumes it at the step boundary and invalidates it on mode/DR
+    /// signals and restore so a request cannot inherit a superseded decision.
     pub control_forced_off: bool,
     /// HPXML per-axis source-sequence rank, read from the config at init and
     /// `None` for programmatic equipment. The sequential-allocation planner
@@ -685,6 +693,7 @@ impl HvacEquipment {
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
         self.control_forced_off = false;
+        self.runtime.ideal_capacity_signal_arrived = false;
     }
 
     /// Resets every elapsed equipment-local timer, shared control baseline
@@ -934,6 +943,7 @@ impl HvacEquipment {
                 prev_zone_temp_c: None,
                 dr_setpoint_offset_c: 0.0,
                 non_hvac_input_w: 0.0,
+                ideal_capacity_signal_arrived: false,
                 heating_capacity_fractions: Vec::new(),
                 cooling_capacity_fractions: Vec::new(),
             },
@@ -1624,6 +1634,18 @@ impl HvacEquipment {
 
     pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
         if self.force_ideal_capacity {
+            return true;
+        }
+        // Simple heating equipment always runs solver-driven load-to-setpoint
+        // control; the remaining equipment types keep their existing routing
+        // while they are migrated separately.
+        if matches!(
+            self.config.equipment_type,
+            HvacEquipmentType::GasFurnace
+                | HvacEquipmentType::ElectricFurnace
+                | HvacEquipmentType::Baseboard
+                | HvacEquipmentType::Boiler
+        ) {
             return true;
         }
         let variable_speed_mode = matches!(
@@ -3005,6 +3027,48 @@ mod tests {
                 "{eq_type:?} must default to Cd=0 (no cycling penalty)"
             );
         }
+    }
+
+    #[test]
+    fn simple_heating_always_uses_ideal_capacity_across_resolutions() {
+        for eq_type in [
+            HvacEquipmentType::GasFurnace,
+            HvacEquipmentType::ElectricFurnace,
+            HvacEquipmentType::Baseboard,
+            HvacEquipmentType::Boiler,
+        ] {
+            let env_fine = env(18.0, 60, 0);
+            let mut hvac = HvacEquipment::new(eq_type, ZoneId(1));
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?} must use ideal capacity at fine timesteps"
+            );
+            for secs in [240, 300, 900] {
+                assert!(
+                    hvac.use_ideal_capacity(&env(18.0, secs, 0)),
+                    "{eq_type:?} must use ideal capacity at {secs} s"
+                );
+            }
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = false;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: routing must not depend on the thermostat config flag"
+            );
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: ThermostatConfig::use_ideal_capacity OR semantics must stay intact"
+            );
+        }
+
+        let forced = HvacEquipment {
+            force_ideal_capacity: true,
+            ..HvacEquipment::new(HvacEquipmentType::AcCooler, ZoneId(1))
+        };
+        assert!(
+            forced.use_ideal_capacity(&env(26.0, 60, 0)),
+            "force_ideal_capacity must still force ideal capacity at fine timesteps"
+        );
     }
 
     #[test]

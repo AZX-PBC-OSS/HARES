@@ -436,10 +436,11 @@ fn simple_heating_safety_cutoff(
 /// Shared `update_control` logic for simple heating equipment.
 ///
 /// Runs the thermostat FSM and returns the resulting `OperatingMode`.
-/// On a `Heating` call a cycling unit's duty cycle is the runtime fraction
-/// the zone needs ([`cycling_load_fraction`]); an ideal-capacity unit's duty
-/// is preserved for the solver's dispatch to set. All other modes set duty
-/// to 0.0 and return `Off`.
+/// A heating call preserves the solver-set duty when an `IdealCapacity`
+/// signal arrived this step and otherwise runs full duty. Non-heating modes
+/// clear duty when no solver signal arrived or the refreshed controls force
+/// the unit off; an arrived solver request otherwise keeps the duty the
+/// coarse-step deadband solve set.
 ///
 /// A thermostat control error (a setpoint source whose schedule read
 /// fails, a zone the environment lost) is an error naming the equipment;
@@ -487,34 +488,20 @@ pub fn update_heating_control(
         });
     }
 
-    // Keep the temporary tier in force through both mode and duty-band
-    // evaluation. Restore the explicit ThermalSetpoint/ThermalSetpointDelta
-    // override only after all control reads are complete.
+    // Keep the temporary tier in force through mode evaluation. Restore the
+    // explicit ThermalSetpoint/ThermalSetpointDelta override only after all
+    // control reads are complete.
     let result = match hvac.update_mode_at_current_schedule(env) {
         Ok(super::thermostat::ThermostatMode::Heating) => {
-            if !hvac.use_ideal_capacity(env) {
-                // Cycling (on/off) mode: deliver the runtime fraction the
-                // zone needs to reach and hold the setpoint band.
-                let zone_temp_c = hvac
-                    .config
-                    .zone_id
-                    .and_then(|zone| lookup_zone(env, zone).ok())
-                    .map(|zone| zone.temperature_c)
-                    .unwrap_or(f64::NAN);
-                let ((heat_zero, heat_full), _) = hvac.thermostat_fsm.duty_bands();
-                let band_fraction = cycling_load_fraction(zone_temp_c, heat_zero, heat_full);
-                hvac.runtime.duty_cycle = netted_cycling_duty(
-                    band_fraction,
-                    hvac.runtime.non_hvac_input_w,
-                    hvac.rated_capacity_w(super::thermostat::ThermostatMode::Heating),
-                );
+            hvac.runtime.duty_cycle = if hvac.runtime.ideal_capacity_signal_arrived {
+                hvac.runtime.duty_cycle.clamp(0.0, 1.0)
             } else {
-                hvac.runtime.duty_cycle = hvac.runtime.duty_cycle.clamp(0.0, 1.0);
-            }
+                1.0
+            };
             Ok(OperatingMode::Heating)
         }
         Ok(_) => {
-            if !hvac.use_ideal_capacity(env) {
+            if hvac.control_forced_off || !hvac.runtime.ideal_capacity_signal_arrived {
                 hvac.runtime.duty_cycle = 0.0;
             }
             Ok(OperatingMode::Off)
@@ -532,11 +519,12 @@ pub fn update_heating_control(
 /// `capacity_w` is interpreted as post-DSE delivered heating capacity [W]. The
 /// control inverts the effective duct DSE to recover the pre-DSE capacity the
 /// unit must generate, then converts that to a duty-cycle fraction against the
-/// rated thermal capacity. A `forced_off` unit (a zero declared fraction, a
-/// forced mode override, a GridEmergency shed, a DR-suppressed call, or a
-/// step-local outage/unavailable/safety cutoff) keeps its duty at 0.0: an
-/// `IdealCapacity` signal must never re-arm a unit whose current-step controls
-/// forced it off.
+/// rated thermal capacity. Receipt also sets the transient arrival flag so
+/// the control pass preserves the solver duty. A `forced_off` unit (a zero
+/// declared fraction, a forced mode override, a GridEmergency shed, a
+/// DR-suppressed call, or a step-local outage/unavailable/safety cutoff) keeps
+/// its duty at 0.0: an `IdealCapacity` signal must never re-arm a unit whose
+/// current-step controls forced it off.
 pub fn apply_simple_heating_ideal_capacity_control(
     hvac: &mut HvacEquipment,
     signal: &ControlSignal,
@@ -550,6 +538,7 @@ pub fn apply_simple_heating_ideal_capacity_control(
             hvac.pre_dse_capacity_w(*capacity_w).max(0.0) / rated_capacity_w
         };
         hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+        hvac.runtime.ideal_capacity_signal_arrived = true;
         hvac.runtime.duty_cycle = duty.clamp(0.0, 1.0);
     }
 }
@@ -661,9 +650,10 @@ pub struct SimpleHeatingPreviewInputs {
 /// period, a forced `Off`, a GridEmergency shed, a conditioned-zone safety
 /// cutoff, a zero space fraction, or a non-positive rated capacity returns
 /// `false`; otherwise the forced `Heating`/`On` override or thermostat's
-/// prepared mode decides. Dynamic ducts additionally require the committed
-/// forward model to deliver positive net heat; a missing or invalid duct
-/// context fails closed.
+/// prepared mode decides. Evaluation uses full duty unless an arrived
+/// `ideal_capacity_w` request drives the dynamic-duct inverse. Dynamic ducts
+/// additionally require the committed forward model to deliver positive net
+/// heat; a missing or invalid duct context fails closed.
 #[must_use]
 pub fn preview_simple_heating_call(
     hvac: &HvacEquipment,
@@ -732,18 +722,7 @@ pub fn preview_simple_heating_call(
         )
         .is_ok_and(|delivery| delivery.is_some_and(|delivery_w| delivery_w > 0.0));
     }
-    let duty = if forced_heating || hvac.use_ideal_capacity(env) {
-        1.0
-    } else {
-        let ((heat_zero, heat_full), _) = hvac.thermostat_fsm.duty_bands();
-        let band_fraction = cycling_load_fraction(zone.temperature_c, heat_zero, heat_full);
-        netted_cycling_duty(
-            band_fraction,
-            hvac.runtime.non_hvac_input_w,
-            hvac.rated_capacity_w(ThermostatMode::Heating),
-        )
-    };
-    if duty <= 0.0 || full_on_sensible_w <= 0.0 {
+    if full_on_sensible_w <= 0.0 {
         return false;
     }
     let resolution = match hvac.resolve_dynamic_duct_at_capacity(env, rated_capacity_w) {
@@ -755,10 +734,10 @@ pub fn preview_simple_heating_call(
             served_fraction, ..
         } => served_fraction > 0.0 && inputs.served_full_on_sensible_w > 0.0,
         resolution @ DynamicDuctResolution::Dynamic { .. } => {
-            let total_sensible_w = inputs.served_full_on_sensible_w * duty;
+            let total_sensible_w = inputs.served_full_on_sensible_w;
             match evaluate_dynamic_step_delivery(
                 &resolution,
-                duty,
+                1.0,
                 hares_types::BusAvailability::of(&env.grid, bus_id).fraction(),
                 total_sensible_w,
                 0.0,
@@ -826,16 +805,20 @@ pub fn simple_heating_dynamic_ideal_capacity_has_delivery(
 /// A demand-response command resolves through [`demand_response_command`], so
 /// a non-positive duration releases the unit to `Normal` immediately. A
 /// positive duration is stored for the shared step-end countdown
-/// ([`advance_simple_heating_dr_duration`]).
+/// ([`advance_simple_heating_dr_duration`]). Each consumed signal invalidates
+/// the cached forced-off decision; the committing control pass recomputes it
+/// from the new mode or DR state before any late solver request can deliver.
 pub fn apply_simple_mode_override_and_dr(
     mode_override: &mut Option<OperatingMode>,
     dr_level: &mut DRLevel,
     dr_duration_remaining_s: &mut Option<f64>,
+    control_forced_off: &mut bool,
     signal: &ControlSignal,
     equipment_name: &str,
 ) -> crate::Result<bool> {
     match signal {
         ControlSignal::ModeOverride { mode } => {
+            *control_forced_off = false;
             *mode_override = Some(*mode);
             tracing::debug!(
                 equipment = equipment_name,
@@ -845,11 +828,13 @@ pub fn apply_simple_mode_override_and_dr(
             Ok(true)
         }
         ControlSignal::ModeOverrideRelease => {
+            *control_forced_off = false;
             *mode_override = None;
             tracing::debug!(equipment = equipment_name, "ModeOverrideRelease applied");
             Ok(true)
         }
         ControlSignal::DemandResponse { level, duration_s } => {
+            *control_forced_off = false;
             let (resolved_level, resolved_duration_s) =
                 demand_response_command(*level, *duration_s);
             *dr_level = resolved_level;
@@ -1242,15 +1227,132 @@ mod tests {
 
     use super::{
         HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
-        apply_simple_mode_override_and_dr, cycling_load_fraction, loop_id_from_config,
-        netted_cycling_duty, parse_fuel_type, parse_zone_id_key, register_ebm_telemetry_keys,
-        simple_heating_ideal_capacity_has_delivery, step_equivalent_battery,
+        apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
+        cycling_load_fraction, loop_id_from_config, netted_cycling_duty, parse_fuel_type,
+        parse_zone_id_key, register_ebm_telemetry_keys, simple_heating_ideal_capacity_has_delivery,
+        step_equivalent_battery, update_heating_control,
         validate_checkpointed_simple_heating_controller, write_ebm_telemetry, zone_id_from_config,
     };
     use hares_types::{
         ControlSignal, DRLevel, HvacControllerConnectivity, HvacControllerMetadata,
         HvacControllerSnapshot, HvacControllerWiring, OperatingMode, RemoteDrAddressability,
     };
+
+    /// Standalone simple-heating calls run full duty when calling for heat
+    /// and clear stale duty when not heating; an arrived solver request keeps
+    /// its clamped duty on both heating and non-heating (coarse deadband)
+    /// modes.
+    #[test]
+    fn update_heating_control_separates_standalone_duty_from_arrived_solver_duty() {
+        use crate::hvac::hvac_core::{HvacEquipment, HvacEquipmentType};
+        use crate::hvac::thermostat::tests::env_with_zone_temp;
+        use hares_types::ZoneId;
+
+        let cold = env_with_zone_temp(18.0);
+        let warm = env_with_zone_temp(25.0);
+        for eq_type in [
+            HvacEquipmentType::GasFurnace,
+            HvacEquipmentType::ElectricFurnace,
+            HvacEquipmentType::Baseboard,
+            HvacEquipmentType::Boiler,
+        ] {
+            let mut standalone = HvacEquipment::new(eq_type, ZoneId(1));
+            standalone.runtime.duty_cycle = 0.3;
+            assert_eq!(
+                update_heating_control(&mut standalone, &cold, "test").unwrap(),
+                OperatingMode::Heating,
+                "{eq_type:?}"
+            );
+            assert_eq!(
+                standalone.runtime.duty_cycle, 1.0,
+                "{eq_type:?}: a standalone heating call must run full duty"
+            );
+
+            let mut standalone_off = HvacEquipment::new(eq_type, ZoneId(1));
+            standalone_off.runtime.duty_cycle = 0.3;
+            assert_eq!(
+                update_heating_control(&mut standalone_off, &warm, "test").unwrap(),
+                OperatingMode::Off,
+                "{eq_type:?}"
+            );
+            assert_eq!(
+                standalone_off.runtime.duty_cycle, 0.0,
+                "{eq_type:?}: a standalone non-heating call must clear stale duty"
+            );
+
+            let mut arrived = HvacEquipment::new(eq_type, ZoneId(1));
+            arrived.runtime.duty_cycle = 0.3;
+            arrived.runtime.ideal_capacity_signal_arrived = true;
+            assert_eq!(
+                update_heating_control(&mut arrived, &cold, "test").unwrap(),
+                OperatingMode::Heating,
+                "{eq_type:?}"
+            );
+            assert_eq!(
+                arrived.runtime.duty_cycle, 0.3,
+                "{eq_type:?}: an arrived solver duty must be preserved on Heating"
+            );
+
+            arrived.runtime.duty_cycle = 1.4;
+            arrived.runtime.ideal_capacity_signal_arrived = true;
+            assert_eq!(
+                update_heating_control(&mut arrived, &cold, "test").unwrap(),
+                OperatingMode::Heating,
+                "{eq_type:?}"
+            );
+            assert_eq!(
+                arrived.runtime.duty_cycle, 1.0,
+                "{eq_type:?}: an arrived solver duty must clamp to [0, 1]"
+            );
+
+            let mut arrived_off = HvacEquipment::new(eq_type, ZoneId(1));
+            arrived_off.runtime.duty_cycle = 0.3;
+            arrived_off.runtime.ideal_capacity_signal_arrived = true;
+            assert_eq!(
+                update_heating_control(&mut arrived_off, &warm, "test").unwrap(),
+                OperatingMode::Off,
+                "{eq_type:?}"
+            );
+            assert_eq!(
+                arrived_off.runtime.duty_cycle, 0.3,
+                "{eq_type:?}: a coarse deadband solver request must keep its duty"
+            );
+        }
+    }
+
+    #[test]
+    fn ideal_capacity_receipt_records_arrival_and_forced_off_zeroes_duty() {
+        use crate::hvac::hvac_core::{HvacEquipment, HvacEquipmentType};
+        use hares_types::ZoneId;
+
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        hvac.runtime.duty_cycle = 0.9;
+        apply_simple_heating_ideal_capacity_control(
+            &mut hvac,
+            &ControlSignal::IdealCapacity {
+                capacity_w: 5_000.0,
+                degraded: false,
+            },
+            10_000.0,
+            false,
+        );
+        assert!(hvac.runtime.ideal_capacity_signal_arrived);
+        assert!((hvac.runtime.duty_cycle - 0.5).abs() < 1e-12);
+
+        let mut forced = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+        forced.runtime.duty_cycle = 0.9;
+        apply_simple_heating_ideal_capacity_control(
+            &mut forced,
+            &ControlSignal::IdealCapacity {
+                capacity_w: 5_000.0,
+                degraded: false,
+            },
+            10_000.0,
+            true,
+        );
+        assert!(forced.runtime.ideal_capacity_signal_arrived);
+        assert_eq!(forced.runtime.duty_cycle, 0.0);
+    }
 
     /// The simple-heating delivery predicate refuses a non-positive rated
     /// capacity, a zero space fraction, a sub-threshold or wrong-sign solve,
@@ -1611,10 +1713,12 @@ mod tests {
         let mut mode_override = Some(OperatingMode::Off);
         let mut dr_level = hares_types::DRLevel::Normal;
         let mut dr_duration_remaining_s = None;
+        let mut control_forced_off = true;
         let released = apply_simple_mode_override_and_dr(
             &mut mode_override,
             &mut dr_level,
             &mut dr_duration_remaining_s,
+            &mut control_forced_off,
             &ControlSignal::ModeOverrideRelease,
             "Test Heater",
         )
@@ -1627,6 +1731,10 @@ mod tests {
             mode_override, None,
             "the release must clear the stored override"
         );
+        assert!(
+            !control_forced_off,
+            "a new control signal must invalidate the prepared forced-off cache"
+        );
     }
 
     #[test]
@@ -1634,11 +1742,13 @@ mod tests {
         let mut mode_override = None;
         let mut dr_level = DRLevel::Normal;
         let mut duration = None;
+        let mut control_forced_off = false;
         assert!(
             apply_simple_mode_override_and_dr(
                 &mut mode_override,
                 &mut dr_level,
                 &mut duration,
+                &mut control_forced_off,
                 &ControlSignal::DemandResponse {
                     level: DRLevel::GridEmergency,
                     duration_s: Some(0.0),
@@ -1658,6 +1768,7 @@ mod tests {
             &mut mode_override,
             &mut dr_level,
             &mut duration,
+            &mut control_forced_off,
             &ControlSignal::DemandResponse {
                 level: DRLevel::Critical,
                 duration_s: Some(30.0),
@@ -1672,6 +1783,7 @@ mod tests {
             &mut mode_override,
             &mut dr_level,
             &mut duration,
+            &mut control_forced_off,
             &ControlSignal::DemandResponse {
                 level: DRLevel::Normal,
                 duration_s: None,

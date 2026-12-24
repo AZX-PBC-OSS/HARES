@@ -1879,22 +1879,20 @@ pub(crate) enum SimpleDynamicStep {
     },
 }
 
-/// Resolve a simple heating unit's ideal request through the live dynamic duct
-/// model. Returns `Ok(None)` when dynamic ducts are inactive.
+/// Resolve a simple heating unit's ideal request through an already-resolved
+/// dynamic duct model. The caller resolves the duct model once per step so
+/// the inverse and the committed delivery share the same stage and conditions.
 pub(crate) fn resolve_simple_heating_dynamic(
-    hvac: &HvacEquipment,
-    env: &hares_types::EnvironmentState,
+    resolution: &DynamicDuctResolution,
     full_on_sensible_w: f64,
     requested_w: f64,
-) -> crate::Result<Option<SimpleDynamicStep>> {
-    if !hvac.dynamic_ducts_active() {
-        return Ok(None);
-    }
-    match hvac.resolve_dynamic_duct(env)? {
+) -> crate::Result<SimpleDynamicStep> {
+    match resolution {
         DynamicDuctResolution::StaticFallback {
-            served_fraction,
-            duct_loss_fraction: _,
-        } => Ok(Some(SimpleDynamicStep::StaticFallback { served_fraction })),
+            served_fraction, ..
+        } => Ok(SimpleDynamicStep::StaticFallback {
+            served_fraction: *served_fraction,
+        }),
         DynamicDuctResolution::Dynamic {
             stage,
             conditions,
@@ -1905,35 +1903,39 @@ pub(crate) fn resolve_simple_heating_dynamic(
                 full_on_latent_w: 0.0,
             };
             if requested_w <= f64::EPSILON {
-                let forward = forward_dynamic_at_plr(&stage, &conditions, &context, &model, 0.0)?;
-                let delivery = dynamic_delivery_from_forward(&forward, 0.0, false);
-                return Ok(Some(SimpleDynamicStep::Dynamic { plr: 0.0, delivery }));
+                return Ok(SimpleDynamicStep::Dynamic {
+                    plr: 0.0,
+                    delivery: DynamicDuctDelivery {
+                        held_off: true,
+                        ..DynamicDuctDelivery::default()
+                    },
+                });
             }
-            let outcome = stage.invert_ideal(&conditions, &context, &model, requested_w, &[])?;
+            let outcome = stage.invert_ideal(conditions, context, &model, requested_w, &[])?;
             if let Some(solution) = outcome.solution {
                 let airstream_pre_w = model.average_sensible_w(solution.part_load_ratio);
                 let delivery =
                     dynamic_delivery_from_forward(&solution.forward, airstream_pre_w, false);
-                return Ok(Some(SimpleDynamicStep::Dynamic {
+                return Ok(SimpleDynamicStep::Dynamic {
                     plr: solution.part_load_ratio,
                     delivery,
-                }));
+                });
             }
             if outcome.best_delivery_w > 0.0
                 && let Some(solution) = stage
-                    .invert_ideal(&conditions, &context, &model, outcome.best_delivery_w, &[])?
+                    .invert_ideal(conditions, context, &model, outcome.best_delivery_w, &[])?
                     .solution
                 && solution.forward.served_sensible_w > 0.0
             {
                 let airstream_pre_w = model.average_sensible_w(solution.part_load_ratio);
                 let delivery =
                     dynamic_delivery_from_forward(&solution.forward, airstream_pre_w, false);
-                return Ok(Some(SimpleDynamicStep::Dynamic {
+                return Ok(SimpleDynamicStep::Dynamic {
                     plr: solution.part_load_ratio,
                     delivery,
-                }));
+                });
             }
-            let full_forward = forward_dynamic_at_plr(&stage, &conditions, &context, &model, 1.0)?;
+            let full_forward = forward_dynamic_at_plr(stage, conditions, context, &model, 1.0)?;
             let held_off = outcome.best_delivery_w <= 0.0 || full_forward.served_sensible_w <= 0.0;
             let plr = if held_off { 0.0 } else { 1.0 };
             let airstream_pre_w = if held_off {
@@ -1949,7 +1951,7 @@ pub(crate) fn resolve_simple_heating_dynamic(
             } else {
                 dynamic_delivery_from_forward(&full_forward, airstream_pre_w, false)
             };
-            Ok(Some(SimpleDynamicStep::Dynamic { plr, delivery }))
+            Ok(SimpleDynamicStep::Dynamic { plr, delivery })
         }
     }
 }
@@ -1965,24 +1967,25 @@ pub(crate) fn simple_heating_dynamic_request_delivery(
     requested_w: f64,
     availability_fraction: f64,
 ) -> crate::Result<Option<f64>> {
-    let Some(step) =
-        resolve_simple_heating_dynamic(hvac, env, inverse_full_on_sensible_w, requested_w)?
-    else {
+    if !hvac.dynamic_ducts_active() {
         return Ok(None);
-    };
+    }
+    let resolution = hvac.resolve_dynamic_duct(env)?;
+    let step =
+        resolve_simple_heating_dynamic(&resolution, inverse_full_on_sensible_w, requested_w)?;
     let served_full_on_sensible_w = served_full_on_sensible_w.max(0.0);
     match step {
-        SimpleDynamicStep::Dynamic { plr, delivery, .. } => {
+        SimpleDynamicStep::Dynamic { plr, delivery } => {
             if delivery.held_off || plr <= 0.0 || served_full_on_sensible_w <= 0.0 {
                 return Ok(Some(0.0));
             }
-            match hvac.resolve_dynamic_duct(env)? {
+            match &resolution {
                 DynamicDuctResolution::StaticFallback {
                     served_fraction, ..
                 } => Ok(Some(served_full_on_sensible_w * plr * served_fraction)),
                 resolution @ DynamicDuctResolution::Dynamic { .. } => {
                     let delivery = evaluate_dynamic_step_delivery(
-                        &resolution,
+                        resolution,
                         plr,
                         availability_fraction,
                         served_full_on_sensible_w * plr,
@@ -3345,9 +3348,8 @@ mod tests {
                 hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
         });
         let env = env_with_zones();
-        let step = super::resolve_simple_heating_dynamic(&hvac, &env, 5_000.0, 2_000.0)
-            .unwrap()
-            .unwrap();
+        let resolution = hvac.resolve_dynamic_duct(&env).unwrap();
+        let step = super::resolve_simple_heating_dynamic(&resolution, 5_000.0, 2_000.0).unwrap();
         let super::SimpleDynamicStep::Dynamic { plr, delivery } = step else {
             panic!("the complete geometry must resolve dynamically");
         };
@@ -3355,7 +3357,7 @@ mod tests {
             stage,
             conditions,
             context,
-        } = hvac.resolve_dynamic_duct(&env).unwrap()
+        } = resolution
         else {
             panic!("the complete geometry must resolve dynamically");
         };

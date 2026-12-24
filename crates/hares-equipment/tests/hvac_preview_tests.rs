@@ -219,6 +219,48 @@ fn simple_heating_preview_matches_the_committing_pass() {
     assert_eq!(eq.update_control(&env), OperatingMode::Off);
 }
 
+/// At 60 s a standalone simple-heating call has no solver request, yet its
+/// preview and committed step both evaluate full duty until the thermostat
+/// releases.
+#[test]
+fn simple_heating_standalone_preview_at_fine_timestep_uses_full_duty() {
+    let cfg = electric_furnace_config("ef_preview_60");
+    let mut eq = EquipmentRegistry::new()
+        .create("Electric Furnace", cfg.clone())
+        .unwrap();
+    let env = env_with_timestep(18.0, 60);
+    eq.init(&cfg, &env).unwrap();
+    eq.prepare_control(&env);
+    assert!(
+        eq.preview_hvac_call(&env),
+        "a standalone heating call must preview at 60 s"
+    );
+    assert_eq!(eq.update_control(&env), OperatingMode::Heating);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        eq.telemetry().get(tk::PART_LOAD_RATIO).unwrap().to_bits(),
+        1.0_f64.to_bits(),
+        "standalone 60 s heating must run full duty"
+    );
+    assert_eq!(
+        eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap().to_bits(),
+        10_000.0_f64.to_bits(),
+        "full-duty 60 s heating must deliver the rated capacity"
+    );
+
+    let warm = env_with_timestep(25.0, 60);
+    eq.prepare_control(&warm);
+    assert!(
+        !eq.preview_hvac_call(&warm),
+        "a released standalone call must not preview"
+    );
+    assert_eq!(eq.update_control(&warm), OperatingMode::Off);
+    ports.zero();
+    eq.step(&warm, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(eq.telemetry().get(tk::THERMAL_OUTPUT_W), Some(0.0));
+}
+
 /// Forced heating keeps its priority over DR, but the conditioned-zone safety
 /// cutoff still wins. Preview, prepared delivery, commit, and a late ideal solve
 /// must all follow that same control decision.
@@ -322,6 +364,87 @@ fn simple_heating_dr_suppression_blocks_late_ideal_delivery() {
         ports.thermal[0].sensible_gain_w.abs() < 1e-9,
         "a DR-suppressed unit must not deliver a late IdealCapacity; got {:.3} W",
         ports.thermal[0].sensible_gain_w
+    );
+}
+
+/// A direct caller can apply controls without a separate preparation pass.
+/// The committing refresh must suppress a prematurely sized request when DR
+/// releases the thermostat, without carrying that suppression into DR Normal.
+#[test]
+fn simple_heating_requests_before_control_refresh_follow_current_dr_state() {
+    let cfg = electric_furnace_config("ef_dr_before_control_refresh");
+    let mut eq = EquipmentRegistry::new()
+        .create("Electric Furnace", cfg.clone())
+        .unwrap();
+    let env = env_with_timestep(18.5, 60);
+    eq.init(&cfg, &env).unwrap();
+    let warm = env_with_timestep(25.0, 60);
+    assert_eq!(eq.update_control(&warm), OperatingMode::Off);
+    eq.apply_control(&ControlSignal::DemandResponse {
+        level: DRLevel::Moderate,
+        duration_s: None,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+
+    assert_eq!(eq.update_control(&env), OperatingMode::Off);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        ports.thermal[0].sensible_gain_w, 0.0,
+        "DR suppression must clear a request sized before the committing control refresh"
+    );
+    let (_, target_c) = eq.ideal_target().unwrap();
+    assert!(
+        !eq.ideal_capacity_has_delivery(&env, target_c, 5_000.0),
+        "the delivery predicate must retain the current DR suppression after the step"
+    );
+
+    eq.apply_control(&ControlSignal::DemandResponse {
+        level: DRLevel::Normal,
+        duration_s: None,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::Heating);
+    ports.zero();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        ports.thermal[0].sensible_gain_w, 5_000.0,
+        "DR release must not retain the preceding step's forced-off state"
+    );
+
+    assert_eq!(eq.update_control(&warm), OperatingMode::Off);
+    eq.apply_control(&ControlSignal::DemandResponse {
+        level: DRLevel::Moderate,
+        duration_s: None,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::DemandResponse {
+        level: DRLevel::Normal,
+        duration_s: None,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert_eq!(eq.update_control(&env), OperatingMode::Heating);
+    ports.zero();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert_eq!(
+        ports.thermal[0].sensible_gain_w, 5_000.0,
+        "DR release after preparation must not retain the pre-dispatch forced-off state"
     );
 }
 

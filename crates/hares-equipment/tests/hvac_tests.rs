@@ -1120,6 +1120,95 @@ fn simple_heaters_ideal_capacity_scales_output() {
     );
 }
 
+/// Simple heating standalone calls run full duty when heating, clear stale
+/// duty on non-heating steps, and preserve an arrived solver duty through a
+/// deadband step; every class obeys the same contract at 60 s.
+#[test]
+fn simple_heating_standalone_full_duty_and_arrived_duty_across_steps() {
+    let registry = EquipmentRegistry::new();
+    let cold = env_with_timestep(18.0, 60);
+    let mut warm = env_with_timestep(25.0, 60);
+    warm.current_time += ChronoDuration::hours(1);
+    let cases = [
+        (
+            "Electric Furnace",
+            electric_furnace_config("ef_standalone"),
+            10_000.0,
+        ),
+        ("Gas Furnace", gas_furnace_config("gf_standalone"), 10_000.0),
+        (
+            "Electric Baseboard",
+            electric_baseboard_config("bb_standalone"),
+            3_000.0,
+        ),
+        (
+            "Electric Boiler",
+            electric_boiler_config("eb_standalone"),
+            10_000.0,
+        ),
+        ("Gas Boiler", gas_boiler_config("gb_standalone"), 10_000.0),
+    ];
+
+    for (class, cfg, rated_w) in cases {
+        let mut eq = registry.create(class, cfg.clone()).unwrap();
+        eq.init(&cfg, &cold).unwrap();
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 0.25 * rated_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&cold), OperatingMode::Heating, "{class}");
+        eq.step(&cold, Duration::from_secs(60), &mut ports).unwrap();
+        let partial = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (partial - 0.25 * rated_w).abs() < 1e-6,
+            "{class}: explicit solver request must deliver a quarter duty, got {partial} W"
+        );
+
+        ports.zero();
+        assert_eq!(eq.update_control(&cold), OperatingMode::Heating, "{class}");
+        eq.step(&cold, Duration::from_secs(60), &mut ports).unwrap();
+        let full = eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (full - rated_w).abs() < 1e-6,
+            "{class}: standalone heating call must deliver full duty, got {full} W"
+        );
+
+        ports.zero();
+        assert_eq!(eq.update_control(&warm), OperatingMode::Off, "{class}");
+        eq.step(&warm, Duration::from_secs(60), &mut ports).unwrap();
+        assert_eq!(
+            eq.telemetry().get(tk::THERMAL_OUTPUT_W),
+            Some(0.0),
+            "{class}: standalone non-heating call must clear stale duty"
+        );
+
+        let mut deadband = registry.create(class, cfg.clone()).unwrap();
+        deadband.init(&cfg, &warm).unwrap();
+        let mut deadband_ports = PortSlots::from_declarations(deadband.ports());
+        deadband
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 0.25 * rated_w,
+                degraded: false,
+            })
+            .unwrap();
+        assert_eq!(
+            deadband.update_control(&warm),
+            OperatingMode::Off,
+            "{class}"
+        );
+        deadband
+            .step(&warm, Duration::from_secs(60), &mut deadband_ports)
+            .unwrap();
+        let deadband_w = deadband.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap();
+        assert!(
+            (deadband_w - 0.25 * rated_w).abs() < 1e-6,
+            "{class}: arrived deadband solver duty must be preserved, got {deadband_w} W"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // ashp_sub_consumption_telemetry
 //    ASHP step with fan power enabled: sub-consumption fields are present,
