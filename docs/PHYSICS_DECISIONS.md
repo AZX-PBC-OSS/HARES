@@ -3056,7 +3056,9 @@ re-derives the mode from the same latch.
 
 A step whose solve the pipeline still starves (a thermal-setpoint
 override lands with the control dispatch, after the solver-feedback
-phase) falls back to the raw duty, and the fallback is counted, not
+phase) falls back to full duty (1.0 for every speed mode; variable-speed
+modes select their top stage, while discrete modes preserve staging
+lockouts), unmetered to the zone's need, and the fallback is counted, not
 silent: `ideal_capacity_unsolved_steps` in the equipment's health
 counts and the run's health.
 

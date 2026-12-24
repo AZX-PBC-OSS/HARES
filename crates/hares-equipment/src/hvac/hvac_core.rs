@@ -1636,49 +1636,47 @@ impl HvacEquipment {
         if self.force_ideal_capacity {
             return true;
         }
-        // Simple heating equipment always runs solver-driven load-to-setpoint
-        // control; the remaining equipment types keep their existing routing
-        // while they are migrated separately.
-        if matches!(
-            self.config.equipment_type,
+        match self.config.equipment_type {
+            // Simple heating and every real cooling class run solver-driven
+            // load-to-setpoint control at every timestep.
             HvacEquipmentType::GasFurnace
-                | HvacEquipmentType::ElectricFurnace
-                | HvacEquipmentType::Baseboard
-                | HvacEquipmentType::Boiler
-        ) {
-            return true;
+            | HvacEquipmentType::ElectricFurnace
+            | HvacEquipmentType::Baseboard
+            | HvacEquipmentType::Boiler
+            | HvacEquipmentType::AcCooler
+            | HvacEquipmentType::AshpHeatPumpCooling
+            | HvacEquipmentType::MiniSplitCool
+            | HvacEquipmentType::GshpHeatPumpCooling
+            | HvacEquipmentType::WshpHeatPumpCooling => true,
+            // Heat-pump heating keeps its existing threshold/stage routing
+            // until it is migrated onto the unified path.
+            HvacEquipmentType::AshpHeatPumpOnly
+            | HvacEquipmentType::AshpHeatPumpAux
+            | HvacEquipmentType::MiniSplitHeat
+            | HvacEquipmentType::Other => {
+                let variable_speed_mode = matches!(
+                    self.config.speed_control_mode,
+                    SpeedControlMode::VariableSpeedIdeal
+                );
+                let has_four_plus_stages = self
+                    .config
+                    .heating_capacities_w
+                    .len()
+                    .max(self.config.cooling_capacities_w.len())
+                    >= 4;
+                let coarse_auto =
+                    env.time_res >= ChronoDuration::seconds(IDEAL_CAPACITY_TIME_RES_THRESHOLD_S);
+                self.thermostat_fsm.thermostat.use_ideal_capacity
+                    || coarse_auto
+                    || variable_speed_mode
+                    || has_four_plus_stages
+            }
+            // Ground/water-source heat-pump heating is not yet on the
+            // auto-ideal routing; only the explicit thermostat flag routes it.
+            HvacEquipmentType::GshpHeatPumpHeating | HvacEquipmentType::WshpHeatPumpHeating => {
+                self.thermostat_fsm.thermostat.use_ideal_capacity
+            }
         }
-        let variable_speed_mode = matches!(
-            self.config.speed_control_mode,
-            SpeedControlMode::VariableSpeedIdeal
-        );
-        let has_four_plus_stages = self
-            .config
-            .heating_capacities_w
-            .len()
-            .max(self.config.cooling_capacities_w.len())
-            >= 4;
-        let coarse_auto =
-            env.time_res >= ChronoDuration::seconds(IDEAL_CAPACITY_TIME_RES_THRESHOLD_S);
-        // Coarse-timestep auto-ideal is only valid for equipment paths that
-        // implement ideal-capacity signal handling.
-        let supports_auto_ideal = matches!(
-            self.config.equipment_type,
-            HvacEquipmentType::AcCooler
-                | HvacEquipmentType::AshpHeatPumpCooling
-                | HvacEquipmentType::MiniSplitCool
-                | HvacEquipmentType::AshpHeatPumpOnly
-                | HvacEquipmentType::AshpHeatPumpAux
-                | HvacEquipmentType::MiniSplitHeat
-                | HvacEquipmentType::GasFurnace
-                | HvacEquipmentType::ElectricFurnace
-                | HvacEquipmentType::Baseboard
-                | HvacEquipmentType::Boiler
-                | HvacEquipmentType::Other
-        );
-        let auto_ideal =
-            (coarse_auto || variable_speed_mode || has_four_plus_stages) && supports_auto_ideal;
-        self.thermostat_fsm.thermostat.use_ideal_capacity || auto_ideal
     }
 
     /// Compute the clamped same-type index for a biquadratic curve lookup.
@@ -3069,6 +3067,40 @@ mod tests {
             forced.use_ideal_capacity(&env(26.0, 60, 0)),
             "force_ideal_capacity must still force ideal capacity at fine timesteps"
         );
+    }
+
+    #[test]
+    fn cooling_equipment_always_uses_ideal_capacity_across_resolutions() {
+        for eq_type in [
+            HvacEquipmentType::AcCooler,
+            HvacEquipmentType::AshpHeatPumpCooling,
+            HvacEquipmentType::MiniSplitCool,
+            HvacEquipmentType::GshpHeatPumpCooling,
+            HvacEquipmentType::WshpHeatPumpCooling,
+        ] {
+            let env_fine = env(26.0, 60, 0);
+            let mut hvac = HvacEquipment::new(eq_type, ZoneId(1));
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?} must use ideal capacity at fine timesteps"
+            );
+            for secs in [240, 300, 900] {
+                assert!(
+                    hvac.use_ideal_capacity(&env(26.0, secs, 0)),
+                    "{eq_type:?} must use ideal capacity at {secs} s"
+                );
+            }
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = false;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: routing must not depend on the thermostat config flag"
+            );
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: ThermostatConfig::use_ideal_capacity OR semantics must stay intact"
+            );
+        }
     }
 
     #[test]

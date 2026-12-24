@@ -6243,8 +6243,8 @@ fn secondary_pf_room_ac_fan_override_alters_reactive_power_only() {
 
 /// Every DX cooling class closes unsaturated post-DSE served-zone net sensible
 /// delivery on the signed `IdealCapacity` request, caps a saturated request
-/// without oscillation, and keeps its non-ideal fine-step cycling path
-/// independent of the ideal signal.
+/// without oscillation, and applies the same solver-driven contract at fine
+/// timesteps.
 #[test]
 fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
     use hares_equipment::hvac::AIRFLOW_CENTRAL_AC_M3_S_PER_W;
@@ -6364,33 +6364,86 @@ fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
             "{class}: saturated delivery must hold one plateau without oscillation: {first_w} vs {second_w}"
         );
 
-        // Non-ideal fine-step cycling is unchanged by an IdealCapacity signal.
+        // Fine-step cycling follows the same solver-driven contract: a fresh
+        // 60 s unit with no request runs full-duty starvation, while an
+        // explicit IdealCapacity request closes on the request with the
+        // same PLR/PLF/RTF and metering relations as the coarse step.
         let mut fine_env = env.clone();
         fine_env.time_res = ChronoDuration::seconds(60);
-        let run_fine = |with_signal: bool| {
+        let run_fine = |request_w: Option<f64>| {
             let mut fine = registry.create(class, cfg.clone()).unwrap();
             fine.init(&cfg, &fine_env).unwrap();
-            if with_signal {
+            if let Some(capacity_w) = request_w {
                 fine.apply_control(&ControlSignal::IdealCapacity {
-                    capacity_w: -2_500.0,
+                    capacity_w,
                     degraded: false,
                 })
                 .unwrap();
             }
-            fine.update_control(&fine_env);
+            assert_eq!(
+                fine.update_control(&fine_env),
+                OperatingMode::Cooling,
+                "{class}: fine-step cooling call"
+            );
             let mut ports = ports_for_zone1();
             fine.step(&fine_env, Duration::from_secs(60), &mut ports)
                 .unwrap();
+            let plr = fine
+                .telemetry()
+                .get(tk::PART_LOAD_RATIO)
+                .unwrap_or(f64::NAN);
+            let plf = fine
+                .telemetry()
+                .get(tk::PART_LOAD_FACTOR)
+                .unwrap_or(f64::NAN);
+            let rtf = fine
+                .telemetry()
+                .get(tk::RUNTIME_FRACTION)
+                .unwrap_or(f64::NAN);
+            let electric_kw = fine.telemetry().get(tk::ELECTRIC_KW).unwrap_or(f64::NAN);
+            let unsolved = fine.take_health_counts().ideal_capacity_unsolved_steps;
             (
                 ports.thermal[0].sensible_gain_w,
                 ports.electrical.net_active_w(),
+                plr,
+                plf,
+                rtf,
+                electric_kw,
+                unsolved,
             )
         };
-        let baseline = run_fine(false);
-        let signalled = run_fine(true);
+        let starved = run_fine(None);
+        assert_eq!(starved.6, 1, "{class}: a starved fine step is counted");
         assert!(
-            (baseline.0 - signalled.0).abs() < 1e-9 && (baseline.1 - signalled.1).abs() < 1e-9,
-            "{class}: fine-step non-ideal cycling must ignore IdealCapacity: {baseline:?} vs {signalled:?}"
+            (starved.4 - 1.0).abs() < 1e-9,
+            "{class}: a starved fine step runs full duty, got RTF {}",
+            starved.4
+        );
+        let solved = run_fine(Some(-2_500.0));
+        assert!(
+            (solved.0 - (-2_500.0)).abs() < 1e-6 * 2_500.0,
+            "{class}: fine-step delivery must close on -2500 W, got {} W",
+            solved.0
+        );
+        assert!(
+            solved.2 > 0.0 && solved.2 < 1.0,
+            "{class}: fine-step PLR must be fractional, got {}",
+            solved.2
+        );
+        assert!(
+            (solved.4 - (solved.2 / solved.3).clamp(0.0, 1.0)).abs() < 1e-9,
+            "{class}: fine-step RTF must be PLR/PLF, got rtf={} plr={} plf={}",
+            solved.4,
+            solved.2,
+            solved.3
+        );
+        assert!(
+            (solved.5 - solved.1).abs() < 1e-9,
+            "{class}: fine-step electric telemetry must match the electrical port"
+        );
+        assert_eq!(
+            solved.6, 0,
+            "{class}: a solved fine step is not a starvation"
         );
     }
 }

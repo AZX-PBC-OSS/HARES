@@ -763,6 +763,110 @@ fn air_conditioner_preview_and_delivery_match_the_committing_pass() {
     assert!(!eq.ideal_capacity_has_delivery(&env, 26.0, -5_000.0));
 }
 
+/// At a 60 s timestep the cooling preview, delivery predicate, and committing
+/// step share the unified solver-request contract: a positive cooling request
+/// delivers and closes, while zero and wrong-sign requests fail closed with no
+/// cooled output. The legacy NonHvacZoneInput signal is accepted and ignored
+/// by built-in cooling equipment.
+#[test]
+fn air_conditioner_fine_timestep_solver_request_preview_and_commit() {
+    let cfg = air_conditioner_preview_config("ac_fine_request");
+    let mut env = env_with_timestep(30.0, 60);
+    env.weather.outdoor_temp_c = 35.0;
+    let registry = EquipmentRegistry::new();
+
+    // Positive cooling request at 60 s: preview, predicate, and step agree.
+    let mut eq = registry.create("Air Conditioner", cfg.clone()).unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.prepare_control(&env);
+    assert!(eq.preview_hvac_call(&env));
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: -3_000.0,
+        degraded: false,
+    })
+    .unwrap();
+    assert!(eq.ideal_capacity_has_delivery(&env, 26.0, -3_000.0));
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert!(
+        (ports.thermal[0].sensible_gain_w + 3_000.0).abs() < 1e-6,
+        "60 s cooling delivery must close on the -3000 W request, got {:.3} W",
+        ports.thermal[0].sensible_gain_w
+    );
+
+    // Zero and wrong-sign requests fail closed at 60 s.
+    for (label, request_w) in [("zero", 0.0), ("wrong sign", 3_000.0)] {
+        let mut closed = registry.create("Air Conditioner", cfg.clone()).unwrap();
+        closed.init(&cfg, &env).unwrap();
+        closed.prepare_control(&env);
+        assert!(closed.preview_hvac_call(&env));
+        closed
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+        assert!(!closed.ideal_capacity_has_delivery(&env, 26.0, request_w));
+        assert_eq!(closed.update_control(&env), OperatingMode::Cooling);
+        let mut ports = ports_for_zone1();
+        closed
+            .step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert!(
+            ports.thermal[0].sensible_gain_w.abs() < 1e-9
+                && ports.thermal[0].latent_gain_w.abs() < 1e-9,
+            "{label} request must deliver no cooled output, got sensible={} latent={}",
+            ports.thermal[0].sensible_gain_w,
+            ports.thermal[0].latent_gain_w
+        );
+        assert_eq!(
+            closed.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "{label} request must not accumulate compressor runtime"
+        );
+    }
+
+    // External NonHvacZoneInput is a documented no-op for built-in cooling:
+    // an identical unit with the legacy signal must step bit-for-bit alike.
+    let run = |with_non_hvac: bool| {
+        let mut unit = registry.create("Air Conditioner", cfg.clone()).unwrap();
+        unit.init(&cfg, &env).unwrap();
+        if with_non_hvac {
+            unit.apply_control(&ControlSignal::NonHvacZoneInput {
+                zone: ZoneId(1),
+                watts: 50_000.0,
+            })
+            .unwrap();
+        }
+        unit.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -3_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        unit.prepare_control(&env);
+        assert_eq!(unit.update_control(&env), OperatingMode::Cooling);
+        let mut ports = ports_for_zone1();
+        unit.step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        (
+            ports.thermal[0].sensible_gain_w.to_bits(),
+            ports.thermal[0].latent_gain_w.to_bits(),
+            ports.electrical.load_power_w.to_bits(),
+            unit.telemetry().get(tk::PART_LOAD_RATIO).unwrap().to_bits(),
+            unit.telemetry()
+                .get(tk::RUNTIME_FRACTION)
+                .unwrap()
+                .to_bits(),
+        )
+    };
+    assert_eq!(
+        run(false),
+        run(true),
+        "legacy NonHvacZoneInput must not change built-in cooling delivery or metering"
+    );
+}
+
 /// The ideal HVAC preview matches the committing pass and its delivery
 /// predicate honors the target bound: a heating-bound target refuses a
 /// negative solve and a cooling-bound target refuses a positive one.

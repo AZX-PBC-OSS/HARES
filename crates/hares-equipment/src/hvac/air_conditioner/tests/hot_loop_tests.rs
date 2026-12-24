@@ -654,27 +654,27 @@ const TWO_SPEED_ALTERNATING_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
 const MULTI_SPEED_INTERPOLATED_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x0000000000000000,
-    0x4006f02284b83a88,
+    0x4006f4b32cafd5d4,
     0x3ff0000000000000,
-    0x409f333528dd9c4a,
-    0x4061838dde1eb260,
-    0x402a879f62ac7f7f,
-    0x4026d7ee4f1131f8,
-    0x3fc1b505800f653a,
+    0x409edf2dda80e31a,
+    0x4066c5ebb33524fa,
+    0x402a8ec1cd04ab5f,
+    0x4026ddbcc4948e08,
+    0x3fc1b4069cfcc23e,
     0x0000000000000000,
-    0x3fe0000000000000,
+    0x3fdefafa04f52609,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0b5d139d3a93a2b,
-    0xc0b1351acabdac2b,
-    0xc094a0eddf720e4c,
-    0x40a0b1d37250b94b,
-    0x4084ae70f779fc02,
-    0xc0b0a8fe5bccb698,
-    0xc094a0eddf720e4c,
-    0xbf414c31761b62be,
+    0xc0b56f52c1c609d8,
+    0xc0b11e2f5d99a928,
+    0xc0941d4b07182760,
+    0x40a0dbf5a873c3dd,
+    0x40853c2e0dc02199,
+    0xc0b0680000000000,
+    0xc0941d4b07182760,
+    0xbf40ddd01fc5d344,
 ];
 
 const VARIABLE_IDEAL_RESELECT_MOVES_CAPACITY_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
@@ -749,15 +749,21 @@ fn cooling_step_golden_parity_across_speed_control_modes() {
             SpeedControlMode::TwoSpeedSetpoint | SpeedControlMode::TwoSpeedAlternating => {
                 Some((1, 1.0))
             }
-            SpeedControlMode::MultiSpeedInterpolated => Some((0, 0.5)),
+            SpeedControlMode::MultiSpeedInterpolated => Some((1, 0.0)),
             SpeedControlMode::VariableSpeedIdeal => None,
         };
-        // At 24.375 C the interpolated unit's normal control selection
-        // is 75% of the two-stage ladder: stage 0 at fraction 0.5.
+        // At 24.375 C the thermostat calls for cooling; the interpolated
+        // unit runs a solver-driven interior bracket request while every
+        // other mode exercises its own full-duty starved fallback.
         let zone_temp_c = if label == "multi_speed_interpolated" {
             24.375
         } else {
             26.0
+        };
+        let ideal_capacity_w = if label == "multi_speed_interpolated" {
+            Some(-4_200.0)
+        } else {
+            None
         };
         let snapshot = run_cooling_step(
             &two_stage,
@@ -765,7 +771,7 @@ fn cooling_step_golden_parity_across_speed_control_modes() {
             mode,
             false,
             expected_initial_selection,
-            None,
+            ideal_capacity_w,
         )
         .expect("cooling step must succeed");
         assert_step_matches_golden(&snapshot, golden, label);
@@ -777,25 +783,25 @@ const VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
     0x0000000000000000,
     0x4010000000000000,
     0x3ff0000000000000,
-    0x408f400000000000,
-    0x4044c1d78bfe7498,
-    0x402997ae9c1eeab0,
-    0x4025dbb9db697917,
-    0x3fc1bf980d0c6b44,
-    0x3ff0000000000000,
+    0x409f400000000000,
+    0x4074c1d78bfe7498,
+    0x402a103cc72d1c93,
+    0x402642b793423e32,
+    0x3fc1b0ba22b1f5ed,
+    0x4008000000000000,
     0x0000000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
     0x3ff0000000000000,
-    0xc0aeecf8a1d0062e,
-    0xc0a731c64b095866,
-    0xc0901c7369ed4f34,
-    0x4090460ebc5ff3a5,
-    0x4073b31a71903964,
-    0xc0a6debeecd95e94,
-    0xc0901c7369ed4f34,
-    0xbf3b04e9da65d400,
+    0xc0bdf3e2874018b6,
+    0xc0b7ad16c7d2394a,
+    0xc09e4ba4e0b71ad8,
+    0x40a2383af17fce93,
+    0x40881c69c640e58a,
+    0xc0b660f94f125200,
+    0xc09e4ba4e0b71ad8,
+    0xbf49674df0aeb954,
 ];
 
 const VARIABLE_IDEAL_RESELECT_MOVES_DB_GOLDEN: [u64; STEP_SNAPSHOT_LEN] = [
@@ -852,11 +858,11 @@ fn variable_speed_ideal_reselection_golden_parity() {
     };
     let variable = variable_cfg(None);
     let variable_high_fan = variable_cfg(Some(750.0));
-    // The exact half-ladder boundary: normal control selects stage 0 at
-    // fraction 1.0 (4 kW capacity), and the net-sensible request matching that
-    // operating point canonicalizes to stage 1 at fraction 0.0 with the same
-    // capacity, fan heat, and coil entering dry-bulb.
+    // The unified 60 s control pass selects the top stage at full duty;
+    // the net-sensible request matching that operating point canonicalizes to
+    // the same top-stage operating point without moving the entering dry-bulb.
     let preserve_zone_c = 24.0 - hares_types::MIN_THERMOSTAT_BAND_C * 0.2 + 0.25;
+    let preserve_initial_selection = Some((3, 0.0));
     let reselects = &[
         (
             "variable_ideal_reselect_moves_capacity",
@@ -873,7 +879,7 @@ fn variable_speed_ideal_reselection_golden_parity() {
             &variable,
             true,
             preserve_zone_c,
-            Some((0, 1.0)),
+            preserve_initial_selection,
             RequestScenario::InitialOperatingPoint,
             false,
             &VARIABLE_IDEAL_RESELECT_PRESERVES_GOLDEN,

@@ -657,6 +657,122 @@ fn dynamic_duct_loss_inversion_holds_off_cooling_delivery() {
 }
 
 #[test]
+fn dynamic_zero_and_wrong_sign_requests_hold_off_all_duct_flows() {
+    let cfg = dynamic_ac_config_with(|_| {});
+    let mut env = dynamic_env();
+    env.time_res = ChronoDuration::seconds(60);
+
+    for (label, request_w) in [("zero", 0.0), ("wrong sign", 1_000.0)] {
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.set_duct_step_context(balanced_context());
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        for (zone, category) in [
+            (ZoneId(1), ThermalCategory::HvacCooling),
+            (ZoneId(2), ThermalCategory::DuctLoss),
+        ] {
+            assert_eq!(
+                zone_sensible(&ports, zone, category),
+                0.0,
+                "{label}: zone {zone:?} must receive no sensible {category:?} flow"
+            );
+            assert_eq!(
+                zone_latent(&ports, zone, category),
+                0.0,
+                "{label}: zone {zone:?} must receive no latent {category:?} flow"
+            );
+        }
+        assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+        assert_eq!(eq.core.run_time_s, 0.0);
+        assert_eq!(eq.core.cycle_on_steps, 0);
+        assert_eq!(eq.core.hvac.runtime.time_at_current_speed_s, 0.0);
+    }
+}
+
+#[test]
+fn dynamic_no_solution_hold_off_restores_off_step_bookkeeping() {
+    let cfg = dynamic_ac_config_with(|typed| {
+        // A valid capacity curve clamps to zero at 45 C, so no operating
+        // point can deliver net sensible cooling at this realistic hot-weather
+        // extrapolation boundary.
+        typed.capacity_biquadratic_coeffs = Some("[[2,0,0,-0.05,0,0]]".to_string());
+        typed.economizer = Some(crate::hvac::oa_damper::EconomizerConfig {
+            changeover_setpoint_c: 50.0,
+            damper: crate::hvac::oa_damper::OaDamperConfig {
+                minimum_oa_flow_m3_s: 1.0e-6,
+                design_oa_flow_m3_s: 1.0e-2,
+                max_oa_dew_point_c: None,
+                min_oa_temp_c: None,
+            },
+        });
+    });
+    let mut env = dynamic_env();
+    env.time_res = ChronoDuration::seconds(60);
+    env.weather.outdoor_temp_c = 45.0;
+    let unknown_direction = DuctStepContext {
+        mechanical_supply_m3_s: 0.0,
+        mechanical_exhaust_m3_s: 0.0,
+        mechanical_direction: MechanicalVentilationDirection::Unknown,
+        ..balanced_context()
+    };
+
+    for (label, context) in [
+        ("fallback", unknown_direction),
+        ("live", balanced_context()),
+    ] {
+        let mut eq = AirConditioner::new(cfg.clone());
+        eq.init(&cfg, &env).unwrap();
+        eq.set_duct_step_context(context);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: -500.0,
+            degraded: false,
+        })
+        .unwrap();
+        assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+        assert_eq!(eq.core.damper_position_fraction, 1.0);
+        let minimum_damper = eq
+            .core
+            .economizer
+            .as_ref()
+            .unwrap()
+            .minimum_position_fraction;
+        assert!(!eq.ideal_capacity_has_delivery(&env, 24.0, -500.0));
+        let mut ports = PortSlots::from_declarations(eq.ports());
+        eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+
+        assert_eq!(
+            zone_sensible(&ports, ZoneId(1), ThermalCategory::HvacCooling),
+            0.0,
+            "{label}: an unattainable request must deliver no sensible cooling"
+        );
+        assert_eq!(
+            zone_latent(&ports, ZoneId(1), ThermalCategory::HvacCooling),
+            0.0,
+            "{label}: an unattainable request must deliver no latent cooling"
+        );
+        assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
+        assert_eq!(eq.core.run_time_s, 0.0, "{label}: runtime must stay off");
+        assert_eq!(
+            eq.core.cycle_on_steps, 0,
+            "{label}: on-cycles must stay off"
+        );
+        assert_eq!(eq.core.hvac.runtime.time_at_current_speed_s, 0.0);
+        assert_eq!(
+            eq.core.damper_position_fraction, minimum_damper,
+            "{label}: an off step must rest the economizer at its IAQ minimum"
+        );
+    }
+}
+
+#[test]
 fn dynamic_cooling_fails_closed_on_missing_context_and_invalid_stage_bypass() {
     let valid = dynamic_ac_config_with(|_| {});
     let mut env = dynamic_env();
@@ -1590,7 +1706,7 @@ fn dynamic_single_speed_inverse_covers_clamped_plf_response() {
             typed.eir_plr_coefficients = plr_curve.map(str::to_string);
         });
         let env = dynamic_env();
-        // The non-ideal commit samples attainable points on the exact forward
+        // A direct duty sweep samples attainable points on the exact forward
         // response; the ideal path must invert each sampled net request.
         for index in 1..=20 {
             let plr = index as f64 / 20.0;

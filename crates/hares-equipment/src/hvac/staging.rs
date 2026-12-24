@@ -182,6 +182,14 @@ impl HvacEquipment {
             }
         }
         let selection = self.speed_selection_with_zone_temp(load_fraction, zone_temp_c, is_heating);
+        self.commit_speed_selection(selection);
+        selection
+    }
+
+    /// Commit a selected bracket and restart discrete-stage dwell on an index
+    /// change. Ideal reselection uses the same transition without re-running
+    /// the staging guard that selected the fallback bracket.
+    pub(crate) fn commit_speed_selection(&mut self, selection: SpeedSelection) {
         let old_speed_index = self.runtime.last_speed_index;
         let old_speed_frac = self.runtime.last_speed_frac;
         if selection.speed_index != old_speed_index
@@ -205,7 +213,6 @@ impl HvacEquipment {
                 "speed transition"
             );
         }
-        selection
     }
 
     fn select_two_speed_setpoint(&self, load_fraction: f64) -> SpeedSelection {
