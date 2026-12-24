@@ -1019,12 +1019,8 @@ impl StepPipeline {
                     if interlock_consumes_solve {
                         d.solver_feedback_actor
                             .collect_and_solve(&d.equipment, &mut d.thermal_solver);
-                        self.ideal_capacity_solve_deferred = false;
-                    } else {
-                        d.solver_feedback_actor
-                            .collect_shares(&d.equipment, &d.thermal_solver);
-                        self.ideal_capacity_solve_deferred = true;
                     }
+                    self.ideal_capacity_solve_deferred = !interlock_consumes_solve;
                     // Step 1f: decide and queue solver feedback signals. The
                     // open-window delivery latch lives in the pre-thermal
                     // refresh, after the deferred solve has read the current

@@ -6144,7 +6144,8 @@ configured, the ideal solve's background and both buoyancy capacity folds
 read that prepared-plus-late background, so late radiant and shortwave slab
 gains net the same way and a restored snapshot matches the live solve bit for
 bit. The previous integrate's
-convective-only map stays the cycling-duty input (`netted_cycling_duty`).
+convective-only map stays in the snapshot for legacy compatibility and
+checkpoint round-trip; built-in HVAC no longer consumes it.
 `ThermalSnapshot` schema `9` serializes the prepare non-HVAC port input
 vector, the full-column late-arrival delta, and the per-zone non-port
 environmental zone-column injection alongside the explicit three-phase

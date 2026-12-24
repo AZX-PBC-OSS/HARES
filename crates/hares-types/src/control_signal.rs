@@ -318,14 +318,11 @@ pub enum ControlSignal {
     MaxCapacityFraction {
         fraction: f64,
     },
-    /// The thermal solver's non-HVAC share of a zone's sensible input column
-    /// (W), dispatched each step to the zone's thermostat equipment. The
-    /// cycling path's band-position duty estimate reads the zone's net
-    /// response, which already carries the non-HVAC gains' effect, and the
-    /// gains also enter the zone through their own ports; netting the share
-    /// out of the delivery keeps the cycling path's integral consistent with
-    /// the ideal solve's, which applies the same correction to its own
-    /// capacity. Equipment serving another zone ignores the signal.
+    /// Legacy per-zone non-HVAC convective share of the sensible input
+    /// column (W). Built-in actors no longer dispatch this signal and
+    /// built-in HVAC accepts it as a no-op. It remains available to external
+    /// controllers and custom equipment; equipment serving another zone
+    /// ignores the signal.
     NonHvacZoneInput {
         zone: ZoneId,
         watts: f64,

@@ -708,7 +708,7 @@ impl HvacEquipment {
         self.runtime.time_at_current_speed_s = 0.0;
         self.runtime.prev_zone_temp_c = None;
         self.runtime.dr_setpoint_offset_c = 0.0;
-        self.runtime.non_hvac_input_w = 0.0;
+        self.runtime.ideal_capacity_signal_arrived = false;
         self.runtime.heating_capacity_fractions.clear();
         self.runtime.cooling_capacity_fractions.clear();
         self.control.max_capacity_fraction = 1.0;

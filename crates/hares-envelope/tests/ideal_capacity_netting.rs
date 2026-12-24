@@ -600,7 +600,7 @@ fn failed_integrate_and_prepare_roll_back_committed_state() {
     // A failed integrate must not publish its staged environmental or
     // convective shares. The next solve still uses the last committed prepare,
     // so changing the environment and injecting a non-finite equipment gain
-    // must leave both the capacity and the public cycling-duty share unchanged.
+    // must leave both the capacity and the legacy non-HVAC zone share unchanged.
     solver
         .prepare_inputs(&pre_prepare_ports, &env_sunny)
         .unwrap();
@@ -631,7 +631,7 @@ fn failed_integrate_and_prepare_roll_back_committed_state() {
     assert_eq!(
         solver.non_hvac_zone_inputs()[&ZONE].to_bits(),
         committed_non_hvac_w.to_bits(),
-        "a failed integrate must preserve the committed cycling-duty share"
+        "a failed integrate must preserve the committed legacy non-HVAC zone share"
     );
 
     let mut invalid_env = fixture.env_dark.clone();

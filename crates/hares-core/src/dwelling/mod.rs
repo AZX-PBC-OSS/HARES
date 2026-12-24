@@ -9282,10 +9282,8 @@ destination = "memory"
             "the observed dispatch captures allocated {} times over 4 \
              observed steps: the retained signals Vec and merge target \
              allocate nothing, and the same-tier conflict scan's own \
-             transients (this fixture's steady step records two real \
-             same-tier conflicts: ASHP Heater's three Schedule-tier \
-             requests and ASHP Cooler's two) run on the dispatcher's \
-             persistent scratch and the rented inner signals buffer",
+             transients run on the dispatcher's persistent scratch and the \
+             rented inner signals buffer",
             delta,
         );
 
@@ -9297,14 +9295,13 @@ destination = "memory"
             "this fixture's steady step has no open-window natural-ventilation flow, so \
              the interlock consumes no early ideal-capacity solve"
         );
-        // The captured content is unchanged: every pass's signals in
-        // dispatch order over the pre-pass's conflict list.
-        // Steady-step dispatch for cz6b_pv_battery_ev: 2 cycling HVAC units
-        // (ASHP Heater, ASHP Cooler) × 2 thermal-port zones (Indoor + vented-attic
-        // duct zone) NonHvacZoneInput signals, one IdealCapacity dispatch for
-        // the ASHP Heater (the pre-thermal port refresh solve, since the
-        // zero-flow interlock defers the Step 1e solve), SelfConsumption
-        // (Battery), and SOCTarget (Electric Vehicle) = 7 signals.
+        // The capture still records every pass's signals in dispatch order
+        // over the pre-pass's conflict list.
+        // Steady-step dispatch for cz6b_pv_battery_ev: one IdealCapacity
+        // dispatch for the ASHP Heater (the pre-thermal port refresh solve,
+        // since the zero-flow interlock defers the Step 1e solve),
+        // SelfConsumption (Battery), and SOCTarget (Electric Vehicle) = 3
+        // signals. Built-in HVAC no longer receives NonHvacZoneInput shares.
         let snapshots = dwelling.drain_observations();
         let last = snapshots
             .last()
@@ -9316,10 +9313,9 @@ destination = "memory"
             .expect("the dispatch capture");
         assert_eq!(
             post.signals.len(),
-            7,
-            "the step's seven dispatched signals (4 NonHvacZoneInput across \
-             2 thermal-port zones × 2 cycling HVAC units + 1 IdealCapacity \
-             pre-thermal refresh solve, + SelfConsumption + SOCTarget)"
+            3,
+            "the step's three dispatched signals (1 IdealCapacity pre-thermal \
+             refresh solve, + SelfConsumption + SOCTarget)"
         );
         assert!(
             post.signals.iter().all(|s| s.delivered),
@@ -9330,8 +9326,8 @@ destination = "memory"
                 .iter()
                 .filter(|s| matches!(s.signal, ControlSignal::NonHvacZoneInput { .. }))
                 .count(),
-            4,
-            "two cycling HVAC units × two thermal-port zones (Indoor + attic duct zone)"
+            0,
+            "built-in HVAC no longer receives per-zone non-HVAC shares"
         );
         assert_eq!(
             post.signals
@@ -9340,6 +9336,22 @@ destination = "memory"
                 .count(),
             1,
             "the ASHP Heater's pre-thermal refresh solve when the zero-flow interlock defers Step 1e"
+        );
+        assert_eq!(
+            post.signals
+                .iter()
+                .filter(|s| matches!(s.signal, ControlSignal::SelfConsumption { .. }))
+                .count(),
+            1,
+            "the Battery's SelfConsumption management signal"
+        );
+        assert_eq!(
+            post.signals
+                .iter()
+                .filter(|s| matches!(s.signal, ControlSignal::SOCTarget { .. }))
+                .count(),
+            1,
+            "the Electric Vehicle's SOCTarget signal"
         );
         assert!(
             post.same_tier_conflicts.is_empty(),
