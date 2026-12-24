@@ -11,7 +11,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use serde_json::{Map, json};
 
-use crate::utils::{insert_opt, make_spec};
+use crate::utils::{insert_opt, make_spec, optional_strict_u16, strict_u16};
 
 // ---------------------------------------------------------------------------
 // GasWaterHeater
@@ -64,13 +64,16 @@ impl PyGasWaterHeater {
         uniform_energy_factor: Option<f64>,
         heating_capacity_w: Option<f64>,
         setpoint_c: Option<f64>,
-        zone_id: u16,
+        zone_id: &Bound<'_, PyAny>,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         ua_w_per_k: Option<&Bound<'_, PyAny>>,
         jacket_r_value_m2_k_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = strict_u16(zone_id, "GasWaterHeater: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "GasWaterHeater: electrical_bus_id")?;
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
                 "GasWaterHeater: both tank_volume_m3 and heating_capacity_w are required when autosize=False",
@@ -276,14 +279,17 @@ impl PyElectricResistanceWH {
         uniform_energy_factor: Option<f64>,
         heating_capacity_w: Option<f64>,
         setpoint_c: Option<f64>,
-        zone_id: u16,
+        zone_id: &Bound<'_, PyAny>,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
         branch_circuit: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         ua_w_per_k: Option<&Bound<'_, PyAny>>,
         jacket_r_value_m2_k_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = strict_u16(zone_id, "ElectricResistanceWH: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ElectricResistanceWH: electrical_bus_id")?;
         if !autosize && (tank_volume_m3.is_none() || heating_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
                 "ElectricResistanceWH: both tank_volume_m3 and heating_capacity_w are required when autosize=False",
@@ -516,13 +522,16 @@ impl PyHeatPumpWH {
         backup_capacity_w: Option<f64>,
         compressor_power_w: Option<f64>,
         setpoint_c: Option<f64>,
-        zone_id: u16,
+        zone_id: &Bound<'_, PyAny>,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         ua_w_per_k: Option<&Bound<'_, PyAny>>,
         jacket_r_value_m2_k_w: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = strict_u16(zone_id, "HeatPumpWH: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "HeatPumpWH: electrical_bus_id")?;
         if !autosize && (tank_volume_m3.is_none() || backup_capacity_w.is_none()) {
             return Err(PyValueError::new_err(
                 "HeatPumpWH: both tank_volume_m3 and backup_capacity_w are required when autosize=False",
@@ -732,11 +741,14 @@ impl PyTanklessWaterHeater {
         heating_capacity_w: Option<f64>,
         uniform_energy_factor: Option<f64>,
         setpoint_c: Option<f64>,
-        zone_id: u16,
+        zone_id: &Bound<'_, PyAny>,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = strict_u16(zone_id, "TanklessWaterHeater: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "TanklessWaterHeater: electrical_bus_id")?;
         if !autosize && heating_capacity_w.is_none() {
             return Err(PyValueError::new_err(
                 "TanklessWaterHeater: heating_capacity_w is required when autosize=False",
@@ -877,11 +889,13 @@ impl PyIndirectTank {
         tank_volume_m3: Option<f64>,
         hx_ua_w_per_k: Option<f64>,
         setpoint_c: Option<f64>,
-        zone_id: u16,
-        boiler_loop_id: Option<u16>,
+        zone_id: &Bound<'_, PyAny>,
+        boiler_loop_id: Option<&Bound<'_, PyAny>>,
         avg_water_draw_l_per_day: Option<f64>,
         oversizing_factor: Option<f64>,
     ) -> PyResult<Self> {
+        let zone_id = strict_u16(zone_id, "IndirectTank: zone_id")?;
+        let boiler_loop_id = optional_strict_u16(boiler_loop_id, "IndirectTank: boiler_loop_id")?;
         if !autosize && tank_volume_m3.is_none() {
             return Err(PyValueError::new_err(
                 "IndirectTank: tank_volume_m3 is required when autosize=False",

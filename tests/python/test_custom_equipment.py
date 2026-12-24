@@ -1224,6 +1224,66 @@ def test_non_finite_output_raises_value_error():
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("flag", [True, False])
+@pytest.mark.parametrize(
+    ("field", "declarations", "write"),
+    [
+        pytest.param(
+            "bus_id",
+            [PortDeclaration.electrical(), PortDeclaration.electrical(bus_id=1)],
+            lambda ports, flag: ports.add_electrical(
+                active_power_w=0.0, bus_id=flag
+            ),
+            id="electrical",
+        ),
+        pytest.param(
+            "zone",
+            [PortDeclaration.thermal(1)],
+            lambda ports, flag: ports.add_thermal(zone=flag),
+            id="thermal",
+        ),
+        pytest.param(
+            "zone",
+            [PortDeclaration.thermal(1)],
+            lambda ports, flag: ports.add_shortwave(zone=flag, shortwave_w=0.0),
+            id="shortwave",
+        ),
+        pytest.param(
+            "zone",
+            [PortDeclaration.humidity(1)],
+            lambda ports, flag: ports.add_humidity(
+                zone=flag, moisture_mass_flow_kg_s=0.0
+            ),
+            id="humidity",
+        ),
+    ],
+)
+def test_step_ports_reject_bool_for_integer_id_arguments(
+    field: str, declarations, write, flag: bool
+) -> None:
+    class BoolIdEquipment(CustomEquipment):
+        def descriptor(self):
+            return EquipmentDescriptor(
+                name="PyBoolIdEquipment",
+                end_use=EndUse.OTHER,
+                equipment_type="PyBoolIdEquipment",
+            )
+
+        def ports(self):
+            return declarations
+
+        def step(self, env, dt_s, ports):
+            write(ports, flag)
+            return CoreOutput()
+
+    dw = build_with(BoolIdEquipment, disable_warmup=True)
+
+    with pytest.raises(
+        TypeError, match=f"StepPorts: {field} must be an integer, not bool"
+    ):
+        dw.step()
+
+
 def test_step_exception_preserves_type_args_and_traceback():
     state = {"fail": False}
 

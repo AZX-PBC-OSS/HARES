@@ -39,6 +39,7 @@ use crate::py_actor::{PyMode, PySignal};
 use crate::py_bridge::{PyErrorSlot, ReentryGuard, record_py_error};
 use crate::py_enums::{PyFuelType, PyThermalCategory};
 use crate::py_equipment::{PyCoreOutput, PyEquipmentDescriptor, PyPortDeclaration};
+use crate::utils::strict_u16;
 
 /// The default nominal service voltage a custom equipment sees when no
 /// resolved electrical service reached its `init`: the North American
@@ -930,6 +931,14 @@ fn validate_finite(value: f64, field: &str) -> PyResult<()> {
     }
 }
 
+fn extract_step_bus_id(value: &Bound<'_, PyAny>) -> PyResult<u16> {
+    strict_u16(value, "StepPorts: bus_id")
+}
+
+fn extract_step_zone(value: &Bound<'_, PyAny>) -> PyResult<u16> {
+    strict_u16(value, "StepPorts: zone")
+}
+
 #[pymethods]
 impl PyStepPorts {
     #[pyo3(signature = (active_power_w, reactive_power_var=0.0, *, bus_id=0))]
@@ -937,7 +946,7 @@ impl PyStepPorts {
         &self,
         active_power_w: f64,
         reactive_power_var: f64,
-        bus_id: u16,
+        #[pyo3(from_py_with = extract_step_bus_id)] bus_id: u16,
     ) -> PyResult<()> {
         self.require_active("add_electrical")?;
         validate_finite(active_power_w, "active_power_w")?;
@@ -969,7 +978,7 @@ impl PyStepPorts {
     ))]
     fn add_thermal(
         &self,
-        zone: u16,
+        #[pyo3(from_py_with = extract_step_zone)] zone: u16,
         sensible_w: f64,
         radiant_w: f64,
         latent_w: f64,
@@ -1000,7 +1009,11 @@ impl PyStepPorts {
         Ok(())
     }
 
-    fn add_shortwave(&self, zone: u16, shortwave_w: f64) -> PyResult<()> {
+    fn add_shortwave(
+        &self,
+        #[pyo3(from_py_with = extract_step_zone)] zone: u16,
+        shortwave_w: f64,
+    ) -> PyResult<()> {
         self.require_active("add_shortwave")?;
         validate_finite(shortwave_w, "shortwave_w")?;
         let zone_id = ZoneId(zone);
@@ -1018,7 +1031,11 @@ impl PyStepPorts {
         Ok(())
     }
 
-    fn add_humidity(&self, zone: u16, moisture_mass_flow_kg_s: f64) -> PyResult<()> {
+    fn add_humidity(
+        &self,
+        #[pyo3(from_py_with = extract_step_zone)] zone: u16,
+        moisture_mass_flow_kg_s: f64,
+    ) -> PyResult<()> {
         self.require_active("add_humidity")?;
         validate_finite(moisture_mass_flow_kg_s, "moisture_mass_flow_kg_s")?;
         let zone_id = ZoneId(zone);

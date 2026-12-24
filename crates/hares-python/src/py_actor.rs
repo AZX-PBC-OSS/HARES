@@ -43,10 +43,10 @@ use hares_types::{
 use crate::py_enums::{
     PyDutyCycleComponent, PyEvConnectionState, PyIdealCapacityMode, PyInverterPriority,
 };
-use crate::utils::{validate_finite, validate_thermal_setpoint_band};
+use crate::utils::{strict_u16, validate_finite, validate_thermal_setpoint_band};
 use pyo3::exceptions::{PyKeyError, PyNotImplementedError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::PyDict;
+use pyo3::types::{PyDict, PyInt};
 
 /// Python actor base class.
 #[pyclass(name = "Actor", subclass)]
@@ -544,6 +544,45 @@ pub struct PyDispatchRequest {
     pub priority: PyPriority,
 }
 
+/// A non-HVAC zone ID whose extraction also guards pyo3's generated
+/// `Signal.NonHvacZoneInput` constructor, not just the static factory.
+#[derive(Clone, Copy)]
+pub struct NonHvacZoneId(u16);
+
+impl<'a, 'py> FromPyObject<'a, 'py> for NonHvacZoneId {
+    type Error = PyErr;
+
+    fn extract(value: pyo3::Borrowed<'a, 'py, PyAny>) -> PyResult<Self> {
+        strict_u16(&value, "Signal.NonHvacZoneInput: zone").map(Self)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for NonHvacZoneId {
+    type Target = PyInt;
+    type Output = Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        self.0.into_pyobject(py)
+    }
+}
+
+impl<'py> IntoPyObject<'py> for &NonHvacZoneId {
+    type Target = PyInt;
+    type Output = Bound<'py, Self::Target>;
+    type Error = std::convert::Infallible;
+
+    fn into_pyobject(self, py: Python<'py>) -> Result<Self::Output, Self::Error> {
+        self.0.into_pyobject(py)
+    }
+}
+
+impl std::fmt::Debug for NonHvacZoneId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
 /// Strongly typed signal variants.
 #[pyclass(name = "Signal", from_py_object)]
 #[derive(Clone, Debug)]
@@ -653,7 +692,7 @@ pub enum PySignal {
         max_charge_w: Option<f64>,
     },
     NonHvacZoneInput {
-        zone: u16,
+        zone: NonHvacZoneId,
         watts: f64,
     },
 }
@@ -851,7 +890,7 @@ impl PySignal {
                 ControlSignal::ChargePowerLimit { max_charge_w }
             }
             PySignal::NonHvacZoneInput { zone, watts } => ControlSignal::NonHvacZoneInput {
-                zone: hares_types::ZoneId(zone),
+                zone: hares_types::ZoneId(zone.0),
                 watts,
             },
         };
@@ -1000,7 +1039,7 @@ impl From<&ControlSignal> for PySignal {
                 fraction: *fraction,
             },
             ControlSignal::NonHvacZoneInput { zone, watts } => PySignal::NonHvacZoneInput {
-                zone: zone.0,
+                zone: NonHvacZoneId(zone.0),
                 watts: *watts,
             },
         }
@@ -1796,9 +1835,13 @@ impl PySignal {
     }
 
     #[staticmethod]
-    fn non_hvac_zone_input(zone: u16, watts: f64) -> PyResult<Self> {
+    fn non_hvac_zone_input(zone: &Bound<'_, PyAny>, watts: f64) -> PyResult<Self> {
+        let zone = strict_u16(zone, "Signal.non_hvac_zone_input: zone")?;
         validate_finite(watts, "watts")?;
-        Ok(PySignal::NonHvacZoneInput { zone, watts })
+        Ok(PySignal::NonHvacZoneInput {
+            zone: NonHvacZoneId(zone),
+            watts,
+        })
     }
 
     fn __repr__(&self) -> String {
@@ -2774,7 +2817,10 @@ mod tests {
         };
         assert!(matches!(
             PySignal::from(&zone_input),
-            PySignal::NonHvacZoneInput { zone: 2, watts } if watts == 321.0
+            PySignal::NonHvacZoneInput {
+                zone: NonHvacZoneId(2),
+                watts
+            } if watts == 321.0
         ));
     }
 

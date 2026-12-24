@@ -2,7 +2,7 @@
 
 import math
 from collections.abc import Callable
-from typing import assert_type, cast
+from typing import Any, assert_type, cast
 
 import pytest
 
@@ -1109,6 +1109,30 @@ class TestNewSignalConstructors:
     def test_non_hvac_zone_input_rejects_non_finite(self):
         with pytest.raises(ValueError, match="watts"):
             Signal.non_hvac_zone_input(zone=2, watts=float("inf"))
+
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_non_hvac_zone_input_rejects_bool_zone(self, flag: bool) -> None:
+        variant_constructor: Any = Signal.NonHvacZoneInput
+        with pytest.raises(
+            TypeError,
+            match="Signal.non_hvac_zone_input: zone must be an integer, not bool",
+        ):
+            Signal.non_hvac_zone_input(zone=flag, watts=100.0)
+        with pytest.raises(
+            TypeError,
+            match="Signal.NonHvacZoneInput: zone must be an integer, not bool",
+        ):
+            variant_constructor(zone=flag, watts=100.0)
+
+    def test_non_hvac_zone_input_variant_preserves_integer_zone(self) -> None:
+        variant_constructor: Any = Signal.NonHvacZoneInput
+        signal = variant_constructor(zone=2, watts=100.0)
+
+        match signal:
+            case Signal.NonHvacZoneInput(zone=zone, watts=watts):
+                assert (zone, watts) == (2, 100.0)
+            case _:
+                pytest.fail("the NonHvacZoneInput variant must match")
 
 
 class TestSignalPatternMatching:

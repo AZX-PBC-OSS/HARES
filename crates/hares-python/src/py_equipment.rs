@@ -26,6 +26,7 @@ use crate::py_enums::{
     PyCoreCapabilities, PyEndUse, PyEvArchetypeId, PyEvConnectionState, PyEvDriverMode,
     PyExecutionStage, PyFluidType, PyFuelType, PyIslandTransfer, PyPortType, PyVehicleId,
 };
+use crate::utils::{optional_strict_u16, optional_strict_u16_list, strict_u16};
 
 /// Extract a `RegularGridInterpolator` from a Python dict with numpy arrays or an NPZ path.
 ///
@@ -626,14 +627,18 @@ macro_rules! battery_product_factories {
                 $( #[$meta] )*
                 fn $fn_name(
                     $( $lead_name: $lead_ty, )*
-                    electrical_bus_id: Option<u16>,
-                    backed_buses: Option<Vec<u16>>,
+                    electrical_bus_id: Option<&Bound<'_, PyAny>>,
+                    backed_buses: Option<&Bound<'_, PyAny>>,
                     bypass_mode: bool,
                     pass_through_limit_w: Option<f64>,
                     bypass_efficiency: Option<f64>,
                     bypass_charge_limit_w: Option<f64>,
                     island_transfer: Option<PyIslandTransfer>,
                 ) -> PyResult<Self> {
+                    let electrical_bus_id =
+                        optional_strict_u16(electrical_bus_id, "Battery: electrical_bus_id")?;
+                    let backed_buses =
+                        optional_strict_u16_list(backed_buses, "Battery: backed_buses")?;
                     let wiring = BatteryWiring {
                         electrical_bus_id,
                         backed_buses,
@@ -767,8 +772,8 @@ battery_product_factories! {
             grid_forming: Option<bool>,
             bms_mode: Option<&Bound<'_, PyAny>>,
             grid_export_rule: Option<&Bound<'_, PyAny>>,
-            electrical_bus_id: Option<u16>,
-            backed_buses: Option<Vec<u16>>,
+            electrical_bus_id: Option<&Bound<'_, PyAny>>,
+            backed_buses: Option<&Bound<'_, PyAny>>,
             bypass_mode: bool,
             pass_through_limit_w: Option<f64>,
             bypass_efficiency: Option<f64>,
@@ -777,6 +782,10 @@ battery_product_factories! {
             unexpected: Option<&Bound<'_, PyDict>>,
         ) -> PyResult<Self> {
             crate::utils::check_equipment_unexpected_kwargs("Battery", "BatteryConfig", unexpected)?;
+            let electrical_bus_id =
+                optional_strict_u16(electrical_bus_id, "Battery: electrical_bus_id")?;
+            let backed_buses =
+                optional_strict_u16_list(backed_buses, "Battery: backed_buses")?;
             // The nested DC-coupled block crosses the Python->JSON boundary with
             // standalone `PvSoilingConfig` normalization so users can pass either
             // the user-facing `PvSoilingConfig` spelling or SI `SoilingConfig`
@@ -1213,10 +1222,11 @@ impl PyPv {
         export_limit_w: Option<&Bound<'_, PyAny>>,
         bifacial: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("PV", "PvConfig", unexpected)?;
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "PV: electrical_bus_id")?;
         // The shading dict crosses the Python→JSON boundary and is
         // validated immediately: an unknown key (rejected by serde's
         // `deny_unknown_fields`) or an out-of-range parameter fails here,
@@ -1488,10 +1498,11 @@ impl PyEv {
         charging_curve_lut: Option<&Bound<'_, PyAny>>,
         der_1547: Option<&Bound<'_, PyAny>>,
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         crate::utils::check_equipment_unexpected_kwargs("EV", "EvConfig", unexpected)?;
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
         let lut = match charging_curve_lut {
             Some(obj) => Some(extract_charging_lut(py, obj)?),
             None => None,
@@ -1541,10 +1552,15 @@ impl PyEv {
     fn from_vehicle(
         vehicle_id: PyVehicleId,
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
         let rust_id: VehicleId = vehicle_id.into();
-        Self::from_spec(rust_id.spec(), driver_mode, electrical_bus_id)
+        Ok(Self::from_spec(
+            rust_id.spec(),
+            driver_mode,
+            electrical_bus_id,
+        ))
     }
 
     #[staticmethod]
@@ -1554,17 +1570,18 @@ impl PyEv {
         archetype_id: PyEvArchetypeId,
         max_charging_power_w: Option<f64>,
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
         let rust_vid: VehicleId = vehicle_id.into();
         let rust_aid: EvArchetypeId = archetype_id.into();
-        Self::from_spec_with_preset(
+        Ok(Self::from_spec_with_preset(
             rust_vid.spec(),
             rust_aid.preset(),
             max_charging_power_w,
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
 
     #[staticmethod]
@@ -1572,8 +1589,9 @@ impl PyEv {
     fn by_vehicle_id(
         id: &str,
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
         let spec = hares_equipment::ev::catalog::by_id(id)
             .ok_or_else(|| PyValueError::new_err(format!("unknown vehicle: {id}")))?;
         Ok(Self::from_spec(spec, driver_mode, electrical_bus_id))
@@ -1592,135 +1610,170 @@ impl PyEv {
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn tesla_model_y_lr(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::TeslaModelYLr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn tesla_model_y_sr(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::TeslaModelYSr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn tesla_model_3_lr(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::TeslaModel3Lr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
-    fn chevy_bolt_ev(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
-        Self::from_spec(
+    fn chevy_bolt_ev(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::ChevyBoltEv.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
-    fn chevy_bolt_euv(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
-        Self::from_spec(
+    fn chevy_bolt_euv(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::ChevyBoltEuv.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
-    fn ford_mache_sr(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
-        Self::from_spec(
+    fn ford_mache_sr(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::FordMacheSr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
-    fn ford_mache_er(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
-        Self::from_spec(
+    fn ford_mache_er(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::FordMacheEr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn ford_lightning_er(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::FordLightningEr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn hyundai_ioniq5_lr(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::HyundaiIoniq5Lr.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
-    fn nissan_leaf30(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
-        Self::from_spec(
+    fn nissan_leaf30(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::NissanLeaf30.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
-    fn jeep_4xe(driver_mode: Option<PyEvDriverMode>, electrical_bus_id: Option<u16>) -> Self {
-        Self::from_spec(VehicleId::Jeep4xe.spec(), driver_mode, electrical_bus_id)
+    fn jeep_4xe(
+        driver_mode: Option<PyEvDriverMode>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
+            VehicleId::Jeep4xe.spec(),
+            driver_mode,
+            electrical_bus_id,
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn toyota_rav4_prime(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::ToyotaRav4Prime.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
     #[staticmethod]
     #[pyo3(signature = (*, driver_mode=None, electrical_bus_id=None))]
     fn chevy_volt_gen1(
         driver_mode: Option<PyEvDriverMode>,
-        electrical_bus_id: Option<u16>,
-    ) -> Self {
-        Self::from_spec(
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Self> {
+        let electrical_bus_id = optional_strict_u16(electrical_bus_id, "EV: electrical_bus_id")?;
+        Ok(Self::from_spec(
             VehicleId::ChevyVoltGen1.spec(),
             driver_mode,
             electrical_bus_id,
-        )
+        ))
     }
 
     fn __repr__(&self) -> String {
@@ -1941,28 +1994,38 @@ impl PyPortDeclaration {
     }
 }
 
+fn extract_port_bus_id(value: &Bound<'_, PyAny>) -> PyResult<u16> {
+    strict_u16(value, "PortDeclaration: bus_id")
+}
+
+fn extract_port_node_id(value: &Bound<'_, PyAny>) -> PyResult<u16> {
+    strict_u16(value, "PortDeclaration: node_id")
+}
+
 #[pymethods]
 impl PyPortDeclaration {
     #[staticmethod]
     #[pyo3(signature = (bus_id=0))]
-    fn electrical(bus_id: u16) -> Self {
+    fn electrical(#[pyo3(from_py_with = extract_port_bus_id)] bus_id: u16) -> Self {
         Self {
             inner: RustPortDeclaration::electrical_on_bus(BusId(bus_id)),
         }
     }
 
     #[staticmethod]
-    fn thermal(zone: u16) -> Self {
-        Self {
+    fn thermal(zone: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let zone = strict_u16(zone, "PortDeclaration: zone")?;
+        Ok(Self {
             inner: RustPortDeclaration::thermal(ZoneId(zone)),
-        }
+        })
     }
 
     #[staticmethod]
-    fn humidity(zone: u16) -> Self {
-        Self {
+    fn humidity(zone: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let zone = strict_u16(zone, "PortDeclaration: zone")?;
+        Ok(Self {
             inner: RustPortDeclaration::humidity(ZoneId(zone)),
-        }
+        })
     }
 
     #[staticmethod]
@@ -1974,21 +2037,27 @@ impl PyPortDeclaration {
 
     #[staticmethod]
     #[pyo3(signature = (loop_id, fluid_type, node_id=0))]
-    fn fluid(loop_id: u16, fluid_type: PyFluidType, node_id: u16) -> Self {
-        Self {
+    fn fluid(
+        loop_id: &Bound<'_, PyAny>,
+        fluid_type: PyFluidType,
+        #[pyo3(from_py_with = extract_port_node_id)] node_id: u16,
+    ) -> PyResult<Self> {
+        let loop_id = strict_u16(loop_id, "PortDeclaration: loop_id")?;
+        Ok(Self {
             inner: RustPortDeclaration::fluid_with_node(
                 LoopId(loop_id),
                 fluid_type.into(),
                 FluidNodeId(node_id),
             ),
-        }
+        })
     }
 
     #[staticmethod]
-    fn custom(domain_id: u16) -> Self {
-        Self {
+    fn custom(domain_id: &Bound<'_, PyAny>) -> PyResult<Self> {
+        let domain_id = strict_u16(domain_id, "PortDeclaration: domain_id")?;
+        Ok(Self {
             inner: RustPortDeclaration::custom(DomainId(domain_id)),
-        }
+        })
     }
 
     #[getter]
@@ -2089,12 +2158,13 @@ impl PyEquipmentDescriptor {
         equipment_type: String,
         fuel_type: Option<PyFuelType>,
         stage: Option<PyExecutionStage>,
-        zone: Option<u16>,
+        zone: Option<&Bound<'_, PyAny>>,
         control_capabilities: Option<PyControlCapabilities>,
         core_capabilities: Option<PyCoreCapabilities>,
         telemetry_fields: Option<Vec<PyTelemetryField>>,
         zone_type: Option<String>,
     ) -> PyResult<Self> {
+        let zone = optional_strict_u16(zone, "EquipmentDescriptor: zone")?;
         if name.is_empty() {
             return Err(PyValueError::new_err(
                 "equipment descriptor: name must be non-empty",

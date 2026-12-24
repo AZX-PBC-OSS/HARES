@@ -8,7 +8,7 @@ use pyo3::types::PyBool;
 use serde_json::{Map, json};
 
 use crate::py_enums::PyFuelType;
-use crate::utils::{insert_opt, make_spec, optional_finite_f64};
+use crate::utils::{insert_opt, make_spec, optional_finite_f64, optional_strict_u16};
 
 fn required_electric_or_combustion(context: &str, fuel: FuelType) -> PyResult<FuelType> {
     if fuel == FuelType::None {
@@ -120,12 +120,15 @@ impl PyCookingRange {
         cooldown_duration_s: Option<&Bound<'_, PyAny>>,
         sensible_gain_fraction: Option<&Bound<'_, PyAny>>,
         latent_gain_fraction: Option<&Bound<'_, PyAny>>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         usage_multiplier: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let fuel_type = fuel_type.unwrap_or(PyFuelType::Electric);
         required_electric_or_combustion("CookingRange", fuel_type.into())?;
+        let zone_id = optional_strict_u16(zone_id, "CookingRange: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "CookingRange: electrical_bus_id")?;
         let annual_electric_j =
             optional_non_negative(annual_electric_j, "CookingRange", "annual_electric_j")?;
         let annual_gas_j = optional_non_negative(annual_gas_j, "CookingRange", "annual_gas_j")?;
@@ -288,13 +291,16 @@ impl PyClothesDryer {
         active_duration_s: Option<&Bound<'_, PyAny>>,
         sensible_gain_fraction: Option<&Bound<'_, PyAny>>,
         latent_gain_fraction: Option<&Bound<'_, PyAny>>,
-        zone_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
         usage_multiplier: Option<&Bound<'_, PyAny>>,
-        electrical_bus_id: Option<u16>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
         let fuel_type = fuel_type.unwrap_or(PyFuelType::Electric);
         let rust_fuel: FuelType = fuel_type.into();
         required_electric_or_combustion("ClothesDryer", rust_fuel)?;
+        let zone_id = optional_strict_u16(zone_id, "ClothesDryer: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "ClothesDryer: electrical_bus_id")?;
         if rust_fuel != FuelType::Electric && !vented {
             return Err(PyValueError::new_err(
                 "ClothesDryer: a fuel-fired clothes dryer must be vented to outdoors",
@@ -481,9 +487,12 @@ impl PyPortableHeater {
         #[pyo3(from_py_with = extract_local_setpoint_c)] local_setpoint_c: Option<f64>,
         #[pyo3(from_py_with = extract_deadband_c)] deadband_c: f64,
         initial_on: bool,
-        zone_id: Option<u16>,
-        electrical_bus_id: Option<u16>,
+        zone_id: Option<&Bound<'_, PyAny>>,
+        electrical_bus_id: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Self> {
+        let zone_id = optional_strict_u16(zone_id, "PortableHeater: zone_id")?;
+        let electrical_bus_id =
+            optional_strict_u16(electrical_bus_id, "PortableHeater: electrical_bus_id")?;
         if !rated_power_w.is_finite() || rated_power_w <= 0.0 {
             return Err(PyValueError::new_err(
                 "PortableHeater: rated_power_w must be positive and finite",

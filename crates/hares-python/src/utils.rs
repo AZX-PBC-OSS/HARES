@@ -504,20 +504,22 @@ pub fn ok_f64_seconds(v: f64) -> PyResult<i64> {
 }
 
 // ---------------------------------------------------------------------------
-// Shared Python-boundary f64 validation + dict extraction helpers
+// Shared Python-boundary numeric validation + dict extraction helpers
 // ---------------------------------------------------------------------------
-// The loud-at-the-boundary validators for raw f64 crossings (pyo3 kwargs,
+// The loud-at-the-boundary validators for numeric crossings (pyo3 kwargs,
 // `dict_required`/`dict_optional` extractions). Non-finite floats must be
 // rejected **here** — at the boundary that received the user's value —
 // never downstream: a NaN's comparisons are always false, so a crossed
 // NaN silently stops every consuming conditional (a NaN price never arms
 // the price actors; a NaN heating setpoint never heats), and a NaN
 // crossing into the dwelling's physics is caught only several layers
-// later. One shared home
+// later. Integer identifiers are guarded the same way against Python
+// `bool` (a subclass of `int` that pyo3 would silently extract as 1/0).
+// One shared home
 // (this file), not per-module copies: the two former `dict_optional`
 // copies (py_dwelling.rs, py_control.rs) and py_control.rs's local
 // validators are unified here so a future extraction site grabs a
-// finite-checking or dict helper from one reviewed place.
+// finite-checking, strict-integer, or dict helper from one reviewed place.
 
 /// The `ThermalSetpoint` deadband contract at construction: a deadband only
 /// with a named setpoint, and within the range of some thermostat class
@@ -559,6 +561,78 @@ pub(crate) fn optional_finite_f64(
     })?;
     validate_finite(number, name)?;
     Ok(Some(number))
+}
+
+/// Extract a required integer identifier across the Python boundary,
+/// rejecting `bool` (a subclass of `int` that would silently coerce to 1/0)
+/// with a field-named `TypeError`. An out-of-range integer keeps pyo3's
+/// `OverflowError`.
+pub(crate) fn strict_u16(value: &Bound<'_, PyAny>, name: &str) -> PyResult<u16> {
+    if value.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "{name} must be an integer, not bool"
+        )));
+    }
+    value.extract::<u16>().map_err(|err| {
+        if !err.is_instance_of::<PyTypeError>(value.py()) {
+            return err;
+        }
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyTypeError::new_err(format!("{name} must be an integer, got {type_name}"))
+    })
+}
+
+/// Extract an optional integer identifier across the Python boundary: `None`
+/// and omission stay `None`, and [`strict_u16`] rejects `bool` and other
+/// non-integers.
+pub(crate) fn optional_strict_u16(
+    value: Option<&Bound<'_, PyAny>>,
+    name: &str,
+) -> PyResult<Option<u16>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    strict_u16(value, name).map(Some)
+}
+
+/// Extract an optional sequence of integer identifiers across the Python
+/// boundary, checking every element with [`strict_u16`] so a `bool` element
+/// cannot coerce to a real identifier.
+pub(crate) fn optional_strict_u16_list(
+    value: Option<&Bound<'_, PyAny>>,
+    name: &str,
+) -> PyResult<Option<Vec<u16>>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    if value.is_none() {
+        return Ok(None);
+    }
+    let items: Vec<Bound<'_, PyAny>> = value.extract().map_err(|err: PyErr| {
+        if !err.is_instance_of::<PyTypeError>(value.py()) {
+            return err;
+        }
+        let type_name = value
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyTypeError::new_err(format!(
+            "{name} must be a sequence of integers, got {type_name}"
+        ))
+    })?;
+    let mut ids = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        ids.push(strict_u16(item, &format!("{name}[{index}]"))?);
+    }
+    Ok(Some(ids))
 }
 
 /// Reject non-finite f64 values at the boundary, naming the field.

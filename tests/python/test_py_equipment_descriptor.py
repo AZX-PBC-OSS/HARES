@@ -440,6 +440,18 @@ class TestEquipmentDescriptorDeclaration:
         assert CoreCapabilities.FUEL in descriptor.core_capabilities
         assert descriptor.fuel_type == FuelType.Gas
 
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_zone_rejects_bool(self, flag: bool) -> None:
+        with pytest.raises(
+            TypeError, match="EquipmentDescriptor: zone must be an integer, not bool"
+        ):
+            EquipmentDescriptor(
+                name="Plant",
+                end_use=EndUse.OTHER,
+                equipment_type="PyPlant",
+                zone=flag,
+            )
+
 
 class TestCoreOutputDeclaration:
     def test_consumption_reports_a_signed_net(self):
@@ -612,10 +624,73 @@ class TestPortDeclaration:
         assert port.fluid_type == FluidType.Water
         assert port.fluid_node_id == 2
 
+    def test_fluid_port_defaults_to_the_serial_node(self):
+        port = PortDeclaration.fluid(4, FluidType.Water)
+        assert port.fluid_node_id == 0
+
+    @pytest.mark.parametrize(
+        ("field", "build"),
+        [
+            pytest.param(
+                "bus_id",
+                lambda: PortDeclaration.electrical(bus_id=None),  # pyright: ignore[reportArgumentType]  # runtime rejection check
+                id="electrical-bus",
+            ),
+            pytest.param(
+                "node_id",
+                lambda: PortDeclaration.fluid(1, FluidType.Water, node_id=None),  # pyright: ignore[reportArgumentType]  # runtime rejection check
+                id="fluid-node",
+            ),
+        ],
+    )
+    def test_defaulted_integer_id_rejects_explicit_none(
+        self, field: str, build
+    ) -> None:
+        with pytest.raises(
+            TypeError, match=f"PortDeclaration: {field} must be an integer, got NoneType"
+        ):
+            build()
+
     def test_custom_port_names_its_domain(self):
         port = PortDeclaration.custom(7)
         assert port.port_type == PortType.Custom
         assert port.domain_id == 7
+
+    @pytest.mark.parametrize(
+        ("field", "build"),
+        [
+            pytest.param(
+                "bus_id",
+                lambda flag: PortDeclaration.electrical(bus_id=flag),
+                id="electrical-bus",
+            ),
+            pytest.param(
+                "zone", lambda flag: PortDeclaration.thermal(flag), id="thermal-zone"
+            ),
+            pytest.param(
+                "zone", lambda flag: PortDeclaration.humidity(flag), id="humidity-zone"
+            ),
+            pytest.param(
+                "loop_id",
+                lambda flag: PortDeclaration.fluid(flag, FluidType.Water),
+                id="fluid-loop",
+            ),
+            pytest.param(
+                "node_id",
+                lambda flag: PortDeclaration.fluid(1, FluidType.Water, node_id=flag),
+                id="fluid-node",
+            ),
+            pytest.param(
+                "domain_id", lambda flag: PortDeclaration.custom(flag), id="custom-domain"
+            ),
+        ],
+    )
+    @pytest.mark.parametrize("flag", [True, False])
+    def test_integer_id_rejects_bool(self, field: str, build, flag: bool) -> None:
+        with pytest.raises(
+            TypeError, match=f"PortDeclaration: {field} must be an integer, not bool"
+        ):
+            build(flag)
 
     def test_repr_names_the_port_type(self):
         assert "Electrical" in repr(PortDeclaration.electrical())

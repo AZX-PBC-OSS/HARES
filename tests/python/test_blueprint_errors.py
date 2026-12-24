@@ -6,9 +6,11 @@ import pytest
 from conftest import HARES_DEFAULTS, HPXML, SCHEDULE, WEATHER
 
 from hares import (
+    PV,
     AirConditioner,
     ASHPCooler,
     ASHPHeater,
+    Battery,
     ClothesDryer,
     CookingRange,
     DwellingBlueprint,
@@ -24,9 +26,12 @@ from hares import (
     GSHPCooler,
     GSHPHeater,
     HeatPumpWH,
+    IdealHVAC,
     IndirectTank,
+    MSHPCooler,
     MSHPHeater,
     NaturalVentilationConfig,
+    RoomAC,
     SimulationConfig,
     TanklessWaterHeater,
 )
@@ -315,6 +320,157 @@ def test_water_heater_without_zone_id_raises(heater_class: type) -> None:
     location to place it by, so omitting zone_id fails at construction."""
     with pytest.raises(TypeError, match="zone_id"):
         heater_class("NoZone")
+
+
+_ID_WRAPPER_CLASSES: list[tuple[type[Any], dict[str, Any]]] = [
+    (GasFurnace, {}),
+    (AirConditioner, {}),
+    (RoomAC, {}),
+    (ASHPHeater, {}),
+    (ASHPCooler, {}),
+    (MSHPCooler, {}),
+    (MSHPHeater, {}),
+    (GSHPHeater, {}),
+    (GSHPCooler, {}),
+    (ElectricBaseboard, {}),
+    (IdealHVAC, {"autosize": True}),
+    (GasBoiler, {}),
+    (ElectricBoiler, {}),
+    (ElectricFurnace, {}),
+    (CookingRange, {}),
+    (ClothesDryer, {}),
+]
+
+_INTEGER_ID_KEYWORD_CASES = [
+    pytest.param(cls, base, "zone_id", True, id=f"{cls.__name__}:zone_id")
+    for cls, base in _ID_WRAPPER_CLASSES
+] + [
+    pytest.param(cls, base, "electrical_bus_id", True, id=f"{cls.__name__}:electrical_bus_id")
+    for cls, base in _ID_WRAPPER_CLASSES
+] + [
+    pytest.param(cls, {}, "zone_id", False, id=f"{cls.__name__}:zone_id")
+    for cls in (GasWaterHeater, ElectricResistanceWH, HeatPumpWH, TanklessWaterHeater, IndirectTank)
+] + [
+    pytest.param(
+        cls,
+        {"zone_id": 1},
+        "electrical_bus_id",
+        True,
+        id=f"{cls.__name__}:electrical_bus_id",
+    )
+    for cls in (GasWaterHeater, ElectricResistanceWH, HeatPumpWH, TanklessWaterHeater)
+] + [
+    pytest.param(
+        IndirectTank,
+        {"zone_id": 1},
+        "boiler_loop_id",
+        True,
+        id="IndirectTank:boiler_loop_id",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("wrapper_class", "base_kwargs", "keyword", "optional"),
+    _INTEGER_ID_KEYWORD_CASES,
+)
+def test_equipment_wrappers_reject_bool_for_integer_id_keywords(
+    wrapper_class: type[Any],
+    base_kwargs: dict[str, Any],
+    keyword: str,
+    optional: bool,
+) -> None:
+    for flag in (True, False):
+        with pytest.raises(TypeError, match=f"{keyword} must be an integer, not bool"):
+            wrapper_class("Test", **base_kwargs, **{keyword: flag})
+    wrapped = wrapper_class("Test", **base_kwargs, **{keyword: 2})
+    assert getattr(wrapped, keyword) == 2
+    if optional:
+        absent = wrapper_class("Test", **base_kwargs, **{keyword: None})
+        assert getattr(absent, keyword) is None
+
+
+def test_battery_and_pv_wrappers_reject_bool_for_integer_id_keywords() -> None:
+    for flag in (True, False):
+        with pytest.raises(TypeError, match="electrical_bus_id must be an integer, not bool"):
+            Battery("Test", capacity_j=1e7, electrical_bus_id=flag)
+        with pytest.raises(TypeError, match=r"backed_buses\[0\] must be an integer, not bool"):
+            Battery("Test", capacity_j=1e7, backed_buses=[flag])
+        with pytest.raises(TypeError, match="electrical_bus_id must be an integer, not bool"):
+            Battery.tesla_pw3(electrical_bus_id=flag)
+        with pytest.raises(TypeError, match=r"backed_buses\[0\] must be an integer, not bool"):
+            Battery.tesla_pw3(backed_buses=[flag])
+        with pytest.raises(TypeError, match="electrical_bus_id must be an integer, not bool"):
+            PV("Test", capacity_w=4000.0, tilt=20.0, azimuth=180.0, electrical_bus_id=flag)
+
+    battery = Battery("Test", capacity_j=1e7, electrical_bus_id=2, backed_buses=[1, 2])
+    assert battery.electrical_bus_id == 2
+    assert battery.backed_buses == [1, 2]
+    assert (
+        Battery("Test", capacity_j=1e7, electrical_bus_id=None, backed_buses=None)
+        .electrical_bus_id
+        is None
+    )
+    assert Battery("Test", capacity_j=1e7, backed_buses=None).backed_buses is None
+    assert Battery.tesla_pw3(electrical_bus_id=2).electrical_bus_id == 2
+    preset = Battery.tesla_pw3(electrical_bus_id=None, backed_buses=None)
+    assert preset.electrical_bus_id is None
+    assert preset.backed_buses is None
+    pv = PV("Test", capacity_w=4000.0, tilt=20.0, azimuth=180.0, electrical_bus_id=2)
+    assert pv.electrical_bus_id == 2
+    assert (
+        PV("Test", capacity_w=4000.0, tilt=20.0, azimuth=180.0, electrical_bus_id=None)
+        .electrical_bus_id
+        is None
+    )
+
+
+@pytest.mark.parametrize("value", [0, 65_535], ids=["minimum", "maximum"])
+def test_integer_id_keywords_accept_u16_boundaries(value: int) -> None:
+    heater = GasWaterHeater("Test", zone_id=value)
+    battery = Battery(
+        "Test",
+        capacity_j=1e7,
+        electrical_bus_id=value,
+        backed_buses=[value],
+    )
+
+    assert heater.zone_id == value
+    assert battery.electrical_bus_id == value
+    assert battery.backed_buses == [value]
+
+
+@pytest.mark.parametrize("value", [-1, 65_536], ids=["negative", "above-maximum"])
+def test_integer_id_keywords_preserve_overflow_errors(value: int) -> None:
+    with pytest.raises(OverflowError):
+        GasWaterHeater("Test", zone_id=value)
+    with pytest.raises(OverflowError):
+        Battery("Test", capacity_j=1e7, electrical_bus_id=value)
+    with pytest.raises(OverflowError):
+        Battery("Test", capacity_j=1e7, backed_buses=[value])
+
+
+def test_integer_id_extraction_preserves_conversion_failures() -> None:
+    class BrokenIndex:
+        def __index__(self) -> int:
+            raise RuntimeError("index conversion failed")
+
+    class BrokenSequence:
+        def __len__(self) -> int:
+            return 1
+
+        def __getitem__(self, index: int) -> int:
+            raise RuntimeError("sequence read failed")
+
+    bad_index: Any = BrokenIndex()
+    bad_sequence: Any = BrokenSequence()
+
+    with pytest.raises(RuntimeError, match="index conversion failed"):
+        GasWaterHeater("Test", zone_id=bad_index)
+    with pytest.raises(RuntimeError, match="index conversion failed"):
+        Battery("Test", capacity_j=1e7, backed_buses=[bad_index])
+    with pytest.raises(RuntimeError, match="sequence read failed"):
+        Battery("Test", capacity_j=1e7, backed_buses=bad_sequence)
 
 
 def test_gas_boiler_construction_and_autosize():
