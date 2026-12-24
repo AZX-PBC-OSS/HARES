@@ -1374,11 +1374,24 @@ impl HvacEquipment {
         }
         self.config.min_time_per_speed_s =
             extract_numeric(config, "min_time_per_speed_s").unwrap_or(300.0);
-        // 0.0 = disabled (no compressor-level on/off hold). Configure via
-        // "min_on_time_s" / "min_off_time_s" keys.
-        self.thermostat_fsm.min_on_time_s = extract_numeric(config, "min_on_time_s").unwrap_or(0.0);
-        self.thermostat_fsm.min_off_time_s =
-            extract_numeric(config, "min_off_time_s").unwrap_or(0.0);
+        // 0.0 = disabled (no compressor-level on/off hold). The thermostat's
+        // setpoint block carries the configured holds; reject a non-finite or
+        // negative value at init rather than driving the lockout clock with it.
+        let min_on_time_s = extract_numeric(config, "min_on_time_s").unwrap_or(0.0);
+        let min_off_time_s = extract_numeric(config, "min_off_time_s").unwrap_or(0.0);
+        for (key, value) in [
+            ("min_on_time_s", min_on_time_s),
+            ("min_off_time_s", min_off_time_s),
+        ] {
+            if !value.is_finite() || value < 0.0 {
+                return Err(hares_types::HaresError::Equipment(format!(
+                    "{}: {key} must be finite and >= 0.0, got {value}",
+                    config.name
+                )));
+            }
+        }
+        self.thermostat_fsm.min_on_time_s = min_on_time_s;
+        self.thermostat_fsm.min_off_time_s = min_off_time_s;
 
         // Flow-fraction quadratic coefficients: OCHRE HVAC.py `cap_ff` / `eir_ff`.
         // A single entry broadcasts across every speed stage; a multi-entry
@@ -1549,10 +1562,12 @@ impl HvacEquipment {
             let cool_turn_on = sp.cooling_c + hysteresis * (1.0 - offset);
             if self.config.equipment_type.is_heating() {
                 if zone_temp < heat_turn_on {
-                    self.thermostat_fsm.mode = ThermostatMode::Heating;
+                    self.thermostat_fsm
+                        .set_mode(ThermostatMode::Heating, env.current_time);
                 }
             } else if zone_temp > cool_turn_on {
-                self.thermostat_fsm.mode = ThermostatMode::Cooling;
+                self.thermostat_fsm
+                    .set_mode(ThermostatMode::Cooling, env.current_time);
             }
         }
 
@@ -3284,6 +3299,51 @@ mod tests {
     }
 
     #[test]
+    fn cold_start_min_on_hold_uses_the_initial_mode_timestamp() {
+        for (equipment_type, initial_zone_c, release_zone_c, expected_mode) in [
+            (
+                HvacEquipmentType::GasFurnace,
+                18.0,
+                30.0,
+                ThermostatMode::Heating,
+            ),
+            (
+                HvacEquipmentType::AcCooler,
+                28.0,
+                10.0,
+                ThermostatMode::Cooling,
+            ),
+        ] {
+            let initial = env(initial_zone_c, 60, 0);
+            let mut config = EquipmentConfig::default();
+            config
+                .test_extras_mut()
+                .insert("min_on_time_s".to_string(), 180.0.into());
+            let mut hvac = HvacEquipment::new(equipment_type, ZoneId(1));
+            hvac.init(&config, &initial).expect("cold-start init");
+            assert_eq!(hvac.thermostat_fsm.mode, expected_mode);
+            assert_eq!(
+                hvac.thermostat_fsm.mode_start_at,
+                Some(initial.current_time),
+                "{equipment_type:?}: the initial mode must start the min-on clock"
+            );
+
+            let held = env(release_zone_c, 60, 60);
+            assert_eq!(
+                hvac.update_mode(&held).expect("held mode"),
+                expected_mode,
+                "{equipment_type:?}: min-on must hold the initial mode at 60 s"
+            );
+            let released = env(release_zone_c, 60, 180);
+            assert_eq!(
+                hvac.update_mode(&released).expect("released mode"),
+                ThermostatMode::Deadband,
+                "{equipment_type:?}: min-on must release at 180 s"
+            );
+        }
+    }
+
+    #[test]
     fn grid_emergency_off_blocked_until_min_on_time_elapses() {
         // Verifies interaction between min-on-time (feature 2) and a GridEmergency
         // signal (feature 11) that tries to force the compressor off before the
@@ -3958,6 +4018,34 @@ mod tests {
             Some(ZoneId(4)),
             "an absent basement_zone_id preserves the zone already resolved"
         );
+    }
+
+    /// The thermostat lockout holds are configurable through the setpoint
+    /// block; a non-finite or negative hold is a configuration error rather
+    /// than a value that drives the short-cycle clock.
+    #[test]
+    fn init_rejects_invalid_thermostat_lockout_times() {
+        for (key, bad) in [
+            ("min_on_time_s", -1.0),
+            ("min_on_time_s", f64::NAN),
+            ("min_off_time_s", -0.5),
+            ("min_off_time_s", f64::INFINITY),
+        ] {
+            let mut hvac = HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1));
+            let mut config = EquipmentConfig::default();
+            config.test_extras_mut().insert(key.to_string(), bad.into());
+            let err = hvac
+                .init(&config, &env(20.0, 60, 0))
+                .expect_err("an invalid lockout hold must be rejected");
+            assert!(
+                matches!(err, HaresError::Equipment(_)),
+                "expected HaresError::Equipment, got {err:?}"
+            );
+            assert!(
+                err.to_string().contains(key),
+                "error must name '{key}', got: {err}"
+            );
+        }
     }
 
     /// The load fraction controls metered output and class-specific zone

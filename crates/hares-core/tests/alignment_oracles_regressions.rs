@@ -408,20 +408,12 @@ fn ochre_ashp_fixture_total_shape_and_timing_aligns() {
         .expect("ASHP Heater Electric Power channel must be present");
     let actual_center =
         activity_center_index(&actual_heat).expect("actual heating series must not be empty");
-    // Regression anchor: timing center shifts as physics corrections accumulate.
-    // Updated after: eta_c fix, HPWH capacity, ER threshold, boiler space_fraction,
-    // combined interior R_film (h_conv + h_rad), surface_node radiation topology,
-    // OS-HPXML's temperature capacitance multiplier of 7 on every zone (OCHRE's
-    // own reference centre is step 37.3),
-    // the same-zone precomputed boundary's resistor order (the cut stub is
-    // the resistor removed, so the partition wall's multi-layer fin stores
-    // its capacitors one half-layer toward the cut surface and the zone
-    // warms earlier: centre 35 to 32), the ISO 13370 slab ground model
-    // (the slab's damped equivalent ground depth and massless soil raise the
-    // ground-coupled resistance: centre 32 to 35), and the cubic blower
-    // affinity law with shared design airflow (lower part-load fan heat and
-    // electric draw weight the hour earlier: centre 35 to 31).
-    let expected_center: usize = 31;
+    // Regression anchor: the unified 60 s load-to-setpoint control holds the
+    // heating setpoint from the cold-start first step, so the heater draws its
+    // power at the start of the hour (activity centre 6) rather than tracking
+    // OCHRE's 60 s deadband bang-bang drift (the reference centre is step
+    // 37.3). The previous non-ideal cycling path measured centre 31.
+    let expected_center: usize = 6;
     assert!(
         actual_center.abs_diff(expected_center) <= 2,
         "ASHP HVAC electric power timing center must stay near step {expected_center}: actual={actual_center}"

@@ -58,17 +58,14 @@ fn unique_temp_toml(tag: &str) -> PathBuf {
     path
 }
 
-/// Write a minimal synthetic-TOML dwelling config to `path`.
-///
-/// `outdoor_temp_c` controls whether the furnace fires (below heating setpoint → heats).
-/// `fuel` is `"electricity"` or `"natural gas"`.
-/// `heating_capacity_kbtu_h` controls furnace output power.
-fn write_synthetic_toml(
+/// Write a minimal synthetic-TOML dwelling config to `path` with the given
+/// `[hvac]` section body.
+fn write_toml(
     path: &Path,
     outdoor_temp_c: f64,
-    fuel: &str,
-    heating_capacity_kbtu_h: f64,
     duration_s: i64,
+    hvac_section: &str,
+    occupancy: f64,
 ) {
     let content = format!(
         r#"building_id = 999
@@ -88,9 +85,7 @@ zone_volume_m3 = 120.0
 wall_r_value_m2_k_w = 2.8
 
 [hvac]
-equipment_name = "Furnace"
-fuel = "{fuel}"
-heating_capacity_kbtu_h = {heating_capacity_kbtu_h}
+{hvac_section}
 
 [weather]
 outdoor_temp_c = {outdoor_temp_c}
@@ -102,28 +97,59 @@ pressure_kpa = 101.325
 ach = 0.0
 
 [schedule]
-occupancy = 1.0
+occupancy = {occupancy}
 "#
     );
     fs::write(path, content).expect("failed to write synthetic TOML");
+}
+
+/// Write a minimal synthetic-TOML dwelling config to `path`.
+///
+/// `outdoor_temp_c` controls whether the furnace fires (below heating setpoint → heats).
+/// `fuel` is `"electricity"` or `"natural gas"`.
+/// `heating_capacity_kbtu_h` controls furnace output power.
+fn write_synthetic_toml(
+    path: &Path,
+    outdoor_temp_c: f64,
+    fuel: &str,
+    heating_capacity_kbtu_h: f64,
+    duration_s: i64,
+) {
+    let hvac = format!(
+        "equipment_name = \"Furnace\"\nfuel = \"{fuel}\"\nheating_capacity_kbtu_h = {heating_capacity_kbtu_h}"
+    );
+    write_toml(path, outdoor_temp_c, duration_s, &hvac, 1.0);
+}
+
+/// Write a free-floating synthetic-TOML dwelling with no HVAC equipment, so
+/// the zone temperature follows the envelope without an ideal controller
+/// holding the setpoint flat.
+fn write_free_floating_toml(path: &Path, outdoor_temp_c: f64, duration_s: i64) {
+    write_toml(
+        path,
+        outdoor_temp_c,
+        duration_s,
+        "equipment_name = \"none\"",
+        0.0,
+    );
 }
 
 // ---------------------------------------------------------------------------
 // Test: zone temperatures evolve over 10 steps
 //
 // Verifies the full port → thermal solver → zone state pipeline. If zone temps
-// were never updated, all 10 steps would return the same value. The outdoor
-// temp is well below the heating setpoint so the furnace will cycle, and the
-// envelope will exchange heat with the environment; neither stays flat.
+// were never updated, all 10 steps would return the same value. A free-floating
+// dwelling under cold outdoor air exchanges heat through its envelope, so the
+// zone drifts without an ideal controller pinning it to a setpoint.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn zone_temperatures_evolve_across_multiple_steps() {
     let dir = tempfile::tempdir().expect("temp dir");
     let path = dir.path().join("zt-evolve.toml");
-    // Cold outdoor (-10 C): furnace will try to heat; conduction to outdoors
-    // acts as a sink. Either way zone temp must change within 10 steps.
-    write_synthetic_toml(&path, -10.0, "electricity", 30.0, 600);
+    // Cold outdoor (-10 C) with no HVAC: conduction and infiltration draw the
+    // zone down, so the temperature must change within 10 steps.
+    write_free_floating_toml(&path, -10.0, 600);
 
     let mut dwelling = Dwelling::from_toml_config(&path)
         .expect("Dwelling::from_toml_config must succeed for valid synthetic TOML");
@@ -156,10 +182,9 @@ fn zone_temperatures_evolve_across_multiple_steps() {
         last_temp = temp;
     }
 
-    // After 10 steps at -10 C outdoor with a furnace, zone temp must differ
-    // from step 1: either the furnace raised it or conduction lowered it.
-    // The tolerance allows for a very slow drift but rejects a completely
-    // static solver.
+    // After 10 steps at -10 C outdoor, the free-floating zone temp must differ
+    // from step 1: conduction lowers it. The tolerance allows for a very slow
+    // drift but rejects a completely static solver.
     assert!(
         (last_temp - first_temp).abs() > 1e-6,
         "zone temperature must change across 10 steps (first={first_temp:.4} last={last_temp:.4}); \

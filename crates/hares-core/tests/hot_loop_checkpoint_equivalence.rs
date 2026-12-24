@@ -564,3 +564,84 @@ fn overlapping_interlock_checkpoint_resume_is_bit_identical_and_resets_transient
     let restored_tail = record_overlapping_steps(&mut restored, TAIL_STEPS);
     assert_tails_match(&restored_tail, &continuous_tail, CHECKPOINT_STEP);
 }
+
+/// A 60 s assembled heat-pump dwelling checkpoints and resumes bitwise, keeps
+/// the legacy `ThermalSnapshot::non_hvac_zone_input_w` round-trip intact at
+/// schema 9, and rejects a corrupt snapshot without changing the next steps.
+#[test]
+fn sixty_second_checkpoint_round_trip_preserves_legacy_snapshot_and_bits() {
+    const CHECKPOINT_STEP: usize = 2;
+    const TAIL_STEPS: usize = 4;
+    let hpxml = hvac_assembled::two_stage_air_source_heat_pump(12000.0);
+    let overrides = json!({"ASHP Heater": {"er_lockout_temp_c": 100.0}});
+    let build = || {
+        hvac_assembled::build_with_overrides_at(
+            &hpxml,
+            -10.0,
+            overrides.clone(),
+            chrono::Duration::seconds(60),
+        )
+    };
+
+    let (_continuous_dir, mut continuous) = build();
+    let (_interrupted_dir, mut interrupted) = build();
+    let _ = record(&mut continuous, CHECKPOINT_STEP);
+    let _ = record(&mut interrupted, CHECKPOINT_STEP);
+    let checkpoint = interrupted.save_checkpoint().expect("the checkpoint saves");
+    assert_eq!(checkpoint.format_version, 40);
+    assert_eq!(checkpoint.format_version, hares_core::CHECKPOINT_VERSION);
+    assert_eq!(
+        checkpoint.thermal.schema_version,
+        hares_envelope::THERMAL_SNAPSHOT_SCHEMA_VERSION
+    );
+    assert_eq!(checkpoint.thermal.schema_version, 9);
+    assert!(
+        !checkpoint.thermal.non_hvac_zone_input_w.is_empty(),
+        "the legacy ThermalSnapshot::non_hvac_zone_input_w must stay populated at schema 9"
+    );
+    let legacy_snapshot = checkpoint.thermal.non_hvac_zone_input_w.clone();
+    for (zone, watts) in &legacy_snapshot {
+        assert!(
+            watts.is_finite() && *watts >= 0.0,
+            "zone {:?} legacy non_hvac_zone_input_w must be finite and non-negative, got {watts}",
+            zone
+        );
+    }
+
+    let (_resumed_dir, mut resumed) = build();
+    resumed
+        .load_checkpoint(checkpoint)
+        .expect("the 60 s checkpoint restores into a fresh dwelling");
+    let resaved = resumed
+        .save_checkpoint()
+        .expect("the restored checkpoint saves");
+    assert_eq!(
+        resaved.thermal.non_hvac_zone_input_w.len(),
+        legacy_snapshot.len(),
+        "the legacy snapshot field must survive the restore round-trip"
+    );
+    for ((zone_before, watts_before), (zone_after, watts_after)) in legacy_snapshot
+        .iter()
+        .zip(&resaved.thermal.non_hvac_zone_input_w)
+    {
+        assert_eq!(zone_before, zone_after);
+        assert_eq!(watts_before.to_bits(), watts_after.to_bits());
+    }
+
+    let continuous_tail = record(&mut continuous, TAIL_STEPS);
+    let resumed_tail = record(&mut resumed, TAIL_STEPS);
+    assert_tails_match(&continuous_tail, &resumed_tail, CHECKPOINT_STEP);
+
+    let (_offered_dir, mut offered) = build();
+    let (_untouched_dir, mut untouched) = build();
+    let _ = record(&mut offered, CHECKPOINT_STEP);
+    let _ = record(&mut untouched, CHECKPOINT_STEP);
+    let mut rejected = offered.save_checkpoint().expect("the checkpoint saves");
+    rejected.thermal.schema_version = hares_envelope::THERMAL_SNAPSHOT_SCHEMA_VERSION - 1;
+    offered
+        .load_checkpoint(rejected)
+        .expect_err("a stale thermal snapshot schema version must be rejected");
+    let offered_tail = record(&mut offered, TAIL_STEPS);
+    let untouched_tail = record(&mut untouched, TAIL_STEPS);
+    assert_tails_match(&offered_tail, &untouched_tail, CHECKPOINT_STEP);
+}

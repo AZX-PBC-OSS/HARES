@@ -5327,6 +5327,7 @@ fn typed_ac_test_config(eir: f64) -> EquipmentConfig {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -5640,6 +5641,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -5976,6 +5978,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 startup_cd: Some(explicit_cd),
                 ..room_ac_defaults()
@@ -6038,6 +6041,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 startup_cd: None,
                 ..room_ac_defaults()
@@ -6073,6 +6077,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 startup_cd: None,
                 ..room_ac_defaults()
@@ -6100,6 +6105,7 @@ mod tests {
                 heating_setpoint_c: None,
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: None,
             airflow_m3_s_per_w: None,
@@ -9168,6 +9174,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -10365,6 +10372,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -10929,6 +10937,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -11055,6 +11064,7 @@ mod tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -11346,6 +11356,7 @@ mod tests {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -12878,6 +12889,7 @@ mod dr_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(hares_types::MIN_THERMOSTAT_BAND_C),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -13503,6 +13515,7 @@ mod crankcase_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -13615,6 +13628,7 @@ mod crankcase_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(hares_types::MIN_THERMOSTAT_BAND_C),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -14426,6 +14440,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -14500,6 +14515,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -14570,6 +14586,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -14618,6 +14635,7 @@ mod ideal_capacity_tests {
                     heating_setpoint_c: Some(18.0),
                     cooling_setpoint_source: None,
                     heating_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_ROOM_AC_M3_S_PER_W),
@@ -15730,6 +15748,7 @@ mod defaults_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -16411,6 +16430,7 @@ mod speed_selection_parity_tests {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),
@@ -16561,6 +16581,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16614,6 +16635,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16670,6 +16692,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16716,6 +16739,7 @@ mod speed_selection_parity_tests {
                     heating_setpoint_c: Some(18.0),
                     heating_setpoint_source: None,
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 airflow_m3_s_per_w: None,
@@ -16798,6 +16822,7 @@ mod speed_selection_parity_tests {
                 heating_setpoint_c: Some(18.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: Some(1.0),
             airflow_m3_s_per_w: Some(crate::hvac::hvac_core::AIRFLOW_CENTRAL_AC_M3_S_PER_W),

@@ -977,6 +977,9 @@ impl Equipment for ElectricBoiler {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
         self.hvac.runtime.ideal_capacity_signal_arrived = false;
         self.hvac.control_forced_off = false;
@@ -1860,6 +1863,9 @@ impl Equipment for GasBoiler {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
         self.hvac.runtime.ideal_capacity_signal_arrived = false;
         self.hvac.control_forced_off = false;
@@ -3145,6 +3151,57 @@ mod tests {
                 &mut Vec::new(),
             )
             .expect("a gas boiler checkpoint must restore a contract-valid output");
+        }
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_min_on_hold() {
+        let mut electric = ElectricBoilerConfig {
+            zone_id: Some(1),
+            loop_id: Some(1),
+            eir: 0.8,
+            capacity_w: 10_000.0,
+            ..ElectricBoilerConfig::default()
+        };
+        electric.setpoint.min_on_time_s = Some(180.0);
+        let electric =
+            EquipmentConfig::from_typed("EB".to_string(), "Electric Boiler".to_string(), electric)
+                .unwrap();
+        let mut gas = GasBoilerConfig {
+            zone_id: Some(1),
+            loop_id: Some(1),
+            afue: 0.8,
+            capacity_w: 10_000.0,
+            ..GasBoilerConfig::default()
+        };
+        gas.setpoint.min_on_time_s = Some(180.0);
+        let gas =
+            EquipmentConfig::from_typed("GB".to_string(), "Gas Boiler".to_string(), gas).unwrap();
+
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in [("Electric Boiler", electric), ("Gas Boiler", gas)] {
+            let initial = env(18.0);
+            let mut continuous = registry.create(kind, cfg.clone()).unwrap();
+            continuous.init(&cfg, &initial).unwrap();
+            assert_eq!(continuous.update_control(&initial), OperatingMode::Heating);
+            let checkpoint = continuous.save_state().unwrap();
+
+            let mut held = env(30.0);
+            held.current_time += ChronoDuration::seconds(60);
+            assert_eq!(continuous.update_control(&held), OperatingMode::Heating);
+            let mut restored = registry.create(kind, cfg.clone()).unwrap();
+            restored.init(&cfg, &held).unwrap();
+            restored.load_state(&checkpoint).unwrap();
+            assert_eq!(
+                restored.update_control(&held),
+                OperatingMode::Heating,
+                "{kind}: restore must preserve the initial on-mode timestamp"
+            );
+
+            let mut released = held;
+            released.current_time += ChronoDuration::seconds(120);
+            assert_eq!(continuous.update_control(&released), OperatingMode::Off);
+            assert_eq!(restored.update_control(&released), OperatingMode::Off);
         }
     }
 

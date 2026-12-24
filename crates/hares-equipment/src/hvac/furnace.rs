@@ -1094,6 +1094,9 @@ impl Equipment for ElectricFurnace {
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
         self.hvac.clear_duct_step_context();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
         self.ideal_capacity_w = 0.0;
         self.hvac.runtime.ideal_capacity_signal_arrived = false;
@@ -2164,6 +2167,9 @@ impl Equipment for GasFurnace {
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
         self.hvac.clear_duct_step_context();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
         self.ideal_capacity_w = 0.0;
         self.hvac.runtime.ideal_capacity_signal_arrived = false;
@@ -3565,6 +3571,59 @@ mod tests {
                 &mut Vec::new(),
             )
             .expect("a gas furnace checkpoint must restore a contract-valid output");
+        }
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_min_on_hold() {
+        let mut electric = ElectricFurnaceConfig {
+            design_airflow_m3_s: None,
+            eir: 1.0,
+            capacity_w: 8_000.0,
+            fan_power_w: Some(0.0),
+            zone_id: Some(1),
+            ..ElectricFurnaceConfig::default()
+        };
+        electric.setpoint.min_on_time_s = Some(180.0);
+        let electric =
+            EquipmentConfig::from_typed("EF".to_string(), "Electric Furnace".to_string(), electric)
+                .unwrap();
+        let mut gas = GasFurnaceConfig {
+            design_airflow_m3_s: None,
+            afue: 0.8,
+            capacity_w: 10_000.0,
+            fan_power_w: Some(0.0),
+            zone_id: Some(1),
+            ..GasFurnaceConfig::default()
+        };
+        gas.setpoint.min_on_time_s = Some(180.0);
+        let gas =
+            EquipmentConfig::from_typed("GF".to_string(), "Gas Furnace".to_string(), gas).unwrap();
+
+        let registry = EquipmentRegistry::new();
+        for (kind, cfg) in [("Electric Furnace", electric), ("Gas Furnace", gas)] {
+            let initial = env(18.0);
+            let mut continuous = registry.create(kind, cfg.clone()).unwrap();
+            continuous.init(&cfg, &initial).unwrap();
+            assert_eq!(continuous.update_control(&initial), OperatingMode::Heating);
+            let checkpoint = continuous.save_state().unwrap();
+
+            let mut held = env(30.0);
+            held.current_time += ChronoDuration::seconds(60);
+            assert_eq!(continuous.update_control(&held), OperatingMode::Heating);
+            let mut restored = registry.create(kind, cfg.clone()).unwrap();
+            restored.init(&cfg, &held).unwrap();
+            restored.load_state(&checkpoint).unwrap();
+            assert_eq!(
+                restored.update_control(&held),
+                OperatingMode::Heating,
+                "{kind}: restore must preserve the initial on-mode timestamp"
+            );
+
+            let mut released = held;
+            released.current_time += ChronoDuration::seconds(120);
+            assert_eq!(continuous.update_control(&released), OperatingMode::Off);
+            assert_eq!(restored.update_control(&released), OperatingMode::Off);
         }
     }
 
@@ -7420,5 +7479,4 @@ mod tests {
             );
         }
     }
-
 }

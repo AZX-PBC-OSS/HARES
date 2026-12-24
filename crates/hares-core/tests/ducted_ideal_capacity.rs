@@ -1464,3 +1464,123 @@ fn live_duct_sealed_checkpoint_resumes_bit_identically_across_tiers() {
         );
     }
 }
+
+/// A 60 s dynamic-ducted heat pump delivers a positive solver request through
+/// the duct model, holds off a wrong-sign request, and holds off a positive
+/// request zeroed by a zero load fraction, with the duct loss following each
+/// committed delivery.
+#[test]
+fn dynamic_ducted_heat_pump_holds_positive_zero_and_wrong_sign_requests_at_60s() {
+    for geometry in DuctGeometry::all() {
+        let hpxml =
+            ducted_hpxml::synthetic_hpxml(&geometry, ducted_hpxml::cold_snap_heat_pump_plant());
+        let (_dir, mut dwelling) = hvac_assembled::build_with_overrides_at(
+            &hpxml,
+            -15.0,
+            serde_json::json!({"ASHP Heater": {"backup_capacity_w": 0.0}}),
+            Duration::seconds(60),
+        );
+        let name = "ASHP Heater";
+        dwelling.apply_control(
+            name,
+            hares_types::ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(30.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+        );
+        let mut active_steps = 0usize;
+        let mut dynamic_steps = 0usize;
+        for step_index in 0..8 {
+            let step = dwelling
+                .step()
+                .unwrap_or_else(|err| panic!("{} step {step_index}: {err}", geometry.name));
+            if step.hvac_heating_w > 1e-6 {
+                active_steps += 1;
+            }
+            if telemetry(&dwelling, name, tk::DUCT_LOSS_W).abs() > 1e-9 {
+                dynamic_steps += 1;
+            }
+        }
+        assert!(
+            active_steps > 0,
+            "{}: the 60 s positive request must deliver heat",
+            geometry.name
+        );
+        assert!(
+            dynamic_steps > 0,
+            "{}: the 60 s delivery must run the dynamic duct model",
+            geometry.name
+        );
+
+        dwelling.apply_control(
+            name,
+            hares_types::ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(-50.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+        );
+        let wrong_sign = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("{} wrong-sign step: {err}", geometry.name));
+        assert_eq!(
+            wrong_sign.hvac_heating_w, 0.0,
+            "{}: a wrong-sign 60 s request must deliver no heat",
+            geometry.name
+        );
+        assert!(
+            telemetry(&dwelling, name, tk::DUCT_LOSS_W).abs() <= 1e-9,
+            "{}: a held-off request must carry no duct loss",
+            geometry.name
+        );
+
+        dwelling.apply_control(
+            name,
+            hares_types::ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(30.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+        );
+        let positive = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("{} restored positive step: {err}", geometry.name));
+        assert!(
+            positive.hvac_heating_w > 1e-6,
+            "{}: the restored positive 60 s request must deliver heat",
+            geometry.name
+        );
+
+        dwelling.apply_control(
+            name,
+            hares_types::ControlSignal::LoadFraction { fraction: 0.0 },
+        );
+        let zeroed = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("{} zero-load-fraction step: {err}", geometry.name));
+        assert_eq!(
+            zeroed.hvac_heating_w, 0.0,
+            "{}: a zero load fraction must hold the 60 s request off",
+            geometry.name
+        );
+        assert!(
+            telemetry(&dwelling, name, tk::DUCT_LOSS_W).abs() <= 1e-9,
+            "{}: a zeroed request must carry no duct loss",
+            geometry.name
+        );
+
+        dwelling.apply_control(
+            name,
+            hares_types::ControlSignal::LoadFraction { fraction: 1.0 },
+        );
+        let restored = dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("{} restored load-fraction step: {err}", geometry.name));
+        assert!(
+            restored.hvac_heating_w > 1e-6,
+            "{}: releasing the zero load fraction must restore 60 s delivery",
+            geometry.name
+        );
+    }
+}

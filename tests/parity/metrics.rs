@@ -66,10 +66,10 @@ const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 /// duct zone (D-065). The reference's HVAC energy and peak power therefore sit
 /// below HARES' over the 24 h window. The lock catches a drift of either side
 /// independently rather than pretending they agree.
-const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 55.327_5;
-const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 44.649_261_038_425_84;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 58.443_876_864_922_29;
+const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 49.498_259_690_609_23;
 const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_7;
-const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.514_664_062_500_000_1;
+const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.182_513_712_155_606_05;
 
 /// One instance's side of the reconciliation, from the dwelling's own
 /// roster: the column prefix (the instance name the columns are written
@@ -225,14 +225,15 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // on the attic roof and walls (D-064) moved it to 1.251 C, and the
         // corrected static duct fallback splitting the duct zone with
         // no-regain delivery effectiveness and the fixture's resolved Denver
-        // site station (D-065) moves the measured attic residual to
-        // 1.541979 C; a two-sided residual lock holds the intentional
-        // divergence within 2 percent in either direction instead of widening
-        // a one-sided band, and the conditioned zone stays inside its 0.6 C
-        // band.
+        // site station (D-065) moved the measured attic residual to
+        // 1.541979 C; regenerating the reference with OCHRE HVAC on its ideal
+        // load-to-setpoint path re-measured it at 1.619794 C. A two-sided
+        // residual lock holds the intentional divergence within 2 percent in
+        // either direction instead of widening a one-sided band, and the
+        // conditioned zone stays inside its 0.6 C band.
         ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {
             Some(ToleranceBand::RecordedAbsoluteMae {
-                recorded_mae: 1.541_979,
+                recorded_mae: 1.619_794,
                 max_drift_percent: 2.0,
             })
         }
@@ -1617,7 +1618,7 @@ mod parity_metric_contract_tests {
                 Some(ToleranceBand::RecordedAbsoluteMae {
                     recorded_mae,
                     max_drift_percent: 2.0,
-                }) if (recorded_mae - 1.541_979).abs() < 1e-12
+                }) if (recorded_mae - 1.619_794).abs() < 1e-12
             ),
             "the active fixture's attic MAE must be locked in both directions: {rule:?}"
         );

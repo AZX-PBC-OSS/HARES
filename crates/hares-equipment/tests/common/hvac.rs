@@ -97,6 +97,7 @@ pub fn ideal_hvac_config(name: &str, mode: IdealCapacityModeConfig) -> Equipment
                     month_multipliers: [1.0; 12],
                     max_value: 1.0,
                 }),
+                ..HvacSetpointConfig::default()
             },
             heating_capacity_w: Some(10_000.0),
             cooling_capacity_w: Some(10_000.0),

@@ -406,9 +406,9 @@ fn parity_furnace_dwelling() -> Dwelling {
 }
 
 /// The read-back's values are the ones the steps use. At the run's first
-/// full-fire step (pinned at step 7: the furnace comes out of warm-up
-/// partial, then meets a load above its capacity; the ISO 13370 slab
-/// ground model moved the arrival from 6 to 7) the furnace's step
+/// full-fire step (pinned at step 0: the unified 60 s load-to-setpoint
+/// control brings the cold-start zone to its heating setpoint at the first
+/// step, so the furnace fires at full duty immediately) the furnace's step
 /// telemetry fuel_input_w is the read-back's rated capacity over its
 /// AFUE, bit for bit: the burner burns exactly the resolved values'
 /// ratio.
@@ -445,7 +445,7 @@ fn step_telemetry_uses_the_read_back_furnace_values() {
     }
     let (step, fuel) =
         pinned_step.expect("the furnace reaches full fire within the pinned horizon");
-    assert_eq!(step, 7, "the first full-fire step is pinned");
+    assert_eq!(step, 0, "the first full-fire step is pinned");
     assert_eq!(
         fuel.to_bits(),
         full_fire_fuel_w.to_bits(),

@@ -473,11 +473,19 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # 48 h mean moves 0.4461 to 0.4450 C, the overnight worst divergence moves
 # 1.0684 to 1.0564 C, and the overnight mean moves 0.4235 to 0.4232 C (the
 # OCHRE side at 47.052 kWh and the window solar records are unchanged).
-TRACE_WORST_6H_C = 2.1901
-TRACE_MEAN_48H_C = 0.4450
-TRACE_HEATING_HARES_KWH = 20.6495
-OVERNIGHT_WORST_C = 1.0564
-OVERNIGHT_MEAN_C = 0.4232
+# Re-captured 2026-12-24 for unified sub-300 s load-to-setpoint control: at 60 s
+# HARES holds the heating setpoint through the thermostat deadband instead of
+# letting the zone drift to the turn-on edge as OCHRE's discrete bang-bang path
+# does, so the 48 h heating draw moves 20.6495 to 22.7712 kWh, the worst-6 h
+# zone divergence moves 2.1901 to 2.2492 C, the 48 h mean moves 0.4450 to
+# 0.4836 C, the overnight worst divergence moves 1.0564 to 1.1470 C, and the
+# overnight mean moves 0.4232 to 0.4600 C (the OCHRE side at 47.052 kWh and the
+# window solar records are unchanged).
+TRACE_WORST_6H_C = 2.2492
+TRACE_MEAN_48H_C = 0.4836
+TRACE_HEATING_HARES_KWH = 22.7712
+OVERNIGHT_WORST_C = 1.1470
+OVERNIGHT_MEAN_C = 0.4600
 SOLAR_MEAN_RATIO = 0.7393
 SOLAR_WORST_REL_ERR = 0.3913
 

@@ -615,6 +615,9 @@ impl Equipment for ElectricBaseboard {
         // resolve its own current-step schedules without retaining the
         // replaced run's preparation marker or parked error.
         self.hvac.clear_control_preparation();
+        // `set_mode` records both timestamps together, so the persisted
+        // switch time also restores the min-on/min-off clock's start.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         let _ = self.hvac.take_control_error();
         self.hvac.runtime.ideal_capacity_signal_arrived = false;
         self.hvac.control_forced_off = false;
@@ -1070,6 +1073,44 @@ mod tests {
             &mut Vec::new(),
         )
         .expect("a baseboard checkpoint must restore a contract-valid output");
+    }
+
+    #[test]
+    fn checkpoint_restore_preserves_min_on_hold() {
+        let mut typed = ElectricBaseboardConfig {
+            zone_id: Some(1),
+            capacity_w: 3_000.0,
+            ..ElectricBaseboardConfig::default()
+        };
+        typed.setpoint.min_on_time_s = Some(180.0);
+        let cfg = EquipmentConfig::from_typed(
+            "Baseboard".to_string(),
+            "Electric Baseboard".to_string(),
+            typed,
+        )
+        .unwrap();
+        let initial = env(18.0);
+        let mut continuous = ElectricBaseboard::new(cfg.clone());
+        continuous.init(&cfg, &initial).unwrap();
+        assert_eq!(continuous.update_control(&initial), OperatingMode::Heating);
+        let checkpoint = continuous.save_state().unwrap();
+
+        let mut held = env(30.0);
+        held.current_time += ChronoDuration::seconds(60);
+        assert_eq!(continuous.update_control(&held), OperatingMode::Heating);
+        let mut restored = ElectricBaseboard::new(cfg.clone());
+        restored.init(&cfg, &held).unwrap();
+        restored.load_state(&checkpoint).unwrap();
+        assert_eq!(
+            restored.update_control(&held),
+            OperatingMode::Heating,
+            "restore must preserve the initial on-mode timestamp"
+        );
+
+        let mut released = held;
+        released.current_time += ChronoDuration::seconds(120);
+        assert_eq!(continuous.update_control(&released), OperatingMode::Off);
+        assert_eq!(restored.update_control(&released), OperatingMode::Off);
     }
 
     #[test]

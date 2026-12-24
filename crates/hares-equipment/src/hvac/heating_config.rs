@@ -26,6 +26,23 @@ pub struct HvacSetpointConfig {
     pub cooling_setpoint_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cooling_setpoint_source: Option<ScheduleSourceConfig>,
+    /// Minimum seconds since the last thermostat mode switch before another
+    /// transition is allowed. `None` leaves the consuming class's default
+    /// (60 s for the unified cycling classes; `Ideal HVAC` rejects a
+    /// configured value); nonzero values below the timestep clamp up to it at
+    /// validation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cycle_time_s: Option<f64>,
+    /// Short-cycle protection: minimum seconds in an on mode before the
+    /// thermostat may leave it. `None` disables the hold; `Ideal HVAC` rejects
+    /// a configured value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_on_time_s: Option<f64>,
+    /// Short-cycle protection: minimum seconds off before the thermostat may
+    /// start a call again. `None` disables the hold; `Ideal HVAC` rejects a
+    /// configured value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_off_time_s: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1282,6 +1299,27 @@ impl hares_types::DescribeFields for HvacSetpointConfig {
                     ..Default::default()
                 },
             ),
+            (
+                "min_cycle_time_s",
+                hares_types::FieldMeta {
+                    description: Some("the minimum time between thermostat mode switches, seconds"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "min_on_time_s",
+                hares_types::FieldMeta {
+                    description: Some("the thermostat's minimum on time, seconds"),
+                    ..Default::default()
+                },
+            ),
+            (
+                "min_off_time_s",
+                hares_types::FieldMeta {
+                    description: Some("the thermostat's minimum off time, seconds"),
+                    ..Default::default()
+                },
+            ),
         ])
     }
 }
@@ -1289,6 +1327,21 @@ impl hares_types::DescribeFields for HvacSetpointConfig {
 mod tests {
     use super::*;
     use crate::config::{ConfigPayload, EquipmentConfig};
+
+    #[test]
+    fn setpoint_schema_publishes_thermostat_lockout_fields() {
+        use hares_types::DescribeFields;
+
+        let fields = HvacSetpointConfig::fields();
+        for name in ["min_cycle_time_s", "min_on_time_s", "min_off_time_s"] {
+            let field = fields
+                .iter()
+                .find(|field| field.name == name)
+                .unwrap_or_else(|| panic!("the setpoint schema must publish {name}"));
+            assert_eq!(field.value_type, hares_types::ValueType::Number);
+            assert_eq!(field.default, serde_json::Value::Null);
+        }
+    }
 
     #[test]
     fn setpoint_config_unknown_fields_are_rejected() {

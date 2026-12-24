@@ -1262,6 +1262,7 @@ fn static_unity_room_ac_and_ductless_ideal_cooling_keep_bracket_arithmetic() {
             heating_setpoint_c: Some(18.0),
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            ..HvacSetpointConfig::default()
         },
         hysteresis_c: Some(1.0),
         startup_cd: None,

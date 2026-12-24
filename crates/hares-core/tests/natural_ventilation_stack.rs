@@ -2416,3 +2416,151 @@ fn natural_ventilation_override_persists_across_checkpoint_and_building_restore(
         "the restored override governs the segment's airflow"
     );
 }
+
+/// A cz4a dwelling at an explicit timestep, forced-open windows, and the
+/// natural-ventilation override.
+fn cz4a_forced_open_at(time_res: chrono::Duration, duration: chrono::Duration) -> Dwelling {
+    let dir = fixture_dir("parity/cz4a_ashp_hpwh");
+    Dwelling::from_hpxml(
+        &dir.join("building.xml"),
+        &dir.join("schedule.csv"),
+        &dir.join("weather.epw"),
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("the fixture start time parses"),
+        time_res,
+        duration,
+        Some(serde_json::json!({
+            "natural_ventilation": {"mode": "forced_open", "open_fraction": 1.0},
+            "ASHP Heater": {"backup_capacity_w": 0.0}
+        })),
+        &project_root().join("python/hares/defaults"),
+    )
+    .expect("the 60 s cz4a dwelling builds")
+}
+
+fn ashp_heater_telemetry(dwelling: &Dwelling, key: &str) -> f64 {
+    dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "ASHP Heater")
+        .and_then(|eq| eq.telemetry().get(key))
+        .unwrap_or(0.0)
+}
+
+/// At 60 s the dynamic-ducted ASHP closes the operable windows only when the
+/// solver request passes `ideal_capacity_has_delivery`: a positive delivering
+/// request closes them, a suppressed zero-load-fraction request and a
+/// wrong-sign setpoint request leave the windows open.
+#[test]
+fn sixty_second_ideal_capacity_delivery_governs_window_closure() {
+    let mut dwelling =
+        cz4a_forced_open_at(chrono::Duration::seconds(60), chrono::Duration::hours(4));
+    let name = "ASHP Heater".to_string();
+    let mut active_step = None;
+    for step_index in 0..16 {
+        let step = dwelling.step().expect("the 60 s interlock step succeeds");
+        if step.hvac_heating_w > 0.0 {
+            active_step = Some((step_index, step.hvac_heating_w));
+            break;
+        }
+    }
+    let (active_index, active_w) = active_step.expect("the 60 s heating call must deliver");
+    assert!(
+        active_w > 0.0,
+        "step {active_index}: the positive request must deliver heat"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "step {active_index}: a delivering ideal request must close the windows"
+    );
+    let duct_infiltration = ashp_heater_telemetry(&dwelling, tk::DUCT_INFILTRATION_W);
+    let duct_loss = ashp_heater_telemetry(&dwelling, tk::DUCT_LOSS_W);
+    assert!(
+        duct_infiltration.abs() > 1e-9 || duct_loss.abs() > 1e-9,
+        "the cz4a 60 s run must exercise the dynamic duct path: \
+         infiltration={duct_infiltration} duct_loss={duct_loss}"
+    );
+
+    // A wrong-sign request (the zone is far above the lowered heating
+    // setpoint) must not deliver and must leave the windows open.
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(-20.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+    );
+    let wrong_sign = dwelling.step().expect("the wrong-sign step succeeds");
+    assert_eq!(
+        wrong_sign.hvac_heating_w, 0.0,
+        "a wrong-sign ideal request must not deliver heat"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "a wrong-sign ideal request must leave the operable windows open"
+    );
+
+    // Raising the setpoint back above the zone restores the positive
+    // delivery and closes the windows again.
+    dwelling.apply_control(
+        &name,
+        ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(25.0),
+            cooling_setpoint_c: None,
+            deadband_c: None,
+        },
+    );
+    let restored = dwelling
+        .step()
+        .expect("the restored positive step succeeds");
+    assert!(
+        restored.hvac_heating_w > 0.0,
+        "the restored positive request must deliver heat again"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the restored positive delivery must close the windows again"
+    );
+
+    // A positive solve suppressed by a zero load fraction is a zero delivery
+    // in `ideal_capacity_has_delivery`: the windows must reopen as well.
+    dwelling.apply_control(&name, ControlSignal::LoadFraction { fraction: 0.0 });
+    let suppressed = dwelling.step().expect("the load-shed step succeeds");
+    assert_eq!(
+        suppressed.hvac_heating_w, 0.0,
+        "a LoadFraction 0 request must suppress heating delivery"
+    );
+    assert!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s()
+            > 0.0,
+        "a suppressed ideal request must leave the operable windows open"
+    );
+
+    // Releasing the load fraction restores the positive delivery and closes
+    // the windows again on the next 60 s step.
+    dwelling.apply_control(&name, ControlSignal::LoadFraction { fraction: 1.0 });
+    let reclosed = dwelling.step().expect("the load-restored step succeeds");
+    assert!(
+        reclosed.hvac_heating_w > 0.0,
+        "the load-restored positive request must deliver heat again"
+    );
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .last_prepared_natural_vent_flow_m3_s(),
+        0.0,
+        "the load-restored positive delivery must close the windows again"
+    );
+}

@@ -1410,6 +1410,7 @@ fn ashp_defaults_match_reference() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 duct: DuctConfig::default(),
@@ -1523,6 +1524,7 @@ fn ashp_defaults_match_reference() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 duct: DuctConfig::default(),
@@ -1633,6 +1635,7 @@ fn mshp_defaults_match_reference() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(1.0),
                 duct: DuctConfig::default(),
@@ -3581,6 +3584,7 @@ fn mshp_load_above_stage1_runs_continuously() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(hares_types::MIN_THERMOSTAT_BAND_C),
                 duct: DuctConfig::default(),
@@ -4493,6 +4497,7 @@ fn schedule_setpoint_keys_reflect_static_when_no_schedule_source() {
                 heating_setpoint_c: Some(21.0),
                 heating_setpoint_source: None,
                 cooling_setpoint_source: None,
+                ..HvacSetpointConfig::default()
             },
             hysteresis_c: None,
             airflow_m3_s_per_w: None,
@@ -5084,6 +5089,7 @@ fn mshp_binary_er_low_load_overshoot_stays_within_hysteresis() {
                     heating_setpoint_source: None,
                     cooling_setpoint_c: Some(26.0),
                     cooling_setpoint_source: None,
+                    ..HvacSetpointConfig::default()
                 },
                 hysteresis_c: Some(HYSTERESIS_C),
                 duct: DuctConfig::default(),
@@ -6255,6 +6261,7 @@ fn ideal_cooling_net_sensible_closes_and_saturates_across_all_dx_classes() {
             cooling_setpoint_c: Some(24.0),
             heating_setpoint_source: None,
             cooling_setpoint_source: None,
+            ..HvacSetpointConfig::default()
         };
         match class {
             "Air Conditioner" => {
