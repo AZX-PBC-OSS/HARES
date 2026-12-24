@@ -1051,9 +1051,7 @@ fn dynamic_unknown_direction_keeps_variable_speed_curve_selection() {
 
 #[test]
 fn dynamic_unknown_direction_er_preview_respects_power_limit() {
-    let mut cfg = dynamic_heater_config(8_000.0, 8_000.0, 0.0, 30.0, 12.0, 0.05, 0.03);
-    cfg.test_extras_mut()
-        .insert("use_ideal_capacity".to_string(), false.into());
+    let cfg = dynamic_heater_config(8_000.0, 8_000.0, 0.0, 30.0, 12.0, 0.05, 0.03);
     let mut env = dynamic_heater_env(17.0, -25.0, 5.0);
     env.time_res = ChronoDuration::seconds(60);
     let mut eq = ASHPHeater::new(cfg.clone());
@@ -1065,6 +1063,11 @@ fn dynamic_unknown_direction_er_preview_respects_power_limit() {
         mechanical_direction: hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
     });
     eq.prepare_control(&env);
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 4_000.0,
+        degraded: false,
+    })
+    .unwrap();
     assert!(
         eq.preview_hvac_call(&env),
         "an uncapped static-fallback ER call must remain visible"
@@ -1084,7 +1087,13 @@ fn dynamic_unknown_direction_er_preview_respects_power_limit() {
         })
         .unwrap();
     capped.prepare_control(&env);
-    assert!(!capped.core.use_ideal);
+    capped
+        .apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 4_000.0,
+            degraded: false,
+        })
+        .unwrap();
+    assert!(capped.core.use_ideal);
 
     assert!(
         !capped.preview_hvac_call(&env),
@@ -1408,50 +1417,12 @@ fn dynamic_discrete_resistive_defrost_heat_closes_attainable_request() {
 }
 
 #[test]
-fn dynamic_net_inverted_non_ideal_step_stops_heating_power() {
-    let mut cfg = dynamic_heater_config(1_000.0, 0.0, 0.0, 100.0, 10.0, 0.05, 0.03);
-    cfg.test_extras_mut()
-        .insert("use_ideal_capacity".to_string(), false.into());
-    let mut env = dynamic_heater_env(18.0, -10.0, 0.0);
-    env.time_res = ChronoDuration::seconds(60);
-    let mut eq = ASHPHeater::new(cfg.clone());
-    eq.init(&cfg, &env).unwrap();
-    eq.set_duct_step_context(balanced_context(0.02));
-    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
-    assert!(
-        !eq.preview_hvac_call(&env),
-        "the preview must not claim delivery from a net-inverted cycling step"
-    );
-    let mut ports = PortSlots::from_declarations(eq.ports());
-    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
-
-    let (served, duct) = served_and_duct(&ports);
-    assert_eq!(served, 0.0);
-    assert_eq!(duct, 0.0);
-    assert_eq!(eq.core_output().flows.thermal_output_w, Some(0.0));
-    assert_eq!(
-        eq.core_output()
-            .flows
-            .electric_w
-            .map(|power| power.net_consumption_w()),
-        Some(0.0),
-        "a held-off heating step must not keep consuming compressor power"
-    );
-    assert_eq!(
-        eq.core_output().state.operating_mode,
-        Some(OperatingMode::Off)
-    );
-}
-
-#[test]
 fn dynamic_held_off_switchover_accounts_only_for_standby_power() {
-    let mut cfg = dynamic_heater_config_with(
+    let cfg = dynamic_heater_config_with(
         dynamic_heater_config(1_000.0, 0.0, 0.0, 100.0, 10.0, 0.05, 0.03),
         "dynamic held-off transfer HP",
         |typed| typed.crankcase_heater_w = Some(50.0),
     );
-    cfg.test_extras_mut()
-        .insert("use_ideal_capacity".to_string(), false.into());
     let mut env = dynamic_heater_env(20.0, -10.0, 0.0);
     env.time_res = ChronoDuration::seconds(60);
     env.grid.voltage_pu = 0.0;
@@ -1464,6 +1435,11 @@ fn dynamic_held_off_switchover_accounts_only_for_standby_power() {
         on_fraction: 0.5,
         period_s: None,
         component: None,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 0.0,
+        degraded: false,
     })
     .unwrap();
     assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
@@ -1484,17 +1460,15 @@ fn dynamic_held_off_switchover_accounts_only_for_standby_power() {
 }
 
 #[test]
-fn dynamic_non_ideal_defrost_preview_matches_commit() {
+fn dynamic_defrost_preview_matches_commit() {
     for supply_ua_w_k in [30.0, 60.0, 100.0, 150.0] {
         for zone_temp_c in [19.4, 19.7, 20.0] {
             let mut cfg = dynamic_heater_config(8_000.0, 0.0, 0.0, supply_ua_w_k, 10.0, 0.05, 0.03);
-            cfg.test_extras_mut()
-                .insert("use_ideal_capacity".to_string(), false.into());
             let mut typed = cfg.typed::<HeatPumpHeaterConfig>().unwrap();
             typed.heating_shr = Some(0.8);
             typed.defrost.defrost_discrete_cycle = false;
             cfg = EquipmentConfig::from_typed(
-                "dynamic cycling defrost HP".to_string(),
+                "dynamic defrost HP".to_string(),
                 "ASHP Heater".to_string(),
                 typed,
             )
@@ -1504,7 +1478,7 @@ fn dynamic_non_ideal_defrost_preview_matches_commit() {
                 "[[1,0,0,0,0,0],[1,0,0,0,0,0]]".into(),
             );
             cfg.test_extras_mut()
-                .insert("use_ideal_capacity".to_string(), false.into());
+                .insert("use_ideal_capacity".to_string(), true.into());
             let mut env = dynamic_heater_env(zone_temp_c, 0.0, 0.0);
             env.weather.outdoor_humidity_ratio = 0.004;
             env.time_res = ChronoDuration::seconds(60);
@@ -1512,6 +1486,11 @@ fn dynamic_non_ideal_defrost_preview_matches_commit() {
             eq.init(&cfg, &env).unwrap();
             eq.set_duct_step_context(balanced_context(0.02));
             eq.prepare_control(&env);
+            eq.apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: 4_000.0,
+                degraded: false,
+            })
+            .unwrap();
             let previewed = eq.preview_hvac_call(&env);
             assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
             let mut ports = PortSlots::from_declarations(eq.ports());

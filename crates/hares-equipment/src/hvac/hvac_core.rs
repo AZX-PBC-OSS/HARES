@@ -2,7 +2,6 @@
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use chrono::Duration as ChronoDuration;
 use hares_physics::biquadratic::BiquadraticCurve;
 use hares_physics::constants::CFM_PER_M3_S;
 use hares_types::{
@@ -537,13 +536,6 @@ pub struct HvacRuntimeState {
     /// step without mutating `runtime_setpoints` (which is reserved for
     /// `ThermalSetpoint`/`ThermalSetpointDelta` signals).
     pub dr_setpoint_offset_c: f64,
-    /// The served zone's non-HVAC share of the sensible input column (W),
-    /// dispatched every step by the solver-feedback actor. The cycling duty
-    /// arms net it out of the band-position estimate; the ideal path applies
-    /// the same correction inside the solver's capacity dispatch. Not
-    /// checkpointed: the actor re-dispatches every step, so a restored run
-    /// refills it before the next duty evaluation.
-    pub non_hvac_input_w: f64,
     /// Whether an `IdealCapacity` signal arrived for the current step.
     /// Simple heating equipment uses this transient flag to distinguish a
     /// solver-driven step from a standalone direct call. Not checkpointed:
@@ -942,7 +934,6 @@ impl HvacEquipment {
                 time_at_current_speed_s: 0.0,
                 prev_zone_temp_c: None,
                 dr_setpoint_offset_c: 0.0,
-                non_hvac_input_w: 0.0,
                 ideal_capacity_signal_arrived: false,
                 heating_capacity_fractions: Vec::new(),
                 cooling_capacity_fractions: Vec::new(),
@@ -1583,15 +1574,17 @@ impl HvacEquipment {
         if self.thermostat_fsm.apply_thermal_setpoint_signal(signal)? {
             return Ok(());
         }
-        if let ControlSignal::MaxCapacityFraction { fraction } = signal {
-            self.control.max_capacity_fraction = *fraction;
-        }
-        if let ControlSignal::NonHvacZoneInput { zone, watts } = signal {
-            // A share addressed to another zone's equipment is ignored: the
-            // dispatcher sends every zone's share to every thermostat unit.
-            if self.config.zone_id == Some(*zone) {
-                self.runtime.non_hvac_input_w = *watts;
+        match signal {
+            ControlSignal::MaxCapacityFraction { fraction } => {
+                self.control.max_capacity_fraction = *fraction;
             }
+            // Built-in HVAC runs solver-driven load-to-setpoint control at
+            // every timestep, so the legacy per-zone non-HVAC share has no
+            // built-in consumer. Accept it as a documented no-op so
+            // controllers and custom equipment using the signal stay
+            // compatible.
+            ControlSignal::NonHvacZoneInput { .. } => {}
+            _ => {}
         }
         Ok(())
     }
@@ -1632,13 +1625,13 @@ impl HvacEquipment {
             })
     }
 
-    pub fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+    pub fn use_ideal_capacity(&self, _env: &EnvironmentState) -> bool {
         if self.force_ideal_capacity {
             return true;
         }
-        match self.config.equipment_type {
-            // Simple heating and every real cooling class run solver-driven
-            // load-to-setpoint control at every timestep.
+        let auto_ideal = match self.config.equipment_type {
+            // Every real HVAC class runs solver-driven load-to-setpoint
+            // control at every timestep.
             HvacEquipmentType::GasFurnace
             | HvacEquipmentType::ElectricFurnace
             | HvacEquipmentType::Baseboard
@@ -1647,36 +1640,17 @@ impl HvacEquipment {
             | HvacEquipmentType::AshpHeatPumpCooling
             | HvacEquipmentType::MiniSplitCool
             | HvacEquipmentType::GshpHeatPumpCooling
-            | HvacEquipmentType::WshpHeatPumpCooling => true,
-            // Heat-pump heating keeps its existing threshold/stage routing
-            // until it is migrated onto the unified path.
-            HvacEquipmentType::AshpHeatPumpOnly
+            | HvacEquipmentType::WshpHeatPumpCooling
+            | HvacEquipmentType::AshpHeatPumpOnly
             | HvacEquipmentType::AshpHeatPumpAux
             | HvacEquipmentType::MiniSplitHeat
-            | HvacEquipmentType::Other => {
-                let variable_speed_mode = matches!(
-                    self.config.speed_control_mode,
-                    SpeedControlMode::VariableSpeedIdeal
-                );
-                let has_four_plus_stages = self
-                    .config
-                    .heating_capacities_w
-                    .len()
-                    .max(self.config.cooling_capacities_w.len())
-                    >= 4;
-                let coarse_auto =
-                    env.time_res >= ChronoDuration::seconds(IDEAL_CAPACITY_TIME_RES_THRESHOLD_S);
-                self.thermostat_fsm.thermostat.use_ideal_capacity
-                    || coarse_auto
-                    || variable_speed_mode
-                    || has_four_plus_stages
-            }
-            // Ground/water-source heat-pump heating is not yet on the
-            // auto-ideal routing; only the explicit thermostat flag routes it.
-            HvacEquipmentType::GshpHeatPumpHeating | HvacEquipmentType::WshpHeatPumpHeating => {
-                self.thermostat_fsm.thermostat.use_ideal_capacity
-            }
-        }
+            | HvacEquipmentType::GshpHeatPumpHeating
+            | HvacEquipmentType::WshpHeatPumpHeating => true,
+            // `Other` is the generic placeholder with no auto-ideal path of
+            // its own; the thermostat config flag remains its opt-in.
+            HvacEquipmentType::Other => false,
+        };
+        self.thermostat_fsm.thermostat.use_ideal_capacity || auto_ideal
     }
 
     /// Compute the clamped same-type index for a biquadratic curve lookup.
@@ -3123,14 +3097,51 @@ mod tests {
     }
 
     #[test]
-    fn four_stage_minisplit_heating_auto_enables_ideal_capacity() {
-        let env = env(17.0, 60, 0);
-        let mut minisplit_heat = HvacEquipment::new(HvacEquipmentType::MiniSplitHeat, ZoneId(1));
-        minisplit_heat.config.speed_control_mode = SpeedControlMode::MultiSpeedInterpolated;
-        minisplit_heat.config.heating_capacities_w = vec![2500.0, 5000.0, 7500.0, 10_000.0];
+    fn heat_pump_heating_always_uses_ideal_capacity_across_resolutions() {
+        for eq_type in [
+            HvacEquipmentType::AshpHeatPumpOnly,
+            HvacEquipmentType::AshpHeatPumpAux,
+            HvacEquipmentType::MiniSplitHeat,
+            HvacEquipmentType::GshpHeatPumpHeating,
+            HvacEquipmentType::WshpHeatPumpHeating,
+        ] {
+            let env_fine = env(18.0, 60, 0);
+            let mut hvac = HvacEquipment::new(eq_type, ZoneId(1));
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?} must use ideal capacity at fine timesteps"
+            );
+            for secs in [240, 300, 900] {
+                assert!(
+                    hvac.use_ideal_capacity(&env(18.0, secs, 0)),
+                    "{eq_type:?} must use ideal capacity at {secs} s"
+                );
+            }
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = false;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: routing must not depend on the thermostat config flag"
+            );
+            hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+            assert!(
+                hvac.use_ideal_capacity(&env_fine),
+                "{eq_type:?}: ThermostatConfig::use_ideal_capacity OR semantics must stay intact"
+            );
+        }
+    }
+
+    #[test]
+    fn generic_other_equipment_honors_the_thermostat_ideal_capacity_opt_in() {
+        let env = env(20.0, 60, 0);
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Other, ZoneId(1));
         assert!(
-            minisplit_heat.use_ideal_capacity(&env),
-            "4-stage mini-split heating must auto-enable ideal-capacity control"
+            !hvac.use_ideal_capacity(&env),
+            "Other has no auto-ideal routing"
+        );
+        hvac.thermostat_fsm.thermostat.use_ideal_capacity = true;
+        assert!(
+            hvac.use_ideal_capacity(&env),
+            "ThermostatConfig::use_ideal_capacity must still opt Other into ideal capacity"
         );
     }
 
@@ -4050,7 +4061,7 @@ mod tests {
         let hvac = HvacEquipment::new(boiler, ZoneId(1));
         assert!(
             hvac.use_ideal_capacity(&env(20.0, 3600, 0)),
-            "boilers support auto ideal capacity at coarse timesteps"
+            "boilers use ideal capacity at every timestep"
         );
     }
 

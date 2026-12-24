@@ -118,6 +118,8 @@ HVAC controller updates validate every target before any unit mutates and filter
 
 Equipment declares capabilities at initialization. `apply_control()` validates the signal's required capability, central numeric bounds, and remote DR addressability in that order before dispatching to `apply_signal()`. Rejection is binary: supported (continues) or unsupported (returns Err).
 
+`ControlSignal::NonHvacZoneInput` is retained for legacy compatibility. Built-in HVAC runs solver-driven load-to-setpoint control at every timestep, so it accepts the signal as a documented no-op while preserving the `NON_HVAC_ZONE_INPUT` capability and validation; custom equipment can still consume the per-zone share.
+
 ### Reactive Control Signals
 
 The reactive control signals act on capable equipment (PV, battery, and EV; see [power-factor.md](power-factor.md) for the full model):

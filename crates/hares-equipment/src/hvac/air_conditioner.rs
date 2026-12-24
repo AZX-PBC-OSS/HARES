@@ -7760,7 +7760,7 @@ mod tests {
     }
 
     #[test]
-    fn central_four_speed_ac_uses_variable_speed_mode() {
+    fn central_four_speed_ac_uses_variable_speed_ideal() {
         let cfg = ac_config_with(|typed| {
             typed.number_of_speeds = 4;
             typed.hysteresis_c = Some(hares_types::MIN_THERMOSTAT_BAND_C);

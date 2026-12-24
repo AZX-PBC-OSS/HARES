@@ -1226,6 +1226,11 @@ fn ashp_heating_at_extreme_cold() {
     let mut eq = registry.create("ASHP Heater", c.clone()).unwrap();
     let env = make_env(15.0, -20.0, 9.0);
     eq.init(&c, &env).unwrap();
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
     eq.update_control(&env);
 
     let mut ports = make_ports();
@@ -2210,7 +2215,14 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
     let mut mild = registry.create("ASHP Heater", cfg.clone()).unwrap();
     mild.init(&cfg, &make_env_at_minute(17.0, 12.0, 11.0, 0))
         .unwrap();
-    let mild_step = hvac_step_snapshot(mild.as_mut(), &make_env_at_minute(17.0, 12.0, 11.0, 0));
+    let mild_step = hvac_step_snapshot_with_signal(
+        mild.as_mut(),
+        &make_env_at_minute(17.0, 12.0, 11.0, 0),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        }),
+    );
     assert_eq!(
         mild_step.mode,
         OperatingMode::HeatingHP,
@@ -2222,8 +2234,14 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
     shoulder
         .init(&cfg, &make_env_at_minute(17.0, 7.0, 11.0, 0))
         .unwrap();
-    let shoulder_step =
-        hvac_step_snapshot(shoulder.as_mut(), &make_env_at_minute(17.0, 7.0, 11.0, 0));
+    let shoulder_step = hvac_step_snapshot_with_signal(
+        shoulder.as_mut(),
+        &make_env_at_minute(17.0, 7.0, 11.0, 0),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        }),
+    );
     assert_eq!(
         shoulder_step.mode,
         OperatingMode::Off,
@@ -2239,7 +2257,14 @@ fn ashp_lockout_matrix_matches_outdoor_thresholds() {
     let mut cold = registry.create("ASHP Heater", cfg.clone()).unwrap();
     cold.init(&cfg, &make_env_at_minute(17.0, 0.0, 11.0, 0))
         .unwrap();
-    let cold_step = hvac_step_snapshot(cold.as_mut(), &make_env_at_minute(17.0, 0.0, 11.0, 0));
+    let cold_step = hvac_step_snapshot_with_signal(
+        cold.as_mut(),
+        &make_env_at_minute(17.0, 0.0, 11.0, 0),
+        Some(ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        }),
+    );
     assert_eq!(
         cold_step.mode,
         OperatingMode::HeatingER,

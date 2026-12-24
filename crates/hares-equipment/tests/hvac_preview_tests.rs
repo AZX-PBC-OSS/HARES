@@ -686,39 +686,126 @@ fn heat_pump_preview_and_delivery_match_the_committing_pass() {
     assert!(!eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
 }
 
-/// Non-HVAC heat gains can satisfy a latched cycling call. Preview then
-/// follows the committing pass's zero net duty instead of reporting a call.
+/// At a 60 s timestep the heat-pump heater shares the unified solver-request
+/// contract: a positive heating request previews and delivers, while zero and
+/// wrong-sign requests fail closed with no delivered heat or runtime.
 #[test]
-fn heat_pump_preview_accounts_for_netted_cycling_duty() {
-    let cfg = ashp_heater_preview_config("ashp_netted_preview");
-    let mut eq = EquipmentRegistry::new()
-        .create("ASHP Heater", cfg.clone())
-        .unwrap();
-    let mut cold = env_with_timestep(18.0, 60);
-    cold.weather.outdoor_temp_c = 8.0;
-    eq.init(&cfg, &cold).unwrap();
-    eq.prepare_control(&cold);
-    assert_eq!(eq.update_control(&cold), OperatingMode::HeatingHP);
+fn heat_pump_fine_timestep_solver_request_preview_and_commit() {
+    let base = ashp_heater_preview_config("ashp_fine_request");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.fan_power_w = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 60);
+    env.weather.outdoor_temp_c = 8.0;
+    let registry = EquipmentRegistry::new();
 
-    let mut mild = env_with_timestep(19.75, 60);
-    mild.weather.outdoor_temp_c = 8.0;
-    eq.apply_control(&ControlSignal::NonHvacZoneInput {
-        zone: ZoneId(1),
-        watts: 10_000.0,
+    // Positive heating request at 60 s: preview, predicate, and step agree.
+    let mut eq = registry.create("ASHP Heater", cfg.clone()).unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.prepare_control(&env);
+    assert!(eq.preview_hvac_call(&env));
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
     })
     .unwrap();
-    eq.prepare_control(&mild);
-    let preview = eq.preview_hvac_call(&mild);
-    let mode = eq.update_control(&mild);
-    assert_eq!(mode, OperatingMode::Off);
+    assert!(eq.ideal_capacity_has_delivery(&env, 21.0, 5_000.0));
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
     assert!(
-        !preview,
-        "a cycling call fully satisfied by non-HVAC gains must not preview delivery"
+        (ports.thermal[0].sensible_gain_w - 5_000.0).abs() < 1e-6,
+        "60 s heating delivery must close on the 5000 W request, got {:.3} W",
+        ports.thermal[0].sensible_gain_w
     );
 
-    let mut ports = ports_for_zone1();
-    eq.step(&mild, Duration::from_secs(60), &mut ports).unwrap();
-    assert!(ports.thermal[0].sensible_gain_w.abs() < 1e-9);
+    // Zero and wrong-sign requests fail closed at 60 s.
+    for (label, request_w) in [("zero", 0.0), ("wrong sign", -3_000.0)] {
+        let mut closed = registry.create("ASHP Heater", cfg.clone()).unwrap();
+        closed.init(&cfg, &env).unwrap();
+        closed.prepare_control(&env);
+        assert!(closed.preview_hvac_call(&env));
+        closed
+            .apply_control(&ControlSignal::IdealCapacity {
+                capacity_w: request_w,
+                degraded: false,
+            })
+            .unwrap();
+        assert!(
+            !closed.preview_hvac_call(&env),
+            "{label}: an arrived request that authorizes no heat must not preview delivery"
+        );
+        assert!(!closed.ideal_capacity_has_delivery(&env, 21.0, request_w));
+        assert_eq!(closed.update_control(&env), OperatingMode::HeatingHP);
+        let mut ports = ports_for_zone1();
+        closed
+            .step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        assert!(
+            ports.thermal[0].sensible_gain_w.abs() < 1e-9
+                && ports.thermal[0].latent_gain_w.abs() < 1e-9,
+            "{label} request must deliver no heat, got sensible={} latent={}",
+            ports.thermal[0].sensible_gain_w,
+            ports.thermal[0].latent_gain_w
+        );
+        assert_eq!(
+            closed.telemetry().get(tk::RUNTIME_FRACTION),
+            Some(0.0),
+            "{label} request must not accumulate compressor runtime"
+        );
+    }
+}
+
+/// The legacy external NonHvacZoneInput signal is accepted as a documented
+/// no-op by built-in heat-pump heating: an identical unit with the signal must
+/// step bit-for-bit alike.
+#[test]
+fn heat_pump_ignores_legacy_non_hvac_zone_input() {
+    let base = ashp_heater_preview_config("ashp_non_hvac_noop");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.fan_power_w = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(18.0, 60);
+    env.weather.outdoor_temp_c = 8.0;
+    let registry = EquipmentRegistry::new();
+    let run = |with_non_hvac: bool| {
+        let mut unit = registry.create("ASHP Heater", cfg.clone()).unwrap();
+        unit.init(&cfg, &env).unwrap();
+        if with_non_hvac {
+            unit.apply_control(&ControlSignal::NonHvacZoneInput {
+                zone: ZoneId(1),
+                watts: 50_000.0,
+            })
+            .unwrap();
+        }
+        unit.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: 5_000.0,
+            degraded: false,
+        })
+        .unwrap();
+        unit.prepare_control(&env);
+        assert_eq!(unit.update_control(&env), OperatingMode::HeatingHP);
+        let mut ports = ports_for_zone1();
+        unit.step(&env, Duration::from_secs(60), &mut ports)
+            .unwrap();
+        (
+            ports.thermal[0].sensible_gain_w.to_bits(),
+            ports.thermal[0].latent_gain_w.to_bits(),
+            ports.electrical.load_power_w.to_bits(),
+            unit.telemetry().get(tk::PART_LOAD_RATIO).unwrap().to_bits(),
+            unit.telemetry()
+                .get(tk::RUNTIME_FRACTION)
+                .unwrap()
+                .to_bits(),
+        )
+    };
+    assert_eq!(
+        run(false),
+        run(true),
+        "legacy NonHvacZoneInput must not change built-in heat-pump heating delivery or metering"
+    );
 }
 
 /// The cooling unit's preview matches the committing pass and its delivery
@@ -2775,12 +2862,14 @@ fn heat_pump_continuous_defrost_delivery_matches_commit_across_power_limits() {
     }
 }
 
-/// Non-ideal cycling prices the compressor's actual part-load draw in the
-/// delivery preview, not its saturated draw, when defrost and backup share a cap.
+/// Defrost pricing in the delivery preview follows the committing part-load
+/// draw: a part-load request and a backup-sharing saturated request both agree
+/// with commit, and a cap equal to the committing draw is not rejected from a
+/// saturated preview.
 #[test]
-fn heat_pump_cycling_defrost_preview_prices_part_load_compressor_draw() {
-    fn run(power_limit_w: Option<f64>) -> (bool, f64, f64, f64) {
-        let base = ashp_heater_lockout_config("ashp_cycling_defrost_cap", 8_000.0, -100.0, 0.0);
+fn heat_pump_defrost_preview_prices_part_load_and_backup_draw() {
+    fn run(request_w: f64, power_limit_w: Option<f64>) -> (bool, f64, f64, f64) {
+        let base = ashp_heater_lockout_config("ashp_defrost_cap", 8_000.0, -100.0, 0.0);
         let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
         typed.er_lockout_temp_c = Some(100.0);
         typed.er_setpoint_offset_c = Some(0.0);
@@ -2790,11 +2879,13 @@ fn heat_pump_cycling_defrost_preview_prices_part_load_compressor_draw() {
         typed.defrost.control = hares_equipment::DefrostControl::Timed;
         typed.defrost.strategy = hares_equipment::DefrostStrategy::ReverseCycle;
         typed.defrost.defrost_discrete_cycle = false;
+        typed.common.capacity_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
+        typed.common.eir_biquadratic_coeffs = Some("[[1,0,0,0,0,0]]".to_string());
         let cfg = EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed)
             .unwrap();
         let mut env = env_with_timestep(20.5, 60);
         env.weather.outdoor_temp_c = 0.0;
-        env.weather.outdoor_humidity_ratio = 0.011;
+        env.weather.outdoor_humidity_ratio = 0.003;
         let mut eq = EquipmentRegistry::new()
             .create("ASHP Heater", cfg.clone())
             .unwrap();
@@ -2811,6 +2902,11 @@ fn heat_pump_cycling_defrost_preview_prices_part_load_compressor_draw() {
             .unwrap();
         }
         eq.prepare_control(&env);
+        eq.apply_control(&ControlSignal::IdealCapacity {
+            capacity_w: request_w,
+            degraded: false,
+        })
+        .unwrap();
         let preview = eq.preview_hvac_call(&env);
         eq.update_control(&env);
         let mut ports = ports_for_zone1();
@@ -2823,28 +2919,44 @@ fn heat_pump_cycling_defrost_preview_prices_part_load_compressor_draw() {
         )
     }
 
-    let (uncapped_preview, uncapped_heat_w, uncapped_electric_w, part_load_ratio) = run(None);
+    // Part-load request: the preview must price the actual PLR, not saturated draw.
+    let (preview, heat_w, electric_w, part_load_ratio) = run(4_000.0, None);
     assert!(
-        uncapped_preview && uncapped_heat_w > 0.0,
-        "the uncapped cycling call must preview and deliver: preview={uncapped_preview}, \
-         heat={uncapped_heat_w} W, electric={uncapped_electric_w} W"
-    );
-    assert!(
-        uncapped_electric_w > 8_000.0,
-        "the compressor and backup must both draw in this fixture: \
-         heat={uncapped_heat_w} W, electric={uncapped_electric_w} W"
+        preview && heat_w > 0.0,
+        "the uncapped part-load call must preview and deliver: preview={preview}, \
+         heat={heat_w} W, electric={electric_w} W"
     );
     assert!(
         part_load_ratio > 0.0 && part_load_ratio < 1.0,
-        "the fixture must exercise cycling, got PLR={part_load_ratio}"
+        "the part-load fixture must run below full compressor capacity, got PLR={part_load_ratio}"
     );
-    let (capped_preview, capped_heat_w, capped_electric_w, _) = run(Some(uncapped_electric_w));
+    assert!(electric_w > 0.0);
+    let (capped_preview, capped_heat_w, capped_electric_w, _) = run(4_000.0, Some(electric_w));
     assert!(
         capped_preview,
         "a cap equal to the committing draw must not be rejected from a saturated preview"
     );
-    assert_eq!(capped_heat_w, uncapped_heat_w);
-    assert_eq!(capped_electric_w, uncapped_electric_w);
+    assert_eq!(capped_heat_w, heat_w);
+    assert_eq!(capped_electric_w, electric_w);
+
+    // Backup-sharing request: HP saturated, ER fills the residual, and the
+    // cap at the committing draw stays accepted.
+    let (backup_preview, backup_heat_w, backup_electric_w, _) = run(18_000.0, None);
+    assert!(
+        backup_preview && backup_heat_w > 0.0,
+        "the backup-sharing call must preview and deliver: preview={backup_preview}, \
+         heat={backup_heat_w} W, electric={backup_electric_w} W"
+    );
+    assert!(
+        backup_electric_w > 8_000.0,
+        "the compressor and backup must both draw in this fixture: \
+         heat={backup_heat_w} W, electric={backup_electric_w} W"
+    );
+    let (backup_capped_preview, backup_capped_heat_w, backup_capped_electric_w, _) =
+        run(18_000.0, Some(backup_electric_w));
+    assert!(backup_capped_preview);
+    assert_eq!(backup_capped_heat_w, backup_heat_w);
+    assert_eq!(backup_capped_electric_w, backup_electric_w);
 }
 
 /// An HP lockout suppresses the defrost element as well as the compressor, so

@@ -246,76 +246,6 @@ pub fn unavailable_period_forces_off(
     true
 }
 
-/// Floor for the band span a cycling unit's runtime fraction divides by, so
-/// a narrow hysteresis does not saturate the fraction a hair's breadth past
-/// the release edge.
-pub const MIN_LOAD_FRACTION_DEADBAND_C: f64 = 0.5;
-
-/// The runtime fraction of rated capacity a cycling unit delivers within the
-/// step: the zone's position between the thermostat's release edge (fraction
-/// 0) and its full-capacity edge (fraction 1), clamped to [0, 1].
-///
-/// A cycling unit no longer runs whole steps at full capacity or off: it
-/// delivers within the step the fraction of capacity the zone needs to reach
-/// and hold the setpoint band, and its electric or fuel input follows the
-/// runtime fraction with the part-load degradation applied where the
-/// reference applies one (EnergyPlus `DXCoils.cc:9859`:
-/// `CoolingCoilRuntimeFraction = PartLoadRatio / PLF`, the PLF curve clamped
-/// to [0.7, 1]; fuel and resistance coils scale their delivered load and
-/// energy by the part-load ratio per `HeatingCoils.cc:1873-1874`). OCHRE
-/// runs the same part-load delivery through duty-cycle control at sub-hourly
-/// resolution (HVAC.py:315-317, 328-333).
-///
-/// `released_c` is the threshold the unit's mode releases at (the heating
-/// turn-off, the cooling turn-off) and `full_c` the one it turns on at (the
-/// heating turn-on, the cooling turn-on): one formula for both axes, the
-/// band signed so the fraction runs 0 at the release edge to 1 at the call
-/// edge. The span is held to at least [`MIN_LOAD_FRACTION_DEADBAND_C`] so a
-/// narrow hysteresis modulates over the same 0.5 C the wider bands do.
-#[must_use]
-pub fn cycling_load_fraction(zone_temp_c: f64, released_c: f64, full_c: f64) -> f64 {
-    let band = full_c - released_c;
-    if band.abs() <= f64::EPSILON {
-        // A degenerate band resolves no fraction; the thresholds are
-        // validated to at least MIN_THERMOSTAT_BAND_C apart at construction.
-        return 0.0;
-    }
-    let span = band.signum() * band.abs().max(MIN_LOAD_FRACTION_DEADBAND_C);
-    ((zone_temp_c - released_c) / span).clamp(0.0, 1.0)
-}
-
-/// Nets the zone's non-HVAC port share out of a cycling unit's band-position
-/// duty estimate.
-///
-/// The band-position fraction reads the zone's net response, which already
-/// carries the non-HVAC gains' effect, and those gains also enter the zone
-/// through their own ports in the same step. The HVAC's own share of the
-/// delivery therefore excludes them: the delivery is the band estimate less
-/// the share, the same non-HVAC convective port netting
-/// `solve_ideal_capacity_for_target` applies to its capacity (the ideal solve
-/// additionally nets the current step's non-port environmental zone-column
-/// injection, which cycling equipment does not see here). Netting shifts the
-/// controller's settling point up by the share over the effective capacity,
-/// which is what aligns the cycling path's hold with the ideal path's.
-///
-/// A saturated band estimate (1.0) stays 1.0: the unit is at capacity, so
-/// there is no part-load estimate to correct and the thermostat's
-/// full-fraction pin keeps its exact value.
-#[must_use]
-pub fn netted_cycling_duty(
-    band_fraction: f64,
-    non_hvac_input_w: f64,
-    rated_capacity_w: f64,
-) -> f64 {
-    if band_fraction >= 1.0 || band_fraction <= 0.0 {
-        return band_fraction.clamp(0.0, 1.0);
-    }
-    if rated_capacity_w <= 0.0 {
-        return band_fraction;
-    }
-    (band_fraction - non_hvac_input_w / rated_capacity_w).clamp(0.0, 1.0)
-}
-
 fn simple_heating_dr_setpoint_offset_c(level: hares_types::DRLevel) -> f64 {
     match level {
         hares_types::DRLevel::Normal | hares_types::DRLevel::GridEmergency => 0.0,
@@ -1228,10 +1158,10 @@ mod tests {
     use super::{
         HvacHelperTelemetryCaches, advance_simple_heating_dr_duration,
         apply_simple_heating_ideal_capacity_control, apply_simple_mode_override_and_dr,
-        cycling_load_fraction, loop_id_from_config, netted_cycling_duty, parse_fuel_type,
-        parse_zone_id_key, register_ebm_telemetry_keys, simple_heating_ideal_capacity_has_delivery,
-        step_equivalent_battery, update_heating_control,
-        validate_checkpointed_simple_heating_controller, write_ebm_telemetry, zone_id_from_config,
+        loop_id_from_config, parse_fuel_type, parse_zone_id_key, register_ebm_telemetry_keys,
+        simple_heating_ideal_capacity_has_delivery, step_equivalent_battery,
+        update_heating_control, validate_checkpointed_simple_heating_controller,
+        write_ebm_telemetry, zone_id_from_config,
     };
     use hares_types::{
         ControlSignal, DRLevel, HvacControllerConnectivity, HvacControllerMetadata,
@@ -1391,38 +1321,6 @@ mod tests {
         assert!(!simple_heating_ideal_capacity_has_delivery(
             &hvac, true, 10_000.0, 5_000.0
         ));
-    }
-
-    /// The fraction runs 0 at the release edge, 1 at the call edge, and
-    /// clamps outside; one formula covers both axes (the heating band's
-    /// edges arrive descending, the cooling's ascending).
-    #[test]
-    fn cycling_load_fraction_runs_zero_at_the_release_edge_to_one_at_the_call_edge() {
-        // Cooling: release 23.8, full call 24.8.
-        assert!((cycling_load_fraction(23.8, 23.8, 24.8)).abs() < 1e-12);
-        assert!((cycling_load_fraction(24.3, 23.8, 24.8) - 0.5).abs() < 1e-12);
-        assert!((cycling_load_fraction(24.8, 23.8, 24.8) - 1.0).abs() < 1e-12);
-        assert!((cycling_load_fraction(26.0, 23.8, 24.8) - 1.0).abs() < 1e-12);
-        assert!((cycling_load_fraction(23.0, 23.8, 24.8)).abs() < 1e-12);
-        // Heating: release 20.2 (descending to the call edge 19.2).
-        assert!((cycling_load_fraction(20.2, 20.2, 19.2)).abs() < 1e-12);
-        assert!((cycling_load_fraction(19.7, 20.2, 19.2) - 0.5).abs() < 1e-12);
-        assert!((cycling_load_fraction(19.0, 20.2, 19.2) - 1.0).abs() < 1e-12);
-        // A narrow hysteresis modulates over the floored 0.5 C span.
-        assert!((cycling_load_fraction(24.2, 23.98, 24.08) - 0.44).abs() < 1e-12);
-    }
-
-    /// The netting keeps the saturated edges exact (a full-fraction step
-    /// stays full for the RTF pin, a released step stays zero), subtracts
-    /// the non-HVAC share over rated capacity in the part-load region, and
-    /// clamps at zero when the share exceeds the estimate.
-    #[test]
-    fn netted_cycling_duty_keeps_the_edges_and_nets_the_share() {
-        assert!((netted_cycling_duty(1.0, 500.0, 7_000.0) - 1.0).abs() < 1e-12);
-        assert!(netted_cycling_duty(0.0, 500.0, 7_000.0).abs() < 1e-12);
-        assert!((netted_cycling_duty(0.5, 700.0, 7_000.0) - 0.4).abs() < 1e-12);
-        assert!(netted_cycling_duty(0.05, 700.0, 7_000.0).abs() < 1e-12);
-        assert!((netted_cycling_duty(0.5, 700.0, 0.0) - 0.5).abs() < 1e-12);
     }
 
     #[test]
