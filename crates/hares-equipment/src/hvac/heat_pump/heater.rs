@@ -4817,9 +4817,13 @@ impl HeatPumpHeaterCore {
         requested_w: f64,
     ) -> bool {
         let control = self.forced_control(forced_mode);
+        // A zero request here means no solver request arrived: forced control
+        // uses the full-duty fallback. A positive solved request is the only
+        // case that should be inverted through the ideal operating point.
+        let has_ideal_request = self.use_ideal && requested_w > f64::EPSILON;
         let mut static_fallback_fraction = None;
         if self.hvac.dynamic_ducts_active() {
-            if self.use_ideal && requested_w > f64::EPSILON {
+            if has_ideal_request {
                 let step_defrost = self.step_defrost(env, env.time_step_secs().max(0.0));
                 let inputs = self.dynamic_heater_inputs(
                     env,
@@ -4908,7 +4912,7 @@ impl HeatPumpHeaterCore {
                             .then_some(control.duty_cycle),
                         discrete_ideal_bracket: false,
                     },
-                    self.use_ideal.then_some(gross_requested_w),
+                    has_ideal_request.then_some(gross_requested_w),
                 ),
             )
         } else {
@@ -4951,12 +4955,12 @@ impl HeatPumpHeaterCore {
         } else {
             0.0
         };
-        let mut backup_request_w = if self.use_ideal {
+        let mut backup_request_w = if has_ideal_request {
             gross_requested_w
         } else {
             self.backup_capacity_w
         };
-        if self.use_ideal && forced_mode == OperatingMode::HeatingHPAndER {
+        if has_ideal_request && forced_mode == OperatingMode::HeatingHPAndER {
             // With the compressor fully curtailed, only the residual above
             // its available capacity reaches the unscaled backup element.
             let Some(compressor_ceiling_w) = compressor_ceiling_w else {
@@ -4974,7 +4978,7 @@ impl HeatPumpHeaterCore {
                 - defrost.zone_heat_w)
                 .max(0.0);
         }
-        let er_fan_plr = if self.use_ideal {
+        let er_fan_plr = if has_ideal_request {
             self.ideal_er_fan_plr(backup_request_w)
         } else {
             control.duty_cycle
@@ -5402,12 +5406,15 @@ impl HeatPumpHeaterCore {
         let Ok(zone) = lookup_zone(env, zone_id) else {
             return false;
         };
-        if self
+        let thermostat_heating_call = self
             .hvac
             .thermostat_fsm
             .preview_mode_at_prepared(env, zone.temperature_c)
-            != ThermostatMode::Heating
-        {
+            == ThermostatMode::Heating;
+        // Mirror `resolve_control`: a positive ideal request engages heating
+        // from the deadband instead of waiting for the thermostat latch.
+        let ideal_heating_call = self.use_ideal && self.ideal_capacity_w > f64::EPSILON;
+        if !thermostat_heating_call && !ideal_heating_call {
             return false;
         }
         let base_setpoint = self.hvac.effective_setpoints().heating_c;

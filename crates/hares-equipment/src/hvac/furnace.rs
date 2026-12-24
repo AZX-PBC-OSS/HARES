@@ -710,7 +710,7 @@ impl Equipment for ElectricFurnace {
             )?;
         }
 
-        if self.operating_mode == OperatingMode::Heating {
+        if self.operating_mode == OperatingMode::Heating && duty > 0.0 {
             self.run_time_s += dt.as_secs_f64();
         }
 
@@ -1788,7 +1788,7 @@ impl Equipment for GasFurnace {
             )?;
         }
 
-        if self.operating_mode == OperatingMode::Heating {
+        if self.operating_mode == OperatingMode::Heating && duty > 0.0 {
             self.run_time_s += dt.as_secs_f64();
         }
 
@@ -4041,6 +4041,39 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A static zero or wrong-sign request is an off step, not compressor or
+    /// burner runtime carried by the latched thermostat call.
+    #[test]
+    fn static_ideal_capacity_holdoff_accumulates_no_runtime() {
+        macro_rules! check {
+            ($class:ty, $name:literal) => {{
+                let cfg = ducted_furnace_config($name, 10_000.0, 0.80, None, Some(3));
+                let environment = env(18.0);
+                for request in [0.0, -4_000.0] {
+                    let mut eq = <$class>::new(cfg.clone());
+                    eq.init(&cfg, &environment).unwrap();
+                    eq.apply_control(&ControlSignal::IdealCapacity {
+                        capacity_w: request,
+                        degraded: false,
+                    })
+                    .unwrap();
+                    assert_eq!(eq.update_control(&environment), OperatingMode::Heating);
+                    let mut ports = PortSlots::from_declarations(eq.ports());
+                    eq.step(&environment, Duration::from_secs(60), &mut ports)
+                        .unwrap();
+                    assert_eq!(
+                        eq.run_time_s,
+                        0.0,
+                        "{}: request {request} must not accumulate runtime",
+                        stringify!($class)
+                    );
+                }
+            }};
+        }
+        check!(GasFurnace, "Gas Furnace");
+        check!(ElectricFurnace, "Electric Furnace");
     }
 
     /// Unity-DSE furnaces stay bit-identical: the solved load passes through

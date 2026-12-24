@@ -61,7 +61,7 @@ and the post-fan-shaft-heat entering dry-bulb and humidity ratio. It does
 not read the delivered part-load capacity, the startup ramp, or the
 economizer free-cooling credit: those scale the delivered capacity after
 the split, so `sensible = delivered_capacity * SHR` and
-`latent = delivered_capacity - sensible`. A fractional multi-speed bracket on non-ideal and `VariableSpeedIdeal`
+`latent = delivered_capacity - sensible`. A fractional multi-speed bracket on `VariableSpeedIdeal`
 paths solves the low and high stages independently at their own full-on
 capacity, airflow, and `Ao` and blends linearly,
 `SHR = (1 - f) * SHR_lo + f * SHR_hi`. Ideal-mode discrete multi-stage
@@ -256,36 +256,69 @@ zone never reached); the BESTEST 600 heating 3222.6 to 3100.9 kWh, cooling
 6134.0 to 5737.7 kWh; the BESTEST 900 heating 948.2 to 1061.2 kWh (toward its
 ASHRAE band); the BESTEST 640 heating 2144.3 to 2065.8 kWh.
 
-## Cycling HVAC runs the fraction of the step the zone needs
+## Every real HVAC class runs the solver's load-to-setpoint part load at every resolution
 
-A cycling unit (an air conditioner, a heat pump heating or cooling, a
-furnace, a boiler, a baseboard) no longer runs whole steps at full capacity
-or off: its control computes a runtime fraction, the zone's position between
-the thermostat's release edge and its full-capacity edge with the span held
-to at least 0.5 C (`cycling_load_fraction`,
-`crates/hares-equipment/src/hvac/helpers.rs`), and the unit delivers that
-fraction of rated capacity within the step. The thermostat FSM stays the
-on/off latch and the equivalent battery's window and baseline power follow
-the delivery. The electric draw of DX equipment follows the runtime fraction
-`RTF = PLR / PLF` with the part-load degradation `PLF = 1 - Cd (1 - PLR)`
-(EnergyPlus `DXCoils.cc:9859` and the PLF curve's [0.7, 1] clamp at
+Every real HVAC class (central and room air conditioners, air-source,
+mini-split, ground-source, and water-source heat pumps on both axes,
+furnaces, boilers, and baseboards) runs one control law at every timestep.
+The thermal solve returns the zone sensible capacity that lands the zone on
+its setpoint (the preceding section's dispatch contract), the equipment
+inverts that request through its own staging rule into a part-load ratio,
+and the unit delivers that ratio's share of capacity within the step. There
+is no separate sub-300 s control path: the former proportional-band runtime
+fraction and its netted internal-gain correction produced permanent setpoint
+droop below 300 s and a discontinuous jump in the other direction at 300 s,
+and both are retired. The thermostat FSM stays the on/off latch and the
+equivalent battery's window and baseline power follow the delivery. The
+electric draw of DX equipment follows the runtime fraction `RTF = PLR / PLF`
+with the part-load degradation `PLF = 1 - Cd (1 - PLR)` (EnergyPlus
+`DXCoils.cc:9859` and the PLF curve's [0.7, 1] clamp at
 `DXCoils.cc:1101-1131`, Cd = 0.25 per AHRI 210/240-2023 S6.6.3, the
 vendor's `Coil:DX` default clamp); fuel and resistance coils scale their
 delivered load and energy by the part-load ratio (EnergyPlus
-`HeatingCoils.cc:1873-1874`). OCHRE runs the same part-load delivery through
-duty-cycle control at sub-hourly resolution (`vendors/OCHRE/ochre/Equipment/HVAC.py:315-317,
-328-333`). Telemetry reports the runtime fraction on every cycling unit
-(`runtime_fraction`, alongside `part_load_ratio` and `part_load_factor`).
+`HeatingCoils.cc:1873-1874`). Telemetry reports the runtime fraction on every
+cycling unit (`runtime_fraction`, alongside `part_load_ratio` and
+`part_load_factor`).
 
-The ideal path (the timestep at or above 300 s, or variable-speed
-equipment) already delivered a continuous capacity; its dispatch contract
-is the preceding section's. Measured: the OCHRE parity corpus at 60 s
-improves on every fixture (the conditioned zone MAE 0.39 to 0.25 C on
-cz2a_gas_furnace_ac_res_wh, 0.34 to 0.25 on cz6b_resistance_res_wh, 0.60 to
-0.24 on the 24-hour ResStock fixture); the six goldens are bitwise
-unchanged (every golden runs the ideal path at its resolution); the
-single-building benchmark (60 s steps) runs about 10 % faster with the
-modulating fraction than with whole-step cycling.
+A latched call with no current solver request runs the full-duty fallback
+(variable speed at its top stage, the discrete modes at full duty through
+their staging lockouts). Cooling counts these dispatch-starved steps in
+`ideal_capacity_unsolved_steps`, so starvation is counted, never silent.
+An arrived zero or wrong-sign request is an authoritative off step. Heating
+engages from inside the thermostat deadband when a request arrives, and
+cooling keeps its latch gate; both are intentional.
+
+OCHRE's own control law differs by resolution, and an earlier revision of
+this section cited it wrongly: OCHRE defaults `use_ideal_capacity` to true
+at timesteps of five minutes or coarser and for four-or-more-speed units
+(`vendors/OCHRE/ochre/Equipment/HVAC.py:239-241`), otherwise defaults to
+discrete on/off cycling, and `run_duty_cycle_control` runs only from an
+external Duty Cycle control signal (`HVAC.py:312-318`, the controller at
+`HVAC.py:325`), never as OCHRE's own sub-hourly part-load path. HARES keeps
+one load-to-setpoint law at every resolution instead of inheriting the
+sub-five-minute bang-bang, because the retired proportional-band path is the
+droop and cliff defect this section records.
+
+Measured on this branch, default path: the six-hour active-window
+resolution sweep delivers heating 23.294002 kWh at 900 s and 23.270805 kWh
+at 60 s (a 0.10 % difference), cooling 14.543346 kWh at 900 s and
+14.409095 kWh at 60 s (0.92 %), with every resolution from 1 s to 300 s
+within 0.99 % of the 900 s energy and the 240-to-300 s gap at 0.075 %
+heating and 0.038 % cooling, so no resolution cliff remains. The 0.5, 1.0,
+and 2.0 C cooling hysteresis bands at 60 s sit within 0.13 % of their 900 s
+runs. On the 60 s OCHRE parity corpus the conditioned-zone mean absolute
+error measures 0.065 to 0.081 C on the CZ2A and CZ4A fixtures; the parity
+references were regenerated on OCHRE's own ideal load-to-setpoint path so
+both sides run one control law, and the same fixtures measured about 1.05 C
+against the old bang-bang references under the retired control. Eleven of
+the twelve golden manifests are 0-ULP unchanged and `resstock_2025_fleet`
+recaptures for the intended 60 s control-law change. The paired benchmark
+gate against the branch base pairs all 131 benchmarks with no confirmed
+regression; the named targets' confirmation medians stay inside the 1.20x
+gate bound with a worst of 1.07x. The Kiva ground coupling that surfaced
+this defect is a separate repair: the `initialize_from_weather_history`
+spring and summer start defect is HARES #291 PR 3 scope, and its
+magnitudes appear nowhere in this section.
 
 ## A declared HVAC load fraction is a sequential-allocation share, applied once at sizing
 
@@ -1160,8 +1193,7 @@ For a gross pre-DSE request `Q`:
   is the capacity-weighted ratio `P_compressor / Q`; cooling sensible
   ratio is capacity-weighted,
   `S_eff = ((1 - f) C_k S_k + f C_{k+1} S_{k+1}) / Q` (via
-  `blend_discrete_stage_capacity_weighted`), while non-ideal and
-  `VariableSpeedIdeal` fractional cooling keep linear SHR blending and
+  `blend_discrete_stage_capacity_weighted`), while `VariableSpeedIdeal` fractional cooling keeps linear SHR blending and
   diagnostic coil quantities (supply temperature, ADP, bypass factor)
   blend linearly on both paths; fan power blends each stage's full-on
   draw.

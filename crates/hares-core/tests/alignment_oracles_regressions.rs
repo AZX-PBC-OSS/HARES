@@ -180,22 +180,21 @@ fn ochre_battery_fixture_time_axis_matches_config_and_reference_cadence() {
 /// checked in skips with a loud diagnostic.
 #[test]
 fn ochre_ashp_fixture_peak_hvac_power_aligns() {
-    // HARES implements simultaneous HP+ER (dual-fuel) operation per EnergyPlus
-    // physics. At extreme cold (≈ -16.6°C OAT in this fixture) the backup ER
-    // correctly supplements the heat pump, so the electrical peak is higher
-    // than the OCHRE reference which omitted dual-fuel operation.
-    //
     // Fixture equipment ratings (from building.xml):
     //   HP heating capacity: 71,325 W thermal
     //   Backup ER capacity:  37,582 W thermal (EIR = 1.0 → same as electrical)
     //
-    // The peak must lie at the recorded cubic-blower anchor and below the full
-    // HP+ER draw. OCHRE's reference peak (~11.7943 kW) uses linear blower
-    // scaling; HARES's cubic blower affinity law lowers part-load heating fan
-    // power, yielding a measured peak of ~11.5497 kW (-2.07%). Full HP+ER upper
-    // bound (at worst COP ~ 1): 11.8 + 37.6 ~ 49.4 kW.
+    // HARES implements simultaneous HP+ER (dual-fuel) operation per EnergyPlus
+    // physics, so the peak must stay below the full HP+ER draw (live reference
+    // peak + 37.582 kW) at worst COP ~ 1.
+    //
+    // The checked-in OCHRE reference was regenerated on OCHRE's ideal-capacity
+    // HVAC path, moving its recorded peak from 11.7943 kW to ~11.9940 kW
+    // (+1.69%). HARES's cubic blower affinity law lowers part-load heating fan
+    // power, yielding the unchanged measured peak of ~11.5497 kW (-3.70%
+    // against the regenerated reference).
     const RECORDED_ACTUAL_PEAK_KW: f64 = 11.549_749_826_305_048;
-    const RECORDED_REFERENCE_PEAK_KW: f64 = 11.794_315_685_277_777;
+    const RECORDED_REFERENCE_PEAK_KW: f64 = 11.994_047_968_828_786;
     const MAX_RECORDED_DRIFT_PCT: f64 = 0.5;
 
     let fixture = ParityFixture::new("cz4a_ashp_hpwh");
@@ -212,7 +211,7 @@ fn ochre_ashp_fixture_peak_hvac_power_aligns() {
     let reference_peak = peak_hvac_power(&reference).expect("reference HVAC peak power missing");
 
     // Lock both sides independently to their recorded anchors within a tight
-    // +/- 0.5% (~58 W) drift band so capacity, lockout, or blower regressions
+    // +/- 0.5% (~60 W) drift band so capacity, lockout, or blower regressions
     // fail loudly while preserving the intentional cubic-blower physics.
     let reference_drift_pct =
         ((reference_peak - RECORDED_REFERENCE_PEAK_KW) / RECORDED_REFERENCE_PEAK_KW).abs() * 100.0;

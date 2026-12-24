@@ -757,6 +757,47 @@ fn heat_pump_fine_timestep_solver_request_preview_and_commit() {
     }
 }
 
+/// A positive solver request engages heating from inside the thermostat
+/// deadband, and the pure preview sees the same call as the committing step.
+#[test]
+fn heat_pump_positive_request_engages_preview_from_deadband() {
+    let base = ashp_heater_preview_config("ashp_deadband_request");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.fan_power_w = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(19.5, 60);
+    env.weather.outdoor_temp_c = 8.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.prepare_control(&env);
+    assert!(
+        !eq.preview_hvac_call(&env),
+        "a deadband unit without a solver request must not preview a call"
+    );
+    eq.apply_control(&ControlSignal::IdealCapacity {
+        capacity_w: 5_000.0,
+        degraded: false,
+    })
+    .unwrap();
+
+    assert!(
+        eq.preview_hvac_call(&env),
+        "a positive request below the heating setpoint must preview delivery from the deadband"
+    );
+    assert!(eq.ideal_capacity_has_delivery(&env, 20.0, 5_000.0));
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert!(
+        (ports.thermal[0].sensible_gain_w - 5_000.0).abs() < 1e-6,
+        "the committed request must deliver 5000 W, got {:.3} W",
+        ports.thermal[0].sensible_gain_w
+    );
+}
+
 /// The legacy external NonHvacZoneInput signal is accepted as a documented
 /// no-op by built-in heat-pump heating: an identical unit with the signal must
 /// step bit-for-bit alike.
@@ -1355,6 +1396,46 @@ fn heat_pump_zero_request_refresh_releases_the_ideal_only_call() {
         ports.thermal[0].sensible_gain_w.abs() < 1e-9,
         "a zero revised request must release the ideal-only call; got {:.3} W",
         ports.thermal[0].sensible_gain_w
+    );
+}
+
+/// A forced compressor call without a solver request uses the full-duty
+/// fallback, and the pure preview sees the same delivery as the commit.
+#[test]
+fn heat_pump_forced_call_without_request_previews_full_duty_delivery() {
+    let base = ashp_heater_preview_config("ashp_forced_without_request");
+    let mut typed = base.typed::<HeatPumpHeaterConfig>().unwrap().clone();
+    typed.common.fan_power_w = Some(0.0);
+    let cfg =
+        EquipmentConfig::from_typed(base.name.clone(), "ASHP Heater".to_string(), typed).unwrap();
+    let mut env = env_with_timestep(19.5, 60);
+    env.weather.outdoor_temp_c = 8.0;
+    let mut eq = EquipmentRegistry::new()
+        .create("ASHP Heater", cfg.clone())
+        .unwrap();
+    eq.init(&cfg, &env).unwrap();
+    eq.apply_control(&ControlSignal::ModeOverride {
+        mode: OperatingMode::HeatingHP,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+
+    assert!(
+        eq.preview_hvac_call(&env),
+        "a forced call with no solver request must preview the full-duty fallback"
+    );
+    assert_eq!(eq.update_control(&env), OperatingMode::HeatingHP);
+    let mut ports = ports_for_zone1();
+    eq.step(&env, Duration::from_secs(60), &mut ports).unwrap();
+    assert!(
+        ports.thermal[0].sensible_gain_w > 0.0,
+        "the forced full-duty commit must deliver heat, got {:.3} W",
+        ports.thermal[0].sensible_gain_w
+    );
+    assert_eq!(
+        eq.telemetry().get(tk::PART_LOAD_RATIO),
+        Some(1.0),
+        "no solver request must select the full-duty fallback"
     );
 }
 
