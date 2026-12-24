@@ -3712,6 +3712,7 @@ mod tests {
             22.0,
         )
         .expect("an unowned inter-zone diagnostic coexists with owned outdoor diagnostics");
+        let pre_step_zone_c = [solver.x[0], solver.x[1]];
         let update = solver
             .resolve_new(
                 &hares_types::PortSlots::default(),
@@ -3731,17 +3732,19 @@ mod tests {
         let t_zone_2 = zone_temp(hares_types::ZoneId(2));
         let t_out = env.weather.outdoor_temp_c;
         let mut expected_w = interzone_ua_w_k * (t_zone_2 - t_zone_1);
-        let surface_diagnostics = &solver.component_gains().ext_surface_diag;
-        assert_eq!(surface_diagnostics.len(), 2);
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            let surface_diagnostics = &solver.component_gains().ext_surface_diag;
+            assert_eq!(surface_diagnostics.len(), 2);
+        }
         for info in &solver.config.exterior_surfaces {
-            let h_out_live = surface_diagnostics
-                .iter()
-                .find(|diagnostic| diagnostic.surface_id == info.surface_id)
-                .expect("each outdoor window reports its live exterior film")
-                .h_out_effective_w_m2_k;
-            let r_in_plus_glass =
-                1.0 / info.u_factor_w_m2_k - window_exterior_film_r_nfrc(info.u_factor_w_m2_k);
-            let u_live = 1.0 / (r_in_plus_glass + 1.0 / h_out_live);
+            let (_, _, u_live) = expected_live_window_skin(
+                info,
+                t_out,
+                pre_step_zone_c[info.state_index],
+                env.weather.wind_speed_m_s,
+                env.weather.wind_dir_deg,
+            );
             let t_zone = zone_temp(hares_types::ZoneId((info.state_index + 1) as u16));
             expected_w += u_live * info.area_m2 * (t_out - t_zone);
         }
