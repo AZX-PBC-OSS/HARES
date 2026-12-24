@@ -2331,15 +2331,29 @@ impl ThermalSolver {
             )));
         }
         for diag in &config.boundary_diagnostics {
-            if let config::BoundaryDiagnosticInfo::SteadyState { zone_id, .. } = diag
-                && !wiring.zone_output_indices.contains_key(zone_id)
+            if let config::BoundaryDiagnosticInfo::SteadyState {
+                zone_id,
+                driving_temp,
+                ..
+            } = diag
             {
-                return Err(ThermalSolverError::Configuration(format!(
-                    "zone {}: steady-state boundary diagnostics are configured but the \
-                     zone has no zone_output_indices entry; flux would be attributed \
-                     to the conditioned zone",
-                    zone_id.0
-                )));
+                if !wiring.zone_output_indices.contains_key(zone_id) {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "zone {}: steady-state boundary diagnostics are configured but the \
+                         zone has no zone_output_indices entry; flux would be attributed \
+                         to the conditioned zone",
+                        zone_id.0
+                    )));
+                }
+                if let config::DrivingTemp::Zone(driving_zone) = driving_temp
+                    && !wiring.zone_output_indices.contains_key(driving_zone)
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "zone {}: steady-state boundary diagnostic is driven by zone {}, \
+                         which has no zone_output_indices entry",
+                        zone_id.0, driving_zone.0
+                    )));
+                }
             }
         }
         for zone_cfg in &config.interior_lwr_zones {
@@ -2349,6 +2363,17 @@ impl ThermalSolver {
                      its temperature would be silently substituted",
                     zone_cfg.zone_id.0
                 )));
+            }
+            for surface in &zone_cfg.surfaces {
+                if let Some(config::DrivingTemp::Zone(driving_zone)) = surface.driving_temp
+                    && !env.zones.iter().any(|z| z.id == driving_zone)
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "interior LWR surface in zone {} is driven by zone {}, which is \
+                         not present in the environment",
+                        zone_cfg.zone_id.0, driving_zone.0
+                    )));
+                }
             }
         }
         for zone_cfg in &config.interior_lwr_zones {
@@ -2364,9 +2389,11 @@ impl ThermalSolver {
         // Precompute the outdoor-window surface-to-diagnostic association.
         // Live exterior-film conductance residuals are attributed by surface
         // identity, never by zone, so partially configured diagnostics cannot
-        // absorb a sibling window's residual. A diagnostic for a zone with
-        // live windows must name its owning surface; `None` remains valid for
-        // diagnostic-only configurations without a live exterior surface.
+        // absorb a sibling window's residual. An outdoor-window diagnostic
+        // for a zone with live windows must name its owning surface; `None`
+        // remains valid for diagnostic-only configurations without a live
+        // exterior surface. Inter-zone diagnostics use DrivingTemp::Zone and
+        // do not enter this outdoor-attribution check.
         for (diag_idx, diag) in config.boundary_diagnostics.iter().enumerate() {
             if let config::BoundaryDiagnosticInfo::SteadyState {
                 zone_id,
@@ -2377,10 +2404,30 @@ impl ThermalSolver {
             } = diag
             {
                 let zone_state = wiring.zone_state_indices.get(zone_id);
-                if config.exterior_surfaces.iter().any(|info| {
-                    info.boundary_category == Some(BoundaryCategory::Window)
-                        && zone_state == Some(&info.state_index)
-                }) {
+                let live_windows: Vec<_> = config
+                    .exterior_surfaces
+                    .iter()
+                    .filter(|info| {
+                        info.boundary_category == Some(BoundaryCategory::Window)
+                            && zone_state == Some(&info.state_index)
+                    })
+                    .collect();
+                if !live_windows.is_empty()
+                    && !live_windows.iter().all(|info| {
+                        config.boundary_diagnostics.iter().any(|other| {
+                            matches!(
+                                other,
+                                config::BoundaryDiagnosticInfo::SteadyState {
+                                    zone_id: named_zone,
+                                    driving_temp: config::DrivingTemp::Outdoor,
+                                    category: BoundaryCategory::Window,
+                                    surface_id: Some(surface_id),
+                                    ..
+                                } if named_zone == zone_id && *surface_id == info.surface_id
+                            )
+                        })
+                    })
+                {
                     return Err(ThermalSolverError::Configuration(format!(
                         "steady-state boundary diagnostic {diag_idx} for zone {} must name \
                          the outdoor window surface_id so its live residual can be attributed",
@@ -2562,6 +2609,15 @@ impl ThermalSolver {
                 let t_boundary = if let Some(dt) = s.driving_temp {
                     match dt {
                         DrivingTemp::Outdoor => env.weather.outdoor_temp_c,
+                        DrivingTemp::Zone(driving_zone) => env
+                            .zones
+                            .iter()
+                            .find(|zone| zone.id == driving_zone)
+                            .map(|zone| zone.temperature_c)
+                            .expect(
+                                "interior LWR driving zone must be present in env.zones; \
+                                 validated at ThermalSolver construction",
+                            ),
                         DrivingTemp::Ground(driver) => match driver {
                             crate::boundary_rc::GroundDriver::LegacyKusuda { .. } => {
                                 resolve_ground_driver_temperature(

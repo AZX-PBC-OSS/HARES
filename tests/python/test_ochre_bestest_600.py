@@ -4,9 +4,9 @@ Runs the completed OCHRE BESTEST runner and verifies that:
   1. The script produces a time-series CSV with the expected columns.
   2. Zone temperature stays within the thermostat setpoints (20-27 C).
   3. Annual heating and cooling loads are computed and comparable to
-     ASHRAE 140-2023 Annex B8 Tables B8-1 and B8-2 reference bands. The
-     runner's documented heating-band divergence is held as a strict
-     xfail; see docs/ochre-bestest-600-comparison-diagnosis.md.
+     ASHRAE 140-2023 Annex B8 Tables B8-1 and B8-2 reference bands. Both
+     loads sit inside their bands with the corrected timber floor; see
+     docs/ochre-bestest-600-comparison-diagnosis.md.
 
 Requires the OCHRE dependency group::
 
@@ -29,10 +29,11 @@ if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
 # The runner's measured annual heating load, recorded by
-# docs/ochre-bestest-600-comparison-diagnosis.md: 2.45% (110.42 kWh) above
-# the ASHRAE 140-2023 Annex B8 Case 600 band ceiling 4504 kWh. The strict
-# xfail below holds it so the reason cannot go stale.
-BESTEST_600_MEASURED_HEATING_KWH = 4614.424385201
+# docs/ochre-bestest-600-comparison-diagnosis.md: 102.0 kWh below the
+# ASHRAE 140-2023 Annex B8 Case 600 band ceiling 4504 kWh after the
+# corrected timber floor. The record check below keeps the measurement
+# from drifting silently.
+BESTEST_600_MEASURED_HEATING_KWH = 4402.009434401147
 
 
 @pytest.fixture(scope="module")
@@ -76,12 +77,11 @@ def test_ochre_bestest_600_produces_valid_results(
     assert mn >= 19.9, f"Zone temp dropped below heating setpoint: {mn}"
     assert peak <= 27.1, f"Zone temp exceeded cooling setpoint: {peak}"
 
-    # 4. Annual heating load: the runner's documented divergence from the
-    # ASHRAE 140 band is held by the strict xfail test below, which carries
-    # the band assertion so a future fix surfaces as an XPASS.
+    # 4. Annual heating load sits inside the band; the dedicated band test
+    # below pins the measured load and asserts the standard's band.
 
     # 5. Annual cooling load should be within a tight range of the band.
-    # Measured actual is 5746.6 kWh, 105.8% of the 5432 kWh band minimum
+    # Measured actual is 5476.0 kWh, 100.8% of the 5432 kWh band minimum
     # (inside the band). The +-15% allowance stays from the comparison's
     # original contract: it admits OCHRE's weather-alignment and film
     # semantics without licensing any band change. A ±15% band is tight
@@ -94,6 +94,10 @@ def test_ochre_bestest_600_produces_valid_results(
         f"Annual cooling load {cooling:.0f} kWh is {cooling_ratio:.1%} of "
         f"ASHRAE 140 band minimum {c_min} kWh -- expected 85-115% for "
         f"OCHRE's convection-only film model"
+    )
+    assert c_min <= cooling <= c_max, (
+        f"Annual cooling load {cooling:.0f} kWh outside ASHRAE 140 "
+        f"band [{c_min}, {c_max}] kWh"
     )
 
     # 6. The time-series CSV carries the expected columns and complete year.
@@ -116,43 +120,25 @@ def test_ochre_bestest_600_produces_valid_results(
 
 @pytest.mark.slow
 @pytest.mark.ochre
-@pytest.mark.xfail(
-    reason=(
-        "The OCHRE runner's annual heating load is 4614.4 kWh against the "
-        "ASHRAE 140-2023 Annex B8 Case 600 band [3993.0, 4504.0] kWh: 2.45% "
-        "above the ceiling. The excess is the comparator's own model "
-        "semantics (air-node-only internal gains with no radiant split, "
-        "convection-only films, its own damped ground series and weather "
-        "alignment); no admissible input correction closes it, so the runner "
-        "is a reference tool rather than an acceptance oracle. See "
-        "docs/ochre-bestest-600-comparison-diagnosis.md. Strict, so a fix "
-        "that brings the runner inside the band turns this into a visible "
-        "XPASS and the mark is removed."
-    ),
-    raises=AssertionError,
-    strict=True,
-)
-def test_ochre_bestest_600_heating_load_stays_outside_the_band(
+def test_ochre_bestest_600_heating_load_sits_inside_the_band(
     bestest_600_run: tuple[dict, Path],
 ) -> None:
-    """The runner's documented non-oracle heating divergence, held strict.
+    """The runner's annual heating load sits inside the Annex B8 band.
 
-    The band assertion lives here so the runner's annual heating load stays
-    pinned: a fix that closes the gap turns the strict xfail into an XPASS.
-    While the divergence remains, the measured value is recorded first, so
-    drift beyond its margin fails rather than passing as the expected failure.
+    The corrected timber floor closes the runner's heating excess. The
+    measured load is recorded first so drift beyond the record margin fails
+    loudly, then the standard's band is asserted directly.
     """
     from ochre_bestest_600 import ASHRAE_140_BANDS
 
     metrics, _ = bestest_600_run
     heating = metrics["annual_heating_load_kwh"]
     h_min, h_max = ASHRAE_140_BANDS["annual_heating_load_kwh"]
-    if not h_min <= heating <= h_max:
-        check_record(
-            "OCHRE BESTEST 600 annual heating load (kWh)",
-            heating,
-            BESTEST_600_MEASURED_HEATING_KWH,
-        )
+    check_record(
+        "OCHRE BESTEST 600 annual heating load (kWh)",
+        heating,
+        BESTEST_600_MEASURED_HEATING_KWH,
+    )
     assert h_min <= heating <= h_max, (
         f"Annual heating load {heating:.0f} kWh outside ASHRAE 140 "
         f"band [{h_min}, {h_max}] kWh"

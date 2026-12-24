@@ -2055,8 +2055,19 @@ pub(crate) fn build_default_solvers(
                     || is_unconditioned_ground
                 {
                     let driving_temp = match d.exterior_target {
+                        ExteriorTarget::Outdoor => DrivingTemp::Outdoor,
+                        ExteriorTarget::Zone(ext_idx) => {
+                            let driving_zone = env.zones.get(ext_idx).ok_or_else(|| {
+                                HaresError::Dwelling(format!(
+                                    "boundary '{}' exterior zone index {ext_idx} is outside \
+                                     the {}-zone environment",
+                                    building.boundaries[sb.surface_idx].id,
+                                    env.zones.len()
+                                ))
+                            })?;
+                            DrivingTemp::Zone(driving_zone.id)
+                        }
                         ExteriorTarget::Ground => DrivingTemp::Ground(d.ground_driver),
-                        _ => DrivingTemp::Outdoor,
                     };
                     thermal_cfg
                         .boundary_diagnostics
@@ -3624,6 +3635,132 @@ mod tests {
                 .iter()
                 .all(|w| !w.message.contains("harmonic")),
             "annual weather history must not emit the non-annual harmonic fallback warning"
+        );
+    }
+
+    /// A window between two zones reports conduction against the adjacent
+    /// zone's solved air temperature, not against outdoor weather.
+    #[test]
+    fn interzone_window_diagnostic_uses_adjacent_zone_temperature() {
+        use hares_envelope::thermal_solver::BoundaryDiagnosticInfo;
+
+        let window_id = "living-attic-window";
+        let mut building = building_with_zones(vec![
+            zone_of_type(ZoneType::Conditioned),
+            zone_of_type(ZoneType::Attic),
+        ]);
+        building.boundaries = vec![Boundary {
+            id: window_id.to_string(),
+            boundary_type: BoundaryType::Window,
+            area_m2: 4.0,
+            azimuth_deg: Some(180.0),
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior_zone: Some(ZoneType::Conditioned),
+            exterior_zone: Some(ZoneType::Attic),
+            material_layers: Vec::new(),
+            framing_factor: None,
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            tilt_deg: Some(90.0),
+            lut_boundary_name: None,
+            partition_finish: None,
+            floor_or_ceiling: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        }];
+        building.windows = vec![Window {
+            id: window_id.to_string(),
+            area_m2: 4.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(3.0),
+            shgc: Some(0.6),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.0,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: None,
+            height: None,
+            overhang: None,
+        }];
+        let env = env_with_zone_temps(&[21.0, 5.0]);
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 10.0,
+            wsf: None,
+        };
+        let mut warnings = crate::dwelling::WarningLog::new();
+        let bundle = super::build_default_solvers(
+            &env,
+            &hourly_sim_config(),
+            super::SolverInputs {
+                building: &building,
+                defaults: &hares_input::DefaultsStore::empty(),
+                weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
+                equipment_specs: &[],
+                overrides: None,
+                natural_ventilation: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut warnings,
+        )
+        .expect("the inter-zone window assembles");
+        let ua_w_k = bundle
+            .thermal
+            .config()
+            .boundary_diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                BoundaryDiagnosticInfo::SteadyState { ua_w_k, .. } => Some(*ua_w_k),
+                _ => None,
+            })
+            .expect("the inter-zone window has a steady-state diagnostic");
+
+        use hares_types::{DomainSolver, DomainUpdate, PortSlots, ThermalAccumulator};
+        let mut thermal = bundle.thermal;
+        let ports = PortSlots {
+            thermal: env
+                .zones
+                .iter()
+                .map(|zone| ThermalAccumulator::new(zone.id))
+                .collect(),
+            ..Default::default()
+        };
+        let mut update = DomainUpdate::empty(hares_types::THERMAL);
+        thermal
+            .resolve(
+                &ports,
+                &env,
+                std::time::Duration::from_secs(60),
+                &mut update,
+            )
+            .expect("the inter-zone window steps");
+        let zone_temp = |zone_id| {
+            update
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, temp)| *temp)
+                .expect("the zone has a solved temperature")
+        };
+        let expected_w = ua_w_k * (zone_temp(ZoneId(2)) - zone_temp(ZoneId(1)));
+        assert!(
+            (thermal.component_gains().window_heat_gain_w - expected_w).abs() < 1e-9,
+            "window flux must use attic minus conditioned air: got {} W, expected {expected_w} W",
+            thermal.component_gains().window_heat_gain_w
         );
     }
 

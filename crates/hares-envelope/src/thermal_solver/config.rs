@@ -55,7 +55,8 @@ pub enum BoundaryDiagnosticInfo {
     },
     /// Boundary without RC node (window, fallback-R, or massless ground
     /// surface) -- uses steady-state UA against its own zone's air.
-    /// `Q = UA × (T_driving - T_zone)` where T_driving is outdoor or ground.
+    /// `Q = UA × (T_driving - T_zone)` where T_driving is outdoor, ground,
+    /// or the adjacent zone's air.
     /// Outdoor windows also add their per-step live exterior-film conductance
     /// residual, so their reported flux follows the solved live U-factor.
     SteadyState {
@@ -64,10 +65,11 @@ pub enum BoundaryDiagnosticInfo {
         ua_w_k: f64,
         driving_temp: DrivingTemp,
         category: BoundaryCategory,
-        /// Exterior surface identity for live-residual attribution. Required
-        /// on an outdoor-window diagnostic when its zone has live exterior
-        /// windows, so the residual lands only on the boundary that owns it;
-        /// `None` elsewhere, including diagnostic-only window configurations.
+        /// Exterior surface identity for live-residual attribution, so the
+        /// residual lands only on the boundary that owns it. Inter-zone
+        /// diagnostics use `None`; `None` also remains valid for
+        /// diagnostic-only window configurations without a live exterior
+        /// surface.
         surface_id: Option<u32>,
     },
 }
@@ -76,6 +78,8 @@ pub enum BoundaryDiagnosticInfo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DrivingTemp {
     Outdoor,
+    /// Air temperature of the zone on the boundary's exterior side.
+    Zone(ZoneId),
     /// Ground driving temperature supplied by a [`GroundDriver`]: either the
     /// legacy Kusuda-Achenbach depth temperature or a 2D Kiva domain face
     /// interface temperature.
@@ -780,7 +784,7 @@ pub struct InteriorSurfaceInfo {
     /// driven by outdoor conduction through the glass:
     ///   `T_surf = radiation_frac × T_driving + (1 - radiation_frac) × T_zone`
     /// where `radiation_frac = R_film_int / R_total` and `T_driving` comes from
-    /// the environment (outdoor or ground temp).
+    /// outdoor air, ground, or an adjacent zone's air.
     ///
     /// When `None`, `state_index` is used to read T_node from the state vector
     /// (standard RC-node behavior).

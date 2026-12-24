@@ -66,18 +66,19 @@ const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-10;
 const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
-/// min C)`, printed at round-trip precision. Net opaque material-layer areas
-/// and the live outdoor fenestration balance re-based the four windowed
-/// controls; Cases 195 and 395 remain bitwise unchanged. The pins are the
-/// current production runs' bitwise output; a future physics change re-bases
-/// them with its own measured movement rather than editing an arm's delta.
+/// min C)`, printed at round-trip precision. The corrected lightweight timber
+/// floor (650 kg/m3, 1200 J/(kg K)) re-based the four lightweight controls
+/// (600, 600FF, 195, 395); the heavyweight controls (900, 900FF) remain
+/// bitwise unchanged. The pins are the current production runs' bitwise
+/// output; a future physics change re-bases them with its own measured
+/// movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4809.959855499041,
-            6251.3504307218345,
+            4532.727642620939,
+            5882.847006453437,
             27.00000000000002,
-            19.999999999999986,
+            19.99999999999999,
         ),
         "900" => (
             1862.9757263813262,
@@ -85,18 +86,18 @@ fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
             27.000000000000014,
             19.99999999999999,
         ),
-        "600FF" => (0.0, 0.0, 70.72831004381553, -13.627818533815743),
+        "600FF" => (0.0, 0.0, 66.01285457268399, -12.825459174151641),
         "900FF" => (0.0, 0.0, 44.72847225412827, 0.7322778178862337),
         "195" => (
-            4359.9412605632415,
-            706.5940166705859,
+            4353.105031960523,
+            699.7728543621507,
             20.00000000000001,
             19.99999999999999,
         ),
         "395" => (
-            4935.9393531709,
-            15.758079883738505,
-            27.000000000000007,
+            4918.626317950703,
+            10.443694518034269,
+            27.00000000000001,
             19.99999999999999,
         ),
         _ => panic!("no control pin for case {case_id}"),

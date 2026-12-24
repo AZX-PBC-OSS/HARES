@@ -413,7 +413,9 @@ site-average baseline, the sky correction scales by `U_live / h_out_live`, and
 window exterior conduction diagnostics carry the owning window's
 `surface_id` and add only that surface's residual, so `window_heat_gain_w`
 reports `U_live * A * (T_out - T_zone)` without folding a sibling window's
-residual into a partial diagnostic. Design-day sizing
+residual into a partial diagnostic. An inter-zone window's steady-state
+diagnostic instead uses the adjacent zone's solved air temperature, not
+outdoor weather. Design-day sizing
 uses the site-average baseline `u_base` because the sizing API takes no
 design-day wind speed; DC-gain autosizing still skips windows. See
 `docs/physics/exterior-surface-balance.md` and `DIVERGENCES.md` D-023/D-026.

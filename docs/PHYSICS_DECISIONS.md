@@ -6791,3 +6791,37 @@ fail-closed validation), `tests/python/test_kiva_soil_override.py` (Python
 override parity and rejection across both entry points), and
 `frame_golden compare-all` in the default and `-F dst` lanes. See
 `docs/alignment/DIVERGENCES.md` D-069, D-018, D-043, and D-048.
+
+## The BESTEST lightweight timber floor uses the standard material properties
+
+ASHRAE 140 Table 5-2 / 7-1 and NREL's BESTEST-GSR reference implementation
+give the lightweight cases' 25 mm timber floor layer a density of
+650 kg/m3 and a specific heat of 1200 J/(kg K). The six lightweight
+fixtures (195, 395, 600, 600ff, 640, and 650) previously carried the wall
+siding values 530 kg/m3 and 900 J/(kg K); the corrected layer raises its
+areal capacitance from 11,925 to 19,500 J/(m2 K), leaves its material
+resistance unchanged at 0.178571 m2 K/W, and crosses the diurnal RC split
+threshold from one sub-layer to two. The assembled timber layer carries
+936,000 J/K at the 48 m2 floor area, and the floor's capacitance-bearing
+RC node count rises from six to seven (the insulation layer's ten resolved
+sub-layers condense to the five-node band-limited ladder). The four
+heavyweight fixtures (900, 900ff, 920, and 950) are bitwise unchanged.
+
+Measured on the combined tree, Case 600 heating moves 4809.96 to 4532.73
+kWh and cooling 6251.35 to 5882.85 kWh, Case 640 heating energy 3035.53 to
+2790.49 kWh and cooling 6048.46 to 5627.47 kWh, Case 650 cooling 5309.00
+to 4732.57 kWh, Case 195 heating 4359.94 to 4353.11 kWh and cooling 706.59
+to 699.77 kWh, Case 395 heating 4935.94 to 4918.63 kWh and cooling 15.76
+to 10.44 kWh, and Case 600FF peak 70.73 to 66.01 C and minimum -13.63 to
+-12.83 C. Cases 600 and 650 cooling and the Case 600FF peak enter their
+Annex B8 bands without any band change, the Case 600FF minimum moves
+further inside its band, and Case 900FF keeps its 44.7285 C peak and
++0.7323 C minimum. Annex A3 Case 650 minus Case 600
+cooling moves to -1150.282 kWh inside [-1540, -950], Case 600 July 14 RMSE
+moves to 0.1540 kWh below 0.1921, and Case 600 February 1 RMSE moves to
+0.2425 kWh below 0.4194. The remaining out-of-band rows (600 heating, 640
+heating energy, 900 heating, 920 heating, 195 heating, 950 cooling, and
+Case 900 July 14 RMSE) stay on their measured drift baselines or records
+with no band widened. The OCHRE reference runner, synced to the same floor
+row, moves to 4402.01 kWh heating inside [3993, 4504] and 5475.98 kWh
+cooling inside [5432, 6162].

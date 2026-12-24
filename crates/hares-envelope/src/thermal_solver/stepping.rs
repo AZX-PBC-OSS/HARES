@@ -3388,6 +3388,18 @@ impl ThermalSolver {
                     let t_zone = self.y_buf[zone_output_idx];
                     let t_driving = match driving_temp {
                         DrivingTemp::Outdoor => self.cached_outdoor_temp_c,
+                        DrivingTemp::Zone(driving_zone) => {
+                            let driving_output_idx = self
+                                .wiring
+                                .zone_output_indices
+                                .get(driving_zone)
+                                .copied()
+                                .expect(
+                                    "steady-state diagnostic driving-zone output index must exist; \
+                                     validated at ThermalSolver construction",
+                                );
+                            self.y_buf[driving_output_idx]
+                        }
                         DrivingTemp::Ground(driver) => {
                             // Look up the cached start-of-step driving
                             // temperature by canonical driver key.

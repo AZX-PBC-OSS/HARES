@@ -571,7 +571,7 @@ the references' differing scopes.
   10.551 kW, the HPXML's 36000 W; OCHRE 10.944 kW, the element plus its
   0.39 kW blower), and the ducted ElectricResistance resolves through the
   Electric Furnace path with its supply fan and duct distribution. The
-  delivered energy difference is 6.16 % of HVAC energy and 5.83 % of total
+  delivered energy difference is 4.47 % of HVAC energy and 4.26 % of total
   site over the window, inside the established bounds, and the indoor
   temperatures agree within the corpus's 0.6 °C band.
   The corpus's other heated fixture, `cz2a_gas_furnace_ac_res_wh`, sits

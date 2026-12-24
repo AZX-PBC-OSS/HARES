@@ -925,7 +925,7 @@ fn warn_window_h_out_fallback(surface_id: u32, h_out_w_m2_k: f64) {
     );
 }
 
-/// Cold error for a non-finite live window exterior-skin solve.
+/// Cold error for a failed live window exterior-skin solve.
 #[cold]
 #[inline(never)]
 fn window_skin_solve_error(
@@ -938,8 +938,9 @@ fn window_skin_solve_error(
     h_out_live_w_m2_k: f64,
 ) -> HaresError {
     HaresError::Envelope(format!(
-        "window surface {surface_id} live exterior-skin solve produced non-finite values \
-         (t_air={t_ext} C, t_zone={t_zone_c} C, wind_speed={wind_speed_m_s} m/s, \
+        "window surface {surface_id} live exterior-skin solve failed to converge or \
+         produced non-finite values (t_air={t_ext} C, t_zone={t_zone_c} C, \
+         wind_speed={wind_speed_m_s} m/s, \
          wind_dir={wind_dir_deg} deg, t_surface={t_surface_c} C, \
          h_out={h_out_live_w_m2_k} W/(m2 K))"
     ))
@@ -2053,6 +2054,15 @@ impl ThermalSolver {
                     // instead of state vector node.
                     match dt {
                         super::config::DrivingTemp::Outdoor => env.weather.outdoor_temp_c,
+                        super::config::DrivingTemp::Zone(driving_zone) => env
+                            .zones
+                            .iter()
+                            .find(|zone| zone.id == driving_zone)
+                            .map(|zone| zone.temperature_c)
+                            .expect(
+                                "interior LWR driving zone must be present in env.zones; \
+                                 validated at ThermalSolver construction",
+                            ),
                         super::config::DrivingTemp::Ground(driver) => match driver {
                             crate::boundary_rc::GroundDriver::LegacyKusuda { depth_m } => {
                                 ground_cache.temp_at(depth_m)
@@ -3555,11 +3565,11 @@ mod tests {
         );
     }
 
-    /// A surface-owned diagnostic must also belong to that surface's zone.
-    /// Otherwise the live residual for one window is evaluated against a
-    /// different zone's air temperature and silently corrupts both reports.
-    #[test]
-    fn window_diagnostic_rejects_surface_zone_mismatch() {
+    /// Build two independently solved zones, each with one live outdoor
+    /// window and its surface-owned conduction diagnostic.
+    fn two_zone_windows_lwr_solver(
+        mut env: EnvironmentState,
+    ) -> (EnvironmentState, crate::thermal_solver::ThermalSolver) {
         use std::collections::HashMap;
 
         use crate::state_space::{OutputMapping, StateSpaceModel};
@@ -3570,7 +3580,6 @@ mod tests {
         use hares_types::ZoneId;
         use nalgebra::DMatrix;
 
-        let mut env = window_lwr_env();
         env.zones.push(hares_types::ZoneState {
             id: ZoneId(2),
             temperature_c: 8.0,
@@ -3644,22 +3653,128 @@ mod tests {
                 sky_dome_factor: 1.0,
             })
             .collect::<Vec<_>>();
+        let boundary_diagnostics = exterior_surfaces
+            .iter()
+            .map(|info| BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId((info.state_index + 1) as u16),
+                ua_w_k: u_base(info.h_out_w_m2_k) * info.area_m2,
+                driving_temp: DrivingTemp::Outdoor,
+                category: BoundaryCategory::Window,
+                surface_id: Some(info.surface_id),
+            })
+            .collect();
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             window_zone_ids: HashMap::from([(100, ZoneId(1)), (101, ZoneId(2))]),
             exterior_surfaces,
-            boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
-                zone_id: ZoneId(2),
-                ua_w_k: u_base(h_outs[0]) * areas[0],
-                driving_temp: DrivingTemp::Outdoor,
-                category: BoundaryCategory::Window,
-                surface_id: Some(100),
-            }],
+            boundary_diagnostics,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
+        let solver =
+            crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, &env, 22.0)
+                .unwrap();
+        (env, solver)
+    }
 
-        let result =
-            crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, &env, 22.0);
+    /// The builder represents a non-exterior inter-zone window by a
+    /// steady-state diagnostic without a live exterior surface. Once every
+    /// outdoor window owns its diagnostic, that extra static diagnostic must
+    /// neither block construction nor absorb either window's live residual.
+    #[test]
+    fn interzone_window_diagnostic_preserves_owned_live_window_deltas() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        env.weather.wind_dir_deg = 210.0;
+        let (env, template) = two_zone_windows_lwr_solver(env);
+        let mut config = template.config.clone();
+        let mut interzone = config.boundary_diagnostics[0].clone();
+        let crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState {
+            ua_w_k,
+            driving_temp,
+            surface_id,
+            ..
+        } = &mut interzone
+        else {
+            unreachable!("the fixture creates steady-state diagnostics")
+        };
+        let interzone_ua_w_k = 3.0;
+        *ua_w_k = interzone_ua_w_k;
+        *driving_temp = crate::thermal_solver::DrivingTemp::Zone(hares_types::ZoneId(2));
+        *surface_id = None;
+        config.boundary_diagnostics.push(interzone);
+
+        let mut solver = crate::thermal_solver::ThermalSolver::new(
+            template.model.clone(),
+            template.wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        )
+        .expect("an unowned inter-zone diagnostic coexists with owned outdoor diagnostics");
+        let update = solver
+            .resolve_new(
+                &hares_types::PortSlots::default(),
+                &env,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let zone_temp = |zone_id| {
+            update
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, temp)| *temp)
+                .expect("the zone has a solved temperature")
+        };
+        let t_zone_1 = zone_temp(hares_types::ZoneId(1));
+        let t_zone_2 = zone_temp(hares_types::ZoneId(2));
+        let t_out = env.weather.outdoor_temp_c;
+        let mut expected_w = interzone_ua_w_k * (t_zone_2 - t_zone_1);
+        let surface_diagnostics = &solver.component_gains().ext_surface_diag;
+        assert_eq!(surface_diagnostics.len(), 2);
+        for info in &solver.config.exterior_surfaces {
+            let h_out_live = surface_diagnostics
+                .iter()
+                .find(|diagnostic| diagnostic.surface_id == info.surface_id)
+                .expect("each outdoor window reports its live exterior film")
+                .h_out_effective_w_m2_k;
+            let r_in_plus_glass =
+                1.0 / info.u_factor_w_m2_k - window_exterior_film_r_nfrc(info.u_factor_w_m2_k);
+            let u_live = 1.0 / (r_in_plus_glass + 1.0 / h_out_live);
+            let t_zone = zone_temp(hares_types::ZoneId((info.state_index + 1) as u16));
+            expected_w += u_live * info.area_m2 * (t_out - t_zone);
+        }
+        assert!(
+            (solver.component_gains().window_heat_gain_w - expected_w).abs() < 1e-6,
+            "owned live windows plus the static inter-zone diagnostic should report \
+             {expected_w:.6} W, got {:.6} W",
+            solver.component_gains().window_heat_gain_w
+        );
+    }
+
+    /// A surface-owned diagnostic must also belong to that surface's zone.
+    /// Otherwise the live residual for one window is evaluated against a
+    /// different zone's air temperature and silently corrupts both reports.
+    #[test]
+    fn window_diagnostic_rejects_surface_zone_mismatch() {
+        let (env, template) = two_zone_windows_lwr_solver(window_lwr_env());
+        let mut config = template.config.clone();
+        let crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState { zone_id, .. } =
+            &mut config.boundary_diagnostics[0]
+        else {
+            unreachable!("the fixture creates steady-state diagnostics")
+        };
+        *zone_id = hares_types::ZoneId(2);
+
+        let result = crate::thermal_solver::ThermalSolver::new(
+            template.model.clone(),
+            template.wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        );
         let Err(err) = result else {
             panic!("a diagnostic for window 100 must not use zone 2's temperature");
         };

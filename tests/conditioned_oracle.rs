@@ -1138,8 +1138,12 @@ mod tests {
             }
         }
 
-        // HVAC load comparison to OCHRE: ballpark sanity check using absolute
-        // tolerance only. Percentage comparison on small baselines (OCHRE
+        // HVAC load comparison to OCHRE: gross-regression ballpark sanity check
+        // using absolute tolerance only; it is not a physics oracle. ASHRAE
+        // BESTEST and EnergyPlus calibration are authoritative. OCHRE is
+        // simplified/older here (frozen NFRC exterior film), whereas HARES uses
+        // the documented live DOE-2/site-average exterior window film
+        // (D-023/D-026/D-064). Percentage comparison on small baselines (OCHRE
         // cooling = 150 W) is fragile — proven model differences alone exceed
         // 500 W (compact 2D Kiva floor coupling D-069: HARES floor heat gain
         // -235.3 W vs OCHRE -724.8 W, Delta~489 W, which puts the winter-48 h

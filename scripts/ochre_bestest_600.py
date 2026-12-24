@@ -23,11 +23,12 @@ with every metrics dict: OCHRE cannot represent the case's 60/40
 radiant/convective internal-gain split (the gains enter at the zone air
 node only), its weather alignment is OCHRE's own one-hour lag, its ground
 series is the DOE-2 GTEMP correlation, and its annual weather index cannot
-represent the fixture's leap-year start. The measured consequences and the
-verdict are recorded in
-``docs/ochre-bestest-600-comparison-diagnosis.md``: the runner is not an
-acceptance oracle for the Annex B8 bands, and the bands are not adjusted
-for it.
+represent the fixture's leap-year start. With the corrected lightweight
+timber floor both annual loads sit inside their Annex B8 bands; the
+measured consequences and the verdict are recorded in
+``docs/ochre-bestest-600-comparison-diagnosis.md``: the runner remains a
+reference tool rather than an acceptance oracle, and the bands are not
+adjusted for it.
 
 Outputs:
   - Time-series CSV (``ochre_bestest_600_results.csv``): zone air
@@ -118,18 +119,18 @@ FLOOR_TILT_DEG = 180.0  # inverted horizontal (interior above, ground below)
 TIMESTEP_S = 3600
 # The warmup: the script's fixed 24 h stand-in for the fixture's "default
 # converging warm-up (the EnergyPlus criteria)". The diagnosis's one-factor
-# arms measure the stand-in: extending the warmup from 24 h to 168 h or 336
-# h moves the annual load by -0.02 kWh, so the state initialization is
-# converged; the consumed-from-the-year window is the treatment's real
-# consequence (see the warmup_treatment limitation below).
+# arms measure the stand-in: extending the warmup from 24 h to 168 h and
+# 336 h moves the annual load by -0.22 and -0.62 kWh, so the state
+# initialization is nearly converged; the consumed-from-the-year window is the
+# treatment's real consequence (see the warmup_treatment limitation below).
 WARMUP_HOURS = 24
 # The schedule's year label. The fixture's [simulation] table starts in leap
 # 2024; OCHRE's annual weather index cannot represent a leap year
 # (``set_annual_index`` raises "Cannot parse data for a leap year"), so the
 # script pins a non-leap label. The label only shifts the solar-position
 # season phase on the same 8760 TMY3 rows: one-factor arms at 2022 and 2021
-# move the annual heating load by +0.34 and +0.77 kWh against the 110 kWh
-# excess (docs/ochre-bestest-600-comparison-diagnosis.md).
+# move the annual heating load by +0.40 and +0.89 kWh
+# (docs/ochre-bestest-600-comparison-diagnosis.md).
 SIM_YEAR = 2023  # non-leap year for 365 days = 8760 hours
 
 # HVAC setpoints (matching 600.toml)
@@ -186,11 +187,10 @@ ASHRAE_140_BANDS = {
 # What this comparison is, stated on the record. The runner is an
 # OCHRE-side reference construction, not an acceptance oracle for the
 # Annex B8 bands: the limitations below are OCHRE's own model and weather
-# semantics, and none of them is a licensed tolerance -- the cooling band
-# assertion stays strict, the heating band assertion is held as a strict
-# xfail in tests/python/test_ochre_bestest_600.py, and the diagnosis report
-# holds the measured attribution. Each entry states the mismatch and its
-# measured annual leverage (the one-factor arms in
+# semantics, and none of them is a licensed tolerance -- both band
+# assertions are direct in tests/python/test_ochre_bestest_600.py, and the
+# diagnosis report holds the measured attribution. Each entry states the
+# mismatch and its measured annual leverage (the one-factor arms in
 # docs/ochre-bestest-600-comparison-diagnosis.md).
 COMPARISON_LIMITATIONS = {
     "internal_gains_radiant_fraction": (
@@ -208,25 +208,24 @@ COMPARISON_LIMITATIONS = {
         "at steps 0 and 1, the final row dropped): set_annual_index stamps "
         "the hour-ending rows at :30 and resample_and_reindex bins them to "
         "the next hour. The engine and the EPW convention read row n at "
-        "step n. One-factor arm (hour-beginning alignment): -0.43 kWh "
-        "heating, -19.15 kWh cooling."
+        "step n. One-factor arm (hour-beginning alignment): -4.13 kWh "
+        "heating, -23.57 kWh cooling."
     ),
     "calendar_year_label": (
         "SIM_YEAR 2023 while the fixture starts in leap 2024: OCHRE's "
         "annual weather index cannot represent a leap year (set_annual_index "
         "raises), and the label only shifts the solar-position season phase "
-        "on the same TMY3 rows. One-factor arms (2022, 2021): +0.34 and "
-        "+0.77 kWh heating."
+        "on the same TMY3 rows. One-factor arms (2022, 2021): +0.40 and "
+        "+0.89 kWh heating."
     ),
     "warmup_treatment": (
         "A fixed 24 h warmup consumed from the year's head: the reported "
         "window is 8736 h (Jan 2 through Dec 31), not the weather year's "
         "8760 h. The fixture names the default converging warm-up. "
         "One-factor arms (the warmup prepended, the full year reported): "
-        "+36.88 kWh heating; extending the prepended warmup from 24 h to "
-        "168 h and 336 h moves the annual load by -0.02 kWh, so the 24 h "
-        "state initialization is converged and the window is the whole "
-        "effect."
+        "+35.70 kWh heating; extending the prepended warmup from 24 h to "
+        "168 h and 336 h moves the annual load by -0.22 and -0.62 kWh, so "
+        "the window is the dominant effect."
     ),
     "ground_series": (
         "The floor's Ground zone follows OCHRE's DOE-2 GTEMP correlation "
@@ -234,18 +233,17 @@ COMPARISON_LIMITATIONS = {
         "monthly half-range and phase-lagged: measured mean 10.82 C, "
         "4.62 to 17.10 C). The engine derives mean 10.875 C, amplitude "
         "11.576 C, phase day 35. One-factor arm (the engine's series): "
-        "+15.71 kWh heating, +9.62 kWh cooling."
+        "+16.14 kWh heating, +10.25 kWh cooling."
     ),
     "verdict": (
-        "No admissible input correction closes the 110 kWh heating excess "
-        "against the 4504 kWh band ceiling: the identified corrections "
-        "net +34.6 kWh (they worsen it). The residual is the comparator's "
-        "own model semantics -- the unrepresentable radiant split first of "
-        "all -- so this runner is not an acceptance oracle for the bands; "
-        "it is retained as a reference tool only, the bands are not "
-        "adjusted, and the heating band assertion is held as a strict "
-        "xfail citing the measured excess (the cooling band assertion "
-        "stays strict). See "
+        "With the corrected 25 mm timber floor (650 kg/m3, 1200 J/(kg K)) "
+        "both annual loads sit inside their Annex B8 bands: heating "
+        "4402.01 kWh inside [3993, 4504] and cooling 5475.98 kWh inside "
+        "[5432, 6162]. The runner remains OCHRE's own model construction "
+        "-- the unrepresentable radiant split first of all -- so it is not "
+        "an acceptance oracle for the bands; it is retained as a reference "
+        "tool only and the bands are not adjusted. Both band assertions "
+        "are direct in tests/python/test_ochre_bestest_600.py. See "
         "docs/ochre-bestest-600-comparison-diagnosis.md."
     ),
 }
@@ -286,7 +284,7 @@ _BOUNDARY_TYPES_CSV = (
 #         + 111.8mm insulation (k=0.040, rho=12, cp=840)
 #         + 10mm board (k=0.160, rho=950, cp=840)
 #   Floor: 1003mm insulation (k=0.040, rho=12, cp=840)
-#          + 25mm wood (k=0.140, rho=530, cp=900)
+#          + 25mm timber (k=0.140, rho=650, cp=1200)
 # Resistance = thickness / conductivity (m2-K/W)
 # Capacitance = thickness * density * specific_heat / 1000 (kJ/m2-K)
 _MATERIALS_CSV = (
@@ -308,8 +306,8 @@ _MATERIALS_CSV = (
     "BESTEST,840\n"
     "Floor,BESTEST600,,,,BESTEST Floor Insulation,1.003,0.040,12.0,0.840,25.075000,"
     "10.110,BESTEST,840\n"
-    "Floor,BESTEST600,,,,BESTEST Floor Wood,0.025,0.140,530.0,0.900,0.178571,11.925,"
-    "BESTEST,900\n"
+    "Floor,BESTEST600,,,,BESTEST Floor Wood,0.025,0.140,650.0,1.200,0.178571,19.500,"
+    "BESTEST,1200\n"
 )
 
 
@@ -746,8 +744,8 @@ def run_bestest_600(output_dir: str | Path | None = None) -> dict:
         # reported window is 8736 h: Jan 2 00:00 through Dec 31 23:00.  The
         # diagnosis's one-factor arms measure the treatment
         # (docs/ochre-bestest-600-comparison-diagnosis.md): the state is
-        # converged by 24 h and the full-year window would add 36.9 kWh to
-        # the reported heating load.
+        # nearly converged by 24 h and the full-year window would add 35.70 kWh
+        # to the reported heating load.
         schedule, loc_for_envelope, sim_start, duration, time_res = (
             _build_schedule_for_year()
         )
