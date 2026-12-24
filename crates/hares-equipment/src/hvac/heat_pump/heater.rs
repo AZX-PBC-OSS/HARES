@@ -14532,7 +14532,7 @@ mod tests {
     fn cap_ratio_raw_captures_negative_pre_clamp_value_in_cold_climate() {
         let mut cfg = heater_config_with(|_| {});
         // MSHP variable-speed heating capacity curve coefficients from OCHRE
-        // `MSHP Heater.csv` column `Variable_1`, rows a_cap_t–f_cap_t and a_eir_t–f_eir_t.
+        // `MSHP Heater.csv` column `Variable_1`, rows a_cap_t to f_cap_t and a_eir_t to f_eir_t.
         // Capacity curve: 1.002928121 − 0.010386676·T_indoor + 0.025961538·T_outdoor.
         cfg.test_extras_mut().insert(
             "biquadratic_coeffs".to_string(),
