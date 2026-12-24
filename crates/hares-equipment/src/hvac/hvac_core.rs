@@ -656,6 +656,12 @@ pub struct HvacEquipment {
     /// (Room AC, mini-splits, and non-duct-distribution HVAC classes) reject
     /// them fail-closed.
     pub(crate) duct_sealing_supported: bool,
+    /// The init-time duct snapshot. A checkpoint that omits the duct section
+    /// restores this baseline instead of persisting duplicate config.
+    pub(crate) duct_initial: super::duct_distribution::DuctDistributionSnapshot,
+    /// Whether a live duct-sealing update changed the duct state since init.
+    /// Only a modified duct state is persisted in the equipment checkpoint.
+    pub(crate) duct_modified: bool,
     /// One-shot diagnostic latch for the unknown-direction static fallback.
     pub(crate) dynamic_duct_direction_warned: OneShotFlag,
 }
@@ -950,6 +956,8 @@ impl HvacEquipment {
             duct_config: super::core_config::DuctConfig::default(),
             duct_inputs: None,
             duct_sealing_supported: false,
+            duct_initial: super::duct_distribution::DuctDistributionSnapshot::default(),
+            duct_modified: false,
             dynamic_duct_direction_warned: OneShotFlag::new(),
         }
     }

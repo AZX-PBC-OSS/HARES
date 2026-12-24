@@ -419,7 +419,7 @@ struct HeaterState {
     // --- Thermostat short-cycle protection (survives warmup restart) ---
     min_on_time_s: f64,
     min_off_time_s: f64,
-    duct: DuctDistributionSnapshot,
+    duct: Option<DuctDistributionSnapshot>,
 }
 
 // Version 2: dropped the redundant `operating_mode_code` field (telemetry mode
@@ -5169,7 +5169,7 @@ impl HeatPumpHeaterCore {
                 time_at_current_speed_s: self.hvac.runtime.time_at_current_speed_s,
                 min_on_time_s: self.hvac.thermostat_fsm.min_on_time_s,
                 min_off_time_s: self.hvac.thermostat_fsm.min_off_time_s,
-                duct: self.hvac.duct_snapshot(),
+                duct: self.hvac.duct_checkpoint_snapshot(),
             },
             HEATER_CHECKPOINT_VERSION,
             "Heater",
@@ -5183,7 +5183,10 @@ impl HeatPumpHeaterCore {
             "Heater",
             self.descriptor.id,
         )?;
-        let duct = self.hvac.validate_duct_snapshot(decoded.duct)?;
+        let (duct, duct_modified) = match decoded.duct {
+            Some(snapshot) => (self.hvac.validate_duct_snapshot(snapshot)?, true),
+            None => (self.hvac.validate_initial_duct_snapshot()?, false),
+        };
         if !decoded.plf_state.is_finite() || decoded.plf_state <= 0.0 {
             return Err(HaresError::Equipment(format!(
                 "Heater {:?} checkpoint has invalid plf_state {}; expected finite value > 0",
@@ -5228,7 +5231,11 @@ impl HeatPumpHeaterCore {
         self.crankcase_heater_w = 0.0;
         self.companion_compressor_rtf = 0.0;
         let _ = self.hvac.take_control_error();
-        self.hvac.commit_duct_snapshot(duct);
+        if duct_modified {
+            self.hvac.commit_duct_snapshot(duct);
+        } else {
+            self.hvac.commit_initial_duct_snapshot(duct);
+        }
         let needs_humidity = self.hvac.dynamic_ducts_active();
         self.hvac
             .rebuild_thermal_ports(&mut self.ports, needs_humidity);

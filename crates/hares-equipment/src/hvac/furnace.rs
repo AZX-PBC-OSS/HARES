@@ -167,7 +167,7 @@ struct FurnaceState {
     mode_override: Option<OperatingMode>,
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
-    duct: DuctDistributionSnapshot,
+    duct: Option<DuctDistributionSnapshot>,
 }
 
 /// Slot caches for the furnace hot-loop telemetry writes and the shared HVAC
@@ -1006,7 +1006,7 @@ impl Equipment for ElectricFurnace {
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
                 dr_duration_remaining_s: self.dr_duration_remaining_s,
-                duct: self.hvac.duct_snapshot(),
+                duct: self.hvac.duct_checkpoint_snapshot(),
             },
             Self::checkpoint_version(),
             "ElectricFurnace",
@@ -1046,7 +1046,10 @@ impl Equipment for ElectricFurnace {
             "ElectricFurnace",
             self.descriptor().id,
         )?;
-        let duct = self.hvac.validate_duct_snapshot(decoded.duct)?;
+        let (duct, duct_modified) = match decoded.duct {
+            Some(snapshot) => (self.hvac.validate_duct_snapshot(snapshot)?, true),
+            None => (self.hvac.validate_initial_duct_snapshot()?, false),
+        };
         let supports_remote_dr = self
             .descriptor
             .control_capabilities
@@ -1090,7 +1093,11 @@ impl Equipment for ElectricFurnace {
         let _ = self.hvac.take_control_error();
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
-        self.hvac.commit_duct_snapshot(duct);
+        if duct_modified {
+            self.hvac.commit_duct_snapshot(duct);
+        } else {
+            self.hvac.commit_initial_duct_snapshot(duct);
+        }
         let needs_humidity = self.hvac.dynamic_ducts_active();
         self.hvac
             .rebuild_thermal_ports(&mut self.ports, needs_humidity);
@@ -2061,7 +2068,7 @@ impl Equipment for GasFurnace {
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
                 dr_duration_remaining_s: self.dr_duration_remaining_s,
-                duct: self.hvac.duct_snapshot(),
+                duct: self.hvac.duct_checkpoint_snapshot(),
             },
             Self::checkpoint_version(),
             "GasFurnace",
@@ -2095,7 +2102,10 @@ impl Equipment for GasFurnace {
             "GasFurnace",
             self.descriptor().id,
         )?;
-        let duct = self.hvac.validate_duct_snapshot(decoded.duct)?;
+        let (duct, duct_modified) = match decoded.duct {
+            Some(snapshot) => (self.hvac.validate_duct_snapshot(snapshot)?, true),
+            None => (self.hvac.validate_initial_duct_snapshot()?, false),
+        };
         let supports_remote_dr = self
             .descriptor
             .control_capabilities
@@ -2139,7 +2149,11 @@ impl Equipment for GasFurnace {
         let _ = self.hvac.take_control_error();
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
-        self.hvac.commit_duct_snapshot(duct);
+        if duct_modified {
+            self.hvac.commit_duct_snapshot(duct);
+        } else {
+            self.hvac.commit_initial_duct_snapshot(duct);
+        }
         let needs_humidity = self.hvac.dynamic_ducts_active();
         self.hvac
             .rebuild_thermal_ports(&mut self.ports, needs_humidity);
@@ -5914,17 +5928,21 @@ mod tests {
             (
                 "negative duct conductance in the duct snapshot",
                 corrupt_furnace_checkpoint(&source, &valid, |state| {
-                    state.duct.config.duct_supply_ua_w_k = Some(-1.0);
+                    let mut snapshot = source.hvac.duct_snapshot();
+                    snapshot.config.duct_supply_ua_w_k = Some(-1.0);
+                    state.duct = Some(snapshot);
                 }),
             ),
             (
                 "static duct shares exceed gross output in the duct snapshot",
                 corrupt_furnace_checkpoint(&source, &valid, |state| {
-                    state.duct.distribution =
+                    let mut snapshot = source.hvac.duct_snapshot();
+                    snapshot.distribution =
                         super::super::duct_distribution::DuctDistributionStateSnapshot::Static {
                             served_fraction: 0.8,
                             duct_loss_fraction: 0.5,
                         };
+                    state.duct = Some(snapshot);
                 }),
             ),
         ];

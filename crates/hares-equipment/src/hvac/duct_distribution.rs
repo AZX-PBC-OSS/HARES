@@ -921,6 +921,8 @@ impl HvacEquipment {
         self.commit_duct_distribution_state(state);
         self.config.zone_heat_fractions =
             self.compute_zone_heat_fractions(self.config.served_zone()?);
+        self.duct_initial = DuctDistributionSnapshot::capture(self);
+        self.duct_modified = false;
         Ok(())
     }
 
@@ -930,6 +932,7 @@ impl HvacEquipment {
     /// reports `None` on read-back.
     pub(crate) fn disable_duct_sealing(&mut self) {
         self.duct_sealing_supported = false;
+        self.duct_initial.sealing_supported = false;
     }
 
     /// Whether this unit accepts live duct-sealing updates.
@@ -1185,6 +1188,7 @@ impl HvacEquipment {
         self.commit_duct_distribution_config();
         self.commit_duct_distribution_state(state);
         self.config.zone_heat_fractions = self.compute_zone_heat_fractions(served_zone);
+        self.duct_modified = true;
         Ok(true)
     }
 
@@ -1192,6 +1196,19 @@ impl HvacEquipment {
     #[must_use]
     pub(crate) fn duct_snapshot(&self) -> DuctDistributionSnapshot {
         DuctDistributionSnapshot::capture(self)
+    }
+
+    /// The duct snapshot to serialize into an equipment checkpoint, or `None`
+    /// while the initialization-derived duct state is unmodified.
+    #[must_use]
+    pub(crate) fn duct_checkpoint_snapshot(&self) -> Option<DuctDistributionSnapshot> {
+        self.duct_modified.then(|| self.duct_snapshot())
+    }
+
+    /// Validates the stored init-time duct snapshot for a checkpoint that
+    /// omits an unmodified duct section.
+    pub(crate) fn validate_initial_duct_snapshot(&self) -> crate::Result<ValidatedDuctSnapshot> {
+        self.validate_duct_snapshot(self.duct_initial.clone())
     }
 
     /// Validates a decoded duct snapshot against this unit's resolved served
@@ -1214,8 +1231,21 @@ impl HvacEquipment {
             .map_err(|err| with_duct_context(err, &self.config.name))
     }
 
-    /// Commits a validated duct snapshot infallibly.
+    /// Commits a validated duct snapshot infallibly and marks the duct state
+    /// modified so later checkpoints persist it.
     pub(crate) fn commit_duct_snapshot(&mut self, validated: ValidatedDuctSnapshot) {
+        self.commit_validated_duct_snapshot(validated);
+        self.duct_modified = true;
+    }
+
+    /// Commits the validated init-time duct snapshot, clearing the modified
+    /// marker so later checkpoints omit the redundant section again.
+    pub(crate) fn commit_initial_duct_snapshot(&mut self, validated: ValidatedDuctSnapshot) {
+        self.commit_validated_duct_snapshot(validated);
+        self.duct_modified = false;
+    }
+
+    fn commit_validated_duct_snapshot(&mut self, validated: ValidatedDuctSnapshot) {
         self.duct_config = validated.config;
         self.duct_inputs = validated.inputs;
         self.duct_sealing_supported = validated.sealing_supported;
@@ -3735,5 +3765,39 @@ mod tests {
         ducted.commit_duct_snapshot(validated);
         assert_eq!(ducted.duct_snapshot(), ducted_snapshot);
         assert!(ducted.supports_duct_sealing());
+    }
+
+    #[test]
+    fn unmodified_duct_state_is_omitted_from_checkpoint_and_restored_from_init() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &complete_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .expect("ducted init");
+        let initial = hvac.duct_snapshot();
+        assert!(
+            hvac.duct_checkpoint_snapshot().is_none(),
+            "init-derived duct state must not duplicate the config in every checkpoint"
+        );
+
+        hvac.apply_duct_sealing_update(crate::DuctSealingUpdate {
+            supply_leakage_frac: Some(0.01),
+            ..crate::DuctSealingUpdate::default()
+        })
+        .expect("live duct sealing update");
+        let modified = hvac.duct_snapshot();
+        assert_ne!(modified, initial);
+        assert_eq!(hvac.duct_checkpoint_snapshot(), Some(modified));
+
+        let validated = hvac
+            .validate_initial_duct_snapshot()
+            .expect("the init-time snapshot validates against the live unit");
+        hvac.commit_initial_duct_snapshot(validated);
+        assert_eq!(hvac.duct_snapshot(), initial);
+        assert!(
+            hvac.duct_checkpoint_snapshot().is_none(),
+            "restoring an unmodified checkpoint clears the modified marker"
+        );
     }
 }

@@ -357,7 +357,7 @@ struct AirConditionerState {
     // --- Thermostat short-cycle protection (survives warmup restart) ---
     min_on_time_s: f64,
     min_off_time_s: f64,
-    duct: DuctDistributionSnapshot,
+    duct: Option<DuctDistributionSnapshot>,
 }
 
 // Version 2: dropped the redundant `operating_mode_code` field (telemetry mode
@@ -4635,7 +4635,7 @@ impl CoolingCore {
                 time_at_current_speed_s: self.hvac.runtime.time_at_current_speed_s,
                 min_on_time_s: self.hvac.thermostat_fsm.min_on_time_s,
                 min_off_time_s: self.hvac.thermostat_fsm.min_off_time_s,
-                duct: self.hvac.duct_snapshot(),
+                duct: self.hvac.duct_checkpoint_snapshot(),
             },
             AC_CHECKPOINT_VERSION,
             "AirConditioner",
@@ -4669,7 +4669,10 @@ impl CoolingCore {
             "AirConditioner",
             self.descriptor.id,
         )?;
-        let duct = self.hvac.validate_duct_snapshot(decoded.duct)?;
+        let (duct, duct_modified) = match decoded.duct {
+            Some(snapshot) => (self.hvac.validate_duct_snapshot(snapshot)?, true),
+            None => (self.hvac.validate_initial_duct_snapshot()?, false),
+        };
         decoded
             .controller
             .metadata()
@@ -4700,7 +4703,11 @@ impl CoolingCore {
         self.hvac.clear_control_preparation();
         self.hvac.clear_duct_step_context();
         let _ = self.hvac.take_control_error();
-        self.hvac.commit_duct_snapshot(duct);
+        if duct_modified {
+            self.hvac.commit_duct_snapshot(duct);
+        } else {
+            self.hvac.commit_initial_duct_snapshot(duct);
+        }
         self.hvac.rebuild_thermal_ports(&mut self.ports, true);
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
@@ -14934,9 +14941,9 @@ mod ideal_capacity_tests {
         assert_eq!(unity.telemetry(), unducted.telemetry());
         assert_eq!(unity.core_output(), unducted.core_output());
         assert_eq!(unity_ports, unducted_ports);
-        // The persisted duct snapshot carries each unit's live duct config, so
-        // the unity-DSE and unducted blobs differ only in that configuration;
-        // restoring each blob must reproduce identical published state.
+        // Unmodified duct state is restored from each unit's own configured
+        // init rather than duplicated in the blob, and restoring each blob
+        // must reproduce identical published state.
         let restore = |cfg: &EquipmentConfig, blob: &[u8]| {
             let mut eq = AirConditioner::new(cfg.clone());
             eq.init(cfg, &env).unwrap();
