@@ -12,6 +12,9 @@
 
 mod common;
 
+#[path = "../../../tests/support/latent_dynamic_furnace.rs"]
+mod latent_dynamic_furnace_fixture;
+
 use common::assert_step_bitwise;
 use hares_core::DwellingSettings;
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
@@ -22,10 +25,14 @@ use arrow::array::{Array, Float64Array, TimestampMillisecondArray};
 use arrow::record_batch::RecordBatch;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, RunResult};
+use hares_equipment::{Equipment, StateTransferPolicy};
 use hares_input::{
     Destination, Frequency, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
 };
-use hares_types::HvacControllerUpdate;
+use hares_types::{
+    ControlSignal, DuctDistributionMode, DuctSealingUpdate, EndUse, HvacControllerUpdate, ZoneId,
+    telemetry_keys as tk,
+};
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -889,5 +896,235 @@ fn spec_backed_live_mutations_checkpoint_round_trip_and_refuse_divergent_roster(
     assert!(
         message.contains("equipment id mismatch") || message.contains("equipment count"),
         "the divergence refusal names the roster mismatch: {message}"
+    );
+}
+
+/// A ducted base-home dwelling for combined HVAC continuity, live sealing,
+/// and checkpoint verification.
+fn ducted_hvac_dwelling() -> Dwelling {
+    let root = project_root();
+    let home = root.join("tests/fixtures/hpxml/ochre_samples");
+    let mut config = sim_config();
+    config.start_time = FixedOffset::east_opt(-7 * 3600)
+        .expect("offset")
+        .with_ymd_and_hms(2023, 1, 15, 10, 0, 0)
+        .single()
+        .expect("start");
+    config.duration = Duration::hours(6);
+    config.reports = Vec::new();
+    let mut dwelling = Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(home.join("base.xml")),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(config, None, 1, None),
+    })
+    .expect("the ducted base dwelling builds");
+    dwelling
+        .remove_equipment_by_end_use(&[EndUse::HVAC_COOLING])
+        .expect("the fixture air conditioner leaves the roster");
+    dwelling
+}
+
+/// A replacement electric furnace whose dynamic duct geometry is complete
+/// except for the leakage fractions, so it starts on the static split and a
+/// live sealing update activates the coupled model and its humidity ports.
+fn latent_dynamic_furnace(
+    dwelling: &Dwelling,
+    name: &str,
+    duct_zone: ZoneId,
+) -> Box<dyn Equipment> {
+    latent_dynamic_furnace_fixture::latent_dynamic_electric_furnace(
+        name,
+        ZoneId(1),
+        duct_zone,
+        50_000.0,
+        19.0,
+        dwelling.latest_env(),
+    )
+}
+
+/// A base dwelling whose gas furnace was replaced mid-run under Preserve
+/// after a runtime thermostat override, exposing the swapped unit and its
+/// unconditioned duct zone.
+fn swapped_furnace_dwelling() -> (Dwelling, String, ZoneId) {
+    let mut dwelling = ducted_hvac_dwelling();
+    let target = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| {
+            eq.descriptor().end_use == EndUse::HVAC_HEATING
+                && eq.descriptor().equipment_type.as_ref() == "Gas Furnace"
+        })
+        .expect("the fixture carries a gas furnace")
+        .descriptor()
+        .name
+        .clone();
+    let duct_zone = dwelling
+        .latest_env()
+        .zones
+        .iter()
+        .map(|zone| zone.id)
+        .find(|zone| *zone != ZoneId(1))
+        .expect("the fixture models an unconditioned duct zone");
+    dwelling
+        .apply_control_validated(
+            &target,
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(21.5),
+                cooling_setpoint_c: Some(25.0),
+                deadband_c: Some(0.5),
+            },
+            None,
+        )
+        .expect("the thermostat override is valid");
+    dwelling
+        .step()
+        .expect("the donor furnace steps before the swap");
+    let donor_setpoints = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == target)
+        .expect("the donor furnace is live")
+        .thermostat_setpoint_state()
+        .expect("the donor publishes its thermostat state");
+    let replacement = latent_dynamic_furnace(&dwelling, &target, duct_zone);
+    dwelling
+        .replace_equipment_with_options(&target, replacement, StateTransferPolicy::Preserve)
+        .expect("the HVAC Preserve swap succeeds");
+
+    let replaced = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == target)
+        .expect("the replacement furnace is live");
+    assert_eq!(
+        replaced.descriptor().equipment_type.as_ref(),
+        "Electric Furnace"
+    );
+    assert_eq!(
+        replaced.thermostat_setpoint_state(),
+        Some(donor_setpoints),
+        "the Preserve swap carries the donor's thermostat setpoints"
+    );
+    let setpoint = replaced
+        .telemetry()
+        .get(tk::RUNTIME_HEATING_SETPOINT_C)
+        .expect("the replacement publishes its runtime heating setpoint");
+    assert_eq!(setpoint.to_bits(), 21.5_f64.to_bits());
+    (dwelling, target, duct_zone)
+}
+
+/// A state-preserving mid-run furnace swap followed by live duct sealing
+/// activates the coupled duct model with the updated insulation conductance,
+/// keeps the humidity port layout monotonic, and checkpoints and resumes
+/// bit-identically into a fresh dwelling carrying only the swapped roster.
+#[test]
+fn preserved_furnace_swap_then_live_duct_sealing_checkpoints_and_resumes_bitwise() {
+    let (mut continuous, target, duct_zone) = swapped_furnace_dwelling();
+    let initial = continuous
+        .duct_distribution(&target)
+        .expect("duct read-back succeeds")
+        .expect("the replacement furnace exposes a duct distribution");
+    assert_eq!(
+        initial.mode,
+        DuctDistributionMode::Static,
+        "the latent dynamic geometry starts on the static fallback until leakage is supplied"
+    );
+    let humidity_before: Vec<ZoneId> = continuous.ports.humidity.iter().map(|h| h.zone).collect();
+
+    let activated_dse = continuous
+        .update_duct_sealing(
+            &target,
+            DuctSealingUpdate {
+                supply_leakage_frac: Some(0.05),
+                return_leakage_frac: Some(0.03),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("supplying the leakage fractions activates the dynamic duct model");
+    assert_eq!(activated_dse, 1.0);
+    let humidity_after: Vec<ZoneId> = continuous.ports.humidity.iter().map(|h| h.zone).collect();
+    assert_eq!(
+        &humidity_after[..humidity_before.len()],
+        humidity_before.as_slice(),
+        "activating the dynamic model keeps existing humidity slots in order"
+    );
+    assert!(
+        humidity_after.contains(&duct_zone),
+        "the live dynamic model declares a humidity slot for the duct zone"
+    );
+    let sealed_dse = continuous
+        .update_duct_sealing(
+            &target,
+            DuctSealingUpdate {
+                supply_r_m2_k_w: Some(4.0),
+                return_r_m2_k_w: Some(2.0),
+                ..DuctSealingUpdate::default()
+            },
+        )
+        .expect("the insulation update recomputes dynamic duct conductance");
+    assert_eq!(sealed_dse, 1.0);
+    let sealed = continuous
+        .duct_distribution(&target)
+        .expect("duct read-back succeeds")
+        .expect("the replacement furnace exposes a duct distribution");
+    assert_eq!(sealed.mode, DuctDistributionMode::Dynamic);
+    assert_eq!(sealed.supply_leakage_frac, 0.05);
+    assert_eq!(sealed.return_leakage_frac, 0.03);
+    assert!((sealed.supply_ua_w_k - 5.0).abs() < 1e-12);
+    assert!((sealed.return_ua_w_k - 5.0).abs() < 1e-12);
+
+    continuous
+        .step()
+        .expect("the sealed furnace takes a post-seal step");
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+
+    let (mut restored, restored_target, restored_duct_zone) = swapped_furnace_dwelling();
+    assert_eq!(restored_target, target);
+    assert_eq!(restored_duct_zone, duct_zone);
+    restored
+        .load_checkpoint(checkpoint.clone())
+        .expect("the checkpoint restores onto the matching swapped roster");
+    assert!(
+        restored.ports.humidity.iter().any(|h| h.zone == duct_zone),
+        "restore keeps the dynamic duct humidity port"
+    );
+    assert_eq!(
+        restored
+            .duct_distribution(&target)
+            .expect("duct read-back succeeds"),
+        Some(sealed),
+        "restore reproduces the sealed duct distribution verbatim"
+    );
+    assert_eq!(
+        restored
+            .save_checkpoint()
+            .expect("restored checkpoint saves"),
+        checkpoint,
+        "the swapped and sealed checkpoint round-trips bitwise"
+    );
+
+    for step in 0..3 {
+        let expected = continuous.step().expect("continuous post-restore step");
+        let actual = restored.step().expect("restored post-restore step");
+        assert_step_bitwise(
+            &actual,
+            &expected,
+            &format!("swapped and sealed HVAC post-restore step {step}"),
+        );
+    }
+    assert_eq!(
+        restored
+            .save_checkpoint()
+            .expect("final restored checkpoint"),
+        continuous
+            .save_checkpoint()
+            .expect("final continuous checkpoint"),
+        "the resumed run keeps every checkpoint field bit-identical to the continuous run"
     );
 }

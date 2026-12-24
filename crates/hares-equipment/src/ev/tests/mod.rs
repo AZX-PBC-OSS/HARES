@@ -428,6 +428,7 @@ fn v2l_ev_at_reserve() -> Ev {
 mod auto_driver;
 mod charging_power;
 mod config_validation;
+mod continuity;
 mod control_scheduling;
 mod demand_response_reactive;
 mod lut_degradation;

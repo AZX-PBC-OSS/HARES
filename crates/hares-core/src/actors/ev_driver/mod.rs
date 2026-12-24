@@ -32,9 +32,10 @@
 //! does not observe CC-CV taper, thermal derating, or BMS charge termination.
 //! All driver behavioral decisions -- plug-in, range anxiety, charging strategy
 //! -- operate on `perceived_soc()` which returns `estimated_soc`. The ground-truth
-//! `actual_soc()` reads `equipment_core` and exists for reconciliation,
-//! observability, and diagnostics; the `soc` telemetry channel reports it
-//! directly. The divergence is bounded and conservative:
+//! `actual_soc()` reads `equipment_core` (falling back to the equipment's
+//! published `soc` telemetry before the first core snapshot) and exists for
+//! reconciliation, observability, and diagnostics; the `soc` telemetry channel
+//! reports it directly. The divergence is bounded and conservative:
 //! the actor overestimates discharge and underestimates charge, causing it to
 //! over-charge rather than strand the driver.
 
@@ -58,7 +59,7 @@ use std::sync::Arc;
 
 use chrono::{Datelike, Timelike};
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
-use hares_equipment::PackPreconditioning;
+use hares_equipment::{Equipment, PackPreconditioning};
 use hares_types::telemetry_keys as tk;
 use hares_types::{
     ChargingStrategy, ControlCapabilities, ControlSignal, EnvironmentState, EquipmentId,
@@ -525,6 +526,13 @@ struct EvDriverTelemetryCache {
 
 use efficiency::temp_efficiency_multiplier;
 
+/// How a restored driver snapshot treats its strategy-owned gate latches.
+enum GateLatchRestore {
+    Checkpoint,
+    UnchangedStrategy,
+    ChangedStrategy,
+}
+
 impl EvDriverActor {
     /// The declared telemetry: the driver's state of charge, the dispatch
     /// phase code, charging power, plug state and the strategy's gates.
@@ -561,16 +569,136 @@ impl EvDriverActor {
     ];
 
     /// Builds a driver actor with its own RNG stream.
-    /// Takes over the decision state (its RNG stream and position, the
-    /// strategy's gate latches and the sticky health failure included)
-    /// and telemetry of the driver this one is rebuilt to replace with new
-    /// prices.
-    pub(crate) fn take_over(&mut self, predecessor: &dyn Actor) -> Result<(), HaresError> {
-        self.load_state(&predecessor.save_state()?)?;
+    /// Takes over the strategy-independent decision state (its RNG stream and
+    /// position and the sticky health failure included) and telemetry of the
+    /// driver this one is rebuilt to replace. An unchanged strategy carries
+    /// its gate latches; any strategy change keeps the replacement's fresh
+    /// latch and publishes that latch in telemetry.
+    pub(crate) fn take_over(
+        &mut self,
+        predecessor: &dyn Actor,
+        strategy_unchanged: bool,
+    ) -> Result<(), HaresError> {
+        let blob = predecessor.save_state()?;
+        // A live replacement may change charging strategy. Only an unchanged
+        // strategy has compatible hysteresis thresholds and may carry latches.
+        self.restore_snapshot(
+            &blob,
+            if strategy_unchanged {
+                GateLatchRestore::UnchangedStrategy
+            } else {
+                GateLatchRestore::ChangedStrategy
+            },
+        )?;
         if let Some(telemetry) = predecessor.telemetry() {
             self.telemetry.clone_from(telemetry);
         }
+        // Only V2H/V2G can dispatch a discharge floor. A takeover into any
+        // other strategy must not publish the predecessor's stale floor.
+        if !matches!(
+            &self.strategy,
+            ChargingStrategy::V2H { .. } | ChargingStrategy::V2G { .. }
+        ) {
+            self.telemetry.set("discharge_min_soc", 0.0);
+        }
+        // Publish the gate that remains after takeover, never the donor's
+        // incompatible latch after a strategy change.
+        self.telemetry.set(
+            "soc_gate_charging_allowed",
+            f64::from(self.composer.soc_gate_charging_allowed()),
+        );
         Ok(())
+    }
+
+    /// Restores a driver snapshot. Checkpoint restore enforces the saved gate
+    /// shape strictly. Live takeover carries latches only for an unchanged
+    /// strategy; a strategy change keeps the replacement's fresh latches.
+    fn restore_snapshot(
+        &mut self,
+        data: &[u8],
+        gate_restore: GateLatchRestore,
+    ) -> Result<(), HaresError> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let snap: EvDriverSnapshot = postcard::from_bytes(data)
+            .map_err(|e| HaresError::Io(format!("EvDriverActor load_state: {e}")))?;
+        self.estimated_soc = snap.estimated_soc;
+        self.current_day_ordinal = snap.current_day_ordinal;
+        self.todays_event = snap.todays_event;
+        self.phase = snap.phase;
+        let mut rng = ChaCha8Rng::from_seed(snap.rng_seed);
+        rng.set_stream(snap.rng_stream);
+        rng.set_word_pos(snap.rng_word_pos);
+        self.rng = rng;
+        self.needs_away_charge = snap.needs_away_charge;
+        self.drive_cancelled = snap.drive_cancelled;
+        let restore_gates = match gate_restore {
+            GateLatchRestore::Checkpoint => true,
+            GateLatchRestore::UnchangedStrategy => {
+                snap.gate_latches.len() == self.composer.gate_count()
+            }
+            GateLatchRestore::ChangedStrategy => false,
+        };
+        if restore_gates {
+            self.composer.restore_gate_latches(&snap.gate_latches)?;
+        }
+        self.health_error = snap.health_error;
+        self.composer.restore_carried_state(snap.composer_carried);
+        self.daily_drive_distance_m
+            .restore_state(&snap.sources.miles)?;
+        self.departure_time.restore_state(&snap.sources.departure)?;
+        self.trip_duration.restore_state(&snap.sources.duration)?;
+        match (&mut self.arrival_time, snap.sources.arrival) {
+            (Some(source), Some(saved)) => source.restore_state(&saved)?,
+            (None, None) => {}
+            (live, saved) => {
+                return Err(HaresError::Io(format!(
+                    "EvDriverActor load_state: the arrival source and its snapshot disagree \
+                     (live {live:?}, snapshot {saved:?})"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Seeds a fresh driver from the equipment and environment when it is
+    /// added mid-run.
+    ///
+    /// The driver adopts the equipment's live SOC and home connection state
+    /// and anchors its civil day to the current day with no event yet rolled,
+    /// so it schedules only future-day commutes instead of inventing a
+    /// same-day trip that may already be in the past.
+    pub(crate) fn initialize_from_equipment(
+        &mut self,
+        equipment: &dyn Equipment,
+        env: &EnvironmentState,
+    ) {
+        let observed_connection = equipment.telemetry().get(tk::CONNECTION_STATE);
+        self.current_day_ordinal = civil_day_ordinal(env);
+        self.todays_event = None;
+        self.phase = DriverPhase::HomePluggedIn;
+        self.reconcile_home_connection_phase(observed_connection, env);
+        self.sync_soc_from_equipment(equipment);
+    }
+
+    /// Re-seeds the driver's SOC belief from the live equipment without
+    /// disturbing any other taken-over state (RNG stream, schedule position,
+    /// phase, latches, or telemetry). Used after a live replacement takes
+    /// over the actor so a capacity-changing `Preserve` swap's conserved SOC
+    /// is what the driver gates on.
+    pub(crate) fn sync_soc_from_equipment(&mut self, equipment: &dyn Equipment) {
+        let observed_soc = equipment
+            .core_output()
+            .state
+            .soc
+            .map(|soc| soc.get())
+            .or_else(|| equipment.telemetry().get(tk::SOC));
+        if let Some(soc) = observed_soc
+            && soc.is_finite()
+        {
+            self.estimated_soc = soc.clamp(0.0, 1.0);
+        }
     }
 
     /// Creates a new EV driver actor.
@@ -747,7 +875,7 @@ impl EvDriverActor {
             &out[before_out..]
         );
         // SOC channel: report the equipment's ground-truth SOC whenever the
-        // equipment core is observable. `estimated_soc` is the driver's
+        // equipment state is observable. `estimated_soc` is the driver's
         // behavioral belief — reconciled only at observation events
         // (arrival, departure, connection change, day start) and can sit far
         // from truth across a multi-hour charging span, which made this channel
@@ -876,8 +1004,7 @@ impl EvDriverActor {
         // repeats (or steps back to) the same civil date does not roll a
         // second daily event. The `==` guard would re-roll when the civil
         // date returns to the day already rolled.
-        let now = env.civil_time();
-        let ordinal = now.ordinal0() as i32 + now.year() * 366;
+        let ordinal = civil_day_ordinal(env);
         if ordinal <= self.current_day_ordinal {
             return Ok(());
         }
@@ -1078,16 +1205,25 @@ impl EvDriverActor {
         self.estimated_soc
     }
 
-    /// Read the ground-truth SOC from typed equipment core output.
+    /// Read the ground-truth SOC from typed equipment core output, falling
+    /// back to the equipment's published `soc` telemetry when the core
+    /// snapshot has no entry yet (the assembly's first step and a joining
+    /// unit before its first snapshot).
     ///
     /// Returns `None` when the equipment is not registered (e.g. test scenarios).
     /// For behavioral decisions use `perceived_soc()`. This function exists for
     /// reconciliation, observability, and diagnostics — never for driver logic.
     fn actual_soc(&self, env: &EnvironmentState) -> Option<f64> {
-        self.equipment_id
-            .and_then(|id| env.equipment_core.get(&id))
+        let equipment_id = self.equipment_id?;
+        env.equipment_core
+            .get(&equipment_id)
             .and_then(|co| co.state.soc)
             .map(|soc| soc.get())
+            .or_else(|| {
+                env.equipment_telemetry
+                    .get(self.target_name())
+                    .and_then(|telemetry| telemetry.get(tk::SOC))
+            })
     }
 
     /// Reconcile estimated_soc to actual equipment SOC.
@@ -1122,19 +1258,35 @@ impl EvDriverActor {
     /// telemetry snapshot arrives, and a caller changing the connection between
     /// steps. Transit phases carry their own trip plan and are left untouched.
     fn reconcile_observed_home_connection(&mut self, env: &EnvironmentState) {
+        let observed = env
+            .equipment_telemetry
+            .get(self.target_name())
+            .and_then(|t| t.get(tk::CONNECTION_STATE));
+        self.reconcile_home_connection_phase(observed, env);
+    }
+
+    /// Whether the equipment currently reports an off-site charging session.
+    fn observed_away(&self, env: &EnvironmentState) -> bool {
+        env.equipment_telemetry
+            .get(self.target_name())
+            .and_then(|telemetry| telemetry.get(tk::CONNECTION_STATE))
+            .is_some_and(|state| state == 1.0)
+    }
+
+    /// Applies an observed connection-state code to the home phase.
+    fn reconcile_home_connection_phase(&mut self, observed: Option<f64>, env: &EnvironmentState) {
         if !matches!(
             self.phase,
             DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged
         ) {
             return;
         }
-        let observed = env
-            .equipment_telemetry
-            .get(self.target_name())
-            .and_then(|t| t.get(tk::CONNECTION_STATE));
         let observed_phase = match observed {
             Some(0.0) => DriverPhase::HomePluggedIn,
-            Some(2.0) => DriverPhase::HomeUnplugged,
+            // An away session has no home connection either. Do not invent an
+            // Away plan for a fresh driver, or a home session for an EV whose
+            // equipment says it is elsewhere.
+            Some(1.0 | 2.0) => DriverPhase::HomeUnplugged,
             _ => return,
         };
         if self.phase != observed_phase {
@@ -1692,6 +1844,22 @@ impl Actor for EvDriverActor {
         std::slice::from_ref(&self.vehicle)
     }
 
+    fn initialize_mid_run(&mut self, equipment: &[&dyn Equipment], env: &EnvironmentState) {
+        // Registration also accepts caller-restored actors. Only a newly
+        // constructed, never-rolled driver gets the fresh mid-run seed; an
+        // actor with an established civil day keeps its decision state.
+        if self.current_day_ordinal >= 0 {
+            return;
+        }
+        let target_name = self.target_name();
+        if let Some(equipment) = equipment
+            .iter()
+            .find(|equipment| equipment.descriptor().name == target_name)
+        {
+            self.initialize_from_equipment(*equipment, env);
+        }
+    }
+
     fn resolve_equipment_id(&mut self, equipment_id_by_name: &HashMap<String, EquipmentId>) {
         self.equipment_id = match equipment_id_by_name.get(self.target_name()) {
             Some(id) => Some(*id),
@@ -1783,6 +1951,13 @@ impl Actor for EvDriverActor {
         // plan regardless of `todays_event`; only the home arm consults it.
         match self.phase {
             DriverPhase::HomePluggedIn | DriverPhase::HomeUnplugged => {
+                // A freshly joined away EV has no trip plan that can bring it
+                // home. Hold all home-phase charging, departure, and
+                // cancellation recovery until the equipment reports a return.
+                if self.observed_away(env) {
+                    self.populate_telemetry(env, before_out, out);
+                    return;
+                }
                 let Some(event) = self.todays_event else {
                     // A non-driving day still charges: route through the same
                     // `evaluate_charging` the driving-day path uses, so the
@@ -2133,39 +2308,7 @@ impl Actor for EvDriverActor {
     }
 
     fn load_state(&mut self, data: &[u8]) -> Result<(), HaresError> {
-        if data.is_empty() {
-            return Ok(());
-        }
-        let snap: EvDriverSnapshot = postcard::from_bytes(data)
-            .map_err(|e| HaresError::Io(format!("EvDriverActor load_state: {e}")))?;
-        self.estimated_soc = snap.estimated_soc;
-        self.current_day_ordinal = snap.current_day_ordinal;
-        self.todays_event = snap.todays_event;
-        self.phase = snap.phase;
-        let mut rng = ChaCha8Rng::from_seed(snap.rng_seed);
-        rng.set_stream(snap.rng_stream);
-        rng.set_word_pos(snap.rng_word_pos);
-        self.rng = rng;
-        self.needs_away_charge = snap.needs_away_charge;
-        self.drive_cancelled = snap.drive_cancelled;
-        self.composer.restore_gate_latches(&snap.gate_latches)?;
-        self.health_error = snap.health_error;
-        self.composer.restore_carried_state(snap.composer_carried);
-        self.daily_drive_distance_m
-            .restore_state(&snap.sources.miles)?;
-        self.departure_time.restore_state(&snap.sources.departure)?;
-        self.trip_duration.restore_state(&snap.sources.duration)?;
-        match (&mut self.arrival_time, snap.sources.arrival) {
-            (Some(source), Some(saved)) => source.restore_state(&saved)?,
-            (None, None) => {}
-            (live, saved) => {
-                return Err(HaresError::Io(format!(
-                    "EvDriverActor load_state: the arrival source and its snapshot disagree \
-                     (live {live:?}, snapshot {saved:?})"
-                )));
-            }
-        }
-        Ok(())
+        self.restore_snapshot(data, GateLatchRestore::Checkpoint)
     }
 
     /// v2: `DriverPhase::Driving`/`Away` carry the departed day's `DayEvent`
@@ -2203,6 +2346,14 @@ impl Actor for EvDriverActor {
     fn rng_pair(&self) -> Option<([u8; 32], u64)> {
         Some((self.rng.get_seed(), self.rng.get_stream()))
     }
+}
+
+/// The civil-day ordinal a driver uses to decide whether a new daily event
+/// is due. Uses a monotonic `<=` guard in the roll so a repeated DST date
+/// does not roll twice.
+fn civil_day_ordinal(env: &EnvironmentState) -> i32 {
+    let now = env.civil_time();
+    now.ordinal0() as i32 + now.year() * 366
 }
 
 fn phase_as_f64(phase: DriverPhase) -> f64 {
@@ -4665,7 +4816,7 @@ mod tests {
         assert!(!continuous.composer.soc_gate_charging_allowed());
 
         let mut rebuilt = make_actor(strategy.clone(), PlugInPolicy::Always, 42);
-        rebuilt.take_over(&continuous).expect("take over");
+        rebuilt.take_over(&continuous, true).expect("take over");
         let mut restored = make_actor(strategy, PlugInPolicy::Always, 42);
         restored
             .load_state(&continuous.save_state().expect("save"))
@@ -4686,6 +4837,78 @@ mod tests {
         );
     }
 
+    #[test]
+    fn take_over_across_a_strategy_change_refreshes_gate_telemetry() {
+        let mut donor = make_actor(
+            ChargingStrategy::QuickThenWait { partial_soc: 0.8 },
+            PlugInPolicy::Always,
+            42,
+        );
+        gate_decision(&mut donor, 0.85);
+        assert_eq!(donor.telemetry.get("soc_gate_charging_allowed"), Some(0.0));
+
+        let mut replacement = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        replacement.take_over(&donor, false).expect("take over");
+
+        assert!(replacement.composer.soc_gate_charging_allowed());
+        assert_eq!(
+            replacement.telemetry.get("soc_gate_charging_allowed"),
+            Some(1.0),
+            "telemetry must reflect the replacement strategy's fresh gate, not the donor's closed gate"
+        );
+    }
+
+    #[test]
+    fn take_over_to_a_non_discharge_strategy_clears_the_donor_discharge_floor() {
+        let mut donor = make_plugged_in_actor(
+            ChargingStrategy::V2H {
+                discharge_threshold_soc: 0.5,
+                min_soc: 0.2,
+            },
+            0.7,
+        );
+        let mut env = env_at_minute(19 * 60);
+        env.electrical = ElectricalSummary {
+            pv_generation_w: 1000.0,
+            base_load_w: 4000.0,
+            ..Default::default()
+        };
+        plugged_in_step_with_env(&mut donor, &env);
+        assert_eq!(donor.telemetry.get("discharge_min_soc"), Some(0.2));
+
+        let mut same_strategy = make_actor(
+            ChargingStrategy::V2H {
+                discharge_threshold_soc: 0.5,
+                min_soc: 0.2,
+            },
+            PlugInPolicy::Always,
+            42,
+        );
+        same_strategy.take_over(&donor, true).expect("take over");
+        assert_eq!(
+            same_strategy.telemetry.get("discharge_min_soc"),
+            Some(0.2),
+            "an in-kind takeover keeps the live discharge-floor telemetry"
+        );
+
+        let mut replacement = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        replacement.take_over(&donor, false).expect("take over");
+
+        assert_eq!(
+            replacement.telemetry.get("discharge_min_soc"),
+            Some(0.0),
+            "Immediate cannot dispatch a discharge floor, so it must not publish the donor's V2H floor"
+        );
+    }
+
     /// A driver whose estimate failed stays unhealthy when it is rebuilt:
     /// the health latch is decision state too.
     #[test]
@@ -4701,7 +4924,7 @@ mod tests {
         );
 
         let mut rebuilt = make_actor(strategy, PlugInPolicy::Always, 42);
-        rebuilt.take_over(&failed).expect("take over");
+        rebuilt.take_over(&failed, true).expect("take over");
 
         assert!(!rebuilt.healthy());
     }
@@ -9164,6 +9387,9 @@ mod tests {
                 rng: &rng,
                 next_stream: 0,
                 rebuilt: &[],
+                mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
             },
         )
         .expect("build the driver");
@@ -9173,6 +9399,28 @@ mod tests {
             "the seeded EV must produce exactly one driver actor"
         );
         (actors.pop().expect("exactly one actor"), equipment)
+    }
+
+    #[test]
+    fn checkpoint_restore_rejects_a_charging_strategy_gate_mismatch() {
+        let (donor, _) = make_seeded_ev_driver(
+            ChargingStrategy::LowSoc {
+                threshold: 0.4,
+                target_soc: 0.8,
+            },
+            0.5,
+        );
+        let blob = donor.save_state().expect("the donor driver saves");
+
+        let (mut immediate, _) =
+            make_seeded_ev_driver(ChargingStrategy::Immediate { target_soc: 0.9 }, 0.5);
+        let err = immediate
+            .load_state(&blob)
+            .expect_err("checkpoint restore must keep the gate-count contract strict");
+        assert!(
+            err.to_string().contains("latches"),
+            "rejection names the gate-count mismatch: {err}"
+        );
     }
 
     /// Step a seeded actor/equipment pair through `days` simulated days at
@@ -10063,6 +10311,199 @@ mod tests {
         );
     }
 
+    /// A real EV initialised against a mid-day environment, for the
+    /// mid-run driver initializer tests.
+    fn initialized_ev(initial_soc: f64, connection_state: &str) -> hares_equipment::ev::Ev {
+        use hares_equipment::EquipmentConfig;
+        use hares_equipment::ev::EvConfig;
+        let cfg: EvConfig = serde_json::from_value(serde_json::json!({
+            "capacity_j": 60.0 * 3.6e6,
+            "charging_level": "L2",
+            "max_charging_power_w": 7200.0,
+            "initial_soc": initial_soc,
+            "initial_connection_state": connection_state,
+            "battery_temp_c": 20.0,
+        }))
+        .expect("EvConfig");
+        let config = EquipmentConfig::from_typed("EV1".to_string(), "EV".to_string(), cfg)
+            .expect("typed EV config");
+        let env = env_at_minute(15 * 60);
+        let mut ev = hares_equipment::ev::Ev::new(config.clone());
+        ev.init(&config, &env).expect("EV initializes");
+        ev
+    }
+
+    #[test]
+    fn initialize_from_equipment_seeds_soc_and_schedules_only_future_day_events() {
+        let env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.37, "HomePluggedIn");
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+
+        actor.initialize_from_equipment(&equipment, &env);
+        assert_eq!(
+            actor.estimated_soc.to_bits(),
+            0.37_f64.to_bits(),
+            "the fresh mid-run driver must adopt the joining EV's actual SOC"
+        );
+        assert_eq!(actor.current_day_ordinal, civil_day_ordinal(&env));
+        assert!(
+            actor.todays_event.is_none(),
+            "the addition day starts with no event so a past commute is never replayed"
+        );
+        assert!(matches!(actor.phase, DriverPhase::HomePluggedIn));
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        assert!(
+            actor.todays_event.is_none(),
+            "a 15:00 addition must not roll the 08:00 commute already past"
+        );
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. } | ControlSignal::EvAwayCharge { .. }
+            )),
+            "no phantom same-day commute or away plan may be dispatched, got {out:?}"
+        );
+
+        let next_day = env_at_day_minute_temp(2, 8 * 60, 10.0);
+        out.clear();
+        actor.decide(&next_day, &mut out);
+        assert!(
+            matches!(actor.phase, DriverPhase::Driving { .. }),
+            "the next day's departure is still scheduled; got phase {:?}",
+            actor.phase
+        );
+        out.clear();
+        actor.decide(&env_at_day_minute_temp(2, 8 * 60 + 1, 10.0), &mut out);
+        assert!(
+            out.iter()
+                .any(|request| matches!(request.signal, ControlSignal::EvDrive { .. })),
+            "the scheduled trip drives on the next step, got {out:?}"
+        );
+    }
+
+    #[test]
+    fn initialize_mid_run_preserves_an_already_initialized_driver() {
+        let env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.37, "HomePluggedIn");
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+        let equipment_ref: [&dyn Equipment; 1] = [&equipment];
+        actor.initialize_mid_run(&equipment_ref, &env);
+        let initialized_day = actor.current_day_ordinal;
+
+        let later = env_at_day_minute_temp(2, 9 * 60, 10.0);
+        actor.initialize_mid_run(&equipment_ref, &later);
+
+        assert_eq!(actor.current_day_ordinal, initialized_day);
+        assert_eq!(actor.estimated_soc.to_bits(), 0.37_f64.to_bits());
+    }
+
+    #[test]
+    fn initialize_from_equipment_keeps_a_disconnected_new_ev_home_unplugged() {
+        let env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.41, "Disconnected");
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::LowSoc { threshold: 0.1 },
+            42,
+        );
+
+        actor.initialize_from_equipment(&equipment, &env);
+        assert_eq!(actor.estimated_soc.to_bits(), 0.41_f64.to_bits());
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "an observed disconnected EV starts home-unplugged, never in an invented Away plan"
+        );
+        assert!(actor.todays_event.is_none());
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. }
+                    | ControlSignal::EvAwayCharge { .. }
+                    | ControlSignal::EvPlugIn { .. }
+            )),
+            "the disconnected vehicle neither drives nor fabricates a plug-in at 15:00, got {out:?}"
+        );
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "the observed disconnected state holds until the next scheduled plug-in"
+        );
+    }
+
+    #[test]
+    fn initialize_from_equipment_does_not_invent_a_home_session_for_an_away_ev() {
+        let mut env = env_at_minute(15 * 60);
+        let equipment = initialized_ev(0.41, "AwayPluggedIn");
+        env.equipment_telemetry
+            .insert("EV1".to_string(), equipment.telemetry().clone());
+        let mut actor = make_actor(
+            ChargingStrategy::Immediate { target_soc: 0.9 },
+            PlugInPolicy::Always,
+            42,
+        );
+
+        actor.initialize_from_equipment(&equipment, &env);
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "an EV joining away from home must not start in a fictitious home-connected phase"
+        );
+        assert!(actor.todays_event.is_none());
+
+        let mut out = Vec::new();
+        actor.decide(&env, &mut out);
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. }
+                    | ControlSignal::EvAwayCharge { .. }
+                    | ControlSignal::EvPlugIn { .. }
+                    | ControlSignal::PowerSetpoint { .. }
+                    | ControlSignal::SOCTarget { .. }
+            )),
+            "the away EV must not receive a fabricated home charge or trip, got {out:?}"
+        );
+
+        let mut next_day = env_at_day_minute_temp(2, 8 * 60, 10.0);
+        next_day
+            .equipment_telemetry
+            .insert("EV1".to_string(), equipment.telemetry().clone());
+        out.clear();
+        actor.decide(&next_day, &mut out);
+        let mut next_minute = env_at_day_minute_temp(2, 8 * 60 + 1, 10.0);
+        next_minute
+            .equipment_telemetry
+            .insert("EV1".to_string(), equipment.telemetry().clone());
+        out.clear();
+        actor.decide(&next_minute, &mut out);
+        assert!(
+            !out.iter().any(|request| matches!(
+                request.signal,
+                ControlSignal::EvDrive { .. }
+                    | ControlSignal::EvAwayCharge { .. }
+                    | ControlSignal::EvPlugIn { .. }
+                    | ControlSignal::PowerSetpoint { .. }
+                    | ControlSignal::SOCTarget { .. }
+            )),
+            "an EV still away the next day must not depart or charge from home, got {out:?}"
+        );
+        assert!(
+            matches!(actor.phase, DriverPhase::HomeUnplugged),
+            "the driver waits for an observed return instead of inventing a trip"
+        );
+    }
+
     /// A cancelled trip counts exactly once: a simulation whose step grid
     /// is not aligned to the departure minute can land a second step inside
     /// the departure-minute window (`minute_matches` spans one time
@@ -10094,6 +10535,49 @@ mod tests {
             Some(1.0),
             "one uncoverable trip must count as exactly one cancellation, even when a \
              second step lands inside the departure-minute window"
+        );
+    }
+
+    #[test]
+    fn tariff_rebuild_takeover_keeps_the_predecessor_soc_belief() {
+        use std::collections::HashMap;
+        use std::sync::Arc;
+
+        let (donor, equipment) =
+            make_seeded_ev_driver(ChargingStrategy::Immediate { target_soc: 1.0 }, 0.3);
+        let name = equipment.descriptor().name.clone();
+        let mut id_by_name = HashMap::new();
+        id_by_name.insert(name, EquipmentId(1));
+        let rng = seed_from_u64(42);
+        let predecessors = [donor.as_ref()];
+        let rebuilt = crate::dwelling::build_actors_from_seeds(
+            std::slice::from_ref(&equipment),
+            &[],
+            crate::dwelling::ActorPricing {
+                has_tariff: true,
+                price_schedule: Some(Arc::from(vec![0.10; 96])),
+                steps_per_day: 96,
+            },
+            &id_by_name,
+            &mut crate::dwelling::ActorSeedState {
+                rng: &rng,
+                next_stream: 0,
+                rebuilt: &predecessors,
+                mid_run_environment: None,
+                replaced_equipment_name: None,
+                replaced_equipment_seed: None,
+            },
+        )
+        .expect("the tariff rebuild constructs the driver");
+        assert_eq!(rebuilt.len(), 1);
+        let snapshot: EvDriverSnapshot =
+            postcard::from_bytes(&rebuilt[0].save_state().expect("rebuilt actor saves state"))
+                .expect("rebuilt actor snapshot decodes");
+        assert!(
+            (snapshot.estimated_soc - 1.0).abs() < 1e-12,
+            "a tariff rebuild (no replaced equipment) must keep the predecessor's SOC belief, \
+             got {}",
+            snapshot.estimated_soc
         );
     }
 }

@@ -992,3 +992,147 @@ class TestHvacControllerTelemetry:
             assert struct.pack("<d", observed_value) == struct.pack(
                 "<d", expected_value
             ), field
+
+
+class TestDuctSealingMutation:
+    def test_duct_distribution_readback_and_single_update(self):
+        from typing import get_type_hints
+
+        from conftest import make_dwelling
+
+        from hares import DuctDistributionDict
+        from hares._hares import HaresEquipmentError
+
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        before = dw.duct_distribution("Gas Furnace")
+        assert before is not None
+        assert set(before) == set(get_type_hints(DuctDistributionDict))
+        assert before["mode"] in {"static", "dynamic", "legacy"}
+        assert dw.duct_distribution("Electric Resistance Water Heater") is None
+        with pytest.raises(HaresEquipmentError, match="not found"):
+            dw.duct_distribution("NoSuch")
+
+        before_params = next(
+            entry["parameters"]
+            for entry in dw.resolved_model()["equipment"]
+            if entry["name"] == "Gas Furnace"
+        )
+        dse = dw.update_duct_sealing(
+            "Gas Furnace",
+            supply_leakage_frac=0.04,
+            return_leakage_frac=0.02,
+            dse=0.8,
+        )
+        assert dse == 0.8
+        after = dw.duct_distribution("Gas Furnace")
+        assert after is not None
+        assert after["mode"] == "static"
+        assert after["effective_duct_dse"] == 0.8
+        assert after["served_fraction"] == 0.8
+        assert after["duct_loss_fraction"] == 0.0
+        assert after["supply_leakage_frac"] == 0.04
+        assert after["return_leakage_frac"] == 0.02
+        assert after["fallback_served_fraction"] is None
+        after_params = next(
+            entry["parameters"]
+            for entry in dw.resolved_model()["equipment"]
+            if entry["name"] == "Gas Furnace"
+        )
+        assert after_params == before_params
+        assert (
+            dw.update_duct_sealing(
+                "Gas Furnace",
+                supply_leakage_frac=0.04,
+                return_leakage_frac=0.02,
+                dse=0.8,
+            )
+            == 0.8
+        )
+
+    def test_invalid_duct_sealing_updates_fail_closed_without_mutating(self):
+        from conftest import make_dwelling
+
+        from hares._hares import HaresEquipmentError
+
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        before_model = dw.resolved_model()
+        before = {
+            name: dw.duct_distribution(name)
+            for name in ("Gas Furnace", "Air Conditioner")
+        }
+
+        with pytest.raises(HaresEquipmentError, match="at least one"):
+            dw.update_duct_sealing("Gas Furnace")
+        with pytest.raises(HaresEquipmentError, match="at least one"):
+            dw.seal_all_ducts()
+        with pytest.raises(TypeError, match="unexpected keyword argument 'unknown'"):
+            dw.update_duct_sealing("Gas Furnace", unknown=1.0)  # pyright: ignore[reportCallIssue]
+
+        numeric_fields = (
+            "supply_leakage_frac",
+            "return_leakage_frac",
+            "supply_r_m2_k_w",
+            "return_r_m2_k_w",
+            "dse",
+        )
+        for field in numeric_fields:
+            with pytest.raises(TypeError, match=f"{field} must be a number, got bool"):
+                dw.update_duct_sealing("Gas Furnace", **{field: True})
+            with pytest.raises(TypeError, match=f"{field} must be a number, got bool"):
+                dw.seal_all_ducts(**{field: False})
+            with pytest.raises(TypeError, match=f"{field} must be a number"):
+                dw.update_duct_sealing(
+                    "Gas Furnace",
+                    **{field: "bad"},  # pyright: ignore[reportArgumentType]
+                )
+
+        bad_values = {
+            "supply_leakage_frac": (-0.01, 1.0, float("nan"), float("inf")),
+            "return_leakage_frac": (-0.01, 1.0, float("nan"), float("inf")),
+            "supply_r_m2_k_w": (0.0, -1.0, float("nan"), float("inf")),
+            "return_r_m2_k_w": (0.0, -1.0, float("nan"), float("inf")),
+            "dse": (0.0, -0.1, 1.01, float("nan"), float("inf")),
+        }
+        for field, values in bad_values.items():
+            for value in values:
+                with pytest.raises(HaresEquipmentError, match=field):
+                    dw.update_duct_sealing("Gas Furnace", **{field: value})
+
+        with pytest.raises(HaresEquipmentError, match="not found"):
+            dw.update_duct_sealing("NoSuch", dse=0.8)
+        with pytest.raises(HaresEquipmentError, match="no duct distribution"):
+            dw.update_duct_sealing(
+                "Electric Resistance Water Heater", dse=0.8
+            )
+
+        assert dw.resolved_model() == before_model
+        for name, distribution in before.items():
+            assert dw.duct_distribution(name) == distribution
+
+    def test_seal_all_ducts_is_atomic_and_counts_only_effective_changes(self):
+        from conftest import make_dwelling
+
+        from hares._hares import HaresEquipmentError
+
+        dw = make_dwelling(duration_s=300, time_res_s=60)
+        ducted = [
+            name
+            for name in dw.equipment_names()
+            if dw.duct_distribution(name) is not None
+        ]
+        assert "Gas Furnace" in ducted
+        assert "Air Conditioner" in ducted
+        before = {name: dw.duct_distribution(name) for name in ducted}
+
+        with pytest.raises(HaresEquipmentError, match="dse"):
+            dw.seal_all_ducts(dse=1.5)
+        for name in ducted:
+            assert dw.duct_distribution(name) == before[name]
+
+        count = dw.seal_all_ducts(dse=0.75)
+        assert count == len(ducted)
+        for name in ducted:
+            distribution = dw.duct_distribution(name)
+            assert distribution is not None
+            assert distribution["effective_duct_dse"] == 0.75
+        assert dw.seal_all_ducts(dse=0.75) == 0

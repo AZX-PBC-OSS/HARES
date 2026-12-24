@@ -98,6 +98,7 @@ impl HpCooler {
         hp_cfg: &HeatPumpCoolerConfig,
         is_mshp: bool,
     ) -> crate::Result<EquipmentConfig> {
+        let is_mini_split = is_mshp || hp_cfg.common.is_mini_split;
         let eir = hp_cfg
             .common
             .cooling_eir
@@ -151,7 +152,7 @@ impl HpCooler {
             fraction_load_served: hp_cfg.common.fraction_cooling_load_served,
             crankcase_heater_w: Some(hp_cfg.crankcase_heater_w.unwrap_or(0.0)),
             crankcase_heater_threshold_c: Some(hp_cfg.crankcase_heater_threshold_c.unwrap_or(
-                if is_mshp || hp_cfg.common.is_mini_split {
+                if is_mini_split {
                     MSHP_CRANKCASE_HEATER_THRESHOLD_C
                 } else {
                     ASHP_CRANKCASE_HEATER_THRESHOLD_C
@@ -159,10 +160,7 @@ impl HpCooler {
             )),
             crankcase_capacity_curve_coeffs: hp_cfg.crankcase_capacity_curve_coeffs,
             duct: hp_cfg.common.duct.clone(),
-            system_type: hp_cfg
-                .common
-                .is_mini_split
-                .then(|| "mini-split".to_string()),
+            system_type: is_mini_split.then(|| "mini-split".to_string()),
             startup_cd: None,
             plf_cd: hp_cfg.common.plf_cd,
             biquadratic_x1_min: hp_cfg.common.biquadratic_x1_min,
@@ -236,6 +234,32 @@ impl Equipment for HpCooler {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         self.inner.apply_hvac_controller(update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.inner.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.inner.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.inner.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.inner.apply_duct_sealing(update)?;
+        if changed {
+            self.ports = self.inner.ports().to_vec();
+        }
+        Ok(changed)
     }
 
     fn compressor_pair_id(&self) -> Option<&str> {
@@ -317,8 +341,16 @@ impl Equipment for HpCooler {
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
-        let typed_hp_cfg =
+        let mut typed_hp_cfg =
             require_typed_with_source_context::<HeatPumpCoolerConfig>(config, "Heat Pump Cooler")?;
+        // The constructor class is authoritative for mini-split semantics: a
+        // class-constructed MSHP cooler may carry a typed config whose
+        // `is_mini_split` is still at its serde default of false. Normalize it
+        // before validation and mapping so validation, speed derivation, stage
+        // tables and SHRs, and the generated fallback share one predicate.
+        if self.is_mshp {
+            typed_hp_cfg.common.is_mini_split = true;
+        }
         resolve_served_zone(config, self.descriptor.zone)?;
         typed_hp_cfg.validate()?;
         // An air-source or mini-split heat pump has no circulation pump: a
@@ -411,11 +443,17 @@ impl Equipment for HpCooler {
     }
 
     fn rollback_state(&mut self, state: &crate::EquipmentRollback) -> crate::ComponentRollback {
-        self.inner.rollback_state(state)
+        let status = self.inner.rollback_state(state);
+        if !matches!(status, crate::ComponentRollback::Corrupted(_)) {
+            self.ports = self.inner.ports().to_vec();
+        }
+        status
     }
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
-        self.inner.load_state(state)
+        self.inner.load_state(state)?;
+        self.ports = self.inner.ports().to_vec();
+        Ok(())
     }
 
     fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
@@ -454,6 +492,17 @@ impl Equipment for HpCooler {
 
     fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
         self.inner.drain_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.inner.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.inner.apply_continuity_state(state)
     }
 }
 
@@ -704,6 +753,32 @@ impl Equipment for GshpCooler {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         self.inner.apply_hvac_controller(update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.inner.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.inner.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.inner.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.inner.apply_duct_sealing(update)?;
+        if changed {
+            self.ports = self.inner.ports().to_vec();
+        }
+        Ok(changed)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1007,6 +1082,9 @@ impl Equipment for GshpCooler {
             )));
         };
         let status = self.inner.rollback_state(&wrapper.inner);
+        if !matches!(status, crate::ComponentRollback::Corrupted(_)) {
+            self.ports = self.inner.ports().to_vec();
+        }
         if matches!(status, crate::ComponentRollback::Restored) {
             self.core_output.clone_from(&wrapper.core_output);
             self.last_nominal_draw_w = wrapper.last_nominal_draw_w;
@@ -1016,6 +1094,7 @@ impl Equipment for GshpCooler {
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.inner.load_state(state)?;
+        self.ports = self.inner.ports().to_vec();
         // The outer unit publishes its own `core_output` (folded with the
         // loop-pump contribution in step), so the restore must rebuild it,
         // not only the inner's. The pump's contribution depends on live
@@ -1070,6 +1149,24 @@ impl Equipment for GshpCooler {
 
     fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
         self.inner.drain_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.inner.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.inner.apply_continuity_state(state)?;
+        self.last_nominal_draw_w = None;
+        super::super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.inner.core.hvac.effective_setpoints().cooling_c),
+        );
+        Ok(())
     }
 }
 
@@ -1313,6 +1410,32 @@ impl Equipment for WshpCooler {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         self.inner.apply_hvac_controller(update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.inner.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.inner.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.inner.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.inner.apply_duct_sealing(update)?;
+        if changed {
+            self.ports = self.inner.ports().to_vec();
+        }
+        Ok(changed)
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {
@@ -1587,6 +1710,9 @@ impl Equipment for WshpCooler {
             )));
         };
         let status = self.inner.rollback_state(&wrapper.inner);
+        if !matches!(status, crate::ComponentRollback::Corrupted(_)) {
+            self.ports = self.inner.ports().to_vec();
+        }
         if matches!(status, crate::ComponentRollback::Restored) {
             self.core_output.clone_from(&wrapper.core_output);
             self.last_nominal_draw_w = wrapper.last_nominal_draw_w;
@@ -1596,6 +1722,7 @@ impl Equipment for WshpCooler {
 
     fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
         self.inner.load_state(state)?;
+        self.ports = self.inner.ports().to_vec();
         // Same outer-field rebuild as the ground-source cooler: the unit
         // publishes its own `core_output` (pump-folded in step), so the
         // restore rebuilds it from the inner's restored, contract-valid
@@ -1645,6 +1772,24 @@ impl Equipment for WshpCooler {
 
     fn drain_warnings(&mut self, out: &mut Vec<hares_types::Warning>) {
         self.inner.drain_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        self.inner.capture_continuity_state()
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        self.inner.apply_continuity_state(state)?;
+        self.last_nominal_draw_w = None;
+        super::super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.inner.core.hvac.effective_setpoints().cooling_c),
+        );
+        Ok(())
     }
 }
 
@@ -2373,6 +2518,94 @@ mod tests {
         eq.step(&env, Duration::from_secs(60), &mut ports)
             .expect("the four-stage fallback cooler steps");
         assert!(ports.thermal[0].sensible_gain_w < 0.0);
+    }
+
+    /// The MSHP class flag is authoritative over a typed config's
+    /// serde-default `is_mini_split = false`: explicit stage tables, stage SHRs,
+    /// and the generated four-stage fallback all derive from the class.
+    #[test]
+    fn mshp_cooler_class_flag_drives_stage_derivation_and_stage_shrs() {
+        let env = cooling_env(28.0, 35.0);
+        let mut zone_map = hares_types::ZoneMap::new();
+        zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+
+        let mut explicit_typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        explicit_typed.common.is_mini_split = false;
+        explicit_typed.common.stage_cooling_capacities_w = Some(vec![4_000.0, 8_000.0]);
+        explicit_typed.common.stage_cooling_eirs = Some(vec![0.35, 0.33]);
+        explicit_typed.stage_shrs = Some(vec![0.78, 0.72]);
+        let mut explicit_cfg = EquipmentConfig::from_typed(
+            "mshp_class_two_stage".to_string(),
+            "MSHP Cooler".to_string(),
+            explicit_typed,
+        )
+        .unwrap();
+        explicit_cfg.zone_map = Some(zone_map.clone());
+
+        // Exercise the registry-resolved MSHP Cooler constructor as well as the
+        // direct wrapper below.
+        let registry = EquipmentRegistry::new();
+        let mut registered = registry
+            .create("MSHP Cooler", explicit_cfg.clone())
+            .expect("registry creates MSHP Cooler");
+        registered
+            .init(&explicit_cfg, &env)
+            .expect("class-constructed MSHP Cooler accepts explicit stages with flag false");
+
+        let mut explicit = HpCooler::mshp_cooler(explicit_cfg.clone());
+        explicit
+            .init(&explicit_cfg, &env)
+            .expect("explicit two-stage class MSHP cooler initializes");
+        assert_eq!(
+            explicit.inner.core.hvac.config.cooling_capacities_w.len(),
+            2
+        );
+        assert_eq!(
+            explicit.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal
+        );
+        assert_eq!(explicit.inner.core.stage_shrs, vec![0.78, 0.72]);
+
+        let mut fallback_typed = base_config()
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        fallback_typed.common.is_mini_split = false;
+        fallback_typed.common.stage_cooling_capacities_w = None;
+        fallback_typed.common.stage_cooling_eirs = None;
+        fallback_typed.stage_shrs = Some(vec![0.90, 0.85, 0.80, 0.75]);
+        let mut fallback_cfg = EquipmentConfig::from_typed(
+            "mshp_class_four_stage".to_string(),
+            "MSHP Cooler".to_string(),
+            fallback_typed,
+        )
+        .unwrap();
+        fallback_cfg.zone_map = Some(zone_map);
+
+        let mut fallback = HpCooler::mshp_cooler(fallback_cfg.clone());
+        fallback
+            .init(&fallback_cfg, &env)
+            .expect("class-constructed no-table MSHP Cooler builds the four-stage fallback");
+        assert_eq!(
+            fallback.inner.core.hvac.config.cooling_capacities_w,
+            vec![
+                8_000.0 * 0.48889,
+                8_000.0 * 0.66667,
+                8_000.0 * 0.84444,
+                8_000.0 * 1.2,
+            ],
+            "the fallback ladder must stay the four-stage mini-split ladder"
+        );
+        assert_eq!(
+            fallback.inner.core.hvac.config.speed_control_mode,
+            SpeedControlMode::VariableSpeedIdeal
+        );
+        assert_eq!(
+            fallback.inner.core.stage_shrs,
+            vec![0.90, 0.85, 0.80, 0.75],
+            "stage SHRs must match the generated four-stage fallback"
+        );
     }
 
     /// A single-stage mini-split cooler stays single-speed without expanding
@@ -4494,10 +4727,10 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_version_is_pinned_at_eight() {
-        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 8);
-        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 8);
-        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 8);
+    fn checkpoint_version_is_pinned_at_nine() {
+        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 9);
+        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 9);
+        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 9);
         let environment = cooling_env(26.0, 35.0);
         for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
             let cfg = cooler_config_with_controller(class, HvacControllerMetadata::default());
@@ -4506,8 +4739,8 @@ mod tests {
             let blob = eq.save_state().unwrap();
             assert_eq!(
                 u32::from_le_bytes(blob[..4].try_into().unwrap()),
-                8,
-                "{class}: checkpoint blob header must match AC version 8"
+                9,
+                "{class}: checkpoint blob header must match AC version 9"
             );
         }
     }
@@ -4718,6 +4951,171 @@ mod tests {
                 "{key} must resume bitwise on the first post-restore step"
             );
         }
+    }
+
+    fn port_zone_pairs(eq: &dyn Equipment) -> Vec<String> {
+        let mut pairs: Vec<_> = eq
+            .ports()
+            .iter()
+            .map(|p| format!("{:?}:{:?}", p.port_type, p.zone))
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    }
+
+    #[test]
+    fn cooler_wrapper_ports_follow_duct_sealing_updates_and_restores() {
+        use hares_types::{DuctDistributionMode, DuctSealingUpdate, PortType};
+
+        let env = dynamic_cooling_env();
+        for class in ["ASHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
+            let mut latent = dynamic_duct_config(Some(2), None);
+            latent.duct_supply_leakage_frac = None;
+            latent.duct_return_leakage_frac = None;
+            let cfg = dynamic_cooler_config(class, latent);
+            let mut eq = cooler_for_class(class, &cfg);
+            eq.init(&cfg, &env).unwrap();
+            let initial_ports = port_zone_pairs(&*eq);
+            let duct_humidity = format!("{:?}:{:?}", PortType::Humidity, Some(ZoneId(2)));
+            let served_humidity = format!("{:?}:{:?}", PortType::Humidity, Some(ZoneId(1)));
+            assert!(
+                initial_ports.contains(&duct_humidity),
+                "{class}: the static duct zone declares its humidity port"
+            );
+            let blob = eq.save_state().unwrap();
+            let rollback = eq.save_rollback_state().unwrap();
+
+            assert!(
+                eq.apply_duct_sealing(DuctSealingUpdate {
+                    supply_leakage_frac: Some(0.05),
+                    return_leakage_frac: Some(0.03),
+                    ..DuctSealingUpdate::default()
+                })
+                .unwrap(),
+                "{class}: completing dynamic geometry applies"
+            );
+            assert_eq!(
+                eq.duct_distribution().unwrap().mode,
+                DuctDistributionMode::Dynamic,
+                "{class}: leakage activation moves the unit to dynamic ducts"
+            );
+
+            assert!(
+                eq.apply_duct_sealing(DuctSealingUpdate {
+                    dse: Some(1.0),
+                    ..DuctSealingUpdate::default()
+                })
+                .unwrap(),
+                "{class}: an explicit DSE update applies"
+            );
+            assert_eq!(
+                eq.duct_distribution().unwrap().mode,
+                DuctDistributionMode::Static,
+                "{class}: an explicit DSE update leaves dynamic ducts"
+            );
+            let dropped_ports = port_zone_pairs(&*eq);
+            assert!(
+                !dropped_ports.contains(&duct_humidity),
+                "{class}: the outer ports must follow a duct-zone port drop; got {dropped_ports:?}"
+            );
+            assert!(
+                dropped_ports.contains(&served_humidity),
+                "{class}: the served zone keeps its humidity port"
+            );
+
+            eq.load_state(&blob).unwrap();
+            assert_eq!(
+                port_zone_pairs(&*eq),
+                initial_ports,
+                "{class}: load_state must resync the outer ports"
+            );
+
+            eq.apply_duct_sealing(DuctSealingUpdate {
+                dse: Some(1.0),
+                ..DuctSealingUpdate::default()
+            })
+            .unwrap();
+            assert!(!port_zone_pairs(&*eq).contains(&duct_humidity));
+            assert!(
+                matches!(
+                    eq.rollback_state(&rollback),
+                    crate::ComponentRollback::Restored
+                ),
+                "{class}: rollback restores the pre-update snapshot"
+            );
+            assert_eq!(
+                port_zone_pairs(&*eq),
+                initial_ports,
+                "{class}: rollback_state must resync the outer ports"
+            );
+        }
+    }
+
+    #[test]
+    fn mini_split_cooler_rejects_live_duct_sealing() {
+        let mut typed = dynamic_cooler_config("MSHP Cooler", dynamic_duct_config(Some(2), None))
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = true;
+        let cfg = EquipmentConfig::from_typed(
+            "MSHP Cooler".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        eq.init(&cfg, &dynamic_cooling_env()).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "mini-split heat pump cooler",
+        );
+    }
+
+    #[test]
+    fn mshp_cooler_rejects_live_duct_sealing_even_when_is_mini_split_flag_is_false() {
+        let mut typed = dynamic_cooler_config("MSHP Cooler", dynamic_duct_config(Some(2), None))
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .unwrap();
+        typed.common.is_mini_split = false;
+        let cfg = EquipmentConfig::from_typed(
+            "MSHP Cooler".to_string(),
+            "MSHP Cooler".to_string(),
+            typed,
+        )
+        .unwrap();
+        let mut eq = HpCooler::mshp_cooler(cfg.clone());
+        eq.init(&cfg, &dynamic_cooling_env()).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "class-constructed MSHP cooler with is_mini_split=false",
+        );
+
+        let mut sample_cfg =
+            crate::sample_config::sample_config_for_class("MSHP Cooler").expect("sample MSHP");
+        let mut sample_typed = sample_cfg
+            .typed::<crate::HeatPumpCoolerConfig>()
+            .expect("typed sample MSHP");
+        sample_typed.common.is_mini_split = false;
+        sample_cfg = EquipmentConfig::from_typed(
+            "MSHP Cooler".to_string(),
+            "MSHP Cooler".to_string(),
+            sample_typed,
+        )
+        .expect("typed MSHP config");
+        let mut zone_map = hares_types::ZoneMap::new();
+        zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+        sample_cfg.zone_map = Some(zone_map);
+        let registry = crate::EquipmentRegistry::new();
+        let mut reg_eq = registry
+            .create("MSHP Cooler", sample_cfg.clone())
+            .expect("create MSHP Cooler");
+        reg_eq
+            .init(&sample_cfg, &dynamic_cooling_env())
+            .expect("init MSHP Cooler");
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            reg_eq.as_mut(),
+            "registry-constructed MSHP cooler with is_mini_split=false",
+        );
     }
 
     fn cooler_config_with_controller(

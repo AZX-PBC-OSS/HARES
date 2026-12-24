@@ -26,8 +26,9 @@ use super::{
     HvacEquipment, HvacEquipmentType, RuntimeSetpointOverride, ThermostatMode,
     core_config::require_typed_with_source_context,
     duct_distribution::{
-        DuctDistributionInputs, DuctSeason, DynamicDuctDelivery, DynamicDuctResolution,
-        SimpleDynamicStep, evaluate_dynamic_step_delivery, resolve_simple_heating_dynamic,
+        DuctDistributionInputs, DuctDistributionSnapshot, DuctSeason, DynamicDuctDelivery,
+        DynamicDuctResolution, SimpleDynamicStep, evaluate_dynamic_step_delivery,
+        resolve_simple_heating_dynamic,
     },
     helpers::{
         HvacHelperTelemetryCaches, SimpleHeatingPreviewInputs, advance_simple_heating_dr_duration,
@@ -138,7 +139,9 @@ pub struct GasFurnace {
 /// are not the values this build writes and are refused.
 /// Version 5: the controller snapshot and finite demand-response duration
 /// persist alongside the runtime event band.
-const FURNACE_CHECKPOINT_VERSION: u32 = 5;
+/// Version 6: the postcard-safe duct-distribution snapshot persists the live
+/// duct configuration and resolved distribution; a v5 blob is refused.
+const FURNACE_CHECKPOINT_VERSION: u32 = 6;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FurnaceState {
@@ -164,6 +167,7 @@ struct FurnaceState {
     mode_override: Option<OperatingMode>,
     dr_level: DRLevel,
     dr_duration_remaining_s: Option<f64>,
+    duct: Option<DuctDistributionSnapshot>,
 }
 
 /// Slot caches for the furnace hot-loop telemetry writes and the shared HVAC
@@ -338,6 +342,34 @@ impl Equipment for ElectricFurnace {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.hvac.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.hvac.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.hvac.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.hvac.apply_duct_sealing_update(update)?;
+        if changed {
+            let needs_humidity = self.hvac.dynamic_ducts_active();
+            self.hvac
+                .rebuild_thermal_ports(&mut self.ports, needs_humidity);
+        }
+        Ok(changed)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -914,6 +946,44 @@ impl Equipment for ElectricFurnace {
         self.hvac.take_warnings(out);
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.last_nominal_draw_w = None;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &FurnaceState {
@@ -936,6 +1006,7 @@ impl Equipment for ElectricFurnace {
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
                 dr_duration_remaining_s: self.dr_duration_remaining_s,
+                duct: self.hvac.duct_checkpoint_snapshot(),
             },
             Self::checkpoint_version(),
             "ElectricFurnace",
@@ -975,6 +1046,10 @@ impl Equipment for ElectricFurnace {
             "ElectricFurnace",
             self.descriptor().id,
         )?;
+        let (duct, duct_modified) = match decoded.duct {
+            Some(snapshot) => (self.hvac.validate_duct_snapshot(snapshot)?, true),
+            None => (self.hvac.validate_initial_duct_snapshot()?, false),
+        };
         let supports_remote_dr = self
             .descriptor
             .control_capabilities
@@ -998,6 +1073,12 @@ impl Equipment for ElectricFurnace {
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
+        // The furnace checkpoint predates the separate mode-start field the
+        // cooling and heat-pump checkpoints carry. Every mode change goes
+        // through `set_mode`, which records the same instant in both fields,
+        // so restoring the start from the persisted switch keeps the resumed
+        // telemetry and minimum-cycle checks aligned with a continuous run.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
@@ -1012,6 +1093,14 @@ impl Equipment for ElectricFurnace {
         let _ = self.hvac.take_control_error();
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
+        if duct_modified {
+            self.hvac.commit_duct_snapshot(duct);
+        } else {
+            self.hvac.commit_initial_duct_snapshot(duct);
+        }
+        let needs_humidity = self.hvac.dynamic_ducts_active();
+        self.hvac
+            .rebuild_thermal_ports(&mut self.ports, needs_humidity);
         // The moment's assembled base restores with the draw it un-scales;
         // a non-finite or non-positive report is no base.
         self.last_nominal_draw_w = decoded
@@ -1308,6 +1397,34 @@ impl Equipment for GasFurnace {
 
     fn apply_hvac_controller(&mut self, update: HvacControllerUpdate) -> crate::Result<bool> {
         apply_simple_hvac_controller_update(&mut self.hvac, &self.descriptor, update)
+    }
+
+    fn supports_duct_sealing(&self) -> bool {
+        self.hvac.supports_duct_sealing()
+    }
+
+    fn duct_distribution(&self) -> Option<hares_types::ResolvedDuctDistribution> {
+        self.hvac.duct_distribution()
+    }
+
+    fn prepare_duct_sealing_update(
+        &self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<hares_types::ResolvedDuctDistribution> {
+        self.hvac.prepare_duct_sealing_update(update)
+    }
+
+    fn apply_duct_sealing(
+        &mut self,
+        update: hares_types::DuctSealingUpdate,
+    ) -> crate::Result<bool> {
+        let changed = self.hvac.apply_duct_sealing_update(update)?;
+        if changed {
+            let needs_humidity = self.hvac.dynamic_ducts_active();
+            self.hvac
+                .rebuild_thermal_ports(&mut self.ports, needs_humidity);
+        }
+        Ok(changed)
     }
 
     fn descriptor(&self) -> &EquipmentDescriptor {
@@ -1890,6 +2007,43 @@ impl Equipment for GasFurnace {
         self.hvac.take_warnings(out);
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.ideal_capacity_w = 0.0;
+        self.ideal_capacity_signal_arrived = false;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &FurnaceState {
@@ -1914,6 +2068,7 @@ impl Equipment for GasFurnace {
                 mode_override: self.mode_override,
                 dr_level: self.dr_level,
                 dr_duration_remaining_s: self.dr_duration_remaining_s,
+                duct: self.hvac.duct_checkpoint_snapshot(),
             },
             Self::checkpoint_version(),
             "GasFurnace",
@@ -1947,6 +2102,10 @@ impl Equipment for GasFurnace {
             "GasFurnace",
             self.descriptor().id,
         )?;
+        let (duct, duct_modified) = match decoded.duct {
+            Some(snapshot) => (self.hvac.validate_duct_snapshot(snapshot)?, true),
+            None => (self.hvac.validate_initial_duct_snapshot()?, false),
+        };
         let supports_remote_dr = self
             .descriptor
             .control_capabilities
@@ -1970,6 +2129,12 @@ impl Equipment for GasFurnace {
         self.hvac.thermostat_fsm.mode = decoded.mode;
         self.hvac.runtime.duty_cycle = decoded.duty_cycle;
         self.hvac.thermostat_fsm.last_mode_switch_at = decoded.last_mode_switch_at;
+        // The furnace checkpoint predates the separate mode-start field the
+        // cooling and heat-pump checkpoints carry. Every mode change goes
+        // through `set_mode`, which records the same instant in both fields,
+        // so restoring the start from the persisted switch keeps the resumed
+        // telemetry and minimum-cycle checks aligned with a continuous run.
+        self.hvac.thermostat_fsm.mode_start_at = decoded.last_mode_switch_at;
         self.hvac.thermostat_fsm.runtime_setpoints = decoded.runtime_setpoints;
         self.operating_mode = decoded.operating_mode;
         self.run_time_s = decoded.run_time_s;
@@ -1984,6 +2149,14 @@ impl Equipment for GasFurnace {
         let _ = self.hvac.take_control_error();
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
+        if duct_modified {
+            self.hvac.commit_duct_snapshot(duct);
+        } else {
+            self.hvac.commit_initial_duct_snapshot(duct);
+        }
+        let needs_humidity = self.hvac.dynamic_ducts_active();
+        self.hvac
+            .rebuild_thermal_ports(&mut self.ports, needs_humidity);
         self.hvac.runtime.last_speed_index = decoded.speed_index as usize;
 
         self.telemetry.insert(tk::FAN_KW, decoded.electric_w);
@@ -5655,10 +5828,38 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_version_is_pinned_at_five() {
-        assert_eq!(FURNACE_CHECKPOINT_VERSION, 5);
-        assert_eq!(<ElectricFurnace as Equipment>::checkpoint_version(), 5);
-        assert_eq!(<GasFurnace as Equipment>::checkpoint_version(), 5);
+    fn checkpoint_version_is_pinned_at_six() {
+        assert_eq!(FURNACE_CHECKPOINT_VERSION, 6);
+        assert_eq!(<ElectricFurnace as Equipment>::checkpoint_version(), 6);
+        assert_eq!(<GasFurnace as Equipment>::checkpoint_version(), 6);
+    }
+
+    #[test]
+    fn checkpoint_gate_refuses_the_previous_furnace_version_blob() {
+        let cfg = ef_config(10_000.0, 1.0);
+        let environment = env(18.0);
+        let mut source = ElectricFurnace::new(cfg.clone());
+        source.init(&cfg, &environment).unwrap();
+        let mut blob = source.save_state().unwrap();
+        let previous = FURNACE_CHECKPOINT_VERSION - 1;
+        assert_eq!(previous, 5, "the rejected prior furnace blob is v5");
+        blob[..4].copy_from_slice(&previous.to_le_bytes());
+        let mut restored = ElectricFurnace::new(cfg.clone());
+        restored.init(&cfg, &environment).unwrap();
+        let err = restored
+            .load_state(&blob)
+            .expect_err("a v5 furnace blob must be refused by the version gate");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("ElectricFurnace")
+                && msg.contains(&format!("blob={previous}"))
+                && msg.contains(&format!("expected={FURNACE_CHECKPOINT_VERSION}")),
+            "the refusal must name the equipment and both versions; got: {msg}"
+        );
+        assert!(
+            !msg.contains("postcard") && !msg.contains("deserialization failed"),
+            "the refusal must come from the version gate, not a postcard decode; got: {msg}"
+        );
     }
 
     fn corrupt_furnace_checkpoint(
@@ -5722,6 +5923,26 @@ mod tests {
                 "non-positive demand-response duration",
                 corrupt_furnace_checkpoint(&source, &valid, |state| {
                     state.dr_duration_remaining_s = Some(0.0);
+                }),
+            ),
+            (
+                "negative duct conductance in the duct snapshot",
+                corrupt_furnace_checkpoint(&source, &valid, |state| {
+                    let mut snapshot = source.hvac.duct_snapshot();
+                    snapshot.config.duct_supply_ua_w_k = Some(-1.0);
+                    state.duct = Some(snapshot);
+                }),
+            ),
+            (
+                "static duct shares exceed gross output in the duct snapshot",
+                corrupt_furnace_checkpoint(&source, &valid, |state| {
+                    let mut snapshot = source.hvac.duct_snapshot();
+                    snapshot.distribution =
+                        super::super::duct_distribution::DuctDistributionStateSnapshot::Static {
+                            served_fraction: 0.8,
+                            duct_loss_fraction: 0.5,
+                        };
+                    state.duct = Some(snapshot);
                 }),
             ),
         ];
@@ -6701,5 +6922,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn furnace_checkpoint_restore_preserves_mode_duration_and_min_on_blocking() {
+        use super::ThermostatMode;
+
+        fn with_min_cycle_times(mut cfg: EquipmentConfig) -> EquipmentConfig {
+            cfg.test_extras_mut()
+                .insert("min_on_time_s".into(), 120.0.into());
+            cfg.test_extras_mut()
+                .insert("min_off_time_s".into(), 180.0.into());
+            cfg
+        }
+        fn step_once(eq: &mut dyn Equipment, env: &EnvironmentState) {
+            eq.update_control(env);
+            let mut ports = PortSlots::from_declarations(eq.ports());
+            eq.step(env, Duration::from_secs(60), &mut ports)
+                .expect("furnace steps");
+        }
+
+        macro_rules! check_furnace {
+            ($ty:ty, $class:literal, $base_cfg:expr) => {{
+                let cfg = with_min_cycle_times($base_cfg);
+                let neutral = env(21.0);
+                let t0 = neutral.current_time;
+                let mut continuous = <$ty>::new(cfg.clone());
+                continuous.init(&cfg, &neutral).expect("furnace inits");
+                step_once(&mut continuous, &neutral);
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Deadband,
+                    "{}: precondition: neutral zone holds Deadband",
+                    $class
+                );
+
+                let mut cold = env(15.0);
+                cold.current_time = t0 + ChronoDuration::seconds(60);
+                step_once(&mut continuous, &cold);
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Heating,
+                    "{}: precondition: the cold zone starts a heating run",
+                    $class
+                );
+                let checkpoint = continuous.save_state().expect("checkpoint");
+
+                let mut restored = <$ty>::new(cfg.clone());
+                restored
+                    .init(&cfg, &neutral)
+                    .expect("restored furnace inits");
+                restored
+                    .load_state(&checkpoint)
+                    .expect("checkpoint restores");
+
+                let mut blocked = env(25.0);
+                blocked.current_time = t0 + ChronoDuration::seconds(120);
+                step_once(&mut continuous, &blocked);
+                step_once(&mut restored, &blocked);
+                for (label, eq) in [("continuous", &continuous), ("restored", &restored)] {
+                    assert_eq!(
+                        eq.hvac.thermostat_fsm.mode,
+                        ThermostatMode::Heating,
+                        "{}: {label} must hold Heating inside min_on_time_s",
+                        $class
+                    );
+                    assert_eq!(
+                        eq.telemetry().get(tk::MODE_DURATION_S),
+                        Some(60.0),
+                        "{}: {label} MODE_DURATION_S must count from the original mode start",
+                        $class
+                    );
+                }
+
+                let mut released = env(25.0);
+                released.current_time = t0 + ChronoDuration::seconds(180);
+                step_once(&mut continuous, &released);
+                step_once(&mut restored, &released);
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode, restored.hvac.thermostat_fsm.mode,
+                    "{}: restored and continuous modes agree once min_on_time_s elapses",
+                    $class
+                );
+                assert_eq!(
+                    continuous.telemetry().get(tk::MODE_DURATION_S),
+                    restored.telemetry().get(tk::MODE_DURATION_S),
+                    "{}: restored and continuous MODE_DURATION_S agree after release",
+                    $class
+                );
+                assert_eq!(
+                    restored.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Deadband,
+                    "{}: release turns the warm zone's heating off",
+                    $class
+                );
+            }};
+        }
+
+        check_furnace!(
+            ElectricFurnace,
+            "Electric Furnace",
+            ef_config(10_000.0, 1.0)
+        );
+        check_furnace!(GasFurnace, "Gas Furnace", gf_config(10_000.0, 0.8));
     }
 }

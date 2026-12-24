@@ -778,6 +778,37 @@ class ResolvedHvacControllerDict(TypedDict):
     remote_dr_addressable: bool | None
 
 
+DuctDistributionModeName = Literal["static", "dynamic", "legacy"]
+
+
+class DuctDistributionDict(TypedDict):
+    """The full resolved duct distribution read-back of an HVAC unit.
+
+    Read from ``Dwelling.duct_distribution(name)``. ``mode`` is
+    ``"static"``, ``"dynamic"``, or ``"legacy"``; ``effective_duct_dse`` is
+    the distribution system efficiency the unit applies; ``served_fraction``
+    and ``duct_loss_fraction`` are the static split's direct fractions;
+    ``supply_leakage_frac``, ``return_leakage_frac``, ``supply_r_m2_k_w``,
+    ``return_r_m2_k_w``, ``supply_ua_w_k``, and ``return_ua_w_k`` are the live
+    duct configuration values; and ``fallback_served_fraction`` is the
+    dynamic model's ASHRAE 152 fallback served fraction when it resolved, or
+    ``None`` when the fallback is unrepresentable or the unit is not
+    dynamic.
+    """
+
+    mode: DuctDistributionModeName
+    effective_duct_dse: float
+    served_fraction: float
+    duct_loss_fraction: float
+    supply_leakage_frac: float
+    return_leakage_frac: float
+    supply_r_m2_k_w: float
+    return_r_m2_k_w: float
+    supply_ua_w_k: float
+    return_ua_w_k: float
+    fallback_served_fraction: float | None
+
+
 class ResolvedEquipmentDict(TypedDict):
     """One equipment entry in the resolved-model read-back.
 

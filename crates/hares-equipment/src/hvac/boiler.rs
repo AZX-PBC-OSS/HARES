@@ -848,6 +848,43 @@ impl Equipment for ElectricBoiler {
         self.hvac.take_warnings(out);
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.last_nominal_draw_w = None;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        self.fluid_payload_seen = false;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &BoilerState {
@@ -1693,6 +1730,42 @@ impl Equipment for GasBoiler {
     fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
         out.append(&mut self.warnings);
         self.hvac.take_warnings(out);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        self.fluid_payload_seen = false;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -5106,5 +5179,22 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn boilers_reject_live_duct_sealing() {
+        let environment = env(20.0);
+        let cfg = eb_config(5_000.0, 1.0);
+        let mut electric = ElectricBoiler::new(cfg.clone());
+        electric.init(&cfg, &environment).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut electric,
+            "electric boiler",
+        );
+
+        let cfg = gb_config(5_000.0, 0.9);
+        let mut gas = GasBoiler::new(cfg.clone());
+        gas.init(&cfg, &environment).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(&mut gas, "gas boiler");
     }
 }

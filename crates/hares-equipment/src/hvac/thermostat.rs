@@ -879,6 +879,200 @@ impl ThermostatFsm {
         Ok(())
     }
 
+    /// Rejects a preserved effective setpoint pair whose gap is below the
+    /// replacement's required separation.
+    fn require_effective_gap(candidate: &ThermostatFsm, required_gap_c: f64) -> crate::Result<()> {
+        let effective = candidate.effective_setpoints();
+        let gap_c = effective.cooling_c - effective.heating_c;
+        if gap_c < required_gap_c {
+            return Err(HaresError::Control(format!(
+                "preserved setpoints heating {} C and cooling {} C have a {gap_c} C gap below \
+                 the replacement's required {required_gap_c} C {band_class:?} thermostat separation",
+                effective.heating_c,
+                effective.cooling_c,
+                band_class = candidate.thermostat.band_class,
+            )));
+        }
+        Ok(())
+    }
+
+    /// Validates and installs a preserved thermostat setpoint/schedule
+    /// snapshot on an initialized replacement, then resets the elapsed
+    /// thermostat timers and mode to the freshly initialized state.
+    ///
+    /// Only the axes both donor and replacement serve transfer; an axis the
+    /// donor does not serve keeps the replacement's configured state. The
+    /// replacement's configured thermostat band (`configured_hysteresis_c`),
+    /// configured band provenance, and `min_on_time_s` / `min_off_time_s` are
+    /// never replaced. A transferred runtime event band and the effective
+    /// setpoint pair are validated against the replacement's
+    /// [`ThermostatBandClass`] and required setpoint gap before any state
+    /// commits; a single-axis replacement reconciles its unserved static
+    /// partner axis to that gap, while a dual-axis replacement fails closed.
+    /// A rejection leaves the FSM unchanged.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Equipment`] for an out-of-band setpoint or unpaired
+    /// event deadband, [`HaresError::ThermostatBand`] for a band outside the
+    /// replacement class, and [`HaresError::Control`] when the effective
+    /// cooling-heating gap is below the replacement's required separation.
+    pub(crate) fn apply_preserved_continuity(
+        &mut self,
+        state: &super::continuity::HvacContinuityState,
+        replacement_axes: ThermostatAxes,
+    ) -> crate::Result<()> {
+        let mut candidate = self.clone();
+        let configured_band = self.configured_hysteresis_c;
+        let replacement_required_gap_c = self.configured_explicit_band_c.unwrap_or_else(|| {
+            ThermostatConfig {
+                hysteresis_c: configured_band,
+                ..self.thermostat
+            }
+            .min_setpoint_gap_c()
+        });
+
+        let (transfer_heating, transfer_cooling) = state.transferred_axes(replacement_axes);
+        if transfer_heating {
+            candidate.static_setpoints.heating_c = state.static_setpoints.heating_c;
+        }
+        if transfer_cooling {
+            candidate.static_setpoints.cooling_c = state.static_setpoints.cooling_c;
+        }
+
+        if let Some(schedule) = state.schedule_setpoints {
+            if transfer_heating && let Some(value) = schedule.heating_c {
+                Self::validate_setpoint_value("heating", HEATING_DISABLED_SETPOINT_C, value)?;
+            }
+            if transfer_cooling && let Some(value) = schedule.cooling_c {
+                Self::validate_setpoint_value("cooling", COOLING_DISABLED_SETPOINT_C, value)?;
+            }
+        }
+        let candidate_schedule = candidate.schedule_setpoints.unwrap_or_default();
+        let donor_schedule = state.schedule_setpoints.unwrap_or_default();
+        let merged_schedule = ScheduleSetpoints {
+            heating_c: if transfer_heating {
+                donor_schedule.heating_c
+            } else {
+                candidate_schedule.heating_c
+            },
+            cooling_c: if transfer_cooling {
+                donor_schedule.cooling_c
+            } else {
+                candidate_schedule.cooling_c
+            },
+            no_space_heating: if transfer_heating {
+                donor_schedule.no_space_heating
+            } else {
+                candidate_schedule.no_space_heating
+            },
+            no_space_cooling: if transfer_cooling {
+                donor_schedule.no_space_cooling
+            } else {
+                candidate_schedule.no_space_cooling
+            },
+        };
+        candidate.schedule_setpoints =
+            (merged_schedule != ScheduleSetpoints::default()).then_some(merged_schedule);
+
+        if let Some(runtime) = state.runtime_setpoints {
+            if runtime.deadband_c.is_some()
+                && runtime.heating_c.is_none()
+                && runtime.cooling_c.is_none()
+            {
+                return Err(HaresError::Equipment(
+                    "continuity runtime_setpoints carries an event deadband without a named \
+                     setpoint"
+                        .to_string(),
+                ));
+            }
+            if transfer_heating && let Some(value) = runtime.heating_c {
+                Self::validate_setpoint_value("heating", HEATING_DISABLED_SETPOINT_C, value)?;
+            }
+            if transfer_cooling && let Some(value) = runtime.cooling_c {
+                Self::validate_setpoint_value("cooling", COOLING_DISABLED_SETPOINT_C, value)?;
+            }
+        }
+        let donor_runtime = state.runtime_setpoints.unwrap_or_default();
+        let mut merged_runtime = RuntimeSetpointOverride {
+            heating_c: if transfer_heating {
+                donor_runtime.heating_c
+            } else {
+                None
+            },
+            cooling_c: if transfer_cooling {
+                donor_runtime.cooling_c
+            } else {
+                None
+            },
+            deadband_c: None,
+        };
+        let runtime_active =
+            merged_runtime.heating_c.is_some() || merged_runtime.cooling_c.is_some();
+        merged_runtime.deadband_c = if runtime_active {
+            donor_runtime.deadband_c
+        } else {
+            None
+        };
+        let event_band_c = merged_runtime.deadband_c;
+        candidate.runtime_setpoints = runtime_active.then_some(merged_runtime);
+
+        if let Some(band_c) = event_band_c {
+            validate_thermostat_band_c(candidate.thermostat.band_class, "deadband_c", band_c)?;
+        }
+        candidate.thermostat.hysteresis_c = event_band_c.unwrap_or(configured_band);
+        candidate.validate_setpoint_band()?;
+
+        let required_gap_c = event_band_c.unwrap_or(replacement_required_gap_c);
+        match replacement_axes {
+            ThermostatAxes::Both => Self::require_effective_gap(&candidate, required_gap_c)?,
+            ThermostatAxes::One(_) => {
+                candidate.static_setpoints = candidate
+                    .static_setpoints
+                    .reconcile_for_deadband_keeping_named(
+                        required_gap_c,
+                        replacement_axes.serves(ThermostatAxis::Heating),
+                        replacement_axes.serves(ThermostatAxis::Cooling),
+                    )?;
+                let effective = candidate.effective_setpoints();
+                if effective.cooling_c - effective.heating_c < required_gap_c {
+                    let reconciled = effective.reconcile_for_deadband_keeping_named(
+                        required_gap_c,
+                        replacement_axes.serves(ThermostatAxis::Heating),
+                        replacement_axes.serves(ThermostatAxis::Cooling),
+                    )?;
+                    match replacement_axes {
+                        ThermostatAxes::One(ThermostatAxis::Heating) => {
+                            candidate.static_setpoints.cooling_c = reconciled.cooling_c;
+                        }
+                        ThermostatAxes::One(ThermostatAxis::Cooling) => {
+                            candidate.static_setpoints.heating_c = reconciled.heating_c;
+                        }
+                        ThermostatAxes::Both => unreachable!("handled by the other match arm"),
+                    }
+                }
+                candidate.validate_setpoint_band()?;
+                Self::require_effective_gap(&candidate, required_gap_c)?;
+            }
+        }
+
+        candidate.mode = ThermostatMode::Deadband;
+        candidate.mode_start_at = None;
+        candidate.last_mode_switch_at = None;
+        candidate.profile_setpoints_resolved_at = None;
+        candidate.setpoint_violation_count = 0;
+        candidate.cross_tier_deadband_events = 0;
+        candidate.cross_tier_warned = false;
+        candidate.pending_cross_tier_warning = None;
+        #[cfg(feature = "observe")]
+        {
+            candidate.deadband_collision_count = 0;
+        }
+        candidate.deadband_collision_warned = false;
+        *self = candidate;
+        Ok(())
+    }
+
     pub fn effective_setpoints(&self) -> ThermalSetpoints {
         self.static_setpoints
             .with_schedule_override(self.schedule_setpoints)

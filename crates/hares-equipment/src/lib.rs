@@ -18,6 +18,7 @@ mod macros;
 pub mod battery;
 pub mod combustion;
 pub mod config;
+pub mod continuity;
 pub mod der1547;
 pub mod der1547_voltage;
 pub mod describe_fields;
@@ -30,6 +31,7 @@ pub mod inverter_limit;
 pub(crate) mod load_zone;
 pub mod ndinterp;
 pub(crate) mod pack_electrical;
+pub mod portable_heater;
 pub mod protocol_bridge;
 pub mod pv;
 pub mod raw_params;
@@ -113,6 +115,11 @@ pub use config::{
     equipment_id_from_config, normalize_enum_text, parse_zone_id_key, resolve_zip,
     typed_payload_reads, validate_typed_payload, validate_typed_payload_detailed,
 };
+pub use continuity::{
+    ApplianceContinuityState, BatteryContinuityState, EquipmentContinuityState, EvContinuityState,
+    EventBasedLoadContinuityState, EventBasedLoadPhase, HvacContinuityState, StateTransferPolicy,
+    WaterHeaterContinuityState, WetApplianceContinuityState,
+};
 pub use der1547::{
     Der1547Category, Der1547Controller, Der1547ControllerSnapshot, Der1547Overrides,
     Der1547Settings, Der1547SettingsSnapshot, Der1547State, Der1547Tables, Der1547Technology,
@@ -136,8 +143,9 @@ pub use generator::GeneratorEfficiencyCurvePoint;
 pub use hares_types::Telemetry;
 pub use hares_types::{CoreFlows, CoreOutput, CorePerformance, CoreState};
 pub use hares_types::{
-    HvacControllerConnectivity, HvacControllerMetadata, HvacControllerSnapshot,
-    HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability, ResolvedHvacController,
+    DuctDistributionMode, DuctSealingUpdate, HvacControllerConnectivity, HvacControllerMetadata,
+    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability,
+    ResolvedDuctDistribution, ResolvedHvacController,
 };
 pub use hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
@@ -802,6 +810,29 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Captures this equipment's validated first-law continuity state for a
+    /// live replacement that opted into [`StateTransferPolicy::Preserve`].
+    ///
+    /// `None` (the default) declares that this equipment class has no
+    /// continuity contract; a preserve replacement from it fails closed
+    /// before the roster commits.
+    fn capture_continuity_state(&self) -> Option<EquipmentContinuityState> {
+        None
+    }
+
+    /// Applies a captured continuity state to this initialized replacement.
+    ///
+    /// Implementations validate the whole candidate state before mutating any
+    /// live state, so a rejection leaves the replacement untouched. The
+    /// default fails closed for equipment classes without a continuity
+    /// contract, naming the class and the state domain.
+    fn apply_continuity_state(&mut self, state: &EquipmentContinuityState) -> Result<()> {
+        Err(continuity::continuity_mismatch_error(
+            self.descriptor(),
+            state,
+        ))
+    }
+
     /// Rename this equipment instance by updating its descriptor `name`.
     ///
     /// Called by `Dwelling::add_equipment` when auto-numbering colliding
@@ -1180,6 +1211,47 @@ pub trait Equipment: Send + Sync {
     fn apply_hvac_controller(&mut self, _update: HvacControllerUpdate) -> Result<bool> {
         Err(hares_types::HaresError::Control(format!(
             "{}: this equipment has no HVAC controller to update",
+            self.descriptor().name
+        )))
+    }
+
+    /// Whether this equipment accepts live duct-sealing updates.
+    ///
+    /// The default is `false` for equipment that models no duct distribution.
+    fn supports_duct_sealing(&self) -> bool {
+        false
+    }
+
+    /// The full resolved duct distribution read back for this HVAC unit, or
+    /// `None` for equipment that models no duct distribution.
+    fn duct_distribution(&self) -> Option<ResolvedDuctDistribution> {
+        None
+    }
+
+    /// Validates a live duct-sealing update without mutating any state,
+    /// returning the resolved distribution the update produces.
+    ///
+    /// The default fails closed for equipment that has no duct distribution to
+    /// update.
+    fn prepare_duct_sealing_update(
+        &self,
+        _update: DuctSealingUpdate,
+    ) -> Result<ResolvedDuctDistribution> {
+        Err(hares_types::HaresError::Equipment(format!(
+            "{}: this equipment has no duct distribution to update",
+            self.descriptor().name
+        )))
+    }
+
+    /// Commits a previously validated live duct-sealing update and returns
+    /// whether the duct distribution state changed.
+    ///
+    /// Implementations rebuild this unit's thermal and humidity port
+    /// declarations when the resolved distribution changes so the dwelling can
+    /// extend its port-slot layout monotonically.
+    fn apply_duct_sealing(&mut self, _update: DuctSealingUpdate) -> Result<bool> {
+        Err(hares_types::HaresError::Equipment(format!(
+            "{}: this equipment has no duct distribution to update",
             self.descriptor().name
         )))
     }

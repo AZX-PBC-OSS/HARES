@@ -2,8 +2,9 @@
 
 use hares_input::EquipmentSpec;
 use hares_types::FuelType;
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
+use pyo3::types::PyBool;
 use serde_json::{Map, json};
 
 use crate::py_enums::PyFuelType;
@@ -398,4 +399,150 @@ pub fn clothes_dryer_spec_from_py(
     insert_opt(&mut params, "zone_id", dryer.zone_id);
 
     make_spec("Clothes Dryer", &dryer.name, fuel_type, params, None)
+}
+
+// ---------------------------------------------------------------------------
+// PortableHeater
+// ---------------------------------------------------------------------------
+
+/// Plug-in portable resistance space heater (`Portable Heater`).
+#[pyclass(name = "PortableHeater", from_py_object)]
+#[derive(Debug, Clone)]
+pub struct PyPortableHeater {
+    #[pyo3(get)]
+    pub name: String,
+    #[pyo3(get)]
+    pub electrical_bus_id: Option<u16>,
+    #[pyo3(get)]
+    pub rated_power_w: f64,
+    #[pyo3(get)]
+    pub radiant_fraction: f64,
+    #[pyo3(get)]
+    pub local_setpoint_c: Option<f64>,
+    #[pyo3(get)]
+    pub deadband_c: f64,
+    #[pyo3(get)]
+    pub initial_on: bool,
+    #[pyo3(get)]
+    pub zone_id: Option<u16>,
+}
+
+fn extract_portable_heater_f64(arg: &str, obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    if obj.is_instance_of::<PyBool>() {
+        return Err(PyTypeError::new_err(format!(
+            "PortableHeater: {arg} must be a number, got bool"
+        )));
+    }
+    obj.extract::<f64>().map_err(|_| {
+        let type_name = obj
+            .get_type()
+            .name()
+            .map(|name| name.to_string())
+            .unwrap_or_else(|_| "?".to_string());
+        PyTypeError::new_err(format!(
+            "PortableHeater: {arg} must be a number, got {type_name}"
+        ))
+    })
+}
+
+fn extract_portable_heater_opt_f64(arg: &str, obj: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    if obj.is_none() {
+        return Ok(None);
+    }
+    extract_portable_heater_f64(arg, obj).map(Some)
+}
+
+fn extract_rated_power_w(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_portable_heater_f64("rated_power_w", obj)
+}
+
+fn extract_radiant_fraction(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_portable_heater_f64("radiant_fraction", obj)
+}
+
+fn extract_local_setpoint_c(obj: &Bound<'_, PyAny>) -> PyResult<Option<f64>> {
+    extract_portable_heater_opt_f64("local_setpoint_c", obj)
+}
+
+fn extract_deadband_c(obj: &Bound<'_, PyAny>) -> PyResult<f64> {
+    extract_portable_heater_f64("deadband_c", obj)
+}
+
+#[pymethods]
+impl PyPortableHeater {
+    #[new]
+    #[pyo3(signature = (name, rated_power_w, *, radiant_fraction=0.0, local_setpoint_c=None, deadband_c=1.0, initial_on=false, zone_id=None, electrical_bus_id=None))]
+    // PyO3 #[new] constructor must match the Python API parameter list.
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        name: String,
+        #[pyo3(from_py_with = extract_rated_power_w)] rated_power_w: f64,
+        #[pyo3(from_py_with = extract_radiant_fraction)] radiant_fraction: f64,
+        #[pyo3(from_py_with = extract_local_setpoint_c)] local_setpoint_c: Option<f64>,
+        #[pyo3(from_py_with = extract_deadband_c)] deadband_c: f64,
+        initial_on: bool,
+        zone_id: Option<u16>,
+        electrical_bus_id: Option<u16>,
+    ) -> PyResult<Self> {
+        if !rated_power_w.is_finite() || rated_power_w <= 0.0 {
+            return Err(PyValueError::new_err(
+                "PortableHeater: rated_power_w must be positive and finite",
+            ));
+        }
+        if !radiant_fraction.is_finite() || !(0.0..=1.0).contains(&radiant_fraction) {
+            return Err(PyValueError::new_err(
+                "PortableHeater: radiant_fraction must be within [0, 1]",
+            ));
+        }
+        if let Some(setpoint_c) = local_setpoint_c
+            && (!setpoint_c.is_finite()
+                || !(hares_physics::constants::SETPOINT_PLAUSIBILITY_MIN_C
+                    ..=hares_physics::constants::SETPOINT_PLAUSIBILITY_MAX_C)
+                    .contains(&setpoint_c))
+        {
+            return Err(PyValueError::new_err(
+                "PortableHeater: local_setpoint_c must be a finite plausible Celsius setpoint",
+            ));
+        }
+        hares_types::validate_thermostat_band_c(
+            hares_types::ThermostatBandClass::Cycling,
+            "deadband_c",
+            deadband_c,
+        )
+        .map_err(|err| PyValueError::new_err(format!("PortableHeater: {err}")))?;
+        Ok(Self {
+            name,
+            electrical_bus_id,
+            rated_power_w,
+            radiant_fraction,
+            local_setpoint_c,
+            deadband_c,
+            initial_on,
+            zone_id,
+        })
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PortableHeater(name={:?}, rated_power_w={}, radiant_fraction={})",
+            self.name, self.rated_power_w, self.radiant_fraction
+        )
+    }
+}
+
+pub fn portable_heater_spec_from_py(heater: &PyPortableHeater) -> PyResult<EquipmentSpec> {
+    let mut params = Map::new();
+    params.insert("rated_power_w".into(), json!(heater.rated_power_w));
+    params.insert("radiant_fraction".into(), json!(heater.radiant_fraction));
+    params.insert("deadband_c".into(), json!(heater.deadband_c));
+    params.insert("initial_on".into(), json!(heater.initial_on));
+    insert_opt(&mut params, "local_setpoint_c", heater.local_setpoint_c);
+    insert_opt(&mut params, "zone_id", heater.zone_id);
+    make_spec(
+        "Portable Heater",
+        &heater.name,
+        FuelType::Electric,
+        params,
+        None,
+    )
 }

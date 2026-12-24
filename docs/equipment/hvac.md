@@ -742,6 +742,29 @@ Asymmetric offset (OCHRE default 0.2):
 
 Minimum cycle time prevents rapid cycling via `last_mode_switch_at` timestamp.
 
+### Replacement Continuity
+
+Every thermostat-owning HVAC class supports `StateTransferPolicy::Preserve`
+(Rust) and `replace_equipment(..., transfer_state=True)` (Python). A
+replacement carries the donor's live thermostat setpoints, scheduled and
+runtime setpoint tiers, setpoint schedules with their mutable positions, and
+resolved setpoint provenance on the axes both donor and replacement serve; an
+axis the donor does not serve keeps the replacement's configured setpoint
+state. The replacement keeps its own configured thermostat band,
+`min_on_time_s`, and `min_off_time_s`; its elapsed anti-short-cycle, defrost,
+startup, speed-staging, and electric-resistance lockout timers, its sticky
+control/demand-response state, external capacity-fraction cap, disabled-speed
+state, and stale operational telemetry reset to the freshly initialized
+baseline, its thermostat mode starts in `Deadband`, and its immediate
+telemetry snapshot is finite. Thermal solver state and humidity ratios belong
+to the dwelling solvers and are unchanged by the replacement.
+A transferred runtime event band must fit the replacement thermostat's
+`ThermostatBandClass`, and the preserved setpoint pair must satisfy the
+replacement's required minimum gap: a single-axis replacement reconciles its
+unserved static partner axis to that gap, while a dual-axis replacement fails
+closed on a narrow merged pair. Incompatible state fails closed before the
+roster commits, leaving the dwelling bitwise unchanged.
+
 ---
 
 ## Dehumidifier
@@ -845,6 +868,21 @@ no modeled duct zone rather than attributing combined losses to the first
 zone. The resolved geometry and site coordinates survive autosizing through
 the `duct_keys` allowlist.
 
+Live duct sealing is available through `Dwelling::update_duct_sealing` and
+`Dwelling::seal_all_ducts` in Rust and the matching Python methods. The update
+validates every supplied leakage, R-value, and direct-DSE field before any
+unit mutates, applies fleet changes atomically, and returns the resolved
+effective DSE for one unit or the changed-unit count for a fleet.
+`Dwelling::duct_distribution` reads back the resolved mode, split, leakage,
+R-values, conductance, and optional dynamic-fallback served fraction. On any
+unit carrying a retained duct conductance (including a latent-dynamic unit
+still on the static tier), an R-value update recomputes that conductance so
+the new insulation takes effect independently of whether leakage activation
+arrives in the same or a later update. Ductless Room AC and mini-split units
+report `None` from the equipment `duct_distribution` read-back while
+retaining their internal unity distribution for physics and checkpointing;
+they reject sealing updates.
+
 The thermal solver prepares a `Copy` `DuctStepContext` (fan-off infiltration,
 directional mechanical supply and exhaust flows, and the config-only
 mechanical direction) and the step pipeline pushes it to every equipment
@@ -854,8 +892,14 @@ context until the next prepare. The internal `duct_infiltration_w` telemetry
 channel reports the served-zone duct-driven infiltration load, and
 `duct_loss_w` reports pre-duct airstream output minus net conditioned delivery
 (including duct-induced infiltration and interzone mixing), while
-`duct_infiltration_w` separately reports the infiltration component. Checkpoint
-and thermal snapshot formats are unchanged. The physics rationale and the
+`duct_infiltration_w` separately reports the infiltration component. A
+restored duct snapshot must declare the same live `sealing_supported`
+capability the unit derives; a mismatch fails closed before mutation. The
+global checkpoint and thermal snapshot formats are unchanged. Furnace,
+air-conditioner, and heat-pump-heater checkpoints persist the live duct
+snapshot at per-equipment versions 6, 9, and 10 respectively, with the
+air-conditioner version forwarded by heat-pump coolers; earlier per-equipment
+blobs are refused. The physics rationale and the
 intentional divergences from OCHRE and the EnergyPlus EMS `@Abs(Qducts)`
 shortcut are recorded in
 [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and

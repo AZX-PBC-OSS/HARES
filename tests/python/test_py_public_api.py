@@ -73,6 +73,7 @@ class TestAllConsistency:
             hares.IndirectTank,
             hares.CookingRange,
             hares.ClothesDryer,
+            hares.PortableHeater,
         }
         assert blueprint == expected_blueprint
 
@@ -331,6 +332,34 @@ class TestTypedHandles:
         assert_type(count, int)
         assert count == 2
 
+    def test_duct_distribution_typed_dict_handle(self) -> None:
+        from conftest import make_dwelling
+
+        dwelling = make_dwelling(duration_s=300, time_res_s=60)
+        distribution = dwelling.duct_distribution("Gas Furnace")
+        assert_type(distribution, hares.DuctDistributionDict | None)
+        assert distribution is not None
+        assert_type(distribution["mode"], hares.DuctDistributionModeName)
+        for key in (
+            "effective_duct_dse",
+            "served_fraction",
+            "duct_loss_fraction",
+            "supply_leakage_frac",
+            "return_leakage_frac",
+            "supply_r_m2_k_w",
+            "return_r_m2_k_w",
+            "supply_ua_w_k",
+            "return_ua_w_k",
+        ):
+            assert_type(distribution[key], float)
+        assert_type(distribution["fallback_served_fraction"], float | None)
+        assert dwelling.duct_distribution("Electric Resistance Water Heater") is None
+        dse = dwelling.update_duct_sealing("Gas Furnace", dse=0.8)
+        assert_type(dse, float)
+        assert dse == 0.8
+        count = dwelling.seal_all_ducts(dse=0.8)
+        assert_type(count, int)
+
     def test_resolved_electrical_service_typed_dict_handle(self) -> None:
         service: hares.ResolvedElectricalServiceDict = {
             "phase": "split_phase",
@@ -472,6 +501,9 @@ class TestDwellingInterface:
             "hvac_controller",
             "update_hvac_controller",
             "update_all_hvac_controllers",
+            "duct_distribution",
+            "update_duct_sealing",
+            "seal_all_ducts",
             "queue_end_use_control",
             "validate_control",
             "reset_with_seed",
@@ -1982,3 +2014,55 @@ class TestInternationalSurface:
 
     def test_required_service_ampacity_is_callable(self) -> None:
         assert callable(hares.required_service_ampacity)
+
+
+def test_portable_heater_handle_and_constructor_validation() -> None:
+    heater = hares.PortableHeater(
+        "Portable",
+        1500.0,
+        radiant_fraction=0.25,
+        local_setpoint_c=20.0,
+        deadband_c=1.5,
+        initial_on=True,
+        zone_id=1,
+    )
+    assert_type(heater, hares.PortableHeater)
+    assert_type(heater.name, str)
+    assert_type(heater.rated_power_w, float)
+    assert_type(heater.radiant_fraction, float)
+    assert_type(heater.local_setpoint_c, float | None)
+    assert_type(heater.deadband_c, float)
+    assert_type(heater.initial_on, bool)
+    assert_type(heater.zone_id, int | None)
+    assert_type(heater.electrical_bus_id, int | None)
+    assert heater.name == "Portable"
+    assert heater.rated_power_w == 1500.0
+    assert heater.radiant_fraction == 0.25
+    assert heater.local_setpoint_c == 20.0
+    assert heater.deadband_c == 1.5
+    assert heater.initial_on is True
+    assert heater.zone_id == 1
+    assert heater.electrical_bus_id is None
+    assert "PortableHeater" in repr(heater)
+
+    for bad_power in (0.0, -100.0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="rated_power_w"):
+            hares.PortableHeater("Bad", bad_power)
+    with pytest.raises(ValueError, match="radiant_fraction"):
+        hares.PortableHeater("Bad", 1500.0, radiant_fraction=1.5)
+    with pytest.raises(ValueError, match="deadband_c"):
+        hares.PortableHeater("Bad", 1500.0, deadband_c=0.0)
+    with pytest.raises(ValueError, match="local_setpoint_c"):
+        hares.PortableHeater("Bad", 1500.0, local_setpoint_c=float("nan"))
+
+
+def test_portable_heater_rejects_bool_for_numeric_keywords() -> None:
+    for flag in (True, False):
+        with pytest.raises(TypeError, match="rated_power_w"):
+            hares.PortableHeater("Bad", flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="radiant_fraction"):
+            hares.PortableHeater("Bad", 1500.0, radiant_fraction=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="local_setpoint_c"):
+            hares.PortableHeater("Bad", 1500.0, local_setpoint_c=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check
+        with pytest.raises(TypeError, match="deadband_c"):
+            hares.PortableHeater("Bad", 1500.0, deadband_c=flag)  # pyright: ignore[reportArgumentType]  # runtime rejection check

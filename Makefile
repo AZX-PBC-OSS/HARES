@@ -194,6 +194,7 @@ check-no-magic-config:
 	    crates/hares-equipment/src/ev \
 	    crates/hares-equipment/src/pv \
 	    crates/hares-equipment/src/generator.rs \
+	    crates/hares-equipment/src/portable_heater.rs \
 	    crates/hares-equipment/src/ventilation.rs \
 	    -type f ! -path '*/tests/*') || exit 1; \
 	for file in $$files; do \

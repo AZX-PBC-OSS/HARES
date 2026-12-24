@@ -540,8 +540,36 @@ Every typed equipment config class can enter a roster from Python:
   replaces.
 - `Dwelling.add_equipment(equipment)` adds a unit to the live roster, before the
   first step and mid-run.
-- `Dwelling.replace_equipment(name, equipment)` replaces the named live unit
-  with a fresh unit carrying the supplied configuration.
+- `Dwelling.replace_equipment(name, equipment, *, transfer_state=False)`
+  replaces the named live unit, initializing it fresh from the supplied
+  configuration by default. Passing `transfer_state=True` preserves supported
+  first-law continuity from the evicted unit before the roster commits: a
+  storage water heater replacement carries the volume-weighted mean tank
+  temperature and draw-schedule positions, a battery carries its stored energy
+  and pack state (conserving joules across a capacity change with a fresh
+  degradation anchor, adopting the replacement's configured connection limits,
+  inverter rating, and DER 1547 profile/rating, reconciling its DER 1547 run
+  state, and restarting transient output after a hardware or DER configuration
+  change), an EV carries its pack and DER state while adopting the replacement
+  charger hardware (resetting transient flow and V2L dispatch state when the
+  EVSE or pack hardware changes, and re-seeding the built-in driver's SOC
+  belief from the replacement's conserved SOC), and an HVAC unit carries
+  its live thermostat setpoints and setpoint schedules on the axes both units
+  serve (a single-axis replacement reconciles its unserved static partner
+  setpoint to the required gap; a dual-axis replacement fails closed on a
+  narrow merged pair) while resetting its equipment-local cycle, defrost,
+  startup, and lockout timers, sticky control/demand-response state, external
+  capacity-fraction cap, disabled-speed state, and stale operational telemetry,
+  and preserving the replacement's configured `min_on_time_s` and
+  `min_off_time_s`. Thermal and humidity solver state is never perturbed by
+  the replacement. A cooking
+  range or clothes dryer carries its active cycle clock proportionally onto the
+  replacement phase duration, preserving its stochastic random-stream position
+  and event-schedule cursors. An unsupported, cross-domain, or cross-appliance
+  state (including a battery or EV chemistry change, infeasible SOC bounds,
+  removing a latched DER 1547 trip, or HVAC `runtime_setpoints` incompatible
+  with the replacement thermostat class or required setpoint gap) raises and
+  leaves the dwelling unchanged.
 
 The accepted classes are the union `hares.BlueprintEquipmentInput` for
 blueprints and the wider `hares.EquipmentInput` for live mutations: all typed
@@ -550,21 +578,23 @@ HVAC configs (`GasFurnace`, `ElectricFurnace`, `AirConditioner`, `RoomAC`,
 `GSHPCooler`, `IdealHVAC`, `ElectricBaseboard`, `GasBoiler`, `ElectricBoiler`),
 all five water heaters (`GasWaterHeater`, `ElectricResistanceWH`,
 `HeatPumpWH`, `TanklessWaterHeater`, `IndirectTank`), both appliance configs
-(`CookingRange`, `ClothesDryer`), and for live mutations also `Battery`, `PV`,
-`EV`, `ProtocolBridge`, and `CustomEquipment`. The specialized `add_battery`,
-`add_pv`, `add_ev`, `add_ev_with_driver`, `add_protocol_bridge`, and
-`add_custom_equipment` methods keep their existing signatures and paths.
+(`CookingRange`, `ClothesDryer`), the plug-in `PortableHeater`, and for live
+mutations also `Battery`, `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment`.
+The specialized `add_battery`, `add_pv`, `add_ev`, `add_ev_with_driver`,
+`add_protocol_bridge`, and `add_custom_equipment` methods keep their existing
+signatures and paths.
 
-A typed HVAC, water-heater, or appliance config lowers through the shared spec
-pipeline in both entry points: defaults and DX resolution, `autosize=True`
-capacity and tank sizing, live fluid-loop allocation (an `IndirectTank` is
-coupled to a declared boiler fluid loop and never invents one), and schedule
-injection. `Battery`, `PV`, `EV`, `ProtocolBridge`, and `CustomEquipment` keep
-their specialized construction and host-equipment paths. Each accepted live mutation
-refreshes `Dwelling.resolved_model()` (including `hvac_controller`, `der_1547`,
-and `inverter_capacity_va`), `Dwelling.hvac_stage_table()`, and the live port
-table; a rejected mutation leaves the dwelling unchanged. A mid-run change may
-introduce a new `Thermal`, `Humidity` (including dynamic-duct heating), or
+A typed HVAC, water-heater, appliance, or portable-heater config lowers through
+the shared spec pipeline in both entry points: defaults and DX resolution,
+`autosize=True` capacity and tank sizing, live fluid-loop allocation (an
+`IndirectTank` is coupled to a declared boiler fluid loop and never invents
+one), and schedule injection. `Battery`, `PV`, `EV`, `ProtocolBridge`, and
+`CustomEquipment` keep
+their specialized construction and host-equipment paths. Each accepted live
+mutation refreshes `Dwelling.resolved_model()` (including `hvac_controller`,
+`der_1547`, and `inverter_capacity_va`), `Dwelling.hvac_stage_table()`, and
+the live port table; a rejected mutation leaves the dwelling unchanged. A
+mid-run change may introduce a new `Thermal`, `Humidity` (including dynamic-duct heating), or
 non-conflicting `Fluid` port, and introduces a new end use while the active
 report schema stays frozen and `RunMetrics` end-use accounting evolves.
 Removing or replacing equipment invalidates observation plans compiled
@@ -588,9 +618,19 @@ geometry and circulation-pump parameters. `CookingRange` accepts gas,
 electric, and induction declarations (`fuel_type`, `is_induction`), and
 `ClothesDryer` accepts gas and electric/heat-pump declarations (`fuel_type`,
 `vented`, `combined_energy_factor`); both accept annual energy, power/timing,
-and gain overrides. The physics is described in
-[equipment/hvac.md](equipment/hvac.md) and
-[equipment/water-heater.md](equipment/water-heater.md).
+and gain overrides. `PortableHeater` takes a required positive finite
+`rated_power_w` plus optional `radiant_fraction` (default `0.0`, in `[0, 1]`),
+`local_setpoint_c`, `deadband_c` (default `1.0`), `initial_on` (default
+`false`), `zone_id`, and `electrical_bus_id`; `rated_power_w`,
+`radiant_fraction`, `local_setpoint_c`, and `deadband_c` reject Python `bool`
+with `TypeError`; it models a plug-in resistance
+heater as a `PLUG_LOADS` internal gain with a pure-resistance `V^2` ZIP row,
+unity Joule heating split into convective and radiant gains, and no central
+HVAC, window-interlock, or seasonal COP participation. Its replacement is
+`Fresh` only: `replace_equipment(..., transfer_state=True)` fails closed. The
+physics is described in [equipment/hvac.md](equipment/hvac.md),
+[equipment/water-heater.md](equipment/water-heater.md), and
+[equipment/loads.md](equipment/loads.md).
 
 ## DER grid codes and live updates
 
@@ -820,6 +860,67 @@ dw.step()
 print(dw.telemetry().dr_non_addressable_signals)
 print(dw.telemetry().equipment()["remote_dr_addressable"])
 ```
+
+## Live duct sealing
+
+Ducted HVAC units (furnaces, central air conditioners, and heat-pump heaters
+and coolers) expose their live duct distribution and accept mid-simulation
+duct-sealing updates without replacing equipment. `Dwelling.duct_distribution(name)`
+returns a `DuctDistributionDict` for an HVAC unit with a duct distribution and
+`None` for equipment without one; an unknown name raises `HaresEquipmentError`:
+
+```python
+distribution: DuctDistributionDict | None = dw.duct_distribution("Gas Furnace")
+assert distribution is not None
+distribution = {
+    "mode": "static",                   # "static", "dynamic", or "legacy"
+    "effective_duct_dse": 0.8,
+    "served_fraction": 0.8,
+    "duct_loss_fraction": 0.0,
+    "supply_leakage_frac": 0.04,
+    "return_leakage_frac": 0.02,
+    "supply_r_m2_k_w": 1.0,
+    "return_r_m2_k_w": 1.0,
+    "supply_ua_w_k": 20.0,
+    "return_ua_w_k": 10.0,
+    "fallback_served_fraction": None,   # dynamic ASHRAE 152 fallback, None when unrepresentable
+}
+```
+
+`DuctDistributionDict` and `DuctDistributionModeName` are exported from
+`hares`. `update_duct_sealing(name, ...)` updates one unit's live duct
+configuration atomically and returns its effective distribution system
+efficiency verbatim: the static split's `served_fraction` for direct-DSE and
+static ASHRAE 152 units, `1.0` for a live dynamic-duct unit, and the legacy
+effective DSE for a legacy unit. `seal_all_ducts(...)` applies the same update
+to every ducted HVAC unit atomically and returns how many changed:
+
+```python
+dse: float = dw.update_duct_sealing(
+    "Gas Furnace",
+    supply_leakage_frac=0.04,
+    return_leakage_frac=0.02,
+    supply_r_m2_k_w=3.0,
+    return_r_m2_k_w=3.0,
+    dse=0.85,
+)
+changed: int = dw.seal_all_ducts(dse=0.85)
+```
+
+Omitted keywords leave the corresponding field unchanged; an empty update, a
+non-finite or out-of-range value (leakage outside `[0, 1)`, R-value `<= 0`,
+`dse` outside `(0, 1]`), an unknown name, or a non-ducted or non-HVAC target
+raises `HaresEquipmentError` without mutating the dwelling. Numeric keywords
+reject Python `bool` with `TypeError`. A valid update that changes nothing
+returns the current DSE or `0` without recording a replay blocker; an
+effective change records the equipment-changed replay blocker. On any unit
+carrying a retained duct conductance, including a latent-dynamic unit still on
+the static tier, an R-value update recomputes the matching conductance UA from
+the updated insulation, independently of whether leakage activation arrives in
+the same or a later update. Sealing or unsealing
+extends the live thermal and humidity port layout monotonically when a
+dynamic model or duct-loss share declares new zones, and a checkpoint restore
+rebuilds those ports so the restored dwelling resumes bit-identically.
 
 ## Natural ventilation
 
@@ -1075,7 +1176,8 @@ A custom equipment joins a dwelling one of two ways.
   non-callable is refused eagerly with `TypeError`.
 - `Dwelling.add_custom_equipment(equipment)` registers a built instance
   directly, `Dwelling.add_equipment(equipment)` passes it through the live
-  `EquipmentInput` dispatch, and `Dwelling.replace_equipment(name, equipment)`
+  `EquipmentInput` dispatch, and
+  `Dwelling.replace_equipment(name, equipment, *, transfer_state=False)`
   replaces an existing unit (including a custom one) by name. Every direct
   registration entrance assigns the final equipment id, injects the resolved
   electrical service and runs `init` before the roster commits, so a rejected
@@ -2125,6 +2227,25 @@ Maturin builds against the Python in the active virtualenv. Verify with
   exponential-backward-Euler operator", "The ideal-capacity solve nets the
   current step's environmental and non-HVAC port input vectors", and
   `docs/alignment/DIVERGENCES.md` D-067.
+
+- 2026-12-22: First-law equipment state continuity, live duct sealing, and
+  `PortableHeater`. No numeric output, frame, metric, resolved parameter, or
+  health value moved. All twelve golden manifests were re-captured cleanly
+  (`git_dirty: false`) at commit `02ed3bc9f` with bitwise-identical payloads
+  because the defaults tree gained the `[portable_heater]` ZIP row and
+  therefore a new provenance digest, and were verified with
+  `frame_golden -- compare-all` under both the default lane and
+  `-F dst`: `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst` (under `-F dst`),
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`. `CHECKPOINT_VERSION` stays `40`,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `9`, and
+  `HARESFS\0 ENVELOPE_VERSION` stays `3`; the furnace,
+  air-conditioner, and heater per-equipment checkpoints advance to `6`, `9`,
+  and `10`, and `PortableHeater` starts at version `1`.
 - 2026-12-21: Live equipment spec roster and additive resolved-parameter
   read-back. Gas, electric-resistance, and heat-pump storage water heaters now
   publish the configured `ua_w_per_k` and, when set, `jacket_r_value_m2_k_w`

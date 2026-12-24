@@ -3826,3 +3826,14 @@ the references' differing scopes.
   landing), `crates/hares-core/tests/dr_recovery_metering.rs`,
   `tests/bestest/timestep_sweep.rs`, `tests/bestest/mod.rs`, and
   `frame_golden compare-all` (default and `-F dst`).
+
+---
+
+## D-068: HARES models plug-in portable resistance heaters as standalone plug loads, while OCHRE has no portable-heater operating model
+
+- **Quantity:** how an electric plug-in portable space heater is represented and controlled.
+- **Reference behavior:** OCHRE's HPXML sample corpus includes a `<PortableHeater/>` fixture element, but OCHRE's equipment stack defines no portable-heater equipment class, ZIP row, control precedence, or thermal accounting for it; the reference has no equivalent operating model to align with.
+- **HARES behavior (since this change):** the dedicated `"Portable Heater"` class is registered as a `PLUG_LOADS` `InternalGain` in the `Independent` execution stage with a pure-resistance `V^2` ZIP row and unity Joule heating split by `radiant_fraction`. It accepts local thermostat, one-shot power-setpoint, sticky mode, load-fraction, and immediate power-limit control in a deterministic precedence order (with a dead bus or space-heating unavailable period forcing zero output), books electric input under plug loads, has a version 1 checkpoint, and never enters `SequentialHvacPlan`, the operable-window interlock, central heating setpoints, or seasonal HVAC COP and HSPF denominators. There is no compatibility toggle.
+- **Justification:** class (c), architecture and input-scope convention. HPXML supplies no electric portable-heater performance parameters, so a typed class with explicit rated power and siting represents the physical plug load directly without pretending it is central space-conditioning equipment.
+- **Measured impact:** no golden manifest payload moves; all twelve keep bitwise-identical payloads and are re-captured only for defaults provenance and git head metadata. The behavior is pinned by the dedicated equipment, physics, interlock, end-use, allocation, and Python tests listed in the Portable Heater physics decision in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md).
+- **Pinning tests:** `crates/hares-equipment/src/portable_heater.rs`, `crates/hares-physics/src/zip.rs`, `crates/hares-core/tests/live_equipment_spec.rs`, `crates/hares-core/tests/companion_interlock.rs`, `crates/hares-core/tests/natural_ventilation_stack.rs`, `crates/hares-core/tests/end_use_rollup.rs`, `crates/hares-core/tests/whole_step_allocation.rs`, `tests/python/test_equipment_zip_voltage_response.py`, `tests/python/test_py_equipment_mutation.py`, and `tests/python/test_py_dwelling_integration.py`.

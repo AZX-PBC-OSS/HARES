@@ -3,7 +3,10 @@
 use chrono::{DateTime, FixedOffset, NaiveDateTime, TimeZone};
 use hares_equipment::{BranchCircuitConfig, EquipmentConfig};
 use hares_input::EquipmentSpec;
-use hares_types::{DayFilter, ElectricalService, FuelType, PriceSignal, ResolvedHvacController};
+use hares_types::{
+    DayFilter, ElectricalService, FuelType, PriceSignal, ResolvedDuctDistribution,
+    ResolvedHvacController,
+};
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList, PyTuple};
@@ -258,6 +261,32 @@ pub(crate) fn resolved_hvac_controller_to_py<'py>(
     )?;
     dict.set_item("deadband_precision_c", controller.deadband_precision_c())?;
     dict.set_item("remote_dr_addressable", controller.remote_dr_addressable())?;
+    Ok(dict)
+}
+
+/// The resolved duct-distribution read-back as the uniform eleven-key dict
+/// `Dwelling.duct_distribution()` returns: the mode label, effective DSE,
+/// static split fractions, live leakage and R/UA values, and the dynamic
+/// model's `fallback_served_fraction` (`None` when unrepresentable).
+pub(crate) fn resolved_duct_distribution_to_py<'py>(
+    py: Python<'py>,
+    distribution: &ResolvedDuctDistribution,
+) -> PyResult<Bound<'py, PyDict>> {
+    let dict = PyDict::new(py);
+    dict.set_item("mode", distribution.mode.as_str())?;
+    dict.set_item("effective_duct_dse", distribution.effective_duct_dse)?;
+    dict.set_item("served_fraction", distribution.served_fraction)?;
+    dict.set_item("duct_loss_fraction", distribution.duct_loss_fraction)?;
+    dict.set_item("supply_leakage_frac", distribution.supply_leakage_frac)?;
+    dict.set_item("return_leakage_frac", distribution.return_leakage_frac)?;
+    dict.set_item("supply_r_m2_k_w", distribution.supply_r_m2_k_w)?;
+    dict.set_item("return_r_m2_k_w", distribution.return_r_m2_k_w)?;
+    dict.set_item("supply_ua_w_k", distribution.supply_ua_w_k)?;
+    dict.set_item("return_ua_w_k", distribution.return_ua_w_k)?;
+    dict.set_item(
+        "fallback_served_fraction",
+        distribution.fallback_served_fraction,
+    )?;
     Ok(dict)
 }
 

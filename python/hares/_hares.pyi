@@ -48,6 +48,12 @@ from ._hares_types import (
     DroopPowerReferenceName as DroopPowerReferenceName,
 )
 from ._hares_types import (
+    DuctDistributionDict as DuctDistributionDict,
+)
+from ._hares_types import (
+    DuctDistributionModeName as DuctDistributionModeName,
+)
+from ._hares_types import (
     ElectricalService as ElectricalService,
 )
 from ._hares_types import (
@@ -3582,6 +3588,38 @@ class ClothesDryer:
     def usage_multiplier(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
+class PortableHeater:
+    """Plug-in portable resistance space heater modeled as a plug load."""
+    def __init__(
+        self,
+        name: str,
+        rated_power_w: float,
+        *,
+        radiant_fraction: float = ...,
+        local_setpoint_c: float | None = ...,
+        deadband_c: float = ...,
+        initial_on: bool = ...,
+        zone_id: int | None = ...,
+        electrical_bus_id: int | None = ...,
+    ) -> None: ...
+    @property
+    def name(self) -> str: ...
+    @property
+    def electrical_bus_id(self) -> int | None: ...
+    @property
+    def rated_power_w(self) -> float: ...
+    @property
+    def radiant_fraction(self) -> float: ...
+    @property
+    def local_setpoint_c(self) -> float | None: ...
+    @property
+    def deadband_c(self) -> float: ...
+    @property
+    def initial_on(self) -> bool: ...
+    @property
+    def zone_id(self) -> int | None: ...
+    def __repr__(self) -> str: ...
+
 # ---------------------------------------------------------------------------
 # Water heater equipment types
 # ---------------------------------------------------------------------------
@@ -5685,8 +5723,35 @@ class Dwelling:
         is reported in `take_warnings()`: its control no longer applies."""
         ...
     def replace_equipment(
-        self, name: str, equipment: EquipmentInput
-    ) -> None: ...
+        self,
+        name: str,
+        equipment: EquipmentInput,
+        *,
+        transfer_state: bool = False,
+    ) -> None:
+        """Replace the named equipment.
+
+        ``transfer_state=False`` (the default) initializes the replacement
+        fresh from its own configuration. ``transfer_state=True`` transfers
+        supported first-law continuity state from the evicted equipment before
+        the roster commits: a storage water heater carries its volume-weighted
+        mean tank temperature and draw-schedule position, a battery carries
+        its stored energy and pack state, an EV carries its pack and DER
+        state while adopting the replacement charger hardware, and an HVAC
+        unit carries its live thermostat setpoints and setpoint schedules
+        while resetting its equipment-local cycle, defrost,
+        startup, and lockout timers and preserving the replacement's
+        configured ``min_on_time_s`` and ``min_off_time_s`` without
+        perturbing thermal or humidity solver state, and a cooking range or
+        clothes dryer carries its active cycle clock proportionally onto the
+        replacement's phase duration along with its random stream position
+        and event-schedule cursors. An unsupported, cross-domain, or
+        cross-appliance replacement, a chemistry change, infeasible SOC
+        bounds, removing a latched DER 1547 trip, an HVAC
+        ``runtime_setpoints`` value incompatible with the replacement
+        thermostat class or setpoint gap, or any other invalid state raises
+        and leaves the dwelling unchanged."""
+        ...
     def hvac_controller(self, name: str) -> ResolvedHvacControllerDict | None:
         """The live HVAC controller metadata and configured switching band of
         the named equipment, or ``None`` when the equipment is not a
@@ -5721,6 +5786,43 @@ class Dwelling:
         atomically, returning how many changed. Every target is validated
         read-only before any unit mutates, so a rejection leaves all units
         untouched."""
+        ...
+    def duct_distribution(self, name: str) -> DuctDistributionDict | None:
+        """The full resolved duct distribution of the named HVAC unit, or
+        ``None`` when the equipment is not an HVAC unit with a duct
+        distribution. Raises ``HaresEquipmentError`` for an unknown equipment
+        name."""
+        ...
+    def update_duct_sealing(
+        self,
+        name: str,
+        *,
+        supply_leakage_frac: float | None = None,
+        return_leakage_frac: float | None = None,
+        supply_r_m2_k_w: float | None = None,
+        return_r_m2_k_w: float | None = None,
+        dse: float | None = None,
+    ) -> float:
+        """Update the named ducted HVAC unit's live duct distribution
+        atomically, returning its effective distribution system efficiency
+        after the update. Omitted keywords leave the corresponding field
+        unchanged; an empty update, a non-finite or out-of-range value, an
+        unknown name, a non-ducted or non-HVAC target, or a bool numeric
+        argument raises without mutating the dwelling."""
+        ...
+    def seal_all_ducts(
+        self,
+        *,
+        supply_leakage_frac: float | None = None,
+        return_leakage_frac: float | None = None,
+        supply_r_m2_k_w: float | None = None,
+        return_r_m2_k_w: float | None = None,
+        dse: float | None = None,
+    ) -> int:
+        """Update every ducted HVAC unit's live duct distribution atomically,
+        returning how many changed. Every target is validated read-only before
+        any unit mutates, so a rejection leaves all units and the port-slot
+        layout untouched. A bool numeric argument raises ``TypeError``."""
         ...
     @overload
     def update_der(self, name: str, *, inverter_capacity_va: float) -> bool:

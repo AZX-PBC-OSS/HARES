@@ -128,6 +128,25 @@ Multi-phase cycles (e.g., washer: fill -> wash -> spin), the powers in W (SI):
   volume (`daily_hot_water_m3` on the spec) and drawn untempered through the
   water heater's appliance draw source
 
+### Replacement Continuity
+
+Every event-driven load (`Cooking Range`, `Microwave`, generic `EventBasedLoad`)
+and wet appliance (`Clothes Dryer`, `Clothes Washer`, `Dishwasher`) supports
+`StateTransferPolicy::Preserve` (Rust); the typed `Cooking Range` and
+`Clothes Dryer` Python configs expose the same path through
+`replace_equipment(..., transfer_state=True)`. A replacement carries the
+donor's active cycle clock proportionally onto its own
+phase duration: when the phase durations match, the exact donor clock carries
+over bit-stably; when they differ, the donor's phase fraction maps onto the
+replacement's duration. The donor's random stream identity and word position
+and its event-window and event-probability schedule cursors carry across with
+the cycle clock, so subsequent event arrivals and draws continue the donor's
+sequence. An inactive donor transfers the idle state, a cooldown with no
+cooldown phase on the replacement completes to idle, and negative, non-finite,
+out-of-range, or cross-appliance state fails closed before the roster commits,
+leaving the dwelling bitwise unchanged. The default `Fresh` policy keeps the
+replacement's freshly initialized cycle, stream position, and schedule cursors.
+
 ### Control Signals
 
 | Signal | Effect |
@@ -144,15 +163,58 @@ Multi-phase cycles (e.g., washer: fill -> wash -> spin), the powers in W (SI):
 - **Thermal**: sensible + latent gains to zone
 - **Fuel**: optional if `fuel_type != Electric`
 
+## Portable Heater
+
+**Source**: `crates/hares-equipment/src/portable_heater.rs`
+
+A dedicated plug-in portable resistance heater registered as `"Portable
+Heater"`. It is a `PLUG_LOADS` internal gain, not central space-conditioning
+equipment, so it never enters `SequentialHvacPlan`, never closes operable
+windows through the central-HVAC interlock, never takes central heating
+setpoints, and never contributes to seasonal HVAC COP or HSPF denominators.
+
+- **ZIP response**: pure resistance (`zp = 1.0, ip = 0.0, pp = 0.0`, unity
+  power factor, zero reactive coefficients) in `defaults/zip_parameters.toml`
+  and `zip_defaults_for_class`; rated and thermostat-driven draws scale as
+  `V^2`, while a one-shot `PowerSetpoint` is voltage-invariant.
+- **Heat**: unity Joule heating (`Q_sensible == P_elec`, latent zero), split
+  by `radiant_fraction` in `[0, 1]` into convective and radiant
+  `ThermalCategory::InternalGain` contributions.
+- **Configuration**: required finite positive `rated_power_w`; optional
+  `radiant_fraction` (default `0.0`), `local_setpoint_c`, `deadband_c`
+  (default `1.0`, cycling band range), `initial_on` (default `false`), and
+  `zone_id` (optional when the dwelling zone map resolves the instance; every
+  heater must resolve to a zone). Missing rated power, invalid values, and
+  non-finite values fail at init.
+- **Control precedence**: dead bus or space-heating unavailable period
+  (`Power Outage` / `No Space Heating`) (`0 W`), sticky `ModeOverride::Off`,
+  one-shot `PowerSetpoint` capped by rated power and the current limit,
+  sticky `ModeOverride(Heating | On)`, local thermostat with symmetric
+  hysteresis, then the `initial_on` latch. Sticky `LoadFraction` scales the
+  rated and thermostat paths; sticky `PowerLimit` caps immediately with no
+  ramp delay. `ModeOverrideRelease` clears the mode override without
+  releasing a power setpoint.
+- **Persistence**: `PortableHeaterState` version 1 stores the thermostat
+  latch, load fraction, power limit, mode override, pending power setpoint,
+  operating mode, and last published outputs; load validates every field and
+  rejects wrong versions and malformed blobs.
+- **Ports and telemetry**: electrical power and unity-power-factor reactive
+  power, plus the assigned zone's internal-gain thermal port. Steady-state
+  stepping uses cached telemetry slots and allocates no heap memory.
+- **Replacement**: `StateTransferPolicy::Preserve` is unsupported and fails
+  closed; the default `Fresh` policy replaces the unit normally.
+
+---
+
 ## Parameters and Overrides
 
 **Source**: `crates/hares-equipment/src/raw_params.rs`
 
-Each kind of load (scheduled load, event load, wet appliance) has one list
-of the parameters it reads and the kind each is read as (a number, text,
-true or false, a list of numbers), beside the constants its code reads them
-by; in debug and test builds a read of a key off its list, or as another
-kind, fails, so the list cannot fall behind the code. The dwelling's
+Each kind of load (scheduled load, event load, wet appliance, portable
+heater) has one list of the parameters it reads and the kind each is read as
+(a number, text, true or false, a list of numbers), beside the constants its
+code reads them by; in debug and test builds a read of a key off its list, or
+as another kind, fails, so the list cannot fall behind the code. The dwelling's
 equipment overrides use the same lists:
 
 - An override targets an equipment by key, applied in ascending

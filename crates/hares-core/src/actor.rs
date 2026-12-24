@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use hares_control::{DispatchRequest, DispatchTarget};
-use hares_equipment::PackPreconditioning;
+use hares_equipment::{Equipment, PackPreconditioning};
 use hares_types::{
     BusId, ControlCapabilities, EnvironmentState, EquipmentDescriptor, EquipmentId, HaresError,
     Telemetry, TelemetryField, ThermostatAxes, ZoneId,
@@ -136,6 +136,12 @@ pub trait Actor: Send + Sync + 'static {
     fn dispatch_targets(&self) -> &[ActorTarget] {
         &[]
     }
+
+    /// Seeds a freshly registered actor from the live equipment when it
+    /// joins after step 0. Equipment-bound actors override this when their
+    /// constructor's initial decision state would otherwise replay a plan
+    /// into the already-elapsed day. Default: no-op.
+    fn initialize_mid_run(&mut self, _equipment: &[&dyn Equipment], _env: &EnvironmentState) {}
 
     /// Re-resolve this actor's equipment binding against the dwelling's
     /// live name→id map.

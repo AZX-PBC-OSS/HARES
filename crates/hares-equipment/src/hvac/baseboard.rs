@@ -494,6 +494,41 @@ impl Equipment for ElectricBaseboard {
         self.hvac.take_warnings(out);
     }
 
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture(
+            &self.hvac.thermostat_fsm,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        super::continuity::apply(
+            &mut self.hvac,
+            state,
+            &self.descriptor,
+            hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
+        )?;
+        self.operating_mode = OperatingMode::Off;
+        self.run_time_s = 0.0;
+        self.use_ideal = false;
+        self.mode_override = None;
+        self.dr_level = DRLevel::Normal;
+        self.dr_duration_remaining_s = None;
+        super::continuity::publish_continuity_core_output(
+            &self.descriptor,
+            &mut self.core_output,
+            Some(self.hvac.effective_setpoints().heating_c),
+        );
+        super::continuity::publish_continuity_telemetry(
+            &mut self.telemetry,
+            &self.hvac.thermostat_fsm,
+        );
+        Ok(())
+    }
+
     fn save_state(&self) -> crate::Result<Vec<u8>> {
         try_save_versioned(
             &BaseboardState {
@@ -1909,5 +1944,29 @@ mod tests {
                 "{label}"
             );
         }
+    }
+
+    #[test]
+    fn electric_baseboard_rejects_live_duct_sealing() {
+        let cfg = config(3_000.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env(18.0)).unwrap();
+        crate::hvac::duct_distribution::assert_duct_sealing_unsupported(
+            &mut eq,
+            "electric baseboard",
+        );
+    }
+
+    #[test]
+    fn ductless_baseboard_reports_none_duct_distribution() {
+        let cfg = config(3_000.0);
+        let mut eq = ElectricBaseboard::new(cfg.clone());
+        eq.init(&cfg, &env(18.0)).unwrap();
+        assert!(!eq.supports_duct_sealing());
+        assert_eq!(
+            eq.duct_distribution(),
+            None,
+            "a ductless baseboard has no duct distribution and must return None"
+        );
     }
 }

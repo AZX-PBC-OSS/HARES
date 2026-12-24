@@ -326,6 +326,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Portable Heater Electric Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Protocol Bridge Electric Power (kW)",
     "nullable": false
   },
@@ -882,6 +887,11 @@
   {
     "arrow_type": "Float64",
     "name": "Pool Pump Mode (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Portable Heater Mode (-)",
     "nullable": true
   },
   {

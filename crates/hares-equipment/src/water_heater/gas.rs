@@ -12,7 +12,7 @@ use hares_types::{
     EquipmentDescriptor, EquipmentId, ExecutionStage, FluidNodeId, FluidType, FuelPower, FuelType,
     HaresError, HeatTransferDirection, LoopId, OperatingMode, PortContribution, PortDeclaration,
     PortSlots, ScheduleSource, ScheduleSourceState, Telemetry, TelemetryField, TelemetrySlotCache,
-    ThermalCategory, UsageGroup, demand_response_command, telemetry_keys as tk,
+    ThermalCategory, UsageGroup, Warning, demand_response_command, telemetry_keys as tk,
     validate_usage_multiplier,
 };
 use serde::{Deserialize, Serialize};
@@ -228,6 +228,9 @@ pub struct GasWH {
     siting: Siting,
     /// Tracks hourly/daily draw volumes for observer capture and invariant checks.
     draw_tracker: super::DrawVolumeTracker,
+    /// Runtime warnings raised by continuity application, drained by the
+    /// dwelling at replacement commit. Never checkpointed.
+    warnings: Vec<Warning>,
     telemetry_caches: GasWhTelemetryCaches,
 }
 
@@ -354,6 +357,7 @@ impl GasWH {
             hot_draw_temp_c: None,
             siting,
             draw_tracker: super::DrawVolumeTracker::new(),
+            warnings: Vec::new(),
             heat_injections_scratch: Vec::new(),
             telemetry_caches: GasWhTelemetryCaches::default(),
         }
@@ -416,6 +420,7 @@ impl GasWH {
         config: &EquipmentConfig,
         env: &EnvironmentState,
     ) -> crate::Result<()> {
+        self.warnings.clear();
         let c = config.require_typed::<GasWaterHeaterConfig>("Gas Water Heater")?;
         c.validate()?;
 
@@ -1197,6 +1202,64 @@ impl Equipment for GasWH {
 
     fn stored_energy_j(&self) -> Option<f64> {
         Some(self.tank.stored_energy_j())
+    }
+
+    fn drain_warnings(&mut self, out: &mut Vec<Warning>) {
+        out.append(&mut self.warnings);
+    }
+
+    fn capture_continuity_state(&self) -> Option<crate::EquipmentContinuityState> {
+        Some(super::continuity::capture_storage_continuity(
+            &self.tank,
+            self.draw_l_per_min_source.as_ref(),
+            self.mains_temp_c_source.as_ref(),
+            self.appliance_draw_source.as_ref(),
+        ))
+    }
+
+    fn apply_continuity_state(
+        &mut self,
+        state: &crate::EquipmentContinuityState,
+    ) -> crate::Result<()> {
+        let name = self.descriptor.name.clone();
+        let mean_tank_temp_c = super::continuity::apply_storage_continuity(
+            &name,
+            &mut self.tank,
+            self.max_tank_temp_c,
+            state,
+            super::continuity::StorageScheduleSources {
+                draw: &mut self.draw_l_per_min_source,
+                mains: &mut self.mains_temp_c_source,
+                appliance: &mut self.appliance_draw_source,
+            },
+            &mut self.warnings,
+        )?;
+        let burner_efficiency = self.telemetry.get(tk::BURNER_EFFICIENCY);
+        let burner_efficiency_source = self.telemetry.get(tk::BURNER_EFFICIENCY_SOURCE);
+        self.setpoint_c = self.configured_setpoint_c;
+        self.deadband_c = self.configured_deadband_c;
+        self.duty_cycle = 1.0;
+        self.mode_override = None;
+        self.burner_on = false;
+        self.dr_setpoint_offset_c = 0.0;
+        self.dr_load_fraction = 1.0;
+        self.dr_duration_remaining_s = None;
+        self.dr_level = DRLevel::Normal;
+        self.ctrl_load_fraction = 1.0;
+        self.runtime_usage_multiplier = 1.0;
+        self.draw_tracker = super::DrawVolumeTracker::new();
+        self.telemetry = default_telemetry();
+        self.tank.register_node_telemetry(&mut self.telemetry);
+        self.telemetry.insert(tk::TANK_AVG_TEMP_C, mean_tank_temp_c);
+        if let Some(value) = burner_efficiency {
+            self.telemetry.set(tk::BURNER_EFFICIENCY, value);
+        }
+        if let Some(value) = burner_efficiency_source {
+            self.telemetry.set(tk::BURNER_EFFICIENCY_SOURCE, value);
+        }
+        self.telemetry_caches = GasWhTelemetryCaches::default();
+        self.core_output = CoreOutput::default();
+        Ok(())
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {

@@ -338,10 +338,19 @@ pub static WET_APPLIANCE: RawParams = RawParams {
     ],
 };
 
+/// A dedicated plug-in portable heater.
+pub static PORTABLE_HEATER: RawParams = RawParams {
+    kind: "portable heater",
+    groups: &[crate::portable_heater::PORTABLE_HEATER_PARAMS],
+};
+
 /// The parameter list of the raw-parameter load registered as
 /// `ochre_class`, or `None` for a class that is not a raw-parameter load.
 #[must_use]
 pub fn raw_params_for_class(ochre_class: &str) -> Option<&'static RawParams> {
+    if ochre_class == "Portable Heater" {
+        return Some(&PORTABLE_HEATER);
+    }
     if crate::scheduled_load::CLASSES
         .iter()
         .any(|(class, _)| *class == ochre_class)
@@ -359,7 +368,12 @@ pub fn raw_params_for_class(ochre_class: &str) -> Option<&'static RawParams> {
 }
 
 /// Every load kind's list.
-pub const ALL: [&RawParams; 3] = [&SCHEDULED_LOAD, &EVENT_LOAD, &WET_APPLIANCE];
+pub const ALL: [&RawParams; 4] = [
+    &SCHEDULED_LOAD,
+    &EVENT_LOAD,
+    &WET_APPLIANCE,
+    &PORTABLE_HEATER,
+];
 
 #[cfg(test)]
 mod tests {
@@ -453,11 +467,12 @@ mod tests {
             .unwrap_or_default()
     }
 
-    fn one_class_per_kind() -> [(&'static str, &'static RawParams); 3] {
+    fn one_class_per_kind() -> [(&'static str, &'static RawParams); 4] {
         [
             ("Lighting", &SCHEDULED_LOAD),
             ("Cooking Range", &EVENT_LOAD),
             ("Clothes Washer", &WET_APPLIANCE),
+            ("Portable Heater", &PORTABLE_HEATER),
         ]
     }
 
@@ -494,10 +509,15 @@ mod tests {
 
     #[test]
     fn a_listed_key_read_as_its_kind_is_answered() {
-        for (class, _) in one_class_per_kind() {
+        for (class, params) in one_class_per_kind() {
             let config = raw_load(class, &[(KEY_ZONE_ID, ConfigValue::Float(2.0))]);
             assert_eq!(config.get_f64(KEY_ZONE_ID), Some(2.0), "{class}");
-            assert_eq!(config.get_f64("month_multiplier_11"), None, "{class}");
+            let absent_listed_key = if std::ptr::eq(params, &PORTABLE_HEATER) {
+                "deadband_c"
+            } else {
+                "month_multiplier_11"
+            };
+            assert_eq!(config.get_f64(absent_listed_key), None, "{class}");
         }
         let unlisted = raw_load("Not A Load", &[("anything", ConfigValue::Text("x".into()))]);
         assert_eq!(unlisted.get_str("anything"), Some("x"));
@@ -531,7 +551,15 @@ mod tests {
             ("sensible_gain_fraction", number(0.5)),
             ("latent_gain_fraction", number(0.1)),
         ];
-        let variants: Vec<Vec<(&str, ConfigValue)>> = if std::ptr::eq(params, &SCHEDULED_LOAD) {
+        let variants: Vec<Vec<(&str, ConfigValue)>> = if std::ptr::eq(params, &PORTABLE_HEATER) {
+            vec![vec![
+                ("rated_power_w", number(1500.0)),
+                ("radiant_fraction", number(0.25)),
+                ("local_setpoint_c", number(21.0)),
+                ("deadband_c", number(1.0)),
+                ("initial_on", ConfigValue::Bool(true)),
+            ]]
+        } else if std::ptr::eq(params, &SCHEDULED_LOAD) {
             let profile = |prefix: &'static str, max: &'static str| {
                 vec![(prefix, text("daily_profile")), (max, number(1.0))]
             };

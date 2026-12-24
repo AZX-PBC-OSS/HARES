@@ -644,6 +644,24 @@ pub struct HvacEquipment {
     pub(crate) duct_step_context_received: bool,
     /// Resolved duct distribution tier and dynamic model state.
     pub(crate) duct_distribution: super::duct_distribution::DuctDistributionState,
+    /// The live duct configuration retained from initialization so both live
+    /// duct-sealing updates and checkpoint snapshots resolve from one source
+    /// of truth.
+    pub(crate) duct_config: super::core_config::DuctConfig,
+    /// The design inputs the duct distribution was initialized with, retained
+    /// to recompute static ASHRAE 152 splits and dynamic geometry on a live
+    /// update. `None` for equipment whose init never resolved ducts.
+    pub(crate) duct_inputs: Option<super::duct_distribution::DuctDistributionInputs>,
+    /// Whether this unit accepts live duct-sealing updates. Ductless units
+    /// (Room AC, mini-splits, and non-duct-distribution HVAC classes) reject
+    /// them fail-closed.
+    pub(crate) duct_sealing_supported: bool,
+    /// The init-time duct snapshot. A checkpoint that omits the duct section
+    /// restores this baseline instead of persisting duplicate config.
+    pub(crate) duct_initial: super::duct_distribution::DuctDistributionSnapshot,
+    /// Whether a live duct-sealing update changed the duct state since init.
+    /// Only a modified duct state is persisted in the equipment checkpoint.
+    pub(crate) duct_modified: bool,
     /// One-shot diagnostic latch for the unknown-direction static fallback.
     pub(crate) dynamic_duct_direction_warned: OneShotFlag,
 }
@@ -667,6 +685,38 @@ impl HvacEquipment {
     pub fn reset_stochastic_state(&mut self) {
         self.thermostat_fsm.reset_schedule_sources();
         self.control_forced_off = false;
+    }
+
+    /// Resets every elapsed equipment-local timer, shared control baseline
+    /// (capacity fraction, speed disables, ideal-capacity override), and
+    /// transient step marker on a replacement that received preserved
+    /// thermostat continuity.
+    ///
+    /// Configured values (the startup Cd, speed-staging bounds, and thermostat
+    /// `min_on_time_s` / `min_off_time_s`) stay on the replacement; only
+    /// elapsed counters, shared control state, and previous-step state reset
+    /// to the freshly initialized baseline.
+    pub(crate) fn reset_continuity_timers(&mut self) {
+        self.runtime.duty_cycle = 0.0;
+        self.runtime.plf_state = 1.0;
+        self.runtime.startup.time_since_start_min = 0.0;
+        self.runtime.startup.was_on = false;
+        self.runtime.startup.reset_count = 0;
+        self.runtime.last_speed_index = 0;
+        self.runtime.last_speed_frac = 0.0;
+        self.runtime.time_at_current_speed_s = 0.0;
+        self.runtime.prev_zone_temp_c = None;
+        self.runtime.dr_setpoint_offset_c = 0.0;
+        self.runtime.non_hvac_input_w = 0.0;
+        self.runtime.heating_capacity_fractions.clear();
+        self.runtime.cooling_capacity_fractions.clear();
+        self.control.max_capacity_fraction = 1.0;
+        self.set_disabled_speeds(&[]);
+        self.force_ideal_capacity = false;
+        self.control_forced_off = false;
+        self.clear_control_preparation();
+        self.clear_duct_step_context();
+        let _ = self.take_control_error();
     }
 
     /// Schedule column indices referenced by the thermostat's setpoint
@@ -903,6 +953,11 @@ impl HvacEquipment {
             duct_step_context: hares_physics::duct_model::DuctStepContext::default(),
             duct_step_context_received: false,
             duct_distribution: super::duct_distribution::DuctDistributionState::Legacy,
+            duct_config: super::core_config::DuctConfig::default(),
+            duct_inputs: None,
+            duct_sealing_supported: false,
+            duct_initial: super::duct_distribution::DuctDistributionSnapshot::default(),
+            duct_modified: false,
             dynamic_duct_direction_warned: OneShotFlag::new(),
         }
     }

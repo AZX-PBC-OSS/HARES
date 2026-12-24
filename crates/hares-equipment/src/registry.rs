@@ -200,6 +200,8 @@ pub const CANONICAL_EQUIPMENT_NAMES: &[&str] = &[
     "Exterior Lighting",
     "Basement Lighting",
     "Garage Lighting",
+    // Dedicated plug loads
+    "Portable Heater",
     // Event-based loads
     "EventBasedLoad",
     "Clothes Washer",
@@ -236,6 +238,7 @@ impl EquipmentRegistry {
             errors: HashMap::new(),
         };
         crate::scheduled_load::register_with_registry(&mut registry);
+        crate::portable_heater::register_with_registry(&mut registry);
         crate::hvac::furnace::register_with_registry(&mut registry);
         crate::hvac::baseboard::register_with_registry(&mut registry);
         crate::hvac::boiler::register_with_registry(&mut registry);
@@ -655,6 +658,7 @@ pub fn config_type_for_class(class: &str) -> Option<&'static str> {
         }
         "EventBasedLoad" | "Cooking Range" | "Microwave" => Some("EventBasedLoad"),
         "Clothes Washer" | "Dishwasher" | "Clothes Dryer" => Some("WetAppliance"),
+        "Portable Heater" => Some("PortableHeater"),
         "Lighting" | "Plug Loads" | "Other" | "Refrigerator" | "Freezer" | "MELs" | "TV"
         | "Well Pump" | "Pool Pump" | "Pool Heater" | "Spa Pump" | "Spa Heater" | "Gas Grill"
         | "Gas Fireplace" | "Gas Lighting" | "Ceiling Fan" | "Indoor Lighting"
@@ -787,6 +791,9 @@ pub fn unavailable_period_rows(class: &str) -> &'static [UnavailableRow] {
         "Gas Grill" => rows!("fuel_loads_grill", VACANCY_OR_OUTAGE),
         "Gas Fireplace" => rows!("fuel_loads_fireplace", VACANCY_OR_OUTAGE),
         "Gas Lighting" => rows!("fuel_loads_lighting", VACANCY_OR_OUTAGE),
+        // A portable heater is setpoint-driven space heating and answers the
+        // space-heating row like central heating equipment.
+        "Portable Heater" => rows!("space_heating", OUTAGE_OR_NO_HEATING),
         // PV and generators are in no row and keep running; a protocol
         // bridge is not an end use; the remaining loads' columns are no
         // rows of the table.

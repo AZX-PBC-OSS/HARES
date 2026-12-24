@@ -13,6 +13,59 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: opt-in first-law equipment state continuity across live replacement.
+  `StateTransferPolicy::{Fresh, Preserve}` in Rust and keyword-only
+  `transfer_state=False` on `Dwelling.replace_equipment` in Python default to
+  fresh initialization. `Preserve` transfers the evicted unit's validated
+  physical state before the roster commits: a storage water heater carries its
+  volume-weighted mean tank temperature and draw schedule positions, a battery
+  carries stored energy and pack state while conserving joules across a
+  capacity change with a fresh degradation anchor, an EV carries its pack and
+  DER state while adopting the replacement charger hardware, an HVAC unit
+  carries its thermostat setpoints and setpoint schedules while resetting its
+  equipment-local cycle, defrost, startup, and lockout timers, and a cooking
+  range or clothes dryer carries its active cycle clock proportionally with
+  the donor's random-stream position and event-schedule cursors. During equipment
+  replacement, changed seeds rebuild built-in battery-management and EV-driver
+  actors on either policy, but those actors take over only under `Preserve`; an
+  unchanged seed with a surviving target keeps the existing actor under either
+  policy. Mid-run new EVs seed their fresh driver from the joining equipment, and
+  unsupported, cross-domain, invalid, chemistry-change, infeasible-SOC,
+  latched-trip, or incompatible-setpoint replacements fail closed with the
+  dwelling unchanged. The default `Fresh` path matches the prior replacement
+  contract. Global checkpoint, thermal snapshot, and filesystem envelope
+  versions are unchanged.
+
+- Added: live duct distribution read-back and duct sealing on `Dwelling`.
+  `Dwelling.duct_distribution(name)` returns the full resolved distribution
+  (mode, effective DSE, split fractions, leakage, R-values, conductances, and
+  optional dynamic ASHRAE 152 fallback),
+  `Dwelling.update_duct_sealing(name, ...)` updates one ducted unit atomically
+  and returns its `effective_duct_dse()` verbatim (the static served fraction,
+  `1.0` for a live dynamic-duct unit, or the legacy effective DSE), and
+  atomic `Dwelling.seal_all_ducts(...)` updates every ducted unit and returns
+  the changed count. A dynamic-duct R-value update recomputes the matching
+  duct conductance from the updated insulation, sealing and unsealing extend
+  the live thermal and humidity ports monotonically, and checkpoint restore
+  rebuilds those ports. Furnace, air-conditioner, and heater checkpoints
+  persist a postcard-safe duct snapshot at versions 6, 9, and 10 (the cooler
+  wrappers forward the air-conditioner version) while `CHECKPOINT_VERSION`,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION`, and `HARESFS\0 ENVELOPE_VERSION` stay
+  unchanged. Python exposes typed `DuctDistributionDict` and
+  `DuctDistributionModeName` read-back.
+
+- Added: dedicated `PortableHeater` equipment and the registered `"Portable
+  Heater"` equipment spec. The plug-in resistance heater applies a pure
+  impedance voltage-squared response, converts all served electric input to
+  convective and radiant internal gains, and supports local thermostat,
+  one-shot power-setpoint, sticky mode, load-fraction, and immediate
+  power-limit control with deterministic precedence. It remains outside
+  central HVAC planning, operable-window interlocks, and seasonal HVAC
+  efficiency accounting, books energy under plug loads, and has a versioned
+  equipment checkpoint. Python blueprint and live add/replace accept the
+  typed wrapper. Global checkpoint, thermal snapshot, and filesystem envelope
+  versions are unchanged.
+
 - Added: unified typed equipment lowering and transactional live roster
   mutation. `BlueprintEquipmentInput` and `EquipmentInput` accept every typed
   HVAC, water-heater, and appliance config wrapper, and
@@ -66,7 +119,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   telemetry channel, and the dead `seasonal_multiplier` helper is removed.
   `CHECKPOINT_VERSION` (`36`), the per-equipment HVAC checkpoint versions
   (`BASEBOARD` `4`, `FURNACE` `5`, `BOILER` `6`, `AC` `8`, `HEATER` `9`,
-  `IDEAL_HVAC` `4`), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`),
+  `IDEAL_HVAC` `4`; the live duct sealing entry above advances `FURNACE` to
+  `6`, `AC` to `9`, and `HEATER` to `10`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`5`),
   `HARESFS\0 ENVELOPE_VERSION` (`3`), `EnvironmentState`, and the Python API
   are unchanged, and the hot step stays allocation-free. Above-capacity
   single-airstream heating requests saturate at the actual reachable delivery

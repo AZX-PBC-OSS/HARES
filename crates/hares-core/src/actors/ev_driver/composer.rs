@@ -128,6 +128,14 @@ impl ChargingComposer {
             .unwrap_or(true)
     }
 
+    /// The number of gating preferences in the stack.
+    pub fn gate_count(&self) -> usize {
+        self.preferences
+            .iter()
+            .filter(|p| p.charging_allowed().is_some())
+            .count()
+    }
+
     /// The hysteresis latch of every gating preference, in stack order:
     /// the composer's decision state.
     pub fn gate_latches(&self) -> Vec<bool> {
@@ -144,11 +152,7 @@ impl ChargingComposer {
     /// `HaresError::Io` when the count differs from this stack's gating
     /// preferences: the latches were saved from another strategy.
     pub fn restore_gate_latches(&mut self, latches: &[bool]) -> Result<(), HaresError> {
-        let gates = self
-            .preferences
-            .iter()
-            .filter(|p| p.charging_allowed().is_some())
-            .count();
+        let gates = self.gate_count();
         if gates != latches.len() {
             return Err(HaresError::Io(format!(
                 "EV driver gate state holds {} latches but the charging strategy has {gates} gates",

@@ -99,6 +99,7 @@ from ._hares import (
     ParsedWeather,
     PeakPowerKw,
     PlugInPolicy,
+    PortableHeater,
     PortDeclaration,
     PortDirection,
     PortType,
@@ -180,6 +181,8 @@ from ._hares_types import (
     Der1547Overrides,
     Der1547Settings,
     DroopPowerReferenceName,
+    DuctDistributionDict,
+    DuctDistributionModeName,
     ElectricalService,
     ElectricalServiceName,
     ElectricalStandardName,
@@ -233,6 +236,7 @@ type BlueprintEquipmentInput = (
     | IndirectTank
     | CookingRange
     | ClothesDryer
+    | PortableHeater
 )
 
 type EquipmentInput = (
@@ -289,6 +293,8 @@ __all__ = [
     "Destination",
     "DispatchRequest",
     "DroopPowerReferenceName",
+    "DuctDistributionDict",
+    "DuctDistributionModeName",
     "DutyCycleComponent",
     # Core simulation
     "Dwelling",
@@ -375,6 +381,7 @@ __all__ = [
     "PortDeclaration",
     "PortDirection",
     "PortType",
+    "PortableHeater",
     "PriceSignalView",
     "Priority",
     "ProtocolBridge",

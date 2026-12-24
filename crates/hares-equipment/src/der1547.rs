@@ -1905,6 +1905,44 @@ impl Der1547Controller {
         Ok(())
     }
 
+    /// Reconciles a donor controller's checkpointed snapshot onto this
+    /// controller's configured profile and ratings, carrying the donor's run
+    /// state across through [`Self::reconfigure`].
+    ///
+    /// `donor_rating` is the donor controller's live rating the snapshot was
+    /// taken under (it is not persisted in the snapshot); `None` falls back to
+    /// this controller's rating for synthetic states that carry no donor
+    /// controller. The donor controller is reconstructed and validated under
+    /// that rating and this controller's service frequency before the profile
+    /// transition, so a rejected donor snapshot fails closed rather than
+    /// installing partial run state.
+    ///
+    /// # Errors
+    ///
+    /// `HaresError::Equipment` when the donor snapshot does not validate under
+    /// its own profile and rating, or when the replacement settings or rating
+    /// fail the validation [`Self::new`] applies.
+    pub(crate) fn reconcile_snapshot(
+        &self,
+        donor_snapshot: Der1547ControllerSnapshot,
+        donor_rating: Option<DerRating>,
+        owner: &str,
+    ) -> crate::Result<Der1547ControllerSnapshot> {
+        let donor_settings = donor_snapshot.settings.to_settings();
+        let mut donor = Self::new(
+            &donor_settings,
+            self.technology,
+            donor_rating.unwrap_or(self.rating),
+            owner,
+            self.service_nominal_freq_hz,
+        )?;
+        donor.restore_snapshot(donor_snapshot, owner)?;
+        if donor.settings != self.settings || donor.rating != self.rating {
+            donor.reconfigure(&self.settings, self.rating, owner)?;
+        }
+        Ok(donor.snapshot())
+    }
+
     /// Applies a live rating change, preserving the resolved profile and the
     /// run state. Equivalent to [`Self::reconfigure`] with the live
     /// settings.

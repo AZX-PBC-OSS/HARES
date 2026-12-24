@@ -28,7 +28,7 @@ use super::ocv::UNegTable;
 /// Tracks SOC reversals and counts completed cycles using the 3-point method.
 /// Per-cycle DOD amplitudes are stored separately so the degradation model can
 /// compute the `Σ(count_i × DOD_i²)` weighted cycle-damage term required by Smith 2017.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct RainflowCounter {
     /// SOC values at detected reversals (peaks and valleys).
     pub(crate) reversals: Vec<f64>,
@@ -297,7 +297,7 @@ mod deg_const {
 /// proportional to remaining sites (`dq_neg_ah`, Ah — the graphite anode's
 /// volume-change fatigue), with the same Arrhenius-in-time accumulation
 /// pattern the Li branch uses.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct DegradationState {
     // ---- Per-timestep accumulators (reset each day) ----
     /// Σ b1_ref · exp(−Ea_b1/R · (1/T − 1/T_ref)) · dt_day

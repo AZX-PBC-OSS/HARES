@@ -625,6 +625,9 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     // usage sites, the declared-variable declarations, and the
     // reporting-unit record fields)
     "crates/hares-equipment/src/battery/config.rs",
+    // Battery continuity copies the donor's published telemetry reporting
+    // names (telemetry-key constants).
+    "crates/hares-equipment/src/battery/continuity.rs",
     "crates/hares-equipment/src/battery/mod.rs",
     "crates/hares-equipment/src/ev/config.rs",
     "crates/hares-equipment/src/ev/mod.rs",
@@ -632,10 +635,14 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/ev/tests/auto_driver.rs",
     "crates/hares-equipment/src/ev/tests/charging_power.rs",
     "crates/hares-equipment/src/ev/tests/config_validation.rs",
+    // Reads the telemetry reporting key name (REACTIVE_POWER_KVAR).
+    "crates/hares-equipment/src/ev/tests/continuity.rs",
     "crates/hares-equipment/src/ev/tests/control_scheduling.rs",
     "crates/hares-equipment/src/ev/tests/demand_response_reactive.rs",
     "crates/hares-equipment/src/ev/tests/mod.rs",
     "crates/hares-equipment/src/ev/tests/telemetry_lifecycle.rs",
+    // Reads the telemetry reporting key name (ACTIVE_POWER_KW).
+    "crates/hares-equipment/src/event_load/continuity.rs",
     "crates/hares-equipment/src/event_load.rs",
     "crates/hares-equipment/src/generator.rs",
     "crates/hares-equipment/src/hvac/ac_config.rs",
@@ -643,6 +650,8 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/hvac/air_conditioner/tests/hot_loop_tests.rs",
     "crates/hares-equipment/src/hvac/baseboard.rs",
     "crates/hares-equipment/src/hvac/boiler.rs",
+    // Reads the telemetry reporting key name (ELECTRIC_KW).
+    "crates/hares-equipment/src/hvac/continuity.rs",
     "crates/hares-equipment/src/hvac/dehumidifier.rs",
     "crates/hares-equipment/src/hvac/equivalent_battery.rs",
     "crates/hares-equipment/src/hvac/furnace.rs",
@@ -668,6 +677,9 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/pv/tests/optics_bifacial.rs",
     "crates/hares-equipment/src/pv/tests/voltage_response.rs",
     "crates/hares-equipment/src/scheduled_load.rs",
+    // The portable heater writes the shared reporting-key telemetry names
+    // (ELECTRIC_KW, REACTIVE_POWER_KVAR) through cache fields mirroring them.
+    "crates/hares-equipment/src/portable_heater.rs",
     "crates/hares-equipment/src/ventilation.rs",
     "crates/hares-equipment/src/water_heater/gas.rs",
     "crates/hares-equipment/src/water_heater/heat_pump_wh.rs",

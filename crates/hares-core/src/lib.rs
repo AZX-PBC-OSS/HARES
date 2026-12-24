@@ -66,12 +66,17 @@ pub use environment::{
     EnvironmentInitOptions, EnvironmentManager, FORCE_PER_STEP_FORCING, FORCING_COMPUTATIONS,
     FORCING_NANOS, resample_weather,
 };
+pub use hares_equipment::{
+    BatteryContinuityState, EquipmentContinuityState, EvContinuityState, HvacContinuityState,
+    StateTransferPolicy, WaterHeaterContinuityState,
+};
 pub use hares_input::HvacStageTable;
 pub use hares_input::SimulationConfig;
 pub use hares_input::{InputRecord, InputRecordSource, InputRecords};
 pub use hares_types::{
-    HvacControllerConnectivity, HvacControllerMetadata, HvacControllerSnapshot,
-    HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability, ResolvedHvacController,
+    DuctDistributionMode, DuctSealingUpdate, HvacControllerConnectivity, HvacControllerMetadata,
+    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability,
+    ResolvedDuctDistribution, ResolvedHvacController,
 };
 #[cfg(feature = "profiling")]
 pub use health::{ActorTiming, ActorTimings};

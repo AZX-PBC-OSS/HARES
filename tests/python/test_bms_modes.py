@@ -13,6 +13,7 @@ from hares import (
     BmsScheduleWindow,
     ChargingStrategy,
     DepartureConstraint,
+    Dwelling,
     GridExportRule,
     StormWatchTrigger,
 )
@@ -419,3 +420,70 @@ def test_battery_rejects_a_non_control_bms_mode_type() -> None:
             inverter_ac_limit_w=5000.0,
             bms_mode=5,  # pyright: ignore[reportArgumentType]  # verify the runtime rejection
         )
+
+
+def test_replace_battery_takes_over_bms_state_only_with_transfer_state() -> None:
+    from conftest import make_dwelling
+
+    from hares import Battery
+
+    mode = {
+        "SelfConsumption": {
+            "min_soc": 0.1,
+            "max_soc": 0.95,
+            "solar_only_charging": False,
+        }
+    }
+
+    def built() -> Dwelling:
+        dwelling = make_dwelling(
+            duration_s=7200, time_res_s=900, metrics=False, verbosity=-1
+        )
+        dwelling.add_battery(
+            Battery(
+                "Bat",
+                capacity_j=36_000_000,
+                max_charge_w=5000.0,
+                max_discharge_w=5000.0,
+                bms_mode=mode,
+            )
+        )
+        for _ in range(3):
+            dwelling.step()
+        return dwelling
+
+    bms = "BatteryManagementActor:Bat"
+    preserved = built()
+    fresh = built()
+    before_preserved = preserved.telemetry().actors()[bms]
+    before_fresh = fresh.telemetry().actors()[bms]
+    assert before_preserved == before_fresh
+
+    preserved.replace_equipment(
+        "Bat",
+        Battery(
+            "Bat",
+            capacity_j=36_000_000,
+            max_charge_w=6000.0,
+            max_discharge_w=5000.0,
+            bms_mode=mode,
+        ),
+        transfer_state=True,
+    )
+    assert preserved.telemetry().actors()[bms] == before_preserved, (
+        "Preserve must take over the evicted BMS actor's decision state and telemetry"
+    )
+
+    fresh.replace_equipment(
+        "Bat",
+        Battery(
+            "Bat",
+            capacity_j=36_000_000,
+            max_charge_w=6000.0,
+            max_discharge_w=5000.0,
+            bms_mode=mode,
+        )
+    )
+    assert fresh.telemetry().actors()[bms] != before_fresh, (
+        "Fresh must rebuild the BMS actor without the evicted actor's stale state"
+    )

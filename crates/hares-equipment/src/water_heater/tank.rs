@@ -317,6 +317,40 @@ impl StratifiedTank {
         &self.node_temps_c
     }
 
+    /// Volume-weighted mean temperature across all tank nodes [°C].
+    ///
+    /// Computed against the top node as a stable reference so a uniform
+    /// profile returns that temperature exactly (a plain weighted sum can
+    /// round a uniform 100 C profile just below the range limit).
+    pub fn volume_weighted_mean_temp_c(&self) -> f64 {
+        let total_volume_m3: f64 = self.node_volumes_m3.iter().sum();
+        if total_volume_m3 <= 0.0 {
+            return 0.0;
+        }
+        let reference_c = self.node_temps_c.first().copied().unwrap_or(0.0);
+        let weighted_delta_c: f64 = self
+            .node_temps_c
+            .iter()
+            .zip(&self.node_volumes_m3)
+            .map(|(&temp_c, &volume_m3)| (temp_c - reference_c) * volume_m3)
+            .sum::<f64>()
+            / total_volume_m3;
+        reference_c + weighted_delta_c
+    }
+
+    /// Sets every node to `temp_c` verbatim, preserving the tank's configured
+    /// node count and volumes. Used by first-law continuity replacement; the
+    /// temperature is validated finite before any node changes. The prior
+    /// profile's conduction loss no longer describes the overwritten profile,
+    /// so the skin-loss channels reset to their fresh-init baseline.
+    pub fn set_uniform_temperature_c(&mut self, temp_c: f64) -> Result<()> {
+        validate_finite("temp_c", temp_c)?;
+        self.node_temps_c.fill(temp_c);
+        self.last_skin_loss_w = 0.0;
+        self.applied_skin_loss_w = 0.0;
+        Ok(())
+    }
+
     #[cfg(test)]
     pub fn node_temps_mut(&mut self) -> &mut [f64] {
         &mut self.node_temps_c

@@ -18,7 +18,7 @@ use hares_equipment::{
     ElectricBaseboardConfig, EquipmentConfig, EquipmentRegistry, HvacSetpointConfig,
     IdealHvacConfig, RoomAcConfig,
 };
-use hares_types::{ControlCapabilities, ControlSignal, OperatingMode};
+use hares_types::{ControlCapabilities, ControlSignal, OperatingMode, telemetry_keys as tk};
 
 mod common;
 
@@ -836,6 +836,110 @@ fn water_heater_and_ventilation_fan_do_not_close_the_windows() {
     assert!(
         active_ventilation_steps > 0,
         "the fixture must exercise an active ventilation-only fan"
+    );
+}
+
+/// A portable resistance heater is a plug load, not central HVAC: it runs
+/// in the Independent stage, never closes the operable windows, and ignores
+/// central heating setpoint changes.
+#[test]
+fn portable_heater_does_not_close_the_windows_and_ignores_central_setpoints() {
+    let mut dwelling = synthetic_interlock_dwelling(5.0, 39.0, 0.0, true);
+    let mut spec =
+        common::sample_equipment_spec("Portable Heater", "Portable Heater", serde_json::json!({}));
+    spec.parameters
+        .insert("initial_on".into(), serde_json::json!(true));
+    spec.parameters
+        .insert("rated_power_w".into(), serde_json::json!(1500.0));
+    spec.parameters
+        .insert("radiant_fraction".into(), serde_json::json!(0.25));
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("portable heater adds live");
+
+    {
+        let heater = dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Portable Heater")
+            .expect("portable heater is live");
+        assert_eq!(heater.descriptor().end_use, hares_types::EndUse::PLUG_LOADS);
+        assert_eq!(
+            heater.descriptor().stage,
+            hares_types::ExecutionStage::Independent
+        );
+        assert!(heater.thermostat_axes().is_none());
+        assert!(heater.hvac_load_fraction().is_none());
+        assert!(!heater.preview_hvac_call(dwelling.latest_env()));
+    }
+
+    let portable_power = |dwelling: &Dwelling| {
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Portable Heater")
+            .and_then(|eq| eq.telemetry().get(tk::ELECTRIC_KW))
+            .expect("portable heater reports electric power")
+    };
+
+    for step in 0..4 {
+        let result = dwelling.step().expect("portable-heater step succeeds");
+        assert_eq!(
+            result.hvac_heating_w, 0.0,
+            "step {step}: the portable heater is not HVAC heating delivery"
+        );
+        assert!(
+            dwelling
+                .thermal_solver()
+                .last_prepared_natural_vent_flow_m3_s()
+                > 0.0,
+            "step {step}: the portable heater must not close the operable windows"
+        );
+        assert!(
+            dwelling
+                .thermal_solver()
+                .component_gains()
+                .natural_vent_m3_s
+                > 0.0,
+            "step {step}: integrated airflow stays open while the portable heater runs"
+        );
+        assert_eq!(portable_power(&dwelling), 1500.0);
+    }
+
+    let central_hvac = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| {
+            eq.descriptor().end_use == hares_types::EndUse::HVAC_HEATING
+                && eq.descriptor().stage == hares_types::ExecutionStage::Thermal
+        })
+        .map(|eq| eq.descriptor().name.clone())
+        .expect("the synthetic interlock dwelling carries central heating");
+    dwelling
+        .apply_control_validated(
+            &central_hvac,
+            ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(38.0),
+                cooling_setpoint_c: Some(39.0),
+                deadband_c: Some(0.0),
+            },
+            None,
+        )
+        .expect("central heating setpoint accepts");
+    let before = portable_power(&dwelling);
+    let mut central_called = false;
+    for _ in 0..8 {
+        let central_step = dwelling.step().expect("central-call step succeeds");
+        assert_eq!(
+            portable_power(&dwelling).to_bits(),
+            before.to_bits(),
+            "a central heating setpoint change must not change the portable heater output"
+        );
+        central_called |= central_step.hvac_heating_w > 0.0;
+    }
+    assert!(
+        central_called,
+        "the central unit calls after its setpoint change"
     );
 }
 
