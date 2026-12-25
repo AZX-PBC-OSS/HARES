@@ -2189,9 +2189,14 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `economizer_shoulder_season`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
   `leap_year_february_900s`, `month_boundary_billing_3600s`,
-  `resstock_2025_fleet`, and `weather_wrap_900s`. `CHECKPOINT_VERSION`,
-  `THERMAL_SNAPSHOT_SCHEMA_VERSION`, `ENVELOPE_VERSION`, the ASHRAE bands and
-  tolerances, `THRESHOLD_RATIO`, and `ACCEPTED_RATIOS` are unchanged.
+  `resstock_2025_fleet`, and `weather_wrap_900s`. The same change re-pinned six
+  BESTEST outputs by 1-3 ULP: Case 640 heating load and energy (1 ULP), Case
+  900 heating load and energy (2 ULP) and cooling load (1 ULP), and Case 900FF
+  minimum zone temperature (3 ULP); every other active pin, including 195 and
+  395, is unchanged (causal record: `tests/bestest/mod.rs::zero_ulp_pin`).
+  `CHECKPOINT_VERSION`, `THERMAL_SNAPSHOT_SCHEMA_VERSION`, `ENVELOPE_VERSION`,
+  the ASHRAE bands and tolerances, `THRESHOLD_RATIO`, and `ACCEPTED_RATIOS`
+  are unchanged.
 
 - 2026-12-24: Every real HVAC class now runs solver-driven load-to-setpoint
   control at every timestep, retiring the sub-300 s proportional-band duty and

@@ -14295,6 +14295,38 @@ mod tests {
         );
     }
 
+    /// An inert column candidate must not mark the step inert while a
+    /// PerStepTarp diagonal correction still runs the combined legacy operator.
+    #[test]
+    fn inert_column_candidate_is_not_inert_when_diagonal_corrections_run() {
+        let env = env_for_temp(24.0, 33.0);
+        let mut solver = inert_placeholder_solver(&env, 0.0);
+        solver.config.film_coefficient_model = FilmCoefficientModel::PerStepTarp;
+        solver.config.interior_convection_injections = vec![InteriorConvectionInjection {
+            surface_state_index: 1,
+            zone_state_index: 0,
+            area_m2: TARP_TEST_AREA_M2,
+            tilt_deg: 90.0,
+            static_r_film_int_m2_k_w: TARP_TEST_STATIC_R_FILM,
+            c_surface_j_k: TARP_TEST_C_SURFACE,
+            c_zone_j_k: TARP_TEST_C_ZONE,
+        }];
+        solver.max_diag_couplings = 2;
+        solver.per_boundary_static_r_film = vec![TARP_TEST_STATIC_R_FILM];
+        solver.per_injection_cos_tilt = vec![libm::cos(90.0_f64.to_radians())];
+        solver.x = DVector::from_vec(vec![20.0, 40.0]);
+        solver.lwr_coupling_buf = vec![(1, 2, 5.0, 20.0)];
+
+        solver.build_coupling().unwrap();
+
+        assert!(solver.coupling_buf.is_empty());
+        assert!(!solver.diag_coupling_buf.is_empty());
+        assert!(
+            !solver.coupling_is_inert,
+            "a non-empty diagonal correction must keep the step non-inert"
+        );
+    }
+
     /// When only inert zero-transfer placeholder columns are emitted, the
     /// solver stays on the uncoupled operator while preserving the two-term
     /// `[external_w, 0.0]` thermal-balance gain layout and an empty committed

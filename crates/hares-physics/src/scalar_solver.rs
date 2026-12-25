@@ -112,6 +112,9 @@ pub struct ScalarSolveErrorWithContext<C> {
     pub last_context: Option<C>,
 }
 
+/// Formats only the underlying [`ScalarSolveError`]; callers that need the
+/// carried context should include [`ScalarSolveErrorWithContext::last_context`]
+/// in their diagnostic.
 impl<C> core::fmt::Display for ScalarSolveErrorWithContext<C> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         core::fmt::Display::fmt(&self.error, f)

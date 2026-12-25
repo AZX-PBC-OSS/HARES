@@ -1111,7 +1111,7 @@ fn evaluate_live_window_skin(
             t_zone_c,
             wind_speed_m_s,
             wind_dir_deg,
-            (t_zone_c, f64::NAN),
+            (f64::NAN, f64::NAN),
         ));
     }
     if delta_t == 0.0 {
@@ -1168,7 +1168,7 @@ fn evaluate_live_window_skin(
             t_zone_c,
             wind_speed_m_s,
             wind_dir_deg,
-            (t_zone_c, f64::NAN),
+            (f64::NAN, f64::NAN),
         ));
     }
     let (y_lo, y_hi) = if delta_t > 0.0 {
@@ -3744,6 +3744,43 @@ mod tests {
         assert!(
             message.contains("window surface 100") && message.contains("non-finite residual"),
             "non-finite endpoint failure must carry surface and residual context, got: {message}"
+        );
+    }
+
+    /// A non-finite input must report the unknown solved surface as NaN rather
+    /// than mislabeling the finite zone temperature in the `t_surface` slot.
+    #[test]
+    fn live_window_skin_non_finite_input_diagnostic_reports_unknown_surface() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        let err = evaluate_live_window_skin(&info, &mut prep, &window, f64::NAN, 3.0, 180.0, 21.0)
+            .expect_err("non-finite input temperature must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("non-finite outdoor or zone temperature")
+                && message.contains("t_zone=21 C")
+                && message.contains("t_surface=NaN C"),
+            "non-finite input failure must keep t_zone and mark t_surface unknown, got: {message}"
         );
     }
 

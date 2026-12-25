@@ -2832,34 +2832,7 @@ pub fn coalesce_column_couplings(
 ) -> Result<()> {
     out.clear();
     if let [coupling] = raw {
-        if coupling.state_idx >= state_dim {
-            return Err(StateSpaceError::CouplingStateIndexOutOfBounds {
-                index: 0,
-                state_idx: coupling.state_idx,
-                state_dim,
-            });
-        }
-        if coupling.input_col >= input_dim {
-            return Err(StateSpaceError::CouplingInputIndexOutOfBounds {
-                index: 0,
-                input_col: coupling.input_col,
-                input_dim,
-            });
-        }
-        if !coupling.conductance_w_k.is_finite() {
-            return Err(StateSpaceError::NonFiniteCoupling {
-                index: 0,
-                field: "conductance_w_k",
-                value: coupling.conductance_w_k,
-            });
-        }
-        if !coupling.driving_temp_c.is_finite() {
-            return Err(StateSpaceError::NonFiniteCoupling {
-                index: 0,
-                field: "driving_temp_c",
-                value: coupling.driving_temp_c,
-            });
-        }
+        coupling.validate(0, state_dim, input_dim)?;
         if coupling.conductance_w_k != 0.0
             || (0.0 + coupling.conductance_w_k * coupling.driving_temp_c) != 0.0
         {

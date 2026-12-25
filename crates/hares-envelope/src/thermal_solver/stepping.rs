@@ -1457,7 +1457,9 @@ impl ThermalSolver {
             // zero-coupling control stays bitwise identical to the operator
             // without the Woodbury tail. Diagonal corrections select the
             // combined legacy operator instead.
-            self.coupling_is_inert = self.coupling_buf.is_empty() && saw_inert_coupling;
+            self.coupling_is_inert = self.coupling_buf.is_empty()
+                && self.diag_coupling_buf.is_empty()
+                && saw_inert_coupling;
             self.invalidate_woodbury_factorization();
             return Ok(());
         }
