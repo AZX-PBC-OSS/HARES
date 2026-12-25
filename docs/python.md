@@ -2174,14 +2174,16 @@ Maturin builds against the Python in the active virtualenv. Verify with
   mechanisms move outputs only at floating-point round-off scale: the tighter
   skin fixed point and the `m = 2 -> m = 1` scalar-solve rounding difference.
   All 12 committed golden manifests moved within that bound and were
-  re-captured cleanly from the committed tree (`git_dirty=false`) with
-  `frame_golden delta` proving zero schema, row-count, validity, or discrete
-  mode changes across the moved columns and metrics: worst relative column
-  movements on non-near-zero cells are `8.7e-12` on `consumer_shape_900s` and
-  `2.5e-13` on `full_year_900s_dst` (the `consumer_shape_900s` near-zero
-  `Zone Air Heat Balance Residual (W)` column moves by `7.9e-12 W` absolute
-  at its smallest cells, which is round-off scale for that cancellation
-  column). The 12 re-captured manifests are `consumer_shape_900s`,
+  re-captured cleanly from the committed tree (`git_dirty=false`); a second
+  clean recapture after inlining the evaluation body of the same certified
+  kernel moved eight of them by the same round-off scale. Across both
+  captures `frame_golden delta` showed zero schema, row-count, validity, or
+  discrete mode changes across the moved columns and metrics: relative column
+  movement stayed below `1e-11` on non-near-zero cells (largest measured
+  margins `8.8e-12` and `1.2e-12` on `consumer_shape_900s`, and `2.6e-13` and
+  `1.2e-13` on `full_year_900s_dst`), while the near-zero `consumer_shape_900s`
+  `Zone Air Heat Balance Residual (W)` column stayed within `8e-12 W`
+  absolute (round-off scale for that cancellation column). The 12 re-captured manifests are `consumer_shape_900s`,
   `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
   `economizer_shoulder_season`, `fleet_mixed_offset`,
   `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
