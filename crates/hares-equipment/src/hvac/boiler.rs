@@ -2275,7 +2275,7 @@ mod tests {
     use super::{
         BOILER_CHECKPOINT_VERSION, BoilerState, DEFAULT_CONDENSING_EIR_COEFFS,
         DEFAULT_GAS_BOILER_FLUE_LOSS_FRACTION, DEFAULT_NON_CONDENSING_EIR_COEFFS,
-        DEFAULT_RETURN_TEMP_C, ElectricBoiler, GasBoiler,
+        DEFAULT_RETURN_TEMP_C, ElectricBoiler, GasBoiler, ThermostatMode,
     };
 
     /// The per-fluid cp table must be positive and finite for every fluid
@@ -3203,6 +3203,200 @@ mod tests {
             assert_eq!(continuous.update_control(&released), OperatingMode::Off);
             assert_eq!(restored.update_control(&released), OperatingMode::Off);
         }
+    }
+
+    /// A checkpoint taken mid-cycle restores the live `mode_start_at` and
+    /// resumes the same mode-timing and delivered-energy trajectory as an
+    /// uninterrupted run for both boiler variants, holding the minimum on-time
+    /// through the restored step and releasing both runs on the same future
+    /// transition.
+    #[test]
+    fn checkpoint_restore_preserves_mode_start_and_matches_continuous_trajectory() {
+        macro_rules! check_boiler_trajectory {
+            ($ty:ty, $class:literal, $cfg:expr) => {{
+                let cfg = $cfg;
+                let initial = env(18.0);
+                let t0 = initial.current_time;
+                let step_secs = 60;
+
+                let mut continuous = <$ty>::new(cfg.clone());
+                continuous.init(&cfg, &initial).unwrap();
+                assert_eq!(continuous.update_control(&initial), OperatingMode::Heating);
+                let mut ports = PortSlots::from_declarations(continuous.ports());
+                continuous
+                    .step(&initial, Duration::from_secs(step_secs), &mut ports)
+                    .unwrap();
+                assert_eq!(
+                    continuous.hvac.thermostat_fsm.mode_start_at,
+                    Some(t0),
+                    "{}: precondition: the heating run starts at the initial instant",
+                    $class
+                );
+                let checkpoint = continuous.save_state().unwrap();
+
+                let mut restore_seed = env(18.0);
+                restore_seed.current_time = t0 + ChronoDuration::seconds(60);
+                let mut restored = <$ty>::new(cfg.clone());
+                restored.init(&cfg, &restore_seed).unwrap();
+                assert_eq!(
+                    restored.hvac.thermostat_fsm.mode_start_at,
+                    Some(restore_seed.current_time),
+                    "{}: precondition: init starts its own mode clock at the restore instant",
+                    $class
+                );
+                restored.load_state(&checkpoint).unwrap();
+                assert_eq!(
+                    restored.hvac.thermostat_fsm.mode_start_at,
+                    continuous.hvac.thermostat_fsm.mode_start_at,
+                    "{}: restore must preserve the live mode_start_at value",
+                    $class
+                );
+                assert_eq!(
+                    restored.hvac.thermostat_fsm.last_mode_switch_at,
+                    continuous.hvac.thermostat_fsm.last_mode_switch_at,
+                    "{}: restore preserves last_mode_switch_at",
+                    $class
+                );
+                assert_eq!(
+                    restored.hvac.thermostat_fsm.mode,
+                    continuous.hvac.thermostat_fsm.mode,
+                    "{}: restore preserves the thermostat mode",
+                    $class
+                );
+
+                let mut cumulative_continuous_j = 0.0;
+                let mut cumulative_restored_j = 0.0;
+                let trajectory = [
+                    (60, 30.0, OperatingMode::Heating, ThermostatMode::Heating, 0, true),
+                    (120, 30.0, OperatingMode::Heating, ThermostatMode::Heating, 0, true),
+                    (180, 30.0, OperatingMode::Off, ThermostatMode::Deadband, 180, false),
+                    (240, 15.0, OperatingMode::Off, ThermostatMode::Deadband, 180, false),
+                    (360, 15.0, OperatingMode::Heating, ThermostatMode::Heating, 360, true),
+                ];
+                for (
+                    offset_s,
+                    zone_temp_c,
+                    expected_operating,
+                    expected_mode,
+                    expected_start_s,
+                    expected_delivery,
+                ) in trajectory
+                {
+                    let mut step_env = env(zone_temp_c);
+                    step_env.current_time = t0 + ChronoDuration::seconds(offset_s);
+                    let continuous_operating = continuous.update_control(&step_env);
+                    let restored_operating = restored.update_control(&step_env);
+                    assert_eq!(
+                        restored_operating, continuous_operating,
+                        "{} offset {offset_s}s: restored and continuous operating modes agree",
+                        $class
+                    );
+                    assert_eq!(
+                        continuous_operating, expected_operating,
+                        "{} offset {offset_s}s: continuous operating mode",
+                        $class
+                    );
+                    for (label, eq) in [("continuous", &continuous), ("restored", &restored)] {
+                        assert_eq!(
+                            eq.hvac.thermostat_fsm.mode, expected_mode,
+                            "{} {label} offset {offset_s}s: thermostat mode",
+                            $class
+                        );
+                        assert_eq!(
+                            eq.hvac.thermostat_fsm.mode_start_at,
+                            Some(t0 + ChronoDuration::seconds(expected_start_s)),
+                            "{} {label} offset {offset_s}s: mode_start_at",
+                            $class
+                        );
+                    }
+                    assert_eq!(
+                        restored.hvac.thermostat_fsm.mode_start_at,
+                        continuous.hvac.thermostat_fsm.mode_start_at,
+                        "{} offset {offset_s}s: restored and continuous mode_start_at agree",
+                        $class
+                    );
+                    let mut continuous_ports = PortSlots::from_declarations(continuous.ports());
+                    let mut restored_ports = PortSlots::from_declarations(restored.ports());
+                    continuous
+                        .step(
+                            &step_env,
+                            Duration::from_secs(step_secs),
+                            &mut continuous_ports,
+                        )
+                        .unwrap();
+                    restored
+                        .step(
+                            &step_env,
+                            Duration::from_secs(step_secs),
+                            &mut restored_ports,
+                        )
+                        .unwrap();
+                    let continuous_delivery = continuous
+                        .telemetry()
+                        .get(tk::THERMAL_OUTPUT_W)
+                        .unwrap_or(0.0);
+                    let restored_delivery = restored
+                        .telemetry()
+                        .get(tk::THERMAL_OUTPUT_W)
+                        .unwrap_or(0.0);
+                    assert_eq!(
+                        restored_delivery.to_bits(),
+                        continuous_delivery.to_bits(),
+                        "{} offset {offset_s}s: restored and continuous delivered heat agree on bits",
+                        $class
+                    );
+                    for key in [tk::ELECTRIC_KW, tk::FUEL_INPUT_W] {
+                        assert_eq!(
+                            restored.telemetry().get(key).map(f64::to_bits),
+                            continuous.telemetry().get(key).map(f64::to_bits),
+                            "{} offset {offset_s}s: restored and continuous {key} agree on bits",
+                            $class
+                        );
+                    }
+                    assert_eq!(
+                        continuous_delivery > 0.0, expected_delivery,
+                        "{} offset {offset_s}s: expected delivery state",
+                        $class
+                    );
+                    cumulative_continuous_j += continuous_delivery * step_secs as f64;
+                    cumulative_restored_j += restored_delivery * step_secs as f64;
+                }
+                assert_eq!(
+                    cumulative_restored_j.to_bits(),
+                    cumulative_continuous_j.to_bits(),
+                    "{}: the restored run delivers the same cumulative energy as the continuous run",
+                    $class
+                );
+                assert!(cumulative_continuous_j > 0.0);
+            }};
+        }
+
+        let mut electric = ElectricBoilerConfig {
+            zone_id: Some(1),
+            loop_id: Some(1),
+            eir: 0.8,
+            capacity_w: 10_000.0,
+            ..ElectricBoilerConfig::default()
+        };
+        electric.setpoint.min_on_time_s = Some(180.0);
+        electric.setpoint.min_off_time_s = Some(120.0);
+        let electric =
+            EquipmentConfig::from_typed("EB".to_string(), "Electric Boiler".to_string(), electric)
+                .unwrap();
+        let mut gas = GasBoilerConfig {
+            zone_id: Some(1),
+            loop_id: Some(1),
+            afue: 0.8,
+            capacity_w: 10_000.0,
+            ..GasBoilerConfig::default()
+        };
+        gas.setpoint.min_on_time_s = Some(180.0);
+        gas.setpoint.min_off_time_s = Some(120.0);
+        let gas =
+            EquipmentConfig::from_typed("GB".to_string(), "Gas Boiler".to_string(), gas).unwrap();
+
+        check_boiler_trajectory!(ElectricBoiler, "Electric Boiler", electric);
+        check_boiler_trajectory!(GasBoiler, "Gas Boiler", gas);
     }
 
     #[test]
