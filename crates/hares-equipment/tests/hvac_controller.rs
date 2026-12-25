@@ -706,6 +706,35 @@ fn thermostat_hvac_classes_capture_and_apply_hvac_continuity_immediately() {
                 spec.class
             );
         }
+        let expected_setpoint_c = if spec.cooling_unit {
+            donor_setpoints.effective_cooling_c()
+        } else {
+            donor_setpoints.effective_heating_c()
+        };
+        assert_eq!(
+            replacement.core_output().state.setpoint_c,
+            expected_setpoint_c,
+            "{}: reset immediate core output carries the transferred active setpoint",
+            spec.class
+        );
+        for (key, expected) in [
+            (tk::OPERATING_MODE, OperatingMode::Off.as_code()),
+            (tk::DUTY_CYCLE, 0.0),
+            (tk::PART_LOAD_FACTOR, 1.0),
+            (tk::TIME_AT_CURRENT_SPEED_S, 0.0),
+            (tk::STARTUP_MULTIPLIER, 1.0),
+            (tk::TIME_SINCE_START_MIN, 0.0),
+            (tk::MODE_DURATION_S, 0.0),
+            (tk::ELECTRIC_KW, 0.0),
+        ] {
+            if let Some(actual) = replacement.telemetry().get(key) {
+                assert_eq!(
+                    actual, expected,
+                    "{}: immediate continuity telemetry {key} must publish its reset baseline",
+                    spec.class
+                );
+            }
+        }
 
         let foreign = hares_equipment::EquipmentContinuityState::WaterHeater(
             hares_equipment::WaterHeaterContinuityState {

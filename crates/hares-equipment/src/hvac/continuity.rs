@@ -124,26 +124,63 @@ pub(super) fn capture(
     })
 }
 
-/// Applies captured HVAC continuity to a replacement built on the shared
-/// [`HvacEquipment`] core and resets its equipment-local elapsed timers.
-pub(super) fn apply(
-    hvac: &mut HvacEquipment,
+/// The replacement that receives preserved HVAC continuity: a unit built on
+/// the shared [`HvacEquipment`] core, or an owner that carries its thermostat
+/// directly (for example [`IdealHvac`](super::ideal_hvac::IdealHvac)).
+pub(super) enum ContinuityOwner<'a> {
+    HvacEquipment(&'a mut HvacEquipment),
+    Thermostat(&'a mut ThermostatFsm),
+}
+
+/// Applies captured HVAC continuity to a replacement and publishes its reset
+/// immediate state as one ordered operation.
+///
+/// The order is part of the continuity contract:
+/// 1. transfer the thermostat state and, for an [`HvacEquipment`] core, reset
+///    its shared elapsed timers and control baseline;
+/// 2. run `reset_class_state` to reset the owning class's equipment-local
+///    fields after reading the transferred effective setpoints and return the
+///    active core-output setpoint; it may also remove class-local telemetry
+///    channels or adjust channels the generic publication preserves, while
+///    present operational-channel writes are reset by the generic publish;
+/// 3. publish the reset immediate core output;
+/// 4. publish the reset immediate telemetry.
+///
+/// A rejected transfer returns before any class-local field or published
+/// snapshot changes.
+pub(super) fn apply_and_publish(
+    owner: ContinuityOwner<'_>,
     state: &EquipmentContinuityState,
     descriptor: &EquipmentDescriptor,
     replacement_axes: ThermostatAxes,
+    core_output: &mut CoreOutput,
+    telemetry: &mut Telemetry,
+    reset_class_state: impl FnOnce(&mut ThermostatFsm, &mut Telemetry) -> f64,
 ) -> crate::Result<()> {
-    apply_thermostat(
-        &mut hvac.thermostat_fsm,
-        state,
-        descriptor,
-        replacement_axes,
-    )?;
-    hvac.reset_continuity_timers();
+    let fsm = match owner {
+        ContinuityOwner::HvacEquipment(hvac) => {
+            apply_thermostat(
+                &mut hvac.thermostat_fsm,
+                state,
+                descriptor,
+                replacement_axes,
+            )?;
+            hvac.reset_continuity_timers();
+            &mut hvac.thermostat_fsm
+        }
+        ContinuityOwner::Thermostat(fsm) => {
+            apply_thermostat(fsm, state, descriptor, replacement_axes)?;
+            fsm
+        }
+    };
+    let setpoint_c = reset_class_state(fsm, telemetry);
+    publish_continuity_core_output(descriptor, core_output, Some(setpoint_c));
+    publish_continuity_telemetry(telemetry, fsm);
     Ok(())
 }
 
 /// Applies captured HVAC continuity to an owner that carries its thermostat
-/// directly (for example [`IdealHvac`](super::IdealHvac)).
+/// directly (for example [`IdealHvac`](super::ideal_hvac::IdealHvac)).
 pub(super) fn apply_thermostat(
     fsm: &mut ThermostatFsm,
     state: &EquipmentContinuityState,
@@ -311,12 +348,16 @@ mod tests {
         WeatherState, ZoneId, ZoneState,
     };
 
-    use super::{HvacContinuityState, apply_thermostat, capture, publish_continuity_telemetry};
+    use super::{
+        ContinuityOwner, HvacContinuityState, apply_and_publish, apply_thermostat, capture,
+        publish_continuity_telemetry,
+    };
     use crate::EquipmentContinuityState;
     use crate::hvac::thermostat::{
         RuntimeSetpointOverride, ScheduleSetpoints, ThermalSetpoints, ThermostatConfig,
         ThermostatFsm, ThermostatMode,
     };
+    use crate::hvac::{HvacEquipment, HvacEquipmentType};
 
     fn test_env() -> EnvironmentState {
         EnvironmentState {
@@ -829,6 +870,296 @@ mod tests {
         }
         assert_eq!(telemetry.get(tk::ELECTRIC_KW), Some(0.0));
         assert_eq!(telemetry.get(tk::PART_LOAD_FACTOR), Some(1.0));
+    }
+
+    #[test]
+    fn continuity_sequence_resets_shared_core_and_publishes_in_fixed_order() {
+        use hares_types::{
+            CoreCapabilities, CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower,
+            EquipmentDescriptor, EquipmentId, FuelType, OperatingMode, Telemetry,
+        };
+
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Baseboard, ZoneId(1));
+        hvac.thermostat_fsm = fsm();
+        hvac.config.speed_control_mode = crate::hvac::SpeedControlMode::TwoSpeedSetpoint;
+        hvac.config.low_speed_capacity_fraction = 0.5;
+        hvac.set_disabled_speeds(&[false, true]);
+        hvac.runtime.duty_cycle = 0.8;
+        hvac.runtime.plf_state = 0.4;
+        hvac.runtime.startup.time_since_start_min = 4.5;
+        hvac.runtime.startup.was_on = true;
+        hvac.runtime.startup.reset_count = 7;
+        hvac.runtime.last_speed_index = 1;
+        hvac.runtime.last_speed_frac = 0.75;
+        hvac.runtime.time_at_current_speed_s = 300.0;
+        hvac.runtime.prev_zone_temp_c = Some(19.0);
+        hvac.runtime.dr_setpoint_offset_c = 1.5;
+        hvac.runtime.ideal_capacity_signal_arrived = true;
+        hvac.runtime.heating_capacity_fractions = vec![0.5];
+        hvac.runtime.cooling_capacity_fractions = vec![0.5];
+        hvac.control.max_capacity_fraction = 0.3;
+        hvac.force_ideal_capacity = true;
+        hvac.control_forced_off = true;
+
+        let descriptor = EquipmentDescriptor {
+            id: EquipmentId(1),
+            name: "Replacement".to_string(),
+            end_use: hares_types::EndUse::HVAC_HEATING,
+            equipment_type: std::borrow::Cow::Borrowed("Electric Baseboard"),
+            zone: Some(ZoneId(1)),
+            fuel: FuelType::Electric,
+            stage: hares_types::ExecutionStage::Thermal,
+            control_capabilities: hares_types::ControlCapabilities::empty(),
+            core_capabilities: CoreCapabilities::ELECTRIC
+                | CoreCapabilities::HAS_MODE
+                | CoreCapabilities::HAS_SPEED
+                | CoreCapabilities::THERMAL
+                | CoreCapabilities::HAS_SETPOINT,
+            telemetry_fields: Vec::new(),
+            zone_type: None,
+        };
+        let mut core_output = CoreOutput {
+            flows: CoreFlows {
+                electric_w: Some(ElectricPower::Consumption(900.0)),
+                thermal_output_w: Some(500.0),
+                ..CoreFlows::default()
+            },
+            state: CoreState {
+                operating_mode: Some(OperatingMode::Heating),
+                speed_index: Some(1),
+                setpoint_c: Some(99.0),
+                soc: None,
+            },
+            performance: CorePerformance {
+                cop: Some(2.0),
+                main_power_w: Some(100.0),
+            },
+        };
+        let mut telemetry = Telemetry::with_capacity(24);
+        for (key, value) in [
+            (tk::ELECTRIC_KW, 3.0),
+            (tk::DUTY_CYCLE, 0.8),
+            (tk::PART_LOAD_FACTOR, 0.4),
+            (tk::TIME_AT_CURRENT_SPEED_S, 300.0),
+            (tk::STARTUP_MULTIPLIER, 0.7),
+            (tk::TIME_SINCE_START_MIN, 4.5),
+            (tk::MODE_DURATION_S, 120.0),
+            (tk::OPERATING_MODE, OperatingMode::Heating.as_code()),
+            (tk::HEATING_SETPOINT_C, 19.0),
+            (tk::MIN_ON_TIME_S, 30.0),
+            (tk::SUPPLY_AIR_TEMP_C, 48.9),
+        ] {
+            telemetry.insert(key, value);
+        }
+        let state = hvac_state(Some(RuntimeSetpointOverride {
+            heating_c: Some(23.0),
+            cooling_c: None,
+            deadband_c: Some(0.5),
+        }));
+
+        apply_and_publish(
+            ContinuityOwner::HvacEquipment(&mut hvac),
+            &state,
+            &descriptor,
+            ThermostatAxes::One(ThermostatAxis::Heating),
+            &mut core_output,
+            &mut telemetry,
+            |fsm, telemetry| {
+                assert_eq!(
+                    fsm.effective_setpoints().heating_c,
+                    23.0,
+                    "the class-local reset observes the transferred setpoint"
+                );
+                telemetry.set(tk::PART_LOAD_FACTOR, 0.25);
+                23.0
+            },
+        )
+        .expect("compatible continuity applies");
+
+        assert_eq!(hvac.thermostat_fsm.mode, ThermostatMode::Deadband);
+        assert_eq!(hvac.runtime.duty_cycle, 0.0);
+        assert_eq!(hvac.runtime.plf_state, 1.0);
+        assert_eq!(hvac.runtime.startup.time_since_start_min, 0.0);
+        assert!(!hvac.runtime.startup.was_on);
+        assert_eq!(hvac.runtime.startup.reset_count, 0);
+        assert_eq!(hvac.runtime.last_speed_index, 0);
+        assert_eq!(hvac.runtime.last_speed_frac, 0.0);
+        assert_eq!(hvac.runtime.time_at_current_speed_s, 0.0);
+        assert_eq!(hvac.runtime.prev_zone_temp_c, None);
+        assert_eq!(hvac.runtime.dr_setpoint_offset_c, 0.0);
+        assert!(!hvac.runtime.ideal_capacity_signal_arrived);
+        assert!(hvac.runtime.heating_capacity_fractions.is_empty());
+        assert!(hvac.runtime.cooling_capacity_fractions.is_empty());
+        assert_eq!(hvac.control.max_capacity_fraction, 1.0);
+        assert!(
+            hvac.control
+                .disabled_speeds
+                .iter()
+                .all(|disabled| !disabled)
+        );
+        assert!(!hvac.force_ideal_capacity);
+        assert!(!hvac.control_forced_off);
+
+        assert_eq!(core_output.state.operating_mode, Some(OperatingMode::Off));
+        assert_eq!(core_output.state.speed_index, Some(0));
+        assert_eq!(core_output.state.setpoint_c, Some(23.0));
+        assert_eq!(
+            core_output.flows.electric_w,
+            Some(ElectricPower::Consumption(0.0))
+        );
+        assert_eq!(core_output.flows.thermal_output_w, Some(0.0));
+        assert_eq!(core_output.performance, CorePerformance::default());
+
+        for (key, expected) in [
+            (tk::ELECTRIC_KW, 0.0),
+            (tk::DUTY_CYCLE, 0.0),
+            (tk::PART_LOAD_FACTOR, 1.0),
+            (tk::TIME_AT_CURRENT_SPEED_S, 0.0),
+            (tk::STARTUP_MULTIPLIER, 1.0),
+            (tk::TIME_SINCE_START_MIN, 0.0),
+            (tk::MODE_DURATION_S, 0.0),
+            (tk::OPERATING_MODE, OperatingMode::Off.as_code()),
+            (tk::HEATING_SETPOINT_C, 23.0),
+            (tk::MIN_ON_TIME_S, 120.0),
+            (tk::SUPPLY_AIR_TEMP_C, 48.9),
+        ] {
+            assert_eq!(
+                telemetry.get(key),
+                Some(expected),
+                "telemetry channel {key} must publish its reset value after the class reset"
+            );
+        }
+    }
+
+    #[test]
+    fn continuity_sequence_rejection_leaves_owner_and_publications_untouched() {
+        use hares_types::{CoreOutput, Telemetry};
+
+        let mut hvac = HvacEquipment::new(HvacEquipmentType::Baseboard, ZoneId(1));
+        hvac.thermostat_fsm = fsm();
+        hvac.runtime.duty_cycle = 0.8;
+        hvac.control.max_capacity_fraction = 0.3;
+        let before_hvac = hvac.clone();
+        let mut core_output = CoreOutput::default();
+        core_output.state.setpoint_c = Some(19.0);
+        let before_core_output = core_output.clone();
+        let mut telemetry = Telemetry::with_capacity(1);
+        telemetry.insert(tk::ELECTRIC_KW, 3.0);
+        let before_telemetry = telemetry.clone();
+        let invalid_state = hvac_state(Some(RuntimeSetpointOverride {
+            heating_c: Some(20.0),
+            cooling_c: Some(26.0),
+            deadband_c: Some(0.0),
+        }));
+
+        let err = apply_and_publish(
+            ContinuityOwner::HvacEquipment(&mut hvac),
+            &invalid_state,
+            &descriptor("Cycling replacement"),
+            ThermostatAxes::Both,
+            &mut core_output,
+            &mut telemetry,
+            |_, telemetry| {
+                telemetry.set(tk::ELECTRIC_KW, 99.0);
+                20.0
+            },
+        )
+        .expect_err("an ideal-only event band cannot apply to a cycling replacement");
+
+        assert!(matches!(err, HaresError::ThermostatBand { .. }));
+        assert_eq!(hvac, before_hvac);
+        assert_eq!(core_output, before_core_output);
+        assert_eq!(telemetry, before_telemetry);
+    }
+
+    #[test]
+    fn continuity_sequence_publishes_for_a_thermostat_only_owner() {
+        use hares_types::{
+            CoreCapabilities, CoreFlows, CoreOutput, CorePerformance, CoreState, ElectricPower,
+            EquipmentDescriptor, EquipmentId, FuelType, OperatingMode, Telemetry,
+        };
+
+        let mut replacement = fsm();
+        let descriptor = EquipmentDescriptor {
+            id: EquipmentId(1),
+            name: "Replacement".to_string(),
+            end_use: hares_types::EndUse::HVAC_HEATING,
+            equipment_type: std::borrow::Cow::Borrowed("Ideal HVAC"),
+            zone: Some(ZoneId(1)),
+            fuel: FuelType::Electric,
+            stage: hares_types::ExecutionStage::Thermal,
+            control_capabilities: hares_types::ControlCapabilities::empty(),
+            core_capabilities: CoreCapabilities::ELECTRIC
+                | CoreCapabilities::HAS_MODE
+                | CoreCapabilities::HAS_SETPOINT,
+            telemetry_fields: Vec::new(),
+            zone_type: None,
+        };
+        let mut core_output = CoreOutput {
+            flows: CoreFlows {
+                electric_w: Some(ElectricPower::Consumption(500.0)),
+                ..CoreFlows::default()
+            },
+            state: CoreState {
+                operating_mode: Some(OperatingMode::Cooling),
+                speed_index: None,
+                setpoint_c: Some(99.0),
+                soc: None,
+            },
+            performance: CorePerformance {
+                cop: Some(2.0),
+                main_power_w: Some(100.0),
+            },
+        };
+        let mut telemetry = Telemetry::with_capacity(16);
+        for (key, value) in [
+            (tk::ELECTRIC_KW, 3.0),
+            (tk::OPERATING_MODE, OperatingMode::Cooling.as_code()),
+            (tk::HEATING_SETPOINT_C, 18.0),
+            (tk::MIN_ON_TIME_S, 30.0),
+        ] {
+            telemetry.insert(key, value);
+        }
+        let state = EquipmentContinuityState::Hvac(HvacContinuityState {
+            served_axes: ThermostatAxes::Both,
+            static_setpoints: ThermalSetpoints {
+                heating_c: 21.0,
+                cooling_c: 26.0,
+            },
+            schedule_setpoints: None,
+            runtime_setpoints: None,
+            heating_setpoint_source: None,
+            cooling_setpoint_source: None,
+        });
+
+        apply_and_publish(
+            ContinuityOwner::Thermostat(&mut replacement),
+            &state,
+            &descriptor,
+            ThermostatAxes::Both,
+            &mut core_output,
+            &mut telemetry,
+            |fsm, _| {
+                assert_eq!(fsm.effective_setpoints().cooling_c, 26.0);
+                fsm.effective_setpoints().heating_c
+            },
+        )
+        .expect("compatible continuity applies");
+
+        assert_eq!(replacement.effective_setpoints().heating_c, 21.0);
+        assert_eq!(core_output.state.operating_mode, Some(OperatingMode::Off));
+        assert_eq!(core_output.state.setpoint_c, Some(21.0));
+        assert_eq!(
+            core_output.flows.electric_w,
+            Some(ElectricPower::Consumption(0.0))
+        );
+        assert_eq!(telemetry.get(tk::ELECTRIC_KW), Some(0.0));
+        assert_eq!(
+            telemetry.get(tk::OPERATING_MODE),
+            Some(OperatingMode::Off.as_code())
+        );
+        assert_eq!(telemetry.get(tk::HEATING_SETPOINT_C), Some(21.0));
+        assert_eq!(telemetry.get(tk::MIN_ON_TIME_S), Some(120.0));
     }
 
     #[test]

@@ -892,54 +892,49 @@ impl Equipment for HeatPumpHeaterCore {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::super::continuity::apply(
-            &mut self.hvac,
+        super::super::continuity::apply_and_publish(
+            super::super::continuity::ContinuityOwner::HvacEquipment(&mut self.hvac),
             state,
             &self.descriptor,
             hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
-        )?;
-        self.operating_mode = OperatingMode::Off;
-        self.run_time_s = 0.0;
-        self.cycle_on_steps = 0;
-        self.cycle_off_steps = 0;
-        self.defrost_active = false;
-        self.defrost_time_fraction = 0.0;
-        self.defrost_accumulator_s = 0.0;
-        self.defrost_cycle_tracker = DefrostCycleTracker::new();
-        self.pan_heater_on = false;
-        self.last_er_off_at = None;
-        self.er_was_on = false;
-        self.prev_base_setpoint = self.hvac.effective_setpoints().heating_c;
-        self.er_lockout_remaining_s = 0.0;
-        self.prev_zone_temp_c = f64::NAN;
-        self.er_soft_lockout = false;
-        self.soft_lockout_elapsed_s = 0.0;
-        self.step_er_allowed_by_lockout = false;
-        self.last_backup_er_w = None;
-        self.crankcase_heater_w = 0.0;
-        self.companion_compressor_rtf = 0.0;
-        self.ideal_capacity_w = 0.0;
-        self.ideal_capacity_signal_arrived = false;
-        self.ctrl_load_fraction = 1.0;
-        self.ctrl_duty_cycle = 1.0;
-        self.ctrl_power_limit_w = f64::INFINITY;
-        self.ctrl_mode_override = None;
-        self.dr_setpoint_offset_c = 0.0;
-        self.dr_load_fraction = 1.0;
-        self.dr_duty_cycle = 1.0;
-        self.dr_duration_remaining_s = None;
-        self.dr_level = DRLevel::Normal;
-        self.last_nominal_draw_w = None;
-        super::super::continuity::publish_continuity_core_output(
-            &self.descriptor,
             &mut self.core_output,
-            Some(self.hvac.effective_setpoints().heating_c),
-        );
-        super::super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
-            &self.hvac.thermostat_fsm,
-        );
-        Ok(())
+            |fsm, _| {
+                self.operating_mode = OperatingMode::Off;
+                self.run_time_s = 0.0;
+                self.cycle_on_steps = 0;
+                self.cycle_off_steps = 0;
+                self.defrost_active = false;
+                self.defrost_time_fraction = 0.0;
+                self.defrost_accumulator_s = 0.0;
+                self.defrost_cycle_tracker = DefrostCycleTracker::new();
+                self.pan_heater_on = false;
+                self.last_er_off_at = None;
+                self.er_was_on = false;
+                self.prev_base_setpoint = fsm.effective_setpoints().heating_c;
+                self.er_lockout_remaining_s = 0.0;
+                self.prev_zone_temp_c = f64::NAN;
+                self.er_soft_lockout = false;
+                self.soft_lockout_elapsed_s = 0.0;
+                self.step_er_allowed_by_lockout = false;
+                self.last_backup_er_w = None;
+                self.crankcase_heater_w = 0.0;
+                self.companion_compressor_rtf = 0.0;
+                self.ideal_capacity_w = 0.0;
+                self.ideal_capacity_signal_arrived = false;
+                self.ctrl_load_fraction = 1.0;
+                self.ctrl_duty_cycle = 1.0;
+                self.ctrl_power_limit_w = f64::INFINITY;
+                self.ctrl_mode_override = None;
+                self.dr_setpoint_offset_c = 0.0;
+                self.dr_load_fraction = 1.0;
+                self.dr_duty_cycle = 1.0;
+                self.dr_duration_remaining_s = None;
+                self.dr_level = DRLevel::Normal;
+                self.last_nominal_draw_w = None;
+                fsm.effective_setpoints().heating_c
+            },
+        )
     }
 }
 

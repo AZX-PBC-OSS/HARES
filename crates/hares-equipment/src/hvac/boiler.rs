@@ -856,30 +856,25 @@ impl Equipment for ElectricBoiler {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(
-            &mut self.hvac,
+        super::continuity::apply_and_publish(
+            super::continuity::ContinuityOwner::HvacEquipment(&mut self.hvac),
             state,
             &self.descriptor,
             hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
-        )?;
-        self.operating_mode = OperatingMode::Off;
-        self.run_time_s = 0.0;
-        self.use_ideal = false;
-        self.last_nominal_draw_w = None;
-        self.mode_override = None;
-        self.dr_level = DRLevel::Normal;
-        self.dr_duration_remaining_s = None;
-        self.fluid_payload_seen = false;
-        super::continuity::publish_continuity_core_output(
-            &self.descriptor,
             &mut self.core_output,
-            Some(self.hvac.effective_setpoints().heating_c),
-        );
-        super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
-            &self.hvac.thermostat_fsm,
-        );
-        Ok(())
+            |fsm, _| {
+                self.operating_mode = OperatingMode::Off;
+                self.run_time_s = 0.0;
+                self.use_ideal = false;
+                self.last_nominal_draw_w = None;
+                self.mode_override = None;
+                self.dr_level = DRLevel::Normal;
+                self.dr_duration_remaining_s = None;
+                self.fluid_payload_seen = false;
+                fsm.effective_setpoints().heating_c
+            },
+        )
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -1746,29 +1741,24 @@ impl Equipment for GasBoiler {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(
-            &mut self.hvac,
+        super::continuity::apply_and_publish(
+            super::continuity::ContinuityOwner::HvacEquipment(&mut self.hvac),
             state,
             &self.descriptor,
             hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
-        )?;
-        self.operating_mode = OperatingMode::Off;
-        self.run_time_s = 0.0;
-        self.use_ideal = false;
-        self.mode_override = None;
-        self.dr_level = DRLevel::Normal;
-        self.dr_duration_remaining_s = None;
-        self.fluid_payload_seen = false;
-        super::continuity::publish_continuity_core_output(
-            &self.descriptor,
             &mut self.core_output,
-            Some(self.hvac.effective_setpoints().heating_c),
-        );
-        super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
-            &self.hvac.thermostat_fsm,
-        );
-        Ok(())
+            |fsm, _| {
+                self.operating_mode = OperatingMode::Off;
+                self.run_time_s = 0.0;
+                self.use_ideal = false;
+                self.mode_override = None;
+                self.dr_level = DRLevel::Normal;
+                self.dr_duration_remaining_s = None;
+                self.fluid_payload_seen = false;
+                fsm.effective_setpoints().heating_c
+            },
+        )
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -5531,5 +5521,162 @@ mod tests {
         let mut gas = GasBoiler::new(cfg.clone());
         gas.init(&cfg, &environment).unwrap();
         crate::hvac::duct_distribution::assert_duct_sealing_unsupported(&mut gas, "gas boiler");
+    }
+
+    #[test]
+    fn hvac_continuity_resets_boiler_local_state_and_keeps_configured_bounds() {
+        use crate::hvac::ThermostatMode;
+
+        let environment = env(18.0);
+        macro_rules! check {
+            ($label:literal, $cfg:expr, $new:expr, $seed:expr, $assert_extra:expr) => {{
+                let cfg = $cfg;
+                let mut donor = ($new)(cfg.clone());
+                donor.init(&cfg, &environment).unwrap();
+                donor
+                    .apply_control(&ControlSignal::ThermalSetpoint {
+                        heating_setpoint_c: Some(21.0),
+                        cooling_setpoint_c: Some(26.0),
+                        deadband_c: Some(1.0),
+                    })
+                    .unwrap_or_else(|err| panic!("{}: donor signal: {err}", $label));
+                let donor_setpoints = donor.thermostat_setpoint_state();
+                let state = donor
+                    .capture_continuity_state()
+                    .unwrap_or_else(|| panic!("{}: boiler captures continuity", $label));
+
+                let mut replacement = ($new)(cfg.clone());
+                replacement.init(&cfg, &environment).unwrap();
+                replacement.hvac.thermostat_fsm.min_on_time_s = 120.0;
+                replacement.hvac.thermostat_fsm.min_off_time_s = 180.0;
+                replacement.hvac.thermostat_fsm.mode = ThermostatMode::Heating;
+                replacement.hvac.runtime.duty_cycle = 0.8;
+                replacement.hvac.runtime.ideal_capacity_signal_arrived = true;
+                replacement.hvac.control.max_capacity_fraction = 0.3;
+                replacement.operating_mode = OperatingMode::Heating;
+                replacement.run_time_s = 600.0;
+                replacement.use_ideal = true;
+                replacement.mode_override = Some(OperatingMode::Off);
+                replacement.dr_level = DRLevel::Critical;
+                replacement.dr_duration_remaining_s = Some(120.0);
+                replacement.fluid_payload_seen = true;
+                replacement.telemetry.set(tk::ELECTRIC_KW, 2.5);
+                replacement
+                    .telemetry
+                    .set(tk::OPERATING_MODE, OperatingMode::Heating.as_code());
+                replacement.telemetry.set(tk::PART_LOAD_RATIO, 0.4);
+                replacement.core_output.state.operating_mode = Some(OperatingMode::Heating);
+                ($seed)(&mut replacement);
+
+                replacement
+                    .apply_continuity_state(&state)
+                    .unwrap_or_else(|err| panic!("{}: continuity applies: {err}", $label));
+
+                assert_eq!(
+                    replacement.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Deadband,
+                    "{}: thermostat mode resets",
+                    $label
+                );
+                assert_eq!(
+                    replacement.hvac.thermostat_fsm.min_on_time_s, 120.0,
+                    "{}: configured min_on_time_s stays",
+                    $label
+                );
+                assert_eq!(
+                    replacement.hvac.thermostat_fsm.min_off_time_s, 180.0,
+                    "{}: configured min_off_time_s stays",
+                    $label
+                );
+                assert_eq!(
+                    replacement.thermostat_setpoint_state(),
+                    donor_setpoints,
+                    "{}: thermostat setpoints transfer",
+                    $label
+                );
+                assert_eq!(replacement.hvac.runtime.duty_cycle, 0.0, "{}", $label);
+                assert!(
+                    !replacement.hvac.runtime.ideal_capacity_signal_arrived,
+                    "{}",
+                    $label
+                );
+                assert_eq!(
+                    replacement.hvac.control.max_capacity_fraction, 1.0,
+                    "{}",
+                    $label
+                );
+                assert_eq!(replacement.operating_mode, OperatingMode::Off, "{}", $label);
+                assert_eq!(replacement.run_time_s, 0.0, "{}", $label);
+                assert!(!replacement.use_ideal, "{}", $label);
+                assert_eq!(replacement.mode_override, None, "{}", $label);
+                assert_eq!(replacement.dr_level, DRLevel::Normal, "{}", $label);
+                assert_eq!(replacement.dr_duration_remaining_s, None, "{}", $label);
+                assert!(!replacement.fluid_payload_seen, "{}", $label);
+                assert_eq!(
+                    replacement.core_output.state.operating_mode,
+                    Some(OperatingMode::Off),
+                    "{}: reset immediate mode publishes",
+                    $label
+                );
+                assert_eq!(
+                    replacement.core_output.state.setpoint_c,
+                    Some(21.0),
+                    "{}: reset immediate setpoint publishes",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry.get(tk::ELECTRIC_KW),
+                    Some(0.0),
+                    "{}: stale electric draw clears",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry.get(tk::OPERATING_MODE),
+                    Some(OperatingMode::Off.as_code()),
+                    "{}: reset mode telemetry publishes",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry.get(tk::PART_LOAD_RATIO),
+                    Some(0.0),
+                    "{}: part-load baseline publishes",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry.get(tk::HEATING_SETPOINT_C),
+                    Some(21.0),
+                    "{}: transferred setpoint telemetry publishes",
+                    $label
+                );
+                ($assert_extra)(&replacement);
+                hares_types::validate_core_contract(
+                    replacement.descriptor(),
+                    replacement.core_output(),
+                    &mut Vec::new(),
+                )
+                .unwrap_or_else(|err| panic!("{}: core contract: {err}", $label));
+            }};
+        }
+        check!(
+            "Electric Boiler",
+            eb_config(5_000.0, 1.0),
+            ElectricBoiler::new,
+            |replacement: &mut ElectricBoiler| {
+                replacement.last_nominal_draw_w = Some(4_321.0);
+            },
+            |replacement: &ElectricBoiler| {
+                assert_eq!(
+                    replacement.last_nominal_draw_w, None,
+                    "Electric Boiler: stale nominal draw resets"
+                );
+            }
+        );
+        check!(
+            "Gas Boiler",
+            gb_config(5_000.0, 0.9),
+            GasBoiler::new,
+            |_replacement: &mut GasBoiler| {},
+            |_replacement: &GasBoiler| {}
+        );
     }
 }
