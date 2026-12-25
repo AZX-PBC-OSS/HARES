@@ -21,7 +21,9 @@ use hares_physics::film_coefficients::{
     doe2_exterior_convection_and_derivative, doe2_live_forced_h,
 };
 use hares_physics::scalar_solver::{
-    ScalarSample, safeguarded_newton_with_stats_early_certification,
+    ScalarEndpointSample, ScalarSample, ScalarSampleWithContext,
+    safeguarded_newton_with_context_early_certification,
+    safeguarded_newton_with_stats_early_certification,
 };
 use hares_physics::solar::window_exterior_film_r_nfrc;
 
@@ -996,6 +998,17 @@ fn window_skin_solve_error(
     ))
 }
 
+/// Cold error for a broken parallel-table invariant between the window sidecar
+/// and the exterior surface list.
+#[cold]
+#[inline(never)]
+fn prepared_window_sidecar_length_error(expected: usize, actual: usize) -> HaresError {
+    HaresError::Envelope(format!(
+        "prepared_window_surfaces length {actual} does not match the configured \
+         exterior surface count {expected}"
+    ))
+}
+
 /// Evaluation state for one live-window exterior skin balance in the signed
 /// cube-root coordinate `y = cbrt(T_s - T_ext)`.
 #[derive(Debug, Clone, Copy)]
@@ -1008,18 +1021,32 @@ struct LiveWindowSkinEval {
     convection: ExteriorConvectionPrepared,
 }
 
-/// One evaluated live-window skin point.
-#[derive(Debug, Clone, Copy)]
-struct LiveWindowSkinSample {
-    residual: f64,
-    derivative: f64,
-    h_out: f64,
-    t_surface_c: f64,
-}
-
 impl LiveWindowSkinEval {
     #[inline(always)]
-    fn sample(&self, y: f64) -> LiveWindowSkinSample {
+    fn residual(&self, y3: f64, h_out: f64) -> f64 {
+        y3 * (1.0 + self.r_in_plus_glass * h_out) - self.delta_t
+    }
+
+    /// Residual-only endpoint evaluation for the shared kernel's bracket
+    /// validation, avoiding derivative arithmetic at `y_lo`/`y_hi`.
+    #[inline(always)]
+    fn endpoint(&self, y: f64) -> ScalarEndpointSample<(f64, f64)> {
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let t_surface_c = self.t_ext + y3;
+        let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+        let h_rad = self.emissivity_sigma
+            * (t_surface_k * t_surface_k + self.t_air_k * self.t_air_k)
+            * (t_surface_k + self.t_air_k);
+        let h_out = (self.convection.h_at_delta_cuberoot(y) + h_rad).max(1.0);
+        ScalarEndpointSample {
+            residual: self.residual(y3, h_out),
+            context: (t_surface_c, h_out),
+        }
+    }
+
+    #[inline(always)]
+    fn sample(&self, y: f64) -> ScalarSampleWithContext<(f64, f64)> {
         let y2 = y * y;
         let y3 = y2 * y;
         let t_surface_c = self.t_ext + y3;
@@ -1031,7 +1058,7 @@ impl LiveWindowSkinEval {
         let h_total = convection_sample.h_w_m2_k + h_rad;
         let h_out = h_total.max(1.0);
         let one_plus_rh = 1.0 + self.r_in_plus_glass * h_out;
-        let residual = y3 * one_plus_rh - self.delta_t;
+        let residual = self.residual(y3, h_out);
         let derivative = if h_total > 1.0 {
             let d_t_surface_d_y = 3.0 * y2;
             let d_h_rad_d_t = self.emissivity_sigma
@@ -1045,11 +1072,10 @@ impl LiveWindowSkinEval {
         } else {
             3.0 * y2 * (1.0 + self.r_in_plus_glass)
         };
-        LiveWindowSkinSample {
+        ScalarSampleWithContext {
             residual,
             derivative,
-            h_out,
-            t_surface_c,
+            context: (t_surface_c, h_out),
         }
     }
 }
@@ -1107,11 +1133,32 @@ fn evaluate_live_window_skin(
         return Ok((t_ext, h_out_live));
     }
 
+    if r_in_plus_glass == 0.0 {
+        // With no zone-side resistance the series balance fixes the skin at
+        // the zone temperature exactly; solving for `cbrt(T_zone - T_ext)`
+        // would only re-round the endpoint residual sign.
+        let t_surface_k = t_zone_c + CELSIUS_TO_KELVIN;
+        let h_conv = convection.h_at_delta_cuberoot(libm::cbrt(delta_t));
+        let h_rad = emissivity_sigma
+            * (t_surface_k * t_surface_k + t_air_k * t_air_k)
+            * (t_surface_k + t_air_k);
+        let h_out_live = (h_conv + h_rad).max(1.0);
+        if !h_out_live.is_finite() {
+            return Err(window_skin_solve_error(
+                info.surface_id,
+                "non-finite zero-resistance film coefficient",
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                (t_zone_c, h_out_live),
+            ));
+        }
+        return Ok((t_zone_c, h_out_live));
+    }
+
     // `h_out >= 1` bounds the monotone root between `0` and
-    // `cbrt(T_zone - T_ext)`; the bracket endpoints and the Newton sequence
-    // below follow the shared safeguarded-Newton kernel's certified path,
-    // specialized here so the per-evaluation arithmetic inlines into the loop
-    // instead of paying generic closure-call overhead on every transient miss.
+    // `cbrt(T_zone - T_ext)`.
     let y_bound = libm::cbrt(delta_t);
     if !y_bound.is_finite() {
         return Err(window_skin_solve_error(
@@ -1137,7 +1184,6 @@ fn evaluate_live_window_skin(
         bracket_width_y
     }
     .max(f64::MIN_POSITIVE);
-    let half_tol = 0.5 * x_tol_y;
     let eval = LiveWindowSkinEval {
         t_ext,
         t_air_k,
@@ -1146,135 +1192,42 @@ fn evaluate_live_window_skin(
         emissivity_sigma,
         convection,
     };
-    let midpoint = |lo: f64, hi: f64| {
-        let sum = lo + hi;
-        if sum.is_finite() {
-            0.5 * sum
-        } else {
-            lo.midpoint(hi)
-        }
-    };
-    let finish = |root: f64, sample: LiveWindowSkinSample| {
-        if root.is_finite() && sample.h_out.is_finite() && sample.t_surface_c.is_finite() {
-            Ok((sample.t_surface_c, sample.h_out))
-        } else {
-            Err(window_skin_solve_error(
-                info.surface_id,
-                "non-finite solved skin state",
-                t_ext,
-                t_zone_c,
-                wind_speed_m_s,
-                wind_dir_deg,
-                (sample.t_surface_c, sample.h_out),
-            ))
-        }
-    };
-    let mut lo = y_lo;
-    let mut hi = y_hi;
-    let mut lo_sample: Option<LiveWindowSkinSample> = None;
-    let mut hi_sample: Option<LiveWindowSkinSample> = None;
-    let bracketed = |lo: f64,
-                     lo_sample: Option<LiveWindowSkinSample>,
-                     hi: f64,
-                     hi_sample: Option<LiveWindowSkinSample>|
-     -> Result<(f64, f64), HaresError> {
-        let lo_sample = lo_sample.unwrap_or_else(|| eval.sample(lo));
-        let hi_sample = hi_sample.unwrap_or_else(|| eval.sample(hi));
-        let (root, sample) = if lo_sample.residual.abs() <= hi_sample.residual.abs() {
-            (lo, lo_sample)
-        } else {
-            (hi, hi_sample)
-        };
-        finish(root, sample)
-    };
-
-    // Canonical, input-determined seed so checkpoint restore is independent
+    // The canonical input-determined seed keeps checkpoint restore independent
     // of memo state.
-    let mut x = 0.5 * y_bound;
-    if !(x > lo && x < hi) {
-        x = midpoint(lo, hi);
+    let solved = safeguarded_newton_with_context_early_certification(
+        y_lo,
+        y_hi,
+        0.5 * y_bound,
+        x_tol_y,
+        SKIN_SOLVE_MAX_ITER,
+        |y| eval.endpoint(y),
+        |y| eval.sample(y),
+    )
+    .map_err(|err| {
+        window_skin_solve_error(
+            info.surface_id,
+            &err.error.to_string(),
+            t_ext,
+            t_zone_c,
+            wind_speed_m_s,
+            wind_dir_deg,
+            err.last_context.unwrap_or((f64::NAN, f64::NAN)),
+        )
+    })?;
+    let (t_surface_c, h_out_live) = solved.context;
+    if solved.outcome.root.is_finite() && t_surface_c.is_finite() && h_out_live.is_finite() {
+        Ok((t_surface_c, h_out_live))
+    } else {
+        Err(window_skin_solve_error(
+            info.surface_id,
+            "non-finite solved skin state",
+            t_ext,
+            t_zone_c,
+            wind_speed_m_s,
+            wind_dir_deg,
+            (t_surface_c, h_out_live),
+        ))
     }
-    let mut f_x = eval.sample(x);
-    for _ in 0..SKIN_SOLVE_MAX_ITER {
-        let residual = f_x.residual;
-        if !residual.is_finite() {
-            return Err(window_skin_solve_error(
-                info.surface_id,
-                "non-finite skin residual",
-                t_ext,
-                t_zone_c,
-                wind_speed_m_s,
-                wind_dir_deg,
-                (f_x.t_surface_c, f_x.h_out),
-            ));
-        }
-        if residual == 0.0 {
-            return finish(x, f_x);
-        }
-        let updated_lo = residual < 0.0;
-        if updated_lo {
-            lo = x;
-            lo_sample = Some(f_x);
-        } else {
-            hi = x;
-            hi_sample = Some(f_x);
-        }
-        if hi - lo <= x_tol_y || hi <= lo.next_up() {
-            return bracketed(lo, lo_sample, hi, hi_sample);
-        }
-        let step = if f_x.derivative.is_finite() && f_x.derivative != 0.0 {
-            residual / f_x.derivative
-        } else {
-            f64::NAN
-        };
-        let abs_step = step.abs();
-        let newton = x - step;
-        let next = if newton.is_finite() && newton > lo && newton < hi {
-            newton
-        } else {
-            midpoint(lo, hi)
-        };
-        if next == x || (abs_step.is_finite() && abs_step <= half_tol) {
-            // Close the active bracket across the root in one probe so the
-            // solve certifies a tolerance-width bracket instead of creeping
-            // by sub-ULP Newton steps.
-            let cert_x = if updated_lo {
-                (lo + half_tol).max(lo.next_up())
-            } else {
-                (hi - half_tol).min(hi.next_down())
-            };
-            if cert_x > lo && cert_x < hi {
-                x = cert_x;
-            } else {
-                return bracketed(lo, lo_sample, hi, hi_sample);
-            }
-        } else if next <= lo || next >= hi {
-            if hi <= lo.next_up() {
-                return bracketed(lo, lo_sample, hi, hi_sample);
-            }
-            return Err(window_skin_solve_error(
-                info.surface_id,
-                "safeguarded-Newton bracket stalled",
-                t_ext,
-                t_zone_c,
-                wind_speed_m_s,
-                wind_dir_deg,
-                (f_x.t_surface_c, f_x.h_out),
-            ));
-        } else {
-            x = next;
-        }
-        f_x = eval.sample(x);
-    }
-    Err(window_skin_solve_error(
-        info.surface_id,
-        "safeguarded-Newton exceeded the iteration budget",
-        t_ext,
-        t_zone_c,
-        wind_speed_m_s,
-        wind_dir_deg,
-        (f_x.t_surface_c, f_x.h_out),
-    ))
 }
 
 /// Resolved eliminated-skin point used by the per-surface pass: the cached
@@ -1734,6 +1687,12 @@ impl ThermalSolver {
         self.lwr_coupling_buf.clear();
         self.window_live_delta_ua_buf.clear();
         self.skin_damping_buf.clear();
+        if self.prepared_window_surfaces.len() != self.config.exterior_surfaces.len() {
+            return Err(prepared_window_sidecar_length_error(
+                self.config.exterior_surfaces.len(),
+                self.prepared_window_surfaces.len(),
+            ));
+        }
         if self.config.exterior_surfaces.is_empty() {
             #[cfg(feature = "observe")]
             {
@@ -1815,7 +1774,7 @@ impl ThermalSolver {
             // Longwave Radiation"; ASHRAE HoF 2021 Ch. 15 Table 1 (h_out
             // fallback = 34 W/(m²·K)).
             if info.boundary_category == Some(super::config::BoundaryCategory::Window) {
-                let Some(window) = self.prepared_window_surfaces.get(i).copied().flatten() else {
+                let Some(window) = self.prepared_window_surfaces[i] else {
                     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
                     self.ext_surface_diag_buf
                         .push(super::config::ExtSurfaceDiag {
@@ -3632,18 +3591,196 @@ mod tests {
                      zone={t_zone}, wind={wind_speed_m_s}: {err}"
                 )
             });
-            let expected = t_ext + (t_zone - t_ext) / (1.0 + window.r_in_plus_glass * h_out);
             assert!(
-                t_surface.is_finite()
-                    && h_out.is_finite()
-                    && h_out >= 1.0
-                    && (t_surface - expected).abs() <= 1e-13,
+                t_surface.is_finite() && h_out.is_finite() && h_out >= 1.0,
                 "{regime}: U={u_factor}, tilt={tilt_deg}: surface {t_surface} C and \
-                 h_out {h_out} do not close the series balance (expected {expected} C, \
+                 h_out {h_out} must be finite with h_out >= 1"
+            );
+            let (expected_surface, expected_h_out, _) =
+                expected_live_window_skin(&info, t_ext, t_zone, wind_speed_m_s, 180.0);
+            assert!(
+                (t_surface - expected_surface).abs() <= 5e-13,
+                "{regime}: U={u_factor}, tilt={tilt_deg}: surface {t_surface} C differs from \
+                 the independent Picard solve {expected_surface} C by {:.3e} K",
+                (t_surface - expected_surface).abs()
+            );
+            // Recompute DOE-2 convection and linearised glass longwave at the
+            // returned surface temperature, then close the series balance with
+            // that independently derived film. On sub-pico-Kelvin delta rows
+            // `t_surface - t_air` loses mantissa bits, so bound the film by
+            // evaluating at the adjacent representable surface temperatures.
+            let forced = doe2_live_forced_h(
+                info.tilt_deg,
+                info.azimuth_deg,
+                180.0,
+                wind_speed_m_s,
+                info.local_wind_factor,
+            );
+            let cos_tilt = libm::cos(info.tilt_deg.to_radians());
+            let independent_film_at = |surface_c: f64| {
+                let h_conv = doe2_exterior_convection_and_derivative(
+                    info.tilt_deg,
+                    cos_tilt,
+                    forced,
+                    info.roughness_factor,
+                    surface_c,
+                    t_ext,
+                )
+                .h_w_m2_k;
+                let t_surface_k = surface_c + CELSIUS_TO_KELVIN;
+                let t_air_k = t_ext + CELSIUS_TO_KELVIN;
+                let h_rad = info.emissivity
+                    * STEFAN_BOLTZMANN
+                    * (t_surface_k * t_surface_k + t_air_k * t_air_k)
+                    * (t_surface_k + t_air_k);
+                (h_conv + h_rad).max(1.0)
+            };
+            let independent_h = independent_film_at(t_surface);
+            let film_down = independent_film_at(t_surface.next_down());
+            let film_up = independent_film_at(t_surface.next_up());
+            let film_lo = independent_h.min(film_down).min(film_up);
+            let film_hi = independent_h.max(film_down).max(film_up);
+            assert!(
+                h_out >= film_lo - 1e-9 && h_out <= film_hi + 1e-9,
+                "{regime}: returned h_out {h_out} is outside the independent \
+                 DOE-2 + longwave film interval [{film_lo}, {film_hi}] W/(m2 K) \
+                 (nominal {independent_h})"
+            );
+            assert!(
+                (h_out - expected_h_out).abs() <= 1e-9
+                    || (expected_h_out >= film_lo - 1e-9 && expected_h_out <= film_hi + 1e-9),
+                "{regime}: U={u_factor}, tilt={tilt_deg}: h_out {h_out} and the \
+                 independent Picard film {expected_h_out} W/(m2 K) disagree outside \
+                 the cancellation interval [{film_lo}, {film_hi}]"
+            );
+            let independent_surface =
+                t_ext + (t_zone - t_ext) / (1.0 + window.r_in_plus_glass * independent_h);
+            assert!(
+                (t_surface - independent_surface).abs() <= 5e-13,
+                "{regime}: returned surface {t_surface} C does not close the series \
+                 balance with the independent film (expected {independent_surface} C, \
                  residual {:.3e} K)",
-                (t_surface - expected).abs()
+                (t_surface - independent_surface).abs()
             );
         }
+    }
+
+    /// When the upper bracket starts far in the steep `y^12` radiative tail,
+    /// pure Newton contracts linearly at ~11/12 per step and stalls across
+    /// dozens of iterations without halving the bracket. The shared
+    /// safeguarded-Newton contract detects slow/linear contraction and forces
+    /// bisection backoff so the solve still certifies within the 64-iteration
+    /// budget.
+    #[test]
+    fn live_window_skin_recovers_from_steep_radiative_linear_contraction_within_budget() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        let t_ext = 20.0;
+        let t_zone = 1.0e15;
+        let (t_surface, h_out) =
+            evaluate_live_window_skin(&info, &mut prep, &window, t_ext, 3.0, 180.0, t_zone).expect(
+                "valid monotone bracket with finite endpoints must certify within the \
+                     64-iteration budget via forced-bisection backoff",
+            );
+        assert!(t_surface.is_finite() && h_out.is_finite() && h_out >= 1.0);
+        let balance_lhs = (t_surface - t_ext) * (1.0 + window.r_in_plus_glass * h_out);
+        let rel_err = (balance_lhs - (t_zone - t_ext)).abs() / (t_zone - t_ext).abs();
+        assert!(
+            rel_err <= 1e-12,
+            "solved window skin must close the series balance (rel_err={rel_err:.3e})"
+        );
+    }
+
+    /// A non-finite bracket endpoint evaluation must fail closed through the
+    /// shared kernel with the failing sample's surface context instead of
+    /// iterating on a non-finite residual.
+    #[test]
+    fn live_window_skin_rejects_non_finite_bracket_endpoint() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        let err = evaluate_live_window_skin(&info, &mut prep, &window, 20.0, 3.0, 180.0, 1.0e300)
+            .expect_err("non-finite endpoint residual must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("window surface 100") && message.contains("non-finite residual"),
+            "non-finite endpoint failure must carry surface and residual context, got: {message}"
+        );
+    }
+
+    /// When the U-factor decomposition leaves no zone-side resistance, the
+    /// series balance fixes the skin at the zone temperature exactly instead
+    /// of solving for a cube-root endpoint that one-ULP rounding could push
+    /// off the bracket.
+    #[test]
+    fn live_window_skin_zero_zone_side_resistance_fixes_surface_at_zone_temperature() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 100.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        assert_eq!(window.r_in_plus_glass, 0.0);
+        let (t_surface, h_out) =
+            evaluate_live_window_skin(&info, &mut prep, &window, 5.0, 3.0, 180.0, 21.0)
+                .expect("zero-resistance window skin must return the exact zone temperature");
+        assert_eq!(t_surface.to_bits(), 21.0_f64.to_bits());
+        assert!(h_out.is_finite() && h_out >= 1.0);
     }
 
     /// The live window residual and sky forcing must compose into an exact

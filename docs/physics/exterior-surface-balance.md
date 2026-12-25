@@ -134,10 +134,12 @@ interior film plus glass) and the live combined exterior film
 T_so = T_air + (T_zone - T_air) / (1 + r_in_plus_glass * h_out_live)
 ```
 
-The bounded fixed point is evaluation-exact (memoized on the exact
-`(t_air, t_sky, wind_speed, wind_dir, t_zone)` bits) and uses the same DOE-2
-convection correlation and exact linearised longwave conductance as the opaque
-skin. The site-average combined film is the RC baseline; the live conductance
+The balance is solved by bracketed safeguarded Newton in
+`y = cbrt(T_so - T_air)` to a certified `<= 1e-13 K` temperature bracket,
+memoized on the exact `(t_air, wind_speed, wind_dir, t_zone)` bits (sky
+temperature does not enter the skin solve; live sky forcing is evaluated
+separately from `t_sky`), and uses the same DOE-2 convection correlation and
+exact linearised longwave conductance as the opaque skin. The site-average combined film is the RC baseline; the live conductance
 residual `(U_live - U_base) * A` enters the full-column Woodbury coupling on
 the window zone column, the sky correction scales by `U_live / h_out_live`,
 and the per-step diagnostic adds only the residual owned by its configured

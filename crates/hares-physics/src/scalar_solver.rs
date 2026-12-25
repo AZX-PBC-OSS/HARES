@@ -44,7 +44,7 @@ pub struct ScalarSolveOutcome {
 #[non_exhaustive]
 pub enum ScalarSolveError {
     /// The bracket or tolerance is malformed: non-finite or `lo > hi`
-    /// bounds, or a non-positive or `NaN` `x_tol`.
+    /// bounds, or a non-finite or non-positive `x_tol`.
     InvalidBracket,
     /// An evaluation returned a non-finite residual.
     NonFiniteEvaluation,
@@ -66,6 +66,59 @@ impl core::fmt::Display for ScalarSolveError {
 }
 
 impl std::error::Error for ScalarSolveError {}
+
+/// One residual-only bracket endpoint evaluation with caller context.
+///
+/// The endpoint hook exists so hot-loop callers can validate the bracket
+/// without paying derivative arithmetic at `lo` and `hi`; the context travels
+/// with the sample for error and outcome diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarEndpointSample<C> {
+    /// Residual `f(x)`; the bracket straddles a root when the endpoint
+    /// residuals have opposite nonzero signs.
+    pub residual: f64,
+    /// Caller context associated with this endpoint evaluation.
+    pub context: C,
+}
+
+/// One interior safeguarded-Newton evaluation with caller context.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarSampleWithContext<C> {
+    /// Residual `f(x)`; the root is where this is zero.
+    pub residual: f64,
+    /// Analytic derivative `f'(x)`.
+    pub derivative: f64,
+    /// Caller context associated with this evaluation.
+    pub context: C,
+}
+
+/// A certified solve outcome carrying the returned endpoint's context.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarSolveOutcomeWithContext<C> {
+    /// Certified root, iterations, bracket width, and residual.
+    pub outcome: ScalarSolveOutcome,
+    /// Context from the evaluation that produced the returned root.
+    pub context: C,
+}
+
+/// A failed solve carrying the context of the failing or last evaluated
+/// sample.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScalarSolveErrorWithContext<C> {
+    /// Underlying solver failure mode.
+    pub error: ScalarSolveError,
+    /// Context of the failing sample, or the smaller-residual bracket endpoint
+    /// when no sample failed evaluation; `None` before any evaluation.
+    pub last_context: Option<C>,
+}
+
+impl<C> core::fmt::Display for ScalarSolveErrorWithContext<C> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Display::fmt(&self.error, f)
+    }
+}
+
+impl<C: core::fmt::Debug> std::error::Error for ScalarSolveErrorWithContext<C> {}
 
 fn bracket_midpoint(lo: f64, hi: f64) -> f64 {
     // Preserve direct-sum rounding on ordinary brackets; the standard
@@ -107,7 +160,7 @@ const MAX_NON_HALVING_ITERS: u32 = 10;
 /// # Errors
 ///
 /// [`ScalarSolveError::InvalidBracket`] when `lo`/`hi` are non-finite, `lo > hi`,
-/// or `x_tol` is non-positive or `NaN`; [`ScalarSolveError::NonFiniteEvaluation`]
+/// or `x_tol` is non-finite or non-positive; [`ScalarSolveError::NonFiniteEvaluation`]
 /// when a residual is non-finite; [`ScalarSolveError::NoSignChange`] when the
 /// endpoints share a sign; and [`ScalarSolveError::IterationLimit`] when
 /// `max_iter` is exhausted.
@@ -123,7 +176,7 @@ pub fn safeguarded_newton<F>(
 where
     F: Fn(f64) -> ScalarSample,
 {
-    safeguarded_newton_impl::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
+    safeguarded_newton_legacy::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
         .map(|outcome| outcome.root)
 }
 
@@ -151,7 +204,7 @@ pub fn safeguarded_newton_with_stats<F>(
 where
     F: Fn(f64) -> ScalarSample,
 {
-    safeguarded_newton_impl::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
+    safeguarded_newton_legacy::<F, false>(lo, hi, initial, x_tol, max_iter, eval)
 }
 
 /// [`safeguarded_newton_with_stats`] with early interior bracket certification.
@@ -179,11 +232,50 @@ pub fn safeguarded_newton_with_stats_early_certification<F>(
 where
     F: Fn(f64) -> ScalarSample,
 {
-    safeguarded_newton_impl::<F, true>(lo, hi, initial, x_tol, max_iter, eval)
+    safeguarded_newton_legacy::<F, true>(lo, hi, initial, x_tol, max_iter, eval)
+}
+
+/// [`safeguarded_newton_with_stats_early_certification`] carrying caller context
+/// from separate residual-only endpoint and derivative-carrying interior hooks.
+///
+/// `eval_endpoint` runs once for each initial bracket endpoint so a hot-loop
+/// caller can validate the bracket without derivative arithmetic there;
+/// `eval_interior` runs for every loop iterate. Each hook returns a `Copy`
+/// context value: the outcome carries the context of the endpoint (or
+/// exact-zero iterate) that produced the returned root, and a failure carries
+/// the failing sample's context or the smaller-residual endpoint's context.
+///
+/// # Errors
+///
+/// Same as [`safeguarded_newton`], wrapped in [`ScalarSolveErrorWithContext`].
+#[inline(always)]
+pub fn safeguarded_newton_with_context_early_certification<FE, FI, C>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval_endpoint: FE,
+    eval_interior: FI,
+) -> Result<ScalarSolveOutcomeWithContext<C>, ScalarSolveErrorWithContext<C>>
+where
+    FE: Fn(f64) -> ScalarEndpointSample<C>,
+    FI: Fn(f64) -> ScalarSampleWithContext<C>,
+    C: Copy,
+{
+    safeguarded_newton_impl::<FE, FI, C, true>(
+        lo,
+        hi,
+        initial,
+        x_tol,
+        max_iter,
+        eval_endpoint,
+        eval_interior,
+    )
 }
 
 #[inline]
-fn safeguarded_newton_impl<F, const EARLY_CERTIFICATION: bool>(
+fn safeguarded_newton_legacy<F, const EARLY_CERTIFICATION: bool>(
     lo: f64,
     hi: f64,
     initial: f64,
@@ -194,37 +286,119 @@ fn safeguarded_newton_impl<F, const EARLY_CERTIFICATION: bool>(
 where
     F: Fn(f64) -> ScalarSample,
 {
-    if !lo.is_finite() || !hi.is_finite() || lo > hi || x_tol.is_nan() || x_tol <= 0.0 {
-        return Err(ScalarSolveError::InvalidBracket);
+    safeguarded_newton_impl::<_, _, (), EARLY_CERTIFICATION>(
+        lo,
+        hi,
+        initial,
+        x_tol,
+        max_iter,
+        |x| {
+            let sample = eval(x);
+            ScalarEndpointSample {
+                residual: sample.residual,
+                context: (),
+            }
+        },
+        |x| {
+            let sample = eval(x);
+            ScalarSampleWithContext {
+                residual: sample.residual,
+                derivative: sample.derivative,
+                context: (),
+            }
+        },
+    )
+    .map(|outcome| outcome.outcome)
+    .map_err(|err| err.error)
+}
+
+/// One bracket endpoint's residual and caller context.
+#[derive(Clone, Copy)]
+struct BracketEnd<C> {
+    residual: f64,
+    context: C,
+}
+
+#[inline]
+fn safeguarded_newton_impl<FE, FI, C, const EARLY_CERTIFICATION: bool>(
+    lo: f64,
+    hi: f64,
+    initial: f64,
+    x_tol: f64,
+    max_iter: u32,
+    eval_endpoint: FE,
+    eval_interior: FI,
+) -> Result<ScalarSolveOutcomeWithContext<C>, ScalarSolveErrorWithContext<C>>
+where
+    FE: Fn(f64) -> ScalarEndpointSample<C>,
+    FI: Fn(f64) -> ScalarSampleWithContext<C>,
+    C: Copy,
+{
+    if !lo.is_finite() || !hi.is_finite() || lo > hi || !x_tol.is_finite() || x_tol <= 0.0 {
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::InvalidBracket,
+            last_context: None,
+        });
     }
 
     let mut lo = lo;
     let mut hi = hi;
-    let mut f_lo = eval(lo);
-    let mut f_hi = eval(hi);
-    if !f_lo.residual.is_finite() || !f_hi.residual.is_finite() {
-        return Err(ScalarSolveError::NonFiniteEvaluation);
+    let endpoint_lo = eval_endpoint(lo);
+    if !endpoint_lo.residual.is_finite() {
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::NonFiniteEvaluation,
+            last_context: Some(endpoint_lo.context),
+        });
     }
+    let endpoint_hi = eval_endpoint(hi);
+    if !endpoint_hi.residual.is_finite() {
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::NonFiniteEvaluation,
+            last_context: Some(endpoint_hi.context),
+        });
+    }
+    let mut f_lo = BracketEnd {
+        residual: endpoint_lo.residual,
+        context: endpoint_lo.context,
+    };
+    let mut f_hi = BracketEnd {
+        residual: endpoint_hi.residual,
+        context: endpoint_hi.context,
+    };
     if f_lo.residual == 0.0 {
-        return Ok(ScalarSolveOutcome {
-            root: lo,
-            iterations: 0,
-            bracket_width: 0.0,
-            residual: 0.0,
+        return Ok(ScalarSolveOutcomeWithContext {
+            outcome: ScalarSolveOutcome {
+                root: lo,
+                iterations: 0,
+                bracket_width: 0.0,
+                residual: 0.0,
+            },
+            context: f_lo.context,
         });
     }
     if f_hi.residual == 0.0 {
-        return Ok(ScalarSolveOutcome {
-            root: hi,
-            iterations: 0,
-            bracket_width: 0.0,
-            residual: 0.0,
+        return Ok(ScalarSolveOutcomeWithContext {
+            outcome: ScalarSolveOutcome {
+                root: hi,
+                iterations: 0,
+                bracket_width: 0.0,
+                residual: 0.0,
+            },
+            context: f_hi.context,
         });
     }
     // Compare signs directly rather than the product: `f_lo * f_hi` can
     // overflow to infinity or underflow to zero for extreme residuals.
     if (f_lo.residual < 0.0) == (f_hi.residual < 0.0) {
-        return Err(ScalarSolveError::NoSignChange);
+        let last_context = if f_lo.residual.abs() <= f_hi.residual.abs() {
+            f_lo.context
+        } else {
+            f_hi.context
+        };
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::NoSignChange,
+            last_context: Some(last_context),
+        });
     }
 
     let mut x = if initial.is_finite() && initial > lo && initial < hi {
@@ -244,51 +418,88 @@ where
     let mut iters_since_halving: u32 = 0;
     let mut iterations: u32 = 0;
 
-    let bracketed = |lo: f64, f_lo: f64, hi: f64, f_hi: f64, iterations: u32| {
-        let (root, residual) = if f_lo.abs() <= f_hi.abs() {
-            (lo, f_lo)
-        } else {
-            (hi, f_hi)
+    let bracketed =
+        |lo: f64, f_lo: BracketEnd<C>, hi: f64, f_hi: BracketEnd<C>, iterations: u32| {
+            if !f_lo.residual.is_finite() {
+                return Err(ScalarSolveErrorWithContext {
+                    error: ScalarSolveError::NonFiniteEvaluation,
+                    last_context: Some(f_lo.context),
+                });
+            }
+            if !f_hi.residual.is_finite() {
+                return Err(ScalarSolveErrorWithContext {
+                    error: ScalarSolveError::NonFiniteEvaluation,
+                    last_context: Some(f_hi.context),
+                });
+            }
+            if (f_lo.residual < 0.0) == (f_hi.residual < 0.0) {
+                let last_context = if f_lo.residual.abs() <= f_hi.residual.abs() {
+                    f_lo.context
+                } else {
+                    f_hi.context
+                };
+                return Err(ScalarSolveErrorWithContext {
+                    error: ScalarSolveError::NoSignChange,
+                    last_context: Some(last_context),
+                });
+            }
+            let (root, residual, context) = if f_lo.residual.abs() <= f_hi.residual.abs() {
+                (lo, f_lo.residual, f_lo.context)
+            } else {
+                (hi, f_hi.residual, f_hi.context)
+            };
+            Ok(ScalarSolveOutcomeWithContext {
+                outcome: ScalarSolveOutcome {
+                    root,
+                    iterations,
+                    bracket_width: hi - lo,
+                    residual,
+                },
+                context,
+            })
         };
-        ScalarSolveOutcome {
-            root,
-            iterations,
-            bracket_width: hi - lo,
-            residual,
-        }
-    };
 
     for _ in 0..max_iter {
         if hi - lo <= x_tol || hi <= lo.next_up() {
-            return Ok(bracketed(lo, f_lo.residual, hi, f_hi.residual, iterations));
+            return bracketed(lo, f_lo, hi, f_hi, iterations);
         }
 
         iterations = iterations.saturating_add(1);
-        let f_x = eval(x);
+        let f_x = eval_interior(x);
         if !f_x.residual.is_finite() {
-            return Err(ScalarSolveError::NonFiniteEvaluation);
+            return Err(ScalarSolveErrorWithContext {
+                error: ScalarSolveError::NonFiniteEvaluation,
+                last_context: Some(f_x.context),
+            });
         }
         if f_x.residual == 0.0 {
-            return Ok(ScalarSolveOutcome {
-                root: x,
-                iterations,
-                bracket_width: 0.0,
-                residual: 0.0,
+            return Ok(ScalarSolveOutcomeWithContext {
+                outcome: ScalarSolveOutcome {
+                    root: x,
+                    iterations,
+                    bracket_width: 0.0,
+                    residual: 0.0,
+                },
+                context: f_x.context,
             });
         }
 
         let updated_lo = (f_x.residual < 0.0) == (f_lo.residual < 0.0);
+        let bracket_end = BracketEnd {
+            residual: f_x.residual,
+            context: f_x.context,
+        };
         if updated_lo {
             lo = x;
-            f_lo = f_x;
+            f_lo = bracket_end;
         } else {
             hi = x;
-            f_hi = f_x;
+            f_hi = bracket_end;
         }
 
         let width = hi - lo;
         if width <= x_tol || hi <= lo.next_up() {
-            return Ok(bracketed(lo, f_lo.residual, hi, f_hi.residual, iterations));
+            return bracketed(lo, f_lo, hi, f_hi, iterations);
         }
 
         if width <= 0.5 * ref_width {
@@ -416,7 +627,15 @@ where
         }
     }
 
-    Err(ScalarSolveError::IterationLimit)
+    let last_context = if f_lo.residual.abs() <= f_hi.residual.abs() {
+        f_lo.context
+    } else {
+        f_hi.context
+    };
+    Err(ScalarSolveErrorWithContext {
+        error: ScalarSolveError::IterationLimit,
+        last_context: Some(last_context),
+    })
 }
 
 #[cfg(test)]
@@ -453,19 +672,14 @@ mod tests {
     }
 
     #[test]
-    fn rejects_non_positive_tolerance() {
-        assert_eq!(
-            safeguarded_newton(0.0, 1.0, 0.5, 0.0, 64, linear(0.5)),
-            Err(ScalarSolveError::InvalidBracket)
-        );
-        assert_eq!(
-            safeguarded_newton(0.0, 1.0, 0.5, -1e-10, 64, linear(0.5)),
-            Err(ScalarSolveError::InvalidBracket)
-        );
-        assert_eq!(
-            safeguarded_newton(0.0, 1.0, 0.5, f64::NAN, 64, linear(0.5)),
-            Err(ScalarSolveError::InvalidBracket)
-        );
+    fn rejects_invalid_tolerance() {
+        for tolerance in [0.0, -1e-10, f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                safeguarded_newton(0.0, 1.0, 0.5, tolerance, 64, linear(0.5)),
+                Err(ScalarSolveError::InvalidBracket),
+                "tolerance={tolerance}"
+            );
+        }
     }
 
     #[test]
@@ -894,5 +1108,235 @@ mod tests {
             outcome.residual
         );
         assert!(evals.get() > 2);
+    }
+
+    #[test]
+    fn context_entry_point_keeps_endpoint_hook_residual_only_and_carries_winning_context() {
+        let endpoint_calls = std::cell::Cell::new(0_u32);
+        let interior_calls = std::cell::Cell::new(0_u32);
+        let outcome = safeguarded_newton_with_context_early_certification::<_, _, f64>(
+            0.0,
+            2.0,
+            0.5,
+            1e-10,
+            64,
+            |x| {
+                endpoint_calls.set(endpoint_calls.get() + 1);
+                ScalarEndpointSample {
+                    residual: x * x - 2.0,
+                    context: 1_000_000.0 + x,
+                }
+            },
+            |x| {
+                interior_calls.set(interior_calls.get() + 1);
+                ScalarSampleWithContext {
+                    residual: x * x - 2.0,
+                    derivative: 2.0 * x,
+                    context: 2_000_000.0 + x,
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            endpoint_calls.get(),
+            2,
+            "only lo and hi use the endpoint hook"
+        );
+        assert!(interior_calls.get() > 0);
+        assert!(
+            (outcome.outcome.root - 2.0_f64.sqrt()).abs() <= 1e-10,
+            "got {}",
+            outcome.outcome.root
+        );
+        assert!(
+            outcome.context == 1_000_000.0 + outcome.outcome.root
+                || outcome.context == 2_000_000.0 + outcome.outcome.root,
+            "outcome context must belong to the returned root (got {})",
+            outcome.context
+        );
+    }
+
+    #[test]
+    fn context_entry_point_reports_failing_and_bracketed_context() {
+        let endpoint_non_finite = safeguarded_newton_with_context_early_certification::<_, _, u32>(
+            0.0,
+            1.0,
+            0.5,
+            1e-10,
+            64,
+            |x| ScalarEndpointSample {
+                residual: if x == 0.0 { f64::NAN } else { x - 0.5 },
+                context: 7,
+            },
+            |x| ScalarSampleWithContext {
+                residual: x - 0.5,
+                derivative: 1.0,
+                context: 9,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            endpoint_non_finite.error,
+            ScalarSolveError::NonFiniteEvaluation
+        );
+        assert_eq!(endpoint_non_finite.last_context, Some(7));
+
+        let interior_non_finite = safeguarded_newton_with_context_early_certification::<_, _, u32>(
+            0.0,
+            1.0,
+            0.5,
+            1e-10,
+            64,
+            |x| ScalarEndpointSample {
+                residual: x - 0.25,
+                context: 1,
+            },
+            |x| ScalarSampleWithContext {
+                residual: if x == 0.5 { f64::NAN } else { x - 0.25 },
+                derivative: 1.0,
+                context: 42,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(
+            interior_non_finite.error,
+            ScalarSolveError::NonFiniteEvaluation
+        );
+        assert_eq!(interior_non_finite.last_context, Some(42));
+
+        let no_straddle = safeguarded_newton_with_context_early_certification::<_, _, u32>(
+            0.0,
+            1.0,
+            0.5,
+            1e-10,
+            64,
+            |x| ScalarEndpointSample {
+                residual: x + 1.0,
+                context: if x == 0.0 { 11 } else { 22 },
+            },
+            |x| ScalarSampleWithContext {
+                residual: x + 1.0,
+                derivative: 1.0,
+                context: 33,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(no_straddle.error, ScalarSolveError::NoSignChange);
+        assert_eq!(no_straddle.last_context, Some(11));
+
+        // One bisection iteration leaves the original lo endpoint with the
+        // smaller residual, so the limit error reports that endpoint's
+        // context rather than the last evaluated interior iterate.
+        let limited = safeguarded_newton_with_context_early_certification::<_, _, f64>(
+            0.0,
+            1.0,
+            0.5,
+            1e-320,
+            1,
+            |x| ScalarEndpointSample {
+                residual: x - 0.1,
+                context: x,
+            },
+            |x| ScalarSampleWithContext {
+                residual: x - 0.1,
+                derivative: 0.0,
+                context: x,
+            },
+        )
+        .unwrap_err();
+        assert_eq!(limited.error, ScalarSolveError::IterationLimit);
+        assert_eq!(limited.last_context, Some(0.0));
+    }
+
+    #[test]
+    fn context_entry_point_orients_an_opposite_sign_bracket() {
+        let outcome = safeguarded_newton_with_context_early_certification::<_, _, ()>(
+            0.0,
+            1.0,
+            0.5,
+            1e-12,
+            64,
+            |x| ScalarEndpointSample {
+                residual: 0.3 - x,
+                context: (),
+            },
+            |x| ScalarSampleWithContext {
+                residual: 0.3 - x,
+                derivative: -1.0,
+                context: (),
+            },
+        )
+        .unwrap();
+        assert!(
+            (outcome.outcome.root - 0.3).abs() <= 1e-12,
+            "f(lo) > 0 > f(hi) must still orient the bracket: got {}",
+            outcome.outcome.root
+        );
+    }
+
+    #[test]
+    fn context_entry_point_forces_bisection_on_steep_linear_contraction() {
+        let sample_endpoint = |y: f64| ScalarEndpointSample {
+            residual: y.powi(12) - 1.0e12,
+            context: y,
+        };
+        let sample_interior = |y: f64| ScalarSampleWithContext {
+            residual: y.powi(12) - 1.0e12,
+            derivative: 12.0 * y.powi(11),
+            context: y,
+        };
+        let outcome = safeguarded_newton_with_context_early_certification::<_, _, f64>(
+            0.0,
+            1.0e5,
+            0.5e5,
+            1e-9,
+            64,
+            sample_endpoint,
+            sample_interior,
+        )
+        .expect("steep y^12 tail must certify within the iteration budget");
+        assert!(
+            (outcome.outcome.root - 10.0).abs() <= 1e-8,
+            "expected the y^12 root near 10, got {}",
+            outcome.outcome.root
+        );
+    }
+
+    #[test]
+    fn outward_pointing_newton_step_falls_back_and_certifies() {
+        // The bad derivative points out of the updated bracket and is already
+        // within the early-certification threshold. The inward guard must
+        // reject the certification step at 0.25005 (which fails evaluation)
+        // and fall back to a usable midpoint instead.
+        let certification_x = 0.2501 - 0.5 * 1e-4;
+        let residual = |x: f64| {
+            if x == certification_x {
+                f64::NAN
+            } else {
+                x - 0.25
+            }
+        };
+        let outcome = safeguarded_newton_with_context_early_certification::<_, _, ()>(
+            0.0,
+            1.0,
+            0.2501,
+            1e-4,
+            64,
+            |x| ScalarEndpointSample {
+                residual: residual(x),
+                context: (),
+            },
+            |x| ScalarSampleWithContext {
+                residual: residual(x),
+                derivative: if x == 0.2501 { -10.0 } else { 1.0 },
+                context: (),
+            },
+        )
+        .expect("the inward guard must skip the failing outward certification step");
+        assert!(
+            (outcome.outcome.root - 0.25).abs() <= 1e-4,
+            "an outward Newton step must not derail certification: got {}",
+            outcome.outcome.root
+        );
     }
 }

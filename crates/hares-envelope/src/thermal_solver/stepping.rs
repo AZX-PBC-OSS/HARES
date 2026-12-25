@@ -203,6 +203,14 @@ fn raw_coupling_capacity_error(max_column_couplings: usize) -> HaresError {
 
 #[cold]
 #[inline(never)]
+fn column_coupling_validation_error(err: crate::state_space::StateSpaceError) -> HaresError {
+    HaresError::Envelope(format!(
+        "column coupling candidate validation failed: {err}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
 fn column_coupling_coalesce_error(err: crate::state_space::StateSpaceError) -> HaresError {
     HaresError::Envelope(format!("column coupling coalescing failed: {err}"))
 }
@@ -240,7 +248,7 @@ fn push_coupling_candidate(
 ) -> std::result::Result<(), HaresError> {
     candidate
         .validate(raw.len(), state_dim, input_dim)
-        .map_err(column_coupling_coalesce_error)?;
+        .map_err(column_coupling_validation_error)?;
     push_validated_coupling_candidate(
         raw,
         candidate,
@@ -1412,7 +1420,7 @@ impl ThermalSolver {
             };
             candidate
                 .validate(self.raw_coupling_buf.len(), state_dim, input_dim)
-                .map_err(column_coupling_coalesce_error)?;
+                .map_err(column_coupling_validation_error)?;
             let b_coeff = b_eff[(state_idx, input_idx)];
             if coupling_w_k * b_coeff <= SKIN_DAMPING_COUPLING_THRESHOLD {
                 continue;

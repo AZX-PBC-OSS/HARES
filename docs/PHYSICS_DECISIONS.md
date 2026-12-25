@@ -5794,8 +5794,10 @@ A-matrix is rebuilt, and the hot loop allocates nothing.
 
 Outdoor window surfaces solve the series balance
 `T_s = T_ext + (T_zone - T_ext) / (1 + R * h_out(T_s))` in the signed
-cube-root coordinate `y = cbrt(T_s - T_ext)` with the same allocation-free
-bracketed safeguarded-Newton kernel, certifying a `<= 1e-13 K` temperature
+cube-root coordinate `y = cbrt(T_s - T_ext)` with the shared allocation-free
+bracketed safeguarded-Newton kernel in `hares_physics::scalar_solver`, passing
+separate residual-only bracket-endpoint and derivative-carrying interior hooks
+with `(t_surface_c, h_out)` context, certifying a `<= 1e-13 K` temperature
 bracket and evaluating DOE-2 convection at the live local wind plus the exact
 linearised glass longwave without per-iteration cube roots. The exact-input
 window memo keys on `(t_ext, wind_speed, wind_dir, t_zone)` (sky temperature

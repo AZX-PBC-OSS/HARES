@@ -1326,10 +1326,13 @@ the references' differing scopes.
 - **HARES behavior:** outdoor window and skylight boundaries solve the
   exterior glass skin against the zone-side resistance (interior film plus
   glass) and the live combined exterior film (DOE-2 convection at the live
-  wind plus exact linearised glass longwave) with an allocation-free
-  bracketed safeguarded-Newton solve in the signed cube-root coordinate
-  `y = cbrt(T_s - T_ext)`, certifying a `<= 1e-13 K` temperature bracket, and
-  exact-input memoization on the determining environment and zone bits
+  wind plus exact linearised glass longwave) with the shared allocation-free
+  bracketed safeguarded-Newton solve in `hares_physics::scalar_solver` in the
+  signed cube-root coordinate `y = cbrt(T_s - T_ext)`, using separate
+  residual-only bracket-endpoint and derivative-carrying interior hooks with
+  `(t_surface_c, h_out)` context, certifying a `<= 1e-13 K` temperature
+  bracket, and exact-input memoization on the determining environment and zone
+  bits
   (caching the derived conductance residual and `U_live / h_out_live` ratio). Construction-time window constants are hoisted into a sidecar
   table and the sub-floor exterior-film fallback warns once at construction.
   The conductance residual

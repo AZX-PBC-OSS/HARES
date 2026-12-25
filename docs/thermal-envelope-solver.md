@@ -398,9 +398,11 @@ damping.
 Outdoor window and skylight surfaces solve their exterior glass skin each step
 against the zone-side resistance (Step-1 interior film plus glass) and the live
 combined exterior film (DOE-2 convection at the live wind plus exact
-linearised glass longwave) with a bracketed safeguarded-Newton solve in the
-signed cube-root coordinate `y = cbrt(T_s - T_ext)`, certifying a `<= 1e-13 K`
-temperature bracket with no per-iteration cube root. The exact-input memo keys
+linearised glass longwave) with the shared bracketed safeguarded-Newton solver in
+`hares_physics::scalar_solver` in the signed cube-root coordinate
+`y = cbrt(T_s - T_ext)`, using separate residual-only bracket-endpoint and
+derivative-carrying interior hooks with `(t_surface_c, h_out)` context and
+certifying a `<= 1e-13 K` temperature bracket with no per-iteration cube root. The exact-input memo keys
 on the determining environment and zone bits and caches the derived
 conductance residual and `U_live / h_out_live` ratio; construction-time
 window constants live in a sidecar table, and the sub-floor film fallback

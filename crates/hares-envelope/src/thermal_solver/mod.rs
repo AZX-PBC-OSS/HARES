@@ -404,9 +404,12 @@ pub struct ThermalSolver {
     /// Model variant the Woodbury scratch was factored against; `None` when
     /// the scratch carries no valid factorization.
     woodbury_factorized_model: Option<ActiveModelToken>,
-    /// Whether every active column coupling's input column has zero injection
-    /// in the active model, so the full-column correction is exactly zero and
-    /// the uncoupled operator applies.
+    /// Whether the last `build_coupling` observed validated candidate
+    /// couplings on zero-transfer input columns of the active model and
+    /// omitted all of them, leaving `coupling_buf` empty. Such a step runs the
+    /// uncoupled operator while keeping the two-term `[external_w, 0.0]`
+    /// balance gain layout. Reset to `false` on restore, rollback, uncoupled
+    /// resets, and whenever any active coupling survives.
     coupling_is_inert: bool,
     /// Whether the most recent input build reused both the environment half
     /// and the airflow solve, so its coupling source buffers match the previous
@@ -14184,6 +14187,11 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             c_zone_j_k: HashMap::from([(ZoneId(1), c_zone)]),
+            node_capacitances: HashMap::from([
+                (crate::NodeId(0), c_zone),
+                (crate::NodeId(1), c_slab),
+            ]),
+            node_index: HashMap::from([(crate::NodeId(0), 0), (crate::NodeId(1), 1)]),
             ..Default::default()
         };
         let config = ThermalSolverConfig {
@@ -14265,6 +14273,15 @@ mod tests {
             "an inert all-zero placeholder column must not inflate the active Woodbury \
              system past the scalar m = 1 live-window coupling"
         );
+        assert_state_bits_equal(
+            &solver.x,
+            &dense_step_reference(&solver),
+            "mixed inert placeholder coupling: dense state",
+        );
+        assert_balance_and_receipt_match_dense(
+            &solver,
+            "mixed inert placeholder coupling: balance and receipt",
+        );
 
         // Keep the zone temperature (and therefore the active live-window coupling)
         // bitwise unchanged while perturbing only the inert slab node temperature.
@@ -14302,6 +14319,210 @@ mod tests {
         let (gains, _, _) = solver.thermal_balance_terms();
         assert_eq!(gains.len(), 2);
         assert_eq!(gains[1].to_bits(), 0.0_f64.to_bits());
+        assert_state_bits_equal(
+            &solver.x,
+            &dense_step_reference(&solver),
+            "inert-only coupling: dense state",
+        );
+        assert_balance_and_receipt_match_dense(&solver, "inert-only coupling: balance and receipt");
+    }
+
+    /// The zero-transfer skip follows the active flow model's `B_eff`: the
+    /// same exterior LWR column is inert on the base model (column 0 has no
+    /// state transfer) and active on the scheduled flow variant (column 0
+    /// carries the fan conductance). Both steps must match their dense state
+    /// and thermal balance.
+    #[test]
+    fn zero_transfer_column_selection_follows_the_active_flow_model() {
+        let rate = 0.4731_f64;
+        let c_air = 129_262.0_f64;
+        let c_mass = 1_000_000.0_f64;
+        let mut env_on = env_for_temp(30.0, 10.0);
+        env_on.domains.schedule.payload_mut().push(rate);
+        let mut env_off = env_for_temp(30.0, 10.0);
+        env_off.domains.schedule.payload_mut().push(0.0);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let configured = || {
+            let mut solver = flow_variant_solver(&env_on, &[rate]);
+            solver.wiring.node_capacitances =
+                HashMap::from([(crate::NodeId(0), c_air), (crate::NodeId(1), c_mass)]);
+            solver.wiring.node_index =
+                HashMap::from([(crate::NodeId(0), 0), (crate::NodeId(1), 1)]);
+            solver.balance_node_terms = vec![(0, c_air), (1, c_mass)];
+            let info = ExteriorSurfaceInfo {
+                surface_id: 40,
+                state_index: 1,
+                input_index: 0,
+                area_m2: 8.0,
+                emissivity: 0.84,
+                tilt_deg: 180.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 0.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Floor),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 25.0,
+                sky_dome_factor: 1.0,
+            };
+            let prepared = super::longwave::PreparedExteriorSurface::new(&info, false, 0.0, None);
+            let window = super::longwave::PreparedWindowSurface::new(&info);
+            solver.config.exterior_surfaces.push(info);
+            solver.prepared_exterior_surfaces.push(prepared);
+            solver.prepared_window_surfaces.push(window);
+            solver.exterior_surface_temps.push(10.0);
+            solver.initial_exterior_surface_temps.push(10.0);
+            solver.ext_temps_save_buf.push(0.0);
+            solver.x[0] = 30.0;
+            solver.x[1] = 30.0;
+            solver
+        };
+
+        let mut base = configured();
+        let mut base_out = DomainUpdate::empty(hares_types::THERMAL);
+        base.prepare_inputs(&ports, &env_off).unwrap();
+        base.integrate(&ports, &env_off, &mut base_out).unwrap();
+        assert_eq!(base.active_flow_model, None);
+        assert!(
+            base.last_coupling.is_empty() && base.coupling_is_inert,
+            "the base model's zero-transfer input column must leave the coupling inert"
+        );
+        assert_state_bits_equal(
+            &base.x,
+            &dense_step_reference(&base),
+            "base-model inert exterior LWR column: dense state",
+        );
+        assert_balance_and_receipt_match_dense(
+            &base,
+            "base-model inert exterior LWR column: balance and receipt",
+        );
+
+        let mut variant = configured();
+        let mut variant_out = DomainUpdate::empty(hares_types::THERMAL);
+        variant.prepare_inputs(&ports, &env_on).unwrap();
+        variant
+            .integrate(&ports, &env_on, &mut variant_out)
+            .unwrap();
+        assert_eq!(variant.active_flow_model, Some(0));
+        assert!(
+            !variant.last_coupling.is_empty() && !variant.coupling_is_inert,
+            "the flow variant's active input column must retain the exterior LWR coupling"
+        );
+        assert_state_bits_equal(
+            &variant.x,
+            &dense_step_reference(&variant),
+            "flow-variant active exterior LWR column: dense state",
+        );
+        assert_balance_and_receipt_match_dense(
+            &variant,
+            "flow-variant active exterior LWR column: balance and receipt",
+        );
+    }
+
+    /// Restoring an active-coupling snapshot onto an inert-only solver must
+    /// discard the inert marker and expose the restored coupling directly to
+    /// the next ideal-capacity solve, without any rebuild masking the restore.
+    #[test]
+    fn restore_of_active_coupling_snapshot_onto_inert_solver_uses_restored_operator() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let ports = PortSlots::default();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        let mut active = inert_placeholder_solver(&env, 2.5);
+        active.prepare_inputs(&ports, &env).unwrap();
+        active.integrate(&ports, &env, &mut out).unwrap();
+        assert!(
+            !active.last_coupling.is_empty(),
+            "the live-window fixture must produce an active coupling"
+        );
+        let snapshot = active.snapshot_state();
+        let active_capacity = active.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+
+        let mut inert = inert_placeholder_solver(&env, 0.0);
+        inert.prepare_inputs(&ports, &env).unwrap();
+        inert.integrate(&ports, &env, &mut out).unwrap();
+        assert!(inert.coupling_is_inert && inert.last_coupling.is_empty());
+        let inert_capacity = inert.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+        assert_ne!(
+            inert_capacity.to_bits(),
+            active_capacity.to_bits(),
+            "the inert operator must differ from the active coupled operator"
+        );
+
+        inert.restore_state(&snapshot).unwrap();
+        assert_eq!(inert.coupling_buf, snapshot.last_coupling);
+        assert_eq!(inert.last_coupling, snapshot.last_coupling);
+        assert!(
+            !inert.coupling_is_inert,
+            "restoring an active coupling must clear the inert marker"
+        );
+        let restored_capacity = inert.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
+        assert_eq!(
+            restored_capacity.to_bits(),
+            active_capacity.to_bits(),
+            "the first post-restore ideal solve must use the restored active coupling"
+        );
+    }
+
+    /// An inert-only snapshot restores onto a fresh solver with an empty
+    /// coupling and a cleared inert marker, and the subsequent stepped runs
+    /// match the continuous inert-only run bit for bit.
+    #[test]
+    fn inert_only_snapshot_round_trip_matches_continuous_run() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let ports = PortSlots::default();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        let mut continuous = inert_placeholder_solver(&env, 0.0);
+        continuous.prepare_inputs(&ports, &env).unwrap();
+        continuous.integrate(&ports, &env, &mut out).unwrap();
+        assert!(continuous.coupling_is_inert && continuous.last_coupling.is_empty());
+        let snapshot = continuous.snapshot_state();
+
+        let mut restored = inert_placeholder_solver(&env, 0.0);
+        restored.restore_state(&snapshot).unwrap();
+        assert!(restored.last_coupling.is_empty());
+        assert!(restored.coupling_buf.is_empty());
+        assert!(!restored.coupling_is_inert);
+
+        for step in 0..2 {
+            let mut env_step = env.clone();
+            env_step.weather.outdoor_temp_c = 33.0 - step as f64;
+            let mut continuous_out = DomainUpdate::empty(hares_types::THERMAL);
+            let mut restored_out = DomainUpdate::empty(hares_types::THERMAL);
+            continuous.prepare_inputs(&ports, &env_step).unwrap();
+            continuous
+                .integrate(&ports, &env_step, &mut continuous_out)
+                .unwrap();
+            restored.prepare_inputs(&ports, &env_step).unwrap();
+            restored
+                .integrate(&ports, &env_step, &mut restored_out)
+                .unwrap();
+            assert_state_bits_equal(
+                &restored.x,
+                &continuous.x,
+                &format!("inert-only restore round trip: step {step} state"),
+            );
+            assert_eq!(
+                restored_out, continuous_out,
+                "inert-only restore round trip: step {step} output"
+            );
+            assert!(restored.last_coupling.is_empty() && restored.coupling_is_inert);
+        }
     }
 
     /// Malformed inert candidates must fail closed on their bounds and
@@ -14334,6 +14555,66 @@ mod tests {
         assert!(
             err.to_string().contains("driving_temp_c"),
             "expected a non-finite driving-temperature error, got: {err}"
+        );
+    }
+
+    /// Pre-coalescing candidate validation failures in both the general
+    /// candidate pusher and the skin-damping loop must not falsely report
+    /// the coalescing stage before coalescing is reached.
+    #[test]
+    fn pre_coalesce_coupling_candidate_validation_error_does_not_report_coalescing_stage() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let mut solver = inert_placeholder_solver(&env, 2.5);
+
+        solver
+            .lwr_coupling_buf
+            .push((7, 2, 1.0, env.weather.outdoor_temp_c));
+        let lwr_err = solver
+            .build_coupling()
+            .expect_err("out-of-bounds LWR candidate must fail closed")
+            .to_string();
+        assert!(
+            lwr_err.contains("out of bounds") && !lwr_err.contains("coalescing"),
+            "pre-coalesce LWR validation must not claim coalescing failed, got: {lwr_err}"
+        );
+
+        solver.lwr_coupling_buf.clear();
+        solver.skin_damping_buf.push((0, 9, 10.0, 1.0));
+        let skin_err = solver
+            .build_coupling()
+            .expect_err("out-of-bounds skin-damping candidate must fail closed")
+            .to_string();
+        assert!(
+            skin_err.contains("out of bounds") && !skin_err.contains("coalescing"),
+            "pre-coalesce skin-damping validation must not claim coalescing failed, got: {skin_err}"
+        );
+    }
+
+    /// A length mismatch between `prepared_window_surfaces` and
+    /// `config.exterior_surfaces` must fail closed during environment
+    /// preparation instead of silently treating a configured window as
+    /// degenerate.
+    #[test]
+    fn mismatched_prepared_window_sidecar_length_fails_closed_during_prepare() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let ports = PortSlots::default();
+        let mut solver = inert_placeholder_solver(&env, 2.5);
+        solver.prepared_window_surfaces.clear();
+
+        let err = solver
+            .prepare_inputs(&ports, &env)
+            .expect_err("mismatched prepared_window_surfaces length must fail closed");
+        assert!(
+            matches!(err, hares_types::HaresError::Envelope(_)),
+            "expected an Envelope invariant error, got: {err}"
         );
     }
 
@@ -14482,6 +14763,9 @@ mod tests {
                 external_w += capacitance * b_d_u[idx] / solver.dt_s;
             }
             expected_gains.push(external_w);
+            if solver.coupling_is_inert {
+                expected_gains.push(0.0);
+            }
 
             let mut a_d_x = DVector::zeros(n);
             model.step_into(x_prev, &u_zero, &mut a_d_x);
@@ -15903,6 +16187,7 @@ mod tests {
             let mut solver = env_cache_solver(env);
             solver.config.exterior_surfaces.truncate(1);
             solver.prepared_exterior_surfaces.truncate(1);
+            solver.prepared_window_surfaces.truncate(1);
             solver.exterior_surface_temps.truncate(1);
             solver.ext_temps_save_buf.truncate(1);
             let info = &mut solver.config.exterior_surfaces[0];
