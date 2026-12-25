@@ -1416,9 +1416,8 @@ impl CoolingCore {
         }
     }
 
-    fn clear_ideal_stage_cache(&mut self) {
-        *self
-            .ideal_stage_cache
+    fn clear_ideal_stage_cache(cache: &mut std::sync::Mutex<Option<CachedIdealStageEvaluation>>) {
+        *cache
             .get_mut()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
     }
@@ -1434,53 +1433,48 @@ impl CoolingCore {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(
-            &mut self.hvac,
+        super::continuity::apply_and_publish(
+            super::continuity::ContinuityOwner::HvacEquipment(&mut self.hvac),
             state,
             &self.descriptor,
             hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Cooling),
-        )?;
-        self.operating_mode = OperatingMode::Off;
-        self.run_time_s = 0.0;
-        self.cycle_on_steps = 0;
-        self.cycle_off_steps = 0;
-        self.crankcase_heater_on = false;
-        self.crankcase_heater_w = 0.0;
-        self.last_cooling_rtf = 0.0;
-        self.last_compressor_w = 0.0;
-        self.last_nominal_draw_w = None;
-        self.last_adp_c = 0.0;
-        self.last_bypass_factor = 0.0;
-        self.cooling_oat_locked_out = false;
-        self.damper_position_fraction = 0.0;
-        self.economizer_oa_flow_m3_s = 0.0;
-        self.economizer_free_cooling_w = 0.0;
-        self.use_ideal = false;
-        self.ideal_capacity_w = 0.0;
-        self.ideal_capacity_signal_arrived = false;
-        self.preview_thermostat_mode = None;
-        self.step_cooling_call = false;
-        self.ctrl_load_fraction = 1.0;
-        self.ctrl_duty_cycle = 1.0;
-        self.ctrl_power_limit_w = f64::INFINITY;
-        self.ctrl_mode_override = None;
-        self.dr_setpoint_offset_c = 0.0;
-        self.dr_load_fraction = 1.0;
-        self.dr_duty_cycle = 1.0;
-        self.dr_duration_remaining_s = None;
-        self.dr_level = DRLevel::Normal;
-        self.telemetry.unregister(tk::SHR);
-        self.clear_ideal_stage_cache();
-        super::continuity::publish_continuity_core_output(
-            &self.descriptor,
             &mut self.core_output,
-            Some(self.hvac.effective_setpoints().cooling_c),
-        );
-        super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
-            &self.hvac.thermostat_fsm,
-        );
-        Ok(())
+            |fsm, telemetry| {
+                self.operating_mode = OperatingMode::Off;
+                self.run_time_s = 0.0;
+                self.cycle_on_steps = 0;
+                self.cycle_off_steps = 0;
+                self.crankcase_heater_on = false;
+                self.crankcase_heater_w = 0.0;
+                self.last_cooling_rtf = 0.0;
+                self.last_compressor_w = 0.0;
+                self.last_nominal_draw_w = None;
+                self.last_adp_c = 0.0;
+                self.last_bypass_factor = 0.0;
+                self.cooling_oat_locked_out = false;
+                self.damper_position_fraction = 0.0;
+                self.economizer_oa_flow_m3_s = 0.0;
+                self.economizer_free_cooling_w = 0.0;
+                self.use_ideal = false;
+                self.ideal_capacity_w = 0.0;
+                self.ideal_capacity_signal_arrived = false;
+                self.preview_thermostat_mode = None;
+                self.step_cooling_call = false;
+                self.ctrl_load_fraction = 1.0;
+                self.ctrl_duty_cycle = 1.0;
+                self.ctrl_power_limit_w = f64::INFINITY;
+                self.ctrl_mode_override = None;
+                self.dr_setpoint_offset_c = 0.0;
+                self.dr_load_fraction = 1.0;
+                self.dr_duty_cycle = 1.0;
+                self.dr_duration_remaining_s = None;
+                self.dr_level = DRLevel::Normal;
+                telemetry.unregister(tk::SHR);
+                Self::clear_ideal_stage_cache(&mut self.ideal_stage_cache);
+                fsm.effective_setpoints().cooling_c
+            },
+        )
     }
 
     fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
@@ -1504,7 +1498,7 @@ impl CoolingCore {
 
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
-        self.clear_ideal_stage_cache();
+        Self::clear_ideal_stage_cache(&mut self.ideal_stage_cache);
         crate::config::stamp_electrical_bus(&mut self.ports, config)?;
         Ok(())
     }
@@ -2032,7 +2026,7 @@ impl CoolingCore {
     pub(super) fn reset_stochastic_state(&mut self) {
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
-        self.clear_ideal_stage_cache();
+        Self::clear_ideal_stage_cache(&mut self.ideal_stage_cache);
         self.hvac.reset_stochastic_state();
     }
 
@@ -4715,7 +4709,7 @@ impl CoolingCore {
         // from the replaced run's unfinished step.
         self.preview_thermostat_mode = None;
         self.step_cooling_call = false;
-        self.clear_ideal_stage_cache();
+        Self::clear_ideal_stage_cache(&mut self.ideal_stage_cache);
         self.ideal_capacity_w = 0.0;
         self.ideal_capacity_signal_arrived = false;
         self.ctrl_load_fraction = 1.0;
@@ -12784,6 +12778,198 @@ mod tests {
             "mini-split air conditioner",
         );
     }
+
+    #[test]
+    fn hvac_continuity_resets_cooling_core_local_state_and_keeps_configured_bounds() {
+        let environment = env(27.0, 0.010, 24.0, 35.0);
+        let signal = ControlSignal::ThermalSetpoint {
+            heating_setpoint_c: Some(20.0),
+            cooling_setpoint_c: Some(26.0),
+            deadband_c: Some(1.0),
+        };
+
+        macro_rules! check {
+            ($label:literal, $cfg:expr, $new:expr) => {{
+                let cfg = $cfg;
+                let mut donor = ($new)(cfg.clone());
+                donor.init(&cfg, &environment).unwrap();
+                donor.apply_control(&signal).unwrap();
+                let donor_setpoints = donor.thermostat_setpoint_state();
+                let state = donor
+                    .capture_continuity_state()
+                    .expect("cooling unit captures continuity");
+
+                let mut replacement = ($new)(cfg.clone());
+                replacement.init(&cfg, &environment).unwrap();
+                let core = &mut replacement.core;
+                core.hvac.thermostat_fsm.min_on_time_s = 120.0;
+                core.hvac.thermostat_fsm.min_off_time_s = 180.0;
+                core.hvac.thermostat_fsm.mode = ThermostatMode::Cooling;
+                core.hvac.runtime.duty_cycle = 0.8;
+                core.hvac.runtime.ideal_capacity_signal_arrived = true;
+                core.hvac.control.max_capacity_fraction = 0.3;
+                core.operating_mode = OperatingMode::Cooling;
+                core.run_time_s = 600.0;
+                core.cycle_on_steps = 5;
+                core.cycle_off_steps = 3;
+                core.crankcase_heater_on = true;
+                core.crankcase_heater_w = 50.0;
+                core.last_cooling_rtf = 0.7;
+                core.last_compressor_w = 1_500.0;
+                core.last_nominal_draw_w = Some(2_000.0);
+                core.last_adp_c = 12.5;
+                core.last_bypass_factor = 0.2;
+                core.cooling_oat_locked_out = true;
+                core.damper_position_fraction = 0.4;
+                core.economizer_oa_flow_m3_s = 0.2;
+                core.economizer_free_cooling_w = 300.0;
+                core.use_ideal = true;
+                core.ideal_capacity_w = 2_000.0;
+                core.ideal_capacity_signal_arrived = true;
+                core.preview_thermostat_mode = Some(ThermostatMode::Cooling);
+                core.step_cooling_call = true;
+                core.ctrl_load_fraction = 0.6;
+                core.ctrl_duty_cycle = 0.5;
+                core.ctrl_power_limit_w = 1_000.0;
+                core.ctrl_mode_override = Some(OperatingMode::Off);
+                core.dr_setpoint_offset_c = 1.2;
+                core.dr_load_fraction = 0.5;
+                core.dr_duty_cycle = 0.5;
+                core.dr_duration_remaining_s = Some(120.0);
+                core.dr_level = DRLevel::Critical;
+                // SHR is lazily registered at the first cooling step, so the
+                // replacement's fresh telemetry omits it; register the stale
+                // diagnostic explicitly to exercise the reuse reset.
+                core.telemetry.insert(tk::SHR, 0.75);
+                core.telemetry.set(tk::ELECTRIC_KW, 2.5);
+                core.telemetry
+                    .set(tk::OPERATING_MODE, OperatingMode::Cooling.as_code());
+                core.telemetry.set(tk::PART_LOAD_FACTOR, 0.4);
+                core.core_output.state.operating_mode = Some(OperatingMode::Cooling);
+                assert_eq!(
+                    core.telemetry.get(tk::SHR),
+                    Some(0.75),
+                    "{}: stale SHR diagnostic is registered before reuse",
+                    $label
+                );
+                assert!(
+                    core.telemetry.unknown_key_latch().is_none(),
+                    "{}: fixture registers every channel without latching an unknown key: {:?}",
+                    $label,
+                    core.telemetry.unknown_key_latch()
+                );
+
+                replacement
+                    .apply_continuity_state(&state)
+                    .unwrap_or_else(|err| panic!("{}: continuity applies: {err}", $label));
+
+                let core = &replacement.core;
+                assert_eq!(
+                    core.hvac.thermostat_fsm.mode,
+                    ThermostatMode::Deadband,
+                    "{}: thermostat mode resets",
+                    $label
+                );
+                assert_eq!(
+                    core.hvac.thermostat_fsm.min_on_time_s, 120.0,
+                    "{}: configured min_on_time_s stays",
+                    $label
+                );
+                assert_eq!(
+                    core.hvac.thermostat_fsm.min_off_time_s, 180.0,
+                    "{}: configured min_off_time_s stays",
+                    $label
+                );
+                assert_eq!(
+                    replacement.thermostat_setpoint_state(),
+                    donor_setpoints,
+                    "{}: thermostat setpoints transfer",
+                    $label
+                );
+                assert_eq!(core.hvac.runtime.duty_cycle, 0.0, "{}", $label);
+                assert!(
+                    !core.hvac.runtime.ideal_capacity_signal_arrived,
+                    "{}",
+                    $label
+                );
+                assert_eq!(core.hvac.control.max_capacity_fraction, 1.0, "{}", $label);
+                assert_eq!(core.operating_mode, OperatingMode::Off, "{}", $label);
+                assert_eq!(core.run_time_s, 0.0, "{}", $label);
+                assert_eq!(core.cycle_on_steps, 0, "{}", $label);
+                assert_eq!(core.cycle_off_steps, 0, "{}", $label);
+                assert!(!core.crankcase_heater_on, "{}", $label);
+                assert_eq!(core.crankcase_heater_w, 0.0, "{}", $label);
+                assert_eq!(core.last_cooling_rtf, 0.0, "{}", $label);
+                assert_eq!(core.last_compressor_w, 0.0, "{}", $label);
+                assert_eq!(core.last_nominal_draw_w, None, "{}", $label);
+                assert_eq!(core.last_adp_c, 0.0, "{}", $label);
+                assert_eq!(core.last_bypass_factor, 0.0, "{}", $label);
+                assert!(!core.cooling_oat_locked_out, "{}", $label);
+                assert_eq!(core.damper_position_fraction, 0.0, "{}", $label);
+                assert_eq!(core.economizer_oa_flow_m3_s, 0.0, "{}", $label);
+                assert_eq!(core.economizer_free_cooling_w, 0.0, "{}", $label);
+                assert!(!core.use_ideal, "{}", $label);
+                assert_eq!(core.ideal_capacity_w, 0.0, "{}", $label);
+                assert!(!core.ideal_capacity_signal_arrived, "{}", $label);
+                assert_eq!(core.preview_thermostat_mode, None, "{}", $label);
+                assert!(!core.step_cooling_call, "{}", $label);
+                assert_eq!(core.ctrl_load_fraction, 1.0, "{}", $label);
+                assert_eq!(core.ctrl_duty_cycle, 1.0, "{}", $label);
+                assert_eq!(core.ctrl_power_limit_w, f64::INFINITY, "{}", $label);
+                assert_eq!(core.ctrl_mode_override, None, "{}", $label);
+                assert_eq!(core.dr_setpoint_offset_c, 0.0, "{}", $label);
+                assert_eq!(core.dr_load_fraction, 1.0, "{}", $label);
+                assert_eq!(core.dr_duty_cycle, 1.0, "{}", $label);
+                assert_eq!(core.dr_duration_remaining_s, None, "{}", $label);
+                assert_eq!(core.dr_level, DRLevel::Normal, "{}", $label);
+                assert_eq!(
+                    core.telemetry.get(tk::SHR),
+                    None,
+                    "{}: stale SHR diagnostic unregisters on reuse",
+                    $label
+                );
+                assert_eq!(core.telemetry.get(tk::ELECTRIC_KW), Some(0.0), "{}", $label);
+                assert_eq!(
+                    core.telemetry.get(tk::OPERATING_MODE),
+                    Some(OperatingMode::Off.as_code()),
+                    "{}",
+                    $label
+                );
+                assert_eq!(
+                    core.telemetry.get(tk::PART_LOAD_FACTOR),
+                    Some(1.0),
+                    "{}",
+                    $label
+                );
+                assert_eq!(
+                    core.telemetry.get(tk::COOLING_SETPOINT_C),
+                    Some(26.0),
+                    "{}",
+                    $label
+                );
+                assert_eq!(
+                    core.core_output.state.operating_mode,
+                    Some(OperatingMode::Off),
+                    "{}",
+                    $label
+                );
+                assert_eq!(
+                    core.core_output.state.setpoint_c,
+                    Some(core.hvac.effective_setpoints().cooling_c),
+                    "{}",
+                    $label
+                );
+                hares_types::validate_core_contract(
+                    replacement.descriptor(),
+                    replacement.core_output(),
+                    &mut Vec::new(),
+                )
+                .unwrap_or_else(|err| panic!("{}: core contract: {err}", $label));
+            }};
+        }
+        check!("Air Conditioner", ac_config(), AirConditioner::new);
+        check!("Room AC", room_ac_config(), RoomAC::new);
+    }
 }
 
 #[cfg(test)]
@@ -15610,6 +15796,23 @@ mod ideal_capacity_tests {
         assert!(
             restored.core.ideal_stage_cache.lock().unwrap().is_none(),
             "load_state must clear the ideal stage cache"
+        );
+
+        restored.prepare_control(&base_env);
+        assert!(restored.preview_hvac_call(&base_env));
+        assert!(
+            restored.core.ideal_stage_cache.lock().unwrap().is_some(),
+            "precondition: the preview warms the stage cache"
+        );
+        let continuity = cached
+            .capture_continuity_state()
+            .expect("the cooling unit captures continuity");
+        restored
+            .apply_continuity_state(&continuity)
+            .expect("compatible continuity applies");
+        assert!(
+            restored.core.ideal_stage_cache.lock().unwrap().is_none(),
+            "continuity reuse must clear the prior run's stage cache"
         );
     }
 

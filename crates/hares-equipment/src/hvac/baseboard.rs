@@ -509,28 +509,23 @@ impl Equipment for ElectricBaseboard {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply(
-            &mut self.hvac,
+        super::continuity::apply_and_publish(
+            super::continuity::ContinuityOwner::HvacEquipment(&mut self.hvac),
             state,
             &self.descriptor,
             hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating),
-        )?;
-        self.operating_mode = OperatingMode::Off;
-        self.run_time_s = 0.0;
-        self.use_ideal = false;
-        self.mode_override = None;
-        self.dr_level = DRLevel::Normal;
-        self.dr_duration_remaining_s = None;
-        super::continuity::publish_continuity_core_output(
-            &self.descriptor,
             &mut self.core_output,
-            Some(self.hvac.effective_setpoints().heating_c),
-        );
-        super::continuity::publish_continuity_telemetry(
             &mut self.telemetry,
-            &self.hvac.thermostat_fsm,
-        );
-        Ok(())
+            |fsm, _| {
+                self.operating_mode = OperatingMode::Off;
+                self.run_time_s = 0.0;
+                self.use_ideal = false;
+                self.mode_override = None;
+                self.dr_level = DRLevel::Normal;
+                self.dr_duration_remaining_s = None;
+                fsm.effective_setpoints().heating_c
+            },
+        )
     }
 
     fn save_state(&self) -> crate::Result<Vec<u8>> {
@@ -2278,5 +2273,85 @@ mod tests {
             None,
             "a ductless baseboard has no duct distribution and must return None"
         );
+    }
+
+    #[test]
+    fn hvac_continuity_resets_baseboard_local_state_and_keeps_configured_bounds() {
+        let cfg = config(3_000.0);
+        let environment = env(18.0);
+        let mut donor = ElectricBaseboard::new(cfg.clone());
+        donor.init(&cfg, &environment).unwrap();
+        donor
+            .apply_control(&ControlSignal::ThermalSetpoint {
+                heating_setpoint_c: Some(21.0),
+                cooling_setpoint_c: Some(26.0),
+                deadband_c: Some(1.0),
+            })
+            .expect("the donor accepts the event band");
+        let donor_setpoints = donor.thermostat_setpoint_state();
+        let state = donor
+            .capture_continuity_state()
+            .expect("baseboard captures continuity");
+
+        let mut replacement = ElectricBaseboard::new(cfg.clone());
+        replacement.init(&cfg, &environment).unwrap();
+        replacement.hvac.thermostat_fsm.min_on_time_s = 120.0;
+        replacement.hvac.thermostat_fsm.min_off_time_s = 180.0;
+        replacement.hvac.thermostat_fsm.mode = ThermostatMode::Heating;
+        replacement.hvac.runtime.duty_cycle = 0.8;
+        replacement.hvac.control.max_capacity_fraction = 0.3;
+        replacement.operating_mode = OperatingMode::Heating;
+        replacement.run_time_s = 600.0;
+        replacement.use_ideal = true;
+        replacement.mode_override = Some(OperatingMode::Off);
+        replacement.dr_level = DRLevel::Critical;
+        replacement.dr_duration_remaining_s = Some(120.0);
+        replacement.telemetry.set(tk::ELECTRIC_KW, 2.5);
+        replacement
+            .telemetry
+            .set(tk::OPERATING_MODE, OperatingMode::Heating.as_code());
+        replacement.telemetry.set(tk::PART_LOAD_RATIO, 0.4);
+        replacement.core_output.state.operating_mode = Some(OperatingMode::Heating);
+
+        replacement
+            .apply_continuity_state(&state)
+            .expect("compatible continuity applies");
+
+        assert_eq!(
+            replacement.hvac.thermostat_fsm.mode,
+            ThermostatMode::Deadband
+        );
+        assert_eq!(replacement.hvac.thermostat_fsm.min_on_time_s, 120.0);
+        assert_eq!(replacement.hvac.thermostat_fsm.min_off_time_s, 180.0);
+        assert_eq!(replacement.thermostat_setpoint_state(), donor_setpoints);
+        assert_eq!(replacement.hvac.runtime.duty_cycle, 0.0);
+        assert_eq!(replacement.hvac.control.max_capacity_fraction, 1.0);
+        assert_eq!(replacement.operating_mode, OperatingMode::Off);
+        assert_eq!(replacement.run_time_s, 0.0);
+        assert!(!replacement.use_ideal);
+        assert_eq!(replacement.mode_override, None);
+        assert_eq!(replacement.dr_level, DRLevel::Normal);
+        assert_eq!(replacement.dr_duration_remaining_s, None);
+        assert_eq!(
+            replacement.core_output.state.operating_mode,
+            Some(OperatingMode::Off)
+        );
+        assert_eq!(replacement.core_output.state.setpoint_c, Some(21.0));
+        assert_eq!(replacement.telemetry.get(tk::ELECTRIC_KW), Some(0.0));
+        assert_eq!(
+            replacement.telemetry.get(tk::OPERATING_MODE),
+            Some(OperatingMode::Off.as_code())
+        );
+        assert_eq!(replacement.telemetry.get(tk::PART_LOAD_RATIO), Some(0.0));
+        assert_eq!(
+            replacement.telemetry.get(tk::HEATING_SETPOINT_C),
+            Some(21.0)
+        );
+        hares_types::validate_core_contract(
+            replacement.descriptor(),
+            replacement.core_output(),
+            &mut Vec::new(),
+        )
+        .expect("the reset immediate core output satisfies its contract");
     }
 }

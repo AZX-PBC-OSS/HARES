@@ -22,6 +22,26 @@ use super::super::crankcase::{
 use super::super::helpers::resolve_served_zone;
 use crate::config::constructor_equipment_id;
 
+/// Applies preserved continuity to a cooler wrapper's inner air conditioner,
+/// resets the wrapper's own stale nominal draw, and republishes the wrapper's
+/// folded immediate core output.
+fn apply_continuity_to_cooler_wrapper(
+    inner: &mut AirConditioner,
+    descriptor: &EquipmentDescriptor,
+    core_output: &mut CoreOutput,
+    last_nominal_draw_w: &mut Option<f64>,
+    state: &crate::EquipmentContinuityState,
+) -> crate::Result<()> {
+    inner.apply_continuity_state(state)?;
+    *last_nominal_draw_w = None;
+    super::super::continuity::publish_continuity_core_output(
+        descriptor,
+        core_output,
+        Some(inner.core.hvac.effective_setpoints().cooling_c),
+    );
+    Ok(())
+}
+
 pub struct HpCooler {
     inner: AirConditioner,
     descriptor: EquipmentDescriptor,
@@ -1148,14 +1168,13 @@ impl Equipment for GshpCooler {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        self.inner.apply_continuity_state(state)?;
-        self.last_nominal_draw_w = None;
-        super::super::continuity::publish_continuity_core_output(
+        apply_continuity_to_cooler_wrapper(
+            &mut self.inner,
             &self.descriptor,
             &mut self.core_output,
-            Some(self.inner.core.hvac.effective_setpoints().cooling_c),
-        );
-        Ok(())
+            &mut self.last_nominal_draw_w,
+            state,
+        )
     }
 }
 
@@ -1766,14 +1785,13 @@ impl Equipment for WshpCooler {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        self.inner.apply_continuity_state(state)?;
-        self.last_nominal_draw_w = None;
-        super::super::continuity::publish_continuity_core_output(
+        apply_continuity_to_cooler_wrapper(
+            &mut self.inner,
             &self.descriptor,
             &mut self.core_output,
-            Some(self.inner.core.hvac.effective_setpoints().cooling_c),
-        );
-        Ok(())
+            &mut self.last_nominal_draw_w,
+            state,
+        )
     }
 }
 
@@ -5412,6 +5430,111 @@ mod tests {
             "WSHP Cooler" => Box::new(WshpCooler::new(cfg.clone())),
             other => panic!("unknown cooler class {other}"),
         }
+    }
+
+    #[test]
+    fn hvac_continuity_resets_cooler_wrapper_state_and_republishes_core_output() {
+        let environment = cooling_env(30.0, 35.0);
+        macro_rules! check {
+            ($label:literal, $class:literal, $new:expr) => {{
+                let cfg = single_stage_cooler_config($class);
+                let mut donor = ($new)(cfg.clone());
+                donor.init(&cfg, &environment).unwrap();
+                donor
+                    .apply_control(&ControlSignal::ThermalSetpoint {
+                        heating_setpoint_c: Some(20.0),
+                        cooling_setpoint_c: Some(25.0),
+                        deadband_c: Some(1.0),
+                    })
+                    .unwrap_or_else(|err| panic!("{}: donor signal: {err}", $label));
+                let donor_setpoints = donor.thermostat_setpoint_state();
+                let state = donor
+                    .capture_continuity_state()
+                    .unwrap_or_else(|| panic!("{}: cooler captures continuity", $label));
+
+                let mut replacement = ($new)(cfg.clone());
+                replacement.init(&cfg, &environment).unwrap();
+                replacement.update_control(&environment);
+                let mut ports = PortSlots::from_declarations(replacement.ports());
+                replacement
+                    .step(&environment, Duration::from_secs(60), &mut ports)
+                    .unwrap_or_else(|err| panic!("{}: prior step: {err}", $label));
+                assert!(
+                    replacement.last_nominal_draw_w.is_some(),
+                    "{}: precondition: prior run records its nominal draw",
+                    $label
+                );
+                assert!(
+                    replacement.telemetry().get(tk::ELECTRIC_KW).unwrap_or(0.0) > 0.0,
+                    "{}: precondition: prior run publishes a live draw",
+                    $label
+                );
+
+                replacement
+                    .apply_continuity_state(&state)
+                    .unwrap_or_else(|err| panic!("{}: continuity applies: {err}", $label));
+
+                assert_eq!(
+                    replacement.last_nominal_draw_w, None,
+                    "{}: wrapper-local nominal draw resets",
+                    $label
+                );
+                assert_eq!(
+                    replacement.inner.core.hvac.runtime.duty_cycle, 0.0,
+                    "{}: shared timer state resets",
+                    $label
+                );
+                assert_eq!(
+                    replacement.inner.core.hvac.control.max_capacity_fraction, 1.0,
+                    "{}: shared capacity cap resets",
+                    $label
+                );
+                assert_eq!(
+                    replacement.thermostat_setpoint_state(),
+                    donor_setpoints,
+                    "{}: thermostat setpoints transfer",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry().get(tk::ELECTRIC_KW),
+                    Some(0.0),
+                    "{}: stale electric draw clears",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry().get(tk::OPERATING_MODE),
+                    Some(OperatingMode::Off.as_code()),
+                    "{}: reset immediate mode publishes",
+                    $label
+                );
+                assert_eq!(
+                    replacement.telemetry().get(tk::PART_LOAD_FACTOR),
+                    Some(1.0),
+                    "{}: part-load baseline publishes",
+                    $label
+                );
+                assert_eq!(
+                    replacement.core_output.state.operating_mode,
+                    Some(OperatingMode::Off),
+                    "{}: wrapper core output resets",
+                    $label
+                );
+                assert_eq!(
+                    replacement.core_output.state.setpoint_c,
+                    Some(replacement.inner.core.hvac.effective_setpoints().cooling_c),
+                    "{}: wrapper core output publishes the transferred cooling setpoint",
+                    $label
+                );
+                hares_types::validate_core_contract(
+                    replacement.descriptor(),
+                    replacement.core_output(),
+                    &mut Vec::new(),
+                )
+                .unwrap_or_else(|err| panic!("{}: core contract: {err}", $label));
+            }};
+        }
+        check!("GSHP Cooler", "GSHP Cooler", GshpCooler::new);
+        check!("WSHP Cooler", "WSHP Cooler", WshpCooler::new);
     }
 
     mod crankcase_tests;

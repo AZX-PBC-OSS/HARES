@@ -1589,40 +1589,39 @@ impl Equipment for IdealHvac {
         &mut self,
         state: &crate::EquipmentContinuityState,
     ) -> crate::Result<()> {
-        super::continuity::apply_thermostat(
-            &mut self.thermostat_fsm,
+        super::continuity::apply_and_publish(
+            super::continuity::ContinuityOwner::Thermostat(&mut self.thermostat_fsm),
             state,
             &self.descriptor,
             hares_types::ThermostatAxes::Both,
-        )?;
-        self.ideal_capacity_w = 0.0;
-        self.ideal_capacity_degraded = false;
-        let preserved = self.thermostat_fsm.effective_setpoints();
-        self.current_target_c = if preserved.heating_c == HEATING_DISABLED_SETPOINT_C {
-            preserved.cooling_c
-        } else {
-            preserved.heating_c
-        };
-        self.last_delivered_capacity_w = 0.0;
-        self.last_fan_heat_w = 0.0;
-        self.last_operating_mode = OperatingMode::Off;
-        self.use_ideal_cached = true;
-        self.ctrl_load_fraction = 1.0;
-        self.last_sim_time = None;
-        self.cached_ideal_target = None;
-        self.preview_mode = None;
-        self.mode_override_off_this_step = false;
-        self.control_forced_off = false;
-        self.force_ideal_capacity = false;
-        self.ideal_capacity_mode = self.configured_ideal_capacity_mode;
-        let _ = self.control_error.take();
-        self.thermostat_fsm.clear_control_preparation();
-        super::continuity::publish_continuity_core_output(
-            &self.descriptor,
             &mut self.core_output,
-            Some(self.current_target_c),
-        );
-        super::continuity::publish_continuity_telemetry(&mut self.telemetry, &self.thermostat_fsm);
+            &mut self.telemetry,
+            |fsm, _| {
+                self.ideal_capacity_w = 0.0;
+                self.ideal_capacity_degraded = false;
+                let preserved = fsm.effective_setpoints();
+                self.current_target_c = if preserved.heating_c == HEATING_DISABLED_SETPOINT_C {
+                    preserved.cooling_c
+                } else {
+                    preserved.heating_c
+                };
+                self.last_delivered_capacity_w = 0.0;
+                self.last_fan_heat_w = 0.0;
+                self.last_operating_mode = OperatingMode::Off;
+                self.use_ideal_cached = true;
+                self.ctrl_load_fraction = 1.0;
+                self.last_sim_time = None;
+                self.cached_ideal_target = None;
+                self.preview_mode = None;
+                self.mode_override_off_this_step = false;
+                self.control_forced_off = false;
+                self.force_ideal_capacity = false;
+                self.ideal_capacity_mode = self.configured_ideal_capacity_mode;
+                let _ = self.control_error.take();
+                fsm.clear_control_preparation();
+                self.current_target_c
+            },
+        )?;
         if self.telemetry.contains_key(tk::CURRENT_TARGET_C) {
             self.telemetry
                 .set(tk::CURRENT_TARGET_C, self.current_target_c);
@@ -6947,18 +6946,8 @@ mod tests {
                 deadband_c: Some(1.0),
             })
             .expect("the ideal thermostat accepts the event band");
-        donor.thermostat_fsm.mode = ThermostatMode::Heating;
-        donor.thermostat_fsm.mode_start_at = Some(now);
-        donor.thermostat_fsm.last_mode_switch_at = Some(now);
         donor.thermostat_fsm.min_on_time_s = 15.0;
         donor.thermostat_fsm.min_off_time_s = 25.0;
-        donor.ideal_capacity_w = 4_000.0;
-        donor.ideal_capacity_degraded = true;
-        donor.last_delivered_capacity_w = 1_234.0;
-        donor.last_fan_heat_w = 56.0;
-        donor.last_operating_mode = OperatingMode::Heating;
-        donor.ctrl_load_fraction = 0.5;
-        donor.last_sim_time = Some(now);
 
         let state = donor
             .capture_continuity_state()
@@ -6966,8 +6955,27 @@ mod tests {
 
         let mut replacement = IdealHvac::new(cfg.clone());
         replacement.init(&cfg, &environment).unwrap();
+        replacement.thermostat_fsm.mode = ThermostatMode::Heating;
+        replacement.thermostat_fsm.mode_start_at = Some(now);
+        replacement.thermostat_fsm.last_mode_switch_at = Some(now);
         replacement.thermostat_fsm.min_on_time_s = 120.0;
         replacement.thermostat_fsm.min_off_time_s = 180.0;
+        replacement.ideal_capacity_w = 4_000.0;
+        replacement.ideal_capacity_degraded = true;
+        replacement.current_target_c = 18.0;
+        replacement.last_delivered_capacity_w = 1_234.0;
+        replacement.last_fan_heat_w = 56.0;
+        replacement.last_operating_mode = OperatingMode::Heating;
+        replacement.use_ideal_cached = false;
+        replacement.ctrl_load_fraction = 0.5;
+        replacement.last_sim_time = Some(now);
+        replacement.cached_ideal_target = Some((ZoneId(1), 17.0));
+        replacement.preview_mode = Some(ThermostatMode::Heating);
+        replacement.mode_override_off_this_step = true;
+        replacement.control_forced_off = true;
+        replacement.force_ideal_capacity = true;
+        replacement.ideal_capacity_mode = hares_types::IdealCapacityMode::Off;
+        replacement.control_error = Some(HaresError::Equipment("stale".to_string()));
         replacement
             .apply_continuity_state(&state)
             .expect("compatible ideal continuity applies");
@@ -6992,8 +7000,24 @@ mod tests {
         assert_eq!(replacement.last_fan_heat_w, 0.0);
         assert_eq!(replacement.last_operating_mode, OperatingMode::Off);
         assert!((replacement.current_target_c - 21.0).abs() < 1e-12);
+        assert!(replacement.use_ideal_cached);
         assert_eq!(replacement.ctrl_load_fraction, 1.0);
         assert_eq!(replacement.last_sim_time, None);
+        assert_eq!(replacement.cached_ideal_target, None);
+        assert_eq!(replacement.preview_mode, None);
+        assert!(!replacement.mode_override_off_this_step);
+        assert!(!replacement.control_forced_off);
+        assert!(!replacement.force_ideal_capacity);
+        assert_eq!(
+            replacement.ideal_capacity_mode,
+            replacement.configured_ideal_capacity_mode
+        );
+        assert!(replacement.control_error.is_none());
+        assert_eq!(
+            replacement.core_output.state.operating_mode,
+            Some(OperatingMode::Off)
+        );
+        assert_eq!(replacement.core_output.state.setpoint_c, Some(21.0));
 
         for key in [
             hares_types::telemetry_keys::HEATING_SETPOINT_C,
@@ -7013,6 +7037,34 @@ mod tests {
                 .telemetry()
                 .get(hares_types::telemetry_keys::CURRENT_TARGET_C),
             Some(21.0)
+        );
+    }
+
+    #[test]
+    fn hvac_continuity_publishes_the_cooling_target_when_heating_is_disabled() {
+        use hares_physics::constants::HEATING_DISABLED_SETPOINT_C;
+        use hares_types::telemetry_keys as tk;
+
+        let cfg = ideal_config("IH cooling continuity", HEATING_DISABLED_SETPOINT_C, 25.0);
+        let environment = env(28.0, 60, 0);
+        let mut donor = IdealHvac::new(cfg.clone());
+        donor.init(&cfg, &environment).unwrap();
+        let state = donor
+            .capture_continuity_state()
+            .expect("the ideal unit captures continuity");
+
+        let mut replacement = IdealHvac::new(cfg.clone());
+        replacement.init(&cfg, &environment).unwrap();
+        replacement.current_target_c = 18.0;
+        replacement
+            .apply_continuity_state(&state)
+            .expect("compatible cooling-only continuity applies");
+
+        assert_eq!(replacement.current_target_c, 25.0);
+        assert_eq!(replacement.core_output.state.setpoint_c, Some(25.0));
+        assert_eq!(
+            replacement.telemetry().get(tk::CURRENT_TARGET_C),
+            Some(25.0)
         );
     }
 

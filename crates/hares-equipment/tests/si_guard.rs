@@ -667,6 +667,8 @@ static UNIT_SUFFIX_ALLOWED: &[&str] = &[
     "crates/hares-equipment/src/hvac/heat_pump/heater/tests/defrost_power_tests.rs",
     // Reads telemetry key reporting names (CRANKCASE_KW, ELECTRIC_KW, MAIN_POWER_KW, COMPRESSOR_KW, FAN_KW).
     "crates/hares-equipment/src/hvac/heat_pump/heater/tests/crankcase_tests.rs",
+    // Reads the telemetry reporting key name (ELECTRIC_KW) in the continuity reset test.
+    "crates/hares-equipment/src/hvac/heat_pump/heater/tests/continuity_tests.rs",
     "crates/hares-equipment/src/hvac/heat_pump/heater_config.rs",
     "crates/hares-equipment/src/hvac/helpers.rs",
     "crates/hares-equipment/src/hvac/ideal_hvac.rs",
