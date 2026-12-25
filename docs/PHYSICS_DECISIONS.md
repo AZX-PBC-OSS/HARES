@@ -6380,9 +6380,12 @@ Pinning tests: `crates/hares-equipment/tests/water_heater_tests.rs`,
 `crates/hares-equipment/src/hvac/continuity.rs`,
 `crates/hares-equipment/src/event_load/continuity.rs`,
 `crates/hares-core/src/dwelling/state_transfer.rs`, and the assembled
-Dwelling tests in `crates/hares-core/tests/live_equipment_spec.rs`,
+Dwelling tests in `tests/live_equipment_continuity/` (the
+water-heater, battery, EV, HVAC, appliance, portable-heater, and cross-domain
+modules), `crates/hares-core/tests/live_equipment_spec.rs`,
 `crates/hares-core/tests/der_1547_end_to_end.rs`,
 `crates/hares-core/tests/warmup_stochastic_neutrality.rs`,
+`tests/python/test_py_equipment_continuity.py`,
 `tests/python/test_py_equipment_mutation.py`, and
 `tests/python/test_py_dwelling_integration.py`.
 
@@ -6470,11 +6473,12 @@ zero heap allocations.
 Pinning tests: `crates/hares-equipment/src/portable_heater.rs`,
 `crates/hares-physics/src/zip.rs`,
 `crates/hares-equipment/tests/lifecycle.rs`,
-`crates/hares-core/tests/live_equipment_spec.rs`,
+`tests/live_equipment_continuity/{portable_heater,cross_domain}.rs`,
 `crates/hares-core/tests/companion_interlock.rs`,
 `crates/hares-core/tests/natural_ventilation_stack.rs`,
 `crates/hares-core/tests/end_use_rollup.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,
 `tests/python/test_equipment_zip_voltage_response.py`,
+`tests/python/test_py_equipment_continuity.py`,
 `tests/python/test_py_equipment_mutation.py`, and
 `tests/python/test_py_dwelling_integration.py`.
