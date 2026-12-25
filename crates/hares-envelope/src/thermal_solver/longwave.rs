@@ -21,7 +21,7 @@ use hares_physics::film_coefficients::{
     doe2_exterior_convection_and_derivative, doe2_live_forced_h,
 };
 use hares_physics::scalar_solver::{
-    ScalarSample, safeguarded_newton, safeguarded_newton_with_stats_early_certification,
+    ScalarSample, safeguarded_newton_with_stats_early_certification,
 };
 use hares_physics::solar::window_exterior_film_r_nfrc;
 
@@ -996,6 +996,64 @@ fn window_skin_solve_error(
     ))
 }
 
+/// Evaluation state for one live-window exterior skin balance in the signed
+/// cube-root coordinate `y = cbrt(T_s - T_ext)`.
+#[derive(Debug, Clone, Copy)]
+struct LiveWindowSkinEval {
+    t_ext: f64,
+    t_air_k: f64,
+    delta_t: f64,
+    r_in_plus_glass: f64,
+    emissivity_sigma: f64,
+    convection: ExteriorConvectionPrepared,
+}
+
+/// One evaluated live-window skin point.
+#[derive(Debug, Clone, Copy)]
+struct LiveWindowSkinSample {
+    residual: f64,
+    derivative: f64,
+    h_out: f64,
+    t_surface_c: f64,
+}
+
+impl LiveWindowSkinEval {
+    #[inline(always)]
+    fn sample(&self, y: f64) -> LiveWindowSkinSample {
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let t_surface_c = self.t_ext + y3;
+        let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+        let h_rad = self.emissivity_sigma
+            * (t_surface_k * t_surface_k + self.t_air_k * self.t_air_k)
+            * (t_surface_k + self.t_air_k);
+        let convection_sample = self.convection.sample_at_delta_cuberoot(y);
+        let h_total = convection_sample.h_w_m2_k + h_rad;
+        let h_out = h_total.max(1.0);
+        let one_plus_rh = 1.0 + self.r_in_plus_glass * h_out;
+        let residual = y3 * one_plus_rh - self.delta_t;
+        let derivative = if h_total > 1.0 {
+            let d_t_surface_d_y = 3.0 * y2;
+            let d_h_rad_d_t = self.emissivity_sigma
+                * (3.0 * t_surface_k * t_surface_k
+                    + 2.0 * t_surface_k * self.t_air_k
+                    + self.t_air_k * self.t_air_k);
+            d_t_surface_d_y * one_plus_rh
+                + y3 * self.r_in_plus_glass
+                    * (convection_sample.dh_d_delta_cuberoot_w_m2_k4_3
+                        + d_h_rad_d_t * d_t_surface_d_y)
+        } else {
+            3.0 * y2 * (1.0 + self.r_in_plus_glass)
+        };
+        LiveWindowSkinSample {
+            residual,
+            derivative,
+            h_out,
+            t_surface_c,
+        }
+    }
+}
+
 /// Solves the live outdoor window exterior skin on a memo miss in the signed
 /// cube-root coordinate `y = cbrt(T_s - T_ext)`, where the series balance
 /// `y^3 * (1 + R * h_out(y)) - (T_z - T_ext) = 0` is strictly monotone and
@@ -1049,7 +1107,11 @@ fn evaluate_live_window_skin(
         return Ok((t_ext, h_out_live));
     }
 
-    // `h_out >= 1` bounds the root between `0` and `cbrt(T_z - T_ext)`.
+    // `h_out >= 1` bounds the monotone root between `0` and
+    // `cbrt(T_zone - T_ext)`; the bracket endpoints and the Newton sequence
+    // below follow the shared safeguarded-Newton kernel's certified path,
+    // specialized here so the per-evaluation arithmetic inlines into the loop
+    // instead of paying generic closure-call overhead on every transient miss.
     let y_bound = libm::cbrt(delta_t);
     if !y_bound.is_finite() {
         return Err(window_skin_solve_error(
@@ -1075,75 +1137,144 @@ fn evaluate_live_window_skin(
         bracket_width_y
     }
     .max(f64::MIN_POSITIVE);
-
-    let eval = |y: f64| -> ScalarSample {
-        let y2 = y * y;
-        let y3 = y2 * y;
-        let t_surface_c = t_ext + y3;
-        let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
-        let h_rad = emissivity_sigma
-            * (t_surface_k * t_surface_k + t_air_k * t_air_k)
-            * (t_surface_k + t_air_k);
-        let convection_sample = convection.sample_at_delta_cuberoot(y);
-        let h_total = convection_sample.h_w_m2_k + h_rad;
-        let h_out = h_total.max(1.0);
-        let one_plus_rh = 1.0 + r_in_plus_glass * h_out;
-        let residual = y3 * one_plus_rh - delta_t;
-        let derivative = if h_total > 1.0 {
-            let d_t_surface_d_y = 3.0 * y2;
-            let d_h_rad_d_t = emissivity_sigma
-                * (3.0 * t_surface_k * t_surface_k
-                    + 2.0 * t_surface_k * t_air_k
-                    + t_air_k * t_air_k);
-            d_t_surface_d_y * one_plus_rh
-                + y3 * r_in_plus_glass
-                    * (convection_sample.dh_d_delta_cuberoot_w_m2_k4_3
-                        + d_h_rad_d_t * d_t_surface_d_y)
+    let half_tol = 0.5 * x_tol_y;
+    let eval = LiveWindowSkinEval {
+        t_ext,
+        t_air_k,
+        delta_t,
+        r_in_plus_glass,
+        emissivity_sigma,
+        convection,
+    };
+    let midpoint = |lo: f64, hi: f64| {
+        let sum = lo + hi;
+        if sum.is_finite() {
+            0.5 * sum
         } else {
-            3.0 * y2 * (1.0 + r_in_plus_glass)
-        };
-        ScalarSample {
-            residual,
-            derivative,
+            lo.midpoint(hi)
         }
     };
-
-    // Canonical, input-determined seed so checkpoint restore is independent
-    // of memo state.
-    let y_guess = 0.5 * y_bound;
-    let root = safeguarded_newton(y_lo, y_hi, y_guess, x_tol_y, SKIN_SOLVE_MAX_ITER, eval)
-        .map_err(|err| {
-            let detail = err.to_string();
-            window_skin_solve_error(
+    let finish = |root: f64, sample: LiveWindowSkinSample| {
+        if root.is_finite() && sample.h_out.is_finite() && sample.t_surface_c.is_finite() {
+            Ok((sample.t_surface_c, sample.h_out))
+        } else {
+            Err(window_skin_solve_error(
                 info.surface_id,
-                &detail,
+                "non-finite solved skin state",
                 t_ext,
                 t_zone_c,
                 wind_speed_m_s,
                 wind_dir_deg,
-                (t_ext + y_guess * y_guess * y_guess, f64::NAN),
-            )
-        })?;
+                (sample.t_surface_c, sample.h_out),
+            ))
+        }
+    };
+    let mut lo = y_lo;
+    let mut hi = y_hi;
+    let mut lo_sample: Option<LiveWindowSkinSample> = None;
+    let mut hi_sample: Option<LiveWindowSkinSample> = None;
+    let bracketed = |lo: f64,
+                     lo_sample: Option<LiveWindowSkinSample>,
+                     hi: f64,
+                     hi_sample: Option<LiveWindowSkinSample>|
+     -> Result<(f64, f64), HaresError> {
+        let lo_sample = lo_sample.unwrap_or_else(|| eval.sample(lo));
+        let hi_sample = hi_sample.unwrap_or_else(|| eval.sample(hi));
+        let (root, sample) = if lo_sample.residual.abs() <= hi_sample.residual.abs() {
+            (lo, lo_sample)
+        } else {
+            (hi, hi_sample)
+        };
+        finish(root, sample)
+    };
 
-    let t_surface_c = t_ext + root * root * root;
-    let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
-    let h_conv = convection.h_at_delta_cuberoot(root);
-    let h_rad = emissivity_sigma
-        * (t_surface_k * t_surface_k + t_air_k * t_air_k)
-        * (t_surface_k + t_air_k);
-    let h_out_live = (h_conv + h_rad).max(1.0);
-    if !t_surface_c.is_finite() || !h_out_live.is_finite() {
-        return Err(window_skin_solve_error(
-            info.surface_id,
-            "non-finite solved skin state",
-            t_ext,
-            t_zone_c,
-            wind_speed_m_s,
-            wind_dir_deg,
-            (t_surface_c, h_out_live),
-        ));
+    // Canonical, input-determined seed so checkpoint restore is independent
+    // of memo state.
+    let mut x = 0.5 * y_bound;
+    if !(x > lo && x < hi) {
+        x = midpoint(lo, hi);
     }
-    Ok((t_surface_c, h_out_live))
+    let mut f_x = eval.sample(x);
+    for _ in 0..SKIN_SOLVE_MAX_ITER {
+        let residual = f_x.residual;
+        if !residual.is_finite() {
+            return Err(window_skin_solve_error(
+                info.surface_id,
+                "non-finite skin residual",
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                (f_x.t_surface_c, f_x.h_out),
+            ));
+        }
+        if residual == 0.0 {
+            return finish(x, f_x);
+        }
+        let updated_lo = residual < 0.0;
+        if updated_lo {
+            lo = x;
+            lo_sample = Some(f_x);
+        } else {
+            hi = x;
+            hi_sample = Some(f_x);
+        }
+        if hi - lo <= x_tol_y || hi <= lo.next_up() {
+            return bracketed(lo, lo_sample, hi, hi_sample);
+        }
+        let step = if f_x.derivative.is_finite() && f_x.derivative != 0.0 {
+            residual / f_x.derivative
+        } else {
+            f64::NAN
+        };
+        let abs_step = step.abs();
+        let newton = x - step;
+        let next = if newton.is_finite() && newton > lo && newton < hi {
+            newton
+        } else {
+            midpoint(lo, hi)
+        };
+        if next == x || (abs_step.is_finite() && abs_step <= half_tol) {
+            // Close the active bracket across the root in one probe so the
+            // solve certifies a tolerance-width bracket instead of creeping
+            // by sub-ULP Newton steps.
+            let cert_x = if updated_lo {
+                (lo + half_tol).max(lo.next_up())
+            } else {
+                (hi - half_tol).min(hi.next_down())
+            };
+            if cert_x > lo && cert_x < hi {
+                x = cert_x;
+            } else {
+                return bracketed(lo, lo_sample, hi, hi_sample);
+            }
+        } else if next <= lo || next >= hi {
+            if hi <= lo.next_up() {
+                return bracketed(lo, lo_sample, hi, hi_sample);
+            }
+            return Err(window_skin_solve_error(
+                info.surface_id,
+                "safeguarded-Newton bracket stalled",
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                (f_x.t_surface_c, f_x.h_out),
+            ));
+        } else {
+            x = next;
+        }
+        f_x = eval.sample(x);
+    }
+    Err(window_skin_solve_error(
+        info.surface_id,
+        "safeguarded-Newton exceeded the iteration budget",
+        t_ext,
+        t_zone_c,
+        wind_speed_m_s,
+        wind_dir_deg,
+        (f_x.t_surface_c, f_x.h_out),
+    ))
 }
 
 /// Resolved eliminated-skin point used by the per-surface pass: the cached
