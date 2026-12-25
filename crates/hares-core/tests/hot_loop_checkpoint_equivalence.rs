@@ -358,6 +358,89 @@ fn assembled_fixture_exercises_every_hot_loop_class() {
     );
 }
 
+/// Two electric baseboards on a minimal single-zone dwelling at a constant
+/// heating load, stepping at 60 s.
+fn two_baseboard_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
+    hvac_assembled::build_at(
+        &hvac_assembled::two_electric_baseboards(),
+        -10.0,
+        chrono::Duration::seconds(60),
+    )
+}
+
+/// The baseboard hot-loop checkpoint proof: a mid-heating checkpoint restores
+/// into a fresh dwelling and reproduces every following step result and
+/// telemetry snapshot on bits, while the global format and the assembled
+/// baseboard per-equipment version stay pinned.
+#[test]
+fn baseboard_checkpoint_resume_is_bit_identical_and_pins_its_version() {
+    const CHECKPOINT_STEP: usize = 2;
+    const TAIL_STEPS: usize = 4;
+    const CHECKPOINT_VERSION_PIN: u32 = 40;
+    const BASEBOARD_CHECKPOINT_VERSION_PIN: u32 = 4;
+
+    let (_continuous_dir, mut continuous) = two_baseboard_checkpoint_dwelling();
+    let _ = record(&mut continuous, CHECKPOINT_STEP);
+    let delivering_w: f64 = continuous
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().equipment_type.as_ref() == "Electric Baseboard")
+        .map(|eq| eq.telemetry().get(tk::THERMAL_OUTPUT_W).unwrap_or(0.0))
+        .sum();
+    assert!(
+        delivering_w > 0.0,
+        "the checkpoint must sit on an active baseboard heating step"
+    );
+    let checkpoint = continuous.save_checkpoint().expect("the checkpoint saves");
+    assert_eq!(
+        checkpoint.format_version, CHECKPOINT_VERSION_PIN,
+        "the checkpoint format version stays pinned"
+    );
+    assert_eq!(
+        checkpoint.format_version,
+        hares_core::CHECKPOINT_VERSION,
+        "the checkpoint uses the live format version"
+    );
+    let baseboard_names: Vec<&str> = continuous
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().equipment_type.as_ref() == "Electric Baseboard")
+        .map(|eq| eq.descriptor().name.as_str())
+        .collect();
+    assert!(
+        !baseboard_names.is_empty(),
+        "the fixture carries baseboards"
+    );
+    for name in baseboard_names {
+        let state = checkpoint
+            .equipment_states
+            .iter()
+            .find(|state| state.name == name)
+            .unwrap_or_else(|| panic!("the checkpoint carries '{name}' state"));
+        assert!(
+            state.blob.len() >= 4,
+            "{name} carries its four-byte version token"
+        );
+        let version = u32::from_le_bytes(
+            state.blob[..4]
+                .try_into()
+                .expect("the version token is four bytes"),
+        );
+        assert_eq!(
+            version, BASEBOARD_CHECKPOINT_VERSION_PIN,
+            "{name} keeps its pinned equipment checkpoint version"
+        );
+    }
+
+    let continuous_tail = record(&mut continuous, TAIL_STEPS);
+    let (_restored_dir, mut restored) = two_baseboard_checkpoint_dwelling();
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("the checkpoint restores into a freshly assembled dwelling");
+    let restored_tail = record(&mut restored, TAIL_STEPS);
+    assert_tails_match(&restored_tail, &continuous_tail, CHECKPOINT_STEP);
+}
+
 /// A two-stage HPXML heat pump dwelling whose cooling load crosses the ideal
 /// bracket at the 900 s step.
 fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
