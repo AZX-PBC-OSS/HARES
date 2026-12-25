@@ -3566,6 +3566,34 @@ mod tests {
                 0.05,
                 "clamped-floor cooling",
             ),
+            (3.0, 90.0, 20.0, 20.0, 0.0, 0.84, "isothermal calm"),
+            (
+                3.0,
+                90.0,
+                20.0,
+                20.0 + 1e-12,
+                0.0,
+                0.84,
+                "near-isothermal heating",
+            ),
+            (
+                3.0,
+                180.0,
+                20.0,
+                20.0 - 1e-12,
+                0.0,
+                0.84,
+                "near-isothermal cooling",
+            ),
+            (
+                1.0,
+                180.0,
+                -20.0,
+                -20.0 - 1e-6,
+                0.3,
+                0.05,
+                "floor-side low-wind cooling with low emissivity",
+            ),
         ] {
             let info = crate::thermal_solver::ExteriorSurfaceInfo {
                 surface_id: 100,
@@ -6025,6 +6053,49 @@ mod tests {
                 "restored window state differs at step {step}"
             );
         }
+    }
+
+    /// Sky temperature changes the window's longwave forcing but not its skin
+    /// balance. Reusing the skin memo across a sky-only change must therefore
+    /// produce the same forcing and coupling bits as a fresh evaluation.
+    #[test]
+    fn window_skin_memo_matches_fresh_evaluation_after_sky_only_change() {
+        let initial_env = window_lwr_env();
+        let mut changed_sky_env = initial_env.clone();
+        changed_sky_env.weather.sky_temp_c = 5.0;
+        let mut cached = window_lwr_solver(2.0, &initial_env);
+        let mut initial_u = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut initial_u, &initial_env)
+            .unwrap();
+        let mut cached_u = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut cached_u, &changed_sky_env)
+            .unwrap();
+
+        let mut fresh = window_lwr_solver(2.0, &changed_sky_env);
+        let mut fresh_u = DVector::zeros(fresh.model.input_dim());
+        fresh
+            .apply_exterior_longwave_inputs_iterative(&mut fresh_u, &changed_sky_env)
+            .unwrap();
+        for (cached, fresh) in cached_u.iter().zip(fresh_u.iter()) {
+            assert_eq!(
+                cached.to_bits(),
+                fresh.to_bits(),
+                "memoized sky forcing must match a fresh evaluation"
+            );
+        }
+        assert_eq!(cached.lwr_coupling_buf.len(), fresh.lwr_coupling_buf.len());
+        for (cached, fresh) in cached.lwr_coupling_buf.iter().zip(&fresh.lwr_coupling_buf) {
+            assert_eq!(cached.0, fresh.0);
+            assert_eq!(cached.1, fresh.1);
+            assert_eq!(cached.2.to_bits(), fresh.2.to_bits());
+            assert_eq!(cached.3.to_bits(), fresh.3.to_bits());
+        }
+        assert_ne!(
+            cached_u, initial_u,
+            "the changed sky must actually alter the window forcing"
+        );
     }
 
     /// Restoring onto a fresh target must preserve the construction-time
