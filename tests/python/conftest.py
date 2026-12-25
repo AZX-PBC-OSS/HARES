@@ -249,6 +249,11 @@ def restore_helics_modules() -> Iterator[None]:
         hares.__dict__["helics"] = package
 
 
+def equipment_telemetry(dw: Dwelling, name: str) -> dict:
+    """The named equipment's telemetry after the latest step."""
+    return next(eq.telemetry() for eq in dw.equipment() if eq.name == name)
+
+
 def make_hybrid_battery(
     name: str = "Hybrid",
     *,

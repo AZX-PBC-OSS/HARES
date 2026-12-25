@@ -79,6 +79,10 @@ name = "parity"
 path = "../../tests/parity/mod.rs"
 
 [[test]]
+name = "live_equipment_continuity"
+path = "../../tests/live_equipment_continuity/mod.rs"
+
+[[test]]
 name = "bestest"
 path = "../../tests/bestest/mod.rs"
 
