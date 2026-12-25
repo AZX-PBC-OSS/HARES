@@ -5752,9 +5752,13 @@ applied to the forced excess.
 construction-derived convection inputs (local wind factor, roughness factor,
 signed-tilt natural-convection slopes, azimuth, and baseline conductance), the
 exact forced coefficient memoized on the wind bits, and an exact-bit
-per-surface evaluation memo covering both eliminated-skin and direct-node
-surfaces (cleared on checkpoint restore so work-accounting counters match a
-fresh process). The live coefficient and its analytic surface-temperature
+per-surface evaluation memo covering eliminated-skin, direct-node, and live
+window surfaces (cleared on checkpoint restore so work-accounting counters
+match a fresh process). Construction-time window constants (the zone-side
+resistance, baseline exterior film and conductance, and emissivity-sigma) live
+in a compact sidecar table parallel to `config.exterior_surfaces`, and the
+sub-floor exterior-film fallback warning is emitted once at construction while
+the per-step diagnostic flag records whether it was used. The live coefficient and its analytic surface-temperature
 derivative are built by `ExteriorConvectionPrepared`, which precomputes the
 signed natural-convection slopes and roughness factor once per surface. The
 skin bracket cube roots are memoized on the outdoor air-temperature bits.
@@ -5788,12 +5792,28 @@ is unchanged while a high-wind light outer node stays linearly stable. Failed
 before returning so checkpointed `lwr_t_prev_c` never advances on error. No
 A-matrix is rebuilt, and the hot loop allocates nothing.
 
+Outdoor window surfaces solve the series balance
+`T_s = T_ext + (T_zone - T_ext) / (1 + R * h_out(T_s))` in the signed
+cube-root coordinate `y = cbrt(T_s - T_ext)` with the same allocation-free
+bracketed safeguarded-Newton kernel, certifying a `<= 1e-13 K` temperature
+bracket and evaluating DOE-2 convection at the live local wind plus the exact
+linearised glass longwave without per-iteration cube roots. The exact-input
+window memo keys on `(t_ext, wind_speed, wind_dir, t_zone)` (sky temperature
+does not enter the skin solve) and caches the derived live conductance,
+conductance residual, and `U_live / h_out_live` ratio so memo hits repeat the
+same bits without recomputing divisions.
+
 Direct-node opaque surfaces (`rad_frac == 0`) evaluate the full `T^4` LWR
 diagnostic, linearised radiative coupling, and live DOE-2 convection at the
 current node temperature with pinned deterministic `libm::cbrt` (memoized on
 exact `(t_ext, t_sky, wind_speed, wind_dir, t_node)` bits) and inject
 `DeltaG * (T_air - T_node)` explicitly into the node input; the semi-implicit
-coupling carries only positive radiative damping. Diagnostics replace the old
+coupling carries only positive radiative damping. Per-model zero-transfer
+input columns are precomputed once at construction; `build_coupling` validates
+each raw candidate before omitting an inert zero-transfer column, keeps
+`coupling_buf`, `last_coupling`, and the committed Woodbury products aligned
+on the active columns only, and preserves the inert-only two-term balance gain
+layout. Diagnostics replace the old
 iteration-cap and lag counters with `skin_solver_iterations` (zero on exact
 memo hits), `skin_solver_memo_hits`, `skin_solver_full_bracket_fallbacks`,
 `max_skin_bracket_k`, and `max_skin_residual_k` across the solver, capture

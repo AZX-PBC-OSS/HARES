@@ -398,10 +398,17 @@ damping.
 Outdoor window and skylight surfaces solve their exterior glass skin each step
 against the zone-side resistance (Step-1 interior film plus glass) and the live
 combined exterior film (DOE-2 convection at the live wind plus exact
-linearised glass longwave), memoized on exact input bits. The site-average
-combined film is the RC baseline; the conductance residual
-`(U_live - U_base) * A` enters the same full-column Woodbury coupling on the
-window's zone column, and the sky correction scales by `U_live / h_out_live`.
+linearised glass longwave) with a bracketed safeguarded-Newton solve in the
+signed cube-root coordinate `y = cbrt(T_s - T_ext)`, certifying a `<= 1e-13 K`
+temperature bracket with no per-iteration cube root. The exact-input memo keys
+on the determining environment and zone bits and caches the derived live
+conductance, residual, and `U_live / h_out_live` ratio; construction-time
+window constants live in a sidecar table, and the sub-floor film fallback
+warns once at construction. The site-average combined film is the RC baseline;
+the conductance residual `(U_live - U_base) * A` enters the same full-column
+Woodbury coupling on the window's zone column (inert zero-transfer columns are
+validated and omitted from the active system), and the sky correction scales
+by `U_live / h_out_live`.
 The interior longwave split stays on the rated Step-1 `1 / U` decomposition,
 and design-day sizing uses the site-average baseline `u_base` because the
 sizing API carries no design-day wind speed. The Step-1

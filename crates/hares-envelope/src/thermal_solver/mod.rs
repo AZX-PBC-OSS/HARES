@@ -89,7 +89,7 @@ use input_cache::{
     AirflowCache, GroundTemperatureCache, dvector_bits_eq, f64_cache_eq, irradiance_bits_eq,
     slice_bits_eq,
 };
-use longwave::PreparedExteriorSurface;
+use longwave::{PreparedExteriorSurface, PreparedWindowSurface};
 use solar::{PreparedSolarZone, ResolvedSolarWindow, build_prepared_solar_zones, resnet_is_winter};
 
 const H_FG_J_PER_KG: f64 = LATENT_HEAT_VAPORISATION_0C_KJ_KG * KJ_TO_J;
@@ -697,6 +697,17 @@ pub struct ThermalSolver {
     /// `β`, `ε·σ·A`, and the window sky-correction coefficient. `irr_slot` is
     /// refreshed with the solar slot map.
     prepared_exterior_surfaces: Vec<longwave::PreparedExteriorSurface>,
+    /// Construction-time live-window constants, parallel to
+    /// `config.exterior_surfaces`; `None` for non-window and degenerate
+    /// surfaces. Kept beside `PreparedExteriorSurface` so that per-surface
+    /// memoized evaluation state stays within its 256-byte cache-line budget.
+    prepared_window_surfaces: Vec<Option<longwave::PreparedWindowSurface>>,
+    /// Per-model input-column zero-transfer flags, indexed by model variant
+    /// (`0` = base model, `i + 1` = `config.ventilation.flow_models[i]`). A
+    /// `true` column has an all-zero `B_eff` column so its column coupling has
+    /// exactly zero state transfer and is omitted from the active Woodbury
+    /// system.
+    zero_transfer_columns: Vec<Vec<bool>>,
     /// Pre-sorted zone temperature buffer for format_domain_update; indexed parallel to sorted zone_output_indices.
     zone_temps_buf: Vec<(ZoneId, f64)>,
     latent_pairs_buf: Vec<(ZoneId, f64)>,
@@ -2784,6 +2795,26 @@ impl ThermalSolver {
         // `refresh_solar_slot_map` call.
         let (prepared_solar_zones, prepared_solar_zone_index) =
             build_prepared_solar_zones(&config, &wiring.zone_sensible_input_indices);
+        let prepared_window_surfaces: Vec<Option<PreparedWindowSurface>> = config
+            .exterior_surfaces
+            .iter()
+            .map(PreparedWindowSurface::new)
+            .collect();
+        let zero_transfer_columns: Vec<Vec<bool>> = std::iter::once(&model)
+            .chain(config.ventilation.flow_models.iter().map(|v| &v.model))
+            .map(|candidate| {
+                let b_eff = candidate.b_eff();
+                (0..candidate.input_dim())
+                    .map(|col| {
+                        b_eff
+                            .column(col)
+                            .as_slice()
+                            .iter()
+                            .all(|&value| value == 0.0)
+                    })
+                    .collect()
+            })
+            .collect();
         let prepared_exterior_surfaces: Vec<PreparedExteriorSurface> = config
             .exterior_surfaces
             .iter()
@@ -3053,6 +3084,8 @@ impl ThermalSolver {
             resolved_windows: Vec::with_capacity(env.weather.solar_irradiance.len()),
             solar_beam_stamp: 0,
             prepared_exterior_surfaces,
+            prepared_window_surfaces,
+            zero_transfer_columns,
             lwr_surfaces_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_linearised_warned_zones: HashSet::new(),
             energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
@@ -14116,6 +14149,191 @@ mod tests {
         assert_eq!(
             scheduled.woodbury_factorizations, 2,
             "switching the active flow-model variant must refactor the Woodbury system"
+        );
+    }
+
+    /// Builds a two-state fixture with an active zone-air column, a live
+    /// outdoor window on that column (when `window_u_factor > 0`), and a floor
+    /// surface whose input column is an all-zero placeholder with no state
+    /// transfer in `B_eff`.
+    fn inert_placeholder_solver(env: &EnvironmentState, window_u_factor: f64) -> ThermalSolver {
+        // Two states: 0 = zone air, 1 = slab node.
+        // Three inputs: 0 = outdoor, 1 = zone sensible (active), 2 = inert placeholder (all zero).
+        let c_zone = 360_000.0;
+        let c_slab = 1_800_000.0;
+        let mut a_c = DMatrix::zeros(2, 2);
+        let mut b_c = DMatrix::zeros(2, 3);
+        a_c[(0, 0)] = -(5.0 + 4.0) / c_zone;
+        a_c[(0, 1)] = 4.0 / c_zone;
+        a_c[(1, 0)] = 4.0 / c_slab;
+        a_c[(1, 1)] = -(4.0 + 2.0) / c_slab;
+        b_c[(0, 0)] = 5.0 / c_zone;
+        b_c[(0, 1)] = 1.0 / c_zone;
+        b_c[(1, 0)] = 2.0 / c_slab;
+        // Column 2 is intentionally all zeros (inert placeholder).
+
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 900.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            c_zone_j_k: HashMap::from([(ZoneId(1), c_zone)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            exterior_surfaces: vec![
+                ExteriorSurfaceInfo {
+                    surface_id: 20,
+                    state_index: 0,
+                    input_index: 1,
+                    area_m2: 8.0,
+                    emissivity: 0.84,
+                    tilt_deg: 90.0,
+                    azimuth_deg: 180.0,
+                    rad_frac: 0.0,
+                    rad_res_k_w: 0.0,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 8.0 / 0.04,
+                    absorptance: 0.0,
+                    boundary_category: Some(BoundaryCategory::Window),
+                    u_factor_w_m2_k: window_u_factor,
+                    h_out_w_m2_k: 25.0,
+                    sky_dome_factor: 1.0,
+                },
+                ExteriorSurfaceInfo {
+                    surface_id: 30,
+                    state_index: 1,
+                    input_index: 2,
+                    area_m2: 48.0,
+                    emissivity: 0.9,
+                    tilt_deg: 180.0,
+                    azimuth_deg: 180.0,
+                    rad_frac: 0.0,
+                    rad_res_k_w: 0.0,
+                    local_wind_factor: 1.0,
+                    roughness_factor: 1.67,
+                    baseline_conductance_w_k: 48.0 / 0.04,
+                    absorptance: 0.0,
+                    boundary_category: Some(BoundaryCategory::Floor),
+                    u_factor_w_m2_k: 0.0,
+                    h_out_w_m2_k: 25.0,
+                    sky_dome_factor: 1.0,
+                },
+            ],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        ThermalSolver::new(model, wiring, config, 900.0, env, 22.0).unwrap()
+    }
+
+    /// An all-zero placeholder input column carries zero state transfer through
+    /// `B_eff`. When paired with an active live-window conductance coupling,
+    /// the inert column must neither inflate the Woodbury system past the
+    /// scalar `m = 1` path nor force a refactorization when only the inert
+    /// surface's node temperature changes.
+    #[test]
+    fn inert_placeholder_column_does_not_inflate_woodbury_system_or_trigger_refactorization() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let ports = PortSlots::default();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        let mut solver = inert_placeholder_solver(&env, 2.5);
+        let initial_zone_temp = solver.x[0];
+
+        solver.woodbury_factorizations = 0;
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+        out.clear();
+
+        assert_eq!(
+            solver.woodbury_factorizations, 1,
+            "the first step must factor the active live-window Woodbury system once"
+        );
+        assert_eq!(
+            solver.woodbury_scratch.committed_q().len(),
+            1,
+            "an inert all-zero placeholder column must not inflate the active Woodbury \
+             system past the scalar m = 1 live-window coupling"
+        );
+
+        // Keep the zone temperature (and therefore the active live-window coupling)
+        // bitwise unchanged while perturbing only the inert slab node temperature.
+        solver.x[0] = initial_zone_temp;
+        solver.x[1] += 5.0;
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.woodbury_factorizations, 1,
+            "perturbing only an inert zero-transfer surface must not invalidate or \
+             refactor the active Woodbury system"
+        );
+    }
+
+    /// When only inert zero-transfer placeholder columns are emitted, the
+    /// solver stays on the uncoupled operator while preserving the two-term
+    /// `[external_w, 0.0]` thermal-balance gain layout and an empty committed
+    /// coupling list.
+    #[test]
+    fn inert_only_coupling_preserves_two_term_balance_gain_layout() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let ports = PortSlots::default();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+        let mut solver = inert_placeholder_solver(&env, 0.0);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        solver.integrate(&ports, &env, &mut out).unwrap();
+
+        assert!(solver.last_coupling.is_empty());
+        assert!(solver.coupling_is_inert);
+        assert!(solver.woodbury_scratch.committed_q().is_empty());
+        let (gains, _, _) = solver.thermal_balance_terms();
+        assert_eq!(gains.len(), 2);
+        assert_eq!(gains[1].to_bits(), 0.0_f64.to_bits());
+    }
+
+    /// Malformed inert candidates must fail closed on their bounds and
+    /// finiteness before the zero-transfer table decides to skip them.
+    #[test]
+    fn malformed_inert_coupling_candidates_fail_closed_before_filtering() {
+        let mut env = env_for_temp(24.0, 33.0);
+        env.time_res = chrono::Duration::seconds(900);
+        env.weather.sky_temp_c = 12.0;
+        env.weather.wind_speed_m_s = 3.5;
+        env.weather.wind_dir_deg = 220.0;
+        let mut solver = inert_placeholder_solver(&env, 2.5);
+
+        solver
+            .lwr_coupling_buf
+            .push((7, 2, 1.0, env.weather.outdoor_temp_c));
+        let err = solver
+            .build_coupling()
+            .expect_err("out-of-bounds inert candidate must fail closed");
+        assert!(
+            err.to_string().contains("out of bounds"),
+            "expected an index-bounds error, got: {err}"
+        );
+
+        solver.lwr_coupling_buf.clear();
+        solver.lwr_coupling_buf.push((1, 2, 1.0, f64::NAN));
+        let err = solver
+            .build_coupling()
+            .expect_err("non-finite inert candidate must fail closed");
+        assert!(
+            err.to_string().contains("driving_temp_c"),
+            "expected a non-finite driving-temperature error, got: {err}"
         );
     }
 

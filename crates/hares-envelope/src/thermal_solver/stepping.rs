@@ -193,6 +193,63 @@ pub(super) fn woodbury_zone_air_balance_residual_w(
     stored_w - terms_w
 }
 
+#[cold]
+#[inline(never)]
+fn raw_coupling_capacity_error(max_column_couplings: usize) -> HaresError {
+    HaresError::Envelope(format!(
+        "raw column coupling count exceeds preallocated capacity {max_column_couplings}"
+    ))
+}
+
+#[cold]
+#[inline(never)]
+fn column_coupling_coalesce_error(err: crate::state_space::StateSpaceError) -> HaresError {
+    HaresError::Envelope(format!("column coupling coalescing failed: {err}"))
+}
+
+/// Validates one raw column coupling candidate and pushes it to `raw` unless
+/// its active model input column has zero transfer in `B_eff`. Validated inert
+/// candidates set `saw_inert_coupling` and are omitted so they cannot inflate
+/// the active Woodbury system or trigger refactorizations.
+fn push_validated_coupling_candidate(
+    raw: &mut Vec<crate::state_space::ColumnCoupling>,
+    candidate: crate::state_space::ColumnCoupling,
+    zero_transfer_columns: &[bool],
+    max_column_couplings: usize,
+    saw_inert_coupling: &mut bool,
+) -> std::result::Result<(), HaresError> {
+    if zero_transfer_columns[candidate.input_col] {
+        *saw_inert_coupling = true;
+        return Ok(());
+    }
+    if raw.len() >= max_column_couplings {
+        return Err(raw_coupling_capacity_error(max_column_couplings));
+    }
+    raw.push(candidate);
+    Ok(())
+}
+
+fn push_coupling_candidate(
+    raw: &mut Vec<crate::state_space::ColumnCoupling>,
+    candidate: crate::state_space::ColumnCoupling,
+    zero_transfer_columns: &[bool],
+    state_dim: usize,
+    input_dim: usize,
+    max_column_couplings: usize,
+    saw_inert_coupling: &mut bool,
+) -> std::result::Result<(), HaresError> {
+    candidate
+        .validate(raw.len(), state_dim, input_dim)
+        .map_err(column_coupling_coalesce_error)?;
+    push_validated_coupling_candidate(
+        raw,
+        candidate,
+        zero_transfer_columns,
+        max_column_couplings,
+        saw_inert_coupling,
+    )
+}
+
 impl ThermalSolver {
     /// Compute the HVAC capacity (W) required to maintain `target_c` at
     /// design outdoor conditions.
@@ -1229,38 +1286,6 @@ impl ThermalSolver {
         }
     }
 
-    #[cold]
-    #[inline(never)]
-    fn raw_coupling_capacity_error(&self) -> HaresError {
-        HaresError::Envelope(format!(
-            "raw column coupling count exceeds preallocated capacity {}",
-            self.max_column_couplings
-        ))
-    }
-
-    #[cold]
-    #[inline(never)]
-    fn column_coupling_coalesce_error(err: crate::state_space::StateSpaceError) -> HaresError {
-        HaresError::Envelope(format!("column coupling coalescing failed: {err}"))
-    }
-
-    /// Whether every active column coupling targets an input column with no
-    /// injection on any state row of `model` (an inert placeholder column).
-    fn coupling_columns_have_zero_transfer(
-        &self,
-        couplings: &[crate::state_space::ColumnCoupling],
-        model: &crate::state_space::StateSpaceModel,
-    ) -> bool {
-        let b_eff = model.b_eff();
-        couplings.iter().all(|coupling| {
-            b_eff
-                .column(coupling.input_col)
-                .as_slice()
-                .iter()
-                .all(|&value| value == 0.0)
-        })
-    }
-
     pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
         use crate::state_space::{ColumnCoupling, coalesce_column_couplings};
 
@@ -1306,6 +1331,11 @@ impl ThermalSolver {
             None => &self.model,
         };
         let b_eff = active_model.b_eff();
+        let state_dim = active_model.state_dim();
+        let input_dim = active_model.input_dim();
+        let table_idx = self.active_flow_model.map_or(0, |idx| idx + 1);
+        let zero_transfer_columns = self.zero_transfer_columns[table_idx].as_slice();
+        let mut saw_inert_coupling = false;
         for inf in &self.infiltration_buf {
             let Some(&(_, state_idx, input_idx)) = self
                 .zone_coupling_indices
@@ -1323,15 +1353,20 @@ impl ThermalSolver {
             if h_coupled_w_k.abs() < 1e-15 {
                 continue;
             }
-            if self.raw_coupling_buf.len() >= self.max_column_couplings {
-                return Err(self.raw_coupling_capacity_error());
-            }
-            self.raw_coupling_buf.push(ColumnCoupling {
-                state_idx,
-                input_col: input_idx,
-                conductance_w_k: h_coupled_w_k,
-                driving_temp_c: inf.t_forcing_c,
-            });
+            push_coupling_candidate(
+                &mut self.raw_coupling_buf,
+                ColumnCoupling {
+                    state_idx,
+                    input_col: input_idx,
+                    conductance_w_k: h_coupled_w_k,
+                    driving_temp_c: inf.t_forcing_c,
+                },
+                zero_transfer_columns,
+                state_dim,
+                input_dim,
+                self.max_column_couplings,
+                &mut saw_inert_coupling,
+            )?;
         }
 
         // Linearised exterior LWR coupling for rad_frac == 0 surfaces.
@@ -1345,15 +1380,20 @@ impl ThermalSolver {
             if h_rad_w_k.abs() < 1e-15 {
                 continue;
             }
-            if self.raw_coupling_buf.len() >= self.max_column_couplings {
-                return Err(self.raw_coupling_capacity_error());
-            }
-            self.raw_coupling_buf.push(ColumnCoupling {
-                state_idx,
-                input_col: input_idx,
-                conductance_w_k: h_rad_w_k,
-                driving_temp_c: t_eff_c,
-            });
+            push_coupling_candidate(
+                &mut self.raw_coupling_buf,
+                ColumnCoupling {
+                    state_idx,
+                    input_col: input_idx,
+                    conductance_w_k: h_rad_w_k,
+                    driving_temp_c: t_eff_c,
+                },
+                zero_transfer_columns,
+                state_dim,
+                input_dim,
+                self.max_column_couplings,
+                &mut saw_inert_coupling,
+            )?;
         }
 
         // Eliminated-skin damping above the dimensionless feedback-gain
@@ -1364,23 +1404,28 @@ impl ThermalSolver {
             if coupling_w_k.abs() < 1e-15 {
                 continue;
             }
+            let candidate = ColumnCoupling {
+                state_idx,
+                input_col: input_idx,
+                conductance_w_k: coupling_w_k,
+                driving_temp_c: self.x.get(state_idx).copied().unwrap_or(f64::NAN),
+            };
+            candidate
+                .validate(self.raw_coupling_buf.len(), state_dim, input_dim)
+                .map_err(column_coupling_coalesce_error)?;
             let b_coeff = b_eff[(state_idx, input_idx)];
             if coupling_w_k * b_coeff <= SKIN_DAMPING_COUPLING_THRESHOLD {
                 continue;
             }
-            if self.raw_coupling_buf.len() >= self.max_column_couplings {
-                return Err(self.raw_coupling_capacity_error());
-            }
-            self.raw_coupling_buf.push(ColumnCoupling {
-                state_idx,
-                input_col: input_idx,
-                conductance_w_k: coupling_w_k,
-                driving_temp_c: self.x[state_idx],
-            });
+            push_validated_coupling_candidate(
+                &mut self.raw_coupling_buf,
+                candidate,
+                zero_transfer_columns,
+                self.max_column_couplings,
+                &mut saw_inert_coupling,
+            )?;
         }
 
-        let state_dim = active_model.state_dim();
-        let input_dim = active_model.input_dim();
         if self.raw_coupling_buf.is_empty() {
             self.coupling_buf.clear();
         } else {
@@ -1390,11 +1435,8 @@ impl ThermalSolver {
                 input_dim,
                 &mut self.coupling_buf,
             )
-            .map_err(Self::column_coupling_coalesce_error)?;
+            .map_err(column_coupling_coalesce_error)?;
         }
-
-        let coupling_is_inert =
-            self.coupling_columns_have_zero_transfer(&self.coupling_buf, active_model);
 
         // Build the experimental diagonal correction before selecting the
         // operator. A combined legacy step must not be rejected merely because
@@ -1407,18 +1449,11 @@ impl ThermalSolver {
             // zero-coupling control stays bitwise identical to the operator
             // without the Woodbury tail. Diagonal corrections select the
             // combined legacy operator instead.
-            self.coupling_is_inert = false;
+            self.coupling_is_inert = self.coupling_buf.is_empty() && saw_inert_coupling;
             self.invalidate_woodbury_factorization();
             return Ok(());
         }
-        self.coupling_is_inert = coupling_is_inert;
-        if self.coupling_is_inert {
-            // Inert placeholder columns carry no state transfer, so the
-            // full-column correction is exactly zero; keep the uncoupled
-            // operator and factor lazily only if an ideal solve reads it.
-            self.invalidate_woodbury_factorization();
-            return Ok(());
-        }
+        self.coupling_is_inert = false;
         self.factor_woodbury_couplings(false, "woodbury coupling factorization failed")
     }
 
@@ -2736,7 +2771,7 @@ impl ThermalSolver {
                     external_w += c_j_k * self.balance_buf_a[idx] / dt_s;
                 }
                 self.thermal_balance_q_gains.push(external_w);
-                if !self.coupling_buf.is_empty() {
+                if self.coupling_is_inert {
                     // An inert column coupling has an exact zero affine term;
                     // keep the coupled gain layout for the invariant consumer.
                     self.thermal_balance_q_gains.push(0.0);
