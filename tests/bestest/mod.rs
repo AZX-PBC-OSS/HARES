@@ -151,7 +151,11 @@ fn run_single_case(case: &BestestCase) {
 /// window exterior film re-measured every windowed case; windowless controls
 /// 195 and 395 stay bitwise unchanged. The corrected lightweight timber floor
 /// (650 kg/m3, 1200 J/(kg K)) re-measured all six lightweight cases; the four
-/// heavyweight cases remain bitwise unchanged.
+/// heavyweight cases remain bitwise unchanged. The certified live-window skin
+/// Newton solve and scalar `m = 1` Woodbury path re-measured Case 640 heating,
+/// Case 900 heating/cooling, and Case 900FF minimum zone temperature by 1-3
+/// ULP; every other active pin, including 195 and 395, remains bitwise
+/// unchanged.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -162,9 +166,9 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
         ("600", PeakZoneTempC) => 0x403b000000000006,
         ("600", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 900
-        ("900", AnnualHeatingLoadKwh) => 0x409d1be724d10690,
-        ("900", AnnualCoolingLoadKwh) => 0x40a408afe5232eed,
-        ("900", AnnualHeatingEnergyKwh) => 0x409d1be724d10690,
+        ("900", AnnualHeatingLoadKwh) => 0x409d1be724d1068e,
+        ("900", AnnualCoolingLoadKwh) => 0x40a408afe5232eee,
+        ("900", AnnualHeatingEnergyKwh) => 0x409d1be724d1068e,
         ("900", PeakZoneTempC) => 0x403b000000000004,
         ("900", MinZoneTempC) => 0x4033fffffffffffd,
         // Case 600FF
@@ -178,11 +182,11 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
         ("900FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
         ("900FF", PeakZoneTempC) => 0x40465d3e942dc31d,
-        ("900FF", MinZoneTempC) => 0x3fe76ed1e3ed0b34,
+        ("900FF", MinZoneTempC) => 0x3fe76ed1e3ed0b31,
         // Case 640
-        ("640", AnnualHeatingLoadKwh) => 0x40a5ccfcd91dc0b8,
+        ("640", AnnualHeatingLoadKwh) => 0x40a5ccfcd91dc0b9,
         ("640", AnnualCoolingLoadKwh) => 0x40b5fb78db5ffacc,
-        ("640", AnnualHeatingEnergyKwh) => 0x40a5ccfcd91dc0b8,
+        ("640", AnnualHeatingEnergyKwh) => 0x40a5ccfcd91dc0b9,
         ("640", PeakZoneTempC) => 0x403b000000000007,
         ("640", MinZoneTempC) => 0x4023fffffffffffd,
         // Case 650
