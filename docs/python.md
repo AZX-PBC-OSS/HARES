@@ -2157,6 +2157,39 @@ Maturin builds against the Python in the active virtualenv. Verify with
   absolute (at `consumer_shape_900s`
   `metrics[0].envelope_loads_kwh.hvac_heating_kwh`), discrete health
   counters are unchanged, and no control threshold flips.
+- 2026-12-25: Live outdoor-window exterior skin solve and Woodbury coupling
+  cleanup. `evaluate_live_window_skin` now solves the series balance in the
+  signed cube-root coordinate `y = cbrt(T_s - T_ext)` with the bracketed
+  safeguarded-Newton kernel to a certified `<= 1e-13 K` temperature bracket
+  instead of the serial Picard loop that stopped at a `1e-12` step, hoists
+  construction-time window constants into a sidecar table with the sub-floor
+  film fallback warning emitted once at construction, keys the exact-input
+  window memo on the determining `(t_ext, wind_speed, wind_dir, t_zone)` bits
+  (sky temperature does not enter the skin solve), and caches its derived
+  conductance residual and `U_live / h_out_live` ratio. Per-model
+  zero-transfer input columns are precomputed once at construction and
+  validated inert candidates are omitted from the active Woodbury system, so
+  active scalar couplings skip the nested `m x m` factorization and step work
+  while inert-only fixtures keep the two-term balance gain layout. Both
+  mechanisms move outputs only at floating-point round-off scale: the tighter
+  skin fixed point and the `m = 2 -> m = 1` scalar-solve rounding difference.
+  All 12 committed golden manifests moved within that bound and were
+  re-captured cleanly from the committed tree (`git_dirty=false`) with
+  `frame_golden delta` proving zero schema, row-count, validity, or discrete
+  mode changes across the moved columns and metrics: worst relative column
+  movements on non-near-zero cells are `8.7e-12` on `consumer_shape_900s` and
+  `2.5e-13` on `full_year_900s_dst` (the `consumer_shape_900s` near-zero
+  `Zone Air Heat Balance Residual (W)` column moves by `7.9e-12 W` absolute
+  at its smallest cells, which is round-off scale for that cancellation
+  column). The 12 re-captured manifests are `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. `CHECKPOINT_VERSION`,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION`, `ENVELOPE_VERSION`, the ASHRAE bands and
+  tolerances, `THRESHOLD_RATIO`, and `ACCEPTED_RATIOS` are unchanged.
+
 - 2026-12-24: Every real HVAC class now runs solver-driven load-to-setpoint
   control at every timestep, retiring the sub-300 s proportional-band duty and
   its netted internal-gain correction. The 60 s movements recorded below come

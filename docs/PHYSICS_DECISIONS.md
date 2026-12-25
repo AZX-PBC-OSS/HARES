@@ -5799,9 +5799,9 @@ bracketed safeguarded-Newton kernel, certifying a `<= 1e-13 K` temperature
 bracket and evaluating DOE-2 convection at the live local wind plus the exact
 linearised glass longwave without per-iteration cube roots. The exact-input
 window memo keys on `(t_ext, wind_speed, wind_dir, t_zone)` (sky temperature
-does not enter the skin solve) and caches the derived live conductance,
-conductance residual, and `U_live / h_out_live` ratio so memo hits repeat the
-same bits without recomputing divisions.
+does not enter the skin solve) and caches its derived conductance residual
+and `U_live / h_out_live` ratio so memo hits repeat the same bits without
+recomputing the divisions and subtraction.
 
 Direct-node opaque surfaces (`rad_frac == 0`) evaluate the full `T^4` LWR
 diagnostic, linearised radiative coupling, and live DOE-2 convection at the

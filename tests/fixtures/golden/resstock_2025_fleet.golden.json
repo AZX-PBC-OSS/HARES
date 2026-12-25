@@ -3,7 +3,7 @@
   "features": [],
   "defaults_dir": "python/hares/defaults",
   "defaults_digest": "de5a52bc3e625e65dc5d05c455e6c0bbf1a16c718e9d7722762899eda77547ae",
-  "git_head": "278cc3ece5e091dbb85b230adb836ff9918e1d9b",
+  "git_head": "35f00fd0d7e01946db646aa10a1687128b2689aa",
   "git_dirty": false,
   "metrics": [],
   "products": {
@@ -156,9 +156,9 @@
         },
         {
           "name": "Total Electric Power (kW)",
-          "digest": "830370962ec61e574c8824f51e80ec7ce158025198a265ea4fa1c000cdbfdd5a",
+          "digest": "4f5644614aea838a918c6c541a5038de29d3341f191b5d75940edd20608d31fc",
           "blocks": [
-            "830370962ec61e574c8824f51e80ec7ce158025198a265ea4fa1c000cdbfdd5a"
+            "4f5644614aea838a918c6c541a5038de29d3341f191b5d75940edd20608d31fc"
           ]
         },
         {
@@ -170,9 +170,9 @@
         },
         {
           "name": "Total Reactive Power (kVAR)",
-          "digest": "b1662a49d1760d8a2d5e6e94e25313ca0ebfaa009ba6a2856dcbcb4c8b1e701f",
+          "digest": "842365a6704f421612ec2598e684f5374aa6020d1d8578c711a2b28946765ae4",
           "blocks": [
-            "b1662a49d1760d8a2d5e6e94e25313ca0ebfaa009ba6a2856dcbcb4c8b1e701f"
+            "842365a6704f421612ec2598e684f5374aa6020d1d8578c711a2b28946765ae4"
           ]
         },
         {
@@ -198,9 +198,9 @@
         },
         {
           "name": "Room AC Electric Power (kW)",
-          "digest": "df8dd92497aeacb7b368fc05e1e38a04996c74d6b8f9cf7c8c1b7711f23b87ba",
+          "digest": "8c1654204ba83572a391892f7aefb5d56e67b5ad34ff66932b564f54b102607b",
           "blocks": [
-            "df8dd92497aeacb7b368fc05e1e38a04996c74d6b8f9cf7c8c1b7711f23b87ba"
+            "8c1654204ba83572a391892f7aefb5d56e67b5ad34ff66932b564f54b102607b"
           ]
         },
         {
@@ -282,9 +282,9 @@
         },
         {
           "name": "HVAC Cooling End Use Electric Power (kW)",
-          "digest": "df8dd92497aeacb7b368fc05e1e38a04996c74d6b8f9cf7c8c1b7711f23b87ba",
+          "digest": "8c1654204ba83572a391892f7aefb5d56e67b5ad34ff66932b564f54b102607b",
           "blocks": [
-            "df8dd92497aeacb7b368fc05e1e38a04996c74d6b8f9cf7c8c1b7711f23b87ba"
+            "8c1654204ba83572a391892f7aefb5d56e67b5ad34ff66932b564f54b102607b"
           ]
         },
         {

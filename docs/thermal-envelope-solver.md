@@ -401,8 +401,8 @@ combined exterior film (DOE-2 convection at the live wind plus exact
 linearised glass longwave) with a bracketed safeguarded-Newton solve in the
 signed cube-root coordinate `y = cbrt(T_s - T_ext)`, certifying a `<= 1e-13 K`
 temperature bracket with no per-iteration cube root. The exact-input memo keys
-on the determining environment and zone bits and caches the derived live
-conductance, residual, and `U_live / h_out_live` ratio; construction-time
+on the determining environment and zone bits and caches the derived
+conductance residual and `U_live / h_out_live` ratio; construction-time
 window constants live in a sidecar table, and the sub-floor film fallback
 warns once at construction. The site-average combined film is the RC baseline;
 the conductance residual `(U_live - U_base) * A` enters the same full-column
