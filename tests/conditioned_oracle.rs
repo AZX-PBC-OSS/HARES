@@ -1141,10 +1141,13 @@ mod tests {
         // HVAC load comparison to OCHRE: ballpark sanity check using absolute
         // tolerance only. Percentage comparison on small baselines (OCHRE
         // cooling = 150 W) is fragile — proven model differences alone exceed
-        // 500 W (floor coupling: Kusuda 0.5 m vs DOE-2 3.05 m Δ≈288 W,
-        // window solar: E+ IAM vs OCHRE Δ≈58 W, film coefficients Δ≈100 W).
-        // The absolute bound catches gross regressions (>500 W unexplained).
-        const HVAC_LOAD_ABS_W: f64 = 500.0;
+        // 500 W (compact 2D Kiva floor coupling D-069: HARES floor heat gain
+        // -235.3 W vs OCHRE -724.8 W, Delta~489 W, which puts the winter-48 h
+        // heating mean 2000.67 W against OCHRE's 2543.78 W, Delta~543 W; window
+        // solar: E+ IAM vs OCHRE Delta~58 W, film coefficients Delta~100 W). The
+        // 600 W absolute bound still catches gross regressions (>600 W
+        // unexplained).
+        const HVAC_LOAD_ABS_W: f64 = 600.0;
 
         if ochre_heating_mean > 100.0 {
             checks.push(Check::compare_mean(

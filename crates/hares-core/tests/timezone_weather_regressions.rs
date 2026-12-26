@@ -118,6 +118,7 @@ fn minimal_building() -> hares_input::Building {
         climate_zone_iecc: None,
         soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
         soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        soil_volumetric_heat_capacity_j_m3_k: None,
         details_xml,
         parse_warnings: Vec::new(),
         eri_calculation_version: None,

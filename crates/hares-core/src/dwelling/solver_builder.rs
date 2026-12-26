@@ -7,12 +7,13 @@ use hares_envelope::{
     DrivingTemp, EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW,
     ElectricalSolver, ElectricalSolverConfig, EnvelopeDiagnostics, ExteriorSurfaceInfo,
     ExteriorTarget, FilmCoefficientModel, FloatingSurfaceSchurMap, FloorBuoyancySurface,
-    HumiditySolver, HumiditySolverConfig, INTERIOR_SOLAR_ABSORPTANCE_DEFAULT,
-    InteriorConvectionInjection, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
-    NaturalVentilationConfig, NaturalVentilationPolicy, NodeId, SOLAR_ABSORPTANCE_DEFAULT,
-    SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring, SurfaceLayerInfo, ThermalSolver,
-    ThermalSolverConfig, VentilationFlowModel, WindowSolarProperties,
-    assemble_building_rc_with_schur_targets, derive_zone_capacitances, skin_rad_coupling,
+    GroundDriver, GroundInterface, GroundInterfaceReconstruction, HumiditySolver,
+    HumiditySolverConfig, INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionInjection,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, NaturalVentilationConfig,
+    NaturalVentilationPolicy, NodeId, SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER,
+    StateSpaceWiring, SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
+    WindowSolarProperties, assemble_building_rc_with_schur_targets, derive_zone_capacitances,
+    skin_rad_coupling,
 };
 use hares_input::{Building, DefaultsStore, EquipmentSpec, SimulationConfig, WeatherTimeSeries};
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
@@ -1013,6 +1014,163 @@ pub(crate) struct WeatherAverages {
     pub(crate) wsf: Option<f64>,
 }
 
+/// Daily weather samples for Kiva ground-domain initialization, together
+/// with the start day into the annual sequence and whether the source dates
+/// (or step chunks) cover one consecutive annual calendar.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct DailyWeatherHistory {
+    /// Aggregated daily means in source order.
+    pub days: Vec<hares_physics::kiva_2d::DailyWeather>,
+    /// One-based day of the run start in `days`; meaningful when `is_annual`.
+    pub start_day_of_year: f64,
+    /// Whether `days` is a complete consecutive 365- or 366-day annual
+    /// history whose slot calendar matches the source file.
+    pub is_annual: bool,
+}
+
+/// Aggregate the source weather series into daily Kiva initialization
+/// samples: daily mean dry-bulb and sky temperature and the daily mean wind
+/// mapped to the 0.03 m grade centroid height.
+///
+/// Stamped records preserve their calendar dates; the history is annual only
+/// when those dates cover one complete consecutive year (or, for an
+/// undated series, when the step chunks cover exactly 365 or 366 whole days).
+/// An actual-year file with a missing day therefore yields a non-annual
+/// history and takes the labeled harmonic fallback instead of shifting the
+/// start slot against the wrong calendar. The annual start day uses
+/// [`hares_input::WeatherAddressing::typical_day_index`], the same mapping the
+/// weather manager uses for typical and actual years.
+pub(crate) fn daily_weather_history(
+    weather: &WeatherTimeSeries,
+    building: &Building,
+    weather_year: hares_input::WeatherYear,
+    start_date: chrono::NaiveDate,
+) -> Result<DailyWeatherHistory> {
+    use chrono::Datelike as _;
+    use hares_physics::kiva_2d::DailyWeather;
+
+    let len = weather
+        .len()
+        .min(weather.sky_temp_c.len())
+        .min(weather.wind_speed_m_s.len());
+    if len == 0 {
+        return Ok(DailyWeatherHistory::default());
+    }
+    let terrain = site_type_to_terrain(building.site.site_type.as_ref());
+    let local_wind_factor = super::surface_geometry::local_wind_factor(
+        terrain,
+        hares_physics::kiva_2d::DEFAULT_GRADE_WIND_HEIGHT_M,
+    );
+
+    let mut day_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut dated_days: Option<Vec<chrono::NaiveDate>> = None;
+    let mut full_step_days = true;
+    if weather.stamps.len() == weather.len() && !weather.stamps.is_empty() {
+        let mut dates = Vec::new();
+        let mut start = 0usize;
+        while start < len {
+            let date = weather.stamps[start].date();
+            let mut end = start + 1;
+            while end < len && weather.stamps[end].date() == date {
+                end += 1;
+            }
+            day_ranges.push((start, end));
+            dates.push(date);
+            start = end;
+        }
+        dated_days = Some(dates);
+    } else {
+        let step = weather.meta.source_step_secs;
+        let samples_per_day = if step > 0 && 86_400 % step == 0 {
+            (86_400 / step) as usize
+        } else {
+            0
+        };
+        if samples_per_day == 0 {
+            full_step_days = false;
+            day_ranges.push((0, len));
+        } else {
+            let mut start = 0usize;
+            while start < len {
+                let end = (start + samples_per_day).min(len);
+                if end - start != samples_per_day {
+                    full_step_days = false;
+                }
+                day_ranges.push((start, end));
+                start = end;
+            }
+        }
+    }
+
+    let is_annual = match &dated_days {
+        Some(dates) => {
+            let full_year = matches!(dates.len(), 365 | 366)
+                && dates
+                    .first()
+                    .is_some_and(|date| (date.month(), date.day()) == (1, 1))
+                && dates
+                    .last()
+                    .is_some_and(|date| (date.month(), date.day()) == (12, 31));
+            if !full_year {
+                false
+            } else if weather_year == hares_input::WeatherYear::Actual {
+                dates
+                    .windows(2)
+                    .all(|pair| pair[0].succ_opt() == Some(pair[1]))
+            } else {
+                // Typical TMY files draw each month from a different year;
+                // check the month/day sequence on the file's own calendar.
+                let reference_year = if dates
+                    .iter()
+                    .any(|date| (date.month(), date.day()) == (2, 29))
+                {
+                    2020
+                } else {
+                    2019
+                };
+                dates
+                    .iter()
+                    .map(|date| {
+                        chrono::NaiveDate::from_ymd_opt(reference_year, date.month(), date.day())
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .is_some_and(|canonical| {
+                        canonical
+                            .windows(2)
+                            .all(|pair| pair[0].succ_opt() == Some(pair[1]))
+                    })
+            }
+        }
+        None => full_step_days && matches!(day_ranges.len(), 365 | 366),
+    };
+
+    let mean = |values: &[f64], start: usize, end: usize| -> f64 {
+        let count = (end - start) as f64;
+        values[start..end].iter().sum::<f64>() / count
+    };
+    let days: Vec<DailyWeather> = day_ranges
+        .into_iter()
+        .map(|(start, end)| DailyWeather {
+            outdoor_air_temp_c: mean(&weather.dry_bulb_c, start, end),
+            sky_temp_c: mean(&weather.sky_temp_c, start, end),
+            local_wind_speed_m_s: mean(&weather.wind_speed_m_s, start, end) * local_wind_factor,
+        })
+        .collect();
+
+    let start_day_of_year = if is_annual {
+        let addressing = hares_input::WeatherAddressing::new(weather, weather_year)
+            .map_err(|err| HaresError::Io(format!("weather history addressing failed: {err}")))?;
+        f64::from(addressing.typical_day_index(start_date)) + 1.0
+    } else {
+        1.0
+    };
+    Ok(DailyWeatherHistory {
+        days,
+        start_day_of_year,
+        is_annual,
+    })
+}
+
 pub(crate) fn compute_weather_averages(
     weather: &WeatherTimeSeries,
     building: &Building,
@@ -1105,6 +1263,9 @@ pub(crate) struct SolverInputs<'a> {
     pub building: &'a Building,
     pub defaults: &'a DefaultsStore,
     pub weather_avgs: &'a WeatherAverages,
+    /// Daily weather history for Kiva ground-domain initialization; empty or
+    /// non-annual history takes the labeled approximate fallback.
+    pub daily_weather_history: &'a DailyWeatherHistory,
     pub equipment_specs: &'a [EquipmentSpec],
     /// The dwelling-level equipment overrides, which the flue rule reads
     /// the systems' post-merge efficiencies through (`None` is the empty
@@ -1137,6 +1298,7 @@ pub(crate) fn build_default_solvers(
         building,
         defaults,
         weather_avgs,
+        daily_weather_history,
         equipment_specs,
         overrides,
         natural_ventilation,
@@ -1172,6 +1334,8 @@ pub(crate) fn build_default_solvers(
             avg_ambient_c: weather_avgs.avg_ambient_c,
             avg_ground_c: weather_avgs.avg_ground_c,
             terrain,
+            soil_volumetric_heat_capacity_j_m3_k: envelope_scales
+                .soil_volumetric_heat_capacity_j_m3_k,
         },
         lut_policy,
     )?;
@@ -1183,6 +1347,52 @@ pub(crate) fn build_default_solvers(
     let mut boundary_inputs = boundary_conversion.inputs;
     let lut_provenance = boundary_conversion.lut_provenance;
     let exterior_conditions = boundary_conversion.exterior_conditions;
+    if !daily_weather_history.is_annual && !boundary_conversion.ground_domains.is_empty() {
+        warnings.push_warning(hares_types::Warning::new(
+            "envelope",
+            format!(
+                "non-annual ground weather history ({} days) for {} ground domain(s): \
+                 using the explicitly approximate harmonic initialization fallback",
+                daily_weather_history.days.len(),
+                boundary_conversion.ground_domains.len(),
+            ),
+        ));
+    }
+    let ground_domains: Vec<hares_envelope::KivaGroundDomainConfig> = boundary_conversion
+        .ground_domains
+        .into_iter()
+        .enumerate()
+        .map(|(index, setup)| {
+            let initialization = if daily_weather_history.is_annual {
+                hares_envelope::GroundDomainInitialization::WeatherHistory {
+                    days: daily_weather_history.days.clone(),
+                    start_day_of_year: daily_weather_history.start_day_of_year,
+                }
+            } else {
+                tracing::warn!(
+                    ground_domain = index,
+                    days = daily_weather_history.days.len(),
+                    "non-annual ground weather history; using the explicitly approximate \
+                     harmonic initialization fallback"
+                );
+                hares_envelope::GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: env.weather.ground_t_mean_c,
+                        amplitude_c: env.weather.ground_t_amplitude_c,
+                        phase_day: env.weather.ground_phase_day,
+                        day_of_year: env.weather.day_of_year,
+                    },
+                )
+            };
+            hares_envelope::KivaGroundDomainConfig {
+                domain: setup.domain,
+                initialization,
+                floor_surface_resistance_m2_k_w: setup.floor_surface_resistance_m2_k_w,
+                wall_surface_resistance_m2_k_w: setup.wall_surface_resistance_m2_k_w,
+                local_wind_factor: setup.local_wind_factor,
+            }
+        })
+        .collect();
     // The envelope scales, after the row selection: the LUT row (or the
     // input's own material layers) is chosen on the declared R unscaled,
     // then the selected layers multiply by the scales.
@@ -1383,6 +1593,7 @@ pub(crate) fn build_default_solvers(
     let mut thermal_cfg = ThermalSolverConfig {
         interior_lwr_method,
         soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
+        ground_domains,
         ..ThermalSolverConfig::new(indoor.id)
     };
     for (zone_idx, zone) in env.zones.iter().enumerate() {
@@ -1399,12 +1610,11 @@ pub(crate) fn build_default_solvers(
     } else {
         wiring.outdoor_temp_input_indices = vec![];
     }
-    // Populate per-depth ground input indices and depths.
-    // One B-matrix column per unique foundation depth; the Kusuda-Achenbach
-    // model is evaluated at each depth to set the corresponding column's
-    // driving temperature at each timestep.
+    // Populate ground input indices and their typed drivers. Legacy columns
+    // evaluate Kusuda-Achenbach at each depth; Kiva columns read the coupled
+    // domain-face interface temperature at each timestep.
     wiring.ground_temp_input_indices = ground_cols.iter().map(|(_, col)| *col).collect();
-    wiring.ground_temp_input_depths_m = ground_cols.iter().map(|(d, _)| *d).collect();
+    wiring.ground_drivers = ground_cols.iter().map(|(driver, _)| *driver).collect();
 
     // Populate per-zone thermal capacitances [J/K] for energy balance closure check.
     for (zone_idx, zone) in env.zones.iter().enumerate() {
@@ -1441,6 +1651,114 @@ pub(crate) fn build_default_solvers(
         .collect();
 
     for sb in &solver_boundaries {
+        let ground_driver = boundary_inputs[sb.surface_idx].ground_driver;
+        if sb.area_m2 > 0.0
+            && boundary_inputs[sb.surface_idx].exterior == ExteriorTarget::Ground
+            && let GroundDriver::KivaInterface { .. } = ground_driver
+        {
+            let driver = ground_driver;
+            let diag = diag_by_idx.get(&sb.surface_idx).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "surface {}: Kiva ground interface has no boundary diagnostic",
+                    sb.surface_idx
+                ))
+            })?;
+            let (state_index, conductance_w_k, reconstruction) = match layer_info
+                .get(&sb.surface_idx)
+            {
+                Some(info) => {
+                    let outer_row = wiring
+                        .node_index
+                        .get(&info.outer_node)
+                        .copied()
+                        .ok_or_else(|| {
+                            HaresError::Dwelling(format!(
+                                "surface {}: Kiva ground outer node {:?} missing from node index",
+                                sb.surface_idx, info.outer_node
+                            ))
+                        })?;
+                    let r_outer_half = diag.r_outer_half_m2_k_w.ok_or_else(|| {
+                        HaresError::Dwelling(format!(
+                            "surface {}: Kiva ground RC path has no outer-half resistance",
+                            sb.surface_idx
+                        ))
+                    })?;
+                    let r_ext = diag.r_film_ext_m2_k_w + r_outer_half;
+                    if !(r_ext.is_finite() && r_ext > 0.0) {
+                        return Err(HaresError::Dwelling(format!(
+                            "surface {}: Kiva ground exterior-face resistance must be finite and \
+                             positive, got {r_ext}",
+                            sb.surface_idx
+                        )));
+                    }
+                    (outer_row, sb.area_m2 / r_ext, None)
+                }
+                None => {
+                    let zone_row = wiring
+                        .zone_state_indices
+                        .get(&sb.zone_id)
+                        .copied()
+                        .ok_or_else(|| {
+                            HaresError::Dwelling(format!(
+                                "surface {}: direct Kiva ground zone {:?} has no state row",
+                                sb.surface_idx, sb.zone_id
+                            ))
+                        })?;
+                    let r_ground = diag.r_total_m2_k_w - diag.r_film_int_m2_k_w;
+                    if !r_ground.is_finite() {
+                        return Err(HaresError::Dwelling(format!(
+                            "surface {}: Kiva ground exterior-face resistance must be finite, \
+                             got {r_ground}",
+                            sb.surface_idx
+                        )));
+                    }
+                    let r_ground = r_ground.max(1e-6);
+                    // A massless StarMesh ground edge starts at the floating
+                    // surface, not at zone air. Its Schur reconstruction keeps
+                    // the soil flux equal and opposite to the full RC network's
+                    // convective plus radiative exchange.
+                    let reconstruction = if interior_lwr_method
+                        == hares_envelope::InteriorLwrMethod::StarMesh
+                    {
+                        let map = surface_schur_maps.get(&sb.surface_idx).ok_or_else(|| {
+                            HaresError::Dwelling(format!(
+                                "surface {}: massless StarMesh Kiva boundary has no floating-surface map",
+                                sb.surface_idx
+                            ))
+                        })?;
+                        Some(GroundInterfaceReconstruction {
+                            temp_from_state: map.state_weights.clone(),
+                            temp_from_ext: map.ext_weights.clone(),
+                            cross_sources: map
+                                .cross_r_th_k_w
+                                .iter()
+                                .filter_map(|&(sibling_bd, weight)| {
+                                    schur_slabs
+                                        .get(&sibling_bd)
+                                        .map(|sibling| (sibling.input_col, weight))
+                                })
+                                .collect(),
+                        })
+                    } else {
+                        None
+                    };
+                    let conductance_w_k =
+                        if interior_lwr_method == hares_envelope::InteriorLwrMethod::StarMesh {
+                            sb.area_m2 / r_ground
+                        } else {
+                            diag.ua_w_per_k
+                        };
+                    (zone_row, conductance_w_k, reconstruction)
+                }
+            };
+            thermal_cfg.ground_interfaces.push(GroundInterface {
+                driver,
+                state_index,
+                conductance_w_k,
+                reconstruction,
+            });
+        }
+
         if sb.is_exterior {
             // Dead boundaries carry no nodes and no flux: the RC assembly
             // already skips them (`bd.area_m2 <= 0.0 → continue`), so the
@@ -1728,9 +2046,7 @@ pub(crate) fn build_default_solvers(
                     || is_unconditioned_ground
                 {
                     let driving_temp = match d.exterior_target {
-                        ExteriorTarget::Ground => DrivingTemp::Ground {
-                            depth_m: d.foundation_depth_m,
-                        },
+                        ExteriorTarget::Ground => DrivingTemp::Ground(d.ground_driver),
                         _ => DrivingTemp::Outdoor,
                     };
                     thermal_cfg
@@ -2710,6 +3026,7 @@ mod tests {
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: "root".into(),
@@ -2824,6 +3141,202 @@ mod tests {
         }
     }
 
+    #[test]
+    fn sibling_slab_gain_reaches_the_massless_ground_interface() {
+        use hares_types::{PortSlots, ThermalAccumulator};
+
+        let mut dirt = dirt_floor_boundary();
+        dirt.interior_zone = Some(ZoneType::Conditioned);
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        building.boundaries = vec![dirt, concrete_slab_boundary()];
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: Some(0.3),
+        };
+        let defaults = hares_input::DefaultsStore::empty();
+        let mut bundle = slab_bundle(&building, &defaults, &weather_avgs);
+        let before_x = bundle.thermal.state_vector().to_vec();
+        let ground_interfaces = bundle.thermal.config().ground_interfaces.clone();
+        let massless = ground_interfaces
+            .iter()
+            .find(|interface| interface.reconstruction.is_some())
+            .expect("the dirt slab has the massless ground interface");
+        let reconstruction = massless.reconstruction.as_ref().unwrap();
+        assert_eq!(
+            reconstruction.temp_from_ext.len(),
+            1,
+            "the slab-only radiation star has one environmental ground input"
+        );
+        let (ground_col, _) = reconstruction.temp_from_ext[0];
+        assert_eq!(
+            reconstruction.cross_sources.len(),
+            1,
+            "the concrete sibling contributes one cross-Thevenin source"
+        );
+        let source_col = reconstruction.cross_sources[0].0;
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        ports.thermal[0].radiant_gain_w = 2_000.0;
+        let env = env_with_zone_temps(&[22.0]);
+        bundle
+            .thermal
+            .prepare_inputs(&ports, &env)
+            .expect("the connected slab dwelling prepares");
+        let prepared = bundle.thermal.snapshot_state();
+        let source_w = prepared.last_u[source_col];
+        assert!(source_w > 0.0, "the concrete slab receives radiant gain");
+
+        let domain = bundle.thermal.ground_domain(0).unwrap();
+        let soil_conductance_w_k = domain
+            .face_flux_conductance_w_k(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let soil_temperature_c = domain
+            .face_cell_temperature_c(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let mut rhs = soil_conductance_w_k * soil_temperature_c;
+        let mut diagonal = soil_conductance_w_k;
+        for interface in ground_interfaces
+            .iter()
+            .filter(|interface| interface.driver == massless.driver)
+        {
+            diagonal += interface.conductance_w_k;
+            if let Some(reconstruction) = &interface.reconstruction {
+                let mut base_c = 0.0;
+                for &(row, weight) in &reconstruction.temp_from_state {
+                    base_c += weight * before_x[row];
+                }
+                for &(col, weight) in &reconstruction.temp_from_ext {
+                    if col == ground_col {
+                        diagonal -= interface.conductance_w_k * weight;
+                    } else {
+                        base_c += weight * prepared.last_u[col];
+                    }
+                }
+                for &(col, weight) in &reconstruction.cross_sources {
+                    base_c += weight * prepared.last_u[col];
+                }
+                rhs += interface.conductance_w_k * base_c;
+            } else {
+                rhs += interface.conductance_w_k * before_x[interface.state_index];
+            }
+        }
+        let expected_c = rhs / diagonal;
+        assert!(
+            (prepared.last_u[ground_col] - expected_c).abs() < 1e-9,
+            "the massless interface must include the sibling's {source_w} W source: got {} C, expected {expected_c} C",
+            prepared.last_u[ground_col]
+        );
+    }
+
+    #[test]
+    fn buoyancy_corrected_sibling_gain_refreshes_the_massless_ground_interface() {
+        use hares_types::{PortSlots, ThermalAccumulator};
+
+        let mut dirt = dirt_floor_boundary();
+        dirt.interior_zone = Some(ZoneType::Conditioned);
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        building.boundaries = vec![dirt, concrete_slab_boundary()];
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: Some(0.3),
+        };
+        let defaults = hares_input::DefaultsStore::empty();
+        let mut bundle = slab_bundle(&building, &defaults, &weather_avgs);
+        let before_x = bundle.thermal.state_vector().to_vec();
+        let ground_interfaces = bundle.thermal.config().ground_interfaces.clone();
+        let massless = ground_interfaces
+            .iter()
+            .find(|interface| interface.reconstruction.is_some())
+            .expect("the dirt slab has the massless ground interface");
+        let reconstruction = massless.reconstruction.as_ref().unwrap();
+        let (ground_col, _) = reconstruction.temp_from_ext[0];
+        let source_col = reconstruction.cross_sources[0].0;
+        let domain = bundle.thermal.ground_domain(0).unwrap();
+        let soil_conductance_w_k = domain
+            .face_flux_conductance_w_k(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let soil_temperature_c = domain
+            .face_cell_temperature_c(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let expected_ground_temperature = |snapshot: &hares_envelope::ThermalSnapshot| {
+            let mut rhs = soil_conductance_w_k * soil_temperature_c;
+            let mut diagonal = soil_conductance_w_k;
+            for interface in ground_interfaces
+                .iter()
+                .filter(|interface| interface.driver == massless.driver)
+            {
+                diagonal += interface.conductance_w_k;
+                if let Some(reconstruction) = &interface.reconstruction {
+                    let mut base_c = 0.0;
+                    for &(row, weight) in &reconstruction.temp_from_state {
+                        base_c += weight * before_x[row];
+                    }
+                    for &(col, weight) in &reconstruction.temp_from_ext {
+                        if col == ground_col {
+                            diagonal -= interface.conductance_w_k * weight;
+                        } else {
+                            base_c += weight * snapshot.last_u[col];
+                        }
+                    }
+                    for &(col, weight) in &reconstruction.cross_sources {
+                        base_c += weight * snapshot.last_u[col];
+                    }
+                    rhs += interface.conductance_w_k * base_c;
+                } else {
+                    rhs += interface.conductance_w_k * before_x[interface.state_index];
+                }
+            }
+            rhs / diagonal
+        };
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        // A strong radiant pulse keeps the concrete sibling above the upward
+        // buoyancy threshold on both phases, rather than letting the regression
+        // pass through the no-op branch.
+        ports.thermal[0].radiant_gain_w = 50_000.0;
+        let env = env_with_zone_temps(&[22.0]);
+        bundle
+            .thermal
+            .prepare_inputs(&ports, &env)
+            .expect("the buoyancy-active slab prepares");
+        let prepared = bundle.thermal.snapshot_state();
+        assert!(
+            prepared.floor_buoyancy_pre_u[source_col] != prepared.last_u[source_col],
+            "the fixture must apply a nonzero buoyancy transfer on prepare"
+        );
+        let expected_prepared = expected_ground_temperature(&prepared);
+        assert!(
+            (prepared.last_u[ground_col] - expected_prepared).abs() < 1.0e-9,
+            "prepare must refresh the ground driver after buoyancy: got {}, expected {expected_prepared}",
+            prepared.last_u[ground_col]
+        );
+
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        bundle
+            .thermal
+            .integrate(&ports, &env, &mut out)
+            .expect("the buoyancy-active slab integrates");
+        let integrated = bundle.thermal.snapshot_state();
+        assert!(
+            integrated.floor_buoyancy_pre_u[source_col] != integrated.last_u[source_col],
+            "the fixture must apply a nonzero buoyancy transfer on integrate"
+        );
+        let expected_integrated = expected_ground_temperature(&integrated);
+        assert!(
+            (integrated.last_u[ground_col] - expected_integrated).abs() < 1.0e-9,
+            "integrate must refresh the ground driver after buoyancy: got {}, expected {expected_integrated}",
+            integrated.last_u[ground_col]
+        );
+    }
+
     /// The site's soil diffusivity reaches the thermal solver config, and an
     /// unconditioned ground-coupled dirt floor (no RC interior node) emits a
     /// `SteadyState` diagnostic driven by the equivalent ground depth, so its
@@ -2863,6 +3376,7 @@ mod tests {
                 building: &building,
                 defaults: &hares_input::DefaultsStore::empty(),
                 weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 natural_ventilation: None,
@@ -2883,10 +3397,35 @@ mod tests {
             bundle.thermal.config().floor_buoyancy_surfaces.is_empty(),
             "an unconditioned massless slab stays out of upward buoyancy"
         );
+        let ground_domains = &bundle.thermal.config().ground_domains;
+        assert_eq!(
+            ground_domains.len(),
+            1,
+            "the dirt slab assembles one Kiva ground domain"
+        );
+        assert_eq!(
+            bundle.thermal.ground_domain_initialization_mode(0),
+            Some(hares_physics::kiva_2d::InitializationMode::ApproximateHarmonic),
+            "an empty or non-annual history uses the explicitly labeled approximate fallback"
+        );
+        assert_eq!(ground_domains[0].domain.area_m2, 60.0);
+        assert_eq!(ground_domains[0].domain.exposed_perimeter_m, 32.0);
+        assert_eq!(ground_domains[0].domain.below_grade_depth_m, 0.6);
+        assert_eq!(
+            bundle.thermal.config().ground_interfaces.len(),
+            1,
+            "the dirt floor has one Kiva ground interface"
+        );
+        assert!(
+            bundle.thermal.config().ground_interfaces[0]
+                .reconstruction
+                .is_some(),
+            "the massless StarMesh floor carries its exact floating-surface reconstruction"
+        );
         let resolved_floor = &bundle.resolved_envelope.boundaries[0];
         assert!(
             resolved_floor.r_effective_m2k_w > 0.0,
-            "the ISO ground model reports a positive total resistance"
+            "the dirt floor keeps its positive film resistance"
         );
         let ua_w_per_k = resolved_floor.area_m2 / resolved_floor.r_effective_m2k_w;
         // The dirt floor is massless: the envelope reports no RC node.
@@ -2901,37 +3440,44 @@ mod tests {
             assert_eq!(floor_diag.n_rc_nodes, 0, "the dirt floor is massless");
             assert!(
                 floor_diag.r_total_m2_k_w > 0.0,
-                "the ISO ground model reports a positive total resistance"
+                "the dirt floor reports a positive resistance"
             );
             assert_eq!(
                 floor_diag.ua_w_per_k.to_bits(),
                 ua_w_per_k.to_bits(),
                 "diagnostic UA matches resolved envelope area / R"
             );
+            assert!(matches!(
+                floor_diag.ground_driver,
+                hares_envelope::GroundDriver::KivaInterface { domain: 0, .. }
+            ));
         }
         // The solver carries a ground-driven SteadyState diagnostic for it.
-        let ground_depths: Vec<f64> = bundle
+        let ground_drivers: Vec<hares_envelope::GroundDriver> = bundle
             .thermal
             .config()
             .boundary_diagnostics
             .iter()
             .filter_map(|d| match d {
                 BoundaryDiagnosticInfo::SteadyState {
-                    driving_temp: DrivingTemp::Ground { depth_m },
+                    driving_temp: DrivingTemp::Ground(driver),
                     ..
-                } => Some(*depth_m),
+                } => Some(*driver),
                 _ => None,
             })
             .collect();
         assert_eq!(
-            ground_depths.len(),
+            ground_drivers.len(),
             1,
             "the unconditioned dirt floor emits exactly one ground steady-state diagnostic"
         );
-        assert!(
-            ground_depths[0] > 0.0,
-            "the ground depth is the ISO equivalent Kusuda depth"
-        );
+        assert!(matches!(
+            ground_drivers[0],
+            hares_envelope::GroundDriver::KivaInterface {
+                domain: 0,
+                face: hares_physics::kiva_2d::FoundationFace::Floor
+            }
+        ));
 
         // The flux uses the crawlspace air, not the conditioned zone's air.
         // With only this floor in the component ledger, the expected gain is
@@ -2970,9 +3516,109 @@ mod tests {
         );
     }
 
+    #[test]
+    fn non_annual_weather_history_emits_structured_ground_initialization_warning() {
+        let mut building = building_with_zones(vec![
+            zone_of_type(ZoneType::Conditioned),
+            zone_of_type(ZoneType::Foundation),
+        ]);
+        building.zones[1].hpxml_location = Some("crawlspace - vented".to_string());
+        building.zones[1].ventilation_sla = Some(0.0003);
+        building.zones[1].height_m = Some(1.0);
+        building.boundaries = vec![dirt_floor_boundary()];
+        let env = env_with_zone_temps(&[21.0, 12.0]);
+        let sim_config = hares_input::SimulationConfig::from_toml(
+            "start_time = \"2026-01-01T12:00:00Z\"\n\
+             duration = 3600\n\
+             time_res = 60\n\
+             warmup = \"disabled\"\n",
+        )
+        .expect("the solver config parses");
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 12.0,
+            wsf: Some(0.3),
+        };
+        let day = hares_physics::kiva_2d::DailyWeather {
+            outdoor_air_temp_c: 10.0,
+            sky_temp_c: 8.0,
+            local_wind_speed_m_s: 1.5,
+        };
+        let non_annual = super::DailyWeatherHistory {
+            days: vec![day; 30],
+            start_day_of_year: 1.0,
+            is_annual: false,
+        };
+        let mut warnings = crate::dwelling::WarningLog::new();
+        super::build_default_solvers(
+            &env,
+            &sim_config,
+            super::SolverInputs {
+                building: &building,
+                defaults: &hares_input::DefaultsStore::empty(),
+                weather_avgs: &weather_avgs,
+                daily_weather_history: &non_annual,
+                equipment_specs: &[],
+                overrides: None,
+                natural_ventilation: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut warnings,
+        )
+        .expect("non-annual ground history assembles with fallback");
+
+        let pending = warnings.pending_warnings();
+        let ground_warnings: Vec<_> = pending
+            .iter()
+            .filter(|w| w.message.contains("harmonic") && w.message.contains("30"))
+            .collect();
+        assert_eq!(
+            ground_warnings.len(),
+            1,
+            "non-annual weather history must emit one structured warning naming the day count and harmonic fallback; got {pending:?}"
+        );
+        assert_eq!(ground_warnings[0].source.as_ref(), "envelope");
+        assert!(ground_warnings[0].message.contains("1 ground domain"));
+
+        let annual = super::DailyWeatherHistory {
+            days: vec![day; 365],
+            start_day_of_year: 1.0,
+            is_annual: true,
+        };
+        let mut annual_warnings = crate::dwelling::WarningLog::new();
+        super::build_default_solvers(
+            &env,
+            &sim_config,
+            super::SolverInputs {
+                building: &building,
+                defaults: &hares_input::DefaultsStore::empty(),
+                weather_avgs: &weather_avgs,
+                daily_weather_history: &annual,
+                equipment_specs: &[],
+                overrides: None,
+                natural_ventilation: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut annual_warnings,
+        )
+        .expect("annual ground history assembles");
+        assert!(
+            annual_warnings
+                .pending_warnings()
+                .iter()
+                .all(|w| !w.message.contains("harmonic")),
+            "annual weather history must not emit the non-annual harmonic fallback warning"
+        );
+    }
+
     /// A programmatic concrete slab in the conditioned zone: one concrete
-    /// capacitor over the ISO 13370 fictitious soil, with an interior RC node
-    /// so the StarMesh floating-surface map resolves.
+    /// capacitor coupled to the Kiva soil domain, with an interior RC node so
+    /// the StarMesh floating-surface map resolves.
     fn concrete_slab_boundary() -> Boundary {
         let mut slab = dirt_floor_boundary();
         slab.id = "conditioned-slab".to_string();
@@ -3054,6 +3700,7 @@ mod tests {
                 building,
                 defaults,
                 weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 site_elevation_m: 0.0,
@@ -3450,6 +4097,7 @@ mod tests {
                 building: &building,
                 defaults: &hares_input::DefaultsStore::empty(),
                 weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 natural_ventilation: None,
@@ -3507,6 +4155,7 @@ mod tests {
                 building: &building,
                 defaults: &defaults,
                 weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 natural_ventilation: None,
@@ -3559,6 +4208,7 @@ mod tests {
                 building: &building,
                 defaults: &hares_input::DefaultsStore::empty(),
                 weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 natural_ventilation: None,
@@ -3958,6 +4608,7 @@ mod tests {
                     building: &building,
                     defaults: &defaults,
                     weather_avgs: &weather_avgs,
+                    daily_weather_history: &super::DailyWeatherHistory::default(),
                     equipment_specs: &[],
                     overrides: None,
                     natural_ventilation: None,
@@ -4890,6 +5541,7 @@ mod tests {
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -4915,7 +5567,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             exterior_emissivity: 0.9,
-            foundation_depth_m: 0.0,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -4951,7 +5603,7 @@ mod tests {
                 path: RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.9,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -5136,6 +5788,7 @@ mod tests {
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -5161,7 +5814,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             exterior_emissivity: 0.9,
-            foundation_depth_m: 0.0,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -5189,7 +5842,7 @@ mod tests {
                 path: RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.9,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -5434,7 +6087,7 @@ mod tests {
                 framing_factor: None,
                 interior_emissivity: 0.9,
                 exterior_emissivity: 0.9,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 reported_r_total_m2_k_w: None,
                 #[cfg(feature = "observe")]
                 used_default_r: false,
@@ -5456,7 +6109,7 @@ mod tests {
                 path: hares_envelope::RCPath::Precomputed,
                 inner_node: Some(inner_node),
                 interior_emissivity: 0.9,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -5719,6 +6372,7 @@ mod tests {
                 building: &building,
                 defaults: &hares_input::DefaultsStore::empty(),
                 weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 natural_ventilation: None,
@@ -5943,6 +6597,7 @@ mod tests {
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -5970,7 +6625,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             exterior_emissivity: 0.9,
-            foundation_depth_m: 0.0,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -5997,7 +6652,7 @@ mod tests {
                 path: RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.9,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -6288,6 +6943,7 @@ occupancy = 1.0
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -6348,7 +7004,7 @@ occupancy = 1.0
                 path: hares_envelope::RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.84,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -6620,6 +7276,7 @@ occupancy = 1.0
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -6652,7 +7309,7 @@ occupancy = 1.0
             framing_factor: None,
             interior_emissivity: 0.84,
             exterior_emissivity: 0.84,
-            foundation_depth_m: 0.0,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -6679,7 +7336,7 @@ occupancy = 1.0
                 path: hares_envelope::RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.84,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -6926,6 +7583,7 @@ occupancy = 1.0
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -6987,7 +7645,7 @@ occupancy = 1.0
                 path: hares_envelope::RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.84,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -7220,6 +7878,7 @@ occupancy = 1.0
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: String::new(),
@@ -7288,7 +7947,7 @@ occupancy = 1.0
                 path: hares_envelope::RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: 0.84,
-                foundation_depth_m: 0.0,
+                ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -7462,6 +8121,7 @@ occupancy = 1.0
                 building,
                 defaults: &hares_input::DefaultsStore::empty(),
                 weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
                 equipment_specs: &[],
                 overrides: None,
                 natural_ventilation: None,

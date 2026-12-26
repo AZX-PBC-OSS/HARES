@@ -170,19 +170,12 @@ def test_resolved_model_boundaries_layers_sum_to_the_effective_resistance():
     model = read_back()
     checked = 0
     for boundary in model["boundaries"]:
-        if boundary["kind"] in ("Slab", "Window", "Skylight"):
-            continue
-        if boundary["r_source"] == "ISO 13370 foundation wall":
-            # The below-grade wall reports its ISO zone-to-ground resistance
-            # as a whole, with no layer stack.
-            assert boundary["layers"] == []
+        if boundary["kind"] in ("Window", "Skylight"):
             continue
         layers = sum(layer["r_m2k_w"] for layer in boundary["layers"])
         # The read-back reports the effective resistance uniformly as the
-        # layer series plus the films: an outside-facing boundary's full
-        # layer stack, a same-zone fin's EnergyPlus adiabatic zero-flux
-        # cut's kept-layer series (the cut layer scaled by its kept
-        # fraction), with no dropped half-resistor.
+        # layer series plus the films, including the Kiva-coupled slab and
+        # below-grade foundation wall's real construction stacks.
         expected = layers + boundary["films_m2k_w"]
         relative = abs(expected - boundary["r_effective_m2k_w"]) / boundary["r_effective_m2k_w"]
         assert relative <= 1e-12, (
@@ -308,27 +301,27 @@ def test_resolved_model_exposes_lut_provenance():
 
 
 def test_resolved_model_ground_foundation_wall_bypasses_the_lut():
-    """A ground-coupled foundation wall resolves through the ISO 13370 ground
+    """A ground-coupled foundation wall resolves through the Kiva 2D ground
     model rather than the construction table: it carries no LUT provenance,
-    names ``ISO 13370 foundation wall`` as its resistance source, and reports
-    no layer stack. Its above-grade sibling is emitted as a separate outdoor
-    boundary."""
+    names ``Kiva 2D foundation wall`` as its resistance source, and keeps its
+    real construction layers. Its above-grade sibling is emitted as a separate
+    outdoor boundary."""
     model = read_back()
     foundation = next(b for b in model["boundaries"] if b["id"] == "FoundationWall1")
-    assert foundation["lut"] is None, "the ISO wall takes no LUT row"
-    assert foundation["r_source"] == "ISO 13370 foundation wall"
-    assert foundation["layers"] == []
+    assert foundation["lut"] is None, "the Kiva wall takes no LUT row"
+    assert foundation["r_source"] == "Kiva 2D foundation wall"
+    assert foundation["layers"] != []
     assert foundation["r_effective_m2k_w"] > 0.0
     sibling = next(
         b for b in model["boundaries"] if b["id"] == "FoundationWall1__above_grade"
     )
     assert sibling["lut"] is None
-    assert sibling["r_source"] != "ISO 13370 foundation wall"
+    assert sibling["r_source"] != "Kiva 2D foundation wall"
 
 
 def test_resolved_model_lut_is_none_for_non_lut_boundaries():
     """Boundaries that take no LUT row carry ``"lut": None``: fenestration
-    and the ISO 13370 slab. At least one opaque boundary carries provenance,
+    and the Kiva-coupled slab. At least one opaque boundary carries provenance,
     so the ``None`` assertions are not vacuous."""
     model = read_back()
     windows = [b for b in model["boundaries"] if b["kind"] == "Window"]
@@ -339,18 +332,17 @@ def test_resolved_model_lut_is_none_for_non_lut_boundaries():
     assert any(b["lut"] is not None for b in model["boundaries"])
 
 
-def test_resolved_model_slab_reports_the_iso13370_r_source():
-    """A slab's read-back names the ISO 13370 ground model as its resistance
-    source with no LUT layers, and carries the concrete slab's own
-    capacitance (the base dwelling's slab is concrete, so exactly one
-    capacitor survives the massless ISO soil outside it)."""
+def test_resolved_model_slab_reports_the_kiva_r_source():
+    """A slab's read-back names the Kiva 2D ground model as its resistance
+    source with its real concrete/carpet layers, and carries the concrete
+    slab's own capacitance."""
     model = read_back()
     slabs = [b for b in model["boundaries"] if b["kind"] == "Slab"]
     assert slabs, "the fixture has a slab"
     for slab in slabs:
-        assert slab["r_source"] == "ISO 13370 slab"
+        assert slab["r_source"] == "Kiva 2D slab"
         assert slab["lut"] is None
-        assert slab["layers"] == []
+        assert slab["layers"] != []
         assert slab["c_j_k"] > 0.0, "the concrete slab carries its own capacitance"
 
 
@@ -607,8 +599,8 @@ def test_overlay_construction_drives_the_strict_end_to_end_journey(
 
 
 def test_construction_warning_parity_across_validate_read_back_and_drain():
-    """On base.xml under the default policy the ISO 13370 foundation wall
-    raises no construction-table warning, and the empty warning list surfaces
+    """On base.xml under the default policy the Kiva foundation wall raises
+    no construction-table warning, and the empty warning list surfaces
     identically from ``validate()``, ``resolved_model()``, and
     ``take_warnings()``."""
     blueprint = DwellingBlueprint.from_hpxml(
@@ -625,7 +617,7 @@ def test_construction_warning_parity_across_validate_read_back_and_drain():
     misses = [
         w for w in validated["warnings"] if "envelope_lut.unmatched_filter" in w
     ]
-    assert misses == [], f"the ISO foundation wall raises no LUT miss, got {misses!r}"
+    assert misses == [], f"the Kiva foundation wall raises no LUT miss, got {misses!r}"
 
     dwelling = blueprint.build()
     assert dwelling.resolved_model()["warnings"] == validated["warnings"]

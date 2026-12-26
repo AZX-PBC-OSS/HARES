@@ -1268,9 +1268,9 @@ pub(crate) fn extract_natural_ventilation_control(
 /// resistance and the thermal-mass scale every such layer's capacitance,
 /// on the LUT row's layers, the input's own material layers, and the
 /// single-resistor fallback the no-layer path builds from. The films are
-/// unscaled and the ISO 13370 slab and below-grade foundation wall models and
-/// the fenestration are outside both scales: the ground models own their soil
-/// resistance, and a window's resistance is its U-factor decomposition's.
+/// unscaled and the Kiva-coupled slab and below-grade foundation wall models
+/// and the fenestration are outside both scales: the ground models own their
+/// soil resistance, and a window's resistance is its U-factor decomposition's.
 pub(crate) fn apply_envelope_scales(
     building: &Building,
     inputs: &mut [hares_envelope::BoundaryInput],
@@ -1284,8 +1284,8 @@ pub(crate) fn apply_envelope_scales(
         ) {
             continue;
         }
-        // A below-grade ground-coupled foundation wall reports the ISO 13370
-        // soil resistance, so scaling its layers would corrupt the ground
+        // A below-grade ground-coupled foundation wall couples to the Kiva 2D
+        // ground domain, so scaling its real layers would corrupt the ground
         // physics. Its above-grade outdoor sibling holds only real building
         // material layers and scales normally.
         if bd.boundary_type == BoundaryType::FoundationWall
@@ -2651,6 +2651,7 @@ pub(super) mod tests {
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             details_xml: hares_input::hpxml::building::XmlNode {
                 name: "root".into(),
                 attrs: Default::default(),
@@ -5216,7 +5217,7 @@ pub(super) mod tests {
         );
     }
 
-    // ── slab ISO 13370 integration tests ───────────────────────────────
+    // -- slab Kiva integration tests ------------------------------------
 
     fn slab_boundary(perimeter_m: Option<f64>, insulation_r: Option<f64>) -> Boundary {
         Boundary {
@@ -5344,11 +5345,10 @@ pub(super) mod tests {
     }
 
     /// A programmatic slab boundary without perimeter derives
-    /// P ≈ 4 × √(area) and resolves the ISO 13370 ground model: the
-    /// massless fictitious soil outside the concrete capacitor and the ISO
-    /// zone-to-ground total as the reported resistance.
+    /// P ~= 4 * sqrt(area) and builds its Kiva domain with that exposed
+    /// perimeter and the real concrete capacitor layer alone.
     #[test]
-    fn slab_iso13370_derives_perimeter_from_area() {
+    fn slab_kiva_derives_perimeter_from_area() {
         let building = hares_input::Building {
             boundaries: vec![slab_boundary(None, None)],
             ..minimal_building(
@@ -5368,81 +5368,32 @@ pub(super) mod tests {
             )
         };
         let store = load_defaults_store();
-        let inputs = super::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
-            .expect("building_to_boundary_inputs");
-
-        assert_eq!(inputs.len(), 1);
-        let slab_input = &inputs[0];
-        // The synthetic slab resolves the ISO 13370 ground model: the
-        // massless fictitious soil layer outside the concrete capacitor.
-        assert_eq!(
-            slab_input.precomputed_rc.len(),
-            2,
-            "slab boundary should produce the fictitious soil and concrete layers"
-        );
-        assert_eq!(
-            slab_input.precomputed_rc[0].capacitance_kj_m2_k, 0.0,
-            "the fictitious soil layer is massless"
-        );
-        assert!(
-            slab_input.precomputed_rc[1].capacitance_kj_m2_k > 0.0,
-            "slab should retain concrete thermal mass capacitance"
-        );
-        // Exterior film must be zero: ground is a fixed-temperature boundary.
-        assert_eq!(
-            slab_input.r_film_exterior_m2_k_w, 0.0,
-            "slab boundary must have zero exterior film"
-        );
-        let expected = slab_iso_ground_input(100.0, 4.0 * 100.0_f64.sqrt(), 0.0, 0.0);
-        let thermal = hares_physics::ground::iso13370_slab_ground(&expected)
-            .expect("the synthetic slab input is valid");
-        assert_eq!(
-            slab_input.reported_r_total_m2_k_w,
-            Some(thermal.r_total_m2_k_w),
-            "the reported total is the ISO 13370 zone-to-ground resistance"
-        );
-        assert_eq!(
-            slab_input.foundation_depth_m, thermal.effective_ground_depth_m,
-            "the ground node rides the ISO equivalent Kusuda depth"
-        );
-        let layer_sum: f64 = slab_input
-            .precomputed_rc
-            .iter()
-            .map(|layer| layer.resistance_m2_k_w)
-            .sum();
-        assert!(
-            (layer_sum - (thermal.r_fictitious_m2_k_w + thermal.r_floor_m2_k_w)).abs() < 1e-12,
-            "the layers sum to R_fictitious + R_floor"
-        );
+        let conversion = crate::dwelling::convert_building_boundaries(
+            &building,
+            1,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the synthetic slab converts");
+        let slab_input = &conversion.inputs[0];
+        assert_eq!(slab_input.precomputed_rc.len(), 1);
+        assert!(slab_input.precomputed_rc[0].capacitance_kj_m2_k > 0.0);
+        assert_eq!(slab_input.r_film_exterior_m2_k_w, 0.0);
+        assert!(slab_input.reported_r_total_m2_k_w.is_none());
+        assert_eq!(conversion.ground_domains.len(), 1);
+        let domain = &conversion.ground_domains[0].domain;
+        assert_eq!(domain.area_m2, 100.0);
+        assert_eq!(domain.exposed_perimeter_m, 4.0 * 100.0_f64.sqrt());
+        assert_eq!(domain.below_grade_depth_m, 0.0);
     }
 
-    /// The pure-SI ISO 13370 input the synthetic-slab conversion produces.
-    fn slab_iso_ground_input(
-        area_m2: f64,
-        exposed_perimeter_m: f64,
-        burial_depth_m: f64,
-        perimeter_insulation_r_m2_k_w: f64,
-    ) -> hares_physics::ground::SlabGroundInput {
-        hares_physics::ground::SlabGroundInput {
-            area_m2,
-            exposed_perimeter_m,
-            burial_depth_m,
-            soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
-            soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
-            wall_thickness_m: hares_physics::ground::ISO13370_DEFAULT_WALL_THICKNESS_M,
-            slab_thickness_m: 0.1016,
-            carpet_fraction: 0.0,
-            carpet_r_m2_k_w: 0.0,
-            whole_slab_insulation_r_m2_k_w: perimeter_insulation_r_m2_k_w,
-            vertical_edge_insulation: None,
-            horizontal_edge_insulation: None,
-        }
-    }
-
-    /// A slab boundary with explicit perimeter resolves the ISO 13370 ground
-    /// model at that perimeter.
+    /// A slab boundary with explicit perimeter builds its Kiva domain at
+    /// that perimeter.
     #[test]
-    fn slab_iso13370_uses_explicit_perimeter() {
+    fn slab_kiva_uses_explicit_perimeter() {
         let perimeter_m = 30.0;
         let building = hares_input::Building {
             boundaries: vec![slab_boundary(Some(perimeter_m), None)],
@@ -5463,67 +5414,55 @@ pub(super) mod tests {
             )
         };
         let store = load_defaults_store();
-        let inputs = super::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
-            .expect("building_to_boundary_inputs");
+        let conversion = crate::dwelling::convert_building_boundaries(
+            &building,
+            1,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the synthetic slab converts");
 
-        assert_eq!(inputs.len(), 1);
-        let slab_input = &inputs[0];
-        assert_eq!(slab_input.r_film_exterior_m2_k_w, 0.0);
-
-        let expected = slab_iso_ground_input(100.0, perimeter_m, 0.0, 0.0);
-        let thermal = hares_physics::ground::iso13370_slab_ground(&expected)
-            .expect("the synthetic slab input is valid");
+        assert_eq!(conversion.inputs.len(), 1);
+        assert_eq!(conversion.inputs[0].r_film_exterior_m2_k_w, 0.0);
+        assert_eq!(conversion.ground_domains.len(), 1);
         assert_eq!(
-            slab_input.reported_r_total_m2_k_w,
-            Some(thermal.r_total_m2_k_w),
-            "slab total R with P={perimeter_m}m is the ISO 13370 zone-to-ground total"
+            conversion.ground_domains[0].domain.exposed_perimeter_m,
+            perimeter_m
         );
+        assert_eq!(conversion.ground_domains[0].domain.area_m2, 100.0);
     }
 
-    /// Perimeter insulation increases the slab's ISO 13370 zone-to-ground
-    /// resistance.
+    /// Programmatic whole-slab perimeter insulation enters the slab RC stack
+    /// as a massless exterior layer and increases the layer resistance.
     #[test]
     fn slab_insulation_increases_resistance() {
         let perimeter_m = 30.0;
+        let zone = || Zone {
+            zone_type: ZoneType::Conditioned,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+        };
 
         let building_unins = hares_input::Building {
             boundaries: vec![slab_boundary(Some(perimeter_m), None)],
-            ..minimal_building(
-                vec![Zone {
-                    zone_type: ZoneType::Conditioned,
-                    floor_area_m2: Some(100.0),
-                    volume_m3: Some(250.0),
-                    attached_wall_ids: Vec::new(),
-                    duct_systems: Vec::new(),
-                    vented: false,
-                    ventilation_ach: None,
-                    ventilation_sla: None,
-                    height_m: None,
-                    hpxml_location: None,
-                }],
-                Vec::new(),
-            )
+            ..minimal_building(vec![zone()], Vec::new())
         };
         let building_r5 = hares_input::Building {
             boundaries: vec![slab_boundary(
                 Some(perimeter_m),
                 Some(0.88), // R-5 perimeter insulation (SI)
             )],
-            ..minimal_building(
-                vec![Zone {
-                    zone_type: ZoneType::Conditioned,
-                    floor_area_m2: Some(100.0),
-                    volume_m3: Some(250.0),
-                    attached_wall_ids: Vec::new(),
-                    duct_systems: Vec::new(),
-                    vented: false,
-                    ventilation_ach: None,
-                    ventilation_sla: None,
-                    height_m: None,
-                    hpxml_location: None,
-                }],
-                Vec::new(),
-            )
+            ..minimal_building(vec![zone()], Vec::new())
         };
 
         let store = load_defaults_store();
@@ -5533,21 +5472,26 @@ pub(super) mod tests {
             .expect("building_to_boundary_inputs r5");
 
         // A programmatic slab carries no edge depth, so its perimeter
-        // insulation enters the ISO model as a whole-slab layer and raises
-        // the reported zone-to-ground resistance.
-        let unins_r = unins[0]
-            .reported_r_total_m2_k_w
-            .expect("the uninsulated slab reports an ISO total");
-        let r5_r = r5[0]
-            .reported_r_total_m2_k_w
-            .expect("the insulated slab reports an ISO total");
+        // insulation enters the RC stack as a whole-slab layer.
+        let unins_r: f64 = unins[0]
+            .precomputed_rc
+            .iter()
+            .map(|layer| layer.resistance_m2_k_w)
+            .sum();
+        let r5_r: f64 = r5[0]
+            .precomputed_rc
+            .iter()
+            .map(|layer| layer.resistance_m2_k_w)
+            .sum();
         assert!(
-            r5_r > unins_r,
-            "R-5 perimeter insulation should increase resistance: unins={unins_r:.4}, R5={r5_r:.4}"
+            (r5_r - (unins_r + 0.88)).abs() < 1e-12,
+            "R-5 perimeter insulation should add 0.88 m2K/W: unins={unins_r:.4}, R5={r5_r:.4}"
         );
+        assert_eq!(r5[0].precomputed_rc[0].capacitance_kj_m2_k, 0.0);
+        assert!(r5[0].reported_r_total_m2_k_w.is_none());
     }
 
-    /// Non-slab boundaries are unaffected by the slab ISO 13370 path.
+    /// Non-slab boundaries are unaffected by the slab Kiva path.
     #[test]
     fn wall_boundary_unaffected_by_slab_iso13370() {
         let building = hares_input::Building {
@@ -5737,7 +5681,7 @@ pub(super) mod tests {
 
     /// A declared assembly R at or below the standard film sum is rejected
     /// only where the LUT or FallbackR path owns the resistance. Explicit
-    /// material layers, fenestration Step 1, ISO 13370 slabs, and typed
+    /// material layers, fenestration Step 1, Kiva-coupled slabs, and typed
     /// foundation walls keep their own paths untouched.
     #[test]
     fn declared_r_below_standard_films_leaves_other_paths_untouched() {
@@ -5878,9 +5822,10 @@ pub(super) mod tests {
             )
         };
         let slab_inputs = building_to_boundary_inputs(&slab_building, 1, &store, 2.0, 10.0, 10.0)
-            .expect("the ISO 13370 slab owns the resistance and is not rejected");
-        assert_eq!(slab_inputs[0].precomputed_rc.len(), 2);
+            .expect("the Kiva slab owns the resistance and is not rejected");
+        assert_eq!(slab_inputs[0].precomputed_rc.len(), 1);
         assert_eq!(slab_inputs[0].r_film_exterior_m2_k_w, 0.0);
+        assert!(slab_inputs[0].reported_r_total_m2_k_w.is_none());
 
         let typed_spec = FoundationWallThermalSpec {
             connected_space: None,
@@ -6972,7 +6917,7 @@ pub(super) mod tests {
     }
 
     /// Boundaries that resolve thermal resistance via the envelope LUT, the
-    /// ISO 13370 slab ground model, or window U-factor decomposition never
+    /// Kiva-coupled slab ground model, or window U-factor decomposition never
     /// apply the 2.5 m2*K/W default and must report `used_default_r ==
     /// false`, whereas a boundary that misses the LUT with no declared R
     /// still reports `true`.
@@ -7083,7 +7028,7 @@ pub(super) mod tests {
         );
         assert!(
             !inputs[1].used_default_r,
-            "ISO 13370 slab boundary must not report default-R fallback"
+            "Kiva slab boundary must not report default-R fallback"
         );
         assert!(
             !inputs[2].used_default_r,

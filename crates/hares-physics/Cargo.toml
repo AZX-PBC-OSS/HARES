@@ -12,6 +12,9 @@ bench = false
 hares-types = { workspace = true }
 uom = { workspace = true }
 libm = { workspace = true }
+# Compact JSON wire for the exported ground-domain state: packed little-endian
+# f64 bits in padded standard base64.
+base64 = { workspace = true }
 thiserror = { workspace = true }
 chrono = { workspace = true }
 tracing = { workspace = true }
@@ -40,6 +43,11 @@ harness = false
 [[bench]]
 name = "psychrometrics"
 path = "benches/psychrometrics.rs"
+harness = false
+
+[[bench]]
+name = "kiva_2d"
+path = "benches/kiva_2d.rs"
 harness = false
 
 [lints]

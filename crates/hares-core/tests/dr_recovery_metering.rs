@@ -2,9 +2,10 @@
 //!
 //! Scenario: the `cz6b_pv_battery_ev` parity fixture at 900 s steps from
 //! 2023-06-01, warm-up disabled, a 288-step (3 day) warm-in, then a
-//! GridEmergency shed on the ASHP cooler armed at the 15:00 step, then
-//! the release. The contract the witness pins: the ideal path's delivery
-//! is the zone's computed need for the step: the ideal solve's capacity
+//! GridEmergency shed on the ASHP cooler armed at the first step whose
+//! previous step delivered cooling, then the release. The contract the
+//! witness pins: the ideal path's delivery is the zone's computed need for
+//! the step: the ideal solve's capacity
 //! (OCHRE HVAC.py:424 "h_desired should be equal to
 //! self.delivered_heat"; EnergyPlus meters the DX coil's PLR to the
 //! zone's computed load, DXCoils.cc), and the recovery never drives the
@@ -128,31 +129,24 @@ struct StepRecord {
 }
 
 /// The shed scenario: the GridEmergency armed on the ASHP Cooler at the
-/// 15:00 step whose previous step still delivered (the shed's premise is
+/// first step whose previous step still delivered (the shed's premise is
 /// interrupting an ACTIVE cooler; the fixture's June trajectory starts the
-/// base cycle below the cooling setpoint, so the first cooling-active
-/// 15:00 comes days into the run), then every step through the release
-/// and the recovery, with the zone's temperature and the step's delivery.
+/// base cycle below the cooling setpoint, so the first cooling-active step
+/// comes days into the run), then every step through the release and the
+/// recovery, with the zone's temperature and the step's delivery.
 /// The dwelling comes back so the run's own health totals can be read.
 fn shed_run() -> (Dwelling, Vec<StepRecord>, f64) {
     let mut dwelling = build();
     for _ in 0..WARM_IN_STEPS {
         dwelling.step().expect("warm-in step");
     }
-    // Arm at the 15:00 step whose previous step delivered cooling.
+    // Arm after the first cooling-active step, so the shed interrupts an
+    // active cooler.
     let mut armed = false;
-    let mut prev_delivered = 0.0;
     for _ in 0..399 {
-        dwelling.step().expect("the run to the 15:00 step");
+        dwelling.step().expect("the run to an active cooling step");
         let delivered = cooler_field(&dwelling, tk::SENSIBLE_COOLING_W);
-        if dwelling
-            .latest_env()
-            .current_time
-            .format("%H:%M")
-            .to_string()
-            == "15:00"
-            && prev_delivered > 0.0
-        {
+        if delivered > 0.0 {
             dwelling.apply_control(
                 "ASHP Cooler",
                 ControlSignal::DemandResponse {
@@ -163,9 +157,8 @@ fn shed_run() -> (Dwelling, Vec<StepRecord>, f64) {
             armed = true;
             break;
         }
-        prev_delivered = delivered;
     }
-    assert!(armed, "the warm-in never reached the 15:00 step");
+    assert!(armed, "the warm-in never reached an active cooling step");
 
     let mut records = Vec::new();
     let mut setpoint = f64::NAN;

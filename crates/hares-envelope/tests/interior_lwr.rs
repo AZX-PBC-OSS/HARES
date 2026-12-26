@@ -345,7 +345,7 @@ fn lwr_zone_without_scriptf_must_error_at_construction() {
         zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -410,6 +410,8 @@ fn lwr_zone_without_scriptf_must_error_at_construction() {
         interior_convection_injections: Vec::new(),
         floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
+        ground_domains: Vec::new(),
+        ground_interfaces: Vec::new(),
     };
 
     let result = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0);
@@ -556,7 +558,7 @@ fn interior_lwr_converges_by_flux_residual_within_iter_budget() {
         zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -620,6 +622,8 @@ fn interior_lwr_converges_by_flux_residual_within_iter_budget() {
         interior_convection_injections: Vec::new(),
         floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
+        ground_domains: Vec::new(),
+        ground_interfaces: Vec::new(),
     };
 
     let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).unwrap();

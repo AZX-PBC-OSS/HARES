@@ -193,7 +193,7 @@ fn step_wiring() -> StateSpaceWiring {
         zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 4)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -274,6 +274,8 @@ fn make_solver(
         interior_convection_injections: Vec::new(),
         floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
+        ground_domains: Vec::new(),
+        ground_interfaces: Vec::new(),
     };
 
     ThermalSolver::new(
@@ -447,6 +449,8 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
         interior_convection_injections: Vec::new(),
         floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
+        ground_domains: Vec::new(),
+        ground_interfaces: Vec::new(),
     };
 
     ThermalSolver::new(
@@ -472,7 +476,7 @@ fn make_ground_airflow_solver(
     // A ground column (input 2, the wall-1 surface column): the witness only
     // needs the per-step Kusuda write to run.
     wiring.ground_temp_input_indices = vec![2];
-    wiring.ground_temp_input_depths_m = vec![0.5];
+    wiring.ground_drivers = vec![hares_envelope::GroundDriver::legacy_kusuda(0.5)];
 
     let mut natural_ventilation = NaturalVentilationConfig::from_window_area(2.0);
     if let Some(policy) = policy {
@@ -507,6 +511,8 @@ fn make_ground_airflow_solver(
         interior_convection_injections: Vec::new(),
         floor_buoyancy_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
+        ground_domains: Vec::new(),
+        ground_interfaces: Vec::new(),
     };
 
     ThermalSolver::new(

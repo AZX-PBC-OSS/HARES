@@ -1241,6 +1241,33 @@ fn recompute_crc(frame: &mut [u8]) {
     frame[len - 4..].copy_from_slice(&crc.to_le_bytes());
 }
 
+/// The slicing-by-16 frame checksum must emit exactly the CRC-32/ISCSI bits
+/// of the default byte-wise table, so the wire checksum contract is unchanged.
+#[test]
+fn frame_checksum_matches_the_bytewise_crc32_iscsi_table() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 2, 1);
+    fleet.step().expect("step fleet");
+    let frame = sample_frame(&mut fleet);
+    let body = &frame[..frame.len() - 4];
+    let stored = u32::from_le_bytes(
+        frame[frame.len() - 4..]
+            .try_into()
+            .expect("the frame ends with its 4-byte CRC trailer"),
+    );
+    let bytewise = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(body);
+    let slicing = crc::Crc::<u32, crc::Table<16>>::new(&crc::CRC_32_ISCSI).checksum(body);
+    assert_eq!(
+        slicing, bytewise,
+        "slicing-by-16 CRC-32/ISCSI must match the byte-wise table bit for bit"
+    );
+    assert_eq!(
+        stored, slicing,
+        "the frame trailer must carry the CRC-32/ISCSI bits"
+    );
+}
+
 fn sample_frame(fleet: &mut SteppableFleet) -> Vec<u8> {
     fleet
         .snapshot_state(None)
@@ -1809,10 +1836,14 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     payload_tracer
         .trace_simple_type::<hares_types::BusbarRule>()
         .expect("trace BusbarRule");
-    // The thermal snapshot's explicit input lifecycle phase.
+    // The thermal snapshot's explicit input lifecycle phase and ground-domain
+    // face map.
     payload_tracer
         .trace_simple_type::<hares_envelope::ThermalInputPhase>()
         .expect("trace ThermalInputPhase");
+    payload_tracer
+        .trace_simple_type::<hares_envelope::FoundationFace>()
+        .expect("trace FoundationFace");
     trace_runtime_sidecar_enums(&mut payload_tracer).expect("trace runtime sidecar enums");
     payload_tracer
         .trace_simple_type::<crate::fleet::snapshot::FleetDwellingPayload>()
@@ -2323,6 +2354,83 @@ fn snapshot_restore_refreshes_post_update_der_metadata_and_rolls_back() {
             live_all_published(dwelling),
             before_published[idx],
             "dwelling {idx}: every equipment's live telemetry and core output roll back losslessly"
+        );
+    }
+}
+
+/// Encoding a single-dwelling `base.xml` postcard snapshot frame must presize
+/// the per-dwelling payload buffer instead of growing from empty via repeated
+/// doubling reallocations (`postcard::to_allocvec`).
+#[test]
+fn single_dwelling_postcard_snapshot_to_bytes_avoids_payload_doubling_reallocations() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let mut fleet = build_fleet(dir.path(), 1, 1);
+    for _ in 0..2 {
+        fleet.step().expect("step fleet");
+    }
+    let snapshot = fleet.snapshot(None).expect("capture snapshot");
+
+    let before = hares_types::alloc_count::thread_allocations()
+        .expect("fleet unit-test binary installs CountingAllocator");
+    let frame = snapshot.to_bytes().expect("encode snapshot frame");
+    let after = hares_types::alloc_count::thread_allocations()
+        .expect("fleet unit-test binary installs CountingAllocator");
+    let allocs = after - before;
+
+    let decoded = FleetSnapshot::from_bytes(&frame).expect("frame round-trips");
+    assert_eq!(decoded.len(), 1);
+    assert!(
+        allocs <= 4,
+        "FleetSnapshot::to_bytes for 1 dwelling made {allocs} allocations (frame={} bytes); \
+         expected <= 4 with a presized payload buffer instead of postcard::to_allocvec doubling",
+        frame.len()
+    );
+}
+
+/// Representative larger OCHRE fixtures exceed the old 10 KiB fleet payload
+/// floor; their snapshot frames must presize each dwelling's payload from the
+/// checkpoint's capacity tier without payload-growth reallocations.
+#[test]
+fn single_dwelling_postcard_snapshot_for_larger_kiva_fixtures_avoids_payload_growth() {
+    let _exclusive = exclusive();
+    for fixture in [
+        "base.xml",
+        "base-pv.xml",
+        "base-dhw-multiple.xml",
+        "base-enclosure-garage.xml",
+        "base-foundation-basement-garage.xml",
+        "base-misc-loads-large-uncommon.xml",
+        "base-hvac-multiple.xml",
+    ] {
+        let dir = tempdir().expect("temp dir");
+        let homes = vec![roster_home(
+            dir.path(),
+            sample_fixtures().join(fixture),
+            1,
+            None,
+        )];
+        let mut fleet = steppable_roster(dir.path(), homes);
+        for _ in 0..2 {
+            fleet.step().expect("step fleet");
+        }
+        let snapshot = fleet.snapshot(None).expect("capture snapshot");
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("fleet unit-test binary installs CountingAllocator");
+        let frame = snapshot.to_bytes().expect("encode snapshot frame");
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("fleet unit-test binary installs CountingAllocator");
+        let allocs = after - before;
+
+        let decoded = FleetSnapshot::from_bytes(&frame).expect("frame round-trips");
+        assert_eq!(decoded.len(), 1);
+        assert!(
+            allocs <= 4,
+            "{fixture}: FleetSnapshot::to_bytes for 1 dwelling made {allocs} allocations \
+             (frame={} bytes); expected <= 4 with a payload buffer presized from the checkpoint's \
+             capacity tier",
+            frame.len()
         );
     }
 }

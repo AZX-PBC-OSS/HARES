@@ -9,6 +9,7 @@ use nalgebra::{Complex, DMatrix};
 use thiserror::Error;
 
 use hares_physics::air_properties::dry_air_density_kg_m3;
+use hares_physics::kiva_2d::FoundationFace;
 use hares_physics::units::length_m_to_mm;
 use hares_types::HaresError;
 
@@ -42,19 +43,91 @@ pub const R_FILM_EXTERIOR_M2_K_W: f64 = 0.03;
 pub const OUTDOOR_NODE_ID: u32 = u32::MAX - 1;
 /// NodeId for the ground temperature driving node (legacy single-ground reference).
 pub const GROUND_NODE_ID: u32 = u32::MAX;
-/// Base NodeId for per-depth ground driving nodes.
+/// Base NodeId for ground driving nodes.
 ///
-/// Each unique foundation depth gets its own ground node: `GROUND_NODE_BASE + i`
-/// where `i` is the depth index in ascending order. All ground nodes are assigned
-/// below `OUTDOOR_NODE_ID` so the sorted external-node list places ground columns
-/// before the outdoor column in the B-matrix. The range holds `MAX_UNIQUE_GROUND_DEPTHS`
-/// entries (indices 0..=98); `assemble_building_rc` rejects a depth table wider than
-/// that, because the 100th entry's node would wrap onto `OUTDOOR_NODE_ID` itself.
+/// Each unique ground driver gets its own ground node: `GROUND_NODE_BASE + i`
+/// where `i` is the driver index in ascending driver-key order. All ground
+/// nodes are assigned below `OUTDOOR_NODE_ID` so the sorted external-node list
+/// places ground columns before the outdoor column in the B-matrix. The range
+/// holds `MAX_UNIQUE_GROUND_DRIVERS` entries (indices 0..=98);
+/// `assemble_building_rc` rejects a driver table wider than that, because the
+/// 100th entry's node would wrap onto `OUTDOOR_NODE_ID` itself.
 pub const GROUND_NODE_BASE: u32 = u32::MAX - 100;
-/// Maximum number of unique foundation depths the ground-node table can hold
-/// without its per-depth nodes colliding with the outdoor driving node
+/// Maximum number of unique ground drivers the ground-node table can hold
+/// without its nodes colliding with the outdoor driving node
 /// (`OUTDOOR_NODE_ID`, one past the table's last ID at index 99).
-pub const MAX_UNIQUE_GROUND_DEPTHS: usize = 99;
+pub const MAX_UNIQUE_GROUND_DRIVERS: usize = 99;
+
+/// Canonical deduplication and ordering key for a [`GroundDriver`].
+///
+/// Legacy Kusuda drivers collapse to integer-millimetre depth keys, matching
+/// the depth encoding the solver uses; Kiva interfaces key on their domain and
+/// soil face. Derived ordering puts every legacy driver before every Kiva
+/// interface and orders each family deterministically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) enum GroundDriverKey {
+    LegacyKusuda(u64),
+    KivaInterface { domain: usize, face: FoundationFace },
+}
+
+/// Boundary condition driving a ground-connected envelope path.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(
+    any(debug_assertions, feature = "observe_detailed"),
+    derive(serde::Serialize)
+)]
+pub enum GroundDriver {
+    /// Undisturbed Kusuda-Achenbach temperature at `depth_m` metres below
+    /// grade (0.0 = grade surface).
+    LegacyKusuda { depth_m: f64 },
+    /// Interface temperature of a solver-owned 2D Kiva ground domain face.
+    KivaInterface { domain: usize, face: FoundationFace },
+}
+
+impl GroundDriver {
+    /// Construct a legacy Kusuda-Achenbach ground driver at `depth_m`.
+    #[must_use]
+    pub const fn legacy_kusuda(depth_m: f64) -> Self {
+        Self::LegacyKusuda { depth_m }
+    }
+
+    /// Construct a 2D Kiva interface ground driver for `domain` and `face`.
+    #[must_use]
+    pub const fn kiva_interface(domain: usize, face: FoundationFace) -> Self {
+        Self::KivaInterface { domain, face }
+    }
+
+    /// The legacy Kusuda depth when this is a [`Self::LegacyKusuda`] driver.
+    #[must_use]
+    pub fn legacy_depth_m(&self) -> Option<f64> {
+        match self {
+            Self::LegacyKusuda { depth_m } => Some(*depth_m),
+            Self::KivaInterface { .. } => None,
+        }
+    }
+
+    /// Canonical key used for deduplication, deterministic column ordering,
+    /// and runtime lookup.
+    #[must_use]
+    pub(crate) fn key(self) -> GroundDriverKey {
+        match self {
+            Self::LegacyKusuda { depth_m } => GroundDriverKey::LegacyKusuda(depth_mm_key(depth_m)),
+            Self::KivaInterface { domain, face } => GroundDriverKey::KivaInterface { domain, face },
+        }
+    }
+
+    /// Normalize a legacy depth to millimetre precision so stored drivers
+    /// match their lookup key exactly.
+    #[must_use]
+    pub(crate) fn normalized(self) -> Self {
+        match self {
+            Self::LegacyKusuda { depth_m } => Self::LegacyKusuda {
+                depth_m: depth_rounded_to_mm(depth_m),
+            },
+            Self::KivaInterface { .. } => self,
+        }
+    }
+}
 /// First NodeId used for material-layer nodes (above zone air node range).
 ///
 /// Zone air nodes are numbered 1..=n_zones, so `assemble_building_rc` rejects
@@ -66,13 +139,13 @@ const LAYER_NODE_BASE: u32 = 1_000;
 //
 // Foundation depths arrive as `f64` metres and are keyed by rounding to the
 // nearest integer millimetre, both to dedupe near-equal depths and to avoid
-// `f64` hashing in `depth_to_node`. Every site that derives such a key — or a
-// mm-rounded depth value — must go through these helpers so the rounding and
+// `f64` hashing in `driver_to_node`. Every site that derives such a key, or a
+// mm-rounded depth value, must go through these helpers so the rounding and
 // the conversion factor have one home. The conversion itself lives in
 // `hares_physics::units::length_m_to_mm` (uom-backed, exact SI).
 
 /// Round a foundation depth [m] to the nearest integer millimetre and return
-/// it as a `u64` key for `depth_to_node`. Use this at every site that builds a
+/// it as a `u64` key for legacy ground-driver lookup. Use this at every site that builds a
 /// `HashMap` key or looks one up from a depth in metres.
 #[inline]
 pub(crate) fn depth_mm_key(depth_m: f64) -> u64 {
@@ -80,7 +153,7 @@ pub(crate) fn depth_mm_key(depth_m: f64) -> u64 {
 }
 
 /// Round a foundation depth [m] to millimetre precision as an `f64` (still in
-/// metres). Used to build the deduped `unique_depths` list so two depths that
+/// metres). Used to build the deduped `unique_drivers` list so two legacy depths that
 /// differ only by sub-millimetre noise collapse to one entry. Idempotent with
 /// [`depth_mm_key`]: round-tripping `depth_rounded_to_mm` through
 /// [`depth_mm_key`] recovers the same integer.
@@ -1094,19 +1167,11 @@ pub struct BoundaryInput {
     /// whose exterior side faces outdoor air or ground, which carry no star
     /// mesh on that side.
     pub exterior_emissivity: f64,
-    /// Centroid depth of the boundary below grade (m).
-    ///
-    /// For ground-contacting boundaries (`ExteriorTarget::Ground`), this is the
-    /// depth at which the Kusuda-Achenbach ground temperature is evaluated.
-    /// 0.0 = grade surface. For above-grade boundaries (Outdoor, Zone), this
-    /// field is unused but must be set to a valid value.
-    ///
-    /// Typical values: a slab's ISO 13370 equivalent Kusuda depth (about
-    /// 1.4-2.7 m), or a basement/crawlspace wall centroid such as 1.2 m for
-    /// a 2.4 m basement.
-    ///
-    /// Default: 0.0 m (grade surface, matching pre-fix behaviour).
-    pub foundation_depth_m: f64,
+    /// Ground driver for a ground-contacting boundary
+    /// (`ExteriorTarget::Ground`): a legacy Kusuda-Achenbach depth or a
+    /// solver-owned 2D Kiva domain face. Ignored for above-grade boundaries
+    /// (`Outdoor`, `Zone`).
+    pub ground_driver: GroundDriver,
     /// The total zone-to-ground resistance the diagnostics and the resolved
     /// read-back report, when it differs from the assembled RC network's own
     /// series.
@@ -1200,12 +1265,10 @@ pub struct BoundaryDiagnostic {
     pub inner_node: Option<NodeId>,
     /// Interior-facing longwave emissivity [-] for star-mesh radiation.
     pub interior_emissivity: f64,
-    /// Foundation depth below grade for ground-contacting boundaries (m).
-    ///
-    /// Copied from `BoundaryInput::foundation_depth_m`. 0.0 for above-grade
-    /// boundaries. Used by solver_builder to attach depth-aware
-    /// `DrivingTemp::Ground { depth_m }` to boundary diagnostics.
-    pub foundation_depth_m: f64,
+    /// Ground driver for ground-contacting boundaries, copied from
+    /// [`BoundaryInput::ground_driver`]. Used by solver_builder to attach the
+    /// matching ground driving temperature to boundary diagnostics.
+    pub ground_driver: GroundDriver,
     /// For same-zone boundaries: which side of the stack the adiabatic
     /// zero-flux cut kept (always "interior": the cut keeps the interior
     /// layers from the zero-flux plane to the inside face). `None` for
@@ -1294,11 +1357,11 @@ pub struct BuildingRC {
     pub layer_info: HashMap<usize, SurfaceLayerInfo>,
     /// Column index of outdoor temperature in B_ext (if present).
     pub outdoor_col: Option<usize>,
-    /// Ground temperature columns in B_ext — one per unique foundation depth.
-    /// Each entry is `(depth_m, col_index)`, sorted by ascending depth.
-    /// Depth = 0.0 m represents the grade surface (DOE-2 surface model).
-    /// Empty when no ground-connected boundaries exist.
-    pub ground_cols: Vec<(f64, usize)>,
+    /// Ground temperature columns in B_ext, one per unique ground driver.
+    /// Each entry is `(driver, col_index)` in deterministic ascending driver
+    /// key order (legacy depths ascending, then Kiva domain/face order). Empty
+    /// when no ground-connected boundaries exist.
+    pub ground_cols: Vec<(GroundDriver, usize)>,
     /// Number of external driving columns in B_ext.
     pub n_ext: usize,
     /// NodeId → thermal capacitance [J/K] for all internal nodes.
@@ -1586,38 +1649,34 @@ pub fn assemble_building_rc_with_schur_targets(
         ));
     }
 
-    let mut unique_depths: Vec<f64> = boundaries
+    let mut unique_drivers: Vec<GroundDriver> = boundaries
         .iter()
         .filter(|b| b.exterior == ExteriorTarget::Ground && b.area_m2 > 0.0)
-        .map(|b| depth_rounded_to_mm(b.foundation_depth_m)) // round to mm precision
+        .map(|b| b.ground_driver.normalized())
         .collect();
-    unique_depths.sort_unstable_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    unique_depths.dedup();
+    unique_drivers.sort_unstable_by_key(|driver| driver.key());
+    unique_drivers.dedup_by_key(|driver| driver.key());
 
-    // The per-depth ground nodes are GROUND_NODE_BASE + index, a table of
-    // MAX_UNIQUE_GROUND_DEPTHS entries below OUTDOOR_NODE_ID. A wider table
+    // The ground nodes are GROUND_NODE_BASE + index, a table of
+    // MAX_UNIQUE_GROUND_DRIVERS entries below OUTDOOR_NODE_ID. A wider table
     // wraps onto the outdoor driving node: the assembly would then resolve
     // the run's outdoor column against a ground boundary's column and drive
     // that boundary with outdoor temperature.
-    if unique_depths.len() > MAX_UNIQUE_GROUND_DEPTHS {
+    if unique_drivers.len() > MAX_UNIQUE_GROUND_DRIVERS {
+        let overflow = unique_drivers[MAX_UNIQUE_GROUND_DRIVERS];
         return Err(format!(
-            "{} unique foundation depths exceed the ground-node table's \
-             {MAX_UNIQUE_GROUND_DEPTHS} entries: ground nodes are \
-             GROUND_NODE_BASE + index and depth {} would wrap onto the \
+            "{} unique ground drivers exceed the ground-node table's \
+             {MAX_UNIQUE_GROUND_DRIVERS} entries: ground nodes are \
+             GROUND_NODE_BASE + index and driver {overflow:?} would wrap onto the \
              outdoor driving node, silently driving a ground boundary with \
              outdoor temperature",
-            unique_depths.len(),
-            unique_depths[MAX_UNIQUE_GROUND_DEPTHS]
+            unique_drivers.len(),
         ));
     }
-    let depth_to_node: std::collections::HashMap<u64, NodeId> = unique_depths
+    let driver_to_node: std::collections::HashMap<GroundDriverKey, NodeId> = unique_drivers
         .iter()
         .enumerate()
-        .map(|(i, &d)| {
-            // Round to integer millimetres for the HashMap key (avoids f64 hashing).
-            let key = depth_mm_key(d);
-            (key, NodeId(GROUND_NODE_BASE + i as u32))
-        })
+        .map(|(i, driver)| (driver.key(), NodeId(GROUND_NODE_BASE + i as u32)))
         .collect();
 
     // Pre-size from boundary data.
@@ -1689,12 +1748,12 @@ pub fn assemble_building_rc_with_schur_targets(
             ExteriorTarget::Zone(idx) => NodeId((idx + 1) as u32),
             ExteriorTarget::Outdoor => outdoor_node,
             ExteriorTarget::Ground => {
-                let key = depth_mm_key(bd.foundation_depth_m);
-                depth_to_node.get(&key).copied().ok_or_else(|| {
+                let key = bd.ground_driver.key();
+                driver_to_node.get(&key).copied().ok_or_else(|| {
                     format!(
-                        "boundary {bd_idx}: foundation_depth_m={} has no ground node; \
-                             available depths: {unique_depths:?}",
-                        bd.foundation_depth_m
+                        "boundary {bd_idx}: ground driver {:?} has no ground node; \
+                             available drivers: {unique_drivers:?}",
+                        bd.ground_driver
                     )
                 })?
             }
@@ -1830,7 +1889,7 @@ pub fn assemble_building_rc_with_schur_targets(
                 path: RCPath::Precomputed,
                 inner_node,
                 interior_emissivity: bd.interior_emissivity,
-                foundation_depth_m: bd.foundation_depth_m,
+                ground_driver: bd.ground_driver,
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: if same_zone { Some("interior") } else { None },
                 #[cfg(feature = "observe")]
@@ -1945,7 +2004,7 @@ pub fn assemble_building_rc_with_schur_targets(
                 path: RCPath::MaterialLayer,
                 inner_node,
                 interior_emissivity: bd.interior_emissivity,
-                foundation_depth_m: bd.foundation_depth_m,
+                ground_driver: bd.ground_driver,
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: if same_zone { Some("interior") } else { None },
                 #[cfg(feature = "observe")]
@@ -2132,7 +2191,7 @@ pub fn assemble_building_rc_with_schur_targets(
                 path: RCPath::FallbackR,
                 inner_node: None,
                 interior_emissivity: bd.interior_emissivity,
-                foundation_depth_m: bd.foundation_depth_m,
+                ground_driver: bd.ground_driver,
                 #[cfg(feature = "observe")]
                 same_zone_kept_half: None,
                 #[cfg(feature = "observe")]
@@ -2288,15 +2347,19 @@ pub fn assemble_building_rc_with_schur_targets(
         }
     }
 
-    // Build external nodes list: all ground nodes (one per depth) + outdoor.
+    // Build external nodes list: all ground nodes (one per driver) + outdoor.
     let n_ground = if ground_connected {
-        depth_to_node.len()
+        unique_drivers.len()
     } else {
         0
     };
     let mut external_nodes = Vec::with_capacity(n_ground + 1);
     if ground_connected {
-        for &node in depth_to_node.values() {
+        for driver in &unique_drivers {
+            let node = driver_to_node
+                .get(&driver.key())
+                .copied()
+                .expect("every unique ground driver has a node");
             external_nodes.push(node);
         }
     }
@@ -2370,21 +2433,17 @@ pub fn assemble_building_rc_with_schur_targets(
 
     // Look up outdoor column by node ID in the sorted external_nodes list.
     let outdoor_col = rc.external_nodes().iter().position(|&n| n == outdoor_node);
-    // Build (depth_m, col_index) pairs in ascending depth order, deterministically.
-    // `unique_depths` is already sorted ascending and deduped (see above), and
-    // `depth_to_node` maps each depth's mm-key to its ground node. Iterating the
-    // sorted source — not the `depth_to_node` `HashMap`, whose iteration order
-    // is per-process-randomised — makes `ground_cols` ascending-by-depth *by
-    // construction*, so the documented "sorted by ascending depth" contract
-    // (see `BuildingRC::ground_cols`) holds without a post-hoc sort. This
-    // closes the I-01 class at this site: a `HashMap`-iteration order can no
-    // longer leak into a field whose positions are resolved against a
-    // separately-sorted ordering, and there is no untestable sort seam to guard.
-    let mut ground_cols = Vec::with_capacity(unique_depths.len());
-    for &depth_m in &unique_depths {
-        let key = depth_mm_key(depth_m);
-        let node = depth_to_node.get(&key).copied().ok_or_else(|| {
-            format!("ground node for depth={depth_m} missing from depth_to_node map")
+    // Build (driver, col_index) pairs in ascending driver-key order.
+    // `unique_drivers` is already sorted ascending by driver key and deduped (see
+    // above), and `driver_to_node` maps each driver key to its ground node.
+    // Iterating the sorted source (not the `HashMap`, whose iteration order is
+    // per-process-randomised) makes `ground_cols` deterministically ordered by
+    // construction.
+    let mut ground_cols = Vec::with_capacity(unique_drivers.len());
+    for &driver in &unique_drivers {
+        let key = driver.key();
+        let node = driver_to_node.get(&key).copied().ok_or_else(|| {
+            format!("ground node for driver {driver:?} missing from driver_to_node map")
         })?;
         let col = rc
             .external_nodes()
@@ -2392,11 +2451,11 @@ pub fn assemble_building_rc_with_schur_targets(
             .position(|&n| n == node)
             .ok_or_else(|| {
                 format!(
-                    "ground node {:?} (depth={depth_m}) missing from external nodes",
+                    "ground node {:?} (driver {driver:?}) missing from external nodes",
                     node
                 )
             })?;
-        ground_cols.push((depth_m, col));
+        ground_cols.push((driver, col));
     }
 
     let (a_c, b_ext, internal_node_order) = rc
@@ -3566,14 +3625,14 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
         }
     }
 
-    /// Like `make_boundary` but sets a below-grade `foundation_depth_m`.
+    /// Like `make_boundary` but sets a below-grade legacy ground driver depth.
     /// Used to exercise multi-depth ground-contact scenarios (I-01): the
     /// pre-fix bug permuted ground temperatures across depths whenever
     /// two or more distinct resolved depths shared a dwelling, because
@@ -3592,14 +3651,14 @@ mod tests {
             layers,
             fallback_r,
         );
-        b.foundation_depth_m = depth_m;
+        b.ground_driver = GroundDriver::legacy_kusuda(depth_m);
         b
     }
 
     // ── Depth encoding helpers ─────────────────────────────────────────
     //
     // The metres→integer-millimetre key is the shared encoding that links
-    // `unique_depths`, `depth_to_node`, the boundary ground-node lookup, the
+    // `unique_drivers`, `driver_to_node`, the boundary ground-node lookup, the
     // `ground_cols` loop, and the `SteadyState` diagnostic's cached-temperature
     // lookup in `thermal_solver::stepping`. The consolidation (I-01 review
     // Finding 1) put the conversion in `hares_physics::units::length_m_to_mm`
@@ -3619,7 +3678,7 @@ mod tests {
         assert_eq!(depth_mm_key(0.1234), 123);
         assert_eq!(depth_mm_key(0.1236), 124);
         // A depth differing only by sub-mm noise collapses to the same key as
-        // its mm-rounded neighbour — the dedup contract `unique_depths` relies on.
+        // its mm-rounded neighbour, the dedup contract `unique_drivers` relies on.
         assert_eq!(depth_mm_key(0.3000004), depth_mm_key(0.300));
         assert_eq!(depth_mm_key(0.2999996), depth_mm_key(0.300));
     }
@@ -3659,8 +3718,8 @@ mod tests {
     fn depth_mm_key_and_depth_rounded_to_mm_are_idempotent_together() {
         // The documented contract: round-tripping `depth_rounded_to_mm`
         // through `depth_mm_key` recovers the same integer. This is the
-        // invariant that lets `unique_depths` (built with
-        // `depth_rounded_to_mm`) and `depth_to_node` / boundary lookups /
+        // invariant that lets `unique_drivers` (built with
+        // `depth_rounded_to_mm`) and `driver_to_node` / boundary lookups /
         // `ground_cols` / the `SteadyState` lookup (all built with
         // `depth_mm_key`) agree on the same key. If either helper's rounding
         // drifts, this fails — which is the whole point of consolidating them.
@@ -3670,7 +3729,7 @@ mod tests {
                 depth_mm_key(depth_rounded_to_mm(depth_m)),
                 "depth_mm_key({depth_m}) != depth_mm_key(depth_rounded_to_mm({depth_m})); \
                  the two depth-encoding helpers disagree, which would silently \
-                 desync `unique_depths` from the depth_to_node / ground_cols / \
+                 desync `unique_drivers` from the driver_to_node / ground_cols / \
                  SteadyState lookups"
             );
         }
@@ -3911,7 +3970,7 @@ mod tests {
         // Ground nodes (GROUND_NODE_BASE) are numerically < OUTDOOR_NODE_ID,
         // so they sort first in the external-nodes list.
         assert_eq!(rc.outdoor_col, Some(1)); // outdoor after ground
-        assert_eq!(rc.ground_cols, vec![(0.0, 0)]); // depth 0.0 at column 0
+        assert_eq!(rc.ground_cols, vec![(GroundDriver::legacy_kusuda(0.0), 0)]); // depth 0.0 at column 0
     }
 
     // ── Ground-only produces no outdoor column ──────────────────────────
@@ -3934,7 +3993,7 @@ mod tests {
         // Ground is the only external node; outdoor_col should be None.
         assert_eq!(rc.outdoor_col, None);
         assert_eq!(rc.n_ext, 1);
-        assert_eq!(rc.ground_cols, vec![(0.0, 0)]);
+        assert_eq!(rc.ground_cols, vec![(GroundDriver::legacy_kusuda(0.0), 0)]);
     }
 
     // ── Multi-depth ground: columns must track depths, not HashMap order ─
@@ -3993,7 +4052,11 @@ mod tests {
 
         // ground_cols sorted ascending by depth, one entry per depth.
         assert_eq!(rc.ground_cols.len(), 2);
-        let depths: Vec<f64> = rc.ground_cols.iter().map(|&(d, _)| d).collect();
+        let depths: Vec<f64> = rc
+            .ground_cols
+            .iter()
+            .filter_map(|&(d, _)| d.legacy_depth_m())
+            .collect();
         let sorted_depths = {
             let mut s = depths.clone();
             s.sort_by(|a, b| a.partial_cmp(b).unwrap());
@@ -4059,8 +4122,16 @@ mod tests {
         let zone1_row = rc.node_index[&NodeId(2)]; // zone 1 air node
         let (d0, c0) = rc.ground_cols[0];
         let (d1, c1) = rc.ground_cols[1];
-        assert_eq!(d0, 0.3, "ground_cols[0] must be the shallower depth");
-        assert_eq!(d1, 2.0, "ground_cols[1] must be the deeper depth");
+        assert_eq!(
+            d0.legacy_depth_m(),
+            Some(0.3),
+            "ground_cols[0] must be the shallower depth"
+        );
+        assert_eq!(
+            d1.legacy_depth_m(),
+            Some(2.0),
+            "ground_cols[1] must be the deeper depth"
+        );
         assert!(
             rc.b_ext[(zone0_row, c0)].abs() > 0.0,
             "zone 0 (ground at 0.3 m) is not driven at ground_cols column {c0}; \
@@ -4102,7 +4173,10 @@ mod tests {
         // Sorted by depth; columns ascend with depth (0, 1).
         assert_eq!(rc.ground_cols.len(), 2);
         assert_eq!(
-            rc.ground_cols.iter().map(|&(d, _)| d).collect::<Vec<_>>(),
+            rc.ground_cols
+                .iter()
+                .filter_map(|&(d, _)| d.legacy_depth_m())
+                .collect::<Vec<_>>(),
             vec![0.1, 1.2]
         );
         assert_eq!(
@@ -4156,12 +4230,15 @@ mod tests {
 
         assert_eq!(rc.ground_cols.len(), 2);
         assert_eq!(
-            rc.ground_cols.iter().map(|&(d, _)| d).collect::<Vec<_>>(),
+            rc.ground_cols
+                .iter()
+                .filter_map(|&(d, _)| d.legacy_depth_m())
+                .collect::<Vec<_>>(),
             vec![0.1, 1.2],
             "ground_cols must be ascending by depth even when boundaries are given out of order"
         );
         // Columns ascend with depth (ground nodes are GROUND_NODE_BASE +
-        // depth_index in the sorted `unique_depths` order, all < OUTDOOR_NODE_ID).
+        // driver_index in the sorted `unique_drivers` order, all < OUTDOOR_NODE_ID).
         assert_eq!(
             rc.ground_cols.iter().map(|&(_, c)| c).collect::<Vec<_>>(),
             vec![0, 1]
@@ -4932,7 +5009,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -6330,7 +6407,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -6392,7 +6469,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -7790,7 +7867,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -7811,7 +7888,7 @@ mod tests {
             framing_factor: Some(0.25),
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8083,7 +8160,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8135,7 +8212,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8187,7 +8264,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8238,7 +8315,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8288,7 +8365,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8333,7 +8410,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
             exterior_emissivity: crate::longwave_radiation::EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -8401,7 +8478,7 @@ mod tests {
                 framing_factor: None,
                 interior_emissivity: emissivity,
                 exterior_emissivity: emissivity,
-                foundation_depth_m: 0.0,
+                ground_driver: GroundDriver::legacy_kusuda(0.0),
                 reported_r_total_m2_k_w: None,
                 #[cfg(feature = "observe")]
                 used_default_r: false,
@@ -8892,7 +8969,7 @@ mod tests {
                 "the error must name the count: {err}"
             );
             assert!(
-                err.contains("depth"),
+                err.contains("ground driver") || err.contains("driver"),
                 "the error must name the object: {err}"
             );
         }
@@ -8914,6 +8991,127 @@ mod tests {
         // No ground node aliases the outdoor driving node, so the outdoor
         // column resolves to nothing on this outdoor-free model.
         assert_eq!(rc.outdoor_col, None);
+    }
+
+    // -- Mixed LegacyKusuda + KivaInterface ground drivers --------------
+
+    fn make_kiva_ground_boundary(
+        area: f64,
+        interior_zone_idx: usize,
+        domain: usize,
+        face: hares_physics::kiva_2d::FoundationFace,
+        layers: Vec<LayerInput>,
+        fallback_r: f64,
+    ) -> BoundaryInput {
+        let mut b = make_boundary(
+            area,
+            interior_zone_idx,
+            ExteriorTarget::Ground,
+            layers,
+            fallback_r,
+        );
+        b.ground_driver = GroundDriver::kiva_interface(domain, face);
+        b
+    }
+
+    #[test]
+    fn mixed_legacy_and_kiva_drivers_order_deterministically_and_stay_in_reserved_range() {
+        use hares_physics::kiva_2d::FoundationFace;
+        let caps = vec![100_000.0];
+        let layer = || make_layer(0.1, 0.5, 1000.0, 800.0, 50.0);
+        // Deliberately out of order: Kiva wall, legacy deep, Kiva floor,
+        // legacy shallow, Kiva floor on another domain.
+        let boundaries = vec![
+            make_kiva_ground_boundary(20.0, 0, 1, FoundationFace::Wall, vec![layer()], 2.5),
+            make_ground_boundary(50.0, 0, 2.0, vec![layer()], 2.5),
+            make_kiva_ground_boundary(30.0, 0, 0, FoundationFace::Floor, vec![layer()], 2.5),
+            make_ground_boundary(50.0, 0, 0.3, vec![layer()], 2.5),
+            make_kiva_ground_boundary(30.0, 0, 1, FoundationFace::Floor, vec![layer()], 2.5),
+            // Duplicate legacy depth differing only by sub-millimetre noise
+            // collapses onto the same driver column.
+            make_ground_boundary(10.0, 0, 0.3000004, vec![layer()], 2.5),
+        ];
+        let (rc, diag) =
+            assemble_building_rc(&boundaries, 1, &caps, InteriorLwrMethod::ScriptF).unwrap();
+        let expected = vec![
+            GroundDriver::legacy_kusuda(0.3),
+            GroundDriver::legacy_kusuda(2.0),
+            GroundDriver::kiva_interface(0, FoundationFace::Floor),
+            GroundDriver::kiva_interface(1, FoundationFace::Floor),
+            GroundDriver::kiva_interface(1, FoundationFace::Wall),
+        ];
+        let drivers: Vec<GroundDriver> = rc.ground_cols.iter().map(|&(d, _)| d).collect();
+        assert_eq!(
+            drivers, expected,
+            "mixed drivers must order deterministically"
+        );
+        let cols: Vec<usize> = rc.ground_cols.iter().map(|&(_, col)| col).collect();
+        assert_eq!(cols, vec![0, 1, 2, 3, 4]);
+        // No internal layer node falls in the reserved driving-node range.
+        for info in rc.layer_info.values() {
+            assert!(info.inner_node.0 < GROUND_NODE_BASE);
+            assert!(info.outer_node.0 < GROUND_NODE_BASE);
+        }
+        for diagnostic in &diag.boundaries {
+            if let Some(node) = diagnostic.inner_node {
+                assert!(node.0 < GROUND_NODE_BASE);
+            }
+        }
+        // Every ground column is driven (no node aliases OUTDOOR_NODE_ID).
+        assert_eq!(rc.outdoor_col, None);
+        for &(_, col) in &rc.ground_cols {
+            assert!(
+                rc.b_ext.column(col).iter().any(|v| v.abs() > 0.0),
+                "ground column {col} must drive the RC network"
+            );
+        }
+    }
+
+    #[test]
+    fn ninety_nine_mixed_ground_drivers_assemble_and_hundred_fail() {
+        use hares_physics::kiva_2d::FoundationFace;
+        let caps = vec![100_000.0];
+        let layer = || make_layer(0.1, 0.5, 1000.0, 800.0, 50.0);
+        let make_boundaries = |n: usize| -> Vec<BoundaryInput> {
+            (0..n)
+                .map(|i| {
+                    if i % 2 == 0 {
+                        make_kiva_ground_boundary(
+                            20.0,
+                            0,
+                            i / 2,
+                            FoundationFace::Floor,
+                            vec![layer()],
+                            2.5,
+                        )
+                    } else {
+                        make_ground_boundary(
+                            50.0,
+                            0,
+                            1.0 + 0.001 * (i / 2) as f64,
+                            vec![layer()],
+                            2.5,
+                        )
+                    }
+                })
+                .collect()
+        };
+        let ninety_nine = make_boundaries(99);
+        let (rc, _) =
+            assemble_building_rc(&ninety_nine, 1, &caps, InteriorLwrMethod::ScriptF).unwrap();
+        assert_eq!(rc.ground_cols.len(), 99);
+        assert_eq!(rc.outdoor_col, None);
+
+        let hundred = make_boundaries(100);
+        let err = match assemble_building_rc(&hundred, 1, &caps, InteriorLwrMethod::ScriptF) {
+            Err(err) => err,
+            Ok(_) => panic!("100 mixed drivers must exceed the 99-driver ground-node table"),
+        };
+        assert!(err.contains("100"), "the error must name the count: {err}");
+        assert!(
+            err.contains("ground driver"),
+            "the error must name the object: {err}"
+        );
     }
 
     // ── Capacitance-floor counting ──────────────────────────────────────

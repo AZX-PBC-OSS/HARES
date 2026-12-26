@@ -47,6 +47,10 @@ pub struct DwellingBlueprint {
     pub(super) resampled_weather: Arc<hares_input::WeatherTimeSeries>,
     pub(super) resampled_schedule: Arc<hares_input::ScheduleTimeSeries>,
     pub(super) weather_avgs: WeatherAverages,
+    /// Daily weather history for Kiva ground-domain initialization, derived
+    /// once from the parsed source weather series with its annual calendar and
+    /// start-day mapping.
+    pub(super) daily_weather_history: super::solver_builder::DailyWeatherHistory,
     pub(super) design_conditions: Option<DesignConditions>,
     pub(super) site_location: SiteLocation,
     pub(super) equipment_specs: Vec<EquipmentSpec>,
@@ -825,6 +829,12 @@ impl DwellingBlueprintBuilder {
         // The averages over the file's own step, the same series the
         // single-dwelling parse averaged.
         let weather_avgs = compute_weather_averages(&inputs.weather.series(), &building)?;
+        let daily_weather_history = super::solver_builder::daily_weather_history(
+            &inputs.weather.series(),
+            &building,
+            settings.sim_config.weather_year,
+            settings.sim_config.start_time.naive_local().date(),
+        )?;
         let design_conditions = inputs.weather.series().design_conditions;
         let rng = derive_dwelling_rng_scenario(
             settings.sim_config.master_seed,
@@ -840,6 +850,7 @@ impl DwellingBlueprintBuilder {
             resampled_weather,
             resampled_schedule,
             weather_avgs,
+            daily_weather_history,
             design_conditions,
             site_location,
             equipment_specs,

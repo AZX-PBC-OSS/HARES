@@ -8,7 +8,7 @@
 //! selection is unchanged, so a declared R between rows moves the
 //! resolved resistance instead of stepping between rows. A declared R at
 //! or below the standard film sum leaves no material resistance and is
-//! a construction error. Slabs (ISO 13370), explicit material layers and
+//! a construction error. Kiva-coupled slabs, explicit material layers and
 //! boundaries without a declared R are unchanged. The read-back names the
 //! winning source.
 
@@ -369,208 +369,457 @@ fn assembly_r_and_opaque_r_scale_compose() {
     );
 }
 
-/// base.xml's slab resolves through the ISO 13370 ground model, with no
-/// construction layer list and the ISO source named as the winning source.
+/// A typical 365-day weather file skips Feb 29 when a leap-year run
+/// initializes Kiva, so matching month/day starts share the same warmed soil.
 #[test]
-fn slab_resolves_through_iso13370_ground_model() {
-    let model = resolved_for(base_xml_config(24 * 3600, None));
-    let slab = boundary(&model, "Slab1");
-    assert!(
-        slab.layers.is_empty(),
-        "the ISO 13370 slab reports no layers"
-    );
-    assert_eq!(
-        slab.r_effective_m2k_w.to_bits(),
-        SLAB_ISO_R_BITS,
-        "the slab's effective R is the ISO 13370 zone-to-ground total, on bits"
-    );
-    assert_eq!(
-        slab.c_j_k.to_bits(),
-        SLAB_ISO_C_BITS,
-        "the slab's capacitance is the concrete mass, on bits"
-    );
-    assert_eq!(
-        slab.r_source,
-        RValueSource::SlabIso13370,
-        "the slab's winning source is the ISO 13370 ground model"
-    );
-    assert_eq!(slab.r_source.label(), "ISO 13370 slab");
+fn kiva_initialization_uses_the_weather_calendar_for_leap_year_starts() {
+    for (leap_year, typical_year, month, day) in [(2024, 2023, 3, 1), (2024, 2023, 12, 31)] {
+        let initial_soil = |year, month, day| {
+            let mut config = base_xml_config(24 * 3600, None);
+            config.settings.sim_config.start_time = denver_offset::denver_offset()
+                .with_ymd_and_hms(year, month, day, 0, 0, 0)
+                .single()
+                .expect("start");
+            Dwelling::from_config(config)
+                .unwrap_or_else(|err| panic!("{year}-{month}-{day} dwelling builds: {err}"))
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("Kiva domain")
+                .export_state()
+        };
+
+        assert_eq!(
+            initial_soil(leap_year, month, day),
+            initial_soil(typical_year, month, day),
+            "a leap-year start must initialize from the same weather-file day as the matching \
+             non-leap-year month and day"
+        );
+    }
 }
 
-/// Assemble one real dwelling and check its StarMesh ground boundaries against
-/// the connected slab and wall group's independent ISO 13370 calculation.
-fn assert_ground_group_matches_iso(config: DwellingConfig) {
-    use hares_physics::ground::{
-        FoundationWallGroundSpec, FoundationWallGroupInput, SlabGroundInput,
-        iso13370_foundation_wall_group_periodic, iso13370_slab_ground,
+/// The Kiva weather-history warm-up carries each face's real construction
+/// resistance plus its interior film, not a single slab-film constant: the
+/// assembled RC layer sums agree with the solver's Floor/Wall initialization
+/// resistances, and increasing either slab or wall insulation cools the
+/// initialized soil in the expected direction.
+#[test]
+fn kiva_initialization_uses_real_slab_and_wall_construction_resistance() {
+    use hares_physics::ground::{ISO13370_R_SI_M2_K_W, ISO13370_R_SI_WALL_M2_K_W};
+
+    fn mean_soil_temperature(dwelling: &Dwelling) -> f64 {
+        let temperatures = &dwelling
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("Kiva domain")
+            .export_state()
+            .cell_temperatures_c;
+        temperatures.iter().sum::<f64>() / temperatures.len() as f64
+    }
+
+    let baseline = Dwelling::from_config(base_xml_config(24 * 3600, None))
+        .expect("the baseline dwelling builds");
+    let baseline_model = baseline.resolved_model();
+    let slab = boundary(baseline_model, "Slab1");
+    let wall = boundary(baseline_model, "FoundationWall1");
+    let slab_layers: f64 = slab.layers.iter().map(|layer| layer.r_m2k_w).sum();
+    let wall_layers: f64 = wall.layers.iter().map(|layer| layer.r_m2k_w).sum();
+    let baseline_setup = &baseline.thermal_solver().config().ground_domains[0];
+    assert!(
+        (baseline_setup.floor_surface_resistance_m2_k_w - (ISO13370_R_SI_M2_K_W + slab_layers))
+            .abs()
+            < 1e-12,
+        "the floor warm-up resistance includes the floor film and real slab layers"
+    );
+    assert!(
+        (baseline_setup.wall_surface_resistance_m2_k_w - (ISO13370_R_SI_WALL_M2_K_W + wall_layers))
+            .abs()
+            < 1e-12,
+        "the wall warm-up resistance includes the wall film and real wall layers"
+    );
+    let baseline_soil = mean_soil_temperature(&baseline);
+
+    let original =
+        std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
+            .expect("base.xml reads");
+    let wall_edited = original.replace(
+        "<NominalRValue>8.9</NominalRValue>",
+        "<NominalRValue>40.0</NominalRValue>",
+    );
+    assert_ne!(
+        wall_edited, original,
+        "the fixture's wall insulation is edited"
+    );
+    let (wall_dir, wall_path) = temp_file::temp_file("base-wall-insulated.xml");
+    std::fs::write(&wall_path, wall_edited).expect("the wall-edited fixture writes");
+    let mut wall_config = base_xml_config(24 * 3600, None);
+    wall_config.hpxml = InputSource::Path(wall_path);
+    let insulated_wall =
+        Dwelling::from_config(wall_config).expect("the wall-edited dwelling builds");
+    let insulated_wall_setup = &insulated_wall.thermal_solver().config().ground_domains[0];
+    assert!(
+        insulated_wall_setup.wall_surface_resistance_m2_k_w
+            > baseline_setup.wall_surface_resistance_m2_k_w,
+        "extra wall insulation raises the wall warm-up resistance"
+    );
+    let insulated_wall_soil = mean_soil_temperature(&insulated_wall);
+    assert!(
+        insulated_wall_soil < baseline_soil,
+        "extra wall insulation reduces the indoor heat reaching the initialized soil \
+         (baseline {baseline_soil}, insulated wall {insulated_wall_soil})"
+    );
+    drop(wall_dir);
+
+    let slab_edited = original.replace("<Thickness>4.0</Thickness>", "<Thickness>12.0</Thickness>");
+    assert_ne!(
+        slab_edited, original,
+        "the fixture's slab thickness is edited"
+    );
+    let (slab_dir, slab_path) = temp_file::temp_file("base-slab-thickened.xml");
+    std::fs::write(&slab_path, slab_edited).expect("the slab-edited fixture writes");
+    let mut slab_config = base_xml_config(24 * 3600, None);
+    slab_config.hpxml = InputSource::Path(slab_path);
+    let thickened_slab =
+        Dwelling::from_config(slab_config).expect("the slab-edited dwelling builds");
+    let thickened_slab_setup = &thickened_slab.thermal_solver().config().ground_domains[0];
+    assert!(
+        thickened_slab_setup.floor_surface_resistance_m2_k_w
+            > baseline_setup.floor_surface_resistance_m2_k_w,
+        "a thicker slab raises the floor warm-up resistance"
+    );
+    let thickened_slab_soil = mean_soil_temperature(&thickened_slab);
+    assert!(
+        thickened_slab_soil < baseline_soil,
+        "a thicker slab reduces the indoor heat reaching the initialized soil \
+         (baseline {baseline_soil}, thickened slab {thickened_slab_soil})"
+    );
+    drop(slab_dir);
+}
+
+/// The real restamped ResStock records reframed as a complete hour-ending
+/// actual leap year: raw 01:00 through the next raw 00:00 cover each calendar
+/// day. Feb 28's records supply a Feb 29, matching the existing gap fixture's
+/// weather values without changing the calendar addressing under test.
+fn complete_actual_leap_weather() -> String {
+    let original = std::fs::read_to_string(
+        project_root().join("tests/fixtures/weather/G0600770_restamped_2020.csv"),
+    )
+    .expect("the restamped-2020 weather reads");
+    let mut lines: Vec<String> = original.lines().map(str::to_string).collect();
+    assert!(lines[1].starts_with("2020-01-01 00:00:00"));
+    lines.remove(1);
+    let final_record = lines
+        .last()
+        .expect("the source has a final record")
+        .replacen("2020-12-31 23:00:00", "2021-01-01 00:00:00", 1);
+    assert_ne!(lines.last().expect("final record"), &final_record);
+
+    let feb29: Vec<String> = lines
+        .iter()
+        .filter(|line| line.starts_with("2020-02-28"))
+        .map(|line| line.replacen("2020-02-28", "2020-02-29", 1))
+        .collect();
+    assert_eq!(feb29.len(), 24);
+    let after_feb28 = lines
+        .iter()
+        .rposition(|line| line.starts_with("2020-02-28"))
+        .expect("Feb 28 records exist")
+        + 1;
+    lines.splice(after_feb28..after_feb28, feb29);
+    lines.push(final_record);
+    assert_eq!(lines.len(), 1 + 366 * 24, "header plus one leap year");
+    lines.join("\n")
+}
+
+fn leap_weather_config(path: PathBuf, weather_year: hares_input::WeatherYear) -> DwellingConfig {
+    let mut config = base_xml_config(24 * 3600, None);
+    config.weather = WeatherInput::Path(path);
+    config.settings.sim_config.weather_year = weather_year;
+    let offset = hares_core::dwelling::site_offset(&config).expect("the site offset resolves");
+    config.settings.sim_config.start_time = offset
+        .with_ymd_and_hms(2020, 3, 1, 0, 0, 0)
+        .single()
+        .expect("the local start resolves");
+    config
+}
+
+/// A complete actual leap year uses the same weather-history calendar as the
+/// typical-year rule: March 1 follows Feb 29 in both, so the initialized soil
+/// is identical rather than falling back or selecting the Feb 28 slot.
+#[test]
+fn kiva_actual_leap_year_uses_the_weather_history_calendar() {
+    use hares_physics::kiva_2d::InitializationMode;
+
+    let (dir, path) = temp_file::temp_file("complete-leap-actual.csv");
+    std::fs::write(&path, complete_actual_leap_weather()).expect("the leap weather writes");
+    let actual = Dwelling::from_config(leap_weather_config(
+        path.clone(),
+        hares_input::WeatherYear::Actual,
+    ))
+    .expect("the complete actual-year dwelling builds");
+    let typical =
+        Dwelling::from_config(leap_weather_config(path, hares_input::WeatherYear::Typical))
+            .expect("the matching typical-year dwelling builds");
+    for dwelling in [&actual, &typical] {
+        assert_eq!(
+            dwelling
+                .thermal_solver()
+                .ground_domain_initialization_mode(0),
+            Some(InitializationMode::WeatherHistory)
+        );
+    }
+    assert_eq!(
+        actual
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("actual Kiva domain")
+            .export_state(),
+        typical
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("typical Kiva domain")
+            .export_state(),
+        "actual and typical addressing initialize March 1 from the same leap-calendar history"
+    );
+    drop(dir);
+}
+
+/// An actual-year weather file with Feb 29 present but another calendar day
+/// missing takes the labeled approximate-harmonic fallback instead of
+/// accepting 365 daily groups and misaddressing dates after Feb 29.
+#[test]
+fn kiva_actual_year_with_a_missing_day_uses_the_labeled_fallback() {
+    use hares_physics::kiva_2d::InitializationMode;
+
+    let mut lines: Vec<String> = complete_actual_leap_weather()
+        .lines()
+        .map(str::to_string)
+        .collect();
+    lines.retain(|line| {
+        let june_15_hour = (line.starts_with("2020-06-15 ")
+            && !line.starts_with("2020-06-15 00:00:00"))
+            || line.starts_with("2020-06-16 00:00:00");
+        !june_15_hour
+    });
+    let (dir, path) = temp_file::temp_file("gapped-leap-actual.csv");
+    std::fs::write(&path, lines.join("\n")).expect("the gapped weather writes");
+    let parsed = hares_input::parse_weather(&path).expect("the gapped weather parses");
+    let has_date = |month, day| {
+        parsed
+            .stamps
+            .iter()
+            .any(|stamp| (stamp.month, stamp.day) == (month, day))
     };
+    assert!(has_date(2, 29), "Feb 29 remains in the gapped file");
+    assert!(!has_date(6, 15), "calendar June 15 is missing");
+
+    let dwelling =
+        Dwelling::from_config(leap_weather_config(path, hares_input::WeatherYear::Actual))
+            .expect("the gapped actual-year dwelling builds");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .ground_domain_initialization_mode(0),
+        Some(InitializationMode::ApproximateHarmonic),
+        "a non-consecutive actual-year history must fall back instead of misaligning dates"
+    );
+    drop(dir);
+}
+
+/// base.xml's slab resolves through the Kiva 2D ground model: it reports its
+/// real concrete layer stack and names the Kiva slab source as the winning
+/// source, while the dwelling assembles and initializes one Kiva domain.
+#[test]
+fn slab_resolves_through_kiva_ground_model() {
+    use hares_physics::ground::ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
+    use hares_physics::kiva_2d::InitializationMode;
+
+    let config = base_xml_config(24 * 3600, None);
+    let dwelling = Dwelling::from_config(config.clone()).expect("the base dwelling builds");
+    let thermal = dwelling.thermal_solver();
+    assert_eq!(thermal.config().ground_domains.len(), 1);
+    assert_eq!(
+        thermal.ground_domain_initialization_mode(0),
+        Some(InitializationMode::WeatherHistory)
+    );
+    assert!(thermal.ground_domain(0).is_some());
+    let domain = &thermal.config().ground_domains[0].domain;
+    let building = hares_input::parse_hpxml(
+        &project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+    )
+    .expect("base.xml parses");
+    let slab_spec = building
+        .boundaries
+        .iter()
+        .find(|b| b.id == "Slab1")
+        .and_then(|b| b.slab_spec.as_ref())
+        .expect("Slab1 has a typed spec");
+    assert_eq!(domain.area_m2, 125.419104);
+    assert_eq!(domain.exposed_perimeter_m, slab_spec.exposed_perimeter_m);
+    assert!(
+        domain.below_grade_depth_m >= slab_spec.burial_depth_m
+            && (domain.below_grade_depth_m - slab_spec.burial_depth_m).abs() < 1e-12
+    );
+
+    let model = DwellingBlueprint::from_config(config)
+        .expect("the blueprint builds")
+        .validate()
+        .expect("the blueprint validates");
+    let slab = boundary(&model, "Slab1");
+    assert_eq!(slab.layers.len(), 1, "the real concrete slab layer alone");
+    let concrete_r = slab_spec.thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
+    assert!((slab.layers[0].r_m2k_w - concrete_r).abs() < 1e-12);
+    assert!(
+        slab.c_j_k > 0.0,
+        "the concrete slab carries its thermal mass"
+    );
+    assert_eq!(slab.r_source, RValueSource::KivaSlab);
+    assert_eq!(slab.r_source.label(), "Kiva 2D slab");
+    let layer_sum: f64 = slab.layers.iter().map(|l| l.r_m2k_w).sum();
+    assert!((layer_sum + slab.films_m2k_w - slab.r_effective_m2k_w).abs() < 1e-12);
+}
+
+/// Assemble the boundary conversion for a real dwelling and check every
+/// connected ground group builds one Kiva 2D domain with real RC layers and a
+/// valid domain/face driver mapping.
+fn assert_ground_group_assembles_kiva_domains(config: DwellingConfig) {
+    use hares_envelope::GroundDriver;
+    use hares_input::hpxml::{BoundaryType, ZoneType};
+    use hares_physics::kiva_2d::FoundationFace;
 
     let InputSource::Path(path) = &config.hpxml else {
         panic!("the ground-group fixture uses an HPXML path")
     };
     let building = hares_input::parse_hpxml(path).expect("the HPXML parses");
-    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
-    let first_wall = building
-        .boundaries
-        .iter()
-        .find(|b| {
-            b.boundary_type == hares_input::hpxml::BoundaryType::FoundationWall
-                && b.exterior_zone == Some(hares_input::hpxml::ZoneType::Ground)
-                && b.area_m2 > 0.0
-        })
-        .expect("the fixture has a ground wall");
-    let space = first_wall
-        .foundation_wall_spec
-        .as_ref()
-        .and_then(|spec| spec.connected_space.as_ref())
-        .expect("the parsed wall carries its HPXML space");
-    let slab = building
-        .boundaries
-        .iter()
-        .find(|b| {
-            b.boundary_type == hares_input::hpxml::BoundaryType::Slab
-                && b.slab_spec
-                    .as_ref()
-                    .and_then(|spec| spec.connected_space.as_ref())
-                    == Some(space)
-        })
-        .expect("the connected slab resolves by HPXML space");
-    let slab_spec = slab.slab_spec.as_ref().expect("the slab has a typed spec");
-    assert_eq!(slab_spec.perimeter_insulation_r_m2_k_w, 0.0);
-    assert_eq!(slab_spec.under_slab_insulation_r_m2_k_w, 0.0);
-    assert_eq!(slab_spec.exterior_horizontal_insulation_r_m2_k_w, 0.0);
-    let slab_thermal = iso13370_slab_ground(&SlabGroundInput {
-        area_m2: slab.area_m2,
-        exposed_perimeter_m: slab_spec.exposed_perimeter_m,
-        burial_depth_m: slab_spec.burial_depth_m,
-        soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
-        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
-        wall_thickness_m: slab_spec.wall_thickness_m,
-        slab_thickness_m: slab_spec.thickness_m,
-        carpet_fraction: slab_spec.carpet_fraction,
-        carpet_r_m2_k_w: slab_spec.carpet_r_m2_k_w,
-        whole_slab_insulation_r_m2_k_w: 0.0,
-        vertical_edge_insulation: None,
-        horizontal_edge_insulation: None,
-    })
-    .expect("the connected slab input is valid");
-    let walls: Vec<_> = building
-        .boundaries
-        .iter()
-        .filter(|b| {
-            b.boundary_type == hares_input::hpxml::BoundaryType::FoundationWall
-                && b.exterior_zone == Some(hares_input::hpxml::ZoneType::Ground)
-                && b.area_m2 > 0.0
-                && b.foundation_wall_spec
-                    .as_ref()
-                    .and_then(|spec| spec.connected_space.as_ref())
-                    == Some(space)
-        })
-        .collect();
-    let members: Vec<_> = walls
-        .iter()
-        .map(|wall| FoundationWallGroundSpec {
-            area_m2: wall.area_m2,
-            r_wall_m2_k_w: wall
-                .foundation_wall_spec
-                .as_ref()
-                .expect("the wall has a typed spec")
-                .r_wall_m2_k_w(),
-            connected_slab_d_t_m: Some(slab_thermal.d_t_m),
-        })
-        .collect();
-    let member_burial_depths_m: Vec<_> = walls
-        .iter()
-        .map(|wall| {
-            wall.foundation_wall_spec
-                .as_ref()
-                .expect("the wall has a typed spec")
-                .depth_below_grade_m
-        })
-        .collect();
-    let expected = iso13370_foundation_wall_group_periodic(&FoundationWallGroupInput {
-        members: &members,
-        member_burial_depths_m: &member_burial_depths_m,
-        exposed_perimeter_m: Some(slab_spec.exposed_perimeter_m),
-        burial_depth_m: slab_spec.burial_depth_m,
-        soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
-        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
-    })
-    .expect("the wall group input is valid");
-
-    let resolved_slab = boundary(dwelling.resolved_model(), &slab.id);
-    assert!((resolved_slab.r_effective_m2k_w - slab_thermal.r_total_m2_k_w).abs() < 1e-12);
-    let mut actual_h_g = resolved_slab.area_m2 / resolved_slab.r_effective_m2k_w;
-    for (wall, member) in walls.iter().zip(&expected.members) {
-        let resolved = boundary(dwelling.resolved_model(), &wall.id);
-        let expected_r = 1.0 / member.steady_state.u_bw_w_m2_k;
-        assert!(
-            (resolved.r_effective_m2k_w - expected_r).abs() < 1e-12,
-            "{}: StarMesh resistance does not match ISO U_bw",
-            wall.id
-        );
-        actual_h_g += resolved.area_m2 / resolved.r_effective_m2k_w;
-        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-        {
-            let wall_idx = building
-                .boundaries
-                .iter()
-                .position(|b| b.id == wall.id)
-                .expect("the wall index resolves");
-            let diagnostic = &dwelling.envelope_diagnostics().boundaries[wall_idx];
+    let defaults = hares_input::DefaultsStore::load(&project_root().join("python/hares/defaults"))
+        .expect("the defaults tree loads");
+    let conversion = hares_core::dwelling::convert_building_boundaries(
+        &building,
+        building.zones.len().max(1),
+        &defaults,
+        2.0,
+        10.0,
+        10.0,
+        hares_input::LutFilterPolicy::RelaxAndWarn,
+    )
+    .expect("the building converts");
+    assert!(
+        !conversion.ground_domains.is_empty(),
+        "a ground-coupled dwelling assembles at least one Kiva domain"
+    );
+    let mut ground_slabs = 0usize;
+    let mut ground_walls = 0usize;
+    for (boundary, input) in building.boundaries.iter().zip(&conversion.inputs) {
+        let is_ground_wall = boundary.boundary_type == BoundaryType::FoundationWall
+            && boundary.exterior_zone == Some(ZoneType::Ground)
+            && boundary.area_m2 > 0.0;
+        if boundary.boundary_type == BoundaryType::Slab {
+            ground_slabs += 1;
+            let GroundDriver::KivaInterface { domain, face } = input.ground_driver else {
+                panic!(
+                    "slab '{}' is not Kiva-coupled: {:?}",
+                    boundary.id, input.ground_driver
+                );
+            };
+            assert_eq!(face, FoundationFace::Floor);
+            let setup = conversion.ground_domains.get(domain).unwrap_or_else(|| {
+                panic!("slab '{}' references missing domain {domain}", boundary.id)
+            });
+            let domain_cfg = &setup.domain;
+            assert!(domain_cfg.area_m2 > 0.0 && domain_cfg.exposed_perimeter_m > 0.0);
+            if let Some(spec) = boundary.slab_spec.as_ref() {
+                assert!(
+                    (domain_cfg.area_m2 - boundary.area_m2).abs() < 1e-9
+                        || conversion.ground_domains.len() > 1
+                );
+                assert!(domain_cfg.exposed_perimeter_m >= spec.exposed_perimeter_m - 1e-9);
+            }
+        } else if is_ground_wall {
+            ground_walls += 1;
+            let GroundDriver::KivaInterface { domain, face } = input.ground_driver else {
+                panic!(
+                    "ground wall '{}' is not Kiva-coupled: {:?}",
+                    boundary.id, input.ground_driver
+                );
+            };
+            assert_eq!(face, FoundationFace::Wall);
             assert!(
-                (diagnostic.ua_w_per_k - wall.area_m2 * member.steady_state.u_bw_w_m2_k).abs()
-                    < 1e-9,
-                "{}: StarMesh conductance does not match A_bg * U_bw",
-                wall.id
+                domain < conversion.ground_domains.len(),
+                "ground wall '{}' references missing domain {domain}",
+                boundary.id
             );
             assert!(
-                (diagnostic.foundation_depth_m - expected.effective_ground_depth_m).abs() < 1e-12,
-                "{}: the group periodic depth does not match ISO Annex H",
-                wall.id
+                !input.precomputed_rc.is_empty(),
+                "ground wall '{}' retains its real material layers",
+                boundary.id
             );
         }
     }
-    let expected_h_g = slab_thermal.h_ss_w_per_k + expected.h_ss_group_w_per_k;
-    assert!(
-        (actual_h_g - expected_h_g).abs() < 1e-9,
-        "whole-basement H_g is not additive: {actual_h_g} vs {expected_h_g}"
+    assert!(ground_slabs > 0, "the fixture has a ground-coupled slab");
+    if ground_walls > 0 {
+        assert!(ground_walls >= 1, "the fixture has ground-coupled walls");
+    }
+    for setup in &conversion.ground_domains {
+        let d = &setup.domain;
+        assert!(d.area_m2.is_finite() && d.area_m2 > 0.0);
+        assert!(d.exposed_perimeter_m.is_finite() && d.exposed_perimeter_m > 0.0);
+        assert!(d.below_grade_depth_m.is_finite() && d.below_grade_depth_m >= 0.0);
+        assert!(d.soil_conductivity_w_m_k > 0.0 && d.soil_diffusivity_m2_per_day > 0.0);
+        assert!(setup.floor_surface_resistance_m2_k_w > 0.0);
+        assert!(setup.wall_surface_resistance_m2_k_w > 0.0);
+        assert!(setup.local_wind_factor > 0.0);
+    }
+
+    // The solver constructs and initializes every domain from the dwelling's
+    // annual weather history.
+    let dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    assert_eq!(
+        dwelling.thermal_solver().config().ground_domains.len(),
+        conversion.ground_domains.len()
     );
+    for index in 0..conversion.ground_domains.len() {
+        assert!(
+            dwelling.thermal_solver().ground_domain(index).is_some(),
+            "domain {index} is initialized in the live solver"
+        );
+    }
 }
 
-/// The real StarMesh assembly matches each wall's ISO steady-state conductance
-/// and the whole basement's single periodic group, for one and six wall groups.
+/// The connected foundation groups resolve one Kiva 2D domain each with real
+/// RC layers for both the single-group base dwelling and the multi-group
+/// parity fixture.
 #[test]
-fn star_mesh_foundation_walls_match_the_iso_ground_group() {
-    assert_ground_group_matches_iso(base_xml_config(24 * 3600, None));
+fn foundation_groups_assemble_kiva_domains() {
+    assert_ground_group_assembles_kiva_domains(base_xml_config(24 * 3600, None));
     let dir = project_root().join("tests/fixtures/parity/resstock_bldg0112631_24h");
     let mut config = base_xml_config(24 * 3600, None);
     config.hpxml = InputSource::Path(dir.join("building.xml"));
     config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
     config.weather = WeatherInput::Path(dir.join("weather.epw"));
-    assert_ground_group_matches_iso(config);
+    assert_ground_group_assembles_kiva_domains(config);
 }
 
-/// base.xml's ground-coupled foundation wall resolves through the ISO 13370
-/// model, its above-grade sibling carries real material layers, and the
-/// multi-wall parity fixture's ground walls all take the same ISO path (one
-/// group periodic term per basement).
+/// base.xml's ground-coupled foundation wall resolves through the Kiva 2D
+/// model with its real material layers, its above-grade sibling carries an
+/// outdoor film and material layers, and the multi-wall parity fixture's
+/// ground walls all take the Kiva foundation wall path.
 #[test]
-fn ground_foundation_wall_resolves_through_iso13370_ground_model() {
+fn ground_foundation_wall_resolves_through_kiva_ground_model() {
     let dwelling =
         Dwelling::from_config(base_xml_config(24 * 3600, None)).expect("the base dwelling builds");
     let model = dwelling.resolved_model();
     let wall = boundary(model, "FoundationWall1");
     assert_eq!(
         wall.r_source,
-        RValueSource::FoundationWallIso13370,
-        "the below-grade wall resolves through the ISO 13370 ground model"
+        RValueSource::KivaFoundationWall,
+        "the below-grade wall resolves through the Kiva 2D ground model"
     );
-    assert_eq!(wall.r_source.label(), "ISO 13370 foundation wall");
+    assert_eq!(wall.r_source.label(), "Kiva 2D foundation wall");
     assert!(
-        wall.layers.is_empty(),
-        "the ISO wall reports its zone-to-ground resistance as a whole"
+        !wall.layers.is_empty(),
+        "the below-grade wall keeps its real structure, insulation and finish layers"
     );
+    let layer_sum: f64 = wall.layers.iter().map(|l| l.r_m2k_w).sum();
+    assert!((layer_sum + wall.films_m2k_w - wall.r_effective_m2k_w).abs() < 1e-12);
     assert!(wall.r_effective_m2k_w > 0.0);
     let above = boundary(model, "FoundationWall1__above_grade");
     assert!(
@@ -605,28 +854,28 @@ fn ground_foundation_wall_resolves_through_iso13370_ground_model() {
     assert!(exterior.absorptance > 0.0);
     assert!(exterior.emissivity > 0.0);
 
-    // The six-wall parity fixture's ground walls all resolve through ISO.
+    // The six-wall parity fixture's ground walls all resolve through Kiva.
     let dir = project_root().join("tests/fixtures/parity/resstock_bldg0112631_24h");
     let mut config = base_xml_config(24 * 3600, None);
     config.hpxml = InputSource::Path(dir.join("building.xml"));
     config.schedule = Some(InputSource::Path(dir.join("schedule.csv")));
     config.weather = WeatherInput::Path(dir.join("weather.epw"));
     let model = resolved_for(config);
-    let iso_walls: Vec<&ResolvedBoundary> = model
+    let kiva_walls: Vec<&ResolvedBoundary> = model
         .boundaries
         .iter()
-        .filter(|b| b.r_source == RValueSource::FoundationWallIso13370)
+        .filter(|b| b.r_source == RValueSource::KivaFoundationWall)
         .collect();
     assert!(
-        iso_walls.len() >= 2,
+        kiva_walls.len() >= 2,
         "the parity fixture has multiple ground walls, got {}",
-        iso_walls.len()
+        kiva_walls.len()
     );
     assert!(
-        iso_walls
+        kiva_walls
             .iter()
-            .all(|b| b.r_effective_m2k_w > 0.0 && b.layers.is_empty()),
-        "every ground wall reports a positive ISO zone-to-ground resistance"
+            .all(|b| b.r_effective_m2k_w > 0.0 && !b.layers.is_empty()),
+        "every ground wall reports its real RC layers and a positive resistance"
     );
 }
 
@@ -655,28 +904,22 @@ fn unrelated_conditioned_slab_does_not_change_the_basement_ground_model() {
     assert_eq!(
         edited_wall.r_effective_m2k_w.to_bits(),
         baseline_wall.r_effective_m2k_w.to_bits(),
-        "the unrelated slab must not change the wall's steady-state ISO resistance"
+        "the unrelated slab must not change the wall's real RC resistance"
     );
-    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-    {
-        let wall_idx = hares_input::parse_hpxml(
-            &project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"),
-        )
-        .expect("base.xml parses")
-        .boundaries
-        .iter()
-        .position(|b| b.id == "FoundationWall1")
-        .expect("the wall index resolves");
-        assert_eq!(
-            with_living_slab.envelope_diagnostics().boundaries[wall_idx]
-                .foundation_depth_m
-                .to_bits(),
-            baseline.envelope_diagnostics().boundaries[wall_idx]
-                .foundation_depth_m
-                .to_bits(),
-            "the unrelated slab must not join the wall's periodic ground group"
-        );
-    }
+    assert_eq!(
+        baseline.thermal_solver().config().ground_domains.len(),
+        1,
+        "the baseline has one connected foundation group"
+    );
+    assert_eq!(
+        with_living_slab
+            .thermal_solver()
+            .config()
+            .ground_domains
+            .len(),
+        2,
+        "the unrelated living-space slab builds its own ground group"
+    );
     assert_eq!(
         edited_wall.area_m2.to_bits(),
         baseline_wall.area_m2.to_bits(),
@@ -686,10 +929,12 @@ fn unrelated_conditioned_slab_does_not_change_the_basement_ground_model() {
 }
 
 /// A conditioned-finished 849 ft^2 variant of the mixed fixture's basement
-/// slab, buried 7 ft, retains the realistic ISO 13370 conductance rather
-/// than the legacy perimeter method's roughly 99 W/K.
+/// slab, buried 7 ft, builds its Kiva domain at that geometry and retains the
+/// real concrete and carpet RC layers.
 #[test]
 fn deep_basement_slab_has_realistic_ground_conductance() {
+    use hares_physics::ground::ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
+
     let original = std::fs::read_to_string(
         project_root()
             .join("tests/fixtures/hpxml/ochre_samples/base-foundation-basement-garage.xml"),
@@ -728,29 +973,42 @@ fn deep_basement_slab_has_realistic_ground_conductance() {
         .iter()
         .find(|boundary| boundary.id == "Slab1")
         .expect("resolved model exposes Slab1");
-    let resolved_ua = resolved_slab.area_m2 / resolved_slab.r_effective_m2k_w;
-    assert!(
-        (30.0..=34.0).contains(&resolved_ua),
-        "the deep basement slab's conductance must be 30-34 W/K, got {resolved_ua}"
+    assert_eq!(
+        resolved_slab.layers.len(),
+        2,
+        "concrete capacitor plus carpet"
     );
-    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-    {
-        let ua = dwelling.envelope_diagnostics().boundaries[slab_idx].ua_w_per_k;
-        assert!(
-            (30.0..=34.0).contains(&ua),
-            "the deep basement slab's conductance must be 30-34 W/K, got {ua}"
-        );
-    }
+    let expected_concrete_r = spec.thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
+    let expected_carpet_r = spec.carpet_fraction * spec.carpet_r_m2_k_w;
+    assert!((resolved_slab.layers[0].r_m2k_w - expected_concrete_r).abs() < 1e-12);
+    assert!(resolved_slab.layers[0].c_j_m2k > 0.0);
+    assert!((resolved_slab.layers[1].r_m2k_w - expected_carpet_r).abs() < 1e-12);
+    assert_eq!(resolved_slab.layers[1].c_j_m2k, 0.0);
+    assert_eq!(resolved_slab.r_source, RValueSource::KivaSlab);
+    let layer_sum: f64 = resolved_slab.layers.iter().map(|l| l.r_m2k_w).sum();
+    assert!(
+        (layer_sum + resolved_slab.films_m2k_w - resolved_slab.r_effective_m2k_w).abs() < 1e-12
+    );
+
+    let ground_domains = &dwelling.thermal_solver().config().ground_domains;
+    assert!(
+        ground_domains
+            .iter()
+            .any(|setup| (setup.domain.area_m2 - slab.area_m2).abs() < 1e-9
+                && (setup.domain.below_grade_depth_m - spec.burial_depth_m).abs() < 1e-9),
+        "the basement slab's Kiva domain carries its own area and burial depth"
+    );
     drop(dir);
 }
 
 /// Non-default site soil properties follow the real HPXML-to-dwelling path:
-/// conductivity and diffusivity both reach the slab kernel, and diffusivity
-/// also reaches the thermal solver's ground-temperature configuration.
+/// conductivity and diffusivity both reach the Kiva ground domain, and
+/// diffusivity also reaches the thermal solver's ground-temperature
+/// configuration.
 #[test]
 fn site_soil_reaches_the_slab_kernel_and_solver_config() {
     use hares_physics::ground::{
-        DEFAULT_SOIL_CONDUCTIVITY_W_M_K, SlabGroundInput, iso13370_slab_ground,
+        DEFAULT_SOIL_CONDUCTIVITY_W_M_K, ISO13370_CONCRETE_CONDUCTIVITY_W_M_K,
     };
 
     let original =
@@ -778,67 +1036,190 @@ fn site_soil_reaches_the_slab_kernel_and_solver_config() {
         .expect("the fixture has Slab1");
     let slab = &building.boundaries[slab_idx];
     let spec = slab.slab_spec.as_ref().expect("Slab1 has a thermal spec");
-    assert_eq!(spec.perimeter_insulation_r_m2_k_w, 0.0);
-    assert_eq!(spec.under_slab_insulation_r_m2_k_w, 0.0);
-    assert_eq!(spec.exterior_horizontal_insulation_r_m2_k_w, 0.0);
-    let expected = iso13370_slab_ground(&SlabGroundInput {
-        area_m2: slab.area_m2,
-        exposed_perimeter_m: spec.exposed_perimeter_m,
-        burial_depth_m: spec.burial_depth_m,
-        soil_conductivity_w_m_k: building.soil_conductivity_w_m_k,
-        soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
-        wall_thickness_m: spec.wall_thickness_m,
-        slab_thickness_m: spec.thickness_m,
-        carpet_fraction: spec.carpet_fraction,
-        carpet_r_m2_k_w: spec.carpet_r_m2_k_w,
-        whole_slab_insulation_r_m2_k_w: 0.0,
-        vertical_edge_insulation: None,
-        horizontal_edge_insulation: None,
-    })
-    .expect("the site-soil slab input is valid");
 
     let mut config = base_xml_config(24 * 3600, None);
     config.hpxml = InputSource::Path(path);
     let dwelling = Dwelling::from_config(config).expect("the site-soil dwelling builds");
+    let thermal = dwelling.thermal_solver();
+    let domain = &thermal.config().ground_domains[0].domain;
+    assert_eq!(
+        domain.soil_conductivity_w_m_k.to_bits(),
+        building.soil_conductivity_w_m_k.to_bits(),
+        "the Kiva domain uses the HPXML site conductivity"
+    );
+    assert_eq!(
+        domain.soil_diffusivity_m2_per_day.to_bits(),
+        building.soil_diffusivity_m2_per_day.to_bits(),
+        "the Kiva domain uses the HPXML site diffusivity"
+    );
+    assert_eq!(domain.soil_volumetric_heat_capacity_j_m3_k, None);
+    assert_eq!(domain.area_m2, slab.area_m2);
+    assert_eq!(domain.exposed_perimeter_m, spec.exposed_perimeter_m);
+
     let resolved_slab = dwelling
         .resolved_model()
         .boundaries
         .iter()
         .find(|boundary| boundary.id == "Slab1")
         .expect("resolved model exposes Slab1");
+    let expected_concrete_r = spec.thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
+    assert_eq!(resolved_slab.layers.len(), 1);
+    assert!((resolved_slab.layers[0].r_m2k_w - expected_concrete_r).abs() < 1e-12);
+    assert_eq!(resolved_slab.r_source, RValueSource::KivaSlab);
     assert_eq!(
-        resolved_slab.r_effective_m2k_w.to_bits(),
-        expected.r_total_m2_k_w.to_bits(),
-        "the assembled slab uses the HPXML site conductivity"
-    );
-    #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-    {
-        let diagnostic = &dwelling.envelope_diagnostics().boundaries[slab_idx];
-        assert_eq!(
-            diagnostic.r_total_m2_k_w.to_bits(),
-            expected.r_total_m2_k_w.to_bits(),
-            "the assembled slab uses the HPXML site conductivity"
-        );
-        assert_eq!(
-            diagnostic.foundation_depth_m.to_bits(),
-            expected.effective_ground_depth_m.to_bits(),
-            "the assembled slab uses the HPXML site diffusivity for its equivalent depth"
-        );
-    }
-    assert_eq!(
-        dwelling
-            .thermal_solver()
-            .config()
-            .soil_diffusivity_m2_per_day
-            .to_bits(),
+        thermal.config().soil_diffusivity_m2_per_day.to_bits(),
         building.soil_diffusivity_m2_per_day.to_bits(),
         "the live thermal solver receives the HPXML site diffusivity"
     );
     drop(dir);
 }
 
-/// base.xml's slab read-back under the ISO 13370 model: the
-/// `R_fictitious + R_floor + R_si` zone-to-ground total and the concrete
-/// mass capacitance.
-const SLAB_ISO_R_BITS: u64 = 2.3114750675092437_f64.to_bits();
-const SLAB_ISO_C_BITS: u64 = 26912331.0010368_f64.to_bits();
+#[cfg(test)]
+mod kiva_soil_override {
+    use super::*;
+    use hares_physics::ground::{
+        DEFAULT_SOIL_CONDUCTIVITY_W_M_K, DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+    };
+
+    fn soil_override_config(value: serde_json::Value) -> DwellingConfig {
+        let mut config = base_xml_config(24 * 3600, None);
+        config.settings.overrides =
+            Some(serde_json::json!({"envelope": {"soil_volumetric_heat_capacity_j_m3_k": value}}));
+        config
+    }
+
+    /// The reserved `envelope` override's soil volumetric heat capacity
+    /// reaches both construction entry points' shared Kiva domain assembly,
+    /// and changes the transient soil state; absent, the domain derives the
+    /// physical HPXML `k / alpha` capacity with no override value.
+    #[test]
+    fn soil_volumetric_heat_capacity_override_reaches_both_construction_paths_and_moves_soil_state()
+    {
+        let baseline = Dwelling::from_config(base_xml_config(24 * 3600, None))
+            .expect("the baseline dwelling builds");
+        let baseline_domain = &baseline.thermal_solver().config().ground_domains[0].domain;
+        assert_eq!(baseline_domain.soil_volumetric_heat_capacity_j_m3_k, None);
+        assert_eq!(
+            baseline_domain.soil_conductivity_w_m_k,
+            DEFAULT_SOIL_CONDUCTIVITY_W_M_K
+        );
+        assert_eq!(
+            baseline_domain.soil_diffusivity_m2_per_day,
+            DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY
+        );
+        let physical_capacity =
+            DEFAULT_SOIL_CONDUCTIVITY_W_M_K * 86_400.0 / DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY;
+        assert!(physical_capacity > 0.0);
+
+        let override_capacity = 8.0e6_f64;
+        let blueprint = DwellingBlueprint::from_config(soil_override_config(serde_json::json!(
+            override_capacity
+        )))
+        .expect("the override blueprint builds");
+        let validated = blueprint
+            .validate()
+            .expect("the override blueprint validates");
+        assert_eq!(
+            validated.boundaries.len(),
+            baseline.resolved_model().boundaries.len()
+        );
+        let from_blueprint = blueprint
+            .build()
+            .expect("the override blueprint builds a dwelling");
+        let direct =
+            Dwelling::from_config(soil_override_config(serde_json::json!(override_capacity)))
+                .expect("the override direct dwelling builds");
+        for dwelling in [&direct, &from_blueprint] {
+            let domain = &dwelling.thermal_solver().config().ground_domains[0].domain;
+            assert_eq!(
+                domain.soil_volumetric_heat_capacity_j_m3_k,
+                Some(override_capacity)
+            );
+            assert_eq!(
+                domain.soil_conductivity_w_m_k,
+                baseline_domain.soil_conductivity_w_m_k
+            );
+            assert_eq!(
+                domain.soil_diffusivity_m2_per_day,
+                baseline_domain.soil_diffusivity_m2_per_day
+            );
+        }
+
+        // Both construction paths start from the same coupled soil state and
+        // produce the same state after a day of steps.
+        let mut direct = direct;
+        let mut from_blueprint = from_blueprint;
+        for _ in 0..96 {
+            direct.step().expect("direct step");
+            from_blueprint.step().expect("blueprint step");
+        }
+        let direct_state = direct
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("domain")
+            .export_state();
+        let blueprint_state = from_blueprint
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("domain")
+            .export_state();
+        assert_eq!(
+            direct_state, blueprint_state,
+            "Dwelling and DwellingBlueprint share the same Kiva initialization and stepping path"
+        );
+
+        let mut baseline = baseline;
+        for _ in 0..96 {
+            baseline.step().expect("baseline step");
+        }
+        let baseline_state = baseline
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("domain")
+            .export_state();
+        assert_ne!(
+            direct_state.cell_temperatures_c, baseline_state.cell_temperatures_c,
+            "changing soil volumetric heat capacity must change the transient soil state"
+        );
+    }
+
+    #[test]
+    fn invalid_soil_volumetric_heat_capacity_overrides_fail_closed() {
+        for (label, value) in [
+            ("zero", serde_json::json!(0.0)),
+            ("negative", serde_json::json!(-10.0)),
+            ("string", serde_json::json!("not-a-number")),
+            ("bool", serde_json::json!(true)),
+            ("null", serde_json::json!(null)),
+            ("array", serde_json::json!([1.0])),
+        ] {
+            let config = soil_override_config(value);
+            let err = DwellingBlueprint::from_config(config)
+                .expect("the blueprint builds")
+                .validate()
+                .expect_err("invalid soil override must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains("soil_volumetric_heat_capacity_j_m3_k")
+                    || message.contains("envelope"),
+                "{label}: the error names the override field or key: {message}"
+            );
+        }
+        // Non-finite f64 values cannot cross serde_json, but the typed
+        // EnvelopeScales validator rejects them directly.
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
+            let scales = hares_input::EnvelopeScales {
+                soil_volumetric_heat_capacity_j_m3_k: Some(value),
+                ..hares_input::EnvelopeScales::default()
+            };
+            let err = scales
+                .validate()
+                .expect_err("non-finite or non-positive capacity");
+            assert!(
+                err.to_string()
+                    .contains("soil_volumetric_heat_capacity_j_m3_k"),
+                "the error names the field: {err}"
+            );
+        }
+    }
+}

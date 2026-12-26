@@ -2458,7 +2458,7 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             nullable: true,
             source: VariableSource::Dwelling,
             description: Cow::Borrowed(
-                "Duct losses summed across every HVAC equipment (ASHRAE 152)",
+                "Nonnegative net duct-loss magnitude summed across every HVAC equipment, clamped at zero on a net gain",
             ),
         },
         5,
@@ -2756,7 +2756,7 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             nullable: true,
             source: VariableSource::Dwelling,
             description: Cow::Borrowed(
-                "Signed sensible heat deposited into modeled unconditioned duct zones",
+                "Signed duct loss deposited into modeled unconditioned duct zones in the active delivery direction, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling)",
             ),
         },
         6,

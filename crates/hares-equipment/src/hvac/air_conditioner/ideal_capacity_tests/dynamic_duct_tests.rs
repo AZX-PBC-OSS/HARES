@@ -884,7 +884,7 @@ fn static_fallback_latent_delivery_conserves_duct_zone_moisture() {
 fn dynamic_cooling_checkpoint_round_trip_matches_continuous_step() {
     assert_eq!(
         super::super::AC_CHECKPOINT_VERSION,
-        9,
+        10,
         "dynamic cooling must keep the AC checkpoint version"
     );
     let cfg = dynamic_ac_config_with(|_| {});
@@ -1308,6 +1308,35 @@ fn static_unity_room_ac_and_ductless_ideal_cooling_keep_bracket_arithmetic() {
     assert!(
         (room_served + 4_000.0).abs() < 1e-3,
         "Room AC must keep the unchanged net-sensible inversion, got {room_served}"
+    );
+}
+
+#[test]
+fn cold_duct_zone_cooling_reports_zero_loss_telemetry_without_losing_physical_deposit() {
+    let cfg = dynamic_ac_config_with(|_| {});
+    let mut env = dynamic_env();
+    env.zones
+        .iter_mut()
+        .find(|zone| zone.id == ZoneId(2))
+        .expect("the duct zone exists")
+        .temperature_c = 5.0;
+    let mut eq = AirConditioner::new(cfg.clone());
+    eq.init(&cfg, &env).unwrap();
+    eq.set_duct_step_context(balanced_context());
+    assert_eq!(eq.update_control(&env), OperatingMode::Cooling);
+    let empty = PortSlots::from_declarations(eq.ports());
+    let mut ports = empty.clone();
+    eq.step(&env, Duration::from_secs(900), &mut ports).unwrap();
+
+    let duct_deposit = zone_sensible(&ports, ZoneId(2), ThermalCategory::DuctLoss);
+    assert!(
+        duct_deposit > 0.0,
+        "the cold duct zone must physically gain heat from the cooling airstream, got {duct_deposit} W"
+    );
+    let telemetry = eq.telemetry().get(tk::DUCT_LOSS_W).unwrap();
+    assert_eq!(
+        telemetry, 0.0,
+        "HVAC Duct Losses is a nonnegative loss magnitude: a duct zone that removes heat from the airstream in cooling assists the active delivery direction and reports zero, got {telemetry} W"
     );
 }
 
