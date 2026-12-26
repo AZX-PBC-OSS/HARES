@@ -65,7 +65,7 @@ pub use config::{
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chrono::Datelike as _;
@@ -710,7 +710,7 @@ pub struct ThermalSolver {
     /// `true` column has an all-zero `B_eff` column so its column coupling has
     /// exactly zero state transfer and is omitted from the active Woodbury
     /// system.
-    zero_transfer_columns: Vec<Vec<bool>>,
+    zero_transfer_columns: Arc<Vec<Vec<bool>>>,
     /// Pre-sorted zone temperature buffer for format_domain_update; indexed parallel to sorted zone_output_indices.
     zone_temps_buf: Vec<(ZoneId, f64)>,
     latent_pairs_buf: Vec<(ZoneId, f64)>,
@@ -3088,7 +3088,7 @@ impl ThermalSolver {
             solar_beam_stamp: 0,
             prepared_exterior_surfaces,
             prepared_window_surfaces,
-            zero_transfer_columns,
+            zero_transfer_columns: Arc::new(zero_transfer_columns),
             lwr_surfaces_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_linearised_warned_zones: HashSet::new(),
             energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
