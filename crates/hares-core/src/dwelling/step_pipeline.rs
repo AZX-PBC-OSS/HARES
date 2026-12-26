@@ -1361,10 +1361,10 @@ impl StepPipeline {
         let changed = match mode {
             PreThermalRefreshMode::LegacyRetainLateDelta => d
                 .thermal_solver
-                .refresh_prepared_port_inputs_retaining_late_delta(&d.ports, &d.latest_env),
+                .refresh_prepared_port_inputs_retaining_late_delta(&d.ports, &d.latest_env)?,
             PreThermalRefreshMode::CoordinatedClearLateDelta => d
                 .thermal_solver
-                .refresh_prepared_port_inputs(&d.ports, &d.latest_env),
+                .refresh_prepared_port_inputs(&d.ports, &d.latest_env)?,
         };
         let nv_closes = d.thermal_solver.natural_ventilation_closes_on_hvac();
         if !changed && nv_closes && !self.ideal_capacity_solve_deferred {

@@ -460,7 +460,7 @@ fn build_1r1c_solver(
         zone_sensible_input_indices: std::collections::HashMap::from([(ZONE, 1)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: std::collections::HashMap::new(),
         c_zone_j_k: std::collections::HashMap::new(),

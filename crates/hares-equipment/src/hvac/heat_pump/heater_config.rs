@@ -109,7 +109,7 @@ pub(super) fn heater_telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::power_w(
             tk::DUCT_LOSS_W,
-            "Duct distribution loss: static gross capacity times (1 - DSE), or dynamic pre-duct delivery minus net conditioned delivery",
+            "Nonnegative duct distribution loss: static gross capacity times (1 - DSE), or dynamic pre-duct delivery minus net conditioned delivery, clamped at zero on a net gain",
         ),
         TelemetryField::power_w(
             tk::DUCT_INFILTRATION_W,

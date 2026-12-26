@@ -240,8 +240,8 @@ fn resolved_boundaries_carry_identity_and_layers() {
         .find(|b| matches!(b.kind, BoundaryType::Slab))
         .expect("the fixture has a slab");
     assert!(
-        slab.layers.is_empty(),
-        "the ISO 13370 slab carries no construction layer stack"
+        !slab.layers.is_empty(),
+        "the Kiva-coupled slab keeps its real concrete/carpet RC stack"
     );
     for boundary in boundaries {
         for layer in &boundary.layers {

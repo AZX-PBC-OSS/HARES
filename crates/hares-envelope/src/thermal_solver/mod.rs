@@ -2,27 +2,31 @@
 //!
 //! ## Ground temperature boundary conditions
 //!
-//! Ground-connected envelope boundaries use the Kusuda-Achenbach undisturbed
-//! ground temperature model (Kusuda & Achenbach 1965, ASHRAE Trans. 71(1):61-74;
-//! EnergyPlus Engineering Reference, "Undisturbed Ground Temperature Model").
-//! Each unique foundation depth gets its own B-matrix driving column; per-step
-//! depth-attenuated and phase-shifted temperatures are evaluated via
+//! Ground-connected envelope boundaries are driven by a deterministic
+//! [`crate::boundary_rc::GroundDriver`]: either the legacy Kusuda-Achenbach
+//! undisturbed ground temperature at a foundation depth (Kusuda & Achenbach
+//! 1965, ASHRAE Trans. 71(1):61-74; EnergyPlus Engineering Reference,
+//! "Undisturbed Ground Temperature Model"), or a solver-owned 2D Kiva ground
+//! domain face's coupled interface temperature. Each unique ground driver gets
+//! its own B-matrix driving column. Legacy drivers evaluate the
+//! depth-attenuated, phase-shifted temperature via
 //! [`hares_physics::ground::kusuda_achenbach_temp`] using the site-specific
-//! annual mean, amplitude, and phase parameters carried on
-//! [`EnvironmentState::weather`].
+//! annual mean, amplitude, and phase parameters on
+//! [`EnvironmentState::weather`]; Kiva interfaces advance their soil domains
+//! with their two-way equal-and-opposite interface flux on committed steps.
 //!
 //! The DOE-2 surface ground temperature model (`env.weather.ground_temp_c`)
 //! is a sinusoidal fit to monthly mean ambient temperatures at the ground
 //! surface (depth ≈ 0 m). It is retained as a legacy field and is **not** used
-//! by the thermal solver to set below-grade boundary conditions. All ground
-//! driving temperatures are computed from the Kusuda-Achenbach parameters.
+//! by the thermal solver to set below-grade boundary conditions.
 //!
 //! ## Boundary type distinction
 //!
 //! - **Below-grade boundaries** (basement walls, slab-on-grade floors,
-//!   crawlspace floors): receive Kusuda-Achenbach depth-corrected ground
-//!   temperature at their foundation depth (centroid depth for foundation
-//!   walls; ISO 13370 equivalent depth `z_eq` for slabs).
+//!   crawlspace floors): receive either the legacy Kusuda-Achenbach
+//!   depth-corrected ground temperature at their foundation depth
+//!   (programmatic `Floor` / non-Kiva boundaries), or the coupled interface
+//!   temperature of their configured Kiva domain face.
 //! - **Grade-surface boundaries** (ground-facing windows): receive
 //!   Kusuda-Achenbach temperature at depth 0.0 m, which includes the
 //!   correct phase lag but no depth attenuation.
@@ -30,6 +34,7 @@
 //!   driven by `outdoor_temp_c`, unaffected by ground temperature.
 
 mod config;
+mod ground;
 mod infiltration;
 mod initialization;
 mod input_cache;
@@ -41,21 +46,26 @@ mod snapshot;
 mod solar;
 mod stepping;
 
-pub use snapshot::{THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot};
+pub use snapshot::{
+    GroundDomainSnapshot, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot,
+};
 pub use stepping::SiteLocation;
 
 pub(crate) use config::Result;
 pub use config::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
-    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, InfiltrationMethod,
+    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, GroundDomainInitialization,
+    GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod,
     InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
-    NaturalVentilationConfig, NaturalVentilationPolicy, StateSpaceWiring, ThermalSolverConfig,
-    ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
+    InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
+    MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
+    StateSpaceWiring, ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare,
+    WindowSolarProperties,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Mutex;
 use std::time::Duration;
 
 use chrono::Datelike as _;
@@ -66,8 +76,11 @@ use hares_types::{
 };
 use nalgebra::DVector;
 
-use crate::state_space::{ColumnCoupling, SolveScratch, StateSpaceModel, WoodburyScratch};
+use crate::state_space::{
+    ColumnCoupling, MAX_STACK_COUPLINGS, SolveScratch, StateSpaceModel, WoodburyScratch,
+};
 
+use ground::{GroundSystem, build_ground_domains, resolve_ground_driver_temperature};
 use infiltration::{
     InfiltrationCoupling, apply_infiltration_and_ventilation, selected_scheduled_flow_m3_s,
 };
@@ -250,6 +263,45 @@ struct ThermalResolveBackup {
     last_prepared_natural_vent_flow_m3_s: f64,
 }
 
+/// Solver-owned snapshot-validation scratch. `ThermalSolver` is `Sync` through
+/// [`DomainSolver`], so the scratch uses a mutex for interior mutability; its
+/// preallocated buffers stay allocation-free on the uncontended validation
+/// path. Cloning creates a fresh scratch with the same reserved capacity:
+/// validation always factors before use, so copying transient factors would
+/// only risk losing spare `Vec` capacity and allocating on the cloned solver.
+#[derive(Debug)]
+struct ValidationScratch {
+    scratch: Option<Mutex<WoodburyScratch>>,
+    state_dim: usize,
+    max_couplings: usize,
+}
+
+impl ValidationScratch {
+    fn new(state_dim: usize, max_couplings: usize) -> Self {
+        let scratch = (max_couplings > MAX_STACK_COUPLINGS)
+            .then(|| Mutex::new(WoodburyScratch::new(state_dim, max_couplings)));
+        Self {
+            scratch,
+            state_dim,
+            max_couplings,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, WoodburyScratch> {
+        self.scratch
+            .as_ref()
+            .expect("validation scratch exists above the stack coupling capacity")
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+}
+
+impl Clone for ValidationScratch {
+    fn clone(&self) -> Self {
+        Self::new(self.state_dim, self.max_couplings)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -344,6 +396,11 @@ pub struct ThermalSolver {
     /// Persistent zero-allocation Woodbury scratch for the active coupling
     /// factorization and its committed step products.
     woodbury_scratch: WoodburyScratch,
+    /// Persistent scratch reserved for snapshot validation above the stack
+    /// coupling threshold. Kept separate from `woodbury_scratch` so read-only
+    /// validation never disturbs the active step factorization or committed
+    /// products, and preallocated so it never allocates on validation.
+    validation_scratch: ValidationScratch,
     /// Model variant the Woodbury scratch was factored against; `None` when
     /// the scratch carries no valid factorization.
     woodbury_factorized_model: Option<ActiveModelToken>,
@@ -880,18 +937,24 @@ pub struct ThermalSolver {
     /// Read by the per-boundary net convection accumulation (SteadyState
     /// diagnostics) in every build configuration.
     cached_outdoor_temp_c: f64,
-    /// Cached per-depth ground temperatures [°C] parallel to
-    /// `wiring.ground_temp_input_depths_m`. Index `i` holds the Kusuda-Achenbach
-    /// temperature at depth `ground_temp_input_depths_m[i]`. Read by the
-    /// per-boundary net convection accumulation in every build configuration.
-    /// Filled from `ground_temp_cache`.
+    /// Cached per-driver ground temperatures [deg C] parallel to
+    /// `wiring.ground_drivers`. Index `i` holds the start-of-step driving
+    /// temperature for `wiring.ground_drivers[i]` (legacy Kusuda depth or Kiva
+    /// interface temperature). Read by the per-boundary net convection
+    /// accumulation in every build configuration.
     cached_ground_temps_c: Vec<f64>,
-    /// Flat construction-time registry of every ground depth the solver
-    /// evaluates (wiring columns, interior-LWR ground surfaces, the
+    /// Preallocated coupled Kiva driver temperatures, rebuilt once per input
+    /// build so a multi-driver radiation star does not solve once per driver.
+    kiva_temperatures_buf: Vec<f64>,
+    /// Flat construction-time registry of every legacy ground depth the
+    /// solver evaluates (wiring columns, interior-LWR ground surfaces, the
     /// diagnostic surface depth), deduplicated by bits and refreshed only
     /// when a Kusuda weather parameter changes. Eliminates the repeated
     /// per-step Kusuda evaluations at shared depths.
     ground_temp_cache: GroundTemperatureCache,
+    /// Solver-owned 2D Kiva ground domains and their two-way interface
+    /// couplings, in deterministic construction order.
+    ground_system: GroundSystem,
     /// Per-exterior-surface diagnostic buffer (compiled out in release).
     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
     ext_surface_diag_buf: Vec<config::ExtSurfaceDiag>,
@@ -1157,6 +1220,46 @@ impl ZoneSensibleBreakdown {
             shortwave_to_air_w: 0.0,
             shortwave_to_surfaces_w: 0.0,
         }
+    }
+}
+
+/// Diagnostic noise floor for the active heating/cooling delivery direction,
+/// matching the public loss magnitude floor.
+const DUCT_LOSS_DIRECTION_EPSILON_W: f64 = 1.0e-6;
+
+/// The signed `Duct Loss Heat Gain - Indoor (W)` value for the active
+/// delivery direction: positive while heating, negative while cooling, and
+/// zero when the duct zone adds heat against that direction or no delivery
+/// is active. Non-finite inputs propagate unchanged so the diagnostic never
+/// masks them as a plausible zero. The physical duct-zone deposit stays in
+/// the ports.
+fn directional_duct_loss_diagnostic_w(
+    duct_zone_deposit_w: f64,
+    hvac_heating_w: f64,
+    hvac_cooling_w: f64,
+) -> f64 {
+    if !duct_zone_deposit_w.is_finite()
+        || !hvac_heating_w.is_finite()
+        || !hvac_cooling_w.is_finite()
+    {
+        return duct_zone_deposit_w + hvac_heating_w + hvac_cooling_w;
+    }
+    let heating_active = hvac_heating_w > DUCT_LOSS_DIRECTION_EPSILON_W;
+    let cooling_active = (-hvac_cooling_w) > DUCT_LOSS_DIRECTION_EPSILON_W;
+    if heating_active && !cooling_active {
+        if duct_zone_deposit_w > DUCT_LOSS_DIRECTION_EPSILON_W {
+            duct_zone_deposit_w
+        } else {
+            0.0
+        }
+    } else if cooling_active && !heating_active {
+        if duct_zone_deposit_w < -DUCT_LOSS_DIRECTION_EPSILON_W {
+            duct_zone_deposit_w
+        } else {
+            0.0
+        }
+    } else {
+        0.0
     }
 }
 
@@ -1756,7 +1859,7 @@ impl ThermalSolver {
         let Some(&z_idx) = self.wiring.zone_sensible_input_indices.get(&zone_id) else {
             return Ok(ZoneSensibleBreakdown::zeros());
         };
-        self.apply_outdoor_inputs(&mut u, env);
+        self.apply_outdoor_inputs(&mut u, env)?;
         self.refresh_solar_slot_map(env);
         let after_outdoor = u[z_idx];
         self.apply_solar_inputs(&mut u, env);
@@ -1769,7 +1872,7 @@ impl ThermalSolver {
         // StarMesh (star-mesh bakes radiation conductances into the A-matrix
         // at construction time, so no per-timestep injection is needed).
         if self.config.interior_lwr_method == crate::boundary_rc::InteriorLwrMethod::ScriptF {
-            self.apply_interior_longwave_inputs(&mut u, env);
+            self.apply_interior_longwave_inputs(&mut u, env)?;
         }
         let after_int_lwr = u[z_idx];
 
@@ -1836,6 +1939,27 @@ impl ThermalSolver {
                 config.soil_diffusivity_m2_per_day
             )));
         }
+
+        // Build and initialize the solver-owned Kiva ground domains before
+        // the steady-state solve, so that solve reads their initialized soil
+        // interface temperatures.
+        let (kiva_domains, kiva_initialization_modes) =
+            build_ground_domains(&config.ground_domains, env, indoor_temp_c)?;
+        let variant_models: Vec<&StateSpaceModel> = config
+            .ventilation
+            .flow_models
+            .iter()
+            .map(|variant| &variant.model)
+            .collect();
+        let mut ground_system = GroundSystem::new(
+            &config,
+            &wiring,
+            kiva_domains,
+            kiva_initialization_modes,
+            &model,
+            &variant_models,
+            dt_s,
+        )?;
 
         // The scheduled-flow variants' contract: every variant must match the
         // base model's dimensions, carry a positive finite flow and conductance,
@@ -1914,49 +2038,48 @@ impl ThermalSolver {
 
         // Silent plausible-value fallbacks become construction-time
         // errors. Zone-map completeness checks live in the scoped block
-        // below; this block covers the per-depth ground-node invariant.
-        // Ground-driving diagnostics must resolve to a per-depth ground node.
+        // below; this block covers the ground-driver node invariant.
+        // Ground-driving diagnostics must resolve to a registered ground node.
         for diag in &config.boundary_diagnostics {
             if let config::BoundaryDiagnosticInfo::SteadyState {
-                driving_temp: config::DrivingTemp::Ground { depth_m },
+                driving_temp: config::DrivingTemp::Ground(driver),
                 ..
             } = diag
             {
-                let found = wiring.ground_temp_input_depths_m.iter().any(|d| {
-                    crate::boundary_rc::depth_mm_key(*d)
-                        == crate::boundary_rc::depth_mm_key(*depth_m)
-                });
+                let found = wiring
+                    .ground_drivers
+                    .iter()
+                    .any(|candidate| candidate.key() == driver.key());
                 if !found {
                     return Err(ThermalSolverError::Configuration(format!(
-                        "ground-coupled boundary at depth {depth_m} m has no matching \
-                         per-depth ground node (available: {:?}); a miss would silently \
-                         drive it with 0 °C",
-                        wiring.ground_temp_input_depths_m
+                        "ground-coupled boundary for driver {driver:?} has no matching ground \
+                         node (available: {:?}); a miss would silently drive it with 0 C",
+                        wiring.ground_drivers
                     )));
                 }
             }
         }
         // Ground input wiring must be parallel and in range: the runtime
         // builds `cached_ground_temps_c` by writing only the in-range
-        // columns, so an out-of-range index silently drops that depth from
+        // columns, so an out-of-range index silently drops that driver from
         // the cache and the per-boundary accumulation later hits an expect
         // that claims construction validated it. Reject here, with the
-        // depth named.
-        if wiring.ground_temp_input_indices.len() != wiring.ground_temp_input_depths_m.len() {
+        // driver named.
+        if wiring.ground_temp_input_indices.len() != wiring.ground_drivers.len() {
             return Err(ThermalSolverError::Configuration(format!(
-                "ground input wiring is not parallel: {} indices vs {} depths",
+                "ground input wiring is not parallel: {} indices vs {} drivers",
                 wiring.ground_temp_input_indices.len(),
-                wiring.ground_temp_input_depths_m.len()
+                wiring.ground_drivers.len()
             )));
         }
-        for (&idx, &depth_m) in wiring
+        for (&idx, driver) in wiring
             .ground_temp_input_indices
             .iter()
-            .zip(wiring.ground_temp_input_depths_m.iter())
+            .zip(wiring.ground_drivers.iter())
         {
             if idx >= model.input_dim() {
                 return Err(ThermalSolverError::Configuration(format!(
-                    "ground input column {idx} for depth {depth_m} m is out of range \
+                    "ground input column {idx} for driver {driver:?} is out of range \
                      (model has {} inputs)",
                     model.input_dim()
                 )));
@@ -2224,13 +2347,14 @@ impl ThermalSolver {
                 )));
             }
         }
-        let x = initialize_steady_state(
+        let (x, initial_u) = initialize_steady_state(
             &model,
             &wiring,
             env,
             indoor_temp_c,
             &[config.indoor_zone_id],
             config.soil_diffusivity_m2_per_day,
+            &ground_system,
         )?;
         let n_inputs = model.input_dim();
         let n_states = model.state_dim();
@@ -2295,9 +2419,9 @@ impl ThermalSolver {
         // Maximum raw column couplings emitted per step: at most one per
         // envelope zone (airflow) plus one per configured exterior surface
         // (linearised exterior LWR or eliminated-skin damping). Both buffers
-        // and the Woodbury scratch are sized once here so steady-state
-        // coalescing and factorization never allocate; exceeding this capacity
-        // fails closed with a typed error.
+        // and the Woodbury and validation scratches are sized once here so
+        // steady-state coalescing, factorization, and snapshot validation never
+        // allocate; exceeding this capacity fails closed with a typed error.
         let max_column_couplings = env.zones.len() + config.exterior_surfaces.len();
         let max_diag_couplings = config.interior_convection_injections.len() * 2;
         let raw_coupling_buf = Vec::with_capacity(max_column_couplings);
@@ -2306,6 +2430,7 @@ impl ThermalSolver {
         let diag_coupling_buf = Vec::with_capacity(max_diag_couplings);
         let legacy_coupling_buf = Vec::with_capacity(max_column_couplings + max_diag_couplings);
         let woodbury_scratch = WoodburyScratch::new(n_states, max_column_couplings);
+        let validation_scratch = ValidationScratch::new(n_states, max_column_couplings);
         let last_diag_coupling =
             if config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
                 Some(Vec::with_capacity(max_diag_couplings))
@@ -2347,16 +2472,21 @@ impl ThermalSolver {
                 let t_boundary = if let Some(dt) = s.driving_temp {
                     match dt {
                         DrivingTemp::Outdoor => env.weather.outdoor_temp_c,
-                        DrivingTemp::Ground { depth_m } => {
-                            hares_physics::ground::kusuda_achenbach_temp(
-                                depth_m,
-                                env.weather.day_of_year,
-                                env.weather.ground_t_mean_c,
-                                env.weather.ground_t_amplitude_c,
-                                env.weather.ground_phase_day,
-                                config.soil_diffusivity_m2_per_day,
-                            )
-                        }
+                        DrivingTemp::Ground(driver) => match driver {
+                            crate::boundary_rc::GroundDriver::LegacyKusuda { .. } => {
+                                resolve_ground_driver_temperature(
+                                    driver,
+                                    env,
+                                    config.soil_diffusivity_m2_per_day,
+                                    ground_system.domains(),
+                                )?
+                            }
+                            crate::boundary_rc::GroundDriver::KivaInterface { domain, face } => {
+                                ground_system
+                                    .coupled_interface_temperature(domain, face, &x, &initial_u)
+                                    .map_err(ThermalSolverError::Configuration)?
+                            }
+                        },
                     }
                 } else if s.state_index < x.len() {
                     x[s.state_index]
@@ -2437,7 +2567,7 @@ impl ThermalSolver {
         let n_ext_surfaces = config.exterior_surfaces.len();
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
         let n_windows = config.window_properties.len();
-        let n_ground_depths = wiring.ground_temp_input_depths_m.len();
+        let n_ground_drivers = wiring.ground_drivers.len();
 
         // Precompute the exact discrete-time matrix exchange row for the
         // indoor zone air node, once per model variant: the base model at
@@ -2556,14 +2686,14 @@ impl ThermalSolver {
         // read the cache.
         let ground_temp_cache = GroundTemperatureCache::new(
             wiring
-                .ground_temp_input_depths_m
+                .ground_drivers
                 .iter()
-                .copied()
+                .filter_map(|driver| driver.legacy_depth_m())
                 .chain(config.interior_lwr_zones.iter().flat_map(|zone| {
                     zone.surfaces
                         .iter()
                         .filter_map(|surface| match surface.driving_temp {
-                            Some(DrivingTemp::Ground { depth_m }) => Some(depth_m),
+                            Some(DrivingTemp::Ground(driver)) => driver.legacy_depth_m(),
                             _ => None,
                         })
                 }))
@@ -2624,6 +2754,7 @@ impl ThermalSolver {
             diag_coupling_buf,
             legacy_coupling_buf,
             woodbury_scratch,
+            validation_scratch,
             woodbury_factorized_model: None,
             coupling_is_inert: false,
             coupling_inputs_reusable: false,
@@ -2833,8 +2964,10 @@ impl ThermalSolver {
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
             window_solar_diag_buf: Vec::with_capacity(n_windows),
             cached_outdoor_temp_c: env.weather.outdoor_temp_c,
-            cached_ground_temps_c: Vec::with_capacity(n_ground_depths),
+            cached_ground_temps_c: vec![0.0; n_ground_drivers],
+            kiva_temperatures_buf: vec![0.0; ground_system.kiva_driver_count()],
             ground_temp_cache,
+            ground_system,
         })
     }
 
@@ -3209,7 +3342,7 @@ impl ThermalSolver {
             if capture_env {
                 self.stage_env_cache(env);
             }
-            self.apply_outdoor_inputs(&mut u, env);
+            self.apply_outdoor_inputs(&mut u, env)?;
             self.refresh_solar_slot_map(env);
 
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -3251,7 +3384,7 @@ impl ThermalSolver {
         // StarMesh (star-mesh bakes radiation conductances into the A-matrix
         // at construction time, so no per-timestep injection is needed).
         if self.config.interior_lwr_method == crate::boundary_rc::InteriorLwrMethod::ScriptF {
-            self.apply_interior_longwave_inputs(&mut u, env);
+            self.apply_interior_longwave_inputs(&mut u, env)?;
         }
         // Interior LWR: per-zone total LWR exchange activity Σ|q_i|/2 [W].
         // For StarMesh mode this is always 0 (radiation is in the A-matrix).
@@ -3287,6 +3420,15 @@ impl ThermalSolver {
                 shortwave_is_winter,
             );
             self.non_hvac_port_input_buf = non_hvac_port_input;
+        }
+
+        // A massless StarMesh ground interface also depends on its siblings'
+        // solar/radiant source columns, which are written after the outdoor
+        // pass. When those terms exist, refresh the coupled drivers with the
+        // complete source vector so the HARES step and exact soil-energy
+        // integral use the same floating-surface temperature.
+        if self.ground_system.has_cross_surface_sources() {
+            self.refresh_kiva_ground_temperatures(&mut u)?;
         }
 
         let indoor_zone = self.config.indoor_zone_id;
@@ -3418,11 +3560,20 @@ impl ThermalSolver {
             .sum();
 
         // Duct losses are deposited into the duct zone accumulator (e.g. attic),
-        // not the indoor zone. Sum DuctLoss across all zone accumulators.
-        let duct_loss_w: f64 = ports
+        // not the indoor zone. Filter each zone's DuctLoss in the active
+        // delivery direction before summing: one zone's heat gain must not
+        // cancel another zone's loss. The physical exchange remains in the
+        // port accumulators and zone energy balance.
+        let duct_loss_w = ports
             .thermal
             .iter()
-            .map(|a| a.sensible_for_category(ThermalCategory::DuctLoss))
+            .map(|a| {
+                directional_duct_loss_diagnostic_w(
+                    a.sensible_for_category(ThermalCategory::DuctLoss),
+                    hvac_heating_w,
+                    hvac_cooling_w,
+                )
+            })
             .sum();
 
         let hvac_dehumidification_w = indoor_acc
@@ -3517,18 +3668,14 @@ impl ThermalSolver {
             zone_air_balance_residual_w: 0.0,
             driving_outdoor_temp_c: env.weather.outdoor_temp_c,
             driving_ground_temp_c: {
-                // Use the deepest below-grade boundary as the representative
-                // ground driving temperature for diagnostics. If no ground
-                // boundaries exist, depth=0.0 returns the Kusuda surface value.
-                // The registry was refreshed above; both depths are
-                // registered at construction.
-                let deepest = self
-                    .wiring
-                    .ground_temp_input_depths_m
-                    .iter()
+                // The last driver in deterministic ascending key order is the
+                // deepest legacy depth or the last Kiva interface; with no
+                // ground drivers the cache's 0.0 m Kusuda surface value stands
+                // in for the diagnostics default.
+                self.cached_ground_temps_c
+                    .last()
                     .copied()
-                    .fold(0.0_f64, f64::max);
-                self.ground_temp_cache.temp_at(deepest)
+                    .unwrap_or_else(|| self.ground_temp_cache.temp_at(0.0))
             },
             opaque_solar_w,
             exterior_lwr_w,
@@ -3722,7 +3869,45 @@ impl ThermalSolver {
         self.resolve_solar_windows(env);
     }
 
-    fn apply_outdoor_inputs(&mut self, u: &mut DVector<f64>, env: &EnvironmentState) {
+    /// Recompute coupled Kiva drivers after every source vector is complete.
+    /// Legacy columns are seeded by `apply_outdoor_inputs` before this helper
+    /// runs; the preallocated cache keeps the same driver order as the wiring.
+    /// `refresh_coupled_driver_columns` owns the driver-column writes, while
+    /// this loop mirrors the resolved temperatures into `cached_ground_temps_c`.
+    fn refresh_kiva_ground_temperatures(
+        &mut self,
+        u: &mut DVector<f64>,
+    ) -> std::result::Result<(), HaresError> {
+        self.ground_system.refresh_coupled_driver_columns(
+            &self.x,
+            u,
+            &mut self.kiva_temperatures_buf,
+        )?;
+        for driver_idx in 0..self.wiring.ground_drivers.len() {
+            let input_col = self.wiring.ground_temp_input_indices[driver_idx];
+            if input_col < u.len()
+                && let crate::boundary_rc::GroundDriver::KivaInterface { .. } =
+                    self.wiring.ground_drivers[driver_idx]
+            {
+                let kiva_idx = self
+                    .ground_system
+                    .kiva_driver_index_for_input_col(input_col)
+                    .ok_or_else(|| {
+                        HaresError::Envelope(format!(
+                            "Kiva ground driver input column {input_col} has no registered driver"
+                        ))
+                    })?;
+                self.cached_ground_temps_c[driver_idx] = self.kiva_temperatures_buf[kiva_idx];
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_outdoor_inputs(
+        &mut self,
+        u: &mut DVector<f64>,
+        env: &EnvironmentState,
+    ) -> std::result::Result<(), HaresError> {
         for &idx in &self.wiring.outdoor_temp_input_indices {
             if idx < u.len() {
                 u[idx] = env.weather.outdoor_temp_c;
@@ -3730,33 +3915,36 @@ impl ThermalSolver {
         }
         {
             self.cached_outdoor_temp_c = env.weather.outdoor_temp_c;
-            self.cached_ground_temps_c.clear();
+            self.cached_ground_temps_c.fill(0.0);
         }
-        // Kusuda-Achenbach depth-corrected ground temperature: one temperature
-        // per foundation depth, written to the corresponding B-matrix ground
-        // column. Replaces the pre-fix behaviour of writing the DOE-2 surface
-        // ground temperature to all below-grade boundaries. The flat
-        // construction-time registry evaluates each unique depth once per
-        // weather change and serves every column from the cache, so shared
-        // depths (wiring, interior LWR, the diagnostic surface) pay the
-        // transcendental model once.
+        // Ground driving temperatures: one temperature per registered ground
+        // driver, written to its B-matrix ground column. Legacy Kusuda drivers
+        // evaluate the depth-corrected undisturbed temperature from the flat
+        // construction-time registry; Kiva interface drivers use the
+        // conductance-weighted massless interface temperature between the
+        // current HARES state rows and the mapped Kiva soil face.
         //
         // Kusuda & Achenbach (1965) ASHRAE Trans. 71(1):61-74.
         // EnergyPlus Engineering Reference: Ground Heat Transfer chapter,
         // "Undisturbed Ground Temperature Model: Kusuda-Achenbach".
         self.ground_temp_cache.refresh(env);
-        for (&idx, &depth_m) in self
-            .wiring
-            .ground_temp_input_indices
-            .iter()
-            .zip(self.wiring.ground_temp_input_depths_m.iter())
-        {
-            if idx < u.len() {
-                let t_ground = self.ground_temp_cache.temp_at(depth_m);
-                u[idx] = t_ground;
-                self.cached_ground_temps_c.push(t_ground);
+        // Reconstructed Kiva interfaces may reference legacy ground columns
+        // in the same radiation star. Seed those columns before solving the
+        // coupled Kiva drivers; the zero-initialized vector is not a valid
+        // legacy ground temperature.
+        for driver_idx in 0..self.wiring.ground_drivers.len() {
+            let idx = self.wiring.ground_temp_input_indices[driver_idx];
+            if idx < u.len()
+                && let crate::boundary_rc::GroundDriver::LegacyKusuda { depth_m } =
+                    self.wiring.ground_drivers[driver_idx]
+            {
+                let temperature_c = self.ground_temp_cache.temp_at(depth_m);
+                u[idx] = temperature_c;
+                self.cached_ground_temps_c[driver_idx] = temperature_c;
             }
         }
+        self.refresh_kiva_ground_temperatures(u)?;
+        Ok(())
     }
 
     /// Runs the infiltration/ventilation solve, or restores its cached result
@@ -4025,12 +4213,135 @@ mod tests {
     };
     use crate::thermal_solver::{
         AirflowControl, BoundaryCategory, DrivingTemp, ExteriorSurfaceInfo, FilmCoefficientModel,
+        GroundDomainInitialization, GroundInterface, GroundInterfaceReconstruction,
         InfiltrationMethod, InteriorConvectionInjection, InteriorLwrZoneConfig,
         InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-        MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
-        StateSpaceWiring, ThermalSolver, ThermalSolverConfig, ThermalSolverError,
-        WindowDiffuseShare, WindowSolarProperties,
+        KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
+        NaturalVentilationPolicy, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+        ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
     };
+
+    fn component_duct_loss_after_step(
+        cooling_w: f64,
+        heating_w: f64,
+        duct_zone_sensible_w: f64,
+    ) -> f64 {
+        component_duct_loss_with_zone_deposits(
+            cooling_w,
+            heating_w,
+            &[(ZoneId(1), duct_zone_sensible_w)],
+        )
+    }
+
+    fn component_duct_loss_with_zone_deposits(
+        cooling_w: f64,
+        heating_w: f64,
+        duct_zone_deposits: &[(ZoneId, f64)],
+    ) -> f64 {
+        let env = env_for_temp(20.0, 10.0);
+        let mut solver = one_zone_solver(&env);
+        let mut ports = PortSlots {
+            thermal: duct_zone_deposits
+                .iter()
+                .map(|&(zone, _)| ThermalAccumulator::new(zone))
+                .collect(),
+            ..PortSlots::default()
+        };
+        if cooling_w != 0.0 {
+            ports.thermal[0].add(cooling_w, 0.0, 0.0, ThermalCategory::HvacCooling);
+        }
+        if heating_w != 0.0 {
+            ports.thermal[0].add(heating_w, 0.0, 0.0, ThermalCategory::HvacHeating);
+        }
+        for (accumulator, &(_, deposit_w)) in ports.thermal.iter_mut().zip(duct_zone_deposits) {
+            if deposit_w != 0.0 {
+                accumulator.add(deposit_w, 0.0, 0.0, ThermalCategory::DuctLoss);
+            }
+        }
+        let mut update = DomainUpdate::empty(hares_types::domain_solver::THERMAL);
+        DomainSolver::resolve(
+            &mut solver,
+            &ports,
+            &env,
+            Duration::from_secs(60),
+            &mut update,
+        )
+        .unwrap();
+        solver.component_gains().duct_loss_w
+    }
+
+    #[test]
+    fn duct_loss_component_diagnostic_follows_the_active_delivery_direction() {
+        assert_eq!(component_duct_loss_after_step(0.0, 900.0, 150.0), 150.0);
+        assert_eq!(component_duct_loss_after_step(-900.0, 0.0, -150.0), -150.0);
+        assert_eq!(
+            component_duct_loss_after_step(-900.0, 0.0, 150.0),
+            0.0,
+            "a duct zone adding heat during cooling is not a duct loss"
+        );
+        assert_eq!(
+            component_duct_loss_after_step(0.0, 900.0, -150.0),
+            0.0,
+            "a duct zone losing heat during heating is not a duct loss"
+        );
+        assert_eq!(
+            component_duct_loss_after_step(0.0, 0.0, 150.0),
+            0.0,
+            "no active delivery reports no duct loss"
+        );
+        assert_eq!(
+            component_duct_loss_after_step(-900.0, 900.0, 150.0),
+            0.0,
+            "simultaneous heating and cooling cannot sign a duct loss"
+        );
+    }
+
+    #[test]
+    fn duct_loss_component_diagnostic_preserves_non_finite_inputs() {
+        let heating_w = 900.0;
+        let cooling_w = 0.0;
+        assert!(super::directional_duct_loss_diagnostic_w(f64::NAN, heating_w, cooling_w).is_nan());
+        assert!(
+            super::directional_duct_loss_diagnostic_w(f64::INFINITY, heating_w, cooling_w)
+                .is_infinite()
+        );
+        assert!(
+            super::directional_duct_loss_diagnostic_w(f64::NEG_INFINITY, heating_w, cooling_w)
+                .is_infinite()
+        );
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert!(
+                !super::directional_duct_loss_diagnostic_w(150.0, value, cooling_w).is_finite(),
+                "non-finite heating input {value} must not publish zero"
+            );
+            assert!(
+                !super::directional_duct_loss_diagnostic_w(-150.0, heating_w, value).is_finite(),
+                "non-finite cooling input {value} must not publish zero"
+            );
+        }
+    }
+
+    #[test]
+    fn duct_loss_component_diagnostic_does_not_cancel_losses_across_duct_zones() {
+        assert_eq!(
+            component_duct_loss_with_zone_deposits(
+                -900.0,
+                0.0,
+                &[(ZoneId(1), -150.0), (ZoneId(2), 150.0)],
+            ),
+            -150.0,
+            "a separate duct zone's heat gain must not erase another zone's cooling loss"
+        );
+        assert_eq!(
+            component_duct_loss_with_zone_deposits(
+                0.0,
+                900.0,
+                &[(ZoneId(1), 150.0), (ZoneId(2), -150.0)],
+            ),
+            150.0,
+            "a separate duct zone's heat gain must not erase another zone's heating loss"
+        );
+    }
 
     fn env_for_temp(zone_temp: f64, outdoor_temp: f64) -> EnvironmentState {
         EnvironmentState {
@@ -4161,7 +4472,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::from([(ZoneId(1), c_air)]),
@@ -4193,6 +4504,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
     }
@@ -4456,7 +4769,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::new(),
                 c_zone_j_k: HashMap::new(),
@@ -4577,7 +4890,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -4621,7 +4934,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -4650,6 +4963,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
     }
@@ -4687,7 +5002,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -4759,6 +5074,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
     }
@@ -4815,6 +5132,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c).unwrap()
     }
@@ -4933,7 +5252,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![1],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -4961,6 +5280,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let solver = ThermalSolver::new(model, wiring, config, 60.0, &env, indoor).unwrap();
         let state = solver.state();
@@ -5033,7 +5354,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -5062,6 +5383,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).unwrap();
         solver.x[0] = 20.0;
@@ -5138,7 +5461,7 @@ mod tests {
         solver.x = DVector::from_row_slice(&[21.0, 35.0, 5.0]);
 
         let mut u = DVector::zeros(3);
-        solver.apply_interior_longwave_inputs(&mut u, &env);
+        solver.apply_interior_longwave_inputs(&mut u, &env).unwrap();
 
         let pairs: Vec<(f64, f64)> = solver
             .int_surface_diag_buf
@@ -5169,7 +5492,7 @@ mod tests {
         solver.interior_surface_prev_temps[0] = initial_prev_temps.clone();
 
         let mut u = DVector::zeros(3);
-        solver.apply_interior_longwave_inputs(&mut u, &env);
+        solver.apply_interior_longwave_inputs(&mut u, &env).unwrap();
 
         let surfaces = &solver.config.interior_lwr_zones[0].surfaces;
         let state_temps = [21.0, 35.0, 5.0];
@@ -5531,7 +5854,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -5560,6 +5883,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver =
             ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c)
@@ -5589,7 +5914,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -5617,6 +5942,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver =
             ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c)
@@ -5948,7 +6275,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -5976,6 +6303,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6025,7 +6354,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6053,6 +6382,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6084,7 +6415,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6112,6 +6443,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6147,7 +6480,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6175,6 +6508,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6232,7 +6567,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6260,6 +6595,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6298,7 +6635,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6326,6 +6663,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6374,7 +6713,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6402,6 +6741,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6453,7 +6794,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6481,6 +6822,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6537,7 +6880,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -6565,6 +6908,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
         solver.x[0] = zone_temp;
@@ -6674,7 +7019,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::new(),
                 c_zone_j_k: HashMap::new(),
@@ -6721,6 +7066,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut s =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, env, zone_temp)
@@ -6850,7 +7197,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::new(),
                 c_zone_j_k: HashMap::new(),
@@ -6897,6 +7244,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut s =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, &env, zone_temp)
@@ -7037,7 +7386,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::new(),
                 c_zone_j_k: HashMap::new(),
@@ -7085,6 +7434,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let env = make_env();
             let mut s =
@@ -7414,7 +7765,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::new(),
                 c_zone_j_k: HashMap::new(),
@@ -7461,6 +7812,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut s =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, env, zone_temp)
@@ -7555,7 +7908,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -7584,6 +7937,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver_nv =
             ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -7646,7 +8001,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -7675,6 +8030,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver_nv =
             ThermalSolver::new(model, wiring, config, 60.0, &env, zone_temp).unwrap();
@@ -7755,7 +8112,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 2)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::new(),
                 c_zone_j_k: HashMap::new(),
@@ -7785,6 +8142,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut s =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, env, zone_temp)
@@ -7929,7 +8288,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::from([(window_surface_id, 2usize)]),
                 c_zone_j_k: HashMap::new(),
@@ -7958,6 +8317,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut s =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, env, zone_temp)
@@ -8101,7 +8462,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::from([(window_surface_id, 2usize)]),
             c_zone_j_k: HashMap::new(),
@@ -8129,6 +8490,8 @@ mod tests {
             floor_buoyancy_surfaces: Vec::new(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
 
         let err = ThermalSolver::new(model, wiring, cfg, 60.0, &env, zone_temp)
@@ -8198,7 +8561,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::from([(window_surface_id, 2usize)]),
             c_zone_j_k: HashMap::new(),
@@ -8242,6 +8605,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut solver =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, &env, zone_temp)
@@ -8342,7 +8707,7 @@ mod tests {
                     zone_sensible_input_indices: HashMap::from([(ZoneId(1), 2)]),
                     outdoor_temp_input_indices: vec![0],
                     ground_temp_input_indices: vec![],
-                    ground_temp_input_depths_m: vec![],
+                    ground_drivers: vec![],
                     indoor_temp_input_indices: vec![],
                     solar_input_indices: HashMap::new(),
                     c_zone_j_k: HashMap::new(),
@@ -8372,6 +8737,8 @@ mod tests {
                     interior_convection_injections: Vec::new(),
                     floor_buoyancy_surfaces: Vec::new(),
                     ideal_capacity_degraded_threshold: 3,
+                    ground_domains: Vec::new(),
+                    ground_interfaces: Vec::new(),
                 };
                 let mut s =
                     ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, env, zone_temp)
@@ -8702,7 +9069,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 2)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -8730,6 +9097,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 300.0, &env, 22.0).unwrap();
         solver.x[0] = 30.0;
@@ -8743,7 +9112,7 @@ mod tests {
             .net_flux_w_into(&base_t, &mut one_pass_flux);
 
         let mut u = DVector::zeros(solver.model.input_dim());
-        solver.apply_interior_longwave_inputs(&mut u, &env);
+        solver.apply_interior_longwave_inputs(&mut u, &env).unwrap();
 
         let iter_flux_1 = u[1];
         let iter_flux_2 = u[2];
@@ -8775,7 +9144,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -8803,6 +9172,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver =
             ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c)
@@ -9121,7 +9492,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -9152,6 +9523,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver_combined = ThermalSolver::new(
             model,
@@ -9305,7 +9678,7 @@ mod tests {
                 zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
                 outdoor_temp_input_indices: vec![0],
                 ground_temp_input_indices: vec![],
-                ground_temp_input_depths_m: vec![],
+                ground_drivers: vec![],
                 indoor_temp_input_indices: vec![],
                 solar_input_indices: HashMap::from([(window_surface_id, 2usize)]),
                 c_zone_j_k: HashMap::new(),
@@ -9334,6 +9707,8 @@ mod tests {
                 floor_buoyancy_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
+                ground_domains: Vec::new(),
+                ground_interfaces: Vec::new(),
             };
             let mut s =
                 ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, env, zone_temp)
@@ -9745,7 +10120,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -9819,6 +10194,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).unwrap();
 
@@ -9901,7 +10278,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(zone, 3)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -9966,6 +10343,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, t_zone).unwrap();
         solver.x[0] = t_zone;
@@ -9973,7 +10352,7 @@ mod tests {
         solver.x[2] = t_zone;
 
         let mut u = DVector::zeros(4);
-        solver.apply_interior_longwave_inputs(&mut u, &env);
+        solver.apply_interior_longwave_inputs(&mut u, &env).unwrap();
 
         let air_idx = solver.wiring.zone_sensible_input_indices[&zone];
         assert!(
@@ -10182,7 +10561,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 3)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -10239,6 +10618,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
 
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).unwrap();
@@ -10343,7 +10724,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -10381,6 +10762,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
 
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, indoor).unwrap();
@@ -11133,7 +11516,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(indoor, 1), (garage, 2)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -11161,6 +11544,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
 
         let mut solver = ThermalSolver::new(
@@ -11341,7 +11726,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(indoor, 1), (garage, 2)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -11369,6 +11754,8 @@ mod tests {
             interior_convection_injections: Vec::new(),
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
 
         let mut solver = ThermalSolver::new(
@@ -11464,7 +11851,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -11492,6 +11879,8 @@ mod tests {
             floor_buoyancy_surfaces: Vec::new(),
             boundary_diagnostics: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
 
         let env = env_for_temp(26.0, 18.0);
@@ -11580,6 +11969,81 @@ mod tests {
             ..solver.snapshot_state()
         };
         assert_restore_rejected_atomically(&mut solver, &bad_snap, "non-finite last_u[0]");
+    }
+
+    #[test]
+    fn validate_snapshot_success_allocates_nothing_with_seventeen_couplings() {
+        let n = crate::state_space::MAX_STACK_COUPLINGS + 1;
+        let identity = DMatrix::identity(n, n);
+        let model = StateSpaceModel::from_discrete(
+            identity.clone() * 0.5,
+            identity.clone() * 0.1,
+            identity,
+            DMatrix::zeros(n, n),
+        )
+        .expect("model builds");
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 0)]),
+            ..Default::default()
+        };
+        let exterior_surfaces = (1..n)
+            .map(|index| ExteriorSurfaceInfo {
+                surface_id: index as u32,
+                state_index: index,
+                input_index: index,
+                area_m2: 10.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 0.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.0,
+                baseline_conductance_w_k: 10.0,
+                absorptance: 0.7,
+                boundary_category: None,
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 0.0,
+                sky_dome_factor: 1.0,
+            })
+            .collect();
+        let config = ThermalSolverConfig {
+            exterior_surfaces,
+            infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver =
+            ThermalSolver::new(model, wiring, config, 60.0, &env, 22.0).expect("solver builds");
+        let ports = PortSlots::default();
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        solver.prepare_inputs(&ports, &env).expect("prepare");
+        solver.integrate(&ports, &env, &mut out).expect("integrate");
+        let snapshot = solver.snapshot_state();
+        assert_eq!(
+            snapshot.last_coupling.len(),
+            n,
+            "precondition: one infiltration and sixteen exterior LWR couplings are active"
+        );
+
+        let cloned_solver = solver.clone();
+        for (label, candidate) in [("original", &solver), ("clone", &cloned_solver)] {
+            let before = hares_types::alloc_count::thread_allocations()
+                .expect("the test build installs the counting allocator");
+            candidate
+                .validate_snapshot(&snapshot)
+                .expect("valid snapshot must pass");
+            let after = hares_types::alloc_count::thread_allocations()
+                .expect("the test build installs the counting allocator");
+
+            assert_eq!(
+                after - before,
+                0,
+                "{label} successful validation allocated with {n} supported column couplings"
+            );
+        }
     }
 
     #[test]
@@ -13919,7 +14383,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 5)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![1],
-            ground_temp_input_depths_m: vec![0.5],
+            ground_drivers: vec![crate::boundary_rc::GroundDriver::legacy_kusuda(0.5)],
             solar_input_indices: HashMap::from([(20_u32, 4_usize)]),
             c_zone_j_k: HashMap::from([(ZoneId(1), c_zone)]),
             ..Default::default()
@@ -15169,7 +15633,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: EMISSIVITY_DEFAULT,
             exterior_emissivity: EMISSIVITY_DEFAULT,
-            foundation_depth_m: 0.0,
+            ground_driver: crate::boundary_rc::GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,
@@ -15545,6 +16009,366 @@ mod tests {
         );
     }
 
+    /// A reconstructed Kiva interface reads an already-populated legacy
+    /// ground column rather than the zero-initialized input vector.
+    #[test]
+    fn mixed_legacy_and_kiva_ground_inputs_are_seeded_before_coupling() {
+        let mut env = env_for_temp(20.0, 15.0);
+        env.weather.ground_t_amplitude_c = 8.0;
+        let model = StateSpaceModel::from_continuous(
+            &DMatrix::from_row_slice(1, 1, &[-0.01]),
+            &DMatrix::from_row_slice(1, 3, &[0.02, 0.03, 0.1]),
+            60.0,
+            &OutputMapping {
+                output_count: 1,
+                node_to_output: vec![(0, 0, 1.0)],
+                input_to_output: Vec::new(),
+            },
+        )
+        .expect("mixed-driver model");
+        let kiva_driver = crate::boundary_rc::GroundDriver::kiva_interface(
+            0,
+            hares_physics::kiva_2d::FoundationFace::Floor,
+        );
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 2)]),
+            ground_temp_input_indices: vec![0, 1],
+            ground_drivers: vec![
+                crate::boundary_rc::GroundDriver::legacy_kusuda(1.0),
+                kiva_driver,
+            ],
+            c_zone_j_k: HashMap::from([(ZoneId(1), 1_000.0)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            ground_domains: vec![KivaGroundDomainConfig {
+                domain: hares_physics::kiva_2d::GroundDomain2DConfig::new(
+                    48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                ),
+                initialization: GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: 10.0,
+                        amplitude_c: 0.0,
+                        phase_day: 35.0,
+                        day_of_year: 1.0,
+                    },
+                ),
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+                local_wind_factor: 1.0,
+            }],
+            ground_interfaces: vec![GroundInterface {
+                driver: kiva_driver,
+                state_index: 0,
+                conductance_w_k: 4.0,
+                reconstruction: Some(GroundInterfaceReconstruction {
+                    temp_from_state: vec![(0, 0.5)],
+                    temp_from_ext: vec![(0, 0.25), (1, 0.25)],
+                    cross_sources: Vec::new(),
+                }),
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
+            .expect("mixed legacy and Kiva solver");
+        let before_x = solver.state_vector().to_vec();
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver
+            .prepare_inputs(&ports, &env)
+            .expect("mixed-driver prepare");
+        let prepared = solver.snapshot_state();
+        let legacy_temperature_c = hares_physics::ground::kusuda_achenbach_temp(
+            1.0,
+            env.weather.day_of_year,
+            env.weather.ground_t_mean_c,
+            env.weather.ground_t_amplitude_c,
+            env.weather.ground_phase_day,
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        );
+        assert!(
+            (prepared.last_u[0] - legacy_temperature_c).abs() < 1.0e-12,
+            "the legacy driver must be populated from Kusuda"
+        );
+        let domain = solver.ground_domain(0).expect("Kiva domain");
+        let soil_conductance = domain
+            .face_flux_conductance_w_k(hares_physics::kiva_2d::FoundationFace::Floor)
+            .expect("soil conductance");
+        let soil_temperature = domain
+            .face_cell_temperature_c(hares_physics::kiva_2d::FoundationFace::Floor)
+            .expect("soil temperature");
+        let base = 0.5 * before_x[0] + 0.25 * legacy_temperature_c;
+        let expected = (soil_conductance * soil_temperature + 4.0 * base)
+            / (soil_conductance + 4.0 - 4.0 * 0.25);
+        assert!(
+            (prepared.last_u[1] - expected).abs() < 1.0e-9,
+            "the coupled Kiva temperature must read the populated legacy input: got {}, expected {expected}",
+            prepared.last_u[1]
+        );
+    }
+
+    /// A late-arrival delta that makes a cross-source Kiva driver solve
+    /// non-finite routes into the existing degraded fallback instead of
+    /// panicking or aborting the caller.
+    #[test]
+    fn ideal_capacity_degrades_cleanly_on_non_finite_cross_source_late_delta() {
+        let env = env_for_temp(20.0, 15.0);
+        let model = StateSpaceModel::from_continuous(
+            &DMatrix::from_row_slice(1, 1, &[-10.0 / 200_000.0]),
+            &DMatrix::from_row_slice(1, 2, &[10.0 / 200_000.0, 1.0 / 200_000.0]),
+            60.0,
+            &OutputMapping {
+                output_count: 1,
+                node_to_output: vec![(0, 0, 1.0)],
+                input_to_output: Vec::new(),
+            },
+        )
+        .expect("cross-source model");
+        let kiva_driver = crate::boundary_rc::GroundDriver::kiva_interface(
+            0,
+            hares_physics::kiva_2d::FoundationFace::Floor,
+        );
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            ground_temp_input_indices: vec![0],
+            ground_drivers: vec![kiva_driver],
+            c_zone_j_k: HashMap::from([(ZoneId(1), 200_000.0)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            ideal_capacity_degraded_threshold: 1,
+            ground_domains: vec![KivaGroundDomainConfig {
+                domain: hares_physics::kiva_2d::GroundDomain2DConfig::new(
+                    48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                ),
+                initialization: GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: 10.0,
+                        amplitude_c: 0.0,
+                        phase_day: 35.0,
+                        day_of_year: 1.0,
+                    },
+                ),
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+                local_wind_factor: 1.0,
+            }],
+            ground_interfaces: vec![GroundInterface {
+                driver: kiva_driver,
+                state_index: 0,
+                conductance_w_k: 10.0,
+                reconstruction: Some(GroundInterfaceReconstruction {
+                    temp_from_state: vec![(0, 1.0)],
+                    temp_from_ext: Vec::new(),
+                    cross_sources: vec![(1, 0.5)],
+                }),
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
+            .expect("cross-source solver");
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &env).expect("prepare");
+        let first = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert!(first.is_finite(), "the baseline solve is finite");
+        let last_good = *solver
+            .last_good_capacity_w
+            .get(&ZoneId(1))
+            .expect("the baseline solve records a last-good capacity");
+
+        solver.late_non_hvac_port_input_delta[1] = f64::INFINITY;
+        let degraded = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert_eq!(
+            degraded, last_good,
+            "the failed cross-source refresh falls back to the last-good capacity"
+        );
+        assert!(
+            solver.ideal_capacity_degraded_zones.contains(&ZoneId(1)),
+            "the failed refresh marks the zone degraded"
+        );
+    }
+
+    #[test]
+    fn buoyancy_corrected_kiva_step_closes_raw_interface_energy() {
+        let env = env_for_temp(20.0, 15.0);
+        // The ground column is G * M_FI / C_i, and each diagonal decay uses
+        // the corresponding ground-path conductance over capacitance.
+        let model = StateSpaceModel::from_continuous(
+            &DMatrix::from_row_slice(2, 2, &[-0.002, 0.0, 0.0, -0.0002]),
+            &DMatrix::from_row_slice(2, 3, &[0.002, 0.0, 0.001, 0.0002, 0.0002, 0.0]),
+            60.0,
+            &OutputMapping {
+                output_count: 1,
+                node_to_output: vec![(0, 0, 1.0)],
+                input_to_output: Vec::new(),
+            },
+        )
+        .expect("buoyancy energy model");
+        let kiva_driver = crate::boundary_rc::GroundDriver::kiva_interface(
+            0,
+            hares_physics::kiva_2d::FoundationFace::Floor,
+        );
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 2)]),
+            ground_temp_input_indices: vec![0],
+            ground_drivers: vec![kiva_driver],
+            c_zone_j_k: HashMap::from([(ZoneId(1), 1_000.0)]),
+            node_capacitances: HashMap::from([
+                (crate::NodeId(0), 1_000.0),
+                (crate::NodeId(1), 5_000.0),
+            ]),
+            node_index: HashMap::from([(crate::NodeId(0), 0), (crate::NodeId(1), 1)]),
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            floor_buoyancy_surfaces: vec![crate::FloorBuoyancySurface {
+                surface_input_col: 1,
+                zone_state_row: 0,
+                zone_input_col: 2,
+                diagnostic_index: None,
+                area_m2: 20.0,
+                c_up_w_m2_k43: 1.52,
+                h_static_w_m2_k: 0.948,
+                x_thresh_k: (0.948_f64 / 1.52_f64).powi(3),
+                r_th_k_w: 0.01,
+                temp_from_state: vec![(1, 1.0)],
+                temp_from_ext: Vec::new(),
+                cross_surface_inputs: Vec::new(),
+            }],
+            ground_domains: vec![KivaGroundDomainConfig {
+                domain: hares_physics::kiva_2d::GroundDomain2DConfig::new(
+                    48.0, 28.0, 0.0, 1.5, 0.05, 10.0,
+                ),
+                initialization: GroundDomainInitialization::ApproximateHarmonic(
+                    hares_physics::kiva_2d::HarmonicWeather {
+                        mean_ground_temp_c: 10.0,
+                        amplitude_c: 0.0,
+                        phase_day: 35.0,
+                        day_of_year: 1.0,
+                    },
+                ),
+                floor_surface_resistance_m2_k_w: 0.17,
+                wall_surface_resistance_m2_k_w: 0.17,
+                local_wind_factor: 1.0,
+            }],
+            ground_interfaces: vec![GroundInterface {
+                driver: kiva_driver,
+                state_index: 0,
+                conductance_w_k: 4.0,
+                reconstruction: Some(GroundInterfaceReconstruction {
+                    temp_from_state: vec![(0, 0.5), (1, 0.25)],
+                    temp_from_ext: vec![(0, 0.25)],
+                    cross_sources: vec![(1, 0.01)],
+                }),
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
+            .expect("buoyancy energy solver");
+        solver.x = DVector::from_vec(vec![20.0, 20.0]);
+        let before_x = solver.x.clone();
+        let before_hares = 1_000.0 * before_x[0] + 5_000.0 * before_x[1];
+        let before_soil = solver.ground_domain(0).unwrap().stored_energy_j();
+        let mut u = DVector::zeros(3);
+        solver.apply_outdoor_inputs(&mut u, &env).unwrap();
+        u[1] = 50_000.0;
+        solver
+            .apply_floor_buoyancy_forcing(&mut u)
+            .expect("active buoyancy projection");
+        assert!(
+            solver.floor_buoyancy_flux_buf[0].abs() > 0.0,
+            "the fixture must apply a nonzero buoyancy transfer"
+        );
+        solver.refresh_kiva_ground_temperatures(&mut u).unwrap();
+        let soil_conductance = solver
+            .ground_domain(0)
+            .unwrap()
+            .face_flux_conductance_w_k(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let soil_temperature = solver
+            .ground_domain(0)
+            .unwrap()
+            .face_cell_temperature_c(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap();
+        let base = 0.5 * before_x[0] + 0.25 * before_x[1] + 0.01 * u[1];
+        let expected_driver = (soil_conductance * soil_temperature + 4.0 * base)
+            / (soil_conductance + 4.0 - 4.0 * 0.25);
+        assert!(
+            (u[0] - expected_driver).abs() < 1.0e-9,
+            "the ground driver must be refreshed after buoyancy: got {}, expected {expected_driver}",
+            u[0]
+        );
+        let probe_template = solver.clone();
+        solver
+            .ground_system
+            .advance(&before_x, &u, 60.0, &env, 0)
+            .expect("committed Kiva advance");
+        let domain = solver.ground_domain(0).unwrap();
+        let applied_interface_j = domain
+            .face_heat_flow_w(hares_physics::kiva_2d::FoundationFace::Floor)
+            .unwrap()
+            * 60.0;
+        let soil_delta_j = domain.stored_energy_j() - before_soil;
+        let outcome = solver.last_ground_domain_outcome(0).unwrap();
+        assert!(
+            (soil_delta_j - outcome.net_boundary_energy_j).abs()
+                <= 1.0e-9 * soil_delta_j.abs().max(1.0),
+            "the soil domain must close its own boundary energy"
+        );
+        let raw_next = solver.model.step(&before_x, &u);
+        let raw_after_hares = 1_000.0 * raw_next[0] + 5_000.0 * raw_next[1];
+        // Determine the zero-flux ground input from two independent cloned
+        // advances. Keeping every source in this control isolates the ground
+        // contribution without charging sibling heat to the soil.
+        let flux_at = |ground_temperature_c: f64| {
+            let mut probe = probe_template.clone();
+            let mut probe_u = u.clone();
+            probe_u[0] = ground_temperature_c;
+            probe
+                .ground_system
+                .advance(&before_x, &probe_u, 60.0, &env, 0)
+                .expect("neutral-ground probe");
+            probe
+                .ground_domain(0)
+                .unwrap()
+                .face_heat_flow_w(hares_physics::kiva_2d::FoundationFace::Floor)
+                .unwrap()
+        };
+        let flux_zero = flux_at(0.0);
+        let flux_one = flux_at(1.0);
+        let slope = flux_one - flux_zero;
+        assert!(
+            slope.abs() > 1.0e-9,
+            "the ground flux must depend on its input"
+        );
+        let neutral_temperature_c = -flux_zero / slope;
+        let mut neutral_ground = u.clone();
+        neutral_ground[0] = neutral_temperature_c;
+        let raw_next_neutral_ground = solver.model.step(&before_x, &neutral_ground);
+        let raw_after_neutral_ground =
+            1_000.0 * raw_next_neutral_ground[0] + 5_000.0 * raw_next_neutral_ground[1];
+        let ground_only_delta = raw_after_hares - raw_after_neutral_ground;
+        let scale =
+            (raw_after_hares.abs() + before_hares.abs() + applied_interface_j.abs()).max(1.0);
+        assert!(
+            (ground_only_delta + applied_interface_j).abs() <= 1.0e-8 * scale,
+            "raw RC-network plus soil interface energy must close: residual={:.6e}, ground_delta={ground_only_delta:.6e}, applied={applied_interface_j:.6e}, neutral={neutral_temperature_c}, flux_zero={flux_zero}, flux_one={flux_one}, raw={raw_next:?}, neutral_raw={raw_next_neutral_ground:?}, b_ground={:?}",
+            ground_only_delta + applied_interface_j,
+            (solver.model.b_eff()[(0, 0)], solver.model.b_eff()[(1, 0)])
+        );
+    }
+
     /// The wiring columns and the deepest-depth diagnostic read the flat
     /// ground-temperature registry, and the values match a direct Kusuda
     /// evaluation bit for bit.
@@ -15559,9 +16383,9 @@ mod tests {
                 crate::thermal_solver::config::BoundaryDiagnosticInfo::SteadyState {
                     zone_id: ZoneId(1),
                     ua_w_k: 20.0,
-                    driving_temp: DrivingTemp::Ground {
-                        depth_m: diagnostic_depth_m,
-                    },
+                    driving_temp: DrivingTemp::Ground(
+                        crate::boundary_rc::GroundDriver::legacy_kusuda(diagnostic_depth_m),
+                    ),
                     category: BoundaryCategory::Floor,
                 },
             ],
@@ -15577,24 +16401,26 @@ mod tests {
 
         assert_eq!(
             solver.cached_ground_temps_c.len(),
-            solver.wiring.ground_temp_input_depths_m.len()
+            solver.wiring.ground_drivers.len()
         );
-        for (cached, depth_m) in solver
-            .cached_ground_temps_c
-            .iter()
-            .zip(solver.wiring.ground_temp_input_depths_m.iter())
-        {
+        for (cached, depth_m) in solver.cached_ground_temps_c.iter().zip(
+            solver
+                .wiring
+                .ground_drivers
+                .iter()
+                .filter_map(|d| d.legacy_depth_m()),
+        ) {
             assert_eq!(
                 cached.to_bits(),
-                direct_ground_temp(&env, *depth_m).to_bits(),
+                direct_ground_temp(&env, depth_m).to_bits(),
                 "wiring depth {depth_m} must match the direct Kusuda evaluation"
             );
         }
         let deepest = solver
             .wiring
-            .ground_temp_input_depths_m
+            .ground_drivers
             .iter()
-            .copied()
+            .filter_map(|d| d.legacy_depth_m())
             .fold(0.0_f64, f64::max);
         assert_eq!(
             solver.component_gains().driving_ground_temp_c.to_bits(),
@@ -15644,7 +16470,9 @@ mod tests {
                     rad_res_k_w: 250.0,
                     solar_absorptance: 0.0,
                     is_floor: true,
-                    driving_temp: Some(DrivingTemp::Ground { depth_m }),
+                    driving_temp: Some(DrivingTemp::Ground(
+                        crate::boundary_rc::GroundDriver::legacy_kusuda(depth_m),
+                    )),
                 },
                 InteriorSurfaceInfo {
                     state_index: 2,
@@ -15688,7 +16516,7 @@ mod tests {
             solver.interior_surface_temps = vec![vec![20.0, 20.0]];
             solver.interior_surface_prev_temps = vec![vec![20.0, 20.0]];
             let mut u = DVector::zeros(solver.model.input_dim());
-            solver.apply_interior_longwave_inputs(&mut u, env);
+            solver.apply_interior_longwave_inputs(&mut u, env).unwrap();
             u
         };
 
@@ -16350,7 +17178,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::from([(ZoneId(1), cz)]),
@@ -16399,6 +17227,8 @@ mod tests {
                 cross_surface_inputs: vec![],
             }],
             ideal_capacity_degraded_threshold: 3,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         };
         let env = env_for_temp(24.0, 30.0);
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 24.0).unwrap();
@@ -16972,7 +17802,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![0],
-            ground_temp_input_depths_m: vec![0.0],
+            ground_drivers: vec![crate::boundary_rc::GroundDriver::legacy_kusuda(0.0)],
             c_zone_j_k: HashMap::from([(ZoneId(1), c1), (ZoneId(2), c2)]),
             ..StateSpaceWiring::default()
         };
@@ -17465,7 +18295,9 @@ mod tests {
         solver.solve_tail_calls = 0;
 
         assert!(
-            solver.refresh_prepared_port_inputs(&current_ports, &env),
+            solver
+                .refresh_prepared_port_inputs(&current_ports, &env)
+                .expect("the refresh returns"),
             "the floor-buoyancy refresh succeeds"
         );
         let refreshed = solver.snapshot_state();
@@ -17523,12 +18355,20 @@ mod tests {
         current_ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
         solver.prepare_inputs(&ports, &env).unwrap();
 
-        assert!(solver.refresh_prepared_port_inputs(&current_ports, &env));
+        assert!(
+            solver
+                .refresh_prepared_port_inputs(&current_ports, &env)
+                .expect("the refresh returns")
+        );
         let first = solver.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
         assert!(first.is_finite());
 
         current_ports.thermal[0].add(50.0, 0.0, 0.0, ThermalCategory::InternalGain);
-        assert!(solver.refresh_prepared_port_inputs(&current_ports, &env));
+        assert!(
+            solver
+                .refresh_prepared_port_inputs(&current_ports, &env)
+                .expect("the refresh returns")
+        );
         let gain_hits_before = solver.solve_scratch.gain_cache_hits();
         let response_misses_before = solver.floor_buoyancy_single_response_misses;
         let fold_misses_before = solver.floor_buoyancy_single_fold_misses;
@@ -17593,7 +18433,9 @@ mod tests {
         current_ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
 
         assert!(
-            solver.refresh_prepared_port_inputs_retaining_late_delta(&current_ports, &env),
+            solver
+                .refresh_prepared_port_inputs_retaining_late_delta(&current_ports, &env)
+                .expect("the refresh returns"),
             "changed pre-thermal ports must refresh the prepared background"
         );
         let refreshed = solver.snapshot_state();
@@ -17614,7 +18456,9 @@ mod tests {
         );
 
         assert!(
-            !solver.refresh_prepared_port_inputs_retaining_late_delta(&current_ports, &env),
+            !solver
+                .refresh_prepared_port_inputs_retaining_late_delta(&current_ports, &env)
+                .expect("the refresh returns"),
             "an unchanged retained refresh must not re-solve"
         );
         assert_eq!(
@@ -17624,7 +18468,9 @@ mod tests {
         );
 
         assert!(
-            solver.refresh_prepared_port_inputs(&current_ports, &env),
+            solver
+                .refresh_prepared_port_inputs(&current_ports, &env)
+                .expect("the refresh returns"),
             "a nonzero retained late delta still triggers the clearing refresh"
         );
         assert!(

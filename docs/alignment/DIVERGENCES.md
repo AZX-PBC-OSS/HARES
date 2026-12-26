@@ -583,9 +583,12 @@ the references' differing scopes.
   scope; HARES keeps the deeper upstream physics (the constructions and
   film coefficients OS-HPXML builds). No HARES change
   is made toward OCHRE's numbers.
-- **Documented bound:** the fixture's bands in `tests/parity/mod.rs` are
-  the measured residuals plus margin: 23.1 % HVAC energy, 21.9 % total
-  site.
+- **Documented bound:** the fixture's bands in `tests/parity/metrics.rs`
+  (`fixture_rule`) lock each side within 2 % of its measured anchor through a
+  two-sided `RecordedDivergence`: 4.795982477248857 kWh actual against
+  6.383620372011027 kWh reference for HVAC energy, and 5.11634226877695 kWh
+  against 6.703980163539126 kWh for total site (measured divergences of about
+  24.9 % and 23.7 %).
 - **Pinning tests:** the corpus's drift lock
   (`parity::parity_outputs_against_reference_corpus`, which fails when
   the residual leaves the documented bound),
@@ -946,7 +949,11 @@ the references' differing scopes.
   evaluated on the same zero-allocation ground-temperature cache: the
   slab's ground temperature is the Kusuda term at `z_eq` (about 1.6 m for
   a slab-on-grade), still seeded by the EPW table, rather than the 0.5 m
-  shallow node the legacy F-factor path read.
+  shallow node the legacy F-factor path read. **Superseded in the live
+  production path by D-069** for HPXML slabs and below-grade foundation
+  walls, whose Kiva domains initialize from the daily weather history; the
+  EPW ground-table seeding remains for the legacy Kusuda cache and this
+  entry remains the historical record.
 - **Justification:** class (a): the reference derives its ground
   temperature from an air-based DOE-2 correlation and does not read the
   EPW's ground table. The EPW table is the OS-HPXML v1.12.0 source;
@@ -2162,8 +2169,13 @@ the references' differing scopes.
   node. Measured, a 7 ft Heated Basement slab (`~849 ft2`) resolved
   `99.30 W/K` (`U = 1.259 W/(m2*K)`); separately, a `1200 ft2`
   slab-on-grade reached `~1.76x` its ASHRAE F-factor nominal.
-- **HARES behavior (since this change):** `iso13370_slab_ground`
-  (hares-physics::ground) resolves the floor's total conductance from
+- **HARES behavior (since this change):** **Superseded in the live
+  production path by D-069**, which couples HPXML slabs to a compact 2D
+  Kiva domain; the ISO 13370 model and its `RValueSource::SlabIso13370`
+  label remain the analytical oracle and the label for a slab boundary
+  without a Kiva driver. In the former production assembly,
+  `iso13370_slab_ground` (hares-physics::ground) resolves the floor's
+  total conductance from
   ISO 13370:2017's reduced annual-harmonic method: the characteristic
   dimension `b_prime = A / (0.5 P)`, the floor build-up `r_f` (concrete
   plus carpet plus whole-slab insulation), the C0-continuous branch at
@@ -2179,7 +2191,8 @@ the references' differing scopes.
   cache as the boundary's foundation depth; the diagnostics report
   `R_total = R_fictitious + R_f + R_si` and `UA = A / R_total` under
   `RValueSource::SlabIso13370` while the StarMesh network keeps the
-  convection-only interior film. `f2_ashrae_90_1` carries the full ASHRAE
+  convection-only interior film; production Kiva-coupled slabs report
+  `RValueSource::KivaSlab` with their real layers. `f2_ashrae_90_1` carries the full ASHRAE
   90.1-2022 Table A6.3.1-1 API; the legacy scalar `f2_coefficient` is
   retained for backwards compatibility and delegates to the `24 in.
   vertical` row. A buried `FoundationWall`'s own ISO `U_bw`, flux-weighted
@@ -2209,7 +2222,8 @@ the references' differing scopes.
 - **Pinning tests:** `crates/hares-physics` (the ISO 13370 analytical
   oracles and the Table A6.3.1-1 rows), `crates/hares-core/tests/
   envelope_assembly_r.rs` and `resolved_model.rs` (the concrete/dirt
-  assembly and the `ISO 13370 slab` read-back), `crates/hares-envelope/src/
+  assembly and the live `Kiva 2D slab` read-back; `SlabIso13370` remains
+  only for a slab boundary without a Kiva driver), `crates/hares-envelope/src/
   boundary_rc.rs` and `tests/structural_envelope_oracle.rs` (the dirt-floor
   radiative participation and controlled-DC StarMesh conductance),
   `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
@@ -2510,7 +2524,12 @@ the references' differing scopes.
   non-ground interzonal walls and left basement windows and doors attached
   to a ground boundary, where the natural-ventilation opening builder drops
   them.
-- **HARES behavior (since this change):** the HPXML parser resolves each
+- **HARES behavior (since this change):** **Superseded in the live
+  production path by D-069**, which couples HPXML below-grade foundation
+  walls to a compact 2D Kiva domain; the ISO wall model and its
+  `RValueSource::FoundationWallIso13370` label remain the analytical oracle
+  and the label for a wall boundary without a Kiva driver. In the former
+  production assembly, the HPXML parser resolves each
   `<FoundationWall>` into a typed pure-SI construction (all eight
   OpenStudio-HPXML v1.12.0 `<Type>` structures, the interior finish, and the
   exterior/interior insulation intervals intersected with the strip), splits
@@ -2527,7 +2546,8 @@ the references' differing scopes.
   slab depth and distributes it by steady-state conductance, so a multi-wall
   basement does not receive one perimeter term per wall. The dwelling reports the wall
   under `RValueSource::FoundationWallIso13370` and excludes the below-grade
-  strip from `EnvelopeScales`.
+  strip from `EnvelopeScales`; production Kiva-coupled walls report
+  `RValueSource::KivaFoundationWall` with their real layers.
 - **Justification:** class (a) with a class (b) component. OCHRE's static
   soil table is simpler and consistent with its controls-first design goal;
   HARES follows ISO 13370:2017, the standard ASHRAE 90.1 and EnergyPlus
@@ -2568,11 +2588,12 @@ the references' differing scopes.
   `crates/hares-input/src/hpxml/foundation_wall_thermal.rs` (the eight
   structure types, the assembly-R strip, and the insulation interval
   intersection), `crates/hares-core/tests/envelope_assembly_r.rs`
-  (`star_mesh_foundation_walls_match_the_iso_ground_group`,
-  `ground_foundation_wall_resolves_through_iso13370_ground_model`,
-  `unrelated_conditioned_slab_does_not_change_the_basement_ground_model`),
+  (`slab_resolves_through_kiva_ground_model`,
+  `ground_foundation_wall_resolves_through_kiva_ground_model`,
+  `unrelated_conditioned_slab_does_not_change_the_basement_ground_model`,
+  and `foundation_groups_assemble_kiva_domains`),
   `crates/hares-core/src/dwelling/envelope_lut.rs`
-  (`connected_walls_keep_their_own_steady_state_burial_depths`),
+  (`connected_walls_keep_their_own_material_layers`),
   `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
   suite.
 
@@ -3837,3 +3858,182 @@ the references' differing scopes.
 - **Justification:** class (c), architecture and input-scope convention. HPXML supplies no electric portable-heater performance parameters, so a typed class with explicit rated power and siting represents the physical plug load directly without pretending it is central space-conditioning equipment.
 - **Measured impact:** no golden manifest payload moves; all twelve keep bitwise-identical payloads and are re-captured only for defaults provenance and git head metadata. The behavior is pinned by the dedicated equipment, physics, interlock, end-use, allocation, and Python tests listed in the Portable Heater physics decision in [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md).
 - **Pinning tests:** `crates/hares-equipment/src/portable_heater.rs`, `crates/hares-physics/src/zip.rs`, `tests/live_equipment_continuity/{portable_heater,cross_domain}.rs`, `crates/hares-core/tests/companion_interlock.rs`, `crates/hares-core/tests/natural_ventilation_stack.rs`, `crates/hares-core/tests/end_use_rollup.rs`, `crates/hares-core/tests/whole_step_allocation.rs`, `tests/python/test_equipment_zip_voltage_response.py`, `tests/python/test_py_equipment_continuity.py`, `tests/python/test_py_equipment_mutation.py`, and `tests/python/test_py_dwelling_integration.py`.
+
+---
+
+## D-069: A foundation group's ground coupling is a compact two-dimensional Kiva ADI domain
+
+- **Quantity:** how a slab floor and a below-grade foundation wall exchange
+  heat with the soil, and which soil properties and exterior grade conditions
+  drive that exchange.
+- **Reference behavior:** OCHRE routes every foundation floor and
+  ground-coupled wall through its static construction table: a `Soil-12in`
+  layer with a real `235.143 kJ/(m^2*K)` capacitor plus `FBaseWall-FicR` /
+  `UFBaseWall-FicR` fictitious ground resistance, and it applies a
+  geometry-independent floor material resistance (`Foundation Floor,
+  Uninsulated`, `R_mat = 0.970132 m2*K/W`) with no below-grade wall split.
+  The pre-change HARES path resolved HPXML slabs through an ISO 13370 reduced
+  annual-harmonic soil resistance and `z_eq` virtual depth (D-043) and
+  ground-coupled walls through the ISO 13370 below-grade wall equations
+  (D-048), with the EPW shallow ground table seeding the Kusuda ground
+  temperature cache (D-018). OpenStudio-HPXML and EnergyPlus resolve a
+  foundation through a two-dimensional Kiva ground domain driven by the
+  HPXML `<Soil>` conductivity and diffusivity, and their cached `in.idf`
+  `Foundation:Kiva:Settings` carries the EnergyPlus soil density and
+  specific heat.
+- **HARES behavior (since this change):** `crates/hares-physics/src/kiva_2d.rs`
+  implements a compact 2D finite-volume ground domain with Peaceman-Rachford
+  ADI. One deterministic `GroundDomain2D` is built per connected foundation
+  group in boundary construction order. Connected walls must agree on one
+  burial depth and connected slabs without walls must agree on one burial
+  depth, both within a machine round-off envelope; wall-wall and slab-slab
+  conflicts fail closed. A connected slab whose resolved burial depth matches
+  the uniform wall depth times `min(1, wall length / exposed perimeter)`,
+  equivalently `min(wall_depth, total_below_grade_wall_area /
+  slab_exposed_perimeter)`, is accepted as the parser's walkout dilution; any
+  other wall-slab depth mismatch fails closed naming the wall, slab, both
+  depths, and the expected depth. When walls are present the single domain
+  uses the maximum of the uniform wall depth and all slab depths; explicit
+  per-member-depth domains are deferred. The domain uses characteristic length
+  `L_p = A / P_exposed`, a 40 m adiabatic far field, a 40 m adiabatic deep
+  boundary, a graded mesh from 0.2 m with growth ratios capped at 3.0, and
+  preallocated normalized ADI factors cached on the exact timestep and
+  boundary bits within 8 KiB per domain; step solves use temperature
+  differences so a uniform neutral field stays bit for bit unchanged, and
+  initialization uses a banded Cholesky factorization that reuses one
+  call-local scratch across all five solves, evaluates the residual with the
+  five-point stencil and reciprocal pivot scaling, and runs a damped Newton
+  grade linearisation whose outer-iteration count is reported on
+  `InitializationReport`. JSON encodes the ground-domain temperature vectors
+  as packed little-endian `f64` bit patterns in padded standard base64 while
+  postcard and the schema-reflection trace keep plain `Vec<f64>`. Grade
+  convection uses the shared HARES DOE-2 correlation at 0.03 m with `Rough`
+  roughness, solar absorptance 0.9, emissivity 0.9, absorbed horizontal solar
+  `0.9 * GHI`, and sky longwave exchange. Soil defaults to the physical HPXML
+  `<Soil>` conductivity and diffusivity (`rho * cp = k / alpha`) and never to
+  OpenStudio's 0.1 Btu/(lb*F) default; the optional
+  `soil_volumetric_heat_capacity_j_m3_k` override threads through `Building`,
+  `DwellingConfig`, the reserved `envelope` override namespace, and the
+  Python stub, failing closed on invalid values. Each domain initializes from
+  daily weather history with an annual-mean dry-bulb deep-ground steady
+  baseline and four 30-day block-averaged lead-in steps (zero solar and a
+  seasonal indoor boundary) covering `start_day - 120` through `start_day`;
+  non-annual histories use the explicitly labeled approximate harmonic
+  fallback. Slabs keep their real
+  concrete, carpet, and whole-slab insulation layers and below-grade walls
+  keep their typed structure, insulation, and finish layers, with no ISO
+  `r_fictitious` or `z_eq`; programmatic `Floor` boundaries and BESTEST stay
+  on `GroundDriver::LegacyKusuda`, and the ISO 13370 functions remain
+  analytical oracles. Per-step coupling advances HARES against the
+  start-of-step interface temperature, applies the exact equal-and-opposite
+  exterior-face flux to the mapped soil face, and advances the domain by
+  exact `dt_s` only during a committed integrate, with bitwise rollback on a
+  failed step. `ThermalSnapshot` persists soil temperatures and pending
+  interface state in construction order under `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+  10 and `CHECKPOINT_VERSION` 41, rejecting older checkpoints; the
+  air-conditioner and heat-pump-heater checkpoints advance from versions 9 and
+  10 to 10 and 11 to persist `startup_reset_count`. The resolved
+  read-back reports `RValueSource::KivaSlab` and
+  `RValueSource::KivaFoundationWall` with the real layer stacks. There is no
+  hidden compatibility toggle.
+- **Justification:** class (a) with a class (b) component. OCHRE's static
+  soil table and reduced ISO annual-harmonic path are simpler and consistent
+  with OCHRE's controls-first design goal; HARES follows the deeper
+  two-dimensional Kiva formulation EnergyPlus itself uses and the physical
+  HPXML soil properties rather than a fixed soil default. D-018, D-043, and
+  D-048 remain the record of the ground-temperature-seeding and ISO
+  reduced-model decisions they superseded in the production path, and their
+  ISO 13370 functions stay as analytical oracles the 2D kernel is verified
+  against.
+- **Measured impact:** all twelve golden manifests pass `frame_golden
+  compare-all` in the default and `-F dst` lanes; ten manifests moved and were
+  recaptured from a clean committed tree with `git_dirty=false`
+  (`consumer_shape_900s`, `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`, `full_year_900s_dst`,
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, and `weather_wrap_900s`), while
+  `fleet_same_offset_300s` and `resstock_2025_fleet` stay bitwise identical.
+  Full movements are in `docs/python.md` under "Numeric changes". The
+  annual-mean deep-ground baseline and four-block seasonal lead-in repair the
+  former spring/summer start cooling collapse; all 13 Rust parity fixtures and
+  BESTEST (0-ULP unchanged on explicit-material and programmatic `Floor`
+  boundaries) pass, with the recorded 2 percent two-sided parity anchors
+  re-anchored to the measurements with the 2D Kiva ground domains. On the
+  external 42-home `DSE = 1.0` EnergyPlus comparison recorded for the
+  pre-repair full-year
+  runs all 42 homes scored `ok`: the pre-DSE cooling-load median residual is
+  +0.53 percent for all 19 Slab homes (-0.36 percent over the 4 natural
+  `DSE = 1.0` Slab homes) and -7.76 percent for all 7 Heated Basement homes.
+  The post-repair 42-home `DSE = 1.0` EnergyPlus Tier 1B comparison scores 38
+  of 42 homes `ok`, matching the base count, with the same 4 pre-existing
+  adapter failures remaining unscored; `bldg0005659` is restored to `ok`, all
+  37 previously scored homes are unchanged from the prior branch head, and
+  research findings fall from 40 to 11 across all 42 homes (36 to 9 on the 37
+  previously scored). Delivered cooling residual versus EnergyPlus moves from
+  -17.19 to -1.60 percent, net electric from -6.71 to -2.61 percent, full
+  RMSE mean from 0.545640 to 0.505634 kW (31 improved, 7 worse), and mean
+  absolute NMBE from 7.96 to 3.40 percent. Delivered heating aggregate bias
+  moves from +0.41 to -4.84 percent (+0.28 to -4.87 percent on the 37
+  previously scored homes) while per-home heating mean absolute error
+  improves from 36.05 to 22.88 percent; the heating median abs error moves
+  from 9.60 to 10.91 percent, and 7 homes have higher full RMSE. Both
+  canonical NIST NZERTF Year 1 and Year 2 fixtures initialize and run with
+  converged warmups and zero health counters: Year 1 HVAC moves from 3227.253
+  to 3289.066 kWh (+1.92 percent), Year 2 HVAC from 3643.761 to 3583.448 kWh
+  (-1.66 percent), and Year 2 dehumidifier from 589.686 to 403.030 kWh
+  (-31.65 percent). Indoor 20-probe RMSE rises from 0.8286 to 0.9462 C
+  (Year 1) and from 1.0335 to 1.1217 C (Year 2), increasing the pre-existing
+  warm bias by about 0.11 and 0.10 C. The cz4a diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures from
+  the live run for the Kiva initialization repair: all 60 of 60 data rows
+  move, with the first step's zone 1 thermal gain moving from `11842.3` to
+  `11817.1` W. The Python 48 h BEopt
+  OCHRE trace records re-pin under the unchanged 2 percent two-sided margin
+  (48 h heating 22.7712 to 24.8884 kWh, worst 6 h 2.2492 to 2.1208 C, 48 h
+  mean 0.4836 to 0.4492 C, overnight worst 1.1470 to 1.1403 C, overnight mean
+  0.4600 to 0.4315 C), and the observe-build conditioned ideal winter oracle's
+  500 W ballpark heating bound moves to 600 W for the measured 489 W
+  compact-Kiva floor-coupling difference (total heating-mean delta 543 W).
+  Factorial attribution comparing physical HPXML
+  soil with the cached `in.idf` soil density times specific heat
+  (771371.0 J/(m^3*K)) moves `bldg0000644` from -21.06 to +6.65 percent
+  (delta +27.70 percentage points), `bldg0008423` from -12.09 to -6.19
+  percent (delta +5.90 points), and `bldg0049018` from -2.92 to +5.28 percent
+  (delta +8.21 points). The measured intrinsic Kiva cost is 0.72 microseconds
+  per `kiva_2d/adi_step` on the slab geometry, 0.92 microseconds per
+  `kiva_2d/adi_step_basement` on the 194-cell basement geometry, and 0.26
+  milliseconds for annual weather-history initialization. The full
+  interleaved screen round pairs 131 benchmarks with 0 regressions and 0
+  screen flags; the 3 new `kiva_2d` benchmarks are unpaired against base.
+  Host glibc 2.39 sensitive 3-round medians are `single_building/1_year`
+  1.138 (rounds 1.138, 1.145, 1.123; median within the 1.15 local guard),
+  `single_building/30_day` 1.118, `fleet_snapshot/json_snapshot/10` 1.068,
+  and `fleet_snapshot/json_snapshot/500` 1.020. CI image glibc 2.43 paired
+  runs give `fleet_snapshot/json_snapshot/500` 1.017 median across 10 rounds
+  (range 0.944-1.103) and `json_snapshot/100` 1.119 across 3 rounds. A host
+  glibc 2.39 3-round `json_snapshot/100` check saw two allocator-trim
+  outliers (1.290, 1.304, then 1.024), while fixed 10-round medians remained
+  1.085 on host glibc 2.39 and 1.102 under glibc 2.43, reflecting
+  per-process glibc trim/page-fault sensitivity in single rounds. Every
+  other measured median remains within the standing 1.20 gate with no
+  accepted-ratio exemptions and the local 1.15 guard unchanged.
+  The 1D zero-solar analytical amplitude and phase, 2D steady cross-check
+  against ISO `U_bf` and `U_bw`, steady fixed-point residual, cached-factor
+  rebuild parity, boundary energy closure across timestep and boundary
+  modes, insulation monotonicity, mesh and time-step refinement bounds,
+  start-date deep-mean and seasonal upper-layer regression coverage, and
+  bounded initialization outer iterations are pinned in the physics and
+  initialization suites.
+- **Pinning tests:** `crates/hares-physics/tests/kiva_2d_physics.rs`,
+  `crates/hares-physics/tests/kiva_2d_contracts.rs`,
+  `crates/hares-physics/tests/kiva_2d_initialization.rs`,
+  `crates/hares-physics/tests/kiva_2d_zero_alloc.rs`,
+  `crates/hares-envelope/tests/kiva_ground_coupling.rs`,
+  `crates/hares-envelope/tests/kiva_ground_zero_alloc.rs`,
+  `crates/hares-core/tests/checkpoint_resume.rs`,
+  `crates/hares-core/tests/whole_step_allocation.rs`,
+  `crates/hares-core/tests/checkpoint_restore_alloc.rs`,
+  `crates/hares-core/tests/envelope_assembly_r.rs`,
+  `crates/hares-core/tests/blueprint_validate.rs`,
+  `tests/python/test_kiva_soil_override.py`, and `frame_golden compare-all`
+  in the default and `-F dst` lanes.

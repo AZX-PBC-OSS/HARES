@@ -27,8 +27,8 @@ use super::{
     core_config::require_typed_with_source_context,
     duct_distribution::{
         DuctDistributionInputs, DuctDistributionSnapshot, DuctSeason, DynamicDuctDelivery,
-        DynamicDuctResolution, SimpleDynamicStep, evaluate_dynamic_step_delivery,
-        resolve_simple_heating_dynamic,
+        DynamicDuctResolution, SimpleDynamicStep, directional_duct_loss_w,
+        evaluate_dynamic_step_delivery, resolve_simple_heating_dynamic,
     },
     helpers::{
         HvacHelperTelemetryCaches, SimpleHeatingPreviewInputs, advance_simple_heating_dr_duration,
@@ -636,7 +636,7 @@ impl Equipment for ElectricFurnace {
                 duct_zone_sensible_w: total_sensible_w * duct_loss_fraction,
                 duct_zone_latent_w: 0.0,
                 infiltration_sensible_w: 0.0,
-                duct_loss_w: total_sensible_w * (1.0 - served_fraction),
+                duct_loss_w: directional_duct_loss_w(total_sensible_w * (1.0 - served_fraction)),
                 held_off: false,
             }),
             Some(resolution) => {
@@ -1703,7 +1703,7 @@ impl Equipment for GasFurnace {
                 duct_zone_sensible_w: total_sensible_w * duct_loss_fraction,
                 duct_zone_latent_w: 0.0,
                 infiltration_sensible_w: 0.0,
-                duct_loss_w: total_sensible_w * (1.0 - served_fraction),
+                duct_loss_w: directional_duct_loss_w(total_sensible_w * (1.0 - served_fraction)),
                 held_off: false,
             }),
             Some(resolution) => {
@@ -2401,7 +2401,7 @@ fn gas_furnace_default_telemetry() -> Telemetry {
     telemetry
 }
 
-const DUCT_LOSS_DESCRIPTION: &str = "Duct distribution loss: static gross capacity times (1 - DSE), or dynamic pre-duct delivery minus net conditioned delivery";
+const DUCT_LOSS_DESCRIPTION: &str = "Nonnegative duct distribution loss: static gross capacity times (1 - DSE), or dynamic pre-duct delivery minus net conditioned delivery, clamped at zero on a net gain";
 
 fn setpoint_telemetry_fields() -> Vec<TelemetryField> {
     vec![

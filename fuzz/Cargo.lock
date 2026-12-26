@@ -868,6 +868,7 @@ dependencies = [
 name = "hares-physics"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "chrono",
  "hares-types",
  "libm",

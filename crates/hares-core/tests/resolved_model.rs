@@ -285,16 +285,14 @@ fn resolved_model_reports_autosized_capacity() {
     assert_eq!(capacity.unit, hares_types::Unit::Watt);
 }
 
-/// Every non-slab opaque boundary's effective resistance equals the
-/// read-back's own layer series plus films to 1e-12 relative. An
-/// outside-facing boundary's series is every layer's resistance; a
-/// same-zone fin's is the EnergyPlus adiabatic zero-flux cut's kept-layer
-/// series (the cut layer scaled by its kept fraction), which the read-back
-/// reports. The diagnostic's total is that same series plus the films, so
-/// `sum(layers) + films == r_effective` holds for every non-slab opaque
-/// boundary. Slabs and ground-coupled ISO 13370 foundation walls report no
-/// layers and are excluded because their ISO reported total and StarMesh film
-/// use different interior film conventions.
+/// Every opaque boundary's effective resistance equals the read-back's own
+/// layer series plus films to 1e-12 relative, including the Kiva-coupled
+/// slab and below-grade foundation wall's real construction stacks. An
+/// outside-facing boundary's series is every layer's resistance; a same-zone
+/// fin's is the EnergyPlus adiabatic zero-flux cut's kept-layer series (the
+/// cut layer scaled by its kept fraction), which the read-back reports. The
+/// diagnostic's total is that same series plus the films, so
+/// `sum(layers) + films == r_effective` holds uniformly.
 #[test]
 fn resolved_layers_sum_to_the_boundary_resistance() {
     let dwelling =
@@ -306,16 +304,6 @@ fn resolved_layers_sum_to_the_boundary_resistance() {
     );
     let mut checked = 0;
     for boundary in &model.boundaries {
-        if boundary.kind == hares_input::hpxml::BoundaryType::Slab
-            || boundary.r_source == RValueSource::FoundationWallIso13370
-        {
-            assert!(
-                boundary.layers.is_empty(),
-                "an ISO 13370 boundary reports no layers (the plan's shape), got {}",
-                boundary.layers.len()
-            );
-            continue;
-        }
         if matches!(
             boundary.kind,
             hares_input::hpxml::BoundaryType::Window | hares_input::hpxml::BoundaryType::Skylight
@@ -2102,13 +2090,13 @@ fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
     );
     assert_eq!(
         foundation.r_source,
-        RValueSource::FoundationWallIso13370,
-        "the wall resolves through the ISO 13370 ground model"
+        RValueSource::KivaFoundationWall,
+        "the wall resolves through the Kiva 2D ground model"
     );
-    assert_eq!(foundation.r_source.label(), "ISO 13370 foundation wall");
+    assert_eq!(foundation.r_source.label(), "Kiva 2D foundation wall");
     assert!(
-        foundation.layers.is_empty(),
-        "the ISO 13370 wall reports its zone-to-ground resistance as a whole"
+        !foundation.layers.is_empty(),
+        "the Kiva wall keeps its real construction layers"
     );
     assert!(
         boundary("Window1").lut.is_none(),
@@ -2116,7 +2104,7 @@ fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
     );
     assert!(
         boundary("Slab1").lut.is_none(),
-        "a slab takes the ISO 13370 ground path"
+        "a slab takes the Kiva ground path"
     );
 
     let blueprint = DwellingBlueprint::from_config(cfg).expect("the blueprint builds");
@@ -2143,19 +2131,19 @@ fn resolved_boundary_lut_provenance_attaches_only_to_lut_backed_boundaries() {
 #[test]
 fn strict_envelope_lut_config_controls_real_dwelling_assembly() {
     let relaxed = Dwelling::from_config(config(&fixture("base.xml")))
-        .expect("the default policy accepts the ISO 13370 foundation wall");
+        .expect("the default policy accepts the Kiva foundation wall");
     assert!(
         !relaxed.resolved_model().warnings.iter().any(|warning| {
             warning.source.as_ref() == "envelope"
                 && warning.message.starts_with("envelope_lut")
                 && warning.message.contains("FoundationWall")
         }),
-        "the ISO 13370 foundation wall raises no construction-table warning"
+        "the Kiva foundation wall raises no construction-table warning"
     );
 
     let mut strict = config(&fixture("base.xml"));
     strict.settings.sim_config.strict_envelope_lut = true;
-    Dwelling::from_config(strict).expect("strict mode accepts the ISO 13370 foundation wall");
+    Dwelling::from_config(strict).expect("strict mode accepts the Kiva foundation wall");
 
     // A LUT-backed boundary with an unmatched filter still fails closed under
     // the strict policy and reports the relaxed warning under the default one.

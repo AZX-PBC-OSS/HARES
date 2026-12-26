@@ -902,15 +902,20 @@ unit without a prepared context fails closed; a restored unit clears its
 context until the next prepare. The internal `duct_infiltration_w` telemetry
 channel reports the served-zone duct-driven infiltration load, and
 `duct_loss_w` reports pre-duct airstream output minus net conditioned delivery
-(including duct-induced infiltration and interzone mixing), while
-`duct_infiltration_w` separately reports the infiltration component. A
-restored duct snapshot must declare the same live `sealing_supported`
-capability the unit derives; a mismatch fails closed before mutation. The
-global checkpoint and thermal snapshot formats are unchanged. Furnace,
-air-conditioner, and heat-pump-heater checkpoints persist the live duct
-snapshot at per-equipment versions 6, 9, and 10 respectively, with the
-air-conditioner version forwarded by heat-pump coolers; earlier per-equipment
-blobs are refused. The physics rationale and the
+(including duct-induced infiltration and interzone mixing) when that exchange
+is a loss in the active delivery direction. It clamps a net gain to zero, so a
+smaller duct-zone heat gain cannot erase a larger net loss elsewhere in the
+delivery, while the physical exchange remains in the duct-zone energy balance.
+`duct_infiltration_w` separately reports the
+infiltration component. A restored duct snapshot must declare the same live
+`sealing_supported` capability the unit derives; a mismatch fails closed
+before mutation. Duct state travels inside the versioned per-equipment blobs;
+the coupled Kiva soil state separately uses global checkpoint version 41 and
+thermal snapshot version 10. Furnace, air-conditioner, and heat-pump-heater
+checkpoints persist the live duct snapshot at per-equipment versions 6, 10,
+and 11 respectively, with the air-conditioner version forwarded by heat-pump
+coolers; the air-conditioner and heat-pump-heater blobs also persist the
+startup timer-reset count, and earlier per-equipment blobs are refused. The physics rationale and the
 intentional divergences from OCHRE and the EnergyPlus EMS `@Abs(Qducts)`
 shortcut are recorded in
 [PHYSICS_DECISIONS.md](../PHYSICS_DECISIONS.md) and

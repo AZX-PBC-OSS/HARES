@@ -232,8 +232,8 @@ fn commit_prepared_restore_with_post_update_der_state_allocates_nothing() {
     let names = multi_der_names(&source);
     update_all_ders(&mut source, &names);
     let checkpoint = source.save_checkpoint().expect("save the checkpoint");
-    assert_eq!(checkpoint.format_version, 40);
-    assert_eq!(hares_core::CHECKPOINT_VERSION, 40);
+    assert_eq!(checkpoint.format_version, 41);
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 41);
 
     let expected_resolved = resolved_der_metadata(&source);
     let expected_live = live_der_metadata(&source);
@@ -518,5 +518,429 @@ fn refused_restore_preserves_every_equipment_core_output() {
     assert_eq!(
         after, before,
         "refused restore must preserve every equipment's live core_output and telemetry"
+    );
+}
+
+const BASE_KIVA_SIM_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\
+     duration = 3600\n\
+     time_res = 900\n\
+     warmup = \"disabled\"\n";
+
+fn kiva_fixture_config(hpxml: &str, simulation_toml: &str) -> hares_core::DwellingConfig {
+    use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
+    use std::path::PathBuf;
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sim_config =
+        SimulationConfig::from_toml(simulation_toml).expect("the simulation config parses");
+    hares_core::DwellingConfig {
+        hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples").join(hpxml)),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: hares_core::DwellingSettings::new(sim_config, None, 1, None),
+    }
+}
+
+fn kiva_dwelling_config(simulation_toml: &str) -> hares_core::DwellingConfig {
+    kiva_fixture_config("base.xml", simulation_toml)
+}
+
+fn base_kiva_dwelling_config() -> hares_core::DwellingConfig {
+    kiva_dwelling_config(BASE_KIVA_SIM_TOML)
+}
+
+fn kiva_checkpoint(
+    hpxml: &str,
+    simulation_toml: &str,
+    steps: usize,
+) -> hares_core::DwellingCheckpoint {
+    let mut dwelling = Dwelling::from_config(kiva_fixture_config(hpxml, simulation_toml))
+        .unwrap_or_else(|err| panic!("{hpxml}: build failed: {err}"));
+    for step in 0..steps {
+        dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("{hpxml}: step {step} failed: {err}"));
+    }
+    dwelling
+        .save_checkpoint()
+        .unwrap_or_else(|err| panic!("{hpxml}: save checkpoint failed: {err}"))
+}
+
+/// The Phase-2 commit of a checkpoint carrying a Kiva-coupled conditioned
+/// basement's 2D ground domain state allocates nothing: the soil cell
+/// temperatures, pending interface temperatures and face boundaries are
+/// staged in Phase 1 and swapped in Phase 2, leaving the restored dwelling
+/// able to continue the Kiva foundation state.
+#[test]
+fn commit_prepared_restore_with_kiva_ground_domains_allocates_nothing() {
+    let mut source = Dwelling::from_config(base_kiva_dwelling_config()).expect("build source");
+    assert_eq!(
+        source.thermal_solver().config().ground_domains.len(),
+        1,
+        "the conditioned-basement source carries a Kiva domain"
+    );
+    assert!(
+        source.thermal_solver().config().ground_domains[0]
+            .domain
+            .below_grade_depth_m
+            > 0.0
+    );
+    for _ in 0..2 {
+        source.step().expect("source step");
+    }
+    let checkpoint = source.save_checkpoint().expect("save the checkpoint");
+    assert_eq!(checkpoint.thermal.ground_domains.len(), 1);
+
+    let mut target = Dwelling::from_config(base_kiva_dwelling_config()).expect("build target");
+    target.step().expect("target step");
+    let runtime = target.save_runtime_state();
+    let prepared = target
+        .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+        .expect("prepare the restore");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    target.commit_prepared_restore(prepared);
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the Phase-2 Kiva commit allocated {} times",
+        after - before
+    );
+    assert_eq!(
+        target
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("domain")
+            .export_state(),
+        source
+            .thermal_solver()
+            .ground_domain(0)
+            .expect("domain")
+            .export_state(),
+        "the committed restore installs the saved soil and interface state"
+    );
+}
+
+/// Representative two-step OCHRE dwelling checkpoints: the compact
+/// conditioned-basement `base.xml` at 18.5 KiB, the fixtures that cross that
+/// floor, and the large multi-equipment homes. Each codec must reserve its
+/// payload-proportional capacity tier once instead of growing through doubling
+/// reallocations, with 512-byte JSON tiers above the floor and 2 KiB postcard
+/// tiers above its 10 KiB floor.
+const KIVA_NO_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
+    ("base.xml", 18 * 1024 + 512, 10 * 1024),
+    ("base-appliances-dehumidifier.xml", 20 * 1024, 10 * 1024),
+    ("base-pv.xml", 22 * 1024 - 512, 12 * 1024),
+    ("base-dhw-multiple.xml", 23 * 1024, 12 * 1024),
+    ("base-enclosure-garage.xml", 23 * 1024, 12 * 1024),
+    ("base-foundation-basement-garage.xml", 23 * 1024, 12 * 1024),
+    (
+        "base-misc-loads-large-uncommon.xml",
+        29 * 1024 + 512,
+        14 * 1024,
+    ),
+    ("base-hvac-multiple.xml", 47 * 1024 + 512, 28 * 1024),
+];
+
+#[test]
+fn to_json_bytes_and_postcard_payload_size_representative_kiva_checkpoints_without_doubling() {
+    for &(fixture, json_capacity, postcard_capacity) in KIVA_NO_REPORT_CAPACITY_CASES {
+        let checkpoint = kiva_checkpoint(fixture, BASE_KIVA_SIM_TOML, 2);
+        assert!(
+            checkpoint.reports.is_empty(),
+            "{fixture}: precondition: no configured reports"
+        );
+
+        let json = checkpoint
+            .to_json_bytes()
+            .expect("serialize checkpoint to JSON bytes");
+        assert!(
+            json.len() <= json_capacity,
+            "{fixture}: JSON checkpoint ({} bytes) must fit its {json_capacity}-byte tier",
+            json.len()
+        );
+        assert_eq!(
+            json.capacity(),
+            json_capacity,
+            "{fixture}: to_json_bytes reserved {} bytes for a {}-byte checkpoint; expected the \
+             {json_capacity}-byte capacity tier (single allocation, no doubling)",
+            json.capacity(),
+            json.len()
+        );
+
+        let postcard = checkpoint
+            .to_postcard_payload()
+            .expect("serialize checkpoint to postcard payload");
+        assert!(
+            postcard.len() <= postcard_capacity,
+            "{fixture}: postcard payload ({} bytes) must fit its {postcard_capacity}-byte tier",
+            postcard.len()
+        );
+        assert_eq!(
+            postcard.capacity(),
+            postcard_capacity,
+            "{fixture}: to_postcard_payload reserved {} bytes for a {}-byte payload; expected the \
+             {postcard_capacity}-byte capacity tier (single allocation, no doubling)",
+            postcard.capacity(),
+            postcard.len()
+        );
+    }
+}
+
+/// The benchmark-shape `base.xml` dwelling (1 day at 900 s steps, no reports)
+/// stays in the compact 18.5 KiB JSON floor tier in one allocation.
+#[test]
+fn benchmark_shape_base_checkpoint_stays_in_compact_json_capacity() {
+    const BENCHMARK_SIM_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\
+         duration = 7200\n\
+         time_res = 900\n\
+         warmup = \"disabled\"\n";
+    let mut dwelling =
+        Dwelling::from_config(kiva_dwelling_config(BENCHMARK_SIM_TOML)).expect("build benchmark");
+    for step in 0..8 {
+        dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("benchmark step {step} failed: {err}"));
+    }
+    let checkpoint = dwelling
+        .save_checkpoint()
+        .expect("save benchmark checkpoint");
+    assert!(
+        checkpoint.reports.is_empty(),
+        "precondition: benchmark-shape checkpoint carries no reports"
+    );
+
+    let json = checkpoint
+        .to_json_bytes()
+        .expect("serialize benchmark checkpoint to JSON bytes");
+    assert!(
+        json.len() <= 18 * 1024 + 512,
+        "benchmark-shape JSON checkpoint ({} bytes) must fit the compact tier",
+        json.len()
+    );
+    assert_eq!(
+        json.capacity(),
+        18 * 1024 + 512,
+        "benchmark-shape JSON checkpoint reserved {} bytes for {} bytes; expected the compact \
+         18.5 KiB floor without realloc",
+        json.capacity(),
+        json.len()
+    );
+}
+
+/// `validate_for_json` succeeds without allocating, and JSON serialization
+/// allocates only the returned output buffer after its reusable scratch is
+/// warm.
+#[test]
+fn kiva_json_validation_allocates_nothing_and_serialization_allocates_only_the_output() {
+    let mut dwelling = Dwelling::from_config(base_kiva_dwelling_config()).expect("build dwelling");
+    for _ in 0..2 {
+        dwelling.step().expect("step");
+    }
+    let checkpoint = dwelling.save_checkpoint().expect("save checkpoint");
+    let expected_json = checkpoint
+        .to_json_bytes()
+        .expect("warm-up JSON serialization");
+
+    checkpoint
+        .validate_for_json()
+        .expect("warm-up validation succeeds");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    checkpoint
+        .validate_for_json()
+        .expect("steady-state validation succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "validate_for_json success path allocated {} times",
+        after - before
+    );
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let json = checkpoint
+        .to_json_bytes()
+        .expect("steady-state JSON serialization");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "to_json_bytes allocated {} times after warm-up; expected only the output Vec",
+        after - before
+    );
+    assert_eq!(
+        json, expected_json,
+        "steady-state JSON serialization must emit identical wire bytes"
+    );
+}
+
+/// Report-carrying checkpoints add row streams whose size varies with the
+/// dwelling's report columns as well as its equipment; the same capacity tiers
+/// must cover both codecs in one allocation.
+const KIVA_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
+    ("base.xml", 20 * 1024, 10 * 1024),
+    ("base-pv.xml", 22 * 1024 + 512, 12 * 1024),
+    ("base-misc-loads-large-uncommon.xml", 32 * 1024, 16 * 1024),
+    ("base-hvac-multiple.xml", 49 * 1024, 30 * 1024),
+];
+
+const BASE_KIVA_REPORT_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\
+     duration = 7200\n\
+     time_res = 900\n\
+     warmup = \"disabled\"\n\
+     \n\
+     [[reports]]\n\
+     name = \"frame\"\n\
+     selection = { verbosity = 0 }\n\
+     destination = \"memory\"\n";
+
+#[test]
+fn to_json_bytes_and_postcard_payload_size_representative_report_checkpoints_without_doubling() {
+    for &(fixture, json_capacity, postcard_capacity) in KIVA_REPORT_CAPACITY_CASES {
+        let checkpoint = kiva_checkpoint(fixture, BASE_KIVA_REPORT_TOML, 8);
+        assert_eq!(
+            checkpoint.reports.len(),
+            1,
+            "{fixture}: precondition: the checkpoint carries the configured memory report"
+        );
+
+        let json = checkpoint
+            .to_json_bytes()
+            .expect("serialize checkpoint to JSON bytes");
+        assert!(
+            json.len() > 18 * 1024 + 512,
+            "{fixture}: precondition: report-carrying checkpoint ({} bytes) exceeds the no-report \
+             18.5 KiB floor",
+            json.len()
+        );
+        assert!(
+            json.len() <= json_capacity,
+            "{fixture}: report JSON checkpoint ({} bytes) must fit its {json_capacity}-byte tier",
+            json.len()
+        );
+        assert_eq!(
+            json.capacity(),
+            json_capacity,
+            "{fixture}: to_json_bytes reserved {} bytes for a {}-byte report checkpoint; expected \
+             the {json_capacity}-byte capacity tier (single allocation, no doubling)",
+            json.capacity(),
+            json.len()
+        );
+
+        let postcard = checkpoint
+            .to_postcard_payload()
+            .expect("serialize checkpoint to postcard payload");
+        assert!(
+            postcard.len() <= postcard_capacity,
+            "{fixture}: report postcard payload ({} bytes) must fit its {postcard_capacity}-byte \
+             tier",
+            postcard.len()
+        );
+        assert_eq!(
+            postcard.capacity(),
+            postcard_capacity,
+            "{fixture}: to_postcard_payload reserved {} bytes for a {}-byte report payload; \
+             expected the {postcard_capacity}-byte capacity tier (single allocation, no doubling)",
+            postcard.capacity(),
+            postcard.len()
+        );
+    }
+}
+
+/// Validating a real Kiva-coupled dwelling's thermal snapshot allocates
+/// nothing on the success path, and restoring from that checkpoint produces a
+/// bit-identical continuation independent of the source dwelling.
+#[test]
+fn kiva_thermal_snapshot_validation_allocates_nothing_and_restore_matches_source() {
+    let mut source = Dwelling::from_config(base_kiva_dwelling_config()).expect("build source");
+    for _ in 0..2 {
+        source.step().expect("source step");
+    }
+    let checkpoint = source.save_checkpoint().expect("save checkpoint");
+    assert_eq!(
+        checkpoint.thermal.ground_domains.len(),
+        1,
+        "precondition: base.xml carries one conditioned-basement Kiva domain"
+    );
+    assert_eq!(
+        checkpoint.thermal.last_coupling.len(),
+        2,
+        "precondition: base.xml exercises two-column Woodbury validation"
+    );
+
+    let mut target = Dwelling::from_config(base_kiva_dwelling_config()).expect("build target");
+    target.step().expect("target step");
+
+    // Measure validate_snapshot on the real base.xml thermal snapshot.
+    let before = thread_allocations().expect("the counting allocator is installed");
+    target
+        .thermal_solver()
+        .validate_snapshot(&checkpoint.thermal)
+        .expect("valid thermal snapshot must pass");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let validate_allocs = after - before;
+
+    // Complete the two-phase restore and verify bit-identical continuation
+    // against the uninterrupted source dwelling.
+    let runtime = target.save_runtime_state();
+    let prepared = target
+        .prepare_checkpoint_restore(&checkpoint, &runtime, None)
+        .expect("prepare restore");
+    target.commit_prepared_restore(prepared);
+
+    for step in 0..2 {
+        source
+            .step()
+            .unwrap_or_else(|err| panic!("source post-checkpoint step {step} failed: {err}"));
+        target
+            .step()
+            .unwrap_or_else(|err| panic!("target post-restore step {step} failed: {err}"));
+        let mut target_temps: Vec<(hares_types::ZoneId, u64)> = target
+            .thermal_solver()
+            .zone_temperatures_c()
+            .into_iter()
+            .map(|(z, t)| (z, t.to_bits()))
+            .collect();
+        target_temps.sort_by_key(|&(z, _)| z);
+        let mut source_temps: Vec<(hares_types::ZoneId, u64)> = source
+            .thermal_solver()
+            .zone_temperatures_c()
+            .into_iter()
+            .map(|(z, t)| (z, t.to_bits()))
+            .collect();
+        source_temps.sort_by_key(|&(z, _)| z);
+        assert_eq!(
+            target_temps, source_temps,
+            "post-restore step {step}: zone temperatures must match source bit-for-bit"
+        );
+        assert_eq!(
+            target
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("target domain 0")
+                .export_state(),
+            source
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("source domain 0")
+                .export_state(),
+            "post-restore step {step}: Kiva ground state must match source bit-for-bit"
+        );
+    }
+
+    assert_eq!(
+        validate_allocs,
+        0,
+        "ThermalSolver::validate_snapshot allocated {validate_allocs} times on base.xml \
+         (ground_domains={}, interior_surface_temps={}, last_coupling={}); expected 0",
+        checkpoint.thermal.ground_domains.len(),
+        checkpoint.thermal.interior_surface_temps.len(),
+        checkpoint.thermal.last_coupling.len()
     );
 }

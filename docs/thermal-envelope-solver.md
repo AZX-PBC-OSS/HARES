@@ -285,7 +285,16 @@ y_next = C·x_next + D·u      Output extraction (zone temperatures)
 ### Outdoor Inputs
 
 For each boundary connected to outdoor: `u[idx] = env.weather.outdoor_temp_c`.
-Ground-connected boundaries use `env.weather.ground_temp_c`.
+A `GroundDriver::LegacyKusuda` boundary evaluates the Kusuda-Achenbach
+temperature at its registered depth from the weather's annual ground harmonic
+and the configured soil diffusivity. A Kiva-coupled foundation face reads the
+conductance-weighted start-of-step interface temperature between its coupled
+HARES state rows and the mapped 2D soil face cell; a massless StarMesh face
+uses its floating-surface Schur reconstruction to include the radiation star's
+exchange, with sibling solar and radiant source terms included after the
+complete source vector is assembled. The equal-and-opposite exterior-face
+flux advances the domain by the
+exact step `dt_s` only on a committed integrate.
 
 ### Window Solar Gains
 
@@ -365,7 +374,7 @@ early-certification companion to `safeguarded_newton`):
    when they cannot certify promptly, the allocation-free
    `safeguarded_newton_with_stats_early_certification` kernel solves the
    `[-100, 200] C` bracket
-   with `x_tol = 1e-10 K` and `max_iter = 64`, analytic residual and
+   with `x_tol = 1e-10 K` and `max_iter = 128`, analytic residual and
    derivative with the dynamic-convection derivative, and bisection fallback
    at the zero-difference cube-root derivative singularity. Unbracketable or
    non-converged solves fail closed naming the surface and solve context.
@@ -592,7 +601,7 @@ on the one-step target as well as prepared gains do. The late delta is added
 only to a prepared background; an integrated background already contains it.
 The snapshot serializes the prepare port input vector, the late-arrival
 delta, the non-port environmental zone-column injection, and the explicit
-input phase (unprepared, prepared, or integrated, schema 9) for bitwise
+input phase (unprepared, prepared, or integrated, schema 10) for bitwise
 restore; a standalone
 integrate without an immediately preceding prepare does not donate its gains
 as late arrivals to the next prepare's solve or reuse an older baseline. It
@@ -609,7 +618,7 @@ allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
 prepare port input vector, late-arrival delta, non-port environmental
 zone-column injection, and input phase all travel in `ThermalSnapshot`
-schema `9`, so a restored `Prepared` or `Integrated` snapshot solves
+schema `10`, so a restored `Prepared` or `Integrated` snapshot solves
 bit-identically to the live run without a fresh prepare.
 
 A failed prepare or integrate does not publish its staged input or coupling
@@ -646,7 +655,7 @@ Populated by tracking u-vector sums before/after each application phase:
 | `internal_gain_w`      | InternalGain category from thermal accumulator: convective, radiant and short-wave |
 | `jacket_loss_w`        | JacketLoss category summed across all zone accumulators |
 | `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator |
-| `duct_loss_w`          | DuctLoss category summed across all zone accumulators |
+| `duct_loss_w`          | Active-direction DuctLoss diagnostic summed per zone, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling) |
 | `infiltration_by_zone` | Per-zone infiltration sensible at `T_z^{n+1}` |
 | `interior_lwr_by_zone` | Per-zone interior LWR from accumulation       |
 
@@ -666,10 +675,12 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |
 | `hares-envelope/src/thermal_solver/infiltration.rs` | InfiltrationCoupling computation |
 | `hares-envelope/src/thermal_solver/initialization.rs` | Steady-state init from outdoor conditions |
+| `hares-envelope/src/thermal_solver/ground.rs` | Solver-owned Kiva domains, exact interface-energy coupling, rollback, and snapshot restore |
 | `hares-envelope/src/boundary_rc.rs` | Building geometry → RC network |
 | `hares-envelope/src/rc_network.rs` | Kirchhoff A_c/B_ext matrix assembly |
 | `hares-envelope/src/state_space.rs` | ZOH discretization, full-column Woodbury coupling, matrix_exp, stepping |
 | `hares-envelope/src/longwave_radiation.rs` | 4-component exterior LWR, interior linearized |
 | `hares-physics/src/infiltration.rs` | ASHRAE wind-stack, ELA, ACH, natural vent |
+| `hares-physics/src/kiva_2d.rs` | Compact 2D ground geometry, initialization, and Peaceman-Rachford ADI stepping |
 | `hares-physics/src/solar.rs` | EnergyPlus glazing curves, Perez tilted irradiance |
 | `hares-physics/src/air_properties.rs` | Dry air density (ASHRAE HOF 2021) |

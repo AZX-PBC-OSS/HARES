@@ -24,7 +24,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::checksum;
 use crate::telemetry::ObservationWarnOnce;
-use hares_control::DispatchRequest;
+use hares_control::{DispatchRequest, DispatchTarget};
 use hares_envelope::ThermalSnapshot;
 use hares_types::{
     BusId, BusbarRule, ElectricalService, ElectricalStandard, ElectricalSummary, EquipmentId,
@@ -264,7 +264,14 @@ use serde::{Deserialize, Serialize};
 /// standalone integrate, or restore does not add the late port delta twice
 /// and an unprepared snapshot cannot carry step-scoped state. Checkpoints
 /// written by v39 and older builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 40;
+///
+/// v41: the thermal snapshot (schema v10) carries each solver-owned 2D Kiva
+/// ground domain's construction-order identity, face map, soil cell
+/// temperatures, and pending interface temperatures in deterministic order, so
+/// a restored run resumes the two-way soil-ground coupling bit-for-bit and a
+/// same-shaped domain reordering fails closed. Checkpoints written by v40 and
+/// older builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 41;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -664,6 +671,31 @@ pub struct FleetDwellingRuntimeState {
 }
 
 impl FleetDwellingRuntimeState {
+    /// Conservative serialized size, in bytes, of this runtime sidecar's
+    /// postcard encoding beside a checkpoint payload.
+    #[must_use]
+    pub fn postcard_payload_estimate(&self) -> usize {
+        let mut estimate = SizeEstimate::new(256);
+        for request in &self.pending_dispatch {
+            let target_len = match &request.target {
+                DispatchTarget::ByName(name) => name.len(),
+                DispatchTarget::ByEndUse(_) => 24,
+            };
+            estimate = estimate.add(target_len.saturating_add(80));
+        }
+        estimate = estimate
+            .add_count(
+                self.prev_zone_temps
+                    .len()
+                    .saturating_add(self.prior_zone_temps.len())
+                    .saturating_add(self.prev_equipment_modes.len())
+                    .saturating_add(self.warned_empty_backed_buses.len()),
+                16,
+            )
+            .add_count(self.replay_blockers.len(), 8);
+        estimate.value()
+    }
+
     /// Validates the grid overrides against their exact setter bounds, the
     /// stored and published price signals and published electrical summary
     /// for finite values, and the published grid for finite values with
@@ -820,13 +852,15 @@ impl DwellingCheckpoint {
     /// runtime `occupancy_multiplier`, the metrics accumulators,
     /// `prior_electrical_summary`, `electrical` (the aggregate fields, every
     /// nested per-bus and per-island-component value, the resolved grid view,
-    /// and the live service), health totals, and closed billing summaries.
+    /// and the live service), `thermal.ground_domains` state temperatures,
+    /// health totals, and closed billing summaries.
     ///
     /// JSON has no `NaN` or `Infinity` representation, so `serde_json` encodes
     /// non-finite floats as `null`, which fails strict `f64` deserialization on
-    /// reload. Other nested checkpoint sections (`thermal`, `humidity_states`,
-    /// `fluid_states`, and `reports`) rely on their step-time finite invariants
-    /// and restore-time validators rather than being walked here.
+    /// reload. The remaining nested checkpoint sections (`thermal`'s other
+    /// vectors, `humidity_states`, `fluid_states`, and `reports`) rely on
+    /// their step-time finite invariants and restore-time validators rather
+    /// than being walked here.
     pub fn validate_for_json(&self) -> Result<(), HaresError> {
         let check_finite = |section: &str, value: f64| -> Result<(), HaresError> {
             if !value.is_finite() {
@@ -847,6 +881,24 @@ impl DwellingCheckpoint {
             }
             Ok(())
         };
+
+        macro_rules! check_finite_lazy {
+            ($value:expr, $($fmt:tt)*) => {{
+                let value = $value;
+                if !value.is_finite() {
+                    check_finite(&format!($($fmt)*), value)?;
+                }
+            }};
+        }
+
+        macro_rules! check_fraction_lazy {
+            ($value:expr, $($fmt:tt)*) => {{
+                let value = $value;
+                if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+                    check_fraction(&format!($($fmt)*), value)?;
+                }
+            }};
+        }
 
         for (owner, telemetry) in &self.env_equipment_telemetry {
             if let Some((key, value)) = telemetry.non_finite_latch() {
@@ -952,28 +1004,25 @@ impl DwellingCheckpoint {
             self.electrical.switchover_unserved_energy_j,
         )?;
         for (i, bus) in self.electrical.buses.iter().enumerate() {
-            check_finite(
-                &format!("electrical.buses[{i}].net_active_w"),
-                bus.net_active_w,
-            )?;
-            check_finite(
-                &format!("electrical.buses[{i}].net_reactive_var"),
+            check_finite_lazy!(bus.net_active_w, "electrical.buses[{i}].net_active_w");
+            check_finite_lazy!(
                 bus.net_reactive_var,
-            )?;
-            check_finite(
-                &format!("electrical.buses[{i}].switchover_unserved_energy_j"),
+                "electrical.buses[{i}].net_reactive_var"
+            );
+            check_finite_lazy!(
                 bus.switchover_unserved_energy_j,
-            )?;
+                "electrical.buses[{i}].switchover_unserved_energy_j"
+            );
         }
         for (i, component) in self.electrical.island_components.iter().enumerate() {
-            check_finite(
-                &format!("electrical.island_components[{i}].island_unserved_w"),
+            check_finite_lazy!(
                 component.island_unserved_w,
-            )?;
-            check_finite(
-                &format!("electrical.island_components[{i}].island_excess_w"),
+                "electrical.island_components[{i}].island_unserved_w"
+            );
+            check_finite_lazy!(
                 component.island_excess_w,
-            )?;
+                "electrical.island_components[{i}].island_excess_w"
+            );
         }
         self.electrical.service.to_service().map_err(|err| {
             HaresError::InvalidState(format!("checkpoint electrical.service: {err}"))
@@ -986,15 +1035,15 @@ impl DwellingCheckpoint {
             check_finite("electrical.grid.island_bus_voltage_pu", voltage)?;
         }
         for (i, sub) in self.electrical.grid.sub_buses.iter().enumerate() {
-            check_fraction(
-                &format!("electrical.grid.sub_buses[{i}].energized_fraction"),
+            check_fraction_lazy!(
                 sub.energized_fraction,
-            )?;
+                "electrical.grid.sub_buses[{i}].energized_fraction"
+            );
             if let Some(voltage) = sub.island_bus_voltage_pu {
-                check_finite(
-                    &format!("electrical.grid.sub_buses[{i}].island_bus_voltage_pu"),
+                check_finite_lazy!(
                     voltage,
-                )?;
+                    "electrical.grid.sub_buses[{i}].island_bus_voltage_pu"
+                );
             }
         }
         check_finite(
@@ -1012,7 +1061,7 @@ impl DwellingCheckpoint {
                 ("heating_load", residuals.heating_load),
                 ("cooling_load", residuals.cooling_load),
             ] {
-                check_finite(&format!("health.warmup.residuals.{field}"), value)?;
+                check_finite_lazy!(value, "health.warmup.residuals.{field}");
             }
         }
         for (field, value) in [
@@ -1030,17 +1079,51 @@ impl DwellingCheckpoint {
             ),
             ("residual_wh", self.health.energy_closure.system.residual_wh),
         ] {
-            check_finite(&format!("health.energy_closure.system.{field}"), value)?;
+            check_finite_lazy!(value, "health.energy_closure.system.{field}");
         }
         for (index, zone) in self.health.energy_closure.zones.iter().enumerate() {
-            check_finite(
-                &format!("health.energy_closure.zones[{index}].delivered_end_use_wh"),
+            check_finite_lazy!(
                 zone.delivered_end_use_wh,
-            )?;
-            check_finite(
-                &format!("health.energy_closure.zones[{index}].zone_air_stored_wh"),
+                "health.energy_closure.zones[{index}].delivered_end_use_wh"
+            );
+            check_finite_lazy!(
                 zone.zone_air_stored_wh,
-            )?;
+                "health.energy_closure.zones[{index}].zone_air_stored_wh"
+            );
+        }
+        for (domain_index, domain) in self.thermal.ground_domains.iter().enumerate() {
+            let cells = &domain.state.cell_temperatures_c;
+            if !cells.iter().all(|value| value.is_finite()) {
+                let (cell_index, value) = cells
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, &value)| (!value.is_finite()).then_some((index, value)))
+                    .expect("a non-finite cell temperature exists after the all() check");
+                return check_finite(
+                    &format!(
+                        "thermal.ground_domains[{domain_index}].state.cell_temperatures_c\
+                         [{cell_index}]"
+                    ),
+                    value,
+                );
+            }
+            let pending = &domain.state.pending_interface_temperatures_c;
+            if !pending.iter().all(|value| value.is_finite()) {
+                let (face_index, value) = pending
+                    .iter()
+                    .enumerate()
+                    .find_map(|(index, &value)| (!value.is_finite()).then_some((index, value)))
+                    .expect(
+                        "a non-finite pending interface temperature exists after the all() check",
+                    );
+                return check_finite(
+                    &format!(
+                        "thermal.ground_domains[{domain_index}].state\
+                         .pending_interface_temperatures_c[{face_index}]"
+                    ),
+                    value,
+                );
+            }
         }
         for (index, summary) in self.billing_summaries.iter().enumerate() {
             for (field, value) in [
@@ -1053,22 +1136,400 @@ impl DwellingCheckpoint {
                 ("total_import_kwh", summary.total_import_kwh),
                 ("total_export_kwh", summary.total_export_kwh),
             ] {
-                check_finite(&format!("billing_summaries[{index}].{field}"), value)?;
+                check_finite_lazy!(value, "billing_summaries[{index}].{field}");
             }
         }
         Ok(())
     }
 
-    /// Initial JSON buffer capacity for [`Self::to_json_bytes`]. A typical
-    /// dwelling checkpoint is about 16.4 KiB, so 17 KiB covers it in one
-    /// allocation without reserving the full doubled 32 KiB buffer per home.
-    const CHECKPOINT_JSON_INITIAL_CAPACITY: usize = 17 * 1024;
+    /// Minimum JSON initial capacity. The compact benchmark-shape `base.xml`
+    /// conditioned-basement no-report checkpoint measures ~18.65-18.73 KiB
+    /// (estimate ~18.8 KiB), so this 18.5 KiB floor covers the base dwelling in
+    /// one allocation while leaving only a small slack margin instead of
+    /// over-reserving the retained fleet snapshot batches. Larger checkpoints
+    /// use the tight payload-proportional tiers in
+    /// [`Self::json_initial_capacity`].
+    const CHECKPOINT_JSON_MIN_INITIAL_CAPACITY: usize = 18 * 1024 + 512;
+
+    /// JSON capacity tier granularity above the floor. 512-byte steps keep
+    /// larger checkpoints close to their payload while the 256-byte allowance
+    /// absorbs small estimate underestimates, so no fixture doubles.
+    const CHECKPOINT_JSON_CAPACITY_TIER_STEP: usize = 512;
+
+    /// Minimum postcard initial capacity. The compact `base.xml` checkpoint
+    /// measures ~8.7 KiB, so this floor covers the base dwelling in one
+    /// allocation. Larger checkpoints use the payload-proportional tier in
+    /// [`Self::postcard_initial_capacity`].
+    const CHECKPOINT_POSTCARD_MIN_INITIAL_CAPACITY: usize = 10 * 1024;
+
+    /// Postcard capacity tier granularity above the floor. Representative OCHRE
+    /// sample checkpoints range from ~5 KiB to ~28 KiB postcard, so 2 KiB steps
+    /// track the payload without doubling.
+    const CAPACITY_TIER_STEP: usize = 2 * 1024;
+
+    /// Safety allowance added to the raw estimate before rounding to a tier,
+    /// so small value-length or schema drift does not cross a tier boundary.
+    const CAPACITY_TIER_ALLOWANCE: usize = 256;
+
+    /// Initial JSON capacity for [`Self::to_json_bytes`], chosen from a
+    /// conservative estimate of this checkpoint's variable payload sections
+    /// (equipment telemetry, core outputs, state blobs, thermal vectors,
+    /// ground domains, reports and warnings). No serialization pass is added:
+    /// the estimate reads collection lengths and string/byte lengths already
+    /// in memory, and arithmetic saturates rather than wrapping.
+    fn json_initial_capacity(&self) -> usize {
+        let estimate = self.estimated_json_len();
+        if estimate <= Self::CHECKPOINT_JSON_MIN_INITIAL_CAPACITY {
+            return Self::CHECKPOINT_JSON_MIN_INITIAL_CAPACITY;
+        }
+        estimate
+            .saturating_add(Self::CAPACITY_TIER_ALLOWANCE)
+            .div_ceil(Self::CHECKPOINT_JSON_CAPACITY_TIER_STEP)
+            .saturating_mul(Self::CHECKPOINT_JSON_CAPACITY_TIER_STEP)
+            .max(Self::CHECKPOINT_JSON_MIN_INITIAL_CAPACITY)
+    }
+
+    /// Initial postcard capacity for a payload carrying this checkpoint beside
+    /// `extra_bytes` of adjoining fields (for example a fleet snapshot's
+    /// runtime sidecar), rounded to the same payload-proportional tier as
+    /// [`Self::to_postcard_payload`].
+    #[must_use]
+    pub fn postcard_initial_capacity(&self, extra_bytes: usize) -> usize {
+        capacity_for_estimate(
+            self.estimated_postcard_len().saturating_add(extra_bytes),
+            Self::CHECKPOINT_POSTCARD_MIN_INITIAL_CAPACITY,
+        )
+    }
+
+    /// Conservative serialized JSON length, summed section by section from
+    /// the checkpoint's variable payload.
+    fn estimated_json_len(&self) -> usize {
+        let mut estimate = SizeEstimate::new(480);
+        for (name, telemetry) in &self.env_equipment_telemetry {
+            estimate = estimate.add(name.len().saturating_add(6));
+            for key in telemetry.keys() {
+                estimate = estimate.add(key.len().saturating_add(13));
+            }
+        }
+        estimate = estimate.add_count(self.env_equipment_core.len(), 288);
+        for entry in &self.equipment_states {
+            estimate = estimate
+                .add(entry.name.len().saturating_add(67))
+                .add(byte_array_json_len(&entry.blob));
+        }
+        if self.thermal.ground_domains.is_empty() {
+            estimate = estimate.add(2);
+        } else {
+            for domain in &self.thermal.ground_domains {
+                let cells =
+                    base64_padded_len(domain.state.cell_temperatures_c.len().saturating_mul(8));
+                let pending = base64_padded_len(
+                    domain
+                        .state
+                        .pending_interface_temperatures_c
+                        .len()
+                        .saturating_mul(8),
+                );
+                estimate = estimate
+                    .add(104)
+                    .add_count(domain.faces.len(), 8)
+                    .add(cells)
+                    .add(pending);
+            }
+        }
+        estimate = estimate.add(
+            thermal_scalar_element_count(&self.thermal)
+                .saturating_mul(17)
+                .saturating_add(self.thermal.last_coupling.len().saturating_mul(80))
+                .saturating_add(380),
+        );
+        estimate = estimate
+            .add_count(self.humidity_states.len(), 26)
+            .add(2)
+            .add_count(self.fluid_states.len(), 9);
+        if self.actor_states.is_empty() {
+            estimate = estimate.add(2);
+        } else {
+            for actor in &self.actor_states {
+                estimate = estimate
+                    .add(actor.name.len().saturating_add(60))
+                    .add(byte_array_json_len(&actor.blob));
+            }
+        }
+        estimate = estimate.add(160);
+        estimate = estimate.add(match &self.tariff_state {
+            None => 4,
+            Some(bytes) => byte_array_json_len(bytes),
+        });
+        if self.billing_summaries.is_empty() {
+            estimate = estimate.add(2);
+        } else {
+            for summary in &self.billing_summaries {
+                estimate = estimate.add(summary.zone.len().saturating_add(330));
+            }
+        }
+        estimate = estimate.add(match &self.metrics {
+            None => 4,
+            Some(metrics) => {
+                let columns = metrics
+                    .plan
+                    .end_use_columns
+                    .iter()
+                    .fold(0usize, |total, (name, _)| {
+                        total.saturating_add(name.len().saturating_add(30))
+                    });
+                let energy = metrics
+                    .accumulators
+                    .energy_by_end_use
+                    .iter()
+                    .fold(0usize, |total, (name, _)| {
+                        total.saturating_add(name.len().saturating_add(30))
+                    });
+                let peaks = metrics
+                    .accumulators
+                    .peak_by_end_use
+                    .iter()
+                    .fold(0usize, |total, (name, _)| {
+                        total.saturating_add(name.len().saturating_add(35))
+                    });
+                let ring = metrics
+                    .accumulators
+                    .rolling_peak
+                    .buffer
+                    .len()
+                    .saturating_mul(16);
+                1300usize
+                    .saturating_add(columns)
+                    .saturating_add(energy)
+                    .saturating_add(peaks)
+                    .saturating_add(ring)
+            }
+        });
+        if self.reports.is_empty() {
+            estimate = estimate.add(2);
+        } else {
+            for report in &self.reports {
+                let rows = &report.rows;
+                estimate = estimate.add(
+                    rows.timestamps
+                        .len()
+                        .saturating_mul(16)
+                        .saturating_add(rows.values.len().saturating_mul(15))
+                        .saturating_add(rows.valid.len().saturating_mul(6))
+                        .saturating_add(report.name.len())
+                        .saturating_add(165),
+                );
+            }
+        }
+        estimate = estimate
+            .add(
+                self.health
+                    .energy_closure
+                    .zones
+                    .len()
+                    .saturating_mul(40)
+                    .saturating_add(640),
+            )
+            .add(
+                self.electrical
+                    .buses
+                    .len()
+                    .saturating_mul(100)
+                    .saturating_add(self.electrical.island_components.len().saturating_mul(60))
+                    .saturating_add(self.electrical.grid.sub_buses.len().saturating_mul(80))
+                    .saturating_add(480),
+            );
+        let warnings = self
+            .warnings
+            .run_record
+            .iter()
+            .chain(self.warnings.pending.iter())
+            .fold(0usize, |total, warning| {
+                total.saturating_add(
+                    warning
+                        .source
+                        .len()
+                        .saturating_add(warning.message.len())
+                        .saturating_add(45),
+                )
+            });
+        estimate.value().saturating_add(80).saturating_add(warnings)
+    }
+
+    /// Conservative serialized postcard length, summed section by section from
+    /// the checkpoint's variable payload.
+    fn estimated_postcard_len(&self) -> usize {
+        let mut estimate = SizeEstimate::new(64);
+        let mut telemetry = SizeEstimate::new(1);
+        for (name, channels) in &self.env_equipment_telemetry {
+            telemetry = telemetry.add(name.len().saturating_add(3));
+            for key in channels.keys() {
+                telemetry = telemetry.add(key.len().saturating_add(9));
+            }
+        }
+        estimate = estimate.add(telemetry.value());
+        estimate = estimate.add_count(self.env_equipment_core.len(), 36);
+        for entry in &self.equipment_states {
+            estimate = estimate.add(
+                entry
+                    .name
+                    .len()
+                    .saturating_add(5)
+                    .saturating_add(entry.blob.len()),
+            );
+        }
+        let thermal = &self.thermal;
+        if thermal.ground_domains.is_empty() {
+            estimate = estimate.add(1);
+        } else {
+            for domain in &thermal.ground_domains {
+                let cells = domain.state.cell_temperatures_c.len();
+                let pending = domain.state.pending_interface_temperatures_c.len();
+                estimate = estimate.add(
+                    cells
+                        .saturating_add(pending)
+                        .saturating_mul(8)
+                        .saturating_add(1)
+                        .saturating_add(postcard_varint_len(cells))
+                        .saturating_add(1)
+                        .saturating_add(domain.faces.len())
+                        .saturating_add(postcard_varint_len(pending)),
+                );
+            }
+            estimate = estimate.add(1);
+        }
+        estimate = estimate.add(
+            thermal_scalar_element_count(thermal)
+                .saturating_mul(8)
+                .saturating_add(thermal.last_coupling.len().saturating_mul(18))
+                .saturating_add(64),
+        );
+        estimate = estimate
+            .add(1)
+            .add_count(self.humidity_states.len(), 9)
+            .add(1)
+            .add_count(self.fluid_states.len(), 8);
+        if self.actor_states.is_empty() {
+            estimate = estimate.add(1);
+        } else {
+            estimate = estimate.add(1);
+            for actor in &self.actor_states {
+                estimate = estimate.add(
+                    actor
+                        .name
+                        .len()
+                        .saturating_add(8)
+                        .saturating_add(actor.blob.len()),
+                );
+            }
+        }
+        estimate = estimate.add(64);
+        estimate = estimate.add(match &self.tariff_state {
+            None => 1,
+            Some(bytes) => bytes.len().saturating_add(4),
+        });
+        if self.billing_summaries.is_empty() {
+            estimate = estimate.add(1);
+        } else {
+            estimate = estimate.add(1);
+            for summary in &self.billing_summaries {
+                estimate = estimate.add(summary.zone.len().saturating_add(150));
+            }
+        }
+        estimate = estimate.add(match &self.metrics {
+            None => 1,
+            Some(metrics) => {
+                let columns = metrics
+                    .plan
+                    .end_use_columns
+                    .iter()
+                    .fold(0usize, |total, (name, _)| {
+                        total.saturating_add(name.len().saturating_add(12))
+                    });
+                let energy = metrics
+                    .accumulators
+                    .energy_by_end_use
+                    .iter()
+                    .fold(0usize, |total, (name, _)| {
+                        total.saturating_add(name.len().saturating_add(10))
+                    });
+                let peaks = metrics
+                    .accumulators
+                    .peak_by_end_use
+                    .iter()
+                    .fold(0usize, |total, (name, _)| {
+                        total.saturating_add(name.len().saturating_add(11))
+                    });
+                let ring = metrics
+                    .accumulators
+                    .rolling_peak
+                    .buffer
+                    .len()
+                    .saturating_mul(8);
+                200usize
+                    .saturating_add(columns)
+                    .saturating_add(energy)
+                    .saturating_add(peaks)
+                    .saturating_add(ring)
+            }
+        });
+        if self.reports.is_empty() {
+            estimate = estimate.add(1);
+        } else {
+            estimate = estimate.add(1);
+            for report in &self.reports {
+                let rows = &report.rows;
+                estimate = estimate.add(
+                    rows.timestamps
+                        .len()
+                        .saturating_mul(8)
+                        .saturating_add(rows.values.len().saturating_mul(8))
+                        .saturating_add(rows.valid.len())
+                        .saturating_add(report.name.len())
+                        .saturating_add(40),
+                );
+            }
+        }
+        estimate = estimate
+            .add(
+                self.health
+                    .energy_closure
+                    .zones
+                    .len()
+                    .saturating_mul(20)
+                    .saturating_add(100),
+            )
+            .add(
+                self.electrical
+                    .buses
+                    .len()
+                    .saturating_mul(24)
+                    .saturating_add(self.electrical.island_components.len().saturating_mul(16))
+                    .saturating_add(self.electrical.grid.sub_buses.len().saturating_mul(8))
+                    .saturating_add(80),
+            );
+        let warnings = self
+            .warnings
+            .run_record
+            .iter()
+            .chain(self.warnings.pending.iter())
+            .fold(0usize, |total, warning| {
+                total.saturating_add(
+                    warning
+                        .source
+                        .len()
+                        .saturating_add(warning.message.len())
+                        .saturating_add(14),
+                )
+            });
+        estimate.value().saturating_add(8).saturating_add(warnings)
+    }
 
     /// Validates the JSON-checked checkpoint sections (see
     /// [`Self::validate_for_json`]) and serializes the checkpoint to JSON bytes.
     pub fn to_json_bytes(&self) -> Result<Vec<u8>, HaresError> {
         self.validate_for_json()?;
-        let mut bytes = Vec::with_capacity(Self::CHECKPOINT_JSON_INITIAL_CAPACITY);
+        let mut bytes = Vec::with_capacity(self.json_initial_capacity());
         serde_json::to_writer(&mut bytes, self)
             .map_err(|err| HaresError::Io(format!("checkpoint serialize failed: {err}")))?;
         Ok(bytes)
@@ -1120,7 +1581,7 @@ impl DwellingCheckpoint {
     /// refuses a section, and [`HaresError::Io`] when encoding fails.
     pub fn to_postcard_payload(&self) -> Result<Vec<u8>, HaresError> {
         self.validate_for_json()?;
-        postcard::to_allocvec(self)
+        postcard::to_extend(self, Vec::with_capacity(self.postcard_initial_capacity(0)))
             .map_err(|err| HaresError::Io(format!("checkpoint postcard encode failed: {err}")))
     }
 
@@ -1155,31 +1616,44 @@ impl DwellingCheckpoint {
         Ok(checkpoint)
     }
 
-    /// Deserialize a checkpoint from JSON bytes, gating on
-    /// `format_version` before the schema-dependent parse.
+    /// Deserialize a checkpoint from JSON bytes, gating on `format_version`.
     ///
-    /// The version probe runs first because a checkpoint written by an
-    /// older build may use a schema this build cannot parse (e.g. pre-v7
-    /// tuple-shaped `actor_states`), and the actionable error for such a
-    /// file is the version mismatch naming both versions — not a parse
-    /// failure naming a field the reader cannot act on. Every
-    /// deserialisation path (file load, the Python binding's byte-level
-    /// save/restore) goes through here so the gate ordering has one home.
+    /// The document is parsed directly into `Self` first so the common
+    /// valid-restore path scans the payload once. When that parse fails, a
+    /// lightweight `FormatProbe` distinguishes an older build's
+    /// incompatible schema (e.g. pre-v7 tuple-shaped `actor_states`) from a
+    /// current-schema parse failure: for such a file the actionable error is
+    /// the version mismatch naming both versions, not a parse failure naming
+    /// a field the reader cannot act on. Every deserialisation path (file
+    /// load, the Python binding's byte-level save/restore) goes through here
+    /// so the gate has one home.
     pub fn deserialize_gated(json_bytes: &[u8]) -> Result<Self, HaresError> {
         #[derive(Deserialize)]
         struct FormatProbe {
             format_version: u32,
         }
-        let probe: FormatProbe = serde_json::from_slice(json_bytes)
-            .map_err(|err| HaresError::Io(format!("checkpoint parse failed: {err}")))?;
-        if probe.format_version != CHECKPOINT_VERSION {
-            return Err(HaresError::Io(format!(
-                "checkpoint version mismatch: file={}, expected={}",
-                probe.format_version, CHECKPOINT_VERSION
-            )));
+        match serde_json::from_slice::<Self>(json_bytes) {
+            Ok(checkpoint) => {
+                if checkpoint.format_version != CHECKPOINT_VERSION {
+                    return Err(HaresError::Io(format!(
+                        "checkpoint version mismatch: file={}, expected={}",
+                        checkpoint.format_version, CHECKPOINT_VERSION
+                    )));
+                }
+                Ok(checkpoint)
+            }
+            Err(parse_err) => match serde_json::from_slice::<FormatProbe>(json_bytes) {
+                Ok(probe) if probe.format_version != CHECKPOINT_VERSION => {
+                    Err(HaresError::Io(format!(
+                        "checkpoint version mismatch: file={}, expected={}",
+                        probe.format_version, CHECKPOINT_VERSION
+                    )))
+                }
+                _ => Err(HaresError::Io(format!(
+                    "checkpoint parse failed: {parse_err}"
+                ))),
+            },
         }
-        serde_json::from_slice(json_bytes)
-            .map_err(|err| HaresError::Io(format!("checkpoint parse failed: {err}")))
     }
 
     /// Load checkpoint from disk, verifying SHA-256 integrity before
@@ -1207,6 +1681,115 @@ impl DwellingCheckpoint {
 
         Self::deserialize_gated(json_bytes)
     }
+}
+
+/// Checked accumulator for serialized-size estimates: every addition and
+/// multiplication saturates instead of wrapping, so a huge checkpoint requests
+/// the largest representable capacity rather than a tiny one.
+#[derive(Clone, Copy)]
+struct SizeEstimate(usize);
+
+impl SizeEstimate {
+    fn new(bytes: usize) -> Self {
+        Self(bytes)
+    }
+
+    fn add(self, bytes: usize) -> Self {
+        Self(self.0.saturating_add(bytes))
+    }
+
+    fn add_count(self, count: usize, per_item: usize) -> Self {
+        self.add(count.saturating_mul(per_item))
+    }
+
+    fn value(self) -> usize {
+        self.0
+    }
+}
+
+/// Rounds a payload estimate into its capacity tier: the floor covers the
+/// compact base dwelling, and larger estimates grow in fixed steps with a
+/// small allowance so value-length or schema drift stays in the same tier.
+fn capacity_for_estimate(estimate: usize, floor: usize) -> usize {
+    let with_allowance = estimate.saturating_add(DwellingCheckpoint::CAPACITY_TIER_ALLOWANCE);
+    if with_allowance <= floor {
+        floor
+    } else {
+        with_allowance
+            .div_ceil(DwellingCheckpoint::CAPACITY_TIER_STEP)
+            .saturating_mul(DwellingCheckpoint::CAPACITY_TIER_STEP)
+            .max(floor)
+    }
+}
+
+/// Number of scalar temperature/capacity values across the thermal snapshot's
+/// decimal JSON vectors, excluding the structured column couplings.
+fn thermal_scalar_element_count(thermal: &ThermalSnapshot) -> usize {
+    let nested = thermal
+        .interior_surface_temps
+        .iter()
+        .chain(thermal.interior_surface_prev_temps.iter())
+        .fold(0usize, |total, row| total.saturating_add(row.len()));
+    [
+        thermal.x.len(),
+        thermal.last_u.len(),
+        thermal.floor_buoyancy_pre_u.len(),
+        thermal.lwr_t_prev_c.len(),
+        nested,
+        thermal.non_hvac_zone_input_w.len(),
+        thermal.non_port_zone_input_w.len(),
+        thermal.non_hvac_port_input_w.len(),
+        thermal.late_non_hvac_port_input_delta.len(),
+        thermal.last_good_capacity_w.len(),
+    ]
+    .into_iter()
+    .fold(0usize, |total, count| total.saturating_add(count))
+}
+
+/// Decimal digit count of each byte value when serialized as a JSON integer.
+const DECIMAL_DIGIT_COUNTS: [u8; 256] = {
+    let mut counts = [1u8; 256];
+    let mut byte = 10;
+    while byte < 100 {
+        counts[byte] = 2;
+        byte += 1;
+    }
+    let mut byte = 100;
+    while byte < 256 {
+        counts[byte] = 3;
+        byte += 1;
+    }
+    counts
+};
+
+/// JSON length of a `Vec<u8>` serialized as a decimal integer array.
+fn byte_array_json_len(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 2;
+    }
+    let digits = bytes.iter().fold(0usize, |total, &byte| {
+        total.saturating_add(usize::from(DECIMAL_DIGIT_COUNTS[usize::from(byte)]))
+    });
+    bytes.len().saturating_add(digits).saturating_add(1)
+}
+
+/// Padded standard-base64 length of `byte_len` bytes.
+fn base64_padded_len(byte_len: usize) -> usize {
+    if byte_len == 0 {
+        0
+    } else {
+        byte_len.div_ceil(3).saturating_mul(4)
+    }
+}
+
+/// Postcard's unsigned-varint length prefix.
+fn postcard_varint_len(mut value: usize) -> usize {
+    let mut bytes = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        bytes += 1;
+    }
+    bytes
 }
 
 fn temp_checkpoint_path(path: &Path) -> PathBuf {
@@ -1258,6 +1841,7 @@ mod tests {
             late_non_hvac_port_input_delta: vec![],
             input_phase: hares_envelope::ThermalInputPhase::Unprepared,
             natural_ventilation_open_fraction_override: None,
+            ground_domains: vec![],
         }
     }
 
@@ -1323,6 +1907,7 @@ mod tests {
                 late_non_hvac_port_input_delta: vec![37.25],
                 input_phase: hares_envelope::ThermalInputPhase::Integrated,
                 natural_ventilation_open_fraction_override: Some(0.4),
+                ground_domains: vec![],
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
             fluid_states: vec![1.0, 2.0, 3.0],
@@ -1519,9 +2104,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 40;
+    const PINNED_VERSION: u32 = 41;
     const PINNED_SCHEMA_SHA256: &str =
-        "595330040ce466480e9a3bf870cc8fcb5b28bc491a8df5ef4e8240cfb10ff782";
+        "3ef5893e4f0d722103d4d5b972f4b8fce0db68232ef401620d2b00a7f7f9e3cf";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -1557,9 +2142,13 @@ mod tests {
             tracer
                 .trace_simple_type::<hares_types::BusbarRule>()
                 .map(|_| ())?;
-            // The thermal snapshot's explicit input lifecycle phase.
+            // The thermal snapshot's explicit input lifecycle phase and
+            // ground-domain face map.
             tracer
                 .trace_simple_type::<hares_envelope::ThermalInputPhase>()
+                .map(|_| ())?;
+            tracer
+                .trace_simple_type::<hares_physics::kiva_2d::FoundationFace>()
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<DwellingCheckpoint>()
@@ -1741,6 +2330,56 @@ mod tests {
             assert!(
                 err.to_string().contains("occupancy_multiplier"),
                 "the error names the field for {bad}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_for_json_rejects_non_finite_ground_domain_state() {
+        let finite_ground = || {
+            vec![hares_envelope::GroundDomainSnapshot {
+                domain_index: 0,
+                faces: vec![
+                    hares_physics::kiva_2d::FoundationFace::Floor,
+                    hares_physics::kiva_2d::FoundationFace::Wall,
+                ],
+                state: hares_physics::kiva_2d::GroundDomainState {
+                    cell_temperatures_c: vec![12.5, 13.0, -0.0],
+                    pending_interface_temperatures_c: vec![18.0, 17.5],
+                },
+            }]
+        };
+
+        let mut cp = populated_checkpoint();
+        cp.thermal.ground_domains = finite_ground();
+        cp.validate_for_json()
+            .expect("finite ground domain state validates for JSON");
+
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bad_cells = populated_checkpoint();
+            bad_cells.thermal.ground_domains = finite_ground();
+            bad_cells.thermal.ground_domains[0]
+                .state
+                .cell_temperatures_c[1] = bad;
+            let err = bad_cells
+                .validate_for_json()
+                .expect_err("non-finite ground cell temperature must be rejected");
+            assert!(
+                err.to_string().contains("ground_domains"),
+                "error should identify ground_domains for cell {bad}: {err}"
+            );
+
+            let mut bad_pending = populated_checkpoint();
+            bad_pending.thermal.ground_domains = finite_ground();
+            bad_pending.thermal.ground_domains[0]
+                .state
+                .pending_interface_temperatures_c[0] = bad;
+            let err = bad_pending
+                .validate_for_json()
+                .expect_err("non-finite ground pending interface temperature must be rejected");
+            assert!(
+                err.to_string().contains("ground_domains"),
+                "error should identify ground_domains for pending {bad}: {err}"
             );
         }
     }
@@ -1996,13 +2635,13 @@ mod tests {
         // The Python byte-level restore paths call `deserialize_gated`
         // directly on raw caller-supplied bytes, with no SHA-256 pre-check.
         // Bytes that are not JSON at all must produce a typed
-        // `checkpoint parse failed` error from the format probe — not a
-        // panic and not a silently substituted default.
+        // `checkpoint parse failed` error, not a panic and not a silently
+        // substituted default.
         let err = DwellingCheckpoint::deserialize_gated(b"this is not json").unwrap_err();
         let msg = err.to_string();
         assert!(
             msg.contains("checkpoint parse failed"),
-            "malformed bytes must fail loudly at the probe; got: {msg}"
+            "malformed bytes must fail loudly; got: {msg}"
         );
 
         // Valid JSON carrying the current format_version but a structurally
@@ -2025,6 +2664,26 @@ mod tests {
             !msg.contains("version mismatch"),
             "the versions agree, so the failure must not be reported as a mismatch; got: {msg}"
         );
+    }
+
+    #[test]
+    fn deserialize_gated_reports_missing_or_mistyped_format_version_as_parse_failure() {
+        for body in [
+            serde_json::json!({ "bldg_id": 1 }),
+            serde_json::json!({ "format_version": CHECKPOINT_VERSION.to_string(), "bldg_id": 1 }),
+        ] {
+            let json_bytes = serde_json::to_vec(&body).expect("serialize test fixture");
+            let err = DwellingCheckpoint::deserialize_gated(&json_bytes).unwrap_err();
+            let msg = err.to_string();
+            assert!(
+                msg.contains("checkpoint parse failed"),
+                "an absent or mistyped format_version must fail the parse loudly; got: {msg}"
+            );
+            assert!(
+                !msg.contains("version mismatch"),
+                "no version was readable, so the error must not be a mismatch; got: {msg}"
+            );
+        }
     }
 
     #[test]
@@ -2204,6 +2863,60 @@ mod tests {
             "signed zero keeps its sign bit through the postcard payload"
         );
         assert_eq!(decoded.thermal.x[1].to_bits(), 0.0_f64.to_bits());
+    }
+
+    /// The ground state's compact JSON representation must not leak into the
+    /// binary checkpoint wire: postcard keeps the original plain `Vec<f64>`
+    /// field encoding and decodes payloads written by that representation.
+    #[test]
+    fn ground_domain_postcard_wire_remains_plain_f64_vectors() {
+        #[derive(serde::Serialize)]
+        struct PlainGroundDomainState {
+            cell_temperatures_c: Vec<f64>,
+            pending_interface_temperatures_c: Vec<f64>,
+        }
+
+        let state = hares_physics::kiva_2d::GroundDomainState {
+            cell_temperatures_c: vec![-0.0, 20.5, f64::MIN_POSITIVE, f64::MAX],
+            pending_interface_temperatures_c: vec![18.75, -0.0],
+        };
+        let plain = PlainGroundDomainState {
+            cell_temperatures_c: state.cell_temperatures_c.clone(),
+            pending_interface_temperatures_c: state.pending_interface_temperatures_c.clone(),
+        };
+        let plain_bytes = postcard::to_allocvec(&plain).expect("encode the plain binary wire");
+        let state_bytes = postcard::to_allocvec(&state).expect("encode the ground state");
+        assert_eq!(
+            state_bytes, plain_bytes,
+            "the ground state's postcard bytes must remain the plain vector encoding"
+        );
+
+        let decoded: hares_physics::kiva_2d::GroundDomainState =
+            postcard::from_bytes(&plain_bytes).expect("decode the plain binary wire");
+        assert_eq!(
+            decoded
+                .cell_temperatures_c
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            state
+                .cell_temperatures_c
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            decoded
+                .pending_interface_temperatures_c
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            state
+                .pending_interface_temperatures_c
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
     }
 
     /// Non-finite sections are refused on encode and on decode: the binary

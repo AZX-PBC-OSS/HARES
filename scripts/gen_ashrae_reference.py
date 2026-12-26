@@ -5,10 +5,11 @@ This script imports no HARES crate or Python binding.  It parses
 ``data/examples/BEopt_example.xml`` with ``xmltodict`` and derives above-grade
 reference values (film resistances, layer R, window U, assembly capacitance,
 node count) from published ASHRAE/EnergyPlus formulas hard-coded below with
-inline citations.  The Floor slab row transcribes the ISO 13370:2017 equations
-as a differential Python check against ``crates/hares-physics/src/ground.rs``
-rather than an independent oracle (external ISO/TR 52019-2:2017 worked-example
-anchors live in ``crates/hares-physics/tests/ground_slab.rs``).
+inline citations.  The Floor slab row follows the production Kiva-coupled
+slab RC stack: the real concrete capacitor plus the carpet resistance and the
+convection-only interior film (no ISO fictitious soil layer; the coupled 2D
+Kiva domain owns soil heat flow, and the ISO 13370 analytical oracle anchors
+live in ``crates/hares-physics/tests/ground_slab.rs``).
 
 Run it with::
 
@@ -34,7 +35,6 @@ top-level sources are:
 * EnergyPlus ConvectionCoefficients.cc — CalcASHRAESimpleIntConvCoeff
   (default interior convection algorithm using fixed h_conv by orientation,
   derived from ASHRAE 1985 Table 1).
-* ISO 13370:2017, clause 9.3.2 and Annex C (slab ground heat transfer).
 """
 
 from __future__ import annotations
@@ -510,77 +510,9 @@ class _Slab:
     carpet_r_si: float
 
 
-# ISO 13370:2017 reduced annual-harmonic slab ground model constants (clause
-# 9.3.2, Annex C and Annex D), matching
-# `crates/hares-physics/src/ground.rs`.  The 0.17 m^2*K/W downward surface
-# resistance is the standard's fixed value, independent of the interior
-# longwave topology.
-ISO13370_R_SI_M2_K_W: float = 0.17
-ISO13370_R_SE_M2_K_W: float = 0.04
-ISO13370_CONCRETE_CONDUCTIVITY_W_M_K: float = 1.312675
-ISO13370_DEFAULT_WALL_THICKNESS_M: float = 0.30
-ISO13370_ANNUAL_PERIOD_DAYS: float = 365.0
-DEFAULT_SOIL_CONDUCTIVITY_W_M_K: float = 1.730734666
-DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY: float = 0.05
-
-
-def iso13370_slab_ground(
-    *,
-    area_m2: float,
-    exposed_perimeter_m: float,
-    burial_depth_m: float,
-    slab_thickness_m: float,
-    carpet_fraction: float,
-    carpet_r_m2_k_w: float,
-    whole_slab_insulation_r_m2_k_w: float,
-) -> dict[str, float]:
-    """ISO 13370:2017 slab ground model (clause 9.3.2, Annex C).
-
-    Returns the steady-state transmittance, fictitious soil resistance,
-    floor build-up resistance, total resistance and equivalent Kusuda depth.
-    Differential transcription check mirroring
-    ``crates/hares-physics/src/ground.rs::iso13370_slab_ground`` for the
-    uninsulated-edge case the BEopt example exercises (not an independent
-    oracle; external ISO/TR 52019-2:2017 worked examples are pinned in
-    ``crates/hares-physics/tests/ground_slab.rs``).
-    """
-
-    lambda_g = DEFAULT_SOIL_CONDUCTIVITY_W_M_K
-    r_concrete = (
-        slab_thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K
-        if slab_thickness_m > 0.0
-        else 0.0
-    )
-    r_f = r_concrete + carpet_fraction * carpet_r_m2_k_w + whole_slab_insulation_r_m2_k_w
-    b_prime = area_m2 / (0.5 * exposed_perimeter_m)
-    d_t = ISO13370_DEFAULT_WALL_THICKNESS_M + lambda_g * (
-        ISO13370_R_SI_M2_K_W + r_f + ISO13370_R_SE_M2_K_W
-    )
-    x = d_t + 0.5 * burial_depth_m
-    if x < b_prime:
-        u_bf = (2.0 * lambda_g / (math.pi * b_prime + x)) * math.log(
-            math.pi * b_prime / x + 1.0
-        )
-    else:
-        u_bf = lambda_g / (0.457 * b_prime + x)
-    delta = math.sqrt(DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY * ISO13370_ANNUAL_PERIOD_DAYS / math.pi)
-    h_ss = area_m2 * u_bf
-    u_eff = h_ss / area_m2
-    r_fictitious = 1.0 / u_eff - ISO13370_R_SI_M2_K_W - r_f
-    h_pe = (
-        0.37
-        * exposed_perimeter_m
-        * lambda_g
-        * math.exp(-burial_depth_m / delta)
-        * math.log(delta / d_t + 1.0)
-    )
-    return {
-        "r_concrete": r_concrete,
-        "r_f": r_f,
-        "r_fictitious": r_fictitious,
-        "r_total": 1.0 / u_eff,
-        "effective_ground_depth_m": -delta * math.log(h_pe / h_ss),
-    }
+# Concrete thermal conductivity used by the slab build-up [W/(m*K)],
+# matching `crates/hares-physics/src/ground.rs`.
+SLAB_CONCRETE_CONDUCTIVITY_W_M_K: float = 1.312675
 
 
 @dataclass
@@ -857,45 +789,31 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
         }
     )
 
-    # ── Floor (slab-on-grade, ISO 13370 ground model) ───────────────────
-    # The slab's zone-to-ground resistance is the ISO 13370 reduced
-    # annual-harmonic model (clause 9.3.2, Annex C): the fictitious soil
-    # resistance outside the concrete capacitor, the floor build-up
-    # resistance, and the standard 0.17 m^2*K/W downward surface resistance.
-    # The reported interior film stays the convection-only StarMesh film;
-    # the standard's 0.17 rides the reported total.  Matches
-    # crates/hares-physics/src/ground.rs::iso13370_slab_ground.
+    # -- Floor (Kiva-coupled slab-on-grade real RC stack) ----------------
+    # The HARES slab RC stack carries the real concrete capacitor and carpet
+    # resistance inside the convection-only StarMesh interior film; no ISO
+    # fictitious soil layer is retained because the solver-owned 2D Kiva
+    # ground domain owns the soil heat flow.
     slab_area = sum(s.area_m2 for s in b.slabs)
-    perimeter_m = sum(
-        (s.perimeter_m if s.perimeter_m is not None else 4.0 * s.area_m2**0.5)
-        for s in b.slabs
-    )
-    burial_depth_m = sum(s.burial_depth_m for s in b.slabs)
     thickness_m = sum(s.thickness_m for s in b.slabs)
     carpet_fraction = sum(s.carpet_fraction for s in b.slabs)
     carpet_r_si = sum(s.carpet_r_si for s in b.slabs)
-    whole_slab_r = 0.0
-    iso = iso13370_slab_ground(
-        area_m2=slab_area,
-        exposed_perimeter_m=perimeter_m,
-        burial_depth_m=burial_depth_m,
-        slab_thickness_m=thickness_m,
-        carpet_fraction=carpet_fraction,
-        carpet_r_m2_k_w=carpet_r_si,
-        whole_slab_insulation_r_m2_k_w=whole_slab_r,
+    r_concrete = (
+        thickness_m / SLAB_CONCRETE_CONDUCTIVITY_W_M_K if thickness_m > 0.0 else 0.0
     )
+    r_carpet = carpet_fraction * carpet_r_si
+    r_layer = r_concrete + r_carpet
     print(
-        f"  Slab ISO 13370: area={slab_area:.2f} m² perimeter={perimeter_m:.2f} m "
-        f"z={burial_depth_m:.3f} m R_fict={iso['r_fictitious']:.6f} "
-        f"R_total={iso['r_total']:.6f} z_eq={iso['effective_ground_depth_m']:.4f} m"
+        f"  Slab Kiva RC stack: area={slab_area:.2f} m^2 "
+        f"R_concrete={r_concrete:.6f} R_carpet={r_carpet:.6f} "
+        f"R_layer={r_layer:.6f}"
     )
     r_fi, r_fe = _film(180.0, "LIV", "GND")  # r_fe = 0.0 for Ground
     assert r_fe == 0.0, (
         f"Floor exterior film must be zero for ground-contact boundary, "
-        f"got {r_fe}. The ISO 13370 ground node is a fixed-temperature "
-        f"node; no convective exterior film applies."
+        f"got {r_fe}. The Kiva soil interface has no convective exterior film."
     )
-    r_total = iso["r_total"]
+    r_total = r_layer + r_fi
     ua = slab_area / r_total
     # Concrete slab thermal mass capacitance per unit area [kJ/(m²·K)].
     # Density 2400 kg/m³, Cp 880 J/(kg·K), 4-inch residential slab.
@@ -906,7 +824,7 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
         {
             "name": "Floor",
             "area_m2": _round(slab_area, 4),
-            "r_layer_m2_k_w": _round(iso["r_fictitious"] + iso["r_f"], 6),
+            "r_layer_m2_k_w": _round(r_layer, 6),
             "r_film_int_m2_k_w": _round(r_fi, 4),
             "r_film_ext_m2_k_w": _round(r_fe, 4),
             "r_total_m2_k_w": _round(r_total, 4),
@@ -1088,9 +1006,7 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
             "script": "scripts/gen_ashrae_reference.py",
             "hpxml_input": "data/examples/BEopt_example.xml",
             "independent_from_hares": False,
-            "floor_slab_provenance": (
-                "differential_transcription_of_hares_iso13370_kernel"
-            ),
+            "floor_slab_provenance": ("kiva_coupled_real_rc_slab_stack"),
             "citations": {
                 "interior_film_r": (
                     "ASHRAE 'Simple' interior convection algorithm — "
@@ -1127,20 +1043,17 @@ def build_reference(b: ParsedBuilding) -> dict[str, Any]:
                     "App. C canonical build-ups."
                 ),
                 "slab_on_grade_build_up": (
-                    "Differential Python transcription of the ISO 13370:2017 "
-                    "reduced annual-harmonic slab ground model (clause 9.3.2 "
-                    "floor transmittance, Annex C periodic conductance and "
-                    "equivalent Kusuda depth) mirroring "
-                    "hares-physics::ground::iso13370_slab_ground (not an "
-                    "independent oracle; external ISO/TR 52019-2:2017 Annex F "
-                    "worked-example anchors live in "
-                    "crates/hares-physics/tests/ground_slab.rs).  R_total = "
-                    "R_fictitious + R_floor + 0.17 m^2*K/W, with R_fictitious "
-                    "the massless soil resistance outside the concrete "
-                    "capacitor.  Concrete thermal mass = 2400 kg/m³ × "
-                    "880 J/(kg·K) × thickness per ASHRAE HoF 2021 Ch. 33 "
-                    "Table 1.  Exterior film = 0.0 (ground is a "
-                    "fixed-temperature node)."
+                    "Production Kiva-coupled slab RC stack: the real concrete "
+                    "layer thickness / conductivity plus the carpet-fraction "
+                    "weighted carpet resistance, wrapped by the convection-only "
+                    "StarMesh interior film; no ISO fictitious soil layer is "
+                    "retained because the coupled 2D Kiva ground domain owns "
+                    "soil heat flow (the ISO 13370 analytical oracle anchors "
+                    "live in crates/hares-physics/tests/ground_slab.rs).  "
+                    "Concrete thermal mass = 2400 kg/m^3 x 880 J/(kg*K) x "
+                    "thickness per ASHRAE HoF 2021 Ch. 33 Table 1.  Exterior "
+                    "film = 0.0 (the Kiva soil interface is not an outdoor "
+                    "surface)."
                 ),
                 "same_zone_zero_flux_cut": (
                     "EnergyPlus Adiabatic surfaces (Outside Boundary Condition "

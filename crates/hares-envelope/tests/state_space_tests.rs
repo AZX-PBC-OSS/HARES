@@ -407,7 +407,7 @@ fn make_boundary(
         framing_factor: None,
         interior_emissivity: hares_envelope::EMISSIVITY_DEFAULT,
         exterior_emissivity: hares_envelope::EMISSIVITY_DEFAULT,
-        foundation_depth_m: 0.0,
+        ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
         used_default_r: false,

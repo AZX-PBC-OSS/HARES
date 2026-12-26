@@ -1,9 +1,9 @@
 //! Structural envelope tests: verify the *structure* of the RC model built
 //! from BEopt_example.xml. UA parity is checked against the ASHRAE/EnergyPlus
 //! reference fixture at `tests/fixtures/parity/ashrae_rc_reference.json`
-//! (above-grade assemblies from published formulas; the Floor slab row is a
-//! differential Python transcription of the ISO 13370 equations; see its
-//! `_provenance` block). OCHRE values are quoted alongside for ballpark
+//! (above-grade assemblies from published formulas; the Floor slab row is the
+//! production Kiva-coupled concrete/carpet RC stack; see its `_provenance`
+//! block). OCHRE values are quoted alongside for ballpark
 //! comparison only -- OCHRE is NOT a correctness oracle for HARES.
 //!
 //! Unlike `envelope_oracle.rs` (which runs a dynamic simulation and compares
@@ -1274,9 +1274,10 @@ mod tests {
     }
 
     /// The real BEopt slab's assembled StarMesh network conducts through the
-    /// material series and the combined convection-plus-radiation interior film.
-    /// The measured matrix conductance and the ISO diagnostic total must agree
-    /// within the one-percent separation allowed between the two film conventions.
+    /// real concrete-and-carpet RC stack and the combined convection-plus-radiation
+    /// interior film; the diagnostic reports the same covered series with the
+    /// convection-only StarMesh film (the coupled 2D Kiva domain owns soil heat
+    /// flow, so no ISO fictitious soil resistance is present).
     #[test]
     fn beopt_slab_star_mesh_conductance_matches_the_combined_interior_film() {
         let building = parse_hpxml(&beopt_xml_path()).expect("parse BEopt HPXML");
@@ -1341,25 +1342,21 @@ mod tests {
             1.0,
             "assembled slab StarMesh conductance",
         );
+        let expected_diagnostic_ua = slab.area_m2 / (material_r + slab.r_film_interior_m2_k_w);
         assert_within_pct(
-            expected_ua,
             diagnostic.ua_w_per_k,
+            expected_diagnostic_ua,
             1.0,
-            "combined-film and ISO slab conductances",
+            "slab diagnostic conductance with the convection-only StarMesh film",
         );
     }
 
-    // ── Test 6: Floor slab ISO 13370 total R regression ────────────
+    // -- Test 6: Floor slab ISO 13370 analytical oracle -----------------
     //
-    // Verifies the slab-on-grade Floor boundary resolves the ISO 13370
-    // reduced annual-harmonic ground model: the zone-to-ground resistance is
-    // R_fictitious + R_floor + R_si (0.17), the reported interior film stays
-    // the convection-only StarMesh film, and the equivalent Kusuda depth is
-    // the standard's damped value rather than the old 0.5 m slab constant.
-    //
-    // This locks in the convention against accidental regression to the
-    // legacy F-factor perimeter method (~2.07 m²·K/W with a 0.5 m ground
-    // temperature for the BEopt example).
+    // The production slab now couples to Kiva, but the ISO 13370 kernel stays
+    // available as an analytical oracle. This pins its zone-to-ground
+    // resistance, equivalent Kusuda depth, and the distinct convection-only
+    // interior-film convention for the BEopt example.
     #[test]
     fn floor_slab_iso13370_total_r_hand_computed() {
         use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel, film_resistances};
@@ -1396,10 +1393,11 @@ mod tests {
             (r_total - thermal.r_total_m2_k_w).abs() < 1e-9,
             "R_total must equal R_fictitious + R_floor + R_si"
         );
-        // The differential reference fixture's Floor row records the same total.
+        // The ISO analytical anchor remains stable independently of the
+        // production Kiva-coupled RC read-back.
         assert!(
             (thermal.r_total_m2_k_w - 1.9622790144447055).abs() < 1e-9,
-            "the BEopt slab R_total moved: {}",
+            "the BEopt slab ISO R_total moved: {}",
             thermal.r_total_m2_k_w
         );
         let ua_w_per_k = slab_area_m2 / thermal.r_total_m2_k_w;

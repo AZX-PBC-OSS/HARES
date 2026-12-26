@@ -15,7 +15,7 @@ use crate::hvac::{
     HvacEquipment, SpeedControlMode, SpeedSelection,
     duct_distribution::{
         DynamicDuctBase, DynamicDuctDelivery, DynamicDuctResolution, derivative_extrema,
-        dynamic_delivery_from_forward, dynamic_heating_delivery_holds_off,
+        directional_duct_loss_w, dynamic_delivery_from_forward, dynamic_heating_delivery_holds_off,
     },
 };
 /// PLR/RTF airstream model for a heat-pump heater stage, including sensible
@@ -1075,8 +1075,10 @@ impl HeatPumpHeaterCore {
                     duct_zone_sensible_w: sensible_airstream * duct_loss_fraction,
                     duct_zone_latent_w: latent_airstream * duct_loss_fraction,
                     infiltration_sensible_w: 0.0,
-                    duct_loss_w: step.thermal_output_w
-                        - (sensible_airstream + latent_airstream) * served_fraction,
+                    duct_loss_w: directional_duct_loss_w(
+                        step.thermal_output_w
+                            - (sensible_airstream + latent_airstream) * served_fraction,
+                    ),
                     held_off: false,
                 })
             }
