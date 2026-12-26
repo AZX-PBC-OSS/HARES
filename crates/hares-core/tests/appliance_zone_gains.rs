@@ -698,7 +698,15 @@ fn a_garage_refrigerators_heat_lands_in_the_garage_zone() {
         let idx = building
             .zones
             .iter()
-            .position(|zone| zone.zone_type == zone_type)
+            .position(|zone| match zone_type {
+                ZoneType::Conditioned => {
+                    zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned()
+                }
+                ZoneType::Garage => zone.kind == hares_types::SpaceKind::Garage,
+                ZoneType::Attic => zone.kind == hares_types::SpaceKind::Attic,
+                ZoneType::Foundation => zone.kind == hares_types::SpaceKind::Foundation,
+                _ => false,
+            })
             .unwrap_or_else(|| panic!("the fixture models a {zone_type:?} zone"));
         ZoneId(u16::try_from(idx + 1).expect("zone index fits u16"))
     };

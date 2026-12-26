@@ -24,6 +24,7 @@ mod resolve_pool;
 mod resolve_water_heater;
 mod site_soil;
 mod slab_thermal;
+mod thermal_mass;
 pub mod validation;
 mod ventilation;
 pub mod water_heater_ua;
@@ -42,9 +43,9 @@ use hares_types::Warning;
 use validation::{ValidationError, validate_building_ranges, validate_hpxml_schema_node};
 
 pub use building::{
-    Boundary, BoundaryType, Building, DefrostModelType, DuctLocation, DuctSystem, DuctType,
-    MaterialLayer, MultipleConditionedZones, ShieldingOfHome, Site, SiteType, Window, WindowHeight,
-    Zone, ZoneType, read_site,
+    Boundary, BoundaryType, Building, ConductiveDoorLink, DefrostModelType, DuctLocation,
+    DuctSystem, DuctType, MaterialLayer, MultipleConditionedZones, ShieldingOfHome, Site, SiteType,
+    Window, WindowHeight, Zone, ZoneType, read_site,
 };
 pub use data_patches::HpxmlDataPatches;
 pub use electric_panels::ElectricPanel;

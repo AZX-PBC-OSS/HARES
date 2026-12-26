@@ -34,6 +34,7 @@ use hares_input::hpxml::validation::{
 use hares_input::weather::{WeatherDstDates, WeatherMeta, WeatherTimeSeries};
 use hares_input::{ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin};
 use hares_types::AmbientLocation;
+use hares_types::SpaceKind;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -1056,7 +1057,7 @@ fn area_above_1000_without_units_is_converted_as_ft2() {
     let conditioned = building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, hares_input::hpxml::ZoneType::Conditioned))
+        .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         .expect("conditioned zone");
     let area_m2 = conditioned.floor_area_m2.expect("should have area");
     // 2000 ft² → 185.806 m²
@@ -1090,7 +1091,7 @@ fn area_without_units_is_treated_as_ft2() {
     let conditioned = building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, hares_input::hpxml::ZoneType::Conditioned))
+        .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         .expect("conditioned zone");
     let area_m2 = conditioned.floor_area_m2.expect("should have area");
     // 200 ft² → 18.581 m²
@@ -2223,12 +2224,7 @@ fn hpxml_v3_parses_resolves_equipment_with_schema_warning() {
     let conditioned = building
         .zones
         .iter()
-        .find(|z| {
-            matches!(
-                z.zone_type,
-                hares_input::hpxml::building::ZoneType::Conditioned
-            )
-        })
+        .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         .expect("should have a conditioned zone");
     assert!(
         conditioned.floor_area_m2.is_some(),
@@ -2449,12 +2445,7 @@ fn hpxml_v4_building_sync_parses_resolves_without_rejection() {
     let conditioned = building
         .zones
         .iter()
-        .find(|z| {
-            matches!(
-                z.zone_type,
-                hares_input::hpxml::building::ZoneType::Conditioned
-            )
-        })
+        .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         .expect("should have a conditioned zone");
     assert!(
         conditioned.floor_area_m2.is_some(),
@@ -3290,13 +3281,7 @@ fn every_xsd_boolean_site_uses_the_xs_boolean_reader() {
                         .expect("should parse")
                         .zones
                         .iter()
-                        .find(|z| {
-                            matches!(
-                                z.zone_type,
-                                hares_input::hpxml::building::ZoneType::Attic
-                                    | hares_input::hpxml::building::ZoneType::Foundation
-                            )
-                        })
+                        .find(|z| matches!(z.kind, SpaceKind::Attic | SpaceKind::Foundation))
                         .expect("zone expected")
                         .vented
                 };
@@ -3398,11 +3383,21 @@ fn parse_vendored_sample(sample: &str) -> hares_input::Building {
     parse_hpxml(&path).unwrap_or_else(|e| panic!("{sample} should parse: {e:?}"))
 }
 
+fn zone_matches_type(zone: &hares_input::hpxml::Zone, zone_type: &ZoneType) -> bool {
+    match zone_type {
+        ZoneType::Conditioned => zone.kind == SpaceKind::Indoor && zone.is_conditioned(),
+        ZoneType::Attic => zone.kind == SpaceKind::Attic,
+        ZoneType::Garage => zone.kind == SpaceKind::Garage,
+        ZoneType::Foundation => zone.kind == SpaceKind::Foundation,
+        _ => false,
+    }
+}
+
 fn zone_volume_m3(building: &hares_input::Building, zone_type: &ZoneType) -> Option<f64> {
     building
         .zones
         .iter()
-        .find(|zone| zone.zone_type == *zone_type)
+        .find(|zone| zone_matches_type(zone, zone_type))
         .unwrap_or_else(|| panic!("no {zone_type:?} zone"))
         .volume_m3
 }
@@ -3462,7 +3457,7 @@ fn conditioned_basement_merges_into_the_conditioned_zone() {
             building
                 .zones
                 .iter()
-                .all(|zone| zone.zone_type != ZoneType::Foundation),
+                .all(|zone| zone.kind != SpaceKind::Foundation),
             "{sample}: a conditioned foundation must not build a separate (unheated) \
              Foundation zone",
         );
@@ -3473,7 +3468,7 @@ fn conditioned_basement_merges_into_the_conditioned_zone() {
         let conditioned = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Conditioned)
+            .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
             .unwrap_or_else(|| panic!("{sample}: no conditioned zone"));
         assert_eq!(
             conditioned.floor_area_m2,
@@ -3497,7 +3492,7 @@ fn declared_spaces_no_surface_touches_are_no_zones() {
             building
                 .zones
                 .iter()
-                .all(|zone| zone.zone_type != zone_type),
+                .all(|zone| !zone_matches_type(zone, &zone_type)),
             "{sample}: no surface is adjacent to the {zone_type:?}, got {:?}",
             building.zones
         );
@@ -3614,7 +3609,7 @@ fn attic_volume_and_height_m(building: &hares_input::Building) -> (f64, f64) {
     let attic = building
         .zones
         .iter()
-        .find(|z| z.zone_type == ZoneType::Attic)
+        .find(|z| z.kind == SpaceKind::Attic)
         .expect("attic zone");
     (
         attic.volume_m3.expect("attic volume"),
@@ -4105,7 +4100,7 @@ fn conditioned_attic_declaration_does_not_poison_an_unvented_sibling() {
     let attic = building
         .zones
         .iter()
-        .find(|zone| zone.zone_type == ZoneType::Attic)
+        .find(|zone| zone.kind == SpaceKind::Attic)
         .expect("Attic2 builds the one Attic zone");
     assert!(
         !attic.vented,
@@ -4417,7 +4412,7 @@ fn vented_spaces_without_a_rate_take_the_os_hpxml_sla() {
         let zone = building
             .zones
             .iter()
-            .find(|z| z.zone_type == zone_type)
+            .find(|z| zone_matches_type(z, &zone_type))
             .expect("vented space");
         assert_eq!(zone.ventilation_sla, Some(expected), "{sample}");
         assert!(
@@ -4732,7 +4727,7 @@ fn multifamily_living_space_ducts_attach_to_the_conditioned_zone() {
     let conditioned = building
         .zones
         .iter()
-        .find(|zone| zone.zone_type == ZoneType::Conditioned)
+        .find(|zone| zone.kind == SpaceKind::Indoor && zone.is_conditioned())
         .expect("conditioned zone");
     assert_eq!(conditioned.duct_systems.len(), 2, "Ducts1 and Ducts2");
     assert!(

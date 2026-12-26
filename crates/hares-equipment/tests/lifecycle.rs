@@ -659,7 +659,14 @@ fn env_with_pv_surface() -> EnvironmentState {
 fn config_for_class(class: &str) -> EquipmentConfig {
     let mut cfg = typed_config_for_class(class);
     let mut zone_map = hares_types::ZoneMap::new();
-    zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+    zone_map
+        .insert(hares_types::ZoneRecord::new(
+            hares_types::ZoneId(1),
+            "conditioned",
+            hares_types::SpaceKind::Indoor,
+            hares_types::Conditioning::Conditioned,
+        ))
+        .expect("unique zone record");
     cfg.zone_map = Some(zone_map);
     cfg
 }

@@ -23,7 +23,7 @@ use hares_core::{
     ResolvedBoundary, ResolvedClock, ResolvedLayer, ResolvedModel,
 };
 use hares_input::Building;
-use hares_input::hpxml::{BoundaryType, ZoneType};
+use hares_input::hpxml::BoundaryType;
 use hares_input::{
     DefaultsSource, Destination, Frequency, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs,
     ParsedSchedule, ParsedWeather, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
@@ -425,7 +425,7 @@ fn a_non_exterior_window_overhang_warns_once_and_resolves_to_none() {
             "Window1 must declare an overhang, or the drop is vacuous"
         );
         let index = window1_index(building);
-        building.boundaries[index].exterior_zone = Some(ZoneType::Attic);
+        building.boundaries[index].exterior = hares_types::ZoneRef::modelled("attic");
         index
     });
 

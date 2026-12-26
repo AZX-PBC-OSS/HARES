@@ -2809,7 +2809,14 @@ mod tests {
     fn mshp_cooler_class_flag_drives_stage_derivation_and_stage_shrs() {
         let env = cooling_env(28.0, 35.0);
         let mut zone_map = hares_types::ZoneMap::new();
-        zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                hares_types::ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
 
         let mut explicit_typed = base_config()
             .typed::<crate::HeatPumpCoolerConfig>()
@@ -5404,7 +5411,14 @@ mod tests {
         )
         .expect("typed MSHP config");
         let mut zone_map = hares_types::ZoneMap::new();
-        zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                hares_types::ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         sample_cfg.zone_map = Some(zone_map);
         let registry = crate::EquipmentRegistry::new();
         let mut reg_eq = registry

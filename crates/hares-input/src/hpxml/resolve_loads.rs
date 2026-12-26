@@ -9,7 +9,7 @@ use hares_equipment::{EquipmentConfig, EvConfig, VentilationConfig};
 use hares_types::{FuelType, Warning};
 
 use super::HpxmlError;
-use super::building::{Building, XmlNode, ZoneType};
+use super::building::{Building, XmlNode};
 use super::equipment::{EquipmentSpec, build_spec, build_typed_spec, canonical_instance_namer};
 use super::resolve_pool::resolve_pool_and_spa_loads;
 use super::ventilation::resolve_ventilation_fan;
@@ -1801,7 +1801,7 @@ fn appliance_site(
         value_received: location.to_string(),
         reason: reason.into(),
     };
-    let zone_type = match location.trim().to_ascii_lowercase().as_str() {
+    let zone_kind = match location.trim().to_ascii_lowercase().as_str() {
         "conditioned space"
         | "living space"
         | "basement - conditioned"
@@ -1812,23 +1812,29 @@ fn appliance_site(
         | "other heated space"
         | "other multifamily buffer space"
         | "other non-freezing space" => return Ok(ApplianceSite::OutsideUnit),
-        "garage" => ZoneType::Garage,
+        "garage" => hares_types::SpaceKind::Garage,
         "basement - unconditioned" | "crawlspace - vented" | "crawlspace - unvented" => {
-            ZoneType::Foundation
+            hares_types::SpaceKind::Foundation
         }
-        "attic - vented" | "attic - unvented" => ZoneType::Attic,
+        "attic - vented" | "attic - unvented" => hares_types::SpaceKind::Attic,
         _ => return Err(invalid("not an HPXML appliance location")),
     };
-    // The last zone of the type wins, the dwelling's zone map rule: the
-    // zone map inserts per role while it walks the zone list, so its id for
-    // a role is the last zone of the role's type. Taking the first here
-    // would put an appliance in a different zone than the zone map names
-    // when a building ever carries two zones of one type.
-    let idx = building
+    let mut matches = building
         .zones
         .iter()
-        .rposition(|zone| zone.zone_type == zone_type)
-        .ok_or_else(|| invalid("the building models no zone at this location"))?;
+        .enumerate()
+        .filter(|(_, zone)| zone.kind == zone_kind)
+        .map(|(idx, _)| idx);
+    let idx = match (matches.next(), matches.next()) {
+        (Some(idx), None) => idx,
+        (None, _) => return Err(invalid("the building models no zone at this location")),
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "the building models more than one zone at this location; bind the appliance \
+                 explicitly by zone key",
+            ));
+        }
+    };
     u16::try_from(idx + 1)
         .map(ApplianceSite::Zone)
         .map_err(|_| invalid("zone index exceeds the zone id range"))
@@ -2016,7 +2022,7 @@ fn conditioned_floor_area_m2(building: &Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, ZoneType::Conditioned))
+        .find(|z| z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned())
         .and_then(|z| z.floor_area_m2)
         .unwrap_or(0.0)
 }
@@ -2025,7 +2031,7 @@ fn foundation_floor_area_m2(building: &Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+        .find(|z| z.kind == hares_types::SpaceKind::Foundation)
         .and_then(|z| z.floor_area_m2)
         .unwrap_or(0.0)
 }
@@ -2034,7 +2040,7 @@ fn garage_floor_area_m2(building: &Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, ZoneType::Garage))
+        .find(|z| z.kind == hares_types::SpaceKind::Garage)
         .and_then(|z| z.floor_area_m2)
         .unwrap_or(0.0)
 }
@@ -2052,7 +2058,7 @@ fn has_garage_zone(building: &Building) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::building::{Site, Zone, ZoneType, parse_building, parse_xml_document};
+    use super::super::building::{Site, Zone, parse_building, parse_xml_document};
     use super::super::test_support::{captured_debug, captured_warnings};
     use super::super::xml_helpers::assert_reads_xs_boolean;
     use super::*;
@@ -2060,7 +2066,11 @@ mod tests {
 
     fn conditioned_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -2075,7 +2085,11 @@ mod tests {
 
     fn foundation_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Foundation,
+            key: hares_types::ZoneKey::from("foundation"),
+            kind: hares_types::SpaceKind::Foundation,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -2090,7 +2104,10 @@ mod tests {
 
     fn garage_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Garage,
+            key: hares_types::ZoneKey::from("garage"),
+            kind: hares_types::SpaceKind::Garage,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
             ..conditioned_zone()
         }
     }
@@ -2133,24 +2150,23 @@ mod tests {
         assert!(site("kitchen").is_err(), "not an HPXML appliance location");
     }
 
-    /// Two zones of one type are not constructible from HPXML (the zone map
-    /// keys each type once), but `appliance_site` must still follow the
-    /// dwelling zone map's last-wins rule so the two can never disagree.
+    /// Two zones of one kind make a location ambiguous: `appliance_site`
+    /// fails closed instead of picking the first or last zone, matching the
+    /// strict role lookup in the dwelling zone map.
     #[test]
-    fn a_second_zone_of_a_type_takes_the_zone_maps_last_wins_rule() {
+    fn a_second_zone_of_a_kind_fails_closed_as_ambiguous() {
         let mut first_garage = garage_zone();
         first_garage.floor_area_m2 = Some(20.0);
+        first_garage.key = hares_types::ZoneKey::from("garage_a");
         let mut second_garage = garage_zone();
         second_garage.floor_area_m2 = Some(40.0);
+        second_garage.key = hares_types::ZoneKey::from("garage_b");
         let building =
             appliance_test_building("", vec![conditioned_zone(), first_garage, second_garage]);
         let node = parse_xml_document("<Freezer/>").expect("parse freezer");
-        let site = appliance_site(&building, "Freezer", &node, "garage").unwrap();
-        assert_eq!(
-            site,
-            ApplianceSite::Zone(3),
-            "the appliance takes the last zone of the type, the zone map's rule"
-        );
+        let err = appliance_site(&building, "Freezer", &node, "garage")
+            .expect_err("two garages make the location ambiguous");
+        assert!(err.to_string().contains("more than one zone"), "{err}");
     }
 
     fn try_resolve_appliances(
@@ -4750,7 +4766,14 @@ mod tests {
                 .clone()
                 .expect("ventilation spec carries typed config");
             let mut zone_map = hares_types::ZoneMap::new();
-            zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+            zone_map
+                .insert(hares_types::ZoneRecord::new(
+                    ZoneId(1),
+                    "conditioned",
+                    hares_types::SpaceKind::Indoor,
+                    hares_types::Conditioning::Conditioned,
+                ))
+                .expect("unique zone");
             cfg.zone_map = Some(zone_map);
             let mut fan = Ventilation::new(cfg.clone());
             fan.init(&cfg, &env)

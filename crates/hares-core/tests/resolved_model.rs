@@ -1344,7 +1344,7 @@ fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
 /// material layers, and a LUT name that matches no row: the genuine
 /// 2.5 m2*K/W default-R fallback.
 fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
-    use hares_input::hpxml::{Boundary, BoundaryType, ZoneType};
+    use hares_input::hpxml::{Boundary, BoundaryType};
 
     Boundary {
         id: "genuine-missing-r".to_string(),
@@ -1353,8 +1353,8 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         azimuth_deg: Some(180.0),
         assembly_r_value_m2_k_w: None,
         r_value_layers_m2_k_w: Vec::new(),
-        interior_zone: Some(ZoneType::Conditioned),
-        exterior_zone: Some(ZoneType::Outdoor),
+        interior: hares_types::ZoneRef::modelled("conditioned"),
+        exterior: hares_types::ZoneRef::Outdoor,
         material_layers: Vec::new(),
         construction_type: None,
         finish_type: None,
@@ -1365,6 +1365,7 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         tilt_deg: Some(90.0),
         lut_boundary_name: Some("__test_no_match__".to_string()),
         partition_finish: None,
+        conductive_door_link: None,
         floor_or_ceiling: None,
         framing_factor: None,
         perimeter_m: None,
@@ -1607,7 +1608,7 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
     use hares_envelope::boundary_rc::{
         InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
     };
-    use hares_input::hpxml::{MaterialLayer, ZoneType};
+    use hares_input::hpxml::MaterialLayer;
 
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
         .expect("the multifamily fixture reads");
@@ -1615,7 +1616,7 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
         hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
     let mut boundary = genuine_missing_r_boundary();
     boundary.id = "invalid-party-wall".to_string();
-    boundary.exterior_zone = Some(ZoneType::Conditioned);
+    boundary.exterior = hares_types::ZoneRef::modelled("conditioned");
     boundary.material_layers.push(MaterialLayer {
         thickness_m: 0.02,
         conductivity_w_m_k: 0.0,
@@ -1666,7 +1667,7 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
 /// assembly skips, so it neither takes nor reports the lumped default-R fallback.
 #[test]
 fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
-    use hares_input::hpxml::{BoundaryType, ZoneType};
+    use hares_input::hpxml::BoundaryType;
 
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
         .expect("the multifamily fixture reads");
@@ -1675,7 +1676,7 @@ fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
     let mut boundary = genuine_missing_r_boundary();
     boundary.id = "zero-area-foundation".to_string();
     boundary.boundary_type = BoundaryType::FoundationWall;
-    boundary.exterior_zone = Some(ZoneType::Ground);
+    boundary.exterior = hares_types::ZoneRef::Ground;
     boundary.area_m2 = 0.0;
     let _boundary_idx = building.boundaries.len();
     building.boundaries.push(boundary);
@@ -1706,7 +1707,7 @@ fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
 #[test]
 fn failed_boundary_resolution_does_not_emit_default_r_warning() {
     use hares_core::dwelling::building_to_boundary_inputs;
-    use hares_input::hpxml::{Boundary, ZoneType};
+    use hares_input::hpxml::Boundary;
 
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
         .expect("the multifamily fixture reads");
@@ -1720,7 +1721,7 @@ fn failed_boundary_resolution_does_not_emit_default_r_warning() {
     let mut party_lut_miss = base.clone();
     party_lut_miss.boundaries.push(Boundary {
         id: "party-lut-miss".to_string(),
-        exterior_zone: Some(ZoneType::Conditioned),
+        exterior: hares_types::ZoneRef::modelled("conditioned"),
         ..genuine_missing_r_boundary()
     });
 
@@ -3418,7 +3419,9 @@ fn a_conditioned_garage_reports_no_garage_zone() {
     let dwelling = Dwelling::from_config(config(&path)).expect("the dwelling builds");
     let zones = &dwelling.resolved_model().zones;
     assert!(
-        zones.iter().all(|zone| zone.zone_type != ZoneType::Garage),
+        zones
+            .iter()
+            .all(|zone| zone.zone_type != hares_input::hpxml::ZoneType::Garage),
         "a conditioned garage merges into the conditioned zone, got {zones:?}"
     );
     assert!(zones.iter().any(|zone| zone.is_conditioned));
@@ -3463,16 +3466,16 @@ fn an_unconditioned_foundation_reports_an_unconditioned_zone() {
     let zones = &dwelling.resolved_model().zones;
     let foundation = zones
         .iter()
-        .find(|zone| zone.zone_type == ZoneType::Foundation)
+        .find(|zone| zone.zone_type == hares_input::hpxml::ZoneType::Foundation)
         .expect("an unconditioned crawlspace reports a Foundation zone");
     assert!(
         !foundation.is_conditioned,
         "an unconditioned foundation is flagged unconditioned"
     );
     assert!(
-        zones
-            .iter()
-            .any(|zone| zone.zone_type == ZoneType::Attic && !zone.is_conditioned),
+        zones.iter().any(|zone| {
+            zone.zone_type == hares_input::hpxml::ZoneType::Attic && !zone.is_conditioned
+        }),
         "the unconditioned attic is flagged unconditioned, got {zones:?}"
     );
 }

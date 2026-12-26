@@ -599,6 +599,7 @@ mod tests {
             domain_id: THERMAL,
             zone_temperatures_c: vec![(ZoneId(1), 23.0)],
             custom_payload: None,
+            interzone_exchanges: Vec::new(),
         });
         let mut solver = HumiditySolver::new(HumiditySolverConfig::default(), &env);
         let ports = PortSlots {
@@ -666,6 +667,7 @@ mod tests {
                 w_outdoor,
                 0.0,
             ]),
+            interzone_exchanges: Vec::new(),
         });
         let config = HumiditySolverConfig::default();
         let mut solver = HumiditySolver::new(config.clone(), &env);
@@ -876,6 +878,7 @@ mod tests {
             domain_id: THERMAL,
             zone_temperatures_c: vec![(zone_id, 22.0)],
             custom_payload: Some(vec![f64::from(zone_id.0), q_latent_w, 0.0, 0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         // Use multiplier=1.0 so the full latent energy maps directly to moisture mass,
@@ -953,6 +956,7 @@ mod tests {
                 0.0,
                 0.0, // residual zone 2
             ]),
+            interzone_exchanges: Vec::new(),
         });
 
         let ports = PortSlots::default();
@@ -1908,6 +1912,7 @@ mod tests {
                     w_outdoor,
                     0.0,
                 ]),
+                interzone_exchanges: Vec::new(),
             });
             let ports = PortSlots::default();
             let _ = solver.resolve_new(&ports, &env_step, Duration::from_secs(dt_s as u64));
@@ -1972,6 +1977,7 @@ mod tests {
                 w_outdoor,
                 0.0,
             ]),
+            interzone_exchanges: Vec::new(),
         });
         let ports = PortSlots::default();
         let _ = solver_semi.resolve_new(&ports, &env_semi, Duration::from_secs(dt_s as u64));
@@ -1982,6 +1988,7 @@ mod tests {
             domain_id: THERMAL,
             zone_temperatures_c: vec![(zone_id, t_c)],
             custom_payload: Some(vec![f64::from(zone_id.0), q_latent_w, 0.0, 0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
         let mut solver_explicit = HumiditySolver::new(config, &env);
         let _ =
@@ -2036,6 +2043,7 @@ mod tests {
                 w_outdoor,
                 0.0,
             ]),
+            interzone_exchanges: Vec::new(),
         });
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator {

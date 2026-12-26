@@ -1351,7 +1351,7 @@ impl Dwelling {
         super::ensure_host_rng_stream_free(eq, &self.equipment, replace_name, self.rng.get_seed())?;
         super::initialize_host_equipment(
             eq,
-            super::zone_role_map(&self.blueprint.building),
+            super::zone_role_map(&self.blueprint.building)?,
             self.bldg_id,
             self.rng.get_seed(),
             self.electrical_service,

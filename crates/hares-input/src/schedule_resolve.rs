@@ -8553,7 +8553,14 @@ mod tests {
         let mut cfg = EquipmentConfig::raw(spec.name.clone(), spec.name.clone(), raw_config)
             .with_rng_stream(stream);
         let mut zone_map = hares_types::ZoneMap::new();
-        zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone");
         cfg.zone_map = Some(zone_map);
 
         let mut env = hares_types::EnvironmentState {
@@ -8592,6 +8599,7 @@ mod tests {
             domain_id: hares_types::SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(vec![0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         let mut eq = EventBasedLoad::new(cfg.clone());

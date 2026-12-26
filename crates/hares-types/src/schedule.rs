@@ -2014,6 +2014,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 21.0)],
             custom_payload: Some(vec![2.0, 4.0, 6.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         let mut source = ScheduleSource::ColumnRef {
@@ -4309,6 +4310,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 21.0)],
             custom_payload: Some(vec![0.25, 0.5, 0.75]),
+            interzone_exchanges: Vec::new(),
         });
 
         let mut weekday = [0.0; 24];
@@ -4470,6 +4472,7 @@ mod tests {
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![(ZoneId(1), 21.0)],
                 custom_payload: Some(vec![corrupt]),
+                interzone_exchanges: Vec::new(),
             });
             let err = source
                 .value_at_stateless(&env)
@@ -4484,6 +4487,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 21.0)],
             custom_payload: Some(vec![0.42]),
+            interzone_exchanges: Vec::new(),
         });
         assert_eq!(source.value_at_stateless(&env).unwrap(), 0.42);
     }

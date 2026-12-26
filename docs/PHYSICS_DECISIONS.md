@@ -4803,11 +4803,11 @@ interior finish; exterior and interior insulation `<Layer>` intervals
 intersect the strip's height range, preserving exterior-versus-interior
 mass ordering. The above-grade strip is the declared wall height minus the
 burial depth, and it is emitted as a second `FoundationWall` boundary whose
-`exterior_zone` is outdoor. A connected slab's `exposed_fraction =
+`exterior` is outdoor. A connected slab's `exposed_fraction =
 min(sum(connected slab exposed perimeter) / sum(connected ground wall gross
 length), 1.0)` apportions the ground-coupled area before the split, so a
 garage-adjacent or walkout wall carries only its exposed share. Only a wall
-whose `exterior_zone` is ground is split or scaled; a non-ground interzonal
+whose `exterior` is ground is split or scaled; a non-ground interzonal
 or party wall keeps its full area and adjacency. Basement windows and doors
 are reattached to the outdoor above-grade sibling so the natural-ventilation
 openings keep an outdoor parent.
@@ -4968,21 +4968,24 @@ unconditioned zone and the DST manifest re-capture; `fleet_same_offset_300s`
 (no enclosed unconditioned zone) and `resstock_2025_fleet` stay bitwise
 identical. The measured movements are in `docs/python.md`.
 
-The enclosed-zone predicate `include_interior_lwr` now also matches
+The enclosed-zone predicate `include_interior_lwr` also matches
 `ZoneType::Garage`, so a garage joins the attic and the foundation as an
 enclosed zone. In the experimental `ScriptF` path this wires the garage's
 material nodes and its inter-zone exterior faces, so its radiant and solar
 gain distributes area-weighted to its surfaces. Production `StarMesh`
-keeps its conditioned-only surface wiring: an unconditioned zone's
-surfaces share the zone sensible input, so the runtime internal-gain
-distribution still lands on the zone air input there and the production
-`last_u` layout is unchanged. The experimental `ScriptF` interior-LWR path
-is completed alongside: unconditioned material nodes receive their
-`inner_wiring` and inter-zone boundaries their `outer_wiring` `B_c` columns
-and `surfaces_by_zone` registration; and
+keeps its indoor-only material-node surface wiring: an enclosed
+unconditioned zone's surfaces (attic, garage, foundation) share the zone
+sensible input and its `last_u` layout is unchanged, while every
+`SpaceKind::Indoor` zone (conditioned or floating unconditioned) and both
+faces of an indoor-to-indoor `InterzonePartition` participate in interior
+convection, LWR, and interior solar distribution. The experimental
+`ScriptF` interior-LWR path is completed alongside: unconditioned material
+nodes receive their `inner_wiring` and inter-zone boundaries their
+`outer_wiring` `B_c` columns and `surfaces_by_zone` registration; and
 `BoundaryDiagnosticInfo::RCNode`, `interior_convection_injections`, and
-`schur_slabs` guard explicitly on `is_conditioned_interior` so the extended
-wiring never leaks unconditioned surfaces into conditioned diagnostics.
+`schur_slabs` guard explicitly on `is_indoor_interior` so the extended
+wiring never leaks unconditioned enclosed-zone surfaces into indoor
+diagnostics.
 
 ## Ducted ideal-mode equipment sizes from the pre-DSE demand
 

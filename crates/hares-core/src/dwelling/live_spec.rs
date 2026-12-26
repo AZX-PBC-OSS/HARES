@@ -1513,7 +1513,8 @@ impl Dwelling {
         let zone_capacitances = self
             .zone_capacitances_j_per_k()
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
-        let zone_map = super::zone_role_map(&bp.building);
+        let zone_map = super::zone_role_map(&bp.building)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
 
         merged_cfg.bldg_id = self.bldg_id;
         let registry = EquipmentRegistry::new();
@@ -1569,13 +1570,10 @@ impl Dwelling {
             }
             merged_cfg.rng_stream = Some(stream);
         }
-        let zone_id = merged_cfg
-            .zone_id()
-            .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?
-            .or_else(|| zone_map.get(hares_types::ZoneRole::Indoor));
-        if let Some(zone_id) = zone_id
-            && let Some(&cap) = zone_capacitances.get(&zone_id)
-        {
+        let zone_capacitance =
+            super::equipment_zone_capacitance_j_per_k(&merged_cfg, &zone_map, &zone_capacitances)
+                .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?;
+        if let Some(cap) = zone_capacitance {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
         // A PV-owning candidate (standalone PV or a hybrid battery's DC array)

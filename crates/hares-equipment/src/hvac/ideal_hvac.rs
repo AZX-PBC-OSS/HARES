@@ -3480,6 +3480,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![],
             custom_payload: Some(vec![19.5, 26.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         eq.init(&cfg, &env).unwrap();

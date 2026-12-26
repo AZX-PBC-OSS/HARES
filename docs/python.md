@@ -3547,9 +3547,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   enclosed-zone predicate now also includes `Garage`, which completes the
   experimental `ScriptF` wiring: in ScriptF the garage's material nodes are
   wired and its radiant and solar gain distributes area-weighted to its
-  surfaces. Production StarMesh keeps its conditioned-only surface wiring,
-  so an unconditioned zone's internal gain still lands on the zone air
-  input there, exactly as for the attic and the foundation.
+  surfaces. Production StarMesh keeps its indoor-only material-node surface
+  wiring, so an unconditioned enclosed zone's internal gain still lands on
+  the zone air input there, exactly as for the attic and the foundation.
 
   Nine of the eleven default manifests re-capture against the v34 tree:
   `consumer_shape_900s`, `der_pv_battery_900s`,

@@ -491,6 +491,7 @@ mod tests {
                     tilt_deg,
                     radiation_frac,
                     category,
+                    ..
                 } => {
                     eprintln!(
                         "  bd_diag[{i}]: RC state={inner_state_index} area={area_m2:.1}m² tilt={tilt_deg:.1}° rad_frac={radiation_frac:.4} cat={category:?}",

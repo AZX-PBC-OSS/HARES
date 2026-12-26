@@ -922,7 +922,14 @@ mod tests {
     fn baseboard_without_zone_id_serves_the_zone_map_indoor_zone() {
         let mut cfg = config_without_zone();
         let mut zone_map = hares_types::ZoneMap::new();
-        zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(3));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(3),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         cfg.zone_map = Some(zone_map);
         let mut e = env(18.0);
         e.zones[0].id = ZoneId(3);

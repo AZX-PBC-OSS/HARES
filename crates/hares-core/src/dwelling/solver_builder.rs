@@ -30,13 +30,18 @@ use super::Result;
 #[cfg(feature = "observe")]
 use super::conversions::zone_type_to_label;
 use super::conversions::{
-    boundary_zone_index, building_to_zone_inputs, check_multi_unit_zones, has_vented_crawlspace,
-    interior_face_tilt, shielding_to_class, site_type_to_terrain,
+    boundary_endpoint_zone_types, boundary_is_indoor_interzone, building_to_zone_inputs,
+    check_multi_unit_zones, has_vented_crawlspace, interior_face_tilt, opposite_face_normal,
+    resolve_interior_zone_idx, shielding_to_class, site_type_to_terrain,
 };
 use super::envelope_lut::{BoundaryConversionSite, convert_building_boundaries_with_site};
 use super::surface_geometry::BoundaryExteriorConditions;
 use crate::environment::effective_overhang;
 use crate::resolved::{AssembledOpening, SideRatioSource, WindowHeightSource};
+
+/// Dynamic thermal-state count above which assembly records an observability
+/// warning. It is a review threshold, not a hard zone or state cap.
+const STATE_COUNT_WARNING_THRESHOLD: usize = 256;
 
 // ── Intermediate representation ─────────────────────────────────────────────
 
@@ -91,11 +96,20 @@ struct SolverBoundary {
     zone_id: ZoneId,
     zone_idx: usize,
     is_exterior: bool,
-    is_conditioned_interior: bool,
+    /// The interior endpoint is a `SpaceKind::Indoor` zone, conditioned or
+    /// floating unconditioned. Interior-face convection, LWR, solar
+    /// distribution, TARP metadata, and diagnostics all key on this rather
+    /// than on the legacy zone type, so a floating indoor room participates
+    /// exactly like a conditioned one.
+    is_indoor_interior: bool,
+    /// The exterior endpoint is a distinct `SpaceKind::Indoor` zone. Such a
+    /// boundary is a two-sided inter-zone partition whose adjacent face also
+    /// needs interior-face wiring in the adjacent zone.
+    exterior_is_indoor_zone: bool,
     /// The adjacent zone this boundary faces on its exterior side, when
     /// that side is a non-same-zone interior zone (`ExteriorTarget::Zone`).
     /// `None` for outdoor- and ground-facing boundaries and for same-zone
-    /// internal mass. Drives the ScriptF exterior-face registration.
+    /// internal mass. Drives the exterior-face registration.
     inter_zone_idx: Option<usize>,
     exterior_emissivity: f64,
     exterior_solar_absorptance: f64,
@@ -161,8 +175,6 @@ fn build_solver_boundaries(
         .map(|d| (d.boundary_idx, d))
         .collect();
 
-    let indoor_zone_id = indoor_zone(building, env)?.id;
-
     // Pre-count exterior surface columns so inner column offsets can be
     // computed in one pass. In ScriptF mode a non-same-zone inter-zone
     // boundary also receives an exterior-face column (its face into the
@@ -174,16 +186,18 @@ fn build_solver_boundaries(
         .iter()
         .enumerate()
         .filter(|(idx, bd)| {
-            let is_exterior = bd
-                .exterior_zone
-                .as_ref()
-                .map(|z| *z == hares_input::hpxml::ZoneType::Outdoor)
-                .unwrap_or(false);
+            let is_exterior = bd.exterior == hares_types::ZoneRef::Outdoor;
             let is_inter_zone = match boundary_inputs[*idx].exterior {
                 ExteriorTarget::Zone(ext_idx) => boundary_inputs[*idx].interior_zone_idx != ext_idx,
                 ExteriorTarget::Outdoor | ExteriorTarget::Ground => false,
             };
-            (is_exterior || (is_scriptf && is_inter_zone)) && rc.layer_info.get(idx).is_some()
+            let is_indoor_interzone = boundary_is_indoor_interzone(
+                building,
+                boundary_inputs[*idx].interior_zone_idx,
+                boundary_inputs[*idx].exterior,
+            );
+            (is_exterior || (is_inter_zone && (is_scriptf || is_indoor_interzone)))
+                && rc.layer_info.get(idx).is_some()
         })
         .count();
 
@@ -194,18 +208,32 @@ fn build_solver_boundaries(
     for (surface_idx, boundary) in building.boundaries.iter().enumerate() {
         let surface_id = u32::try_from(surface_idx).unwrap_or(u32::MAX);
         let exterior_condition = &exterior_conditions[surface_idx];
+        // The converted boundary carries the effective conductive area: a
+        // linked constant-open door has already scaled its area by
+        // `1 - open_fraction`, and every exterior/interior surface
+        // registration and film coupling reads this area, not the raw
+        // geometric door area.
+        let area_m2 = boundary_inputs[surface_idx].area_m2;
+        let (interior_zone_type, exterior_zone_type) =
+            boundary_endpoint_zone_types(building, boundary)?;
 
-        let is_exterior = boundary
-            .exterior_zone
-            .as_ref()
-            .map(|z| *z == hares_input::hpxml::ZoneType::Outdoor)
-            .unwrap_or(false);
+        let is_exterior = boundary.exterior == hares_types::ZoneRef::Outdoor;
 
-        let is_conditioned_interior = boundary
-            .interior_zone
-            .as_ref()
-            .map(|z| *z == hares_input::hpxml::ZoneType::Conditioned)
-            .unwrap_or(false);
+        let zone_idx = resolve_interior_zone_idx(building, boundary, rc.n_zones)?;
+        let interior_zone_kind = building
+            .zones
+            .get(zone_idx)
+            .map(|z| z.kind)
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "surface {surface_idx} ('{}'): interior zone index {zone_idx} has no \
+                     building zone record",
+                    boundary.id
+                ))
+            })?;
+        let is_indoor_interior = interior_zone_kind == hares_types::SpaceKind::Indoor;
+        let exterior_is_indoor_zone =
+            boundary_is_indoor_interzone(building, zone_idx, boundary_inputs[surface_idx].exterior);
         // A non-same-zone interior adjacency on the exterior side: the
         // boundary presents a second face to that adjacent zone.
         let inter_zone_idx = match boundary_inputs[surface_idx].exterior {
@@ -217,24 +245,22 @@ fn build_solver_boundaries(
             _ => None,
         };
 
-        let zone_idx = boundary_zone_index(
-            building,
-            Some(&boundary.id),
-            boundary.interior_zone.as_ref(),
-            rc.n_zones,
-        )?;
-        let zone_id = env
-            .zones
-            .get(zone_idx)
-            .map(|z| z.id)
-            .unwrap_or(indoor_zone_id);
+        let zone_id = env.zones.get(zone_idx).map(|z| z.id).ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "surface {surface_idx} ('{}'): interior zone index {zone_idx} is missing \
+                     from the environment zone state",
+                boundary.id
+            ))
+        })?;
 
-        // Outer wiring: exterior boundaries with RC layers, plus (ScriptF
-        // only) the exterior face a non-same-zone inter-zone boundary
-        // presents to its adjacent zone. StarMesh bakes that exterior edge
-        // into the A-matrix instead, so the production StarMesh column
-        // layout is unchanged.
-        let include_outer_wiring = is_exterior || (is_scriptf && inter_zone_idx.is_some());
+        // Outer wiring: exterior boundaries with RC layers, plus the exterior
+        // face a non-same-zone inter-zone boundary presents to its adjacent
+        // zone. ScriptF wires every inter-zone adjacent face; StarMesh wires
+        // the adjacent face of an indoor-to-indoor partition so the face can
+        // receive interior solar distribution there (star-mesh radiation
+        // itself is already baked into the A-matrix).
+        let include_outer_wiring =
+            is_exterior || (inter_zone_idx.is_some() && (is_scriptf || exterior_is_indoor_zone));
         let outer_wiring = if include_outer_wiring {
             rc.layer_info.get(&surface_idx).and_then(|info| {
                 rc.node_index.get(&info.outer_node).map(|&state_row| {
@@ -260,16 +286,27 @@ fn build_solver_boundaries(
                 info.outer_node
             )));
         }
+        if exterior_is_indoor_zone
+            && !is_scriptf
+            && let Some(info) = rc.layer_info.get(&surface_idx)
+            && (info.outer_surface_node.is_none() || info.exterior_zone_idx != inter_zone_idx)
+        {
+            return Err(HaresError::Dwelling(format!(
+                "surface {surface_idx}: indoor inter-zone partition metadata is incomplete \
+                 (outer_surface_node={:?}, exterior_zone_idx={:?}, expected zone index {:?})",
+                info.outer_surface_node, info.exterior_zone_idx, inter_zone_idx
+            )));
+        }
 
         // Inner wiring: interior boundaries with RC layers whose interior
-        // zone participates in interior LWR. Production StarMesh keeps its
-        // established conditioned-only wiring; ScriptF extends the material
+        // zone participates in interior LWR. Production StarMesh wires every
+        // indoor zone; ScriptF extends the material
         // node to the unconditioned enclosed zones (attic, foundation,
         // garage) so their surfaces radiate with their real temperature.
         let include_inner_wiring = if is_scriptf {
-            zone_participates_in_interior_lwr(boundary.interior_zone.as_ref())
+            is_indoor_interior || zone_participates_in_interior_lwr(Some(&interior_zone_type))
         } else {
-            is_conditioned_interior
+            is_indoor_interior
         };
         let inner_wiring = if include_inner_wiring {
             rc.layer_info.get(&surface_idx).and_then(|info| {
@@ -302,7 +339,7 @@ fn build_solver_boundaries(
             surface_idx = surface_idx,
             has_layer_info = rc.layer_info.contains_key(&surface_idx),
             is_exterior = is_exterior,
-            is_conditioned_interior = is_conditioned_interior,
+            is_indoor_interior = is_indoor_interior,
             outer_wiring_resolved = outer_wiring.is_some(),
             inner_wiring_resolved = inner_wiring.is_some(),
             "surface wiring resolution"
@@ -310,10 +347,14 @@ fn build_solver_boundaries(
 
         // Boundary category.
         // Same-zone boundaries (interior == exterior) are internal thermal mass.
-        let is_same_zone =
-            boundary.interior_zone == boundary.exterior_zone && boundary.interior_zone.is_some();
+        // A distinct indoor-to-indoor boundary is a two-sided inter-zone
+        // partition; other adjacent zones (attic, garage, foundation) keep
+        // their established wall/floor/roof category.
+        let is_same_zone = boundary_is_same_zone(boundary);
         let boundary_category = if is_same_zone {
             Some(BoundaryCategory::InternalMass)
+        } else if exterior_is_indoor_zone {
+            Some(BoundaryCategory::InterzonePartition)
         } else {
             match boundary.boundary_type {
                     hares_input::hpxml::BoundaryType::Wall
@@ -326,10 +367,8 @@ fn build_solver_boundaries(
                     hares_input::hpxml::BoundaryType::Floor | hares_input::hpxml::BoundaryType::Slab => {
                         // Attic floor (exterior = Attic) represents heat flow from roof/attic
                         // path into the conditioned zone -- categorize as Roof for OCHRE parity.
-                        let is_attic_floor = boundary
-                            .exterior_zone
-                            .as_ref()
-                            .is_some_and(|z| *z == hares_input::hpxml::ZoneType::Attic);
+                        let is_attic_floor =
+                            exterior_zone_type == hares_input::hpxml::ZoneType::Attic;
                         if is_attic_floor {
                             Some(BoundaryCategory::Roof)
                         } else {
@@ -359,8 +398,8 @@ fn build_solver_boundaries(
         // Exterior solar/thermal properties remain physical or explicitly set by HPXML.
         let exterior_emissivity = exterior_emissivity(boundary);
         let exterior_solar_absorptance = exterior_solar_absorptance(boundary);
-        let attic_emissivity = attic_interior_emissivity(boundary);
-        let interior_solar_abs = interior_solar_absorptance(boundary);
+        let attic_emissivity = attic_interior_emissivity(boundary, &interior_zone_type);
+        let interior_solar_abs = interior_solar_absorptance(boundary, &interior_zone_type);
 
         let bd_input = &boundary_inputs[surface_idx];
         let r_film_ext = bd_input.r_film_exterior_m2_k_w;
@@ -395,7 +434,7 @@ fn build_solver_boundaries(
         // `None` (no material beyond the film at all) routes the surface
         // through the non-iterative linearized path.
         let (exterior_rad_frac, exterior_rad_res_k_w) =
-            skin_rad_coupling(r_film_ext, skin_beyond, boundary.area_m2)
+            skin_rad_coupling(r_film_ext, skin_beyond, area_m2)
                 .map_or((0.0, 0.0), |c| (c.rad_frac, c.rad_res_k_w));
 
         let r_inner_half = diag_by_idx
@@ -429,8 +468,8 @@ fn build_solver_boundaries(
         //   OCHRE Envelope.py:254 for the formula; the HARES test
         //   `radiation_frac_impulse_response_matches_closed_form` validates
         //   the split against an assembled state-space model.
-        let interior_rad_frac = skin_rad_coupling(r_film_int, r_inner_half, boundary.area_m2)
-            .map_or(1.0, |c| c.rad_frac);
+        let interior_rad_frac =
+            skin_rad_coupling(r_film_int, r_inner_half, area_m2).map_or(1.0, |c| c.rad_frac);
 
         // Window / Skylight solar data -- fenestration boundary types that
         // share the same physics (U-factor, SHGC, solar transmittance).
@@ -546,10 +585,8 @@ fn build_solver_boundaries(
                     // adjacency nor a surface to derive it from. A None
                     // interior zone reaching this diagnostic would mean
                     // that gate passed a None through, which it cannot.
-                    let interior_label =
-                        zone_type_to_label(&boundary.id, boundary.interior_zone.as_ref())?;
-                    let exterior_label =
-                        zone_type_to_label(&boundary.id, boundary.exterior_zone.as_ref())?;
+                    let interior_label = zone_type_to_label(&boundary.id, &interior_zone_type)?;
+                    let exterior_label = zone_type_to_label(&boundary.id, &exterior_zone_type)?;
                     let (r_film_int_tarp, r_film_ext_tarp) = film_resistances(
                         tilt_deg,
                         interior_label,
@@ -592,7 +629,7 @@ fn build_solver_boundaries(
                 // (The host-boundary summation path for wall-attached windows
                 // was removed — it was unreachable dead code because the outer
                 // condition already filters on fenestration boundary types.)
-                let total_window_area = boundary.area_m2;
+                let total_window_area = area_m2;
                 Some(WindowSolarData {
                     base_shgc,
                     shgc_summer,
@@ -619,14 +656,15 @@ fn build_solver_boundaries(
         solver_boundaries.push(SolverBoundary {
             surface_idx,
             surface_id,
-            area_m2: boundary.area_m2,
+            area_m2,
             boundary_category,
             tilt_deg,
             azimuth_deg,
             zone_id,
             zone_idx,
             is_exterior,
-            is_conditioned_interior,
+            is_indoor_interior,
+            exterior_is_indoor_zone,
             inter_zone_idx,
             exterior_emissivity,
             exterior_solar_absorptance,
@@ -646,37 +684,6 @@ fn build_solver_boundaries(
         });
     }
 
-    // Invariant: all boundaries mapped to the same zone index must originate
-    // from the same HPXML zone type. This catches the bug where
-    // position-based zone indexing would map boundaries from a second
-    // Conditioned zone in a duplex into zone 0 (the first Conditioned zone),
-    // creating phantom inter-zone coupling. Construction-cost-only typed
-    // error: a duplex input can reach the conflation it guards.
-    {
-        for z_idx in 0..rc.n_zones {
-            // Only check boundaries that have an explicit interior zone type.
-            // Boundaries with None interior zone (e.g. some windows) naturally
-            // coexist with typed boundaries in the same zone.
-            let types_in_zone: Vec<&hares_input::hpxml::ZoneType> = solver_boundaries
-                .iter()
-                .filter(|sb| sb.zone_idx == z_idx)
-                .filter_map(|sb| building.boundaries[sb.surface_idx].interior_zone.as_ref())
-                .collect();
-            let has_multiple_types = types_in_zone
-                .iter()
-                .enumerate()
-                .any(|(i, t1)| types_in_zone.iter().skip(i + 1).any(|t2| t1 != t2));
-            if has_multiple_types {
-                return Err(HaresError::Dwelling(format!(
-                    "Zone index {z_idx} contains boundaries from multiple HPXML zone types \
-                     ({types:?}); each solver zone index should map to exactly one HPXML zone: \
-                     position-based indexing may have conflated separate zones of the same type",
-                    types = types_in_zone,
-                )));
-            }
-        }
-    }
-
     Ok((solver_boundaries, n_ext_surface_inputs, int_col_counter))
 }
 
@@ -691,13 +698,27 @@ fn exterior_emissivity(boundary: &hares_input::hpxml::Boundary) -> f64 {
     }
 }
 
-fn attic_interior_emissivity(boundary: &hares_input::hpxml::Boundary) -> f64 {
-    if boundary.has_radiant_barrier
-        && boundary.interior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Attic)
-    {
+fn attic_interior_emissivity(
+    boundary: &hares_input::hpxml::Boundary,
+    interior_zone_type: &hares_input::hpxml::ZoneType,
+) -> f64 {
+    if boundary.has_radiant_barrier && *interior_zone_type == hares_input::hpxml::ZoneType::Attic {
         EMISSIVITY_RADIANT_BARRIER
     } else {
         exterior_emissivity(boundary)
+    }
+}
+
+/// Whether a boundary's two endpoints denote one zone (a same-zone internal
+/// mass surface or an adiabatic party surface).
+fn boundary_is_same_zone(boundary: &hares_input::hpxml::Boundary) -> bool {
+    use hares_types::ZoneRef;
+    match (&boundary.interior, &boundary.exterior) {
+        (ZoneRef::Modelled(a), ZoneRef::Modelled(b)) => a == b,
+        (ZoneRef::Modelled(_), ZoneRef::Adiabatic)
+        | (ZoneRef::Adiabatic, ZoneRef::Modelled(_))
+        | (ZoneRef::Adiabatic, ZoneRef::Adiabatic) => true,
+        _ => false,
     }
 }
 
@@ -713,9 +734,9 @@ fn exterior_solar_absorptance(boundary: &hares_input::hpxml::Boundary) -> f64 {
 /// default 0.70.
 fn face_solar_absorptance(
     boundary: &hares_input::hpxml::Boundary,
-    facing: Option<&hares_input::hpxml::ZoneType>,
+    facing: &hares_input::hpxml::ZoneType,
 ) -> f64 {
-    if boundary.has_radiant_barrier && facing == Some(&hares_input::hpxml::ZoneType::Attic) {
+    if boundary.has_radiant_barrier && *facing == hares_input::hpxml::ZoneType::Attic {
         SOLAR_ABSORPTANCE_RADIANT_BARRIER
     } else {
         boundary
@@ -724,24 +745,20 @@ fn face_solar_absorptance(
     }
 }
 
-fn interior_solar_absorptance(boundary: &hares_input::hpxml::Boundary) -> f64 {
-    face_solar_absorptance(boundary, boundary.interior_zone.as_ref())
+fn interior_solar_absorptance(
+    boundary: &hares_input::hpxml::Boundary,
+    interior_zone_type: &hares_input::hpxml::ZoneType,
+) -> f64 {
+    face_solar_absorptance(boundary, interior_zone_type)
 }
 
 /// Solar absorptance of the face a non-same-zone inter-zone boundary
 /// presents to its adjacent zone.
-fn exterior_face_solar_absorptance(boundary: &hares_input::hpxml::Boundary) -> f64 {
-    face_solar_absorptance(boundary, boundary.exterior_zone.as_ref())
-}
-
-/// The outward (tilt, azimuth) of the face opposite a boundary's zone-facing
-/// face, in the HPXML tilt/azimuth convention (tilt from horizontal, azimuth
-/// of the outward normal clockwise from north). The opposite normal flips the
-/// tilt about horizontal and rotates the azimuth by 180 degrees, so an attic
-/// floor's opposite face is the attic's floor and a garage wall's opposite
-/// face points back toward the conditioned zone.
-fn opposite_face_normal(tilt_deg: f64, azimuth_deg: f64) -> (f64, f64) {
-    (180.0 - tilt_deg, (azimuth_deg + 180.0).rem_euclid(360.0))
+fn exterior_face_solar_absorptance(
+    boundary: &hares_input::hpxml::Boundary,
+    exterior_zone_type: &hares_input::hpxml::ZoneType,
+) -> f64 {
+    face_solar_absorptance(boundary, exterior_zone_type)
 }
 
 /// Whether a boundary whose interior face lies in `zone` participates in
@@ -834,8 +851,10 @@ fn build_natural_ventilation_openings(
         .iter()
         .filter(|b| {
             b.boundary_type == hares_input::hpxml::BoundaryType::Wall
-                && b.interior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Conditioned)
-                && b.exterior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Outdoor)
+                && boundary_endpoint_zone_types(building, b).is_ok_and(|(interior, exterior)| {
+                    interior == hares_input::hpxml::ZoneType::Conditioned
+                        && exterior == hares_input::hpxml::ZoneType::Outdoor
+                })
         })
         .filter_map(|b| {
             b.azimuth_deg
@@ -852,9 +871,10 @@ fn build_natural_ventilation_openings(
         else {
             continue;
         };
-        if wall.interior_zone.as_ref() != Some(&hares_input::hpxml::ZoneType::Conditioned)
-            || wall.exterior_zone.as_ref() != Some(&hares_input::hpxml::ZoneType::Outdoor)
-        {
+        if !boundary_endpoint_zone_types(building, wall).is_ok_and(|(interior, exterior)| {
+            interior == hares_input::hpxml::ZoneType::Conditioned
+                && exterior == hares_input::hpxml::ZoneType::Outdoor
+        }) {
             continue;
         }
         let Some(azimuth_deg) = window.azimuth_deg.or(wall.azimuth_deg) else {
@@ -1197,7 +1217,7 @@ const VENTED_CRAWLSPACE: &str = "crawlspace - vented";
 /// crawlspace's ACH from its SLA, and a vented attic's SLA from a given ACH.
 fn needs_wsf(zone: &hares_input::hpxml::Zone) -> bool {
     zone.hpxml_location.as_deref() == Some(VENTED_CRAWLSPACE)
-        || (zone.zone_type == hares_input::hpxml::ZoneType::Attic
+        || (zone.kind == hares_types::SpaceKind::Attic
             && zone.ventilation_sla.is_none()
             && zone.ventilation_ach.is_some())
 }
@@ -1226,15 +1246,29 @@ pub(crate) struct SolverBundle {
     pub envelope_diagnostics: EnvelopeDiagnostics,
 }
 
-/// The conditioned zone's state: the thermal solver's indoor zone, which
-/// receives infiltration, natural ventilation and window gains.
+/// The thermal solver's primary indoor zone state.
+///
+/// A legacy building has exactly one conditioned indoor zone. A multi-zone
+/// building may have several: the lowest `ZoneId` conditioned indoor zone
+/// supplies the solver's legacy scalar slots (primary-zone infiltration
+/// aliases, ventilation schedule, natural ventilation, and single-zone
+/// balance diagnostics), in deterministic building order. Every per-zone
+/// physics configuration (surface wiring, diagnostics, infiltration) is
+/// configured per zone independently, so this selection never routes
+/// equipment, controls, or loads.
 fn indoor_zone<'a>(
     building: &Building,
     env: &'a EnvironmentState,
 ) -> Result<&'a hares_types::ZoneState> {
     let idx = building
-        .conditioned_zone_index()
-        .map_err(|err| HaresError::Dwelling(err.to_string()))?
+        .zones
+        .iter()
+        .enumerate()
+        .find(|(_, zone)| {
+            zone.kind == hares_types::SpaceKind::Indoor
+                && zone.conditioning == hares_types::Conditioning::Conditioned
+        })
+        .map(|(idx, _)| idx)
         .ok_or_else(|| {
             HaresError::Dwelling(
                 "the building has no conditioned zone to serve as the thermal solver's indoor zone"
@@ -1446,6 +1480,16 @@ pub(crate) fn build_default_solvers(
         ..
     } = rc;
     let n_states = a_c.nrows();
+    if n_states > STATE_COUNT_WARNING_THRESHOLD {
+        warnings.push_warning(hares_types::Warning::new(
+            "envelope",
+            format!(
+                "the assembled envelope has {n_states} dynamic thermal states, above the \
+                 {STATE_COUNT_WARNING_THRESHOLD}-state review threshold; dense step cost grows \
+                 with the square of the state count"
+            ),
+        ));
+    }
 
     // Build the intermediate SolverBoundary representations.
     let rc_ctx = RCContext {
@@ -1475,10 +1519,10 @@ pub(crate) fn build_default_solvers(
     let schur_slabs: HashMap<usize, SchurSlab<'_>> = solver_boundaries
         .iter()
         .filter(|sb| {
-            // Conditioned-only: ScriptF extends `inner_wiring` to
-            // unconditioned enclosed zones, and an unconditioned slab must
-            // not enter the conditioned-zone Schur/buoyancy machinery.
-            sb.is_conditioned_interior
+            // Indoor-only: ScriptF extends `inner_wiring` to unconditioned
+            // enclosed zones, but an attic, foundation, or garage slab must
+            // not enter the indoor Schur/buoyancy machinery.
+            sb.is_indoor_interior
                 && sb.inner_wiring.is_some()
                 && building.boundaries[sb.surface_idx].boundary_type
                     == hares_input::hpxml::BoundaryType::Slab
@@ -1857,10 +1901,12 @@ pub(crate) fn build_default_solvers(
         // q × (1 − radiation_frac) → zone air. The radiation_frac
         // portion is carried by the window U-factor conduction path.
         let is_window = sb.boundary_category == Some(BoundaryCategory::Window);
+        let (interior_zone_type, _) =
+            boundary_endpoint_zone_types(building, &building.boundaries[sb.surface_idx])?;
         let include_in_lwr = include_interior_lwr(
             is_window,
             sb.is_exterior,
-            building.boundaries[sb.surface_idx].interior_zone.as_ref(),
+            Some(&interior_zone_type),
             sb.area_m2,
         );
         if include_in_lwr {
@@ -1875,7 +1921,11 @@ pub(crate) fn build_default_solvers(
                 (si, ii)
             };
 
-            let is_floor = sb.boundary_category == Some(BoundaryCategory::Floor);
+            let is_floor = if sb.boundary_category == Some(BoundaryCategory::InterzonePartition) {
+                (sb.tilt_deg - 180.0).abs() < 1e-9
+            } else {
+                sb.boundary_category == Some(BoundaryCategory::Floor)
+            };
 
             let (emissivity, solar_absorptance, radiation_frac, rad_res_k_w, driving_temp) =
                 if is_window {
@@ -1977,17 +2027,47 @@ pub(crate) fn build_default_solvers(
             );
         }
 
-        // ScriptF exterior face: a non-same-zone inter-zone boundary
-        // presents a second face to the adjacent zone. Register it in that
-        // zone's radiosity with its own material node and B-matrix column,
-        // so the enclosed zone carries two-sided radiative exchange
-        // (StarMesh bakes the equivalent edge into the A-matrix instead, so
-        // this is ScriptF-only).
-        if interior_lwr_method == hares_envelope::InteriorLwrMethod::ScriptF
+        // Adjacent-zone face: a non-same-zone inter-zone boundary presents a
+        // second face to the adjacent zone. Register it in that zone's
+        // radiosity (ScriptF) and interior solar distribution (both modes),
+        // with its own material node and B-matrix column where one exists.
+        // The adjacent face of an indoor-to-indoor partition is wired in
+        // StarMesh too so its interior solar gains reach that zone; the other
+        // adjacent zones (attic, garage, foundation) keep their established
+        // ScriptF-only exterior registration for single-zone parity.
+        let register_exterior_face = match sb.inter_zone_idx {
+            Some(_) if interior_lwr_method == hares_envelope::InteriorLwrMethod::ScriptF => {
+                sb.outer_wiring.is_some() || sb.exterior_is_indoor_zone
+            }
+            Some(_) => sb.exterior_is_indoor_zone,
+            None => false,
+        };
+        if register_exterior_face
             && let Some(ext_idx) = sb.inter_zone_idx
-            && let Some(ref ow) = sb.outer_wiring
             && let Some(ext_zone) = env.zones.get(ext_idx)
         {
+            let (state_row, b_col) = if let Some(ref ow) = sb.outer_wiring {
+                (ow.state_row, ow.b_col)
+            } else {
+                let si = *wiring.zone_state_indices.get(&ext_zone.id).ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "surface {}: adjacent zone {} has no thermal state row for its \
+                         inter-zone partition face",
+                        sb.surface_idx, ext_zone.id.0
+                    ))
+                })?;
+                let ii = *wiring
+                    .zone_sensible_input_indices
+                    .get(&ext_zone.id)
+                    .ok_or_else(|| {
+                        HaresError::Dwelling(format!(
+                            "surface {}: adjacent zone {} has no sensible input column for its \
+                             inter-zone partition face",
+                            sb.surface_idx, ext_zone.id.0
+                        ))
+                    })?;
+                (si, ii)
+            };
             let r_outer_half = diag_by_idx
                 .get(&sb.surface_idx)
                 .and_then(|d| d.r_outer_half_m2_k_w)
@@ -2004,15 +2084,17 @@ pub(crate) fn build_default_solvers(
                 opposite_face_normal(sb.tilt_deg, sb.azimuth_deg);
             surfaces_by_zone.entry(ext_zone.id).or_default().push(
                 hares_envelope::InteriorSurfaceInfo {
-                    state_index: ow.state_row,
-                    input_index: ow.b_col,
+                    state_index: state_row,
+                    input_index: b_col,
                     area_m2: sb.area_m2,
                     emissivity: boundary_inputs[sb.surface_idx].exterior_emissivity,
                     radiation_frac,
                     rad_res_k_w,
-                    solar_absorptance: exterior_face_solar_absorptance(
-                        &building.boundaries[sb.surface_idx],
-                    ),
+                    solar_absorptance: {
+                        let bd = &building.boundaries[sb.surface_idx];
+                        let (_, exterior_type) = boundary_endpoint_zone_types(building, bd)?;
+                        exterior_face_solar_absorptance(bd, &exterior_type)
+                    },
                     is_floor: (exterior_tilt_deg - 180.0).abs() < 1e-9,
                     tilt_deg: exterior_tilt_deg,
                     azimuth_deg: exterior_azimuth_deg,
@@ -2022,7 +2104,8 @@ pub(crate) fn build_default_solvers(
         }
 
         if let Some(cat) = sb.boundary_category {
-            if sb.is_conditioned_interior
+            let mut pushed_interior_face = false;
+            if sb.is_indoor_interior
                 && let Some(ref iw) = sb.inner_wiring
             {
                 let r_film = sb.r_film_int_m2_k_w;
@@ -2036,12 +2119,16 @@ pub(crate) fn build_default_solvers(
                     .boundary_diagnostics
                     .push(BoundaryDiagnosticInfo::RCNode {
                         inner_state_index: iw.state_row,
+                        zone_id: sb.zone_id,
                         area_m2: sb.area_m2,
                         tilt_deg: sb.tilt_deg,
                         radiation_frac,
                         category: cat,
                     });
-            } else if let Some(d) = diag_by_idx.get(&sb.surface_idx) {
+                pushed_interior_face = true;
+            } else if !sb.is_indoor_interior
+                && let Some(d) = diag_by_idx.get(&sb.surface_idx)
+            {
                 // A boundary without an RC interior node: a conditioned
                 // boundary (a window or fallback-R surface), or an
                 // unconditioned ground-coupled surface such as a massless
@@ -2050,10 +2137,7 @@ pub(crate) fn build_default_solvers(
                 // diagnostic even though it has no capacitor of its own.
                 let is_unconditioned_ground =
                     matches!(d.exterior_target, ExteriorTarget::Ground) && d.n_rc_nodes == 0;
-                if sb.is_conditioned_interior
-                    || (sb.is_exterior && cat == BoundaryCategory::Window)
-                    || is_unconditioned_ground
-                {
+                if (sb.is_exterior && cat == BoundaryCategory::Window) || is_unconditioned_ground {
                     let driving_temp = match d.exterior_target {
                         ExteriorTarget::Outdoor => DrivingTemp::Outdoor,
                         ExteriorTarget::Zone(ext_idx) => {
@@ -2079,6 +2163,70 @@ pub(crate) fn build_default_solvers(
                             surface_id: (sb.is_exterior && cat == BoundaryCategory::Window)
                                 .then_some(sb.surface_id),
                         });
+                    pushed_interior_face = true;
+                }
+            }
+            if !pushed_interior_face
+                && sb.is_indoor_interior
+                && let Some(d) = diag_by_idx.get(&sb.surface_idx)
+            {
+                let driving_temp = match d.exterior_target {
+                    ExteriorTarget::Ground => DrivingTemp::Ground(d.ground_driver),
+                    ExteriorTarget::Outdoor => DrivingTemp::Outdoor,
+                    ExteriorTarget::Zone(ext_idx) => {
+                        let ext_id = env.zones.get(ext_idx).map(|z| z.id).ok_or_else(|| {
+                            HaresError::Dwelling(format!(
+                                "surface {}: exterior diagnostic zone index {} is missing from \
+                                 the environment zone state",
+                                sb.surface_idx, ext_idx
+                            ))
+                        })?;
+                        DrivingTemp::Zone(ext_id)
+                    }
+                };
+                thermal_cfg
+                    .boundary_diagnostics
+                    .push(BoundaryDiagnosticInfo::SteadyState {
+                        zone_id: sb.zone_id,
+                        ua_w_k: d.ua_w_per_k,
+                        driving_temp,
+                        category: cat,
+                    });
+            }
+            // The adjacent face of an indoor-to-indoor partition carries its
+            // own per-zone diagnostic in the adjacent zone.
+            if sb.exterior_is_indoor_zone
+                && let Some(ext_idx) = sb.inter_zone_idx
+                && let Some(ext_zone) = env.zones.get(ext_idx)
+            {
+                if let Some(ref ow) = sb.outer_wiring {
+                    let r_film = sb.r_film_exterior_m2_k_w;
+                    let r_outer_half = diag_by_idx
+                        .get(&sb.surface_idx)
+                        .and_then(|d| d.r_outer_half_m2_k_w)
+                        .unwrap_or(0.0);
+                    let denom = r_film + r_outer_half;
+                    let radiation_frac = if denom > 0.0 { r_film / denom } else { 1.0 };
+                    let (exterior_tilt_deg, _) = opposite_face_normal(sb.tilt_deg, sb.azimuth_deg);
+                    thermal_cfg
+                        .boundary_diagnostics
+                        .push(BoundaryDiagnosticInfo::RCNode {
+                            inner_state_index: ow.state_row,
+                            zone_id: ext_zone.id,
+                            area_m2: sb.area_m2,
+                            tilt_deg: exterior_tilt_deg,
+                            radiation_frac,
+                            category: cat,
+                        });
+                } else if let Some(d) = diag_by_idx.get(&sb.surface_idx) {
+                    thermal_cfg
+                        .boundary_diagnostics
+                        .push(BoundaryDiagnosticInfo::SteadyState {
+                            zone_id: ext_zone.id,
+                            ua_w_k: d.ua_w_per_k,
+                            driving_temp: DrivingTemp::Zone(sb.zone_id),
+                            category: cat,
+                        });
                 }
             }
         }
@@ -2096,49 +2244,70 @@ pub(crate) fn build_default_solvers(
     // Courant-condition constraint blocks enabling it at a 60 s timestep with
     // typical surface layer capacitances.
     for sb in &solver_boundaries {
-        // Only conditioned-interior boundaries with RC interior nodes
-        // participate: unconditioned enclosed zones carry `inner_wiring` in
-        // ScriptF mode for LWR, but the per-step TARP correction is
-        // conditioned-zone physics.
-        if !sb.is_conditioned_interior {
-            continue;
+        // Only indoor-interior boundaries with RC interior nodes participate.
+        // Unconditioned enclosed zones carry `inner_wiring` in ScriptF mode
+        // for LWR, but the per-step TARP correction is indoor physics.
+        if sb.is_indoor_interior
+            && let Some(ref iw) = sb.inner_wiring
+            && let Some(&zone_state_idx) = wiring.zone_state_indices.get(&sb.zone_id)
+            && let Some(info) = layer_info.get(&sb.surface_idx)
+        {
+            let c_zone = wiring
+                .c_zone_j_k
+                .get(&sb.zone_id)
+                .copied()
+                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
+            // Surface node capacitance from the per-node capacitance map
+            // (populated during RC network assembly).
+            let c_surface = wiring
+                .node_capacitances
+                .get(&info.inner_node)
+                .copied()
+                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
+            thermal_cfg
+                .interior_convection_injections
+                .push(InteriorConvectionInjection {
+                    surface_state_index: iw.state_row,
+                    zone_state_index: zone_state_idx,
+                    area_m2: sb.area_m2,
+                    tilt_deg: sb.tilt_deg,
+                    static_r_film_int_m2_k_w: sb.r_film_int_m2_k_w,
+                    c_surface_j_k: c_surface,
+                    c_zone_j_k: c_zone,
+                });
         }
-        let surface_state_idx = match &sb.inner_wiring {
-            Some(iw) => iw.state_row,
-            None => continue,
-        };
-        let zone_state_idx = match wiring.zone_state_indices.get(&sb.zone_id) {
-            Some(&idx) => idx,
-            None => continue,
-        };
-        let c_zone = wiring
-            .c_zone_j_k
-            .get(&sb.zone_id)
-            .copied()
-            .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-        // Surface node capacitance from the per-node capacitance map
-        // (populated during RC network assembly).
-        let info = match layer_info.get(&sb.surface_idx) {
-            Some(li) => li,
-            None => continue,
-        };
-        let c_surface = wiring
-            .node_capacitances
-            .get(&info.inner_node)
-            .copied()
-            .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-
-        thermal_cfg
-            .interior_convection_injections
-            .push(InteriorConvectionInjection {
-                surface_state_index: surface_state_idx,
-                zone_state_index: zone_state_idx,
-                area_m2: sb.area_m2,
-                tilt_deg: sb.tilt_deg,
-                static_r_film_int_m2_k_w: sb.r_film_int_m2_k_w,
-                c_surface_j_k: c_surface,
-                c_zone_j_k: c_zone,
-            });
+        // The adjacent face of an indoor-to-indoor partition has its own
+        // surface capacitance and zone air capacitance.
+        if sb.exterior_is_indoor_zone
+            && let Some(ext_idx) = sb.inter_zone_idx
+            && let Some(ext_zone) = env.zones.get(ext_idx)
+            && let Some(ref ow) = sb.outer_wiring
+            && let Some(info) = layer_info.get(&sb.surface_idx)
+            && let Some(&zone_state_idx) = wiring.zone_state_indices.get(&ext_zone.id)
+        {
+            let c_zone = wiring
+                .c_zone_j_k
+                .get(&ext_zone.id)
+                .copied()
+                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
+            let c_surface = wiring
+                .node_capacitances
+                .get(&info.outer_node)
+                .copied()
+                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
+            let (exterior_tilt_deg, _) = opposite_face_normal(sb.tilt_deg, sb.azimuth_deg);
+            thermal_cfg
+                .interior_convection_injections
+                .push(InteriorConvectionInjection {
+                    surface_state_index: ow.state_row,
+                    zone_state_index: zone_state_idx,
+                    area_m2: sb.area_m2,
+                    tilt_deg: exterior_tilt_deg,
+                    static_r_film_int_m2_k_w: sb.r_film_exterior_m2_k_w,
+                    c_surface_j_k: c_surface,
+                    c_zone_j_k: c_zone,
+                });
+        }
     }
 
     // The diffuse distribution's window shares accumulate in surface-id
@@ -2297,7 +2466,6 @@ pub(crate) fn build_default_solvers(
     // Priority: ACH50 > CFM50 > ELA.
     {
         use hares_envelope::InfiltrationMethod;
-        use hares_input::hpxml::ZoneType;
         use hares_physics::infiltration::{
             Aim2Params, FoundationLeakageClass, N_I_DEFAULT, aim2_coefficients_from_ach50,
         };
@@ -2311,14 +2479,14 @@ pub(crate) fn build_default_solvers(
         for (zone_idx, bz) in building.zones.iter().enumerate() {
             let zone_id = env.zones.get(zone_idx).map(|z| z.id).ok_or_else(|| {
                 HaresError::Dwelling(format!(
-                    "building zone {zone_idx} ({:?}) has no matching environment zone; the \
+                    "building zone {zone_idx} (key '{}') has no matching environment zone; the \
                          environment must declare a zone for every building zone",
-                    bz.zone_type
+                    bz.key
                 ))
             })?;
 
-            let method = match bz.zone_type {
-                ZoneType::Conditioned => {
+            let method = match (bz.kind, bz.conditioning) {
+                (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Conditioned) => {
                     if let Some(ach) = building.infiltration_constant_ach {
                         InfiltrationMethod::Ach { ach }
                     } else if let Some(ach50) = exterior_ach50 {
@@ -2416,7 +2584,7 @@ pub(crate) fn build_default_solvers(
                         ));
                     }
                 }
-                ZoneType::Attic => attic_infiltration_method(
+                (hares_types::SpaceKind::Attic, _) => attic_infiltration_method(
                     bz,
                     || height_above_grade(walls_top_m(building)),
                     weather_avgs.wsf,
@@ -2424,7 +2592,7 @@ pub(crate) fn build_default_solvers(
                     terrain,
                     zone_idx,
                 )?,
-                ZoneType::Garage => garage_infiltration_method(
+                (hares_types::SpaceKind::Garage, _) => garage_infiltration_method(
                     bz,
                     exterior_ach50,
                     height_above_grade(foundation_top_m(building))?,
@@ -2432,8 +2600,10 @@ pub(crate) fn build_default_solvers(
                     terrain,
                     zone_idx,
                 )?,
-                ZoneType::Foundation => foundation_infiltration_method(bz, weather_avgs.wsf)?,
-                ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent | ZoneType::Other(_) => {
+                (hares_types::SpaceKind::Foundation, _) => {
+                    foundation_infiltration_method(bz, weather_avgs.wsf)?
+                }
+                (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Unconditioned) => {
                     continue;
                 }
             };
@@ -2985,9 +3155,59 @@ mod tests {
             .collect()
     }
 
+    fn legacy_zone_ref(zone_type: &ZoneType) -> hares_types::ZoneRef {
+        match zone_type {
+            ZoneType::Conditioned => hares_types::ZoneRef::modelled("conditioned"),
+            ZoneType::Attic => hares_types::ZoneRef::modelled("attic"),
+            ZoneType::Garage => hares_types::ZoneRef::modelled("garage"),
+            ZoneType::Foundation => hares_types::ZoneRef::modelled("foundation"),
+            ZoneType::Outdoor => hares_types::ZoneRef::Outdoor,
+            ZoneType::Ground => hares_types::ZoneRef::Ground,
+            ZoneType::Adjacent => hares_types::ZoneRef::Adiabatic,
+            ZoneType::Other(raw) => hares_types::ZoneRef::Other(raw.clone()),
+        }
+    }
+
+    fn zone_identity(
+        zone_type: &ZoneType,
+    ) -> (
+        hares_types::ZoneKey,
+        hares_types::SpaceKind,
+        hares_types::Conditioning,
+    ) {
+        match zone_type {
+            ZoneType::Conditioned => (
+                hares_types::ZoneKey::from("conditioned"),
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ),
+            ZoneType::Attic => (
+                hares_types::ZoneKey::from("attic"),
+                hares_types::SpaceKind::Attic,
+                hares_types::Conditioning::Unconditioned,
+            ),
+            ZoneType::Garage => (
+                hares_types::ZoneKey::from("garage"),
+                hares_types::SpaceKind::Garage,
+                hares_types::Conditioning::Unconditioned,
+            ),
+            ZoneType::Foundation => (
+                hares_types::ZoneKey::from("foundation"),
+                hares_types::SpaceKind::Foundation,
+                hares_types::Conditioning::Unconditioned,
+            ),
+            other => panic!("{other:?} is not a modelled zone type"),
+        }
+    }
+
     fn zone_of_type(zone_type: ZoneType) -> Zone {
+        let (key, kind, conditioning) = zone_identity(&zone_type);
         Zone {
-            zone_type,
+            key,
+            kind,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: Some(100.0),
             attached_wall_ids: vec![],
@@ -3125,8 +3345,8 @@ mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Foundation),
-            exterior_zone: Some(ZoneType::Ground),
+            interior: hares_types::ZoneRef::modelled("foundation"),
+            exterior: hares_types::ZoneRef::Ground,
             material_layers: Vec::new(),
             framing_factor: None,
             construction_type: None,
@@ -3138,6 +3358,7 @@ mod tests {
             tilt_deg: Some(180.0),
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: Some(32.0),
             perimeter_insulation_r_m2_k_w: None,
@@ -3168,7 +3389,7 @@ mod tests {
         use hares_types::{PortSlots, ThermalAccumulator};
 
         let mut dirt = dirt_floor_boundary();
-        dirt.interior_zone = Some(ZoneType::Conditioned);
+        dirt.interior = hares_types::ZoneRef::modelled("conditioned");
         let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
         building.boundaries = vec![dirt, concrete_slab_boundary()];
         let weather_avgs = super::WeatherAverages {
@@ -3259,7 +3480,7 @@ mod tests {
         use hares_types::{PortSlots, ThermalAccumulator};
 
         let mut dirt = dirt_floor_boundary();
-        dirt.interior_zone = Some(ZoneType::Conditioned);
+        dirt.interior = hares_types::ZoneRef::modelled("conditioned");
         let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
         building.boundaries = vec![dirt, concrete_slab_boundary()];
         let weather_avgs = super::WeatherAverages {
@@ -3770,7 +3991,7 @@ mod tests {
     fn concrete_slab_boundary() -> Boundary {
         let mut slab = dirt_floor_boundary();
         slab.id = "conditioned-slab".to_string();
-        slab.interior_zone = Some(ZoneType::Conditioned);
+        slab.interior = hares_types::ZoneRef::modelled("conditioned");
         if let Some(spec) = slab.slab_spec.as_mut() {
             spec.thickness_m = 0.1016;
         }
@@ -3876,8 +4097,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![MaterialLayer {
                 thickness_m: 0.1,
                 conductivity_w_m_k: 0.04,
@@ -3892,6 +4113,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,
@@ -4200,20 +4422,22 @@ mod tests {
         assert_eq!((indoor.id, indoor.temperature_c), (ZoneId(2), 21.5));
     }
 
-    /// No conditioned zone, or two, leaves no single indoor zone.
+    /// No conditioned zone leaves no primary indoor zone; several conditioned
+    /// zones resolve deterministically to the first in building order so the
+    /// legacy scalar solver slots have one owner while every per-zone surface,
+    /// infiltration, and diagnostic configuration stays explicit.
     #[test]
-    fn indoor_zone_errors_without_exactly_one_conditioned_zone() {
+    fn indoor_zone_selects_the_first_conditioned_zone_and_rejects_a_missing_one() {
         let env = env_with_zone_temps(&[12.0, 21.5]);
-        for zones in [
-            vec![zone_of_type(ZoneType::Foundation)],
-            vec![
-                zone_of_type(ZoneType::Conditioned),
-                zone_of_type(ZoneType::Conditioned),
-            ],
-        ] {
-            super::indoor_zone(&building_with_zones(zones), &env)
-                .expect_err("the indoor zone must be the one conditioned zone");
-        }
+        let building = building_with_zones(vec![zone_of_type(ZoneType::Foundation)]);
+        super::indoor_zone(&building, &env)
+            .expect_err("a building with no conditioned zone has no primary indoor zone");
+
+        let mut second = zone_of_type(ZoneType::Conditioned);
+        second.key = hares_types::ZoneKey::from("zone_b");
+        let building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned), second]);
+        let indoor = super::indoor_zone(&building, &env).expect("a conditioned zone exists");
+        assert_eq!(indoor.id, ZoneId(1));
     }
 
     /// A building zone with no matching environment zone fails solver
@@ -4524,8 +4748,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Attic),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("attic"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -4535,6 +4759,7 @@ mod tests {
             emittance,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: Some(15.0),
             framing_factor: None,
@@ -4552,9 +4777,12 @@ mod tests {
         let boundary = attic_roof_boundary(None, None, true);
 
         assert_eq!(exterior_solar_absorptance(&boundary), 0.70);
-        assert_eq!(interior_solar_absorptance(&boundary), 0.05);
+        assert_eq!(
+            interior_solar_absorptance(&boundary, &ZoneType::Attic),
+            0.05
+        );
         assert_eq!(exterior_emissivity(&boundary), 0.90);
-        assert_eq!(attic_interior_emissivity(&boundary), 0.05);
+        assert_eq!(attic_interior_emissivity(&boundary, &ZoneType::Attic), 0.05);
     }
 
     #[test]
@@ -4562,9 +4790,12 @@ mod tests {
         let boundary = attic_roof_boundary(Some(0.72), Some(0.88), true);
 
         assert_eq!(exterior_solar_absorptance(&boundary), 0.72);
-        assert_eq!(interior_solar_absorptance(&boundary), 0.05);
+        assert_eq!(
+            interior_solar_absorptance(&boundary, &ZoneType::Attic),
+            0.05
+        );
         assert_eq!(exterior_emissivity(&boundary), 0.88);
-        assert_eq!(attic_interior_emissivity(&boundary), 0.05);
+        assert_eq!(attic_interior_emissivity(&boundary, &ZoneType::Attic), 0.05);
     }
 
     /// Interior solar absorptance for a conditioned surface without explicit
@@ -4579,8 +4810,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -4590,6 +4821,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,
@@ -4601,7 +4833,7 @@ mod tests {
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
-            interior_solar_absorptance(&boundary),
+            interior_solar_absorptance(&boundary, &ZoneType::Conditioned),
             INTERIOR_SOLAR_ABSORPTANCE_DEFAULT,
             "interior solar absorptance without explicit HPXML value must default to E+ 0.70"
         );
@@ -4618,8 +4850,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -4629,6 +4861,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,
@@ -4640,7 +4873,7 @@ mod tests {
             subsurface_area_m2: 0.0,
         };
         assert_eq!(
-            interior_solar_absorptance(&boundary),
+            interior_solar_absorptance(&boundary, &ZoneType::Conditioned),
             0.6,
             "BESTEST 0.6 must pass through to interior solar absorptance"
         );
@@ -4713,8 +4946,8 @@ mod tests {
 
     /// In ScriptF mode the garage joins the enclosed-zone radiosity: its
     /// material surface inputs receive their area-and-emissivity-weighted
-    /// share of the zone's radiant gain. Production StarMesh keeps its
-    /// conditioned-only surface wiring, so there the gain stays on the zone
+    /// share of the zone's radiant gain. Production StarMesh keeps enclosed
+    /// non-indoor zones on their zone-air input, so there the gain stays on the zone
     /// air input (pinned by
     /// `scriptf_wires_unconditioned_and_inter_zone_faces_without_column_collisions`).
     #[cfg(feature = "experimental-scriptf")]
@@ -4732,7 +4965,7 @@ mod tests {
         let garage_idx = building
             .zones
             .iter()
-            .position(|zone| zone.zone_type == ZoneType::Garage)
+            .position(|zone| zone.kind == hares_types::SpaceKind::Garage)
             .expect("the fixture has a garage");
         let garage_zone = ZoneId(u16::try_from(garage_idx + 1).unwrap());
         let env = env_with_zone_temps(&vec![20.0; building.zones.len()]);
@@ -4893,8 +5126,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -4904,6 +5137,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,
@@ -4983,8 +5217,13 @@ mod tests {
         ventilation_ach: Option<f64>,
         ventilation_sla: Option<f64>,
     ) -> Zone {
+        let (key, kind, conditioning) = zone_identity(&zone_type);
         Zone {
-            zone_type,
+            key,
+            kind,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2,
             volume_m3: floor_area_m2.zip(height_m).map(|(a, h)| a * h),
             attached_wall_ids: Vec::new(),
@@ -5135,7 +5374,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Attic)
+            .find(|z| z.kind == hares_types::SpaceKind::Attic)
             .expect("an attic");
         let rise_m = hares_physics::units::length_ft_to_m(7.5);
         let hip_m =
@@ -5577,14 +5816,15 @@ mod tests {
             .expect("roof expected");
 
         assert_eq!(
-            roof.interior_zone, roof.exterior_zone,
-            "Attic←Adjacent party wall must be rewritten to same-zone (Attic, Attic)"
+            roof.interior,
+            hares_types::ZoneRef::modelled("attic"),
+            "the roof interior is the modelled attic zone"
         );
-        assert!(
-            roof.interior_zone.is_some(),
-            "rewritten boundary must have a zone reference"
+        assert_eq!(
+            roof.exterior,
+            hares_types::ZoneRef::Adiabatic,
+            "the adjacent-unit exterior stays the explicit adiabatic condition"
         );
-        assert_eq!(roof.interior_zone, Some(ZoneType::Attic));
     }
 
     /// When a surface has a `layer_info` entry but the referenced `outer_node`
@@ -5598,7 +5838,7 @@ mod tests {
             BoundaryDiagnostic, BoundaryInput, EnvelopeDiagnostics, ExteriorTarget, NodeId, RCPath,
             SurfaceLayerInfo,
         };
-        use hares_input::hpxml::{Boundary, BoundaryType, Building, Site, Zone, ZoneType};
+        use hares_input::hpxml::{Boundary, BoundaryType, Building, Site, Zone};
         use hares_types::{EnvironmentState, GridState, ZoneState};
         use std::collections::HashMap;
 
@@ -5614,7 +5854,11 @@ mod tests {
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: None,
                 volume_m3: None,
                 attached_wall_ids: vec![],
@@ -5632,8 +5876,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -5643,6 +5887,7 @@ mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -5727,6 +5972,8 @@ mod tests {
                 inner_node: NodeId(999),
                 surface_node: None,
                 interior_zone_idx: 0,
+                outer_surface_node: None,
+                exterior_zone_idx: None,
             },
         )]);
         let node_index: HashMap<NodeId, usize> = HashMap::new();
@@ -5843,7 +6090,7 @@ mod tests {
         use hares_envelope::{
             BoundaryDiagnostic, BoundaryInput, EnvelopeDiagnostics, ExteriorTarget, NodeId, RCPath,
         };
-        use hares_input::hpxml::{Boundary, BoundaryType, Building, Site, Zone, ZoneType};
+        use hares_input::hpxml::{Boundary, BoundaryType, Building, Site, Zone};
         use hares_types::{EnvironmentState, GridState, ZoneState};
         use std::collections::HashMap;
 
@@ -5861,7 +6108,11 @@ mod tests {
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: None,
                 volume_m3: None,
                 attached_wall_ids: vec![],
@@ -5879,8 +6130,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -5890,6 +6141,7 @@ mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -6110,8 +6362,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(interior),
-            exterior_zone: Some(exterior),
+            interior: legacy_zone_ref(&interior),
+            exterior: legacy_zone_ref(&exterior),
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -6121,6 +6373,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: Some(90.0),
             framing_factor: None,
@@ -6210,6 +6463,8 @@ mod tests {
                     inner_node,
                     surface_node: None,
                     interior_zone_idx,
+                    outer_surface_node: None,
+                    exterior_zone_idx: None,
                 },
             );
             boundary_inputs.push(BoundaryInput {
@@ -6288,7 +6543,7 @@ mod tests {
 
     /// ScriptF extends `inner_wiring` to unconditioned enclosed zones and
     /// `outer_wiring` to non-same-zone inter-zone boundaries; StarMesh keeps
-    /// its conditioned-only, outdoor-only wiring. The returned column counts
+    /// enclosed non-indoor zones on zone-air inputs. The returned column counts
     /// grow by exactly the newly wired faces, and every assigned column is
     /// unique so no `B_c` offset collides.
     #[test]
@@ -6332,13 +6587,10 @@ mod tests {
 
         let (star, star_ext, star_int) = run(hares_envelope::InteriorLwrMethod::StarMesh);
         // StarMesh: outdoor faces only (living-wall, attic-wall,
-        // garage-exterior-wall, foundation-exterior-wall) and conditioned
+        // garage-exterior-wall, foundation-exterior-wall) and indoor
         // interiors only (living-wall, attic-floor, garage-wall).
         assert_eq!(star_ext, 4, "StarMesh exterior columns are outdoor-only");
-        assert_eq!(
-            star_int, 3,
-            "StarMesh interior columns are conditioned-only"
-        );
+        assert_eq!(star_int, 3, "StarMesh interior columns are indoor-only");
         assert!(star[1].outer_wiring.is_none(), "attic-floor is inter-zone");
         assert!(star[2].outer_wiring.is_none(), "garage-wall is inter-zone");
         assert!(
@@ -6447,8 +6699,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(interior),
-                exterior_zone: Some(exterior),
+                interior: legacy_zone_ref(&interior),
+                exterior: legacy_zone_ref(&exterior),
                 material_layers: vec![material()],
                 construction_type: None,
                 finish_type: None,
@@ -6458,6 +6710,7 @@ mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(0.0),
                 framing_factor: None,
@@ -6634,7 +6887,7 @@ mod tests {
             BoundaryDiagnostic, BoundaryInput, EnvelopeDiagnostics, ExteriorTarget, NodeId, RCPath,
         };
         use hares_input::hpxml::building::FloorOrCeiling;
-        use hares_input::hpxml::{Boundary, BoundaryType, Building, Site, Zone, ZoneType};
+        use hares_input::hpxml::{Boundary, BoundaryType, Building, Site, Zone};
         use hares_types::{EnvironmentState, GridState, ZoneState};
         use std::collections::HashMap;
 
@@ -6653,7 +6906,11 @@ mod tests {
             },
             zones: vec![
                 Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: None,
                     volume_m3: None,
                     attached_wall_ids: vec![],
@@ -6665,7 +6922,11 @@ mod tests {
                     hpxml_location: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Attic,
+                    key: hares_types::ZoneKey::from("attic"),
+                    kind: hares_types::SpaceKind::Attic,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: None,
                     volume_m3: None,
                     attached_wall_ids: vec![],
@@ -6687,8 +6948,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Attic),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::modelled("attic"),
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -6698,6 +6959,7 @@ mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: Some(FloorOrCeiling::Ceiling),
                 tilt_deg: None,
                 framing_factor: None,
@@ -7001,7 +7263,11 @@ occupancy = 1.0
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: None,
                 volume_m3: None,
                 attached_wall_ids: vec![],
@@ -7019,8 +7285,8 @@ occupancy = 1.0
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7030,6 +7296,7 @@ occupancy = 1.0
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(0.0),
                 framing_factor: None,
@@ -7334,7 +7601,11 @@ occupancy = 1.0
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: None,
                 volume_m3: None,
                 attached_wall_ids: vec![],
@@ -7352,8 +7623,8 @@ occupancy = 1.0
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7363,6 +7634,7 @@ occupancy = 1.0
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -7616,7 +7888,7 @@ occupancy = 1.0
         use chrono::TimeZone;
         use hares_envelope::ExteriorTarget;
         use hares_envelope::{BoundaryDiagnostic, EnvelopeDiagnostics};
-        use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
+        use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone};
         use hares_types::{EnvironmentState, GridState, PriceSignal, ZoneId, ZoneState};
         use std::collections::HashMap;
 
@@ -7641,7 +7913,11 @@ occupancy = 1.0
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(100.0),
                 volume_m3: Some(250.0),
                 attached_wall_ids: vec![],
@@ -7659,8 +7935,8 @@ occupancy = 1.0
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7670,6 +7946,7 @@ occupancy = 1.0
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -7922,7 +8199,7 @@ occupancy = 1.0
         use chrono::TimeZone;
         use hares_envelope::ExteriorTarget;
         use hares_envelope::{BoundaryDiagnostic, EnvelopeDiagnostics};
-        use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
+        use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone};
         use hares_types::{EnvironmentState, GridState, PriceSignal, ZoneId, ZoneState};
         use std::collections::HashMap;
 
@@ -7947,7 +8224,11 @@ occupancy = 1.0
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(100.0),
                 volume_m3: Some(250.0),
                 attached_wall_ids: vec![],
@@ -7965,8 +8246,8 @@ occupancy = 1.0
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7976,6 +8257,7 @@ occupancy = 1.0
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -8403,5 +8685,894 @@ occupancy = 1.0
                 "{location}: return leakage must be zero"
             );
         }
+    }
+
+    fn test_material_layer(
+        thickness_m: f64,
+        conductivity_w_m_k: f64,
+        density_kg_m3: f64,
+        specific_heat_j_kg_k: f64,
+    ) -> hares_input::hpxml::MaterialLayer {
+        hares_input::hpxml::MaterialLayer {
+            thickness_m,
+            conductivity_w_m_k,
+            density_kg_m3,
+            specific_heat_j_kg_k,
+            area_m2: 0.0,
+        }
+    }
+
+    fn test_indoor_zone(
+        key: &str,
+        conditioning: hares_types::Conditioning,
+        floor_area_m2: f64,
+        volume_m3: f64,
+    ) -> Zone {
+        Zone {
+            key: hares_types::ZoneKey::from(key),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(floor_area_m2),
+            volume_m3: Some(volume_m3),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+        }
+    }
+
+    fn test_boundary(
+        id: &str,
+        boundary_type: BoundaryType,
+        area_m2: f64,
+        interior: hares_types::ZoneRef,
+        exterior: hares_types::ZoneRef,
+    ) -> Boundary {
+        Boundary {
+            id: id.to_string(),
+            boundary_type,
+            area_m2,
+            azimuth_deg: Some(180.0),
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior,
+            exterior,
+            material_layers: Vec::new(),
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            lut_boundary_name: None,
+            partition_finish: None,
+            conductive_door_link: None,
+            floor_or_ceiling: None,
+            tilt_deg: Some(90.0),
+            framing_factor: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        }
+    }
+
+    fn test_window(id: &str, attached_wall: &str) -> Window {
+        Window {
+            id: id.to_string(),
+            area_m2: 3.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(1.8),
+            shgc: Some(0.4),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.0,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: Some(attached_wall.to_string()),
+            height: None,
+            overhang: None,
+        }
+    }
+
+    fn symmetric_partition_layers() -> Vec<hares_input::hpxml::MaterialLayer> {
+        vec![
+            test_material_layer(0.0127, 0.16, 801.0, 840.0),
+            test_material_layer(0.0889, 0.39, 83.0, 1200.0),
+            test_material_layer(0.0127, 0.16, 801.0, 840.0),
+        ]
+    }
+
+    /// Two indoor zones joined by one explicit three-layer partition, each
+    /// with an identical exterior wall and window. `swap` exchanges the zones'
+    /// identities and flips the partition endpoints and orientation; `solar`
+    /// adds diffuse irradiance on both windows.
+    fn two_zone_partition_fixture(
+        first_key: &str,
+        first_conditioning: hares_types::Conditioning,
+        second_key: &str,
+        second_conditioning: hares_types::Conditioning,
+        swap: bool,
+        solar: bool,
+    ) -> (hares_input::Building, hares_types::EnvironmentState) {
+        use hares_types::{SpaceKind, ZoneRef};
+
+        let first_zone = test_indoor_zone(first_key, first_conditioning, 50.0, 125.0);
+        let second_zone = test_indoor_zone(second_key, second_conditioning, 50.0, 125.0);
+        let zones = vec![first_zone, second_zone];
+
+        let wall_layers = vec![test_material_layer(0.1, 0.5, 1000.0, 800.0)];
+        let mut wall_a = test_boundary(
+            &format!("wall_{first_key}"),
+            BoundaryType::Wall,
+            20.0,
+            ZoneRef::modelled(first_key),
+            ZoneRef::Outdoor,
+        );
+        wall_a.material_layers = wall_layers.clone();
+        let mut wall_b = test_boundary(
+            &format!("wall_{second_key}"),
+            BoundaryType::Wall,
+            20.0,
+            ZoneRef::modelled(second_key),
+            ZoneRef::Outdoor,
+        );
+        wall_b.material_layers = wall_layers;
+        let (interior_key, exterior_key, tilt_deg, azimuth_deg) = if swap {
+            (second_key, first_key, 120.0, 210.0)
+        } else {
+            (first_key, second_key, 60.0, 30.0)
+        };
+        let mut partition = test_boundary(
+            "partition",
+            BoundaryType::Wall,
+            12.0,
+            ZoneRef::modelled(interior_key),
+            ZoneRef::modelled(exterior_key),
+        );
+        partition.tilt_deg = Some(tilt_deg);
+        partition.azimuth_deg = Some(azimuth_deg);
+        partition.material_layers = symmetric_partition_layers();
+        let win_a = test_boundary(
+            &format!("win_{first_key}"),
+            BoundaryType::Window,
+            3.0,
+            ZoneRef::modelled(first_key),
+            ZoneRef::Outdoor,
+        );
+        let win_b = test_boundary(
+            &format!("win_{second_key}"),
+            BoundaryType::Window,
+            3.0,
+            ZoneRef::modelled(second_key),
+            ZoneRef::Outdoor,
+        );
+
+        let mut building = building_with_zones(zones);
+        building.boundaries = vec![wall_a, wall_b, partition, win_a, win_b];
+        building.windows = vec![
+            test_window(&format!("win_{first_key}"), &format!("wall_{first_key}")),
+            test_window(&format!("win_{second_key}"), &format!("wall_{second_key}")),
+        ];
+        assert_eq!(
+            building
+                .zones
+                .iter()
+                .filter(|z| z.kind == SpaceKind::Indoor)
+                .count(),
+            2
+        );
+        assert!(building.is_multi_zone());
+
+        let mut env = env_with_zone_temps(&[20.0, 20.0]);
+        env.weather.outdoor_temp_c = 5.0;
+        env.weather.sky_temp_c = -5.0;
+        env.weather.wind_speed_m_s = 0.0;
+        env.weather.ground_temp_c = 10.0;
+        if solar {
+            env.weather.solar_irradiance = vec![
+                hares_types::SurfaceIrradiance {
+                    surface_id: 3,
+                    direct_w_m2: 0.0,
+                    diffuse_w_m2: 300.0,
+                    reflected_w_m2: 0.0,
+                    angle_of_incidence_rad: 1.0,
+                },
+                hares_types::SurfaceIrradiance {
+                    surface_id: 4,
+                    direct_w_m2: 0.0,
+                    diffuse_w_m2: 300.0,
+                    reflected_w_m2: 0.0,
+                    angle_of_incidence_rad: 1.0,
+                },
+            ];
+            env.weather.ghi_w_m2 = 300.0;
+            env.weather.dhi_w_m2 = 300.0;
+            env.weather.solar_altitude_deg = 30.0;
+            env.weather.solar_azimuth_deg = 180.0;
+        }
+        (building, env)
+    }
+
+    fn build_solvers_for(
+        building: &hares_input::Building,
+        env: &hares_types::EnvironmentState,
+        method: hares_envelope::InteriorLwrMethod,
+    ) -> (super::SolverBundle, crate::dwelling::WarningLog) {
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 10.0,
+            wsf: None,
+        };
+        let defaults = hares_input::DefaultsStore::empty();
+        let mut warnings = crate::dwelling::WarningLog::new();
+        let bundle = super::build_default_solvers(
+            env,
+            &hourly_sim_config(),
+            super::SolverInputs {
+                building,
+                defaults: &defaults,
+                weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
+                equipment_specs: &[],
+                overrides: None,
+                natural_ventilation: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: method,
+            },
+            &mut warnings,
+        )
+        .expect("the multi-zone fixture assembles");
+        (bundle, warnings)
+    }
+
+    fn zone_id_by_key(
+        building: &hares_input::Building,
+    ) -> std::collections::HashMap<String, ZoneId> {
+        building
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(idx, zone)| (zone.key.0.clone(), ZoneId(u16::try_from(idx + 1).unwrap())))
+            .collect()
+    }
+
+    fn step_with_zone_heat(
+        bundle: &mut super::SolverBundle,
+        env: &mut hares_types::EnvironmentState,
+        zone_id: ZoneId,
+        sensible_gain_w: f64,
+    ) {
+        let mut ports = hares_types::PortSlots {
+            thermal: env
+                .zones
+                .iter()
+                .map(|zone| hares_types::ThermalAccumulator::new(zone.id))
+                .collect(),
+            ..Default::default()
+        };
+        let acc = ports
+            .thermal
+            .iter_mut()
+            .find(|acc| acc.zone == zone_id)
+            .expect("the gaining zone has a thermal port");
+        acc.sensible_gain_w = sensible_gain_w;
+        bundle
+            .thermal
+            .prepare_inputs(&ports, env)
+            .expect("the step prepares");
+        let mut out = hares_types::DomainUpdate::empty(hares_types::THERMAL);
+        bundle
+            .thermal
+            .integrate(&ports, env, &mut out)
+            .expect("the step integrates");
+        crate::dwelling::conversions::apply_thermal_update_to_zones(env, &out);
+    }
+
+    fn temperatures_by_key(
+        building: &hares_input::Building,
+        bundle: &super::SolverBundle,
+    ) -> std::collections::HashMap<String, f64> {
+        let ids = zone_id_by_key(building);
+        let temps: std::collections::HashMap<ZoneId, f64> =
+            bundle.thermal.zone_temperatures_c().into_iter().collect();
+        ids.into_iter().map(|(key, id)| (key, temps[&id])).collect()
+    }
+
+    fn partition_face_surface_temps_by_key(
+        building: &hares_input::Building,
+        bundle: &super::SolverBundle,
+    ) -> std::collections::HashMap<String, f64> {
+        use hares_envelope::thermal_solver::{BoundaryCategory, BoundaryDiagnosticInfo};
+        let ids = zone_id_by_key(building);
+        let id_to_key: std::collections::HashMap<ZoneId, String> =
+            ids.iter().map(|(k, id)| (*id, k.clone())).collect();
+        let temps: std::collections::HashMap<ZoneId, f64> =
+            bundle.thermal.zone_temperatures_c().into_iter().collect();
+        let x = bundle.thermal.state_vector();
+        let mut out = std::collections::HashMap::new();
+        for diag in &bundle.thermal.config().boundary_diagnostics {
+            if let BoundaryDiagnosticInfo::RCNode {
+                inner_state_index,
+                zone_id,
+                radiation_frac,
+                category: BoundaryCategory::InterzonePartition,
+                ..
+            } = diag
+            {
+                let t_zone = temps[zone_id];
+                let t_surface =
+                    radiation_frac * x[*inner_state_index] + (1.0 - radiation_frac) * t_zone;
+                out.insert(id_to_key[zone_id].clone(), t_surface);
+            }
+        }
+        out
+    }
+
+    fn partition_diagnostics_by_key(
+        building: &hares_input::Building,
+        bundle: &super::SolverBundle,
+    ) -> std::collections::HashMap<String, (f64, f64)> {
+        use hares_envelope::thermal_solver::{BoundaryCategory, BoundaryDiagnosticInfo};
+        let ids = zone_id_by_key(building);
+        let id_to_key: std::collections::HashMap<ZoneId, String> =
+            ids.iter().map(|(k, id)| (*id, k.clone())).collect();
+        let mut out = std::collections::HashMap::new();
+        for diag in &bundle.thermal.config().boundary_diagnostics {
+            if let BoundaryDiagnosticInfo::RCNode {
+                zone_id,
+                tilt_deg,
+                radiation_frac,
+                category: BoundaryCategory::InterzonePartition,
+                ..
+            } = diag
+            {
+                out.insert(id_to_key[zone_id].clone(), (*tilt_deg, *radiation_frac));
+            }
+        }
+        out
+    }
+
+    fn lwr_by_key(
+        building: &hares_input::Building,
+        bundle: &super::SolverBundle,
+    ) -> std::collections::HashMap<String, f64> {
+        let ids = zone_id_by_key(building);
+        let mut out = std::collections::HashMap::new();
+        for (key, zone_id) in ids {
+            let value = bundle
+                .thermal
+                .component_gains()
+                .interior_lwr_by_zone
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map_or(0.0, |(_, value)| *value);
+            out.insert(key, value);
+        }
+        out
+    }
+
+    /// An explicit inter-zone partition is a two-sided InterzonePartition with
+    /// symmetric temperatures, surface temperatures, interior solar gains,
+    /// ScriptF LWR, TARP metadata, and per-zone diagnostics under a Zone
+    /// A <-> Zone B swap in both StarMesh and ScriptF, with neither face
+    /// registered as a sky-exposed exterior surface.
+    #[test]
+    fn interzone_partition_is_symmetric_under_zone_swap_in_star_mesh_and_script_f() {
+        use hares_envelope::InteriorLwrMethod;
+        use hares_envelope::thermal_solver::BoundaryDiagnosticInfo;
+
+        for method in [InteriorLwrMethod::StarMesh, InteriorLwrMethod::ScriptF] {
+            let (building, mut env) = two_zone_partition_fixture(
+                "a",
+                hares_types::Conditioning::Conditioned,
+                "b",
+                hares_types::Conditioning::Conditioned,
+                false,
+                true,
+            );
+            let (swapped_building, mut swapped_env) = two_zone_partition_fixture(
+                "a",
+                hares_types::Conditioning::Conditioned,
+                "b",
+                hares_types::Conditioning::Conditioned,
+                true,
+                true,
+            );
+            let (mut bundle, _) = build_solvers_for(&building, &env, method);
+            let (mut swapped_bundle, _) =
+                build_solvers_for(&swapped_building, &swapped_env, method);
+
+            let config = bundle.thermal.config();
+            assert!(
+                config
+                    .exterior_surfaces
+                    .iter()
+                    .all(|surface| surface.surface_id != 2),
+                "{method:?}: the partition must not be a sky-exposed exterior surface"
+            );
+            let diagnostics = partition_diagnostics_by_key(&building, &bundle);
+            assert_eq!(
+                diagnostics.len(),
+                2,
+                "{method:?}: both faces carry diagnostics"
+            );
+            assert!((diagnostics["a"].0 - 60.0).abs() < 1e-9);
+            assert!((diagnostics["b"].0 - 120.0).abs() < 1e-9);
+            assert!(
+                diagnostics["a"].1 > 0.0 && diagnostics["b"].1 > 0.0,
+                "{method:?}: both face radiation dividers must be positive"
+            );
+
+            let swapped_diagnostics =
+                partition_diagnostics_by_key(&swapped_building, &swapped_bundle);
+            assert!((swapped_diagnostics["a"].0 - diagnostics["a"].0).abs() < 1e-9);
+            assert!((swapped_diagnostics["b"].0 - diagnostics["b"].0).abs() < 1e-9);
+            assert!(
+                (swapped_diagnostics["a"].1 - diagnostics["a"].1).abs() < 1e-12,
+                "{method:?}: zone A face radiation divider must match under swap"
+            );
+            assert!(
+                (swapped_diagnostics["b"].1 - diagnostics["b"].1).abs() < 1e-12,
+                "{method:?}: zone B face radiation divider must match under swap"
+            );
+
+            // Both faces are registered in their owning zone's interior solar
+            // distribution, and the partition is absent from the exterior list.
+            for key in ["a", "b"] {
+                let zone_id = zone_id_by_key(&building)[key];
+                let solar_zone = config
+                    .interior_solar_zones
+                    .iter()
+                    .find(|zone| zone.zone_id == zone_id)
+                    .unwrap_or_else(|| {
+                        panic!("{method:?}: zone {key} has interior solar surfaces")
+                    });
+                assert!(
+                    solar_zone
+                        .surfaces
+                        .iter()
+                        .any(|surface| (surface.area_m2 - 12.0).abs() < 1e-9
+                            && surface.solar_absorptance > 0.0),
+                    "{method:?}: zone {key} must receive the partition face in its interior solar distribution"
+                );
+            }
+            if method == InteriorLwrMethod::ScriptF {
+                for key in ["a", "b"] {
+                    let zone_id = zone_id_by_key(&building)[key];
+                    let lwr_zone = config
+                        .interior_lwr_zones
+                        .iter()
+                        .find(|zone| zone.zone_id == zone_id)
+                        .unwrap_or_else(|| {
+                            panic!("zone {key} joins the ScriptF radiation enclosure")
+                        });
+                    assert!(lwr_zone.surfaces.len() >= 3);
+                    assert!(
+                        lwr_zone
+                            .surfaces
+                            .iter()
+                            .any(|surface| (surface.area_m2 - 12.0).abs() < 1e-9),
+                        "zone {key} must register the partition face in its ScriptF enclosure"
+                    );
+                }
+            }
+
+            // TARP metadata covers both faces with distinct surface and zone
+            // state capacitances and opposite tilts.
+            let tarp: Vec<_> = config
+                .interior_convection_injections
+                .iter()
+                .filter(|injection| (injection.area_m2 - 12.0).abs() < 1e-9)
+                .collect();
+            assert_eq!(
+                tarp.len(),
+                2,
+                "{method:?}: both partition faces carry TARP metadata"
+            );
+            assert_ne!(tarp[0].surface_state_index, tarp[1].surface_state_index);
+            assert_ne!(tarp[0].zone_state_index, tarp[1].zone_state_index);
+            assert!(
+                tarp.iter()
+                    .all(|injection| injection.c_surface_j_k > 0.0 && injection.c_zone_j_k > 0.0)
+            );
+            let mut tilts: Vec<f64> = tarp.iter().map(|injection| injection.tilt_deg).collect();
+            tilts.sort_by(f64::total_cmp);
+            assert!((tilts[0] - 60.0).abs() < 1e-9 && (tilts[1] - 120.0).abs() < 1e-9);
+            // Every partition face diagnostic is an RCNode tagged with its own
+            // zone, never the single indoor-zone fallback.
+            assert!(config.boundary_diagnostics.iter().any(|diag| matches!(
+                diag,
+                BoundaryDiagnosticInfo::RCNode {
+                    category: hares_envelope::thermal_solver::BoundaryCategory::InterzonePartition,
+                    ..
+                }
+            )));
+
+            let ids = zone_id_by_key(&building);
+            let swapped_ids = zone_id_by_key(&swapped_building);
+            step_with_zone_heat(&mut bundle, &mut env, ids["a"], 2000.0);
+            step_with_zone_heat(&mut bundle, &mut env, ids["a"], 2000.0);
+            step_with_zone_heat(
+                &mut swapped_bundle,
+                &mut swapped_env,
+                swapped_ids["a"],
+                2000.0,
+            );
+            step_with_zone_heat(
+                &mut swapped_bundle,
+                &mut swapped_env,
+                swapped_ids["a"],
+                2000.0,
+            );
+
+            let temps = temperatures_by_key(&building, &bundle);
+            let swapped_temps = temperatures_by_key(&swapped_building, &swapped_bundle);
+            for key in ["a", "b"] {
+                assert!(
+                    (temps[key] - swapped_temps[key]).abs() < 1e-8,
+                    "{method:?}: zone {key} temperature must be swap-symmetric: {} vs {}",
+                    temps[key],
+                    swapped_temps[key]
+                );
+            }
+            let surface_temps = partition_face_surface_temps_by_key(&building, &bundle);
+            let swapped_surface_temps =
+                partition_face_surface_temps_by_key(&swapped_building, &swapped_bundle);
+            for key in ["a", "b"] {
+                assert!(
+                    (surface_temps[key] - swapped_surface_temps[key]).abs() < 1e-8,
+                    "{method:?}: zone {key} partition face temperature must be swap-symmetric: {} vs {}",
+                    surface_temps[key],
+                    swapped_surface_temps[key]
+                );
+            }
+            assert!(
+                bundle.thermal.component_gains().window_solar_w > 0.0,
+                "{method:?}: the windows' transmitted solar must be applied"
+            );
+            if method == InteriorLwrMethod::ScriptF {
+                let lwr = lwr_by_key(&building, &bundle);
+                let swapped_lwr = lwr_by_key(&swapped_building, &swapped_bundle);
+                assert!(lwr["a"] > 0.0 && lwr["b"] > 0.0);
+                for key in ["a", "b"] {
+                    assert!(
+                        (lwr[key] - swapped_lwr[key]).abs() < 1e-6,
+                        "{method:?}: zone {key} ScriptF LWR exchange must be swap-symmetric: {} vs {}",
+                        lwr[key],
+                        swapped_lwr[key]
+                    );
+                }
+            }
+        }
+    }
+
+    /// A floating unconditioned indoor room coupled to a conditioned zone
+    /// through a partition participates in interior convection, LWR, and
+    /// interior solar distribution, and a window belonging to it resolves its
+    /// owning zone explicitly.
+    #[test]
+    fn floating_indoor_room_participates_in_interior_convection_lwr_and_solar() {
+        use hares_envelope::InteriorLwrMethod;
+        use hares_envelope::thermal_solver::BoundaryDiagnosticInfo;
+
+        let (building, env) = two_zone_partition_fixture(
+            "living",
+            hares_types::Conditioning::Conditioned,
+            "sunroom",
+            hares_types::Conditioning::Unconditioned,
+            false,
+            true,
+        );
+        let ids = zone_id_by_key(&building);
+        let sunroom = ids["sunroom"];
+        let living = ids["living"];
+        let (star_bundle, _) = build_solvers_for(&building, &env, InteriorLwrMethod::StarMesh);
+        {
+            let star_config = star_bundle.thermal.config();
+            assert_eq!(
+                star_config.window_zone_ids.get(&4).copied(),
+                Some(sunroom),
+                "the floating room's exterior window must resolve its owning zone"
+            );
+            let sunroom_solar = star_config
+                .interior_solar_zones
+                .iter()
+                .find(|zone| zone.zone_id == sunroom)
+                .expect("the floating room joins interior solar distribution");
+            assert!(
+                sunroom_solar
+                    .surfaces
+                    .iter()
+                    .any(|surface| (surface.area_m2 - 12.0).abs() < 1e-9
+                        && surface.solar_absorptance > 0.0),
+                "the partition face must distribute solar into the floating room"
+            );
+            assert!(
+                star_config.boundary_diagnostics.iter().any(|diag| matches!(
+                    diag,
+                    BoundaryDiagnosticInfo::RCNode { zone_id, category: hares_envelope::thermal_solver::BoundaryCategory::InterzonePartition, .. }
+                        if *zone_id == sunroom
+                )),
+                "the floating room's partition face must have its own RCNode diagnostic"
+            );
+            let sunroom_tarp: Vec<_> = star_config
+                .interior_convection_injections
+                .iter()
+                .filter(|injection| (injection.area_m2 - 12.0).abs() < 1e-9)
+                .collect();
+            assert_eq!(
+                sunroom_tarp.len(),
+                2,
+                "both partition faces, including the floating room's, carry TARP metadata"
+            );
+            assert!(
+                sunroom_tarp
+                    .iter()
+                    .all(|injection| injection.c_zone_j_k > 0.0)
+            );
+        }
+
+        // Heating the conditioned room warms the floating room through the
+        // partition; the floating room is not isolated.
+        let (mut baseline_bundle, _) =
+            build_solvers_for(&building, &env, InteriorLwrMethod::StarMesh);
+        let mut baseline_env = env.clone();
+        let (mut heated_bundle, _) =
+            build_solvers_for(&building, &env, InteriorLwrMethod::StarMesh);
+        let mut heated_env = env.clone();
+        for _ in 0..30 {
+            step_with_zone_heat(&mut baseline_bundle, &mut baseline_env, living, 0.0);
+            step_with_zone_heat(&mut heated_bundle, &mut heated_env, living, 2000.0);
+        }
+        let baseline_temps = temperatures_by_key(&building, &baseline_bundle);
+        let heated_temps = temperatures_by_key(&building, &heated_bundle);
+        let baseline_sunroom = baseline_temps["sunroom"];
+        let heated_sunroom = heated_temps["sunroom"];
+        assert!(
+            heated_sunroom > baseline_sunroom + 1e-5,
+            "the heated conditioned zone must warm the floating room through the partition: \
+             baseline sunroom {baseline_sunroom} living {} vs heated sunroom {heated_sunroom} living {}",
+            baseline_temps["living"],
+            heated_temps["living"]
+        );
+
+        let (mut script_bundle, _) = build_solvers_for(&building, &env, InteriorLwrMethod::ScriptF);
+        {
+            let script_config = script_bundle.thermal.config();
+            let sunroom_lwr_zone = script_config
+                .interior_lwr_zones
+                .iter()
+                .find(|zone| zone.zone_id == sunroom)
+                .expect("the floating room joins the ScriptF radiation enclosure");
+            assert!(sunroom_lwr_zone.surfaces.len() >= 2);
+        }
+        let mut script_env = env;
+        for _ in 0..2 {
+            step_with_zone_heat(&mut script_bundle, &mut script_env, living, 2000.0);
+        }
+        let lwr = lwr_by_key(&building, &script_bundle);
+        assert!(
+            lwr["sunroom"] > 0.0,
+            "the floating room must exchange interior LWR radiation, got {}",
+            lwr["sunroom"]
+        );
+    }
+
+    /// A partition between two distinct indoor zones keeps its full reduced
+    /// multi-layer RC stack (no same-zone fin cut) and is classified as
+    /// InterzonePartition, while same-key internal mass remains InternalMass.
+    #[test]
+    fn distinct_indoor_partition_keeps_full_stack_and_interzone_category() {
+        use hares_envelope::InteriorLwrMethod;
+        use hares_envelope::thermal_solver::BoundaryCategory;
+        let (building, env) = two_zone_partition_fixture(
+            "a",
+            hares_types::Conditioning::Conditioned,
+            "b",
+            hares_types::Conditioning::Conditioned,
+            false,
+            false,
+        );
+        let (bundle, _) = build_solvers_for(&building, &env, InteriorLwrMethod::StarMesh);
+        let config = bundle.thermal.config();
+        let interzone_diagnostics: Vec<_> = config
+            .boundary_diagnostics
+            .iter()
+            .filter(|diag| {
+                matches!(
+                    diag,
+                    hares_envelope::thermal_solver::BoundaryDiagnosticInfo::RCNode {
+                        category: BoundaryCategory::InterzonePartition,
+                        ..
+                    }
+                )
+            })
+            .collect();
+        assert_eq!(interzone_diagnostics.len(), 2);
+        let resolved_partition = bundle
+            .resolved_envelope
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "partition")
+            .expect("the partition resolves");
+        assert!(!resolved_partition.same_zone);
+        assert_eq!(
+            resolved_partition.layers.len(),
+            3,
+            "the full three-layer partition stack must be retained"
+        );
+    }
+
+    /// A building whose assembled dynamic state count exceeds the 256-state
+    /// review threshold emits a structured envelope warning without imposing a
+    /// hard cap.
+    #[test]
+    fn state_count_above_review_threshold_emits_a_structured_warning() {
+        let mut layers = Vec::new();
+        for _ in 0..5 {
+            layers.push(test_material_layer(0.1, 0.5, 2400.0, 900.0));
+        }
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        building.boundaries = (0..14)
+            .map(|idx| {
+                let mut boundary = test_boundary(
+                    &format!("wall-{idx}"),
+                    BoundaryType::Wall,
+                    20.0,
+                    hares_types::ZoneRef::modelled("conditioned"),
+                    hares_types::ZoneRef::Outdoor,
+                );
+                boundary.material_layers = layers.clone();
+                boundary
+            })
+            .collect();
+        let env = env_with_zone_temps(&[21.0]);
+        let (bundle, warnings) =
+            build_solvers_for(&building, &env, hares_envelope::InteriorLwrMethod::StarMesh);
+        assert!(
+            bundle.thermal.state_vector().len() > 256,
+            "the fixture must exercise the review threshold"
+        );
+        assert!(
+            warnings
+                .pending_warnings()
+                .iter()
+                .any(|warning| warning.source.as_ref() == "envelope"
+                    && warning.message.contains("dynamic thermal states")
+                    && warning.message.contains("256-state review threshold")),
+            "a state count above 256 must emit the structured envelope warning"
+        );
+    }
+
+    /// A fallback-R inter-zone partition (no RC nodes) diagnoses each face
+    /// against the other zone's air temperature rather than the outdoor
+    /// environment.
+    #[test]
+    fn fallback_r_interzone_partition_diagnoses_each_face_against_the_other_zone() {
+        use hares_envelope::InteriorLwrMethod;
+        use hares_envelope::thermal_solver::{
+            BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp,
+        };
+
+        let (mut building, mut env) = two_zone_partition_fixture(
+            "a",
+            hares_types::Conditioning::Conditioned,
+            "b",
+            hares_types::Conditioning::Conditioned,
+            false,
+            false,
+        );
+        let partition = building
+            .boundaries
+            .iter_mut()
+            .find(|boundary| boundary.id == "partition")
+            .expect("the partition exists");
+        partition.material_layers.clear();
+        let ids = zone_id_by_key(&building);
+        let (mut bundle, _) = build_solvers_for(&building, &env, InteriorLwrMethod::StarMesh);
+        let config = bundle.thermal.config();
+        let mut steady_faces = Vec::new();
+        for diagnostic in &config.boundary_diagnostics {
+            if let BoundaryDiagnosticInfo::SteadyState {
+                zone_id,
+                driving_temp,
+                category: BoundaryCategory::InterzonePartition,
+                ..
+            } = diagnostic
+            {
+                let DrivingTemp::Zone(other) = driving_temp else {
+                    panic!("an inter-zone fallback-R diagnostic must be driven by the other zone");
+                };
+                assert_ne!(zone_id, other);
+                steady_faces.push((*zone_id, *other));
+            }
+        }
+        assert_eq!(steady_faces.len(), 2);
+        assert!(steady_faces.contains(&(ids["a"], ids["b"])));
+        assert!(steady_faces.contains(&(ids["b"], ids["a"])));
+        for key in ["a", "b"] {
+            let zone_id = ids[key];
+            let solar_zone = config
+                .interior_solar_zones
+                .iter()
+                .find(|zone| zone.zone_id == zone_id)
+                .unwrap_or_else(|| panic!("zone {key} keeps interior solar surfaces"));
+            assert!(
+                solar_zone
+                    .surfaces
+                    .iter()
+                    .any(|surface| (surface.area_m2 - 12.0).abs() < 1e-9)
+            );
+        }
+        assert!(
+            config
+                .exterior_surfaces
+                .iter()
+                .all(|surface| surface.surface_id != 2)
+        );
+
+        // With the two zones at different temperatures the two face fluxes
+        // are computed against each other's zone air and cancel exactly; an
+        // outdoor driving temperature would leave a large nonzero residual.
+        env.zones[0].temperature_c = 25.0;
+        env.zones[1].temperature_c = 15.0;
+        step_with_zone_heat(&mut bundle, &mut env, ids["a"], 0.0);
+        assert!(
+            bundle
+                .thermal
+                .component_gains()
+                .internal_mass_heat_gain_w
+                .abs()
+                < 1e-8,
+            "the two inter-zone face diagnostics must cancel against each other"
+        );
+    }
+
+    /// A linked constant-open conductive door reaches solver assembly with
+    /// its scaled conductive area on both the exterior surface and the
+    /// resolved read-back.
+    #[test]
+    fn linked_conductive_door_scaled_area_reaches_solver_surfaces() {
+        let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
+        let mut door = test_boundary(
+            "linked-door",
+            BoundaryType::Door,
+            2.0,
+            hares_types::ZoneRef::modelled("conditioned"),
+            hares_types::ZoneRef::Outdoor,
+        );
+        door.material_layers = vec![test_material_layer(0.05, 0.2, 500.0, 1000.0)];
+        door.conductive_door_link = Some(hares_input::hpxml::ConductiveDoorLink::Constant {
+            open_fraction: 0.25,
+        });
+        building.boundaries = vec![door];
+        let env = env_with_zone_temps(&[21.0]);
+        let (bundle, _) =
+            build_solvers_for(&building, &env, hares_envelope::InteriorLwrMethod::StarMesh);
+        let surface = bundle
+            .thermal
+            .config()
+            .exterior_surfaces
+            .iter()
+            .find(|surface| surface.surface_id == 0)
+            .expect("the door is an exterior surface");
+        assert!((surface.area_m2 - 1.5).abs() < 1e-12);
+        let resolved = bundle
+            .resolved_envelope
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "linked-door")
+            .expect("the door resolves");
+        assert!((resolved.area_m2 - 1.5).abs() < 1e-12);
     }
 }

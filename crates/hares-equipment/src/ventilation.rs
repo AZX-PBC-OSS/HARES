@@ -1856,8 +1856,7 @@ mod tests {
     use chrono::{FixedOffset, TimeZone};
     use hares_physics::psychrometrics::humidity_ratio_from_enthalpy;
     use hares_types::{
-        GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneMap, ZoneRole,
-        ZoneState,
+        GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneMap, ZoneState,
     };
 
     fn env(outdoor_c: f64, indoor_c: f64) -> EnvironmentState {
@@ -4242,7 +4241,14 @@ mod tests {
         // independent of zone sort order.
         let mut cfg = hrv_config_without_zone();
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(5));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(5),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         cfg.zone_map = Some(zone_map);
 
         let mut hrv = Ventilation::new(cfg.clone());

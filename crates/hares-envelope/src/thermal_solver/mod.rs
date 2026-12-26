@@ -2345,28 +2345,39 @@ impl ThermalSolver {
             )));
         }
         for diag in &config.boundary_diagnostics {
-            if let config::BoundaryDiagnosticInfo::SteadyState {
-                zone_id,
-                driving_temp,
-                ..
-            } = diag
-            {
-                if !wiring.zone_output_indices.contains_key(zone_id) {
-                    return Err(ThermalSolverError::Configuration(format!(
-                        "zone {}: steady-state boundary diagnostics are configured but the \
-                         zone has no zone_output_indices entry; flux would be attributed \
-                         to the conditioned zone",
-                        zone_id.0
-                    )));
+            match diag {
+                config::BoundaryDiagnosticInfo::SteadyState {
+                    zone_id,
+                    driving_temp,
+                    ..
+                } => {
+                    if !wiring.zone_output_indices.contains_key(zone_id) {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "zone {}: steady-state boundary diagnostics are configured but the \
+                             zone has no zone_output_indices entry; flux would be attributed \
+                             to the conditioned zone",
+                            zone_id.0
+                        )));
+                    }
+                    if let config::DrivingTemp::Zone(driving_zone) = driving_temp
+                        && !wiring.zone_output_indices.contains_key(driving_zone)
+                    {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "zone {}: steady-state boundary diagnostic is driven by zone {}, \
+                             which has no zone_output_indices entry",
+                            zone_id.0, driving_zone.0
+                        )));
+                    }
                 }
-                if let config::DrivingTemp::Zone(driving_zone) = driving_temp
-                    && !wiring.zone_output_indices.contains_key(driving_zone)
-                {
-                    return Err(ThermalSolverError::Configuration(format!(
-                        "zone {}: steady-state boundary diagnostic is driven by zone {}, \
-                         which has no zone_output_indices entry",
-                        zone_id.0, driving_zone.0
-                    )));
+                config::BoundaryDiagnosticInfo::RCNode { zone_id, .. } => {
+                    if !wiring.zone_output_indices.contains_key(zone_id) {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "zone {}: interior boundary diagnostics are configured but the \
+                             zone has no zone_output_indices entry; flux would be \
+                             attributed to the wrong zone",
+                            zone_id.0
+                        )));
+                    }
                 }
             }
         }
@@ -2821,28 +2832,49 @@ impl ThermalSolver {
         let prepared_exterior_surfaces: Vec<PreparedExteriorSurface> = config
             .exterior_surfaces
             .iter()
-            .map(|info| {
-                let max_b_eff = std::iter::once(&model)
-                    .chain(config.ventilation.flow_models.iter().map(|v| &v.model))
-                    .map(|m| m.b_eff()[(info.state_index, info.input_index)])
-                    .fold(0.0_f64, f64::max);
-                let window_zone = config
-                    .window_zone_ids
-                    .get(&info.surface_id)
-                    .copied()
-                    .unwrap_or(config.indoor_zone_id);
-                let window_zone_input_idx = wiring
-                    .zone_sensible_input_indices
-                    .get(&window_zone)
-                    .copied();
-                PreparedExteriorSurface::new(
-                    info,
-                    config.window_properties.contains_key(&info.surface_id),
-                    max_b_eff,
-                    window_zone_input_idx,
-                )
-            })
-            .collect();
+            .map(
+                |info| -> std::result::Result<PreparedExteriorSurface, config::ThermalSolverError> {
+                    let max_b_eff = std::iter::once(&model)
+                        .chain(config.ventilation.flow_models.iter().map(|v| &v.model))
+                        .map(|m| m.b_eff()[(info.state_index, info.input_index)])
+                        .fold(0.0_f64, f64::max);
+                    let is_window = config.window_properties.contains_key(&info.surface_id);
+                    let window_surface = is_window
+                        || info.boundary_category == Some(config::BoundaryCategory::Window);
+                    let window_zone_input_idx = if window_surface {
+                        let window_zone = config
+                            .window_zone_ids
+                            .get(&info.surface_id)
+                            .copied()
+                            .ok_or_else(|| {
+                                ThermalSolverError::Configuration(format!(
+                                    "surface {}: window has no owning zone in window_zone_ids",
+                                    info.surface_id
+                                ))
+                            })?;
+                        let input_idx = wiring
+                            .zone_sensible_input_indices
+                            .get(&window_zone)
+                            .copied()
+                            .ok_or_else(|| {
+                                ThermalSolverError::Configuration(format!(
+                                    "surface {}: window zone {} has no sensible input column",
+                                    info.surface_id, window_zone.0
+                                ))
+                            })?;
+                        Some(input_idx)
+                    } else {
+                        None
+                    };
+                    Ok(PreparedExteriorSurface::new(
+                        info,
+                        is_window,
+                        max_b_eff,
+                        window_zone_input_idx,
+                    ))
+                },
+            )
+            .collect::<std::result::Result<Vec<_>, _>>()?;
         // The AFN natural-ventilation model: validated once here from the
         // config's apertures, so the per-step solve allocates nothing and
         // evaluates no transcendental. A malformed aperture is a
@@ -10967,6 +10999,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: vec![crate::thermal_solver::BoundaryDiagnosticInfo::RCNode {
                 inner_state_index: 1, // wall node
+                zone_id: ZoneId(1),
                 area_m2,
                 tilt_deg,
                 radiation_frac: 1.0, // t_surface = t_node (no zone-air mixing)
@@ -11508,6 +11541,7 @@ mod tests {
                 },
                 crate::thermal_solver::BoundaryDiagnosticInfo::RCNode {
                     inner_state_index: 1,
+                    zone_id: ZoneId(1),
                     area_m2: TARP_TEST_AREA_M2,
                     tilt_deg,
                     radiation_frac: 1.0,
@@ -15336,6 +15370,7 @@ mod tests {
             domain_id: hares_types::SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 24.0)],
             custom_payload: Some(vec![1.0]),
+            interzone_exchanges: Vec::new(),
         });
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
@@ -15372,6 +15407,7 @@ mod tests {
             domain_id: hares_types::SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 24.0)],
             custom_payload: Some(vec![0.5]),
+            interzone_exchanges: Vec::new(),
         });
         solver.prepare_inputs(&ports, &env).unwrap();
         let half_flow = solver.last_prepared_natural_vent_flow_m3_s();
@@ -15402,6 +15438,7 @@ mod tests {
             domain_id: hares_types::SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 24.0)],
             custom_payload: Some(vec![1.0]),
+            interzone_exchanges: Vec::new(),
         });
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
@@ -15437,6 +15474,7 @@ mod tests {
             domain_id: hares_types::SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: vec![(ZoneId(1), 24.0)],
             custom_payload: Some(vec![0.2]),
+            interzone_exchanges: Vec::new(),
         });
         solver.prepare_inputs(&ports, &env).unwrap();
         assert_eq!(

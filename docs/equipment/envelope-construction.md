@@ -62,8 +62,8 @@ pub struct Boundary {
     pub azimuth_deg: Option<f64>,
     pub assembly_r_value_m2_k_w: Option<f64>,  // Total assembly R-value (m2*K/W)
     pub r_value_layers_m2_k_w: Vec<f64>,       // Per-layer nominal R-values
-    pub interior_zone: Option<ZoneType>,
-    pub exterior_zone: Option<ZoneType>,
+    pub interior: ZoneRef,
+    pub exterior: ZoneRef,
     pub material_layers: Vec<MaterialLayer>,
     pub construction_type: Option<String>,      // "WoodStud", "ConcreteMasonryUnit", etc.
     pub finish_type: Option<String>,            // "vinyl siding", "asphalt shingles", etc.
@@ -331,7 +331,7 @@ Algorithm steps:
 4. **Remove the cut-surface stub for same-zone**: for a same-zone boundary, drop the leading resistor (the adiabatic cut plane's half; no exterior connection)
 5. **Scale to absolute**: `C_abs = C_specific * 1000 * area` (kJ->J), `R_abs = R_specific / area`
 6. **Add film resistances** to first and last resistors
-7. **Wire as series chain**: interior_zone -> R[0] -> C[0] -> R[1] -> ... -> R[n] -> exterior
+7. **Wire as series chain**: interior -> R[0] -> C[0] -> R[1] -> ... -> R[n] -> exterior
 
 ### Path B: Raw Material Layers
 
@@ -460,12 +460,12 @@ The raw B_c from RC assembly is augmented with additional input columns for the 
 ```
 Column layout:
 [0..n_ext)                            → External driving (outdoor temp, ground temp)
-[n_ext..n_ext+n_ext_surface_inputs)   → Outdoor and ScriptF inter-zone outer-face injections (gain = 1/C_outer_node)
+[n_ext..n_ext+n_ext_surface_inputs)   → Outdoor and inter-zone outer-face injections (gain = 1/C_outer_node)
 [n_ext+n_ext_surface_inputs..+n_int_surface_inputs) → Interior-face injections (gain = 1/C_inner_node)
 [zone_input_offset..+n_zones)         → Zone sensible heat inputs (gain = 1/C_zone)
 ```
 
-Note: `n_ext_surface_inputs` counts outdoor boundaries and, in ScriptF mode, non-same-zone inter-zone boundaries with RC layer nodes. `n_int_surface_inputs` counts conditioned-interior boundaries in StarMesh mode and every enclosed-zone interior boundary in ScriptF mode. Boundaries that fell through to the pure-resistor fallback (no material layers, no precomputed RC) do NOT get a dedicated injection column; their solar gains are routed through the zone sensible heat column instead.
+Note: `n_ext_surface_inputs` counts outdoor boundaries, every non-same-zone inter-zone boundary in ScriptF mode, and every indoor-to-indoor inter-zone partition in StarMesh mode with RC layer nodes. `n_int_surface_inputs` counts indoor-interior boundaries in StarMesh mode and every enclosed-zone interior boundary in ScriptF mode. Boundaries that fell through to the pure-resistor fallback (no material layers, no precomputed RC) do NOT get a dedicated injection column; their solar gains are routed through the zone sensible heat column instead.
 
 ### Output Mapping (C Matrix)
 

@@ -15,8 +15,8 @@ use corpus::{
     parity_fixture_root,
 };
 use hares_core::{DwellingConfig, SimulationEngine};
+use hares_input::defaults::DefaultsStore;
 use hares_input::{Selection, SimulationConfig, parse_hpxml, resolve_equipment};
-use hares_input::{defaults::DefaultsStore, hpxml::ZoneType};
 use hares_types::{EndUse, telemetry_keys as tk};
 use metrics::{
     INDOOR_TEMPERATURE_COLUMN, ReconciledInstance, compare_metrics, integrate_kw_series,
@@ -1501,7 +1501,7 @@ fn parity_property_alignment_from_hpxml() -> Result<(), Box<dyn std::error::Erro
         let conditioned = building
             .zones
             .iter()
-            .filter(|zone| matches!(zone.zone_type, ZoneType::Conditioned))
+            .filter(|zone| zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned())
             .count();
 
         let Some(expectations) = config.property_parity else {
@@ -1835,7 +1835,7 @@ fn building_has_attic_zone(building_xml: &Path) -> Result<bool, String> {
     Ok(building
         .zones
         .iter()
-        .any(|zone| matches!(zone.zone_type, ZoneType::Attic)))
+        .any(|zone| zone.kind == hares_types::SpaceKind::Attic))
 }
 
 fn run_and_compare_fixture(fixture: &ParityFixture) -> Result<Vec<MetricCheck>, String> {

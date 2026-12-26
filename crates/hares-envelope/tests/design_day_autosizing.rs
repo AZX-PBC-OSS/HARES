@@ -407,6 +407,7 @@ fn design_day_autosizing_aligns_iterative_solar_slots_with_mismatched_window_reg
             let config = ThermalSolverConfig {
                 indoor_zone_id: ZONE,
                 window_properties,
+                window_zone_ids: HashMap::from([(10, ZONE)]),
                 exterior_surfaces: vec![
                     // Inert surface 10 placed ahead of two opaque iterative surfaces
                     // so any predicate disagreement shifts their irradiance slots.

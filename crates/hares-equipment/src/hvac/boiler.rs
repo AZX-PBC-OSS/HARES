@@ -2766,6 +2766,7 @@ mod tests {
                 mean_supply_temp_c: 45.0,
                 mean_return_temp_c: 40.0,
             }]),
+            interzone_exchanges: Vec::new(),
         });
 
         let mut ports = PortSlots {
@@ -2815,6 +2816,7 @@ mod tests {
             // A length that is not a multiple of the 7-wide state row: the
             // decode cannot read it.
             custom_payload: Some(vec![1.0, 0.0, 2.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         let mut ports = PortSlots {
@@ -2849,6 +2851,7 @@ mod tests {
                 mean_supply_temp_c: 45.0,
                 mean_return_temp_c: 40.0,
             }]),
+            interzone_exchanges: Vec::new(),
         });
         let err = eq
             .step(&env, Duration::from_secs(60), &mut ports)
@@ -2929,6 +2932,7 @@ mod tests {
                 mean_supply_temp_c: 45.0,
                 mean_return_temp_c: 40.0,
             }]),
+            interzone_exchanges: Vec::new(),
         };
 
         // Step 1: the fluid domain publishes; the return temperature is the
@@ -3004,6 +3008,7 @@ mod tests {
                 mean_supply_temp_c: 45.0,
                 mean_return_temp_c: 40.0,
             }]),
+            interzone_exchanges: Vec::new(),
         };
 
         // The fluid domain publishes once; the marker flips true.
@@ -4202,6 +4207,7 @@ mod tests {
                 mean_supply_temp_c: 45.0,
                 mean_return_temp_c: 40.0,
             }]),
+            interzone_exchanges: Vec::new(),
         });
 
         assert!(
@@ -4840,6 +4846,7 @@ mod tests {
                 mean_supply_temp_c: 45.0,
                 mean_return_temp_c: 40.0,
             }]),
+            interzone_exchanges: Vec::new(),
         });
 
         eq.update_control(&env);

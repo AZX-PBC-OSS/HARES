@@ -22,8 +22,9 @@ use hares_types::{HaresError, Warning};
 
 use super::Result;
 use super::conversions::{
-    boundary_outside_roughness, derive_partition_finish_layers, find_zone_idx, interior_face_tilt,
-    resolve_exterior, site_type_to_terrain, zone_type_to_label,
+    boundary_endpoint_zone_types, boundary_is_indoor_interzone, boundary_outside_roughness,
+    derive_partition_finish_layers, interior_face_tilt, opposite_face_normal, resolve_exterior,
+    resolve_interior_zone_idx, site_type_to_terrain, zone_type_to_label,
 };
 use super::surface_geometry::{self, BoundaryExteriorConditions, BuildingHeights};
 
@@ -201,9 +202,48 @@ pub(crate) fn convert_building_boundaries_with_site(
     )?;
 
     for (boundary_index, bd) in building.boundaries.iter().enumerate() {
-        let interior_zone_idx =
-            find_zone_idx(building, Some(&bd.id), bd.interior_zone.as_ref(), n_zones)?;
+        let interior_zone_idx = resolve_interior_zone_idx(building, bd, n_zones)?;
         let exterior = resolve_exterior(building, bd, n_zones)?;
+        let (interior_zone_type, exterior_zone_type) = boundary_endpoint_zone_types(building, bd)?;
+        let is_indoor_interzone =
+            boundary_is_indoor_interzone(building, interior_zone_idx, exterior);
+
+        // A linked conductive door carries the opening state of an inter-zone
+        // air path. A constant opening scales the door's conductive area by
+        // `1 - open_fraction`; a scheduled opening cannot enter the frozen
+        // zero-order-hold matrices and fails closed here.
+        let effective_area_m2 = match bd.conductive_door_link {
+            None => bd.area_m2,
+            Some(link) => {
+                if bd.boundary_type != BoundaryType::Door {
+                    return Err(HaresError::Dwelling(format!(
+                        "boundary '{}': a conductive door link is only valid on a Door boundary, \
+                         got {:?}",
+                        bd.id, bd.boundary_type
+                    )));
+                }
+                match link {
+                    hares_input::hpxml::ConductiveDoorLink::Constant { open_fraction } => {
+                        if !(open_fraction.is_finite() && (0.0..=1.0).contains(&open_fraction)) {
+                            return Err(HaresError::Dwelling(format!(
+                                "boundary '{}': conductive door open_fraction must be finite and \
+                                 in [0, 1], got {open_fraction}",
+                                bd.id
+                            )));
+                        }
+                        bd.area_m2 * (1.0 - open_fraction)
+                    }
+                    hares_input::hpxml::ConductiveDoorLink::Scheduled => {
+                        return Err(HaresError::Dwelling(format!(
+                            "boundary '{}': a scheduled linked conductive door is not supported; \
+                             a time-varying open fraction would change the conductive area \
+                             inside the frozen envelope discretization",
+                            bd.id
+                        )));
+                    }
+                }
+            }
+        };
 
         // Film resistances first -- needed to strip from assembly R-value.
         // Only a plain tiltless slab needs the type-default horizontal interior
@@ -219,8 +259,8 @@ pub(crate) fn convert_building_boundaries_with_site(
         } else {
             bd.tilt_deg.unwrap_or(90.0)
         };
-        let interior_label = zone_type_to_label(&bd.id, bd.interior_zone.as_ref())?;
-        let exterior_label = zone_type_to_label(&bd.id, bd.exterior_zone.as_ref())?;
+        let interior_label = zone_type_to_label(&bd.id, &interior_zone_type)?;
+        let exterior_label = zone_type_to_label(&bd.id, &exterior_zone_type)?;
         let (roughness, _) = boundary_outside_roughness(bd, exterior_label)?;
         let centroid_height_m =
             surface_geometry::exterior_surface_centroid_height_m(building, bd, &heights);
@@ -253,6 +293,32 @@ pub(crate) fn convert_building_boundaries_with_site(
                     )
                 };
                 (r_int, live_r_ext)
+            } else if is_indoor_interzone {
+                // Each face of an indoor-to-indoor partition resolves an
+                // interior still-air film from its own orientation: the zone A
+                // face at the boundary's declared tilt and the zone B face at
+                // the flipped tilt, with zero wind.
+                let (r_int, _) = film_resistances(
+                    interior_tilt_deg,
+                    interior_label,
+                    exterior_label,
+                    local_wind_speed_m_s,
+                    avg_ground_c,
+                    avg_ambient_c,
+                    roughness,
+                );
+                let (flipped_tilt_deg, _) =
+                    opposite_face_normal(interior_tilt_deg, bd.azimuth_deg.unwrap_or(180.0));
+                let (r_flipped, _) = film_resistances(
+                    flipped_tilt_deg,
+                    exterior_label,
+                    interior_label,
+                    0.0,
+                    avg_ground_c,
+                    avg_ambient_c,
+                    roughness,
+                );
+                (r_int, r_flipped)
             } else {
                 film_resistances(
                     interior_tilt_deg,
@@ -274,6 +340,11 @@ pub(crate) fn convert_building_boundaries_with_site(
         // The envelope's own view of the material layers, mapped once so the
         // RC planner and this module's path ownership and fallback decisions
         // read the same usable-layer predicate.
+        let area_scale = if bd.area_m2 > 0.0 {
+            effective_area_m2 / bd.area_m2
+        } else {
+            1.0
+        };
         let material_layers: Vec<LayerInput> = bd
             .material_layers
             .iter()
@@ -282,7 +353,7 @@ pub(crate) fn convert_building_boundaries_with_site(
                 conductivity_w_m_k: l.conductivity_w_m_k,
                 density_kg_m3: l.density_kg_m3,
                 specific_heat_j_kg_k: l.specific_heat_j_kg_k,
-                area_m2: bd.area_m2,
+                area_m2: effective_area_m2,
             })
             .collect();
         let has_valid_material_layers = material_layers.iter().any(LayerInput::is_usable);
@@ -293,8 +364,9 @@ pub(crate) fn convert_building_boundaries_with_site(
         // layers, fenestration Step 1, Kiva-coupled slabs and ground foundation
         // walls, and typed foundation walls own their resistance and bypass standard-film
         // stripping and validation.
-        let resistance_path = BoundaryResistancePath::classify(bd, has_valid_material_layers);
-        let standard_films = standard_air_film_sum(bd);
+        let resistance_path =
+            BoundaryResistancePath::classify(bd, has_valid_material_layers, &exterior_zone_type);
+        let standard_films = standard_air_film_sum(bd, &exterior_zone_type);
         let standard_film_owned = resistance_path.uses_standard_air_film();
         if standard_film_owned && let Some(declared) = bd.assembly_r_value_m2_k_w {
             validate_declared_r_above_standard_films(&bd.id, declared, standard_films)?;
@@ -427,15 +499,14 @@ pub(crate) fn convert_building_boundaries_with_site(
                 // construction; a silent empty layer stack would drop its
                 // thermal mass without a trace. Fenestration has already
                 // taken its own U-factor path above.
-                let is_same_zone =
-                    bd.interior_zone.is_some() && bd.interior_zone == bd.exterior_zone;
+                let is_same_zone = matches!(exterior, ExteriorTarget::Zone(zone_idx) if zone_idx == interior_zone_idx);
                 match envelope_lut {
                     Some(lut) => {
                         let boundary_name = bd.lut_boundary_name.clone().or_else(|| {
                             lut.resolve_name(
                                 &bd.boundary_type,
-                                bd.interior_zone.as_ref(),
-                                bd.exterior_zone.as_ref(),
+                                Some(&interior_zone_type),
+                                Some(&exterior_zone_type),
                                 bd.floor_or_ceiling,
                             )
                             .map(str::to_string)
@@ -513,7 +584,7 @@ pub(crate) fn convert_building_boundaries_with_site(
         // convective exterior film applies to the coupled interface.
         let r_film_ext = if bd.boundary_type == BoundaryType::Slab
             || (bd.boundary_type == BoundaryType::FoundationWall
-                && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground))
+                && exterior_zone_type == ZoneType::Ground)
         {
             0.0
         } else {
@@ -542,7 +613,7 @@ pub(crate) fn convert_building_boundaries_with_site(
             BoundaryType::Window | BoundaryType::Skylight
         ) {
             EMISSIVITY_WINDOW // 0.84 glass thermal emissivity (NFRC)
-        } else if bd.has_radiant_barrier && bd.interior_zone.as_ref() == Some(&ZoneType::Attic) {
+        } else if bd.has_radiant_barrier && interior_zone_type == ZoneType::Attic {
             EMISSIVITY_RADIANT_BARRIER
         } else {
             bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
@@ -553,13 +624,13 @@ pub(crate) fn convert_building_boundaries_with_site(
         // applies the same emissivity rule to both faces (Envelope.py:220-228):
         // the radiant barrier's 0.05 whenever the facing zone is the Attic, and
         // the glass value for fenestration. Only the radiant-barrier zone side
-        // differs from the interior value, so it keys on `exterior_zone`.
+        // differs from the interior value, so it keys on the exterior endpoint.
         let exterior_emissivity = if matches!(
             bd.boundary_type,
             BoundaryType::Window | BoundaryType::Skylight
         ) {
             EMISSIVITY_WINDOW
-        } else if bd.has_radiant_barrier && bd.exterior_zone.as_ref() == Some(&ZoneType::Attic) {
+        } else if bd.has_radiant_barrier && exterior_zone_type == ZoneType::Attic {
             EMISSIVITY_RADIANT_BARRIER
         } else {
             bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
@@ -597,7 +668,7 @@ pub(crate) fn convert_building_boundaries_with_site(
             exterior,
             ExteriorTarget::Zone(zone_idx) if zone_idx == interior_zone_idx
         );
-        let uses_default_r = bd.area_m2 > 0.0
+        let uses_default_r = effective_area_m2 > 0.0
             && !same_zone
             && !is_fenestration
             && !matches!(
@@ -646,7 +717,7 @@ pub(crate) fn convert_building_boundaries_with_site(
                 hares_envelope::GroundDriver::legacy_kusuda(bd.foundation_depth_m.unwrap_or(0.0))
             });
         let input = BoundaryInput {
-            area_m2: bd.area_m2,
+            area_m2: effective_area_m2,
             interior_zone_idx,
             exterior,
             material_layers,
@@ -697,13 +768,17 @@ impl BoundaryResistancePath {
     /// unusable layer entries. Non-empty but all-unusable material layers are
     /// separated from usable layers so they still skip the LUT while using the
     /// standard-film `FallbackR` stripping and validation contract.
-    fn classify(bd: &hares_input::hpxml::Boundary, has_valid_material_layers: bool) -> Self {
-        use hares_input::hpxml::building::{BoundaryType, ZoneType};
+    fn classify(
+        bd: &hares_input::hpxml::Boundary,
+        has_valid_material_layers: bool,
+        exterior_zone_type: &hares_input::hpxml::ZoneType,
+    ) -> Self {
+        use hares_input::hpxml::BoundaryType;
 
         if bd.boundary_type == BoundaryType::Slab {
             Self::Slab
         } else if bd.boundary_type == BoundaryType::FoundationWall
-            && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground)
+            && *exterior_zone_type == hares_input::hpxml::ZoneType::Ground
             && bd.area_m2 > 0.0
         {
             Self::GroundFoundationWall
@@ -744,7 +819,10 @@ impl BoundaryResistancePath {
 /// The combined OpenStudio-HPXML v1.9 standard air-film resistance
 /// [m^2*K/W] for one boundary, keyed by its actual boundary type, tilt,
 /// `FloorOrCeiling`, and exterior adjacency.
-fn standard_air_film_sum(bd: &hares_input::hpxml::Boundary) -> f64 {
+fn standard_air_film_sum(
+    bd: &hares_input::hpxml::Boundary,
+    exterior_zone_type: &hares_input::hpxml::ZoneType,
+) -> f64 {
     use hares_input::hpxml::building::{BoundaryType, FloorOrCeiling, ZoneType};
     use hares_physics::film_coefficients::{
         AirFilmBoundaryType, AirFilmFloorOrCeiling, StandardAirFilmBoundary,
@@ -770,9 +848,7 @@ fn standard_air_film_sum(bd: &hares_input::hpxml::Boundary) -> f64 {
             None => match bd.tilt_deg {
                 Some(tilt) if tilt <= 90.0 => AirFilmFloorOrCeiling::Ceiling,
                 Some(_) => AirFilmFloorOrCeiling::Floor,
-                None if bd.exterior_zone.as_ref() == Some(&ZoneType::Attic) => {
-                    AirFilmFloorOrCeiling::Ceiling
-                }
+                None if *exterior_zone_type == ZoneType::Attic => AirFilmFloorOrCeiling::Ceiling,
                 None => AirFilmFloorOrCeiling::Floor,
             },
         })
@@ -788,7 +864,7 @@ fn standard_air_film_sum(bd: &hares_input::hpxml::Boundary) -> f64 {
         boundary_type,
         tilt_deg,
         floor_or_ceiling,
-        exterior_adjacent: bd.exterior_zone.as_ref() == Some(&ZoneType::Outdoor),
+        exterior_adjacent: *exterior_zone_type == ZoneType::Outdoor,
     })
 }
 
@@ -985,11 +1061,13 @@ fn kiva_slab_layers(input: &SlabGroundInput) -> Vec<hares_envelope::PrecomputedR
     layers
 }
 
-/// One connected foundation group, or an independent wall with no slab.
+/// One connected foundation group, or an independent wall with no slab. A
+/// raw connected-space label is scoped by its modelled zone so identical
+/// labels on distinct zones cannot merge their ground domains.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum FoundationGroundGroup {
-    Space(String),
-    Zone(hares_input::hpxml::ZoneType),
+    Space(hares_types::ZoneRef, String),
+    Zone(hares_types::ZoneRef),
     Wall(usize),
 }
 
@@ -999,9 +1077,12 @@ fn slab_ground_group(bd: &hares_input::hpxml::Boundary) -> Option<FoundationGrou
         .as_ref()
         .and_then(|spec| spec.connected_space.as_ref())
     {
-        return Some(FoundationGroundGroup::Space(space.clone()));
+        return Some(FoundationGroundGroup::Space(
+            bd.interior.clone(),
+            space.clone(),
+        ));
     }
-    bd.interior_zone.clone().map(FoundationGroundGroup::Zone)
+    Some(FoundationGroundGroup::Zone(bd.interior.clone()))
 }
 
 fn wall_ground_group(bd: &hares_input::hpxml::Boundary) -> FoundationGroundGroup {
@@ -1010,13 +1091,9 @@ fn wall_ground_group(bd: &hares_input::hpxml::Boundary) -> FoundationGroundGroup
         .as_ref()
         .and_then(|spec| spec.connected_space.as_ref())
     {
-        return FoundationGroundGroup::Space(space.clone());
+        return FoundationGroundGroup::Space(bd.interior.clone(), space.clone());
     }
-    FoundationGroundGroup::Zone(
-        bd.interior_zone
-            .clone()
-            .unwrap_or(hares_input::hpxml::ZoneType::Foundation),
-    )
+    FoundationGroundGroup::Zone(bd.interior.clone())
 }
 
 /// The solid-concrete conductivity OpenStudio-HPXML assigns to an untyped
@@ -1098,7 +1175,7 @@ fn plan_kiva_ground_domains(
     Vec<FoundationGroundDomain>,
     std::collections::HashMap<usize, hares_envelope::GroundDriver>,
 )> {
-    use hares_input::hpxml::{BoundaryType, ZoneType};
+    use hares_input::hpxml::BoundaryType;
 
     let mut group_order: Vec<FoundationGroundGroup> = Vec::new();
     let mut groups: std::collections::HashMap<FoundationGroundGroup, FoundationGroundGroupMembers> =
@@ -1111,7 +1188,7 @@ fn plan_kiva_ground_domains(
             }
             groups.entry(key).or_default().slabs.push(index);
         } else if bd.boundary_type == BoundaryType::FoundationWall
-            && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground)
+            && bd.exterior == hares_types::ZoneRef::Ground
             && bd.area_m2 > 0.0
         {
             let key = wall_ground_group(bd);
@@ -1671,9 +1748,9 @@ fn unresolved_name_warning(boundary_id: &str, bd: &hares_input::hpxml::Boundary)
         "envelope",
         format!(
             "envelope_lut.unresolved_boundary_name: boundary '{boundary_id}': no envelope LUT \
-             construction name resolves for boundary type {:?} with interior zone {:?} and \
-             exterior zone {:?}",
-            bd.boundary_type, bd.interior_zone, bd.exterior_zone
+             construction name resolves for boundary type {:?} with interior zone {} and \
+             exterior zone {}",
+            bd.boundary_type, bd.interior, bd.exterior
         ),
     )
 }
@@ -1752,7 +1829,11 @@ mod tests {
 
     fn conditioned_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(250.0),
             attached_wall_ids: Vec::new(),
@@ -1775,8 +1856,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             framing_factor: None,
             construction_type: None,
@@ -1788,6 +1869,7 @@ mod tests {
             tilt_deg: Some(90.0),
             lut_boundary_name: lut_name.map(str::to_string),
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1837,37 +1919,41 @@ mod tests {
 
         let store = load_defaults_store();
         let mut attic = conditioned_zone();
-        attic.zone_type = ZoneType::Attic;
+        attic.key = hares_types::ZoneKey::from("attic");
+        attic.kind = hares_types::SpaceKind::Attic;
+        attic.conditioning = hares_types::Conditioning::Unconditioned;
         let mut garage = conditioned_zone();
-        garage.zone_type = ZoneType::Garage;
+        garage.key = hares_types::ZoneKey::from("garage");
+        garage.kind = hares_types::SpaceKind::Garage;
+        garage.conditioning = hares_types::Conditioning::Unconditioned;
 
         let mut interzone_wall = lut_wall("interzone-wall", Some("No Such Wall"));
-        interzone_wall.exterior_zone = Some(ZoneType::Garage);
+        interzone_wall.exterior = hares_types::ZoneRef::modelled("garage");
         interzone_wall.assembly_r_value_m2_k_w = Some(10.0);
 
         let mut attic_ceiling = lut_wall("attic-ceiling", Some("No Such Floor"));
         attic_ceiling.boundary_type = BoundaryType::Floor;
-        attic_ceiling.exterior_zone = Some(ZoneType::Attic);
+        attic_ceiling.exterior = hares_types::ZoneRef::modelled("attic");
         attic_ceiling.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
         attic_ceiling.tilt_deg = Some(0.0);
         attic_ceiling.assembly_r_value_m2_k_w = Some(10.0);
 
         let mut floor_over_garage = lut_wall("floor-over-garage", Some("No Such Floor"));
         floor_over_garage.boundary_type = BoundaryType::Floor;
-        floor_over_garage.exterior_zone = Some(ZoneType::Garage);
+        floor_over_garage.exterior = hares_types::ZoneRef::modelled("garage");
         floor_over_garage.floor_or_ceiling = Some(FloorOrCeiling::Floor);
         floor_over_garage.tilt_deg = Some(180.0);
         floor_over_garage.assembly_r_value_m2_k_w = Some(10.0);
 
         let mut flat_roof = lut_wall("flat-roof", Some("No Such Roof"));
         flat_roof.boundary_type = BoundaryType::Roof;
-        flat_roof.exterior_zone = Some(ZoneType::Outdoor);
+        flat_roof.exterior = hares_types::ZoneRef::Outdoor;
         flat_roof.tilt_deg = Some(0.0);
         flat_roof.assembly_r_value_m2_k_w = Some(10.0);
 
         let mut sloped_roof = lut_wall("sloped-roof", Some("No Such Roof"));
         sloped_roof.boundary_type = BoundaryType::Roof;
-        sloped_roof.exterior_zone = Some(ZoneType::Outdoor);
+        sloped_roof.exterior = hares_types::ZoneRef::Outdoor;
         sloped_roof.tilt_deg = Some(libm::atan(6.0 / 12.0).to_degrees());
         sloped_roof.assembly_r_value_m2_k_w = Some(10.0);
 
@@ -1875,7 +1961,9 @@ mod tests {
         exterior_wall.assembly_r_value_m2_k_w = Some(10.0);
 
         let mut parking_garage = conditioned_zone();
-        parking_garage.zone_type = ZoneType::Garage;
+        parking_garage.key = hares_types::ZoneKey::from("garage");
+        parking_garage.kind = hares_types::SpaceKind::Garage;
+        parking_garage.conditioning = hares_types::Conditioning::Unconditioned;
 
         let cases = [
             (
@@ -1967,10 +2055,12 @@ mod tests {
             "Test Wall,TypeA,1.0,10.0\nTest Wall,TypeB,1.6,20.0\n",
         );
         let mut garage = conditioned_zone();
-        garage.zone_type = ZoneType::Garage;
+        garage.key = hares_types::ZoneKey::from("garage");
+        garage.kind = hares_types::SpaceKind::Garage;
+        garage.conditioning = hares_types::Conditioning::Unconditioned;
 
         let mut boundary = lut_wall("declared-r-interzone-wall", Some("Test Wall"));
-        boundary.exterior_zone = Some(ZoneType::Garage);
+        boundary.exterior = hares_types::ZoneRef::modelled("garage");
         boundary.assembly_r_value_m2_k_w = Some(1.5);
 
         let building = minimal_building(vec![conditioned_zone(), garage], vec![boundary]);
@@ -2074,11 +2164,27 @@ mod tests {
 
         for (label, exterior_zone, tilt_deg, expected_films) in cases {
             let mut other_zone = conditioned_zone();
-            other_zone.zone_type = exterior_zone.clone();
+            match &exterior_zone {
+                ZoneType::Attic => {
+                    other_zone.key = hares_types::ZoneKey::from("attic");
+                    other_zone.kind = hares_types::SpaceKind::Attic;
+                    other_zone.conditioning = hares_types::Conditioning::Unconditioned;
+                }
+                ZoneType::Garage => {
+                    other_zone.key = hares_types::ZoneKey::from("garage");
+                    other_zone.kind = hares_types::SpaceKind::Garage;
+                    other_zone.conditioning = hares_types::Conditioning::Unconditioned;
+                }
+                other => panic!("{other:?} is not a modelled zone type"),
+            }
 
             let mut boundary = lut_wall("floor-orientation-case", Some("Test Floor"));
             boundary.boundary_type = BoundaryType::Floor;
-            boundary.exterior_zone = Some(exterior_zone);
+            boundary.exterior = match exterior_zone {
+                ZoneType::Attic => hares_types::ZoneRef::modelled("attic"),
+                ZoneType::Garage => hares_types::ZoneRef::modelled("garage"),
+                other => panic!("{other:?} is not a modelled zone type"),
+            };
             boundary.floor_or_ceiling = None;
             boundary.tilt_deg = tilt_deg;
             boundary.assembly_r_value_m2_k_w = Some(10.0);
@@ -2280,7 +2386,7 @@ mod tests {
 
         let mut slab = lut_wall("tiltless-slab", None);
         slab.boundary_type = BoundaryType::Slab;
-        slab.exterior_zone = Some(ZoneType::Ground);
+        slab.exterior = hares_types::ZoneRef::Ground;
         slab.tilt_deg = None;
         let conversion = convert_single(slab, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
             .expect("the tiltless slab converts");
@@ -2292,11 +2398,13 @@ mod tests {
 
         let mut attic_floor = lut_wall("tiltless-attic-floor", None);
         attic_floor.boundary_type = BoundaryType::Floor;
-        attic_floor.exterior_zone = Some(ZoneType::Attic);
+        attic_floor.exterior = hares_types::ZoneRef::modelled("attic");
         attic_floor.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
         attic_floor.tilt_deg = None;
         let mut attic = conditioned_zone();
-        attic.zone_type = ZoneType::Attic;
+        attic.key = hares_types::ZoneKey::from("attic");
+        attic.kind = hares_types::SpaceKind::Attic;
+        attic.conditioning = hares_types::Conditioning::Unconditioned;
         let building = minimal_building(vec![conditioned_zone(), attic], vec![attic_floor]);
         let conversion = convert_building_boundaries(
             &building,
@@ -2345,7 +2453,7 @@ mod tests {
             let mut bd = lut_wall(id, None);
             bd.assembly_r_value_m2_k_w = Some(4.0);
             bd.boundary_type = boundary_type;
-            bd.exterior_zone = Some(ZoneType::Outdoor);
+            bd.exterior = hares_types::ZoneRef::Outdoor;
             bd.tilt_deg = None;
             let building = minimal_building(vec![conditioned_zone()], vec![bd]);
             let conversion = convert_building_boundaries(
@@ -2496,11 +2604,13 @@ mod tests {
 
         let mut attic_floor = lut_wall("attic-floor-radiant-barrier", None);
         attic_floor.boundary_type = BoundaryType::Floor;
-        attic_floor.exterior_zone = Some(ZoneType::Attic);
+        attic_floor.exterior = hares_types::ZoneRef::modelled("attic");
         attic_floor.floor_or_ceiling = Some(FloorOrCeiling::Ceiling);
         attic_floor.has_radiant_barrier = true;
         let mut attic = conditioned_zone();
-        attic.zone_type = ZoneType::Attic;
+        attic.key = hares_types::ZoneKey::from("attic");
+        attic.kind = hares_types::SpaceKind::Attic;
+        attic.conditioning = hares_types::Conditioning::Unconditioned;
         let building = minimal_building(vec![conditioned_zone(), attic], vec![attic_floor]);
         let conversion = convert_building_boundaries(
             &building,
@@ -2728,7 +2838,7 @@ mod tests {
         // Ground contact keeps the unrecognised type out of the outdoor
         // outside-roughness guard, so the name-resolution miss is the path
         // under test.
-        boundary.exterior_zone = Some(ZoneType::Ground);
+        boundary.exterior = hares_types::ZoneRef::Ground;
         let conversion =
             convert_single(boundary, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
                 .expect("the relaxed policy falls back");
@@ -2737,7 +2847,7 @@ mod tests {
             &conversion.warnings[0],
             "envelope_lut.unresolved_boundary_name",
         );
-        for needle in ["'unresolved-1'", "custom", "Conditioned", "Ground"] {
+        for needle in ["'unresolved-1'", "custom", "zone 'conditioned'", "ground"] {
             assert!(
                 conversion.warnings[0].message.contains(needle),
                 "{}",
@@ -2757,7 +2867,7 @@ mod tests {
     fn same_zone_surfaces_fail_closed_on_an_unknown_construction() {
         let (_guard, store) = lut_store("Test Wall,TypeA,,,,1.0\n", "Test Wall,TypeA,1.0,10.0\n");
         let mut boundary = lut_wall("same-zone-1", Some("No Such Wall"));
-        boundary.exterior_zone = Some(ZoneType::Conditioned);
+        boundary.exterior = hares_types::ZoneRef::modelled("conditioned");
         for policy in [
             hares_input::LutFilterPolicy::RelaxAndWarn,
             hares_input::LutFilterPolicy::FailClosed,
@@ -2839,7 +2949,7 @@ mod tests {
         unknown.assembly_r_value_m2_k_w = Some(f64::NAN);
         let mut unresolved = lut_wall("invalid-unresolved-r", None);
         unresolved.boundary_type = BoundaryType::Other("custom".to_string());
-        unresolved.exterior_zone = Some(ZoneType::Ground);
+        unresolved.exterior = hares_types::ZoneRef::Ground;
         unresolved.assembly_r_value_m2_k_w = Some(f64::NAN);
 
         for boundary in [unknown, unresolved] {
@@ -2889,7 +2999,7 @@ mod tests {
         );
         let mut unresolved_boundary = lut_wall("strict-unresolved", None);
         unresolved_boundary.boundary_type = BoundaryType::Other("custom".to_string());
-        unresolved_boundary.exterior_zone = Some(ZoneType::Ground);
+        unresolved_boundary.exterior = hares_types::ZoneRef::Ground;
 
         let cases = [
             ("strict-unmatched", &unmatched, unmatched_boundary),
@@ -3050,7 +3160,7 @@ mod tests {
     fn slab_boundary(id: &str, spec: hares_input::hpxml::SlabThermalSpec) -> Boundary {
         let mut slab = lut_wall(id, None);
         slab.boundary_type = BoundaryType::Slab;
-        slab.exterior_zone = Some(ZoneType::Ground);
+        slab.exterior = hares_types::ZoneRef::Ground;
         slab.area_m2 = 79.0;
         slab.perimeter_m = Some(36.0);
         slab.tilt_deg = Some(180.0);
@@ -3189,7 +3299,7 @@ mod tests {
     ) -> Boundary {
         let mut wall = lut_wall("ground-wall", None);
         wall.boundary_type = BoundaryType::FoundationWall;
-        wall.exterior_zone = Some(ZoneType::Ground);
+        wall.exterior = hares_types::ZoneRef::Ground;
         wall.area_m2 = 100.0;
         wall.tilt_deg = Some(90.0);
         wall.foundation_wall_spec = spec;
@@ -3780,7 +3890,7 @@ mod tests {
         second.area_m2 = 50.0;
         let mut slab = lut_wall("slab-1", None);
         slab.boundary_type = BoundaryType::Slab;
-        slab.exterior_zone = Some(ZoneType::Ground);
+        slab.exterior = hares_types::ZoneRef::Ground;
         slab.area_m2 = 79.0;
         slab.perimeter_m = Some(36.0);
         slab.tilt_deg = Some(180.0);
@@ -5071,6 +5181,48 @@ mod tests {
         building
     }
 
+    #[test]
+    fn attic_floor_centroid_follows_space_kind_with_a_custom_zone_key() {
+        let mut building = base_xml_building();
+        let attic = building
+            .zones
+            .iter_mut()
+            .find(|zone| zone.kind == hares_types::SpaceKind::Attic)
+            .expect("base.xml has an attic");
+        let legacy_key = attic.key.clone();
+        attic.key = hares_types::ZoneKey::from("upper_attic");
+        for boundary in &mut building.boundaries {
+            for endpoint in [&mut boundary.interior, &mut boundary.exterior] {
+                if let hares_types::ZoneRef::Modelled(key) = endpoint
+                    && *key == legacy_key
+                {
+                    *key = attic.key.clone();
+                }
+            }
+        }
+        let floor_index = building
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "Floor1")
+            .expect("base.xml has its attic floor");
+        let conversion = convert_building_boundaries(
+            &building,
+            building.zones.len().max(1),
+            &load_defaults_store(),
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the renamed attic converts");
+        assert_close(
+            conversion.exterior_conditions[floor_index].centroid_height_m,
+            hares_physics::units::length_ft_to_m(9.0),
+            1e-9,
+            "an attic floor keeps its wall-top centroid under a canonical custom key",
+        );
+    }
+
     /// Centroid heights follow OpenStudio-HPXML `geometry.rb` surface placement
     /// on a real parsed HPXML: wall height is 8 ft times conditioned storeys
     /// above grade from the foundation top, roofs sit at the walls top plus
@@ -5193,7 +5345,7 @@ mod tests {
             .iter_mut()
             .find(|boundary| boundary.id == "Floor1")
             .expect("Floor1 exists");
-        floor.exterior_zone = Some(ZoneType::Outdoor);
+        floor.exterior = hares_types::ZoneRef::Outdoor;
         floor.floor_or_ceiling = Some(hares_input::hpxml::building::FloorOrCeiling::Floor);
         floor.tilt_deg = Some(180.0);
         let floor_conversion = convert_building_boundaries(
@@ -5764,5 +5916,271 @@ mod tests {
             0.0,
             "storey height leaves ground-side film zero"
         );
+    }
+
+    fn second_conditioned_zone() -> Zone {
+        let mut zone = conditioned_zone();
+        zone.key = hares_types::ZoneKey::from("zone_b");
+        zone
+    }
+
+    /// Ground-coupled slabs on distinct modelled indoor zones assemble one
+    /// Kiva 2D domain per zone key, in deterministic boundary construction
+    /// order, without collapsing the two zones onto one domain.
+    #[test]
+    fn distinct_modelled_zones_keep_separate_kiva_ground_domains() {
+        let mut spec = concrete_slab_spec();
+        spec.connected_space = Some("shared raw space".to_string());
+        let mut slab_a = slab_boundary("slab-a", spec.clone());
+        slab_a.interior = hares_types::ZoneRef::modelled("conditioned");
+        let mut slab_b = slab_boundary("slab-b", spec.clone());
+        slab_b.interior = hares_types::ZoneRef::modelled("zone_b");
+        let building = minimal_building(
+            vec![conditioned_zone(), second_conditioned_zone()],
+            vec![slab_a, slab_b],
+        );
+        let store = load_defaults_store();
+        let conversion = convert_building_boundaries(
+            &building,
+            2,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("two-zone slab building converts");
+        assert_eq!(
+            conversion.ground_domains.len(),
+            2,
+            "distinct zone keys must keep distinct Kiva ground domains"
+        );
+        let domain_of = |input: &hares_envelope::BoundaryInput| match input.ground_driver {
+            hares_envelope::GroundDriver::KivaInterface { domain, .. } => domain,
+            other => panic!("slab must be Kiva-coupled, got {other:?}"),
+        };
+        assert_eq!(
+            domain_of(&conversion.inputs[0]),
+            0,
+            "first boundary's zone owns the first domain"
+        );
+        assert_eq!(
+            domain_of(&conversion.inputs[1]),
+            1,
+            "second boundary's zone owns the second domain"
+        );
+
+        // The same two slabs in one modelled zone share one domain.
+        let mut same_zone_b = slab_boundary("slab-c", spec.clone());
+        same_zone_b.interior = hares_types::ZoneRef::modelled("conditioned");
+        let mut same_zone_a = slab_boundary("slab-d", spec);
+        same_zone_a.interior = hares_types::ZoneRef::modelled("conditioned");
+        let single = minimal_building(vec![conditioned_zone()], vec![same_zone_a, same_zone_b]);
+        let conversion = convert_building_boundaries(
+            &single,
+            1,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("single-zone slab building converts");
+        assert_eq!(
+            conversion.ground_domains.len(),
+            1,
+            "slabs of one modelled zone keep one ground domain"
+        );
+        assert_eq!(domain_of(&conversion.inputs[0]), 0);
+        assert_eq!(domain_of(&conversion.inputs[1]), 0);
+    }
+
+    /// Ground-coupled foundation walls on distinct modelled indoor zones also
+    /// keep one Kiva domain per zone key.
+    #[test]
+    fn distinct_modelled_zones_keep_separate_kiva_wall_domains() {
+        let mut wall_a = typed_ground_wall("wall-a", 2.0, 2.4384, 30.0);
+        wall_a.interior = hares_types::ZoneRef::modelled("conditioned");
+        wall_a
+            .foundation_wall_spec
+            .as_mut()
+            .expect("typed wall")
+            .connected_space = Some("shared raw space".to_string());
+        let mut wall_b = typed_ground_wall("wall-b", 2.0, 2.4384, 30.0);
+        wall_b.interior = hares_types::ZoneRef::modelled("zone_b");
+        wall_b
+            .foundation_wall_spec
+            .as_mut()
+            .expect("typed wall")
+            .connected_space = Some("shared raw space".to_string());
+        let building = minimal_building(
+            vec![conditioned_zone(), second_conditioned_zone()],
+            vec![wall_a, wall_b],
+        );
+        let store = load_defaults_store();
+        let conversion = convert_building_boundaries(
+            &building,
+            2,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("two-zone wall building converts");
+        assert_eq!(
+            conversion.ground_domains.len(),
+            2,
+            "distinct zone keys must keep distinct Kiva wall domains"
+        );
+    }
+
+    fn indoor_partition_boundary(interior: &str, exterior: &str, tilt_deg: f64) -> Boundary {
+        Boundary {
+            id: "partition".to_string(),
+            boundary_type: BoundaryType::Floor,
+            area_m2: 20.0,
+            azimuth_deg: Some(0.0),
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior: hares_types::ZoneRef::modelled(interior),
+            exterior: hares_types::ZoneRef::modelled(exterior),
+            material_layers: vec![hares_input::hpxml::MaterialLayer {
+                thickness_m: 0.1,
+                conductivity_w_m_k: 0.5,
+                density_kg_m3: 1000.0,
+                specific_heat_j_kg_k: 800.0,
+                area_m2: 0.0,
+            }],
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            lut_boundary_name: None,
+            partition_finish: None,
+            conductive_door_link: None,
+            floor_or_ceiling: Some(hares_input::hpxml::building::FloorOrCeiling::Floor),
+            tilt_deg: Some(tilt_deg),
+            framing_factor: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        }
+    }
+
+    /// Each face of an indoor-to-indoor partition resolves the interior
+    /// still-air film for its own orientation: the zone A face at the declared
+    /// tilt and the zone B face at the flipped tilt, so swapping the zones
+    /// swaps the two films without changing the physics.
+    #[test]
+    fn indoor_interzone_partition_resolves_each_face_film_from_its_own_orientation() {
+        let store = load_defaults_store();
+        let building = minimal_building(
+            vec![conditioned_zone(), second_conditioned_zone()],
+            vec![indoor_partition_boundary("conditioned", "zone_b", 180.0)],
+        );
+        let conversion = convert_building_boundaries(
+            &building,
+            2,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the partition converts");
+        let input = &conversion.inputs[0];
+        let face_a = 1.0 / hares_physics::film_coefficients::ashrae_simple_interior_h_conv(180.0);
+        let face_b = 1.0 / hares_physics::film_coefficients::ashrae_simple_interior_h_conv(0.0);
+        assert!((input.r_film_interior_m2_k_w - face_a).abs() < 1e-12);
+        assert!((input.r_film_exterior_m2_k_w - face_b).abs() < 1e-12);
+
+        let swapped_building = minimal_building(
+            vec![conditioned_zone(), second_conditioned_zone()],
+            vec![indoor_partition_boundary("zone_b", "conditioned", 0.0)],
+        );
+        let swapped = convert_building_boundaries(
+            &swapped_building,
+            2,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("the swapped partition converts");
+        let swapped_input = &swapped.inputs[0];
+        assert_eq!(
+            swapped_input.r_film_interior_m2_k_w,
+            input.r_film_exterior_m2_k_w
+        );
+        assert_eq!(
+            swapped_input.r_film_exterior_m2_k_w,
+            input.r_film_interior_m2_k_w
+        );
+    }
+
+    #[test]
+    fn linked_conductive_door_scales_its_conductive_area_by_open_fraction() {
+        let store = load_defaults_store();
+        let mut door = lut_wall("door", Some("Door"));
+        door.boundary_type = BoundaryType::Door;
+        door.area_m2 = 2.0;
+        door.conductive_door_link = Some(hares_input::hpxml::ConductiveDoorLink::Constant {
+            open_fraction: 0.25,
+        });
+        let conversion = convert_single(door, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
+            .expect("the linked door converts");
+        assert!((conversion.inputs[0].area_m2 - 1.5).abs() < 1e-12);
+
+        let mut open_door = lut_wall("open-door", Some("Door"));
+        open_door.boundary_type = BoundaryType::Door;
+        open_door.area_m2 = 2.0;
+        open_door.conductive_door_link =
+            Some(hares_input::hpxml::ConductiveDoorLink::Constant { open_fraction: 1.0 });
+        let conversion = convert_single(
+            open_door,
+            &store,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("fully open door converts with zero conductive area");
+        assert_eq!(conversion.inputs[0].area_m2, 0.0);
+    }
+
+    #[test]
+    fn scheduled_linked_conductive_door_fails_closed_at_construction() {
+        let store = load_defaults_store();
+        let mut door = lut_wall("door", Some("Door"));
+        door.boundary_type = BoundaryType::Door;
+        door.conductive_door_link = Some(hares_input::hpxml::ConductiveDoorLink::Scheduled);
+        let err = convert_building_boundaries(
+            &minimal_building(vec![conditioned_zone()], vec![door]),
+            1,
+            &store,
+            2.0,
+            10.0,
+            10.0,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect_err("a scheduled linked conductive door must fail closed");
+        let message = err.to_string();
+        assert!(message.contains("door"), "{message}");
+        assert!(message.contains("scheduled"), "{message}");
+    }
+
+    #[test]
+    fn conductive_door_link_on_a_non_door_boundary_fails_closed() {
+        let store = load_defaults_store();
+        let mut wall = lut_wall("wall", Some("Exterior Wall"));
+        wall.conductive_door_link =
+            Some(hares_input::hpxml::ConductiveDoorLink::Constant { open_fraction: 0.5 });
+        let err = convert_single(wall, &store, hares_input::LutFilterPolicy::RelaxAndWarn)
+            .expect_err("a conductive door link on a wall must fail closed");
+        assert!(err.to_string().contains("Door boundary"), "{err}");
     }
 }

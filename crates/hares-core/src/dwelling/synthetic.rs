@@ -512,16 +512,16 @@ fn default_schedule_value() -> f64 {
     1.0
 }
 
-fn parse_zone_type(s: &str) -> hares_input::hpxml::ZoneType {
-    use hares_input::hpxml::ZoneType;
+fn parse_zone_ref(s: &str) -> hares_types::ZoneRef {
     match s {
-        "Conditioned" => ZoneType::Conditioned,
-        "Outdoor" => ZoneType::Outdoor,
-        "Ground" => ZoneType::Ground,
-        "Attic" => ZoneType::Attic,
-        "Garage" => ZoneType::Garage,
-        "Foundation" => ZoneType::Foundation,
-        other => ZoneType::Other(other.to_string()),
+        "Conditioned" => hares_types::ZoneRef::modelled("conditioned"),
+        "Attic" => hares_types::ZoneRef::modelled("attic"),
+        "Garage" => hares_types::ZoneRef::modelled("garage"),
+        "Foundation" => hares_types::ZoneRef::modelled("foundation"),
+        "Outdoor" => hares_types::ZoneRef::Outdoor,
+        "Ground" => hares_types::ZoneRef::Ground,
+        "Adjacent" => hares_types::ZoneRef::Adiabatic,
+        other => hares_types::ZoneRef::Other(other.to_string()),
     }
 }
 
@@ -678,7 +678,7 @@ pub(crate) fn build_synthetic_building(
     ventilation_flow_schedule_col: Option<usize>,
 ) -> Result<Building> {
     use hares_input::hpxml::{
-        Boundary, BoundaryType, MaterialLayer, Site, Window, WindowHeight, Zone, ZoneType,
+        Boundary, BoundaryType, MaterialLayer, Site, Window, WindowHeight, Zone,
     };
     use hares_physics::units as conv;
 
@@ -1369,8 +1369,8 @@ pub(crate) fn build_synthetic_building(
                     azimuth_deg: bc.azimuth_deg,
                     assembly_r_value_m2_k_w: r_value,
                     r_value_layers_m2_k_w: r_value.map(|r| vec![r]).unwrap_or_default(),
-                    interior_zone: Some(parse_zone_type(&bc.interior_zone)),
-                    exterior_zone: Some(parse_zone_type(&bc.exterior_zone)),
+                    interior: parse_zone_ref(&bc.interior_zone),
+                    exterior: parse_zone_ref(&bc.exterior_zone),
                     material_layers: layers,
                     construction_type: None,
                     finish_type: bc.outside_material.clone(),
@@ -1382,6 +1382,7 @@ pub(crate) fn build_synthetic_building(
                     framing_factor: None,
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -1448,8 +1449,8 @@ pub(crate) fn build_synthetic_building(
             azimuth_deg: Some(azimuth),
             assembly_r_value_m2_k_w: Some(r_value),
             r_value_layers_m2_k_w: vec![r_value],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![make_concrete_layer()],
             construction_type: None,
             finish_type: None,
@@ -1461,6 +1462,7 @@ pub(crate) fn build_synthetic_building(
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1471,15 +1473,15 @@ pub(crate) fn build_synthetic_building(
         };
 
         let make_horizontal =
-            |id: &str, btype: BoundaryType, ext_zone: ZoneType, tilt: f64| Boundary {
+            |id: &str, btype: BoundaryType, ext_zone: hares_types::ZoneRef, tilt: f64| Boundary {
                 id: id.to_string(),
                 boundary_type: btype,
                 area_m2: config.geometry.floor_area_m2,
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: Some(r_value),
                 r_value_layers_m2_k_w: vec![r_value],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ext_zone),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: ext_zone,
                 material_layers: vec![make_concrete_layer()],
                 construction_type: None,
                 finish_type: None,
@@ -1491,6 +1493,7 @@ pub(crate) fn build_synthetic_building(
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -1505,8 +1508,18 @@ pub(crate) fn build_synthetic_building(
             make_wall("wall-east", 90.0),
             make_wall("wall-south", 180.0),
             make_wall("wall-west", 270.0),
-            make_horizontal("roof", BoundaryType::Roof, ZoneType::Outdoor, 0.0),
-            make_horizontal("floor", BoundaryType::Floor, ZoneType::Ground, 180.0),
+            make_horizontal(
+                "roof",
+                BoundaryType::Roof,
+                hares_types::ZoneRef::Outdoor,
+                0.0,
+            ),
+            make_horizontal(
+                "floor",
+                BoundaryType::Floor,
+                hares_types::ZoneRef::Ground,
+                180.0,
+            ),
         ]
     };
 
@@ -1570,8 +1583,8 @@ pub(crate) fn build_synthetic_building(
             azimuth_deg: win.azimuth_deg,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -1583,6 +1596,7 @@ pub(crate) fn build_synthetic_building(
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1691,7 +1705,7 @@ pub(crate) fn build_synthetic_building(
         // an opening in a face, not a face.
         let closes_with = |categories: &[BoundaryType]| {
             boundaries.iter().any(|b| {
-                b.interior_zone == Some(ZoneType::Conditioned)
+                b.interior.is_modelled("conditioned")
                     && b.area_m2 > 0.0
                     && categories.contains(&b.boundary_type)
             })
@@ -1817,7 +1831,11 @@ pub(crate) fn build_synthetic_building(
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(floor_area),
             volume_m3: Some(config.geometry.zone_volume_m3),
             attached_wall_ids: wall_ids,
@@ -2588,8 +2606,8 @@ fn process_vm_hwm_kb() -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hares_input::hpxml::BoundaryType;
     use hares_input::hpxml::building::XmlNode;
-    use hares_input::hpxml::{BoundaryType, ZoneType};
     use std::collections::HashSet;
 
     fn find_xml_child<'a>(children: &'a [XmlNode], name: &'a str) -> Option<&'a XmlNode> {
@@ -4921,10 +4939,10 @@ equipment_name = "None"
         assert_eq!(floor.tilt_deg, Some(180.0), "Floor tilt should be 180°");
 
         // Wall exterior = Outdoor, floor exterior = Ground, roof exterior = Outdoor.
-        assert_eq!(roof.exterior_zone, Some(ZoneType::Outdoor));
-        assert_eq!(floor.exterior_zone, Some(ZoneType::Ground));
+        assert_eq!(roof.exterior, hares_types::ZoneRef::Outdoor);
+        assert_eq!(floor.exterior, hares_types::ZoneRef::Ground);
         for wall in &walls {
-            assert_eq!(wall.exterior_zone, Some(ZoneType::Outdoor));
+            assert_eq!(wall.exterior, hares_types::ZoneRef::Outdoor);
         }
     }
 
@@ -6659,5 +6677,41 @@ equipment_name = "None"
             err.to_string().contains("coastal") || err.to_string().contains("unknown variant"),
             "the parse error must name the rejected site type: {err}"
         );
+    }
+
+    #[test]
+    fn synthetic_single_zone_building_stays_single_zone_with_legacy_key() {
+        let toml = r#"
+building_id = 1
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+"#;
+        let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
+        let building =
+            build_synthetic_building(&config, None, None, None).expect("synthetic building");
+        assert_eq!(building.zones.len(), 1);
+        assert!(!building.is_multi_zone());
+        let zone = &building.zones[0];
+        assert_eq!(zone.key.as_str(), "conditioned");
+        assert_eq!(zone.kind, hares_types::SpaceKind::Indoor);
+        assert_eq!(zone.conditioning, hares_types::Conditioning::Conditioned);
+        assert_eq!(
+            zone.derived_zone_type(),
+            hares_input::hpxml::ZoneType::Conditioned
+        );
+        assert!(zone.display_name.is_none());
+        assert!(building.boundaries.iter().all(|boundary| {
+            boundary.interior == hares_types::ZoneRef::modelled("conditioned")
+        }));
     }
 }

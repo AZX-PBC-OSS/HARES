@@ -231,10 +231,8 @@ pub fn compute_default_internal_gains(
                 .zones
                 .iter()
                 .find(|z| {
-                    matches!(
-                        z.zone_type,
-                        hares_input::hpxml::building::ZoneType::Conditioned
-                    )
+                    z.kind == hares_types::SpaceKind::Indoor
+                        && z.conditioning == hares_types::Conditioning::Conditioned
                 })
                 .and_then(|z| z.floor_area_m2)
         });
@@ -3085,9 +3083,9 @@ mod tests {
 
     #[test]
     fn autosize_rebuild_merges_duct_updates_onto_previous_config_and_metadata() {
+        use hares_input::hpxml::Zone;
         use hares_input::hpxml::building::{DuctLocation, DuctSystem, DuctType};
         use hares_input::hpxml::resolve_hvac::compute_duct_dse_params;
-        use hares_input::hpxml::{Zone, ZoneType};
 
         let mut spec = typed_autosize_spec(
             "Air Conditioner",
@@ -3143,7 +3141,11 @@ mod tests {
 
         let mut building = minimal_building();
         building.zones.push(Zone {
-            zone_type: ZoneType::Attic,
+            key: hares_types::ZoneKey::from("attic"),
+            kind: hares_types::SpaceKind::Attic,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(250.0),
             height_m: Some(2.5),
@@ -3384,17 +3386,46 @@ mod tests {
             location: DuctLocation::OutsideConditionedSpace,
             duct_type,
         };
-        let zone = |zone_type, location: &str, duct_systems| Zone {
-            zone_type,
-            floor_area_m2: Some(100.0),
-            volume_m3: Some(250.0),
-            height_m: Some(2.5),
-            hpxml_location: Some(location.to_string()),
-            attached_wall_ids: Vec::new(),
-            duct_systems,
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
+        let zone = |zone_type: ZoneType, location: &str, duct_systems| {
+            let (key, kind, conditioning) = match zone_type {
+                ZoneType::Conditioned => (
+                    "conditioned",
+                    hares_types::SpaceKind::Indoor,
+                    hares_types::Conditioning::Conditioned,
+                ),
+                ZoneType::Attic => (
+                    "attic",
+                    hares_types::SpaceKind::Attic,
+                    hares_types::Conditioning::Unconditioned,
+                ),
+                ZoneType::Garage => (
+                    "garage",
+                    hares_types::SpaceKind::Garage,
+                    hares_types::Conditioning::Unconditioned,
+                ),
+                ZoneType::Foundation => (
+                    "foundation",
+                    hares_types::SpaceKind::Foundation,
+                    hares_types::Conditioning::Unconditioned,
+                ),
+                other => panic!("{other:?} is not a modelled zone type"),
+            };
+            Zone {
+                key: hares_types::ZoneKey::from(key),
+                kind,
+                conditioning,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                height_m: Some(2.5),
+                hpxml_location: Some(location.to_string()),
+                attached_wall_ids: Vec::new(),
+                duct_systems,
+                vented: false,
+                ventilation_ach: None,
+                ventilation_sla: None,
+            }
         };
         let mut building = minimal_building();
         building.zones.push(zone(
@@ -5692,13 +5723,17 @@ mod tests {
     fn compute_default_internal_gains_includes_lighting_plug_from_floor_area() {
         // When the building has a conditioned floor area, the default internal
         // gains should include occupancy + 5 W/m² lights/plug loads.
-        use hares_input::hpxml::building::{Zone, ZoneType};
+        use hares_input::hpxml::building::Zone;
 
         let mut building = minimal_building();
         building.conditioned_volume_m3 = 180.0; // 150 m² × 2.4 m ceiling
         building.ceiling_height_m = 2.4;
         building.zones = vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(75.0),
             volume_m3: None,
             attached_wall_ids: vec![],

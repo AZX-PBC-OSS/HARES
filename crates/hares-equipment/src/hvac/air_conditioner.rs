@@ -1769,10 +1769,22 @@ impl CoolingCore {
             self.economizer = match &cfg.economizer {
                 Some(economizer) => {
                     let served = resolve_served_zone(config, self.descriptor.zone)?;
-                    if let Some(indoor) = config
-                        .zone_map
-                        .as_ref()
-                        .and_then(|map| map.get(hares_types::ZoneRole::Indoor))
+                    let indoor = match config.zone_map.as_ref() {
+                        None => None,
+                        Some(map) => match map
+                            .require(hares_types::ZoneRole::Indoor, "air conditioner economizer")
+                        {
+                            Ok(indoor) => Some(indoor),
+                            Err(hares_types::ZoneMapError::MissingZoneRole { .. }) => None,
+                            Err(err) => {
+                                return Err(HaresError::Equipment(format!(
+                                    "{}: {err}",
+                                    self.descriptor.name
+                                )));
+                            }
+                        },
+                    };
+                    if let Some(indoor) = indoor
                         && served != indoor
                     {
                         return Err(HaresError::Equipment(format!(
@@ -12331,7 +12343,14 @@ mod tests {
         // typed error naming both zones rather than run a mis-landed load.
         let mut cfg = economizer_ac_config(|_| {});
         let mut zone_map = hares_types::ZoneMap::new();
-        zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(5));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(5),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         cfg.zone_map = Some(zone_map);
         let mut eq = AirConditioner::new(cfg.clone());
         let e = env_with_oa(26.0, 9.0, 0.005);

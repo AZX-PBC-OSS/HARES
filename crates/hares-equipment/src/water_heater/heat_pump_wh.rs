@@ -4095,6 +4095,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(vec![0.02, 12.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         let mut p_first = ports();
@@ -4121,6 +4122,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(vec![0.05, 24.0]),
+            interzone_exchanges: Vec::new(),
         });
         let mut p_second = ports();
         let before = hares_types::alloc_count::thread_allocations()
@@ -4183,6 +4185,7 @@ mod tests {
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: Vec::new(),
                 custom_payload: Some(vec![draw_kg_s, mains_temp_c]),
+                interzone_exchanges: Vec::new(),
             });
             let mut p = ports();
             eq.step(&step_env, Duration::from_secs(60), &mut p).unwrap();

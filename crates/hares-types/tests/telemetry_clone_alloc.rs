@@ -7,7 +7,9 @@
 use std::hint::black_box;
 
 use hares_types::alloc_count::{CountingAllocator, thread_allocations};
-use hares_types::{DomainId, DomainUpdate, Telemetry, TelemetryField, ZoneId};
+use hares_types::{
+    DomainId, DomainUpdate, InterzoneExchange, THERMAL, Telemetry, TelemetryField, ZoneId,
+};
 
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
@@ -182,11 +184,13 @@ fn domain_update_clone_from_reuses_allocations() {
         domain_id: DomainId(7),
         zone_temperatures_c: vec![(ZoneId(1), 20.0), (ZoneId(2), 21.0)],
         custom_payload: Some(vec![0.0; 5]),
+        interzone_exchanges: Vec::new(),
     };
     let src = DomainUpdate {
         domain_id: DomainId(7),
         zone_temperatures_c: vec![(ZoneId(1), 25.0), (ZoneId(2), 26.0)],
         custom_payload: Some(vec![1.0; 5]),
+        interzone_exchanges: Vec::new(),
     };
     black_box(&dst);
     let before = thread_allocations().expect("the test installs the counting allocator");
@@ -205,7 +209,45 @@ fn domain_update_clone_from_reuses_allocations() {
         domain_id: DomainId(7),
         zone_temperatures_c: vec![(ZoneId(1), 20.0)],
         custom_payload: None,
+        interzone_exchanges: Vec::new(),
     };
     short.clone_from(&src);
     assert_eq!(short, src);
+}
+
+#[test]
+fn domain_update_clone_from_reuses_the_interzone_exchange_buffer() {
+    let exchange = |sensible_w| InterzoneExchange {
+        connection_id: "living-door".to_string(),
+        from_zone: ZoneId(1),
+        to_zone: ZoneId(2),
+        open_fraction: 1.0,
+        volume_flow_m3_s: 0.3,
+        mass_flow_kg_s: 0.36,
+        sensible_w,
+        moisture_mass_flow_kg_s: Some(0.0001),
+    };
+    let src = DomainUpdate {
+        domain_id: THERMAL,
+        zone_temperatures_c: vec![(ZoneId(1), 25.0), (ZoneId(2), 26.0)],
+        custom_payload: None,
+        interzone_exchanges: vec![exchange(50.0), exchange(60.0)],
+    };
+    let mut dst = DomainUpdate {
+        domain_id: THERMAL,
+        zone_temperatures_c: vec![(ZoneId(1), 20.0), (ZoneId(2), 21.0)],
+        custom_payload: None,
+        interzone_exchanges: vec![exchange(0.0), exchange(0.0)],
+    };
+    let buffer = dst.interzone_exchanges.as_ptr();
+    let capacity = dst.interzone_exchanges.capacity();
+    black_box(&dst);
+    dst.clone_from(&src);
+    assert_eq!(
+        dst.interzone_exchanges.as_ptr(),
+        buffer,
+        "clone_from must copy exchanges into the existing buffer"
+    );
+    assert_eq!(dst.interzone_exchanges.capacity(), capacity);
+    assert_eq!(dst, src);
 }

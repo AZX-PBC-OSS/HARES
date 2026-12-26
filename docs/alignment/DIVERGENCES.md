@@ -2825,9 +2825,10 @@ the references' differing scopes.
   enclosed-zone predicate now also includes `Garage`: in the experimental
   `ScriptF` path its material nodes and inter-zone exterior faces are
   wired and its radiant and solar gain distributes area-weighted to its
-  surfaces, while production `StarMesh` keeps its conditioned-only surface
-  wiring, so an unconditioned zone's internal gain still lands on the zone
-  air input (its surfaces share the zone sensible input) and the production
+  surfaces. Production `StarMesh` wires every indoor zone, conditioned or
+  floating unconditioned, and both faces of an indoor-to-indoor partition;
+  enclosed non-indoor zones keep their internal gain on the zone air input
+  (their surfaces share the zone sensible input), so their production
   `last_u` layout is unchanged.
 - **Justification:** class (b). The missing exterior-side longwave edge was
   a HARES defect; the deeper upstream reference is EnergyPlus's

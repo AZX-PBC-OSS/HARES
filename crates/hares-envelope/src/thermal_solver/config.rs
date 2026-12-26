@@ -18,6 +18,10 @@ pub enum BoundaryCategory {
     Roof,
     Window,
     InternalMass,
+    /// A two-sided partition between two distinct modelled indoor zones.
+    /// Neither face is sky-exposed; each face exchanges heat with its own
+    /// zone and the partition's conductive and radiative paths span both.
+    InterzonePartition,
 }
 
 /// Per-boundary info needed for conduction heat flow diagnostics.
@@ -45,6 +49,9 @@ pub enum BoundaryDiagnosticInfo {
     /// `Q = h_tarp(ΔT) × area × (T_surface - T_zone)`  [per-step TARP, not frozen R_film]
     RCNode {
         inner_state_index: usize,
+        /// Zone whose air temperature drives the interior convection of this
+        /// face. Each face of an inter-zone partition names its own zone.
+        zone_id: ZoneId,
         area_m2: f64,
         /// Surface tilt from horizontal [°]; 0° = horizontal roof, 90° = vertical wall.
         /// Used to select the correct TARP natural convection formula branch.

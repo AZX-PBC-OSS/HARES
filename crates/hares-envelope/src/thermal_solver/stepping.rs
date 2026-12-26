@@ -3333,16 +3333,6 @@ impl ThermalSolver {
 
     #[inline(never)]
     fn accumulate_boundary_diagnostics(&mut self, u: &DVector<f64>) {
-        let zone_output_idx = self
-            .wiring
-            .zone_output_indices
-            .get(&self.config.indoor_zone_id)
-            .copied()
-            .expect(
-                "indoor zone output index must exist in the wiring; \
-                     validated at ThermalSolver construction",
-            );
-        let t_zone = self.y_buf[zone_output_idx];
         // Live window exterior-film conductance deltas augment the static
         // steady-state window conduction when that exact surface owns a
         // diagnostic, so window_heat_gain_w reports the solved U_live. The
@@ -3359,11 +3349,22 @@ impl ThermalSolver {
             let (q, category) = match diag {
                 BoundaryDiagnosticInfo::RCNode {
                     inner_state_index,
+                    zone_id,
                     area_m2,
                     tilt_deg,
                     radiation_frac,
                     category,
                 } => {
+                    let zone_output_idx = self
+                        .wiring
+                        .zone_output_indices
+                        .get(zone_id)
+                        .copied()
+                        .expect(
+                            "diagnostic zone output index must exist in the wiring; \
+                             validated at ThermalSolver construction",
+                        );
+                    let t_zone = self.y_buf[zone_output_idx];
                     let t_surface = if let Some(surface_idx) = self.floor_buoyancy_by_diagnostic[i]
                     {
                         // An exact-Schur slab's diagnostic must include
@@ -3478,7 +3479,8 @@ impl ThermalSolver {
                 super::config::BoundaryCategory::Window => {
                     self.component_gains.window_heat_gain_w += q
                 }
-                super::config::BoundaryCategory::InternalMass => {
+                super::config::BoundaryCategory::InternalMass
+                | super::config::BoundaryCategory::InterzonePartition => {
                     self.component_gains.internal_mass_heat_gain_w += q
                 }
             }

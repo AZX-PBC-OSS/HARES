@@ -508,6 +508,7 @@ fn resistance_wh_uses_schedule_draw_source() {
         domain_id: SCHEDULE_DOMAIN_ID,
         zone_temperatures_c: vec![],
         custom_payload: Some(vec![99.0, 0.05]),
+        interzone_exchanges: Vec::new(),
     });
 
     let mut typed: ElectricResistanceWaterHeaterConfig = resistance_config(52.0, 2.0, 40.0, 0.0)
@@ -544,6 +545,7 @@ fn gas_wh_uses_schedule_draw_source() {
         domain_id: SCHEDULE_DOMAIN_ID,
         zone_temperatures_c: vec![],
         custom_payload: Some(vec![99.0, 0.05]),
+        interzone_exchanges: Vec::new(),
     });
 
     let mut typed: GasWaterHeaterConfig = gas_config(52.0, 2.0, 40.0, 0.0)
@@ -579,6 +581,7 @@ fn tankless_wh_uses_schedule_draw_and_mains_inputs() {
         domain_id: SCHEDULE_DOMAIN_ID,
         zone_temperatures_c: vec![],
         custom_payload: Some(vec![10.0, 0.05]),
+        interzone_exchanges: Vec::new(),
     });
 
     let cfg = tankless_config(

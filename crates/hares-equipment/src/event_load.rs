@@ -2709,6 +2709,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(vec![0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
         env
     }
@@ -2766,6 +2767,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(values),
+            interzone_exchanges: Vec::new(),
         });
     }
 
@@ -6008,7 +6010,14 @@ mod tests {
     fn event_load_takes_the_conditioned_zone_from_the_zone_map() {
         for (mut eq, mut config) in zoneless_event_loads(0.5) {
             let mut zone_map = hares_types::ZoneMap::new();
-            zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+            zone_map
+                .insert(hares_types::ZoneRecord::new(
+                    ZoneId(1),
+                    "conditioned",
+                    hares_types::SpaceKind::Indoor,
+                    hares_types::Conditioning::Conditioned,
+                ))
+                .expect("unique zone record");
             config.zone_map = Some(zone_map);
             eq.init(&config, &base_env()).unwrap();
             assert_eq!(eq.descriptor().zone, Some(ZoneId(1)), "{}", config.name);

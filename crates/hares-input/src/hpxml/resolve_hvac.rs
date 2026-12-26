@@ -31,7 +31,7 @@ use hares_types::{FuelType, HaresError, HvacControllerMetadata, ScheduleSourceCo
 use super::HpxmlError;
 use super::building::{
     Boundary, BoundaryType, Building, DefrostModelType, DuctLocation, DuctSystem, ValueKind,
-    XmlNode, Zone, ZoneType, parse_value_with_units,
+    XmlNode, Zone, parse_value_with_units,
 };
 use super::equipment::{EquipmentSpec, build_spec, fuel_type_label};
 use super::hvac_sequence::{
@@ -349,7 +349,7 @@ fn compute_duct_dse_params_inner(
                 validate_duct_effective_r(duct, r_eff)?;
             }
 
-            if matches!(zone.zone_type, ZoneType::Conditioned)
+            if matches!(zone.kind, hares_types::SpaceKind::Indoor)
                 || matches!(duct.location, DuctLocation::InsideConditionedSpace)
             {
                 continue;
@@ -421,9 +421,15 @@ fn compute_duct_dse_params_inner(
             .iter()
             .map(|&idx| {
                 let zone = &building.zones[idx];
-                zone.hpxml_location
-                    .clone()
-                    .unwrap_or_else(|| zone.zone_type.label().to_string())
+                zone.hpxml_location.clone().unwrap_or_else(|| {
+                    match zone.kind {
+                        hares_types::SpaceKind::Indoor => "Conditioned",
+                        hares_types::SpaceKind::Attic => "Attic",
+                        hares_types::SpaceKind::Garage => "Garage",
+                        hares_types::SpaceKind::Foundation => "Foundation",
+                    }
+                    .to_string()
+                })
             })
             .collect::<Vec<_>>()
     });
@@ -3876,14 +3882,25 @@ const FLOOR_INS_THRESHOLD_M2_K_W: f64 = 5.3 / 5.678;
 /// foundation zone with sufficient insulation to count as an "insulated floor".
 ///
 /// Mirrors OCHRE `fnd_ceil_ins = boundaries["Foundation Ceiling"]["Boundary R Value"]`.
-fn foundation_floor_is_insulated(boundaries: &[Boundary]) -> bool {
-    boundaries.iter().any(|b| {
+fn foundation_floor_is_insulated(building: &Building) -> bool {
+    let conditioned_indoor = |zone_ref: &hares_types::ZoneRef| {
+        zone_ref
+            .as_modelled_key()
+            .and_then(|key| building.zone_by_key(key))
+            .is_some_and(|zone| {
+                zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned()
+            })
+    };
+    let foundation = |zone_ref: &hares_types::ZoneRef| {
+        zone_ref
+            .as_modelled_key()
+            .and_then(|key| building.zone_by_key(key))
+            .is_some_and(|zone| zone.kind == hares_types::SpaceKind::Foundation)
+    };
+    building.boundaries.iter().any(|b| {
         b.boundary_type == BoundaryType::Floor
-            && matches!(
-                (&b.interior_zone, &b.exterior_zone),
-                (Some(ZoneType::Conditioned), Some(ZoneType::Foundation))
-                    | (Some(ZoneType::Foundation), Some(ZoneType::Conditioned))
-            )
+            && ((conditioned_indoor(&b.interior) && foundation(&b.exterior))
+                || (foundation(&b.interior) && conditioned_indoor(&b.exterior)))
             && b.assembly_r_value_m2_k_w
                 .is_some_and(|r| r > FLOOR_INS_THRESHOLD_M2_K_W)
     })
@@ -3909,19 +3926,19 @@ fn foundation_wall_is_insulated(boundaries: &[Boundary]) -> bool {
 /// For Foundation zones, uses `building.foundation_name` and boundary insulation
 /// data to distinguish all ASHRAE 152 crawlspace/basement subtypes.
 fn zone_type_to_ashrae152_str(zone: &Zone, building: &Building) -> super::Result<String> {
-    match zone.zone_type {
-        ZoneType::Attic => {
+    match zone.kind {
+        hares_types::SpaceKind::Attic => {
             if zone.vented {
                 Ok("attic_vented".into())
             } else {
                 Ok("attic_unvented".into())
             }
         }
-        ZoneType::Garage => Ok("garage".into()),
-        ZoneType::Foundation => {
+        hares_types::SpaceKind::Garage => Ok("garage".into()),
+        hares_types::SpaceKind::Foundation => {
             let fnd_name = building.foundation_name.as_deref().unwrap_or("");
             let wall_ins = foundation_wall_is_insulated(&building.boundaries);
-            let floor_ins = foundation_floor_is_insulated(&building.boundaries);
+            let floor_ins = foundation_floor_is_insulated(building);
             if fnd_name.is_empty() {
                 tracing::warn!(
                     "Foundation zone has no foundation name; falling back to crawlspace \
@@ -3961,27 +3978,14 @@ fn zone_type_to_ashrae152_str(zone: &Zone, building: &Building) -> super::Result
                 }
             }
         }
-        ZoneType::Conditioned => {
+        hares_types::SpaceKind::Indoor => {
             // Invariant: the sole call site in compute_duct_dse_params skips
-            // Conditioned zones before invoking this function.
+            // indoor zones before invoking this function.
             unreachable!(
-                "Conditioned zones are filtered by call site before invoking \
+                "indoor zones are filtered by call site before invoking \
                  zone_type_to_ashrae152_str"
             )
         }
-        ZoneType::Outdoor => Err(super::HpxmlError::Parse(
-            "zone type 'Outdoor' is not supported for ASHRAE 152 duct derating".into(),
-        )),
-        ZoneType::Ground => Err(super::HpxmlError::Parse(
-            "zone type 'Ground' is not supported for ASHRAE 152 duct derating".into(),
-        )),
-        ZoneType::Adjacent => Err(super::HpxmlError::Parse(
-            "zone type 'Adjacent' is not supported for ASHRAE 152 duct derating".into(),
-        )),
-        ZoneType::Other(ref s) => Err(super::HpxmlError::Parse(
-            format!("unrecognised zone type '{s}' is not supported for ASHRAE 152 duct derating")
-                .into(),
-        )),
     }
 }
 
@@ -9157,6 +9161,7 @@ mod tests {
 
     use super::super::building::{DuctSystem, DuctType, Site, XmlNode, Zone};
     use super::*;
+    use crate::hpxml::ZoneType;
     use crate::hpxml::parse_xml_document;
 
     #[path = "../../../../../../tests/support/ducted_hpxml.rs"]
@@ -9165,6 +9170,14 @@ mod tests {
     use hares_physics::units as conv;
     use hares_types::{BoundaryPolicy, HumidityAccumulator, ScheduleSourceConfig};
     use std::collections::HashMap;
+
+    fn set_zone_kind(zone: &mut Zone, zone_type: ZoneType) {
+        let (key, kind, conditioning) = crate::hpxml::building::legacy_zone_identity(&zone_type)
+            .expect("test passes a modelled zone type");
+        zone.key = key;
+        zone.kind = kind;
+        zone.conditioning = conditioning;
+    }
 
     fn empty_building(zones: Vec<Zone>) -> Building {
         Building {
@@ -9262,7 +9275,11 @@ mod tests {
 
     fn unconditioned_zone(ducts: Vec<DuctSystem>) -> Zone {
         Zone {
-            zone_type: ZoneType::Attic,
+            key: hares_types::ZoneKey::from("attic"),
+            kind: hares_types::SpaceKind::Attic,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -9507,7 +9524,7 @@ mod tests {
         attic.vented = false;
         attic.hpxml_location = Some("attic - unvented".to_string());
         let mut garage = unconditioned_zone(vec![garage_duct]);
-        garage.zone_type = ZoneType::Garage;
+        set_zone_kind(&mut garage, ZoneType::Garage);
         garage.vented = false;
         garage.hpxml_location = Some("garage".to_string());
         let mut building = empty_building(vec![conditioned_zone(), attic, garage]);
@@ -9575,7 +9592,7 @@ mod tests {
         attic.vented = false;
         attic.hpxml_location = Some("attic - unvented".to_string());
         let mut garage = unconditioned_zone(vec![garage_duct]);
-        garage.zone_type = ZoneType::Garage;
+        set_zone_kind(&mut garage, ZoneType::Garage);
         garage.vented = false;
         garage.hpxml_location = Some("garage".to_string());
         let mut building = empty_building(vec![conditioned_zone(), attic, garage]);
@@ -9685,23 +9702,6 @@ mod tests {
         assert!(
             (supply_r - 6.0).abs() < 1e-9,
             "expected area-weighted average R-6, got {supply_r}"
-        );
-    }
-
-    /// Ducts in a zone with no ASHRAE 152 zone type have no derating, and the
-    /// duct parameters are an error naming the zone type, never a default.
-    #[test]
-    fn ducts_in_a_zone_without_an_ashrae_152_type_are_an_error() {
-        let mut zone = unconditioned_zone(vec![duct(DuctType::Supply, 10.0, 6.0)]);
-        zone.zone_type = ZoneType::Other("other housing unit".to_string());
-        let mut building = empty_building(vec![zone]);
-        building.site.latitude_deg = Some(40.0);
-        building.site.longitude_deg = Some(-105.0);
-        building.conditioned_volume_m3 = 400.0;
-        let err = compute_duct_dse_params(&building, None).unwrap_err();
-        assert!(
-            err.to_string().contains("other housing unit"),
-            "the error names the zone type, got: {err}"
         );
     }
 
@@ -9901,7 +9901,11 @@ mod tests {
 
     fn conditioned_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -9916,7 +9920,11 @@ mod tests {
 
     fn foundation_zone(vented: bool) -> Zone {
         Zone {
-            zone_type: ZoneType::Foundation,
+            key: hares_types::ZoneKey::from("foundation"),
+            kind: hares_types::SpaceKind::Foundation,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -9931,7 +9939,11 @@ mod tests {
 
     fn attic_zone(vented: bool) -> Zone {
         Zone {
-            zone_type: ZoneType::Attic,
+            key: hares_types::ZoneKey::from("attic"),
+            kind: hares_types::SpaceKind::Attic,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -9953,8 +9965,8 @@ mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: r_si,
             r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Foundation),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::modelled("foundation"),
             material_layers: vec![],
             construction_type: None,
             finish_type: None,
@@ -9968,6 +9980,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: None,
             framing_factor: None,
@@ -9984,8 +9997,8 @@ mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Foundation),
-            exterior_zone: Some(ZoneType::Ground),
+            interior: hares_types::ZoneRef::modelled("foundation"),
+            exterior: hares_types::ZoneRef::Ground,
             material_layers: vec![],
             construction_type: None,
             finish_type: None,
@@ -9999,6 +10012,7 @@ mod tests {
             emittance: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             tilt_deg: None,
             framing_factor: None,
@@ -10008,7 +10022,7 @@ mod tests {
     }
 
     fn building_with(foundation_name: Option<&str>, boundaries: Vec<Boundary>) -> Building {
-        let mut b = empty_building(vec![]);
+        let mut b = empty_building(vec![conditioned_zone(), foundation_zone(false)]);
         b.foundation_name = foundation_name.map(String::from);
         b.boundaries = boundaries;
         b
@@ -10189,6 +10203,46 @@ mod tests {
     }
 
     #[test]
+    fn insulated_foundation_floor_follows_space_kinds_with_custom_zone_keys() {
+        let mut foundation = foundation_zone(false);
+        foundation.key = hares_types::ZoneKey::from("lower_level");
+        let mut conditioned = conditioned_zone();
+        conditioned.key = hares_types::ZoneKey::from("living");
+        let mut floor = floor_boundary(Some(INSULATED_FLOOR_R));
+        floor.interior = hares_types::ZoneRef::modelled("living");
+        floor.exterior = hares_types::ZoneRef::modelled("lower_level");
+        let mut building = building_with(
+            Some("Unfinished Basement"),
+            vec![floor, foundation_wall_boundary(Some("Uninsulated"))],
+        );
+        building.zones = vec![conditioned, foundation.clone()];
+        assert_eq!(
+            zone_type_to_ashrae152_str(&foundation, &building).expect("valid zone type"),
+            "basement_ins_ceiling"
+        );
+    }
+
+    #[test]
+    fn floating_indoor_floor_does_not_classify_the_foundation_ceiling_as_insulated() {
+        let mut floating = conditioned_zone();
+        floating.key = hares_types::ZoneKey::from("sunroom");
+        floating.conditioning = hares_types::Conditioning::Unconditioned;
+        let foundation = foundation_zone(false);
+        let mut floor = floor_boundary(Some(INSULATED_FLOOR_R));
+        floor.interior = hares_types::ZoneRef::modelled("sunroom");
+        let mut building = building_with(
+            Some("Unfinished Basement"),
+            vec![floor, foundation_wall_boundary(Some("Uninsulated"))],
+        );
+        building.zones = vec![floating, foundation.clone()];
+        assert_eq!(
+            zone_type_to_ashrae152_str(&foundation, &building).expect("valid zone type"),
+            "unins_basement",
+            "only a conditioned indoor zone supplies the conditioned-to-foundation ceiling"
+        );
+    }
+
+    #[test]
     fn floor_below_threshold_is_not_insulated() {
         let zone = foundation_zone(true);
         let building = building_with(
@@ -10222,42 +10276,6 @@ mod tests {
             zone_type_to_ashrae152_str(&zone, &building).expect("valid zone type"),
             "unvent_unins_crawlspace"
         );
-    }
-
-    // Regression test: zone_type_to_ashrae152_str must reject zone types
-    // that have no ASHRAE 152 duct-derating key (Outdoor, Ground, Adjacent,
-    // and unrecognised Other variants).  Previously these fell through a
-    // `_ => "attic_vented".into()` catch-all, silently routing non-attic
-    // zones through attic-specific efficiency parameters.
-    #[test]
-    fn non_attic_zone_types_must_not_return_attic_vented() {
-        let building = building_with(None, vec![]);
-
-        for zone_type in [
-            ZoneType::Outdoor,
-            ZoneType::Ground,
-            ZoneType::Adjacent,
-            ZoneType::Other("Unknown".to_string()),
-        ] {
-            let zone = Zone {
-                zone_type,
-                floor_area_m2: None,
-                volume_m3: None,
-                attached_wall_ids: vec![],
-                duct_systems: vec![],
-                vented: false,
-                ventilation_ach: None,
-                ventilation_sla: None,
-                height_m: None,
-                hpxml_location: None,
-            };
-            let result = zone_type_to_ashrae152_str(&zone, &building);
-            assert!(
-                result.is_err(),
-                "zone_type {:?} must not succeed; it has no ASHRAE 152 zone-type key",
-                zone.zone_type
-            );
-        }
     }
 
     // -----------------------------------------------------------------------

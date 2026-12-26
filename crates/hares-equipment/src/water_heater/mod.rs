@@ -1031,6 +1031,7 @@ mod tests {
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: Vec::new(),
                 custom_payload: Some(payload),
+                interzone_exchanges: Vec::new(),
             });
         }
         env
@@ -1633,6 +1634,7 @@ mod dhw_integration_tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(vec![1.0, 1.0]),
+            interzone_exchanges: Vec::new(),
         });
         env
     }

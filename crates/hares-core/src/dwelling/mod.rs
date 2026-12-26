@@ -310,47 +310,73 @@ fn initialize_equipment(
 
 /// The zone-to-role map for equipment auto-routing: semantic roles
 /// (Indoor, Garage, Basement, etc.) to concrete `ZoneId`s derived from the
-/// building's sorted zone list. The last zone of a role wins, the same rule
-/// `hares_input`'s `appliance_site` resolves an appliance's zone by, so the
-/// two never name different zones for one role.
-fn zone_role_map(building: &hares_input::Building) -> ZoneMap {
+/// building's sorted zone list. A role claimed by more than one zone stays
+/// ambiguous and fails closed through [`ZoneMap::require`]; no role is
+/// overwritten or silently won by insertion order.
+fn zone_role_map(building: &hares_input::Building) -> Result<ZoneMap> {
+    use hares_types::ZoneRecord;
+
     let mut map = ZoneMap::new();
     for (idx, zone) in building.zones.iter().enumerate() {
         let id = ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX));
-        match &zone.zone_type {
-            hares_input::hpxml::ZoneType::Conditioned => {
-                map.insert(ZoneRole::Indoor, id);
-            }
-            hares_input::hpxml::ZoneType::Garage => {
-                map.insert(ZoneRole::Garage, id);
-            }
-            hares_input::hpxml::ZoneType::Foundation => {
-                map.insert(ZoneRole::Basement, id);
-                map.insert(ZoneRole::Crawlspace, id);
-            }
-            hares_input::hpxml::ZoneType::Attic => {
-                map.insert(ZoneRole::Attic, id);
-            }
-            // Not modelled thermal zones, intentionally excluded from ZoneMap.
-            hares_input::hpxml::ZoneType::Outdoor
-            | hares_input::hpxml::ZoneType::Ground
-            | hares_input::hpxml::ZoneType::Adjacent => {}
-            hares_input::hpxml::ZoneType::Other(_) => {}
-        }
+        map.insert(ZoneRecord {
+            id,
+            key: zone.key.clone(),
+            kind: zone.kind,
+            conditioning: zone.conditioning,
+            display_name: zone.display_name.clone(),
+            floor_area_m2: zone.floor_area_m2.unwrap_or(0.0),
+            additional_roles: Vec::new(),
+        })
+        .map_err(|err| HaresError::Dwelling(format!("zone map: {err}")))?;
     }
     // A conditioned foundation merged into the conditioned space (a
     // finished basement) has no zone of its own: its role is served by
     // the conditioned zone, so equipment and loads named for it
     // ("Basement Lighting", an HPWH's location) route there. OS-HPXML
     // merges every conditioned location into the one conditioned space
-    // (geometry.rb `create_or_get_space`, 1704-1716).
-    if building.conditioned_foundation_merged
-        && let Some(indoor) = map.get(ZoneRole::Indoor)
-    {
-        map.insert(ZoneRole::Basement, indoor);
-        map.insert(ZoneRole::Crawlspace, indoor);
+    // (geometry.rb `create_or_get_space`, 1704-1716). An ambiguous Indoor
+    // role fails closed instead of binding the foundation to an arbitrary
+    // zone. With no Indoor role, the foundation roles stay missing too, so
+    // any consumer fails closed at its own lookup.
+    if building.conditioned_foundation_merged {
+        match map.require(ZoneRole::Indoor, "conditioned foundation merge") {
+            Ok(indoor) => {
+                map.assign_role(ZoneRole::Basement, indoor)
+                    .map_err(|err| HaresError::Dwelling(format!("zone map: {err}")))?;
+                map.assign_role(ZoneRole::Crawlspace, indoor)
+                    .map_err(|err| HaresError::Dwelling(format!("zone map: {err}")))?;
+            }
+            Err(hares_types::ZoneMapError::MissingZoneRole { .. }) => {}
+            Err(err) => {
+                return Err(HaresError::Dwelling(format!("zone map: {err}")));
+            }
+        }
     }
-    map
+    Ok(map)
+}
+
+/// The zone capacitance an equipment config receives for its served zone.
+/// An explicit zone binding takes precedence over the unique Indoor role.
+fn equipment_zone_capacitance_j_per_k(
+    config: &EquipmentConfig,
+    zone_map: &ZoneMap,
+    zone_capacitances: &HashMap<ZoneId, f64>,
+) -> Result<Option<f64>> {
+    let zone_id = match config.zone_id()? {
+        Some(zone) => Some(zone),
+        None => match zone_map.require(ZoneRole::Indoor, "equipment zone capacitance") {
+            Ok(zone_id) => Some(zone_id),
+            Err(hares_types::ZoneMapError::MissingZoneRole { .. }) => None,
+            Err(err) => {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}': {err}",
+                    config.name
+                )));
+            }
+        },
+    };
+    Ok(zone_id.and_then(|zone| zone_capacitances.get(&zone).copied()))
 }
 
 /// The initialization config a host equipment receives: its own descriptor
@@ -2938,7 +2964,9 @@ fn resolved_zones(
             crate::resolved::ResolvedZone {
                 id: env_zone.id,
                 name: String::new(),
-                is_conditioned: zone_type.is_conditioned(),
+                is_conditioned: building_zones
+                    .get(idx)
+                    .is_none_or(hares_input::hpxml::Zone::is_conditioned),
                 zone_type,
                 volume_m3: env_zone.volume_m3,
                 floor_area_m2: building_zones.get(idx).and_then(|zone| zone.floor_area_m2),
@@ -3592,13 +3620,10 @@ fn assemble_from_blueprint_with_seed(
         return Err(HaresError::Dwelling(detail.into()));
     }
 
-    // Build zone-to-role map for equipment auto-routing.
-    // Maps semantic zone roles (Indoor, Garage, Basement, etc.) to concrete
-    // ZoneId values derived from the sorted building zone list. The last
-    // zone of a role wins: `appliance_site` in hares-input resolves an
-    // appliance's zone by the same rule, so the two never name different
-    // zones for one role.
-    let zone_map = zone_role_map(&bp.building);
+    // Build the append-only zone-to-role map for equipment auto-routing from
+    // the sorted building zone list. Ambiguous or missing role lookups fail
+    // closed through `ZoneMap::require`.
+    let zone_map = zone_role_map(&bp.building)?;
 
     // Invariant: after zone map construction, verify that every Attic zone's
     // `vented` flag is consistent. By default (no `<Attics>` group in HPXML),
@@ -3615,7 +3640,7 @@ fn assemble_from_blueprint_with_seed(
     #[cfg(debug_assertions)]
     {
         for zone in &bp.building.zones {
-            if zone.zone_type == hares_input::hpxml::ZoneType::Attic {
+            if zone.kind == hares_types::SpaceKind::Attic {
                 tracing::debug!(
                     vented = zone.vented,
                     floor_area_m2 = zone.floor_area_m2,
@@ -3771,13 +3796,9 @@ fn assemble_from_blueprint_with_seed(
             }
             merged_cfg.rng_stream = Some(rng_stream);
         }
-        // The served zone as HVAC resolves it: the config's zone_id, else
-        // the conditioned zone. Only HVAC's equivalent battery model reads
-        // the capacitance.
-        if let Some(zone_id) = merged_cfg
-            .zone_id()?
-            .or_else(|| zone_map.get(ZoneRole::Indoor))
-            && let Some(&cap) = zone_cap_j_per_k.get(&zone_id)
+        // Only HVAC's equivalent battery model reads the capacitance.
+        if let Some(cap) =
+            equipment_zone_capacitance_j_per_k(&merged_cfg, &zone_map, &zone_cap_j_per_k)?
         {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
@@ -4202,7 +4223,7 @@ fn assemble_from_blueprint_with_seed(
             bp.building
                 .zones
                 .iter()
-                .map(|z| z.zone_type.is_conditioned())
+                .map(|z| z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned())
                 .collect()
         },
         island_unserved_w: 0.0,
@@ -14374,6 +14395,7 @@ occupancy = 1.0
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![],
                 custom_payload: Some(vec![0.5]),
+                interzone_exchanges: Vec::new(),
             });
 
         // Zero thermal ports so we can measure the contribution.
@@ -14498,6 +14520,7 @@ occupancy = 1.0
                     domain_id: SCHEDULE_DOMAIN_ID,
                     zone_temperatures_c: vec![],
                     custom_payload: Some(vec![0.5]),
+                    interzone_exchanges: Vec::new(),
                 });
             for thermal in &mut dwelling.ports.thermal {
                 thermal.zero();
@@ -14621,6 +14644,7 @@ occupancy = 1.0
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![],
                 custom_payload: Some(vec![0.5]),
+                interzone_exchanges: Vec::new(),
             });
         for _ in 0..2 {
             for thermal in &mut dwelling.ports.thermal {
@@ -14673,6 +14697,7 @@ occupancy = 1.0
                     domain_id: SCHEDULE_DOMAIN_ID,
                     zone_temperatures_c: vec![],
                     custom_payload: Some(vec![fraction]),
+                    interzone_exchanges: Vec::new(),
                 });
             let indoor_zone = dwelling.thermal_solver.config().indoor_zone_id;
             for thermal in &mut dwelling.ports.thermal {
@@ -14766,6 +14791,7 @@ occupancy = 1.0
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![],
                 custom_payload: Some(vec![0.5]),
+                interzone_exchanges: Vec::new(),
             });
 
         let indoor_zone = dwelling.thermal_solver.config().indoor_zone_id;
@@ -15174,8 +15200,8 @@ occupancy = 1.0
         use chrono::TimeZone;
         use hares_equipment::scheduled_load::ScheduledLoad;
         use hares_input::hpxml::building::XmlNode;
-        use hares_input::hpxml::{Site, Zone, ZoneType};
-        use hares_types::{EndUse, ZoneMap, ZoneRole};
+        use hares_input::hpxml::{Site, Zone};
+        use hares_types::{EndUse, ZoneRole};
         use std::collections::HashMap;
 
         // Construct a multi-zone building: Conditioned, Garage, Foundation, Attic.
@@ -15193,7 +15219,11 @@ occupancy = 1.0
             },
             zones: vec![
                 Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: vec![],
@@ -15205,7 +15235,11 @@ occupancy = 1.0
                     hpxml_location: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Garage,
+                    key: hares_types::ZoneKey::from("garage"),
+                    kind: hares_types::SpaceKind::Garage,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(40.0),
                     volume_m3: Some(90.0),
                     attached_wall_ids: vec![],
@@ -15217,7 +15251,11 @@ occupancy = 1.0
                     hpxml_location: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Foundation,
+                    key: hares_types::ZoneKey::from("foundation"),
+                    kind: hares_types::SpaceKind::Foundation,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(50.0),
                     volume_m3: Some(120.0),
                     attached_wall_ids: vec![],
@@ -15229,7 +15267,11 @@ occupancy = 1.0
                     hpxml_location: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Attic,
+                    key: hares_types::ZoneKey::from("attic"),
+                    kind: hares_types::SpaceKind::Attic,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(60.0),
                     volume_m3: Some(150.0),
                     attached_wall_ids: vec![],
@@ -15290,28 +15332,7 @@ occupancy = 1.0
             ventilation_flow_schedule_values: Vec::new(),
         };
 
-        // Build ZoneMap from building zones (same logic as from_preparsed()).
-        let mut zone_map = ZoneMap::new();
-        for (idx, zone) in building.zones.iter().enumerate() {
-            let id = ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX));
-            match &zone.zone_type {
-                ZoneType::Conditioned => {
-                    zone_map.insert(ZoneRole::Indoor, id);
-                }
-                ZoneType::Garage => {
-                    zone_map.insert(ZoneRole::Garage, id);
-                }
-                ZoneType::Foundation => {
-                    zone_map.insert(ZoneRole::Basement, id);
-                    zone_map.insert(ZoneRole::Crawlspace, id);
-                }
-                ZoneType::Attic => {
-                    zone_map.insert(ZoneRole::Attic, id);
-                }
-                ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent => {}
-                ZoneType::Other(_) => {}
-            }
-        }
+        let zone_map = super::zone_role_map(&building).expect("building zones form one zone map");
 
         // Verify ZoneMap has correct role-to-ZoneId mappings.
         assert_eq!(
@@ -26994,6 +27015,149 @@ destination = "memory"
                 w.source.as_ref() == "hpxml" && w.message.contains("no Foundation thermal zone")
             }),
             "the construction-time warning must reach RunResult.warnings"
+        );
+    }
+
+    fn parsed_building_with_zones(zones: Vec<hares_input::hpxml::Zone>) -> Building {
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let mut building = hares_input::parse_hpxml(&path).expect("fixture parses");
+        building.zones = zones;
+        building
+    }
+
+    fn test_indoor_zone(
+        key: &str,
+        conditioning: hares_types::Conditioning,
+    ) -> hares_input::hpxml::Zone {
+        hares_input::hpxml::Zone {
+            key: hares_types::ZoneKey::from(key),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+        }
+    }
+
+    #[test]
+    fn explicit_equipment_zone_bypasses_ambiguous_indoor_capacitance_fallback() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("conditioned", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("bedroom", hares_types::Conditioning::Conditioned),
+        ]);
+        let zone_map = super::zone_role_map(&building).expect("zone map builds");
+        let mut raw = HashMap::new();
+        raw.insert("zone_id".to_string(), ConfigValue::Float(2.0));
+        let config =
+            EquipmentConfig::raw("Bedroom HVAC".to_string(), "Ideal HVAC".to_string(), raw);
+        let capacitances = HashMap::from([(ZoneId(1), 1_000_000.0), (ZoneId(2), 500_000.0)]);
+        assert_eq!(
+            super::equipment_zone_capacitance_j_per_k(&config, &zone_map, &capacitances)
+                .expect("an explicit zone needs no Indoor role fallback"),
+            Some(500_000.0)
+        );
+
+        let unbound = EquipmentConfig::raw(
+            "Unbound HVAC".to_string(),
+            "Ideal HVAC".to_string(),
+            HashMap::new(),
+        );
+        let err = super::equipment_zone_capacitance_j_per_k(&unbound, &zone_map, &capacitances)
+            .expect_err("an unbound unit still fails closed on the ambiguous role");
+        assert!(err.to_string().contains("ambiguous zone role Indoor"));
+    }
+
+    #[test]
+    fn resolved_zones_read_conditioning_from_the_canonical_zone() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("living", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("sunroom", hares_types::Conditioning::Unconditioned),
+        ]);
+        let zone_types: Vec<_> = building
+            .zones
+            .iter()
+            .map(hares_input::hpxml::Zone::derived_zone_type)
+            .collect();
+        let env_zones = vec![
+            ZoneState::new(ZoneId(1), 21.0, 0.008, 250.0),
+            ZoneState::new(ZoneId(2), 18.0, 0.008, 250.0),
+        ];
+        let resolved = super::resolved_zones(&env_zones, &zone_types, &building.zones);
+        assert!(resolved[0].is_conditioned);
+        assert!(
+            !resolved[1].is_conditioned,
+            "a floating indoor room derives the conditioned film lookup type without becoming conditioned"
+        );
+    }
+
+    #[test]
+    fn zone_role_map_assigns_indoor_only_to_the_conditioned_indoor_zone() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("living", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("sunroom", hares_types::Conditioning::Unconditioned),
+        ]);
+        assert!(building.is_multi_zone());
+        let map = super::zone_role_map(&building).expect("zone map builds");
+        assert_eq!(map.get(ZoneRole::Indoor), Some(ZoneId(1)));
+        assert_eq!(map.get_all(ZoneRole::Indoor), &[ZoneId(1)]);
+        assert_eq!(
+            map.require(ZoneRole::Indoor, "test routing")
+                .expect("one conditioned indoor zone"),
+            ZoneId(1)
+        );
+        let indoor: Vec<&str> = map
+            .indoor_zones()
+            .map(|record| record.key.as_str())
+            .collect();
+        assert_eq!(indoor, vec!["living", "sunroom"]);
+        let conditioned: Vec<&str> = map
+            .conditioned_zones()
+            .map(|record| record.key.as_str())
+            .collect();
+        assert_eq!(conditioned, vec!["living"]);
+        assert_eq!(
+            map.id(&hares_types::ZoneKey::from("sunroom")),
+            Some(ZoneId(2)),
+            "the floating indoor room stays addressable by its canonical key"
+        );
+    }
+
+    #[test]
+    fn zone_role_map_refuses_ambiguous_indoor_and_missing_roles() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("living_a", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("living_b", hares_types::Conditioning::Conditioned),
+        ]);
+        let map = super::zone_role_map(&building).expect("zone map builds");
+        assert_eq!(map.get(ZoneRole::Indoor), None);
+        let err = map
+            .require(ZoneRole::Indoor, "equipment zone routing")
+            .expect_err("two conditioned indoor zones make the role ambiguous");
+        assert_eq!(
+            err,
+            hares_types::ZoneMapError::AmbiguousZoneRole {
+                role: ZoneRole::Indoor,
+                candidates: vec![ZoneId(1), ZoneId(2)],
+                consumer: "equipment zone routing",
+            }
+        );
+        let missing = map
+            .require(ZoneRole::Garage, "garage lighting")
+            .expect_err("no garage zone claims the role");
+        assert_eq!(
+            missing,
+            hares_types::ZoneMapError::MissingZoneRole {
+                role: ZoneRole::Garage,
+                consumer: "garage lighting",
+            }
         );
     }
 }

@@ -34,7 +34,8 @@ use hares_envelope::{
 use hares_equipment::{ConfigPayload, EquipmentConfig, config::ConfigValue};
 use hares_input::{Building, EnvelopeScales};
 use hares_types::{
-    DomainUpdate, EnvironmentState, ExecutionStage, HaresError, TelemetrySlotCache, ZoneId,
+    Conditioning, DomainUpdate, EnvironmentState, ExecutionStage, HaresError, SpaceKind,
+    TelemetrySlotCache, ZoneId, ZoneRef,
 };
 use serde_json::{Map, Value};
 
@@ -137,28 +138,25 @@ pub(super) fn derive_partition_finish_layers(
     }
 }
 
-/// Map HPXML ZoneType to film-coefficient ZoneLabel.
+/// Map a derived zone lookup type to its film-coefficient `ZoneLabel`.
 ///
 /// An unrecognised zone type is an error naming the boundary and the input's
-/// text: no label may be substituted for a location the input does not name,
-/// the same rule `resolve_exterior` applies to the exterior side. An absent
-/// zone type is the outdoors (a boundary the input gives no adjacency for,
-/// which no attached wall derives one from).
+/// text: no label may be substituted for a location the input does not name.
 pub(crate) fn zone_type_to_label(
     boundary_id: &str,
-    zt: Option<&hares_input::hpxml::ZoneType>,
+    zt: &hares_input::hpxml::ZoneType,
 ) -> Result<hares_physics::film_coefficients::ZoneLabel> {
     use hares_input::hpxml::ZoneType;
     use hares_physics::film_coefficients::ZoneLabel;
     Ok(match zt {
-        Some(ZoneType::Conditioned) => ZoneLabel::Conditioned,
-        Some(ZoneType::Attic) => ZoneLabel::Attic,
-        Some(ZoneType::Garage) => ZoneLabel::Garage,
-        Some(ZoneType::Foundation) => ZoneLabel::Foundation,
-        Some(ZoneType::Ground) => ZoneLabel::Ground,
-        Some(ZoneType::Adjacent) => ZoneLabel::Conditioned,
-        Some(ZoneType::Outdoor) | None => ZoneLabel::Outdoor,
-        Some(ZoneType::Other(raw)) => {
+        ZoneType::Conditioned => ZoneLabel::Conditioned,
+        ZoneType::Attic => ZoneLabel::Attic,
+        ZoneType::Garage => ZoneLabel::Garage,
+        ZoneType::Foundation => ZoneLabel::Foundation,
+        ZoneType::Ground => ZoneLabel::Ground,
+        ZoneType::Adjacent => ZoneLabel::Conditioned,
+        ZoneType::Outdoor => ZoneLabel::Outdoor,
+        ZoneType::Other(raw) => {
             return Err(HaresError::Dwelling(format!(
                 "boundary '{boundary_id}': unrecognised zone type '{raw}'; no zone label \
                  may be substituted for a location the input does not name"
@@ -167,104 +165,186 @@ pub(crate) fn zone_type_to_label(
     })
 }
 
-/// Find zone index by zone identity.
+/// The legacy zone type a boundary endpoint resolves to, for construction
+/// lookup and film-label resolution.
 ///
-/// Primary path: match on boundary ID (in the zone's `attached_wall_ids`) AND
-/// zone type. This disambiguates when multiple zones share the same `ZoneType`
-/// (e.g. two `Conditioned` zones in a duplex). The boundary ID must be present
-/// in the zone's `attached_wall_ids` — a relationship established during HPXML
-/// parsing by `assign_walls_to_zones`.
-///
-/// Fallback: type-only matching via `position()`. Used when the boundary ID is
-/// absent or the boundary is not tracked in `attached_wall_ids` (e.g. roofs,
-/// floors, auto-generated interior walls).
-///
-/// An absent zone type is an error naming the boundary: a subsurface's
-/// interior zone derives from its attached surface at parse (the OS-HPXML
-/// subsurface rule), so a boundary reaching here with none names neither its
-/// adjacency nor an attached surface, and no zone may be substituted for it.
-pub(crate) fn find_zone_idx(
+/// A modelled endpoint resolves through the building's zone list by exact
+/// canonical key and reports that zone's derived lookup type; a missing key
+/// fails closed naming the boundary and key. `ZoneRef::Other` fails closed
+/// naming the boundary and the unrecognised input text. `Adiabatic` reports
+/// the legacy `Adjacent` marker so the endpoint-pair normalizer can map it to
+/// the other side's modelled type, preserving the legacy adiabatic rewrite
+/// semantics without collapsing distinct modelled zones.
+fn endpoint_zone_type(
     building: &Building,
-    boundary_id: Option<&str>,
-    zone_type: Option<&hares_input::hpxml::ZoneType>,
-    n_zones: usize,
-) -> Result<usize> {
-    // The zero-zone edge returns zone 0 without consulting the zone type:
-    // every production caller passes at least one zone (the solver build's
-    // `n_zones = env.zones.len().max(1)`, the synthetic builder's 1), so
-    // the edge is unreachable for real input; it exists for the empty-zone
-    // call shape, and zone 0 is the only index an empty zone list can name.
-    // Pinned by find_zone_idx_zero_zones_returns_zero.
-    if n_zones == 0 {
-        return Ok(0);
-    }
-    let target = zone_type.ok_or_else(|| {
-        let bid = boundary_id.unwrap_or("<unknown>");
-        HaresError::Dwelling(format!(
-            "boundary '{bid}': no interior zone; the boundary names neither its \
-             interior adjacency nor a wall to derive it from, and no zone may \
-             be substituted for a location the input does not name"
-        ))
-    })?;
-
-    // Adjacent zones are rewritten to the non-Adjacent side's type during
-    // HPXML parsing (building.rs:rewrite_adjacent_zone_pair). If an Adjacent
-    // zone reaches this function, it indicates a bug in that rewrite:
-    // an unconditional typed error (the function already returns Result).
-    if matches!(target, hares_input::hpxml::ZoneType::Adjacent) {
-        return Err(HaresError::Dwelling(format!(
-            "Adjacent zone type reached find_zone_idx (boundary '{bid}'): the \
-             rewrite in building.rs was not applied",
-            bid = boundary_id.unwrap_or("<unknown>")
-        )));
-    }
-
-    // Primary: match by boundary ID + zone type for disambiguation when
-    // multiple zones share the same ZoneType. The boundary ID is tracked
-    // in `attached_wall_ids` for Wall and FoundationWall boundaries.
-    if let Some(bid) = boundary_id
-        && let Some(idx) = building.zones.iter().position(|z| {
-            z.zone_type == *target && z.attached_wall_ids.iter().any(|wid| wid == bid)
-        })
-    {
-        return Ok(idx.min(n_zones - 1));
-    }
-
-    // Fallback: type-only matching for boundaries not tracked in
-    // attached_wall_ids (roofs, floors, doors, windows, auto-generated
-    // interior walls).
-    if let Some(idx) = building.zones.iter().position(|z| z.zone_type == *target) {
-        Ok(idx.min(n_zones - 1))
-    } else {
-        let bid = boundary_id.unwrap_or("<unknown>");
-        tracing::warn!(
-            boundary_id = %bid,
-            zone_type = ?target,
-            n_zones = n_zones,
-            "No zone matches the boundary's interior zone type; failing build — no valid zone to connect to"
-        );
-        Err(HaresError::Dwelling(format!(
-            "boundary '{bid}': no zone found for interior zone type {target:?} (n_zones={n_zones})"
-        )))
+    boundary_id: &str,
+    zone_ref: &ZoneRef,
+    side: &str,
+) -> Result<hares_input::hpxml::ZoneType> {
+    use hares_input::hpxml::ZoneType;
+    match zone_ref {
+        ZoneRef::Modelled(key) => building
+            .zone_by_key(key)
+            .map(|zone| zone.derived_zone_type())
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "boundary '{boundary_id}': {side} zone key '{key}' names no modelled zone"
+                ))
+            }),
+        ZoneRef::Outdoor => Ok(ZoneType::Outdoor),
+        ZoneRef::Ground => Ok(ZoneType::Ground),
+        ZoneRef::Adiabatic => Ok(ZoneType::Adjacent),
+        ZoneRef::Other(raw) => Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}': unrecognised {side} zone text '{raw}'; no zone may be \
+             substituted for a location the input does not name"
+        ))),
     }
 }
 
-/// Log an `info` message when multiple zones share the same `ZoneType`,
-/// indicating that zone resolution uses boundary ID + zone type matching
-/// (via `attached_wall_ids`) rather than type-only matching.
+/// The pair of legacy zone types a boundary's endpoints resolve to, with an
+/// adiabatic endpoint mapped to the other side's modelled type (the legacy
+/// party-surface normalization).
+pub(crate) fn boundary_endpoint_zone_types(
+    building: &Building,
+    boundary: &hares_input::hpxml::Boundary,
+) -> Result<(hares_input::hpxml::ZoneType, hares_input::hpxml::ZoneType)> {
+    use hares_input::hpxml::ZoneType;
+    let interior = endpoint_zone_type(building, &boundary.id, &boundary.interior, "interior")?;
+    let exterior = endpoint_zone_type(building, &boundary.id, &boundary.exterior, "exterior")?;
+    Ok(match (interior, exterior) {
+        (ZoneType::Adjacent, ZoneType::Adjacent) => {
+            let mut conditioned = building.zones.iter().filter(|zone| {
+                zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+            });
+            match (conditioned.next(), conditioned.next()) {
+                (Some(_), None) => (ZoneType::Conditioned, ZoneType::Conditioned),
+                _ => {
+                    return Err(HaresError::Dwelling(format!(
+                        "boundary '{}': both endpoints are legacy adjacent labels; they can \
+                         bind to the sole conditioned indoor zone only when the building declares \
+                         exactly one, and this building does not",
+                        boundary.id
+                    )));
+                }
+            }
+        }
+        (ZoneType::Adjacent, ext) => (ext.clone(), ext),
+        (int, ZoneType::Adjacent) => (int.clone(), int),
+        (int, ext) => (int, ext),
+    })
+}
+
+/// Whether a boundary is a partition between two distinct modelled indoor
+/// zones. Such a boundary presents a real face to each zone with interior
+/// still-air convective films on both sides.
+pub(crate) fn boundary_is_indoor_interzone(
+    building: &Building,
+    interior_zone_idx: usize,
+    exterior: ExteriorTarget,
+) -> bool {
+    let ExteriorTarget::Zone(exterior_zone_idx) = exterior else {
+        return false;
+    };
+    if exterior_zone_idx == interior_zone_idx {
+        return false;
+    }
+    let indoor = |idx: usize| {
+        building
+            .zones
+            .get(idx)
+            .is_some_and(|zone| zone.kind == SpaceKind::Indoor)
+    };
+    indoor(interior_zone_idx) && indoor(exterior_zone_idx)
+}
+
+/// The outward (tilt, azimuth) of the face opposite a boundary's zone-facing
+/// face, in the HPXML tilt/azimuth convention (tilt from horizontal, azimuth
+/// of the outward normal clockwise from north). The opposite normal flips the
+/// tilt about horizontal and rotates the azimuth by 180 degrees.
+pub(crate) fn opposite_face_normal(tilt_deg: f64, azimuth_deg: f64) -> (f64, f64) {
+    (180.0 - tilt_deg, (azimuth_deg + 180.0).rem_euclid(360.0))
+}
+
+/// The solver zone index of the boundary's interior endpoint.
+///
+/// A modelled endpoint resolves by exact canonical key: two conditioned
+/// indoor zones with distinct keys never collapse onto one index. An
+/// adiabatic interior endpoint resolves through the other side's modelled
+/// zone (both-adiabatic falls back to the one conditioned indoor zone and
+/// fails closed when that is absent or ambiguous). Unknown keys and
+/// [`ZoneRef::Other`] fail closed naming the boundary and endpoint.
+pub(crate) fn resolve_interior_zone_idx(
+    building: &Building,
+    boundary: &hares_input::hpxml::Boundary,
+    n_zones: usize,
+) -> Result<usize> {
+    let key = match (&boundary.interior, &boundary.exterior) {
+        (ZoneRef::Modelled(key), _) => key,
+        (ZoneRef::Adiabatic, ZoneRef::Modelled(key)) => key,
+        (ZoneRef::Adiabatic, ZoneRef::Adiabatic) => {
+            let mut conditioned = building.zones.iter().enumerate().filter(|(_, zone)| {
+                zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+            });
+            return match (conditioned.next(), conditioned.next()) {
+                (Some((idx, _)), None) => Ok(idx),
+                _ => Err(HaresError::Dwelling(format!(
+                    "boundary '{}': an adiabatic interior endpoint on an adiabatic exterior \
+                     endpoint needs exactly one conditioned indoor zone to bind to",
+                    boundary.id
+                ))),
+            };
+        }
+        (ZoneRef::Adiabatic, other) => {
+            return Err(HaresError::Dwelling(format!(
+                "boundary '{}': an adiabatic interior endpoint needs a modelled exterior zone, \
+                 got {other}",
+                boundary.id
+            )));
+        }
+        (ZoneRef::Outdoor, _) => {
+            return Err(HaresError::Dwelling(format!(
+                "boundary '{}': outdoor is not a valid interior endpoint",
+                boundary.id
+            )));
+        }
+        (ZoneRef::Ground, _) => {
+            return Err(HaresError::Dwelling(format!(
+                "boundary '{}': ground is not a valid interior endpoint",
+                boundary.id
+            )));
+        }
+        (ZoneRef::Other(raw), _) => {
+            return Err(HaresError::Dwelling(format!(
+                "boundary '{}': unrecognised interior zone text '{raw}'; no zone may be \
+                 substituted for a location the input does not name",
+                boundary.id
+            )));
+        }
+    };
+    building.zone_index_by_key(key).ok_or_else(|| {
+        HaresError::Dwelling(format!(
+            "boundary '{}': interior zone key '{key}' names no modelled zone (n_zones={n_zones})",
+            boundary.id
+        ))
+    })
+}
+
+/// Log an `info` message when multiple zones share the same space kind,
+/// indicating that boundary resolution addresses zones by canonical key rather
+/// than by kind.
 pub(crate) fn check_multi_unit_zones(building: &Building) {
-    let has_duplicate_type = building.zones.iter().enumerate().any(|(i, zi)| {
+    let has_duplicate_kind = building.zones.iter().enumerate().any(|(i, zi)| {
         building
             .zones
             .iter()
             .skip(i + 1)
-            .any(|zj| zi.zone_type == zj.zone_type)
+            .any(|zj| zi.kind == zj.kind)
     });
-    if has_duplicate_type {
+    if has_duplicate_kind {
         tracing::info!(
             n_zones = building.zones.len(),
-            "Multiple zones share the same ZoneType; zone resolution uses boundary ID + \
-             zone type matching (attached_wall_ids) rather than type-only matching"
+            "Multiple zones share one space kind; boundary resolution addresses zones by \
+             canonical zone key"
         );
     }
 }
@@ -274,21 +354,25 @@ pub(crate) fn resolve_exterior(
     boundary: &hares_input::hpxml::Boundary,
     n_zones: usize,
 ) -> Result<ExteriorTarget> {
-    match boundary.exterior_zone.as_ref() {
-        Some(hares_input::hpxml::ZoneType::Outdoor) => Ok(ExteriorTarget::Outdoor),
-        Some(hares_input::hpxml::ZoneType::Ground) => Ok(ExteriorTarget::Ground),
-        Some(hares_input::hpxml::ZoneType::Other(raw)) => Err(HaresError::Dwelling(format!(
-            "boundary '{}': unrecognised exterior zone text '{raw}'; no zone may be \
-             substituted for a location the input does not name",
-            boundary.id
-        ))),
-        Some(zt) => {
-            let idx = find_zone_idx(building, Some(&boundary.id), Some(zt), n_zones)?;
+    match &boundary.exterior {
+        ZoneRef::Outdoor => Ok(ExteriorTarget::Outdoor),
+        ZoneRef::Ground => Ok(ExteriorTarget::Ground),
+        ZoneRef::Adiabatic => {
+            let idx = resolve_interior_zone_idx(building, boundary, n_zones)?;
             Ok(ExteriorTarget::Zone(idx))
         }
-        None => Err(HaresError::Dwelling(format!(
-            "boundary '{}': no exterior zone; the boundary names neither its exterior \
-             adjacency nor a wall to derive it from",
+        ZoneRef::Modelled(key) => {
+            let idx = building.zone_index_by_key(key).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "boundary '{}': exterior zone key '{key}' names no modelled zone",
+                    boundary.id
+                ))
+            })?;
+            Ok(ExteriorTarget::Zone(idx))
+        }
+        ZoneRef::Other(raw) => Err(HaresError::Dwelling(format!(
+            "boundary '{}': unrecognised exterior zone text '{raw}'; no zone may be \
+             substituted for a location the input does not name",
             boundary.id
         ))),
     }
@@ -1280,7 +1364,7 @@ pub(crate) fn apply_envelope_scales(
     inputs: &mut [hares_envelope::BoundaryInput],
     scales: &EnvelopeScales,
 ) {
-    use hares_input::hpxml::{BoundaryType, ZoneType};
+    use hares_input::hpxml::BoundaryType;
     for (bd, input) in building.boundaries.iter().zip(inputs.iter_mut()) {
         if matches!(
             bd.boundary_type,
@@ -1292,9 +1376,7 @@ pub(crate) fn apply_envelope_scales(
         // ground domain, so scaling its real layers would corrupt the ground
         // physics. Its above-grade outdoor sibling holds only real building
         // material layers and scales normally.
-        if bd.boundary_type == BoundaryType::FoundationWall
-            && bd.exterior_zone.as_ref() == Some(&ZoneType::Ground)
-        {
+        if bd.boundary_type == BoundaryType::FoundationWall && bd.exterior == ZoneRef::Ground {
             continue;
         }
         for layer in &mut input.precomputed_rc {
@@ -2165,20 +2247,6 @@ pub(crate) fn validate_equipment_override_keys(
     Ok(())
 }
 
-/// Map a boundary's interior or exterior zone to a solver zone index.
-///
-/// Primary path: match on boundary ID + zone type via `find_zone_idx`, which
-/// uses `attached_wall_ids` for disambiguation when multiple zones share the
-/// same `ZoneType`. Fallback: type-only matching for untracked boundaries.
-pub(crate) fn boundary_zone_index(
-    building: &Building,
-    boundary_id: Option<&str>,
-    zone_type: Option<&hares_input::hpxml::ZoneType>,
-    n_zones: usize,
-) -> Result<usize> {
-    find_zone_idx(building, boundary_id, zone_type, n_zones)
-}
-
 pub(crate) fn duration_to_u32_secs(duration: Duration) -> Result<u32> {
     let secs = duration.num_seconds();
     if secs <= 0 {
@@ -2324,7 +2392,8 @@ pub(super) fn boundary_outside_roughness(
 pub(crate) fn envelope_input_warnings(building: &Building) -> Result<Vec<hares_types::Warning>> {
     let mut warnings = Vec::new();
     for bd in &building.boundaries {
-        let exterior = zone_type_to_label(&bd.id, bd.exterior_zone.as_ref())?;
+        let (_, exterior_type) = boundary_endpoint_zone_types(building, bd)?;
+        let exterior = zone_type_to_label(&bd.id, &exterior_type)?;
         if let (_, Some(message)) = boundary_outside_roughness(bd, exterior)? {
             warnings.push(hares_types::Warning::new("envelope", message));
         }
@@ -2453,10 +2522,10 @@ pub(crate) fn flue_or_chimney_in_conditioned_space(
             .iter()
             .position(|zone| zone.id.0 as usize == zone_id)
         {
-            Some(index) => building
-                .zones
-                .get(index)
-                .is_some_and(|zone| zone.zone_type == hares_input::hpxml::ZoneType::Conditioned),
+            Some(index) => building.zones.get(index).is_some_and(|zone| {
+                zone.kind == hares_types::SpaceKind::Indoor
+                    && zone.conditioning == hares_types::Conditioning::Conditioned
+            }),
             None => true,
         }
     };
@@ -2556,11 +2625,10 @@ fn calc_ef_from_uef(class: &str, uef: f64) -> f64 {
 ///
 /// Used to select [`FoundationLeakageClass`] for AIM-2 leakage distribution.
 pub(crate) fn has_vented_crawlspace(building: &Building) -> bool {
-    use hares_input::hpxml::ZoneType;
     building
         .zones
         .iter()
-        .any(|z| z.zone_type == ZoneType::Foundation && z.vented)
+        .any(|z| z.kind == hares_types::SpaceKind::Foundation && z.vented)
 }
 
 pub(crate) fn json_value_to_config_value(value: &serde_json::Value) -> Option<ConfigValue> {
@@ -2595,12 +2663,68 @@ pub(super) mod tests {
 
     use super::{
         apply_hvac_load_fraction_overrides_for_autosize, apply_spec_bag_to_typed_config,
-        building_to_boundary_inputs, building_to_zone_inputs, chrono_to_std_duration,
-        derive_partition_finish_layers, duration_to_u32_secs, equipment_config_from_spec,
-        find_zone_idx, merged_equipment_config, override_constant_setpoint_value, resolve_exterior,
+        boundary_endpoint_zone_types, boundary_is_indoor_interzone, building_to_boundary_inputs,
+        building_to_zone_inputs, chrono_to_std_duration, derive_partition_finish_layers,
+        duration_to_u32_secs, equipment_config_from_spec, merged_equipment_config,
+        override_constant_setpoint_value, resolve_exterior, resolve_interior_zone_idx,
         validate_equipment_override_keys, validate_wildcard_override, zone_type_to_label,
     };
     use hares_types::HaresError;
+
+    fn legacy_zone_ref(zone_type: &ZoneType) -> hares_types::ZoneRef {
+        match zone_type {
+            ZoneType::Conditioned => hares_types::ZoneRef::modelled("conditioned"),
+            ZoneType::Attic => hares_types::ZoneRef::modelled("attic"),
+            ZoneType::Garage => hares_types::ZoneRef::modelled("garage"),
+            ZoneType::Foundation => hares_types::ZoneRef::modelled("foundation"),
+            ZoneType::Outdoor => hares_types::ZoneRef::Outdoor,
+            ZoneType::Ground => hares_types::ZoneRef::Ground,
+            ZoneType::Adjacent => hares_types::ZoneRef::Adiabatic,
+            ZoneType::Other(raw) => hares_types::ZoneRef::Other(raw.clone()),
+        }
+    }
+
+    fn zone_for_legacy_type(zone_type: &ZoneType) -> Zone {
+        let (key, kind, conditioning) = match zone_type {
+            ZoneType::Conditioned => (
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ),
+            ZoneType::Attic => (
+                "attic",
+                hares_types::SpaceKind::Attic,
+                hares_types::Conditioning::Unconditioned,
+            ),
+            ZoneType::Garage => (
+                "garage",
+                hares_types::SpaceKind::Garage,
+                hares_types::Conditioning::Unconditioned,
+            ),
+            ZoneType::Foundation => (
+                "foundation",
+                hares_types::SpaceKind::Foundation,
+                hares_types::Conditioning::Unconditioned,
+            ),
+            other => panic!("{other:?} is not a modelled zone type"),
+        };
+        Zone {
+            key: hares_types::ZoneKey::from(key),
+            kind,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+        }
+    }
 
     // ── zone capacitance multiplier tests ──────────────────────────────
 
@@ -2678,8 +2802,8 @@ pub(super) mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(zone_type.clone()),
-            exterior_zone: Some(zone_type.clone()),
+            interior: legacy_zone_ref(&zone_type),
+            exterior: legacy_zone_ref(&zone_type),
             material_layers: Vec::new(),
             framing_factor: None,
             construction_type: None,
@@ -2691,6 +2815,7 @@ pub(super) mod tests {
             tilt_deg: Some(90.0),
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -2712,23 +2837,8 @@ pub(super) mod tests {
             ZoneType::Attic,
             ZoneType::Garage,
             ZoneType::Foundation,
-            ZoneType::Other("Custom".to_string()),
         ];
-        let zones = zone_types
-            .iter()
-            .map(|zone_type| Zone {
-                zone_type: zone_type.clone(),
-                floor_area_m2: Some(100.0),
-                volume_m3: Some(250.0),
-                attached_wall_ids: Vec::new(),
-                duct_systems: Vec::new(),
-                vented: false,
-                ventilation_ach: None,
-                ventilation_sla: None,
-                height_m: None,
-                hpxml_location: None,
-            })
-            .collect();
+        let zones = zone_types.iter().map(zone_for_legacy_type).collect();
         let mut building = minimal_building(
             zones,
             vec![
@@ -5069,6 +5179,7 @@ pub(super) mod tests {
             domain_id: hares_types::HUMIDITY,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(payload),
+            interzone_exchanges: Vec::new(),
         }
     }
 
@@ -5231,8 +5342,8 @@ pub(super) mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Ground),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Ground,
             material_layers: Vec::new(),
             framing_factor: None,
             construction_type: None,
@@ -5244,6 +5355,7 @@ pub(super) mod tests {
             tilt_deg: Some(180.0),
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m,
             perimeter_insulation_r_m2_k_w: insulation_r,
@@ -5266,7 +5378,7 @@ pub(super) mod tests {
         let outdoor = |boundary_type: BoundaryType, finish: Option<&str>| Boundary {
             id: "b-1".to_string(),
             boundary_type,
-            exterior_zone: Some(ZoneType::Outdoor),
+            exterior: hares_types::ZoneRef::Outdoor,
             finish_type: finish.map(str::to_string),
             ..slab_boundary(None, None)
         };
@@ -5357,7 +5469,11 @@ pub(super) mod tests {
             boundaries: vec![slab_boundary(None, None)],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5403,7 +5519,11 @@ pub(super) mod tests {
             boundaries: vec![slab_boundary(Some(perimeter_m), None)],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5445,7 +5565,11 @@ pub(super) mod tests {
     fn slab_insulation_increases_resistance() {
         let perimeter_m = 30.0;
         let zone = || Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(250.0),
             attached_wall_ids: Vec::new(),
@@ -5506,8 +5630,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(3.0),
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 framing_factor: None,
                 construction_type: None,
@@ -5519,6 +5643,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -5529,7 +5654,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5586,8 +5715,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(declared),
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![plywood.clone(), batt.clone()],
                 framing_factor: None,
                 construction_type: None,
@@ -5599,6 +5728,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -5609,7 +5739,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5705,14 +5839,18 @@ pub(super) mod tests {
                 area_m2: 20.0,
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(declared),
-                exterior_zone: Some(ZoneType::Outdoor),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![plywood.clone()],
                 tilt_deg: Some(90.0),
                 ..slab_boundary(None, None)
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5749,7 +5887,7 @@ pub(super) mod tests {
                 area_m2: 4.0,
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(declared),
-                exterior_zone: Some(ZoneType::Outdoor),
+                exterior: hares_types::ZoneRef::Outdoor,
                 tilt_deg: Some(90.0),
                 ..slab_boundary(None, None)
             }],
@@ -5770,7 +5908,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5838,7 +5980,11 @@ pub(super) mod tests {
             boundaries: vec![slab],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5874,14 +6020,18 @@ pub(super) mod tests {
                 area_m2: 20.0,
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(declared),
-                exterior_zone: Some(ZoneType::Outdoor),
+                exterior: hares_types::ZoneRef::Outdoor,
                 tilt_deg: Some(90.0),
                 foundation_wall_spec: Some(typed_spec),
                 ..slab_boundary(None, None)
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -5916,8 +6066,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(3.0),
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 framing_factor: None,
                 construction_type: Some("SteelFrame".to_string()),
@@ -5929,6 +6079,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -5939,7 +6090,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6004,8 +6159,8 @@ pub(super) mod tests {
                     azimuth_deg: Some(180.0),
                     assembly_r_value_m2_k_w: Some(3.0),
                     r_value_layers_m2_k_w: Vec::new(),
-                    interior_zone: Some(ZoneType::Conditioned),
-                    exterior_zone: Some(ZoneType::Outdoor),
+                    interior: hares_types::ZoneRef::modelled("conditioned"),
+                    exterior: hares_types::ZoneRef::Outdoor,
                     material_layers: Vec::new(),
                     framing_factor: None,
                     construction_type: None,
@@ -6017,6 +6172,7 @@ pub(super) mod tests {
                     tilt_deg: Some(90.0),
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -6032,8 +6188,8 @@ pub(super) mod tests {
                     azimuth_deg: Some(180.0),
                     assembly_r_value_m2_k_w: Some(3.0),
                     r_value_layers_m2_k_w: Vec::new(),
-                    interior_zone: Some(ZoneType::Conditioned),
-                    exterior_zone: Some(ZoneType::Outdoor),
+                    interior: hares_types::ZoneRef::modelled("conditioned"),
+                    exterior: hares_types::ZoneRef::Outdoor,
                     material_layers: Vec::new(),
                     framing_factor: None,
                     construction_type: None,
@@ -6045,6 +6201,7 @@ pub(super) mod tests {
                     tilt_deg: Some(90.0),
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -6056,7 +6213,11 @@ pub(super) mod tests {
             ],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6083,259 +6244,191 @@ pub(super) mod tests {
         );
     }
 
-    /// `find_zone_idx` must reject an Adjacent zone type with a typed error:
-    /// the rewrite in `building.rs` should eliminate all Adjacent references
-    /// before this function is called.
+    /// Interior endpoints resolve by exact canonical key: two zones sharing
+    /// one derived lookup type keep distinct solver indices.
     #[test]
-    fn find_zone_idx_errors_on_adjacent_input() {
+    fn resolve_interior_zone_idx_keeps_distinct_keys_apart() {
+        let zone_a = Zone {
+            key: hares_types::ZoneKey::from("zone_a"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(50.0),
+            volume_m3: Some(100.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+        };
+        let zone_b = Zone {
+            key: hares_types::ZoneKey::from("zone_b"),
+            ..zone_a.clone()
+        };
+        let building = minimal_building(vec![zone_a, zone_b], Vec::new());
+        let boundary = Boundary {
+            interior: hares_types::ZoneRef::modelled("zone_b"),
+            exterior: hares_types::ZoneRef::Outdoor,
+            ..furniture_boundary("wall_b", ZoneType::Conditioned)
+        };
+        assert_eq!(
+            resolve_interior_zone_idx(&building, &boundary, 2).expect("zone_b resolves"),
+            1
+        );
+        assert_eq!(
+            boundary_endpoint_zone_types(&building, &boundary)
+                .expect("endpoint types resolve")
+                .0,
+            ZoneType::Conditioned
+        );
+    }
+
+    /// A missing modelled key fails closed naming the boundary and the key.
+    #[test]
+    fn resolve_interior_zone_idx_missing_key_errors_naming_boundary() {
         let building = minimal_building(
-            vec![Zone {
-                zone_type: ZoneType::Conditioned,
-                floor_area_m2: Some(100.0),
-                volume_m3: Some(250.0),
-                attached_wall_ids: Vec::new(),
-                duct_systems: Vec::new(),
-                vented: false,
-                ventilation_ach: None,
-                ventilation_sla: None,
-                height_m: None,
-                hpxml_location: None,
-            }],
+            vec![zone_for_legacy_type(&ZoneType::Conditioned)],
             Vec::new(),
         );
-        // Adjacent is filtered from the zones vec in building.rs and should
-        // never reach find_zone_idx after the rewrite. This call asserts
-        // that invariant.
-        let err = find_zone_idx(&building, None, Some(&ZoneType::Adjacent), 1)
-            .expect_err("an Adjacent zone input must be a typed error");
-        assert!(
-            err.to_string()
-                .contains("Adjacent zone type reached find_zone_idx"),
-            "got: {err}"
+        let boundary = Boundary {
+            interior: hares_types::ZoneRef::modelled("missing_zone"),
+            exterior: hares_types::ZoneRef::Outdoor,
+            ..furniture_boundary("wall_missing", ZoneType::Conditioned)
+        };
+        let err = resolve_interior_zone_idx(&building, &boundary, 1)
+            .expect_err("a boundary naming no modelled zone must fail closed");
+        let text = err.to_string();
+        assert!(text.contains("wall_missing"), "{text}");
+        assert!(text.contains("missing_zone"), "{text}");
+    }
+
+    /// `ZoneRef::Other` fails closed with boundary and raw text context at
+    /// both endpoint-type resolution and interior index resolution.
+    #[test]
+    fn other_zone_ref_fails_closed_with_boundary_context() {
+        let building = minimal_building(
+            vec![zone_for_legacy_type(&ZoneType::Conditioned)],
+            Vec::new(),
+        );
+        let boundary = Boundary {
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Other("Bogus Space".to_string()),
+            ..furniture_boundary("wall_bogus", ZoneType::Conditioned)
+        };
+        let err = boundary_endpoint_zone_types(&building, &boundary)
+            .expect_err("an unrecognised exterior endpoint must fail closed");
+        let text = err.to_string();
+        assert!(text.contains("wall_bogus"), "{text}");
+        assert!(text.contains("Bogus Space"), "{text}");
+
+        let bad_interior = Boundary {
+            interior: hares_types::ZoneRef::Other("Mystery".to_string()),
+            exterior: hares_types::ZoneRef::Outdoor,
+            ..furniture_boundary("wall_mystery", ZoneType::Conditioned)
+        };
+        let err = resolve_interior_zone_idx(&building, &bad_interior, 1)
+            .expect_err("an unrecognised interior endpoint must fail closed");
+        let text = err.to_string();
+        assert!(text.contains("wall_mystery"), "{text}");
+        assert!(text.contains("Mystery"), "{text}");
+    }
+
+    /// An adiabatic exterior endpoint resolves to the interior zone, and the
+    /// normalized endpoint types pair maps it to that zone's derived type.
+    #[test]
+    fn adiabatic_exterior_resolves_to_the_interior_zone() {
+        let building = minimal_building(
+            vec![zone_for_legacy_type(&ZoneType::Conditioned)],
+            Vec::new(),
+        );
+        let boundary = Boundary {
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Adiabatic,
+            ..furniture_boundary("party_wall", ZoneType::Conditioned)
+        };
+        assert_eq!(
+            resolve_exterior(&building, &boundary, 1).expect("adiabatic resolves"),
+            hares_envelope::ExteriorTarget::Zone(0)
+        );
+        let (interior, exterior) =
+            boundary_endpoint_zone_types(&building, &boundary).expect("types resolve");
+        assert_eq!(
+            (interior, exterior),
+            (ZoneType::Conditioned, ZoneType::Conditioned)
         );
     }
 
-    /// `find_zone_idx` with boundary ID resolves the correct zone when two
-    /// zones share the same `ZoneType` but have different `attached_wall_ids`.
-    /// The boundary belonging to zone B (index 1) must map to index 1, not 0.
+    /// Legacy adjacent-to-adjacent labels may normalize to the conditioned
+    /// type only when exactly one conditioned indoor zone exists; a multi-zone
+    /// building has no unambiguous zone for them and fails closed.
     #[test]
-    fn find_zone_idx_disambiguates_shared_zone_type_by_boundary_id() {
-        let zone_a = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec!["WallA".to_string()],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let zone_b = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec!["WallB".to_string()],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
+    fn adjacent_adjacent_endpoints_fail_closed_when_no_sole_conditioned_zone_exists() {
+        let mut zone_a = zone_for_legacy_type(&ZoneType::Conditioned);
+        zone_a.key = hares_types::ZoneKey::from("zone_a");
+        let mut zone_b = zone_for_legacy_type(&ZoneType::Conditioned);
+        zone_b.key = hares_types::ZoneKey::from("zone_b");
         let building = minimal_building(vec![zone_a, zone_b], Vec::new());
+        let boundary = Boundary {
+            interior: hares_types::ZoneRef::Adiabatic,
+            exterior: hares_types::ZoneRef::Adiabatic,
+            ..furniture_boundary("party_floor", ZoneType::Conditioned)
+        };
+        let err = boundary_endpoint_zone_types(&building, &boundary)
+            .expect_err("two conditioned zones leave the adjacent labels ambiguous");
+        let text = err.to_string();
+        assert!(text.contains("party_floor"), "{text}");
+        assert!(text.contains("adjacent"), "{text}");
 
-        // WallA belongs to zone A (index 0).
-        assert_eq!(
-            find_zone_idx(&building, Some("WallA"), Some(&ZoneType::Conditioned), 2).unwrap(),
-            0
+        let single = minimal_building(
+            vec![zone_for_legacy_type(&ZoneType::Conditioned)],
+            Vec::new(),
         );
-        // WallB belongs to zone B (index 1) — must NOT map to zone 0.
         assert_eq!(
-            find_zone_idx(&building, Some("WallB"), Some(&ZoneType::Conditioned), 2).unwrap(),
-            1
+            boundary_endpoint_zone_types(&single, &boundary).expect("sole conditioned zone"),
+            (ZoneType::Conditioned, ZoneType::Conditioned)
         );
     }
 
-    /// `boundary_zone_index` with a zone type that appears twice: the second
-    /// occurrence must not be displaced. Delegates to `find_zone_idx`.
+    /// An indoor-to-indoor partition is recognised by resolved zone indices,
+    /// not by legacy type equality: two zones share the derived Conditioned
+    /// type but remain distinct.
     #[test]
-    fn boundary_zone_index_disambiguates_duplicate_zone_type() {
-        let zone_a = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec!["WallA".to_string()],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let zone_b = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec!["WallB".to_string()],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
+    fn boundary_is_indoor_interzone_distinguishes_same_type_distinct_zones() {
+        let mut zone_a = zone_for_legacy_type(&ZoneType::Conditioned);
+        zone_a.key = hares_types::ZoneKey::from("zone_a");
+        let mut zone_b = zone_for_legacy_type(&ZoneType::Conditioned);
+        zone_b.key = hares_types::ZoneKey::from("zone_b");
         let building = minimal_building(vec![zone_a, zone_b], Vec::new());
-
-        assert_eq!(
-            super::boundary_zone_index(&building, Some("WallA"), Some(&ZoneType::Conditioned), 2,)
-                .unwrap(),
-            0
-        );
-        assert_eq!(
-            super::boundary_zone_index(&building, Some("WallB"), Some(&ZoneType::Conditioned), 2,)
-                .unwrap(),
-            1
-        );
+        assert!(boundary_is_indoor_interzone(
+            &building,
+            0,
+            hares_envelope::ExteriorTarget::Zone(1)
+        ));
+        assert!(!boundary_is_indoor_interzone(
+            &building,
+            0,
+            hares_envelope::ExteriorTarget::Zone(0)
+        ));
+        assert!(!boundary_is_indoor_interzone(
+            &building,
+            0,
+            hares_envelope::ExteriorTarget::Outdoor
+        ));
     }
 
-    /// `find_zone_idx` falls back to type-only matching when boundary ID is
-    /// absent (e.g. for roofs, floors, doors — not tracked in attached_wall_ids).
+    /// Even a zero-zone caller cannot bypass endpoint validation and receive
+    /// a fabricated zone index.
     #[test]
-    fn find_zone_idx_falls_back_to_type_matching_without_boundary_id() {
-        let zone = Zone {
-            zone_type: ZoneType::Attic,
-            floor_area_m2: None,
-            volume_m3: None,
-            attached_wall_ids: vec![],
-            duct_systems: Vec::new(),
-            vented: true,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let building = minimal_building(vec![zone], Vec::new());
-        // No boundary ID provided — uses type-only fallback.
-        assert_eq!(
-            find_zone_idx(&building, None, Some(&ZoneType::Attic), 1).unwrap(),
-            0
-        );
-    }
-
-    /// `find_zone_idx` returns Ok(0) when n_zones is 0 (edge case).
-    #[test]
-    fn find_zone_idx_zero_zones_returns_zero() {
+    fn resolve_interior_zone_idx_zero_zones_still_fails_closed() {
         let building = minimal_building(Vec::new(), Vec::new());
-        assert_eq!(
-            find_zone_idx(&building, Some("W1"), Some(&ZoneType::Conditioned), 0).unwrap(),
-            0
-        );
-    }
-
-    /// `find_zone_idx` errors when zone_type is None: a boundary that names
-    /// no interior zone (and no attached surface to derive one from) has no
-    /// zone to belong to, and zone 0 must not be substituted for it. Doors
-    /// and windows in HPXML legitimately lack explicit interior adjacency;
-    /// the parser derives theirs from their attached surface.
-    #[test]
-    fn find_zone_idx_none_zone_type_errors() {
-        let zone = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec![],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let building = minimal_building(vec![zone], Vec::new());
-        let err = find_zone_idx(&building, Some("Door1"), None, 1)
-            .expect_err("a boundary with no interior zone type must fail the build");
-        let text = err.to_string();
-        assert!(
-            text.contains("Door1") && text.contains("no interior zone"),
-            "the error names the boundary and the missing adjacency: {text}"
-        );
-    }
-
-    /// `find_zone_idx` returns Err when the zone type exists nowhere in the
-    /// building's zone list.
-    #[test]
-    fn find_zone_idx_unmatched_zone_type_returns_error() {
-        let zone = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec![],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let building = minimal_building(vec![zone], Vec::new());
-        let result = find_zone_idx(&building, Some("Roof1"), Some(&ZoneType::Attic), 1);
-        assert!(
-            result.is_err(),
-            "expected Err for unmatched Attic zone type, got {result:?}"
-        );
-    }
-
-    /// `boundary_zone_index` (the wrapper the solver wiring calls) errors
-    /// when zone_type is None, the same rule `find_zone_idx` applies.
-    #[test]
-    fn boundary_zone_index_none_zone_type_errors() {
-        let zone = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec![],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let building = minimal_building(vec![zone], Vec::new());
-        let err = super::boundary_zone_index(&building, Some("Door1"), None, 1)
-            .expect_err("a boundary with no interior zone type must fail the build");
-        let text = err.to_string();
-        assert!(
-            text.contains("Door1") && text.contains("no interior zone"),
-            "the error names the boundary and the missing adjacency: {text}"
-        );
-    }
-
-    /// `boundary_zone_index` returns Err when the zone type has zero matches in
-    /// the building's zone list.
-    #[test]
-    fn boundary_zone_index_unmatched_zone_type_returns_error() {
-        let zone = Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(100.0),
-            attached_wall_ids: vec![],
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        };
-        let building = minimal_building(vec![zone], Vec::new());
-        let result =
-            super::boundary_zone_index(&building, Some("Roof1"), Some(&ZoneType::Attic), 1);
-        assert!(
-            result.is_err(),
-            "expected Err for unmatched Attic zone type, got {result:?}"
-        );
+        let boundary = furniture_boundary("w1", ZoneType::Conditioned);
+        let err = resolve_interior_zone_idx(&building, &boundary, 0)
+            .expect_err("no modelled zone exists to own the boundary");
+        assert!(err.to_string().contains("w1"), "{err}");
+        assert!(err.to_string().contains("conditioned"), "{err}");
     }
 
     /// Build a minimal DefaultsStore for tests that need one.
@@ -6364,8 +6457,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -6375,6 +6468,7 @@ pub(super) mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -6402,7 +6496,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6452,8 +6550,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -6463,6 +6561,7 @@ pub(super) mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -6490,7 +6589,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6536,8 +6639,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -6547,6 +6650,7 @@ pub(super) mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(90.0),
                 framing_factor: None,
@@ -6574,7 +6678,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6615,8 +6723,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(0.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -6626,6 +6734,7 @@ pub(super) mod tests {
                 emittance: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 tilt_deg: Some(0.0),
                 framing_factor: None,
@@ -6653,7 +6762,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6715,8 +6828,8 @@ pub(super) mod tests {
                     azimuth_deg: Some(180.0),
                     assembly_r_value_m2_k_w: None,
                     r_value_layers_m2_k_w: vec![],
-                    interior_zone: Some(ZoneType::Conditioned),
-                    exterior_zone: Some(ZoneType::Outdoor),
+                    interior: hares_types::ZoneRef::modelled("conditioned"),
+                    exterior: hares_types::ZoneRef::Outdoor,
                     material_layers: vec![],
                     construction_type: None,
                     finish_type: None,
@@ -6726,6 +6839,7 @@ pub(super) mod tests {
                     emittance: None,
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     tilt_deg: Some(90.0),
                     framing_factor: None,
@@ -6753,7 +6867,11 @@ pub(super) mod tests {
                 }],
                 ..minimal_building(
                     vec![Zone {
-                        zone_type: ZoneType::Conditioned,
+                        key: hares_types::ZoneKey::from("conditioned"),
+                        kind: hares_types::SpaceKind::Indoor,
+                        conditioning: hares_types::Conditioning::Conditioned,
+                        display_name: None,
+                        residual_partition_mass_area_m2: None,
                         floor_area_m2: Some(100.0),
                         volume_m3: Some(250.0),
                         attached_wall_ids: vec![],
@@ -6823,8 +6941,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -6835,6 +6953,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: None,
@@ -6846,7 +6965,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6894,8 +7017,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![unusable],
                 construction_type: None,
                 finish_type: None,
@@ -6906,6 +7029,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: None,
@@ -6917,7 +7041,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -6960,8 +7088,10 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone,
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: legacy_zone_ref(
+                    &exterior_zone.expect("test boundary names an exterior zone"),
+                ),
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -6972,6 +7102,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: Some(18.0),
@@ -7025,7 +7156,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -7079,8 +7214,8 @@ pub(super) mod tests {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: Some(assembly_r),
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: Vec::new(),
                 construction_type: None,
                 finish_type: None,
@@ -7091,6 +7226,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: Some("__test_no_match__".to_string()),
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 framing_factor: None,
                 perimeter_m: None,
@@ -7102,7 +7238,11 @@ pub(super) mod tests {
             }],
             ..minimal_building(
                 vec![Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: Vec::new(),
@@ -7215,7 +7355,7 @@ pub(super) mod tests {
 
     #[test]
     fn zone_type_to_label_other_is_an_error() {
-        let err = zone_type_to_label("wall_1", Some(&ZoneType::Other("Bogus".to_string())))
+        let err = zone_type_to_label("wall_1", &ZoneType::Other("Bogus".to_string()))
             .expect_err("an unrecognised zone type must be an error, not a substituted label");
         let message = err.to_string();
         assert!(
@@ -7231,66 +7371,32 @@ pub(super) mod tests {
     // ── resolve_exterior tests ────────────────────────────────────────
 
     #[test]
-    fn resolve_exterior_none_maps_to_outdoor() {
+    fn resolve_exterior_unknown_modelled_key_errors_naming_boundary() {
         let building = minimal_building(
-            vec![Zone {
-                zone_type: ZoneType::Conditioned,
-                floor_area_m2: Some(100.0),
-                volume_m3: Some(250.0),
-                attached_wall_ids: Vec::new(),
-                duct_systems: Vec::new(),
-                vented: false,
-                ventilation_ach: None,
-                ventilation_sla: None,
-                height_m: None,
-                hpxml_location: None,
-            }],
+            vec![zone_for_legacy_type(&ZoneType::Conditioned)],
             Vec::new(),
         );
         let boundary = Boundary {
             id: "none_ext".to_string(),
-            boundary_type: BoundaryType::Wall,
-            area_m2: 10.0,
-            azimuth_deg: None,
-            assembly_r_value_m2_k_w: None,
-            r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: None,
-            material_layers: Vec::new(),
-            framing_factor: None,
-            construction_type: None,
-            finish_type: None,
-            insulation_details: None,
-            has_radiant_barrier: false,
-            solar_absorptance: None,
-            emittance: None,
-            tilt_deg: Some(90.0),
-            lut_boundary_name: None,
-            partition_finish: None,
-            floor_or_ceiling: None,
-            perimeter_m: None,
-            perimeter_insulation_r_m2_k_w: None,
-            foundation_depth_m: None,
-            slab_spec: None,
-            foundation_wall_spec: None,
-            subsurface_area_m2: 0.0,
+            exterior: hares_types::ZoneRef::modelled("missing_zone"),
+            ..furniture_boundary("unused", ZoneType::Conditioned)
         };
-        let result = resolve_exterior(&building, &boundary, 1);
-        // An exterior adjacency the boundary neither states nor can derive
-        // from a wall is an error: the pre-fix code defaulted to
-        // Outdoor and the boundary's true adjacency was lost.
-        let err = result.expect_err("a boundary with no exterior zone is an error");
-        assert!(
-            err.to_string().contains("none_ext"),
-            "the error must name the boundary, got: {err}"
-        );
+        let err = resolve_exterior(&building, &boundary, 1)
+            .expect_err("an exterior endpoint naming no modelled zone is an error");
+        let text = err.to_string();
+        assert!(text.contains("none_ext"), "{text}");
+        assert!(text.contains("missing_zone"), "{text}");
     }
 
     #[test]
     fn resolve_exterior_other_maps_to_outdoor() {
         let building = minimal_building(
             vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(100.0),
                 volume_m3: Some(250.0),
                 attached_wall_ids: Vec::new(),
@@ -7310,8 +7416,8 @@ pub(super) mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Other("Foobar".to_string())),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Other("Foobar".to_string()),
             material_layers: Vec::new(),
             framing_factor: None,
             construction_type: None,
@@ -7323,6 +7429,7 @@ pub(super) mod tests {
             tilt_deg: Some(90.0),
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -8734,18 +8841,10 @@ pub(super) mod tests {
     // ── Same-zone fail-closed conversion ───────────────────────────────
 
     fn test_zone(zone_type: ZoneType) -> Zone {
-        Zone {
-            zone_type,
-            floor_area_m2: Some(50.0),
-            volume_m3: Some(120.0),
-            height_m: None,
-            hpxml_location: None,
-            attached_wall_ids: Vec::new(),
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-        }
+        let mut zone = zone_for_legacy_type(&zone_type);
+        zone.floor_area_m2 = Some(50.0);
+        zone.volume_m3 = Some(120.0);
+        zone
     }
 
     fn same_zone_wall(
@@ -8761,8 +8860,8 @@ pub(super) mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(zone.clone()),
-            exterior_zone: Some(zone),
+            interior: legacy_zone_ref(&zone),
+            exterior: legacy_zone_ref(&zone),
             material_layers,
             framing_factor: None,
             construction_type: None,
@@ -8774,6 +8873,7 @@ pub(super) mod tests {
             tilt_deg: Some(90.0),
             lut_boundary_name: lut_boundary_name.map(str::to_string),
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -8901,8 +9001,8 @@ pub(super) mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Conditioned),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::modelled("conditioned"),
                 material_layers: Vec::new(),
                 framing_factor: None,
                 construction_type: None,
@@ -8914,6 +9014,7 @@ pub(super) mod tests {
                 tilt_deg: Some(90.0),
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,

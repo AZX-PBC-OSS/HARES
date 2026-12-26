@@ -506,6 +506,7 @@ mod tests {
             domain_id: SCHEDULE_DOMAIN_ID,
             zone_temperatures_c: Vec::new(),
             custom_payload: Some(vec![0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
         env
     }

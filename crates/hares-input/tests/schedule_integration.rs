@@ -175,6 +175,7 @@ fn base_env(payload: Vec<f64>) -> EnvironmentState {
         domain_id: SCHEDULE_DOMAIN_ID,
         zone_temperatures_c: Vec::new(),
         custom_payload: Some(payload),
+        interzone_exchanges: Vec::new(),
     });
     env
 }
@@ -640,7 +641,14 @@ fn hpxml_appliance_flows_into_scheduled_load_producing_nonzero_gain() {
     // The dwelling's zone map, as assembly injects it: the refrigerator
     // heats the conditioned zone.
     let mut zone_map = hares_types::ZoneMap::new();
-    zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+    zone_map
+        .insert(hares_types::ZoneRecord::new(
+            hares_types::ZoneId(1),
+            "conditioned",
+            hares_types::SpaceKind::Indoor,
+            hares_types::Conditioning::Conditioned,
+        ))
+        .expect("unique conditioned zone");
     config.zone_map = Some(zone_map);
     let mut eq = ScheduledLoad::new(config.clone(), EndUse::REFRIGERATION, "Refrigerator");
     let env = base_env(payload_for_row(&schedule, 0));
@@ -1466,9 +1474,20 @@ fn step_scheduled_load(
 ) -> SteppedLoad {
     let mut config = equipment_config_from_spec(spec);
     let mut zone_map = hares_types::ZoneMap::new();
-    zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
-    zone_map.insert(hares_types::ZoneRole::Garage, ZoneId(1));
-    zone_map.insert(hares_types::ZoneRole::Basement, ZoneId(1));
+    zone_map
+        .insert(hares_types::ZoneRecord::new(
+            ZoneId(1),
+            "conditioned",
+            hares_types::SpaceKind::Indoor,
+            hares_types::Conditioning::Conditioned,
+        ))
+        .expect("unique zone");
+    zone_map
+        .assign_role(hares_types::ZoneRole::Garage, ZoneId(1))
+        .expect("known zone");
+    zone_map
+        .assign_role(hares_types::ZoneRole::Basement, ZoneId(1))
+        .expect("known zone");
     config.zone_map = Some(zone_map);
     let mut load = ScheduledLoad::new(config.clone(), end_use, equipment_type);
     let env = base_env(payload_for_row(schedule, row));

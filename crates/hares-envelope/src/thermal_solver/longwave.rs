@@ -7162,4 +7162,138 @@ mod tests {
             u[1]
         );
     }
+
+    /// A window's exterior sky longwave correction injects into its owning
+    /// zone's sensible column, not the solver's indoor-zone alias, and a
+    /// window exterior surface with no owning-zone entry fails construction.
+    #[test]
+    fn exterior_window_longwave_injects_into_the_windows_own_zone() {
+        use std::collections::HashMap;
+
+        use crate::state_space::{OutputMapping, StateSpaceModel};
+        use crate::thermal_solver::{
+            BoundaryCategory, ExteriorSurfaceInfo, StateSpaceWiring, ThermalSolverConfig,
+        };
+        use hares_types::{ZoneId, ZoneState};
+        use nalgebra::DMatrix;
+
+        let mut env = window_lwr_env();
+        env.zones.push(ZoneState {
+            id: ZoneId(2),
+            temperature_c: 25.0,
+            humidity_ratio: 0.008,
+            volume_m3: 200.0,
+        });
+        let c = 50_000.0;
+        let a_c = DMatrix::from_row_slice(2, 2, &[-1.0 / (2.0 * c), 0.0, 0.0, -1.0 / (2.0 * c)]);
+        let b_c = DMatrix::from_row_slice(
+            2,
+            3,
+            &[1.0 / (2.0 * c), 1.0 / c, 0.0, 1.0 / (2.0 * c), 0.0, 1.0 / c],
+        );
+        let mapping = OutputMapping {
+            output_count: 2,
+            node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+        let surface = ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 1,
+            input_index: 2,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.67,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 25.0,
+            sky_dome_factor: 1.0,
+        };
+        let window_properties = HashMap::from([(
+            100,
+            super::super::config::WindowSolarProperties {
+                shgc: 0.4,
+                winter_shgc: 0.4,
+                u_factor_w_m2_k: 3.0,
+                area_m2: 12.0,
+                transmittance: 0.3,
+                winter_transmittance: 0.3,
+                radiation_frac: 0.2,
+                glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(3.0, 0.4),
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                overhang: None,
+            },
+        )]);
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_properties,
+            window_zone_ids: HashMap::from([(100, ZoneId(2))]),
+            exterior_surfaces: vec![surface],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = crate::thermal_solver::ThermalSolver::new(
+            model.clone(),
+            wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        )
+        .expect("the multi-zone window solver constructs");
+        let mut u = nalgebra::DVector::zeros(3);
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .expect("exterior longwave applies");
+        assert_eq!(u[1].to_bits(), 0.0_f64.to_bits());
+        assert!(
+            u[2] < 0.0,
+            "the owning zone receives the cooling sky correction: {}",
+            u[2]
+        );
+
+        let bad_config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_properties: HashMap::from([(
+                100,
+                super::super::config::WindowSolarProperties {
+                    shgc: 0.4,
+                    winter_shgc: 0.4,
+                    u_factor_w_m2_k: 3.0,
+                    area_m2: 12.0,
+                    transmittance: 0.3,
+                    winter_transmittance: 0.3,
+                    radiation_frac: 0.2,
+                    glazing_curve: hares_physics::solar::GlazingCurve::from_u_shgc(3.0, 0.4),
+                    tilt_deg: 90.0,
+                    azimuth_deg: 180.0,
+                    overhang: None,
+                },
+            )]),
+            window_zone_ids: HashMap::new(),
+            exterior_surfaces: vec![surface],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let err =
+            crate::thermal_solver::ThermalSolver::new(model, wiring, bad_config, 60.0, &env, 22.0)
+                .expect_err("a window with no owning zone must fail construction");
+        assert!(
+            err.to_string().contains("window has no owning zone"),
+            "{err}"
+        );
+    }
 }

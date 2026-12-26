@@ -1,6 +1,6 @@
 //! The zone a scheduled or event-driven load gives its heat to.
 
-use hares_types::{EndUse, EnvironmentState, HaresError, ZoneId, ZoneRole};
+use hares_types::{EndUse, EnvironmentState, HaresError, ZoneId, ZoneMapError, ZoneRole};
 
 use crate::EquipmentConfig;
 use crate::config::KEY_ZONE_ID;
@@ -35,7 +35,16 @@ pub(crate) fn resolve_load_zone(
         None if name.contains("exterior") || name.contains("outdoor") => None,
         None => {
             let role = role_from_name(&name);
-            let zone = config.zone_map.as_ref().and_then(|map| map.get(role));
+            let zone = match config.zone_map.as_ref() {
+                None => None,
+                Some(map) => match map.require(role, "zone load routing") {
+                    Ok(zone) => Some(zone),
+                    Err(ZoneMapError::MissingZoneRole { .. }) => None,
+                    Err(err) => {
+                        return Err(HaresError::Equipment(format!("{}: {err}", config.name)));
+                    }
+                },
+            };
             if zone.is_none() && gives_zone_heat {
                 return Err(HaresError::Equipment(format!(
                     "{}: gives heat to its {role} zone, but the dwelling has no {role} zone \
@@ -68,5 +77,97 @@ fn role_from_name(name_lower: &str) -> ZoneRole {
         ZoneRole::Attic
     } else {
         ZoneRole::Indoor
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use chrono::{FixedOffset, TimeZone};
+
+    use hares_types::{
+        Conditioning, DomainSlots, ElectricalSummary, EndUse, EnvironmentState, GridState,
+        PriceSignal, SpaceKind, WeatherState, ZoneId, ZoneKey, ZoneMap, ZoneRecord, ZoneState,
+    };
+
+    use super::resolve_load_zone;
+    use crate::EquipmentConfig;
+
+    fn environment() -> EnvironmentState {
+        EnvironmentState {
+            zones: vec![
+                ZoneState::new(ZoneId(1), 21.0, 0.008, 200.0),
+                ZoneState::new(ZoneId(2), 21.0, 0.008, 200.0),
+            ],
+            weather: WeatherState::default(),
+            grid: GridState {
+                voltage_pu: 1.0,
+                frequency_hz: 60.0,
+                nominal_frequency_hz: 60.0,
+                island_bus_voltage_pu: None,
+                main_energized_fraction: 1.0,
+                sub_buses: Vec::new(),
+            },
+            domains: DomainSlots::default(),
+            schedule_row: None,
+            unavailable_periods: Default::default(),
+            ambient_other_space_c: Default::default(),
+            equipment_telemetry: HashMap::new(),
+            equipment_core: HashMap::new(),
+            current_time: FixedOffset::east_opt(0)
+                .expect("UTC offset")
+                .with_ymd_and_hms(2026, 1, 1, 0, 0, 0)
+                .single()
+                .expect("valid timestamp"),
+            time_res: chrono::Duration::seconds(60),
+            price_signal: PriceSignal::default(),
+            electrical: ElectricalSummary::default(),
+            dst_offset_secs: 0,
+        }
+    }
+
+    fn load_config(name: &str, map: ZoneMap) -> EquipmentConfig {
+        let mut config = EquipmentConfig::raw(name.to_string(), name.to_string(), HashMap::new());
+        config.zone_map = Some(map);
+        config
+    }
+
+    fn indoor_record(id: u16, key: &str) -> ZoneRecord {
+        ZoneRecord::new(
+            ZoneId(id),
+            ZoneKey::from(key),
+            SpaceKind::Indoor,
+            Conditioning::Conditioned,
+        )
+    }
+
+    #[test]
+    fn resolve_load_zone_fails_closed_on_ambiguous_indoor_role() {
+        let mut map = ZoneMap::new();
+        map.insert(indoor_record(1, "living_a"))
+            .expect("unique zone");
+        map.insert(indoor_record(2, "living_b"))
+            .expect("unique zone");
+        let config = load_config("Cooking Range", map);
+        let err = resolve_load_zone(&config, &EndUse::PLUG_LOADS, true, &environment())
+            .expect_err("an ambiguous indoor role must fail closed");
+        let text = err.to_string();
+        assert!(text.contains("ambiguous zone role Indoor"), "{text}");
+        assert!(text.contains("zone load routing"), "{text}");
+        assert!(text.contains("ZoneId(1)"), "{text}");
+        assert!(text.contains("ZoneId(2)"), "{text}");
+    }
+
+    #[test]
+    fn resolve_load_zone_uses_the_unique_indoor_zone() {
+        let mut map = ZoneMap::new();
+        map.insert(indoor_record(1, "living")).expect("unique zone");
+        let config = load_config("Cooking Range", map);
+        assert_eq!(
+            resolve_load_zone(&config, &EndUse::PLUG_LOADS, true, &environment())
+                .expect("unique indoor role resolves"),
+            Some(ZoneId(1))
+        );
     }
 }
