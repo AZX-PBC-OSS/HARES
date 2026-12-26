@@ -12,13 +12,16 @@ hares-envelope/src/
 ├── thermal_solver/
 │   ├── mod.rs           ThermalSolver struct, DomainSolver impl, resolve() dispatch,
 │   │                    build_input_vector() (environment and port input passes)
-│   ├── config.rs        Config types, EnvelopeComponentGains, wiring indices
+│   ├── config.rs        Config types, DoorwayConfig, EnvelopeComponentGains, wiring indices
 │   ├── initialization.rs Steady-state initialization from outdoor conditions
 │   ├── stepping.rs      resolve_internal() ZOH step, full-column Woodbury coupling
+│   ├── doorway.rs       Step-start doorway mixing operator and InterzoneExchange publication
+│   ├── ideal_multi_zone.rs  Coupled K x K ideal-HVAC back-solve over the step operator
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
 │   ├── ports.rs         Thermal-port convective, radiant, and shortwave inputs
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
 │   └── infiltration.rs  InfiltrationCoupling: conductance + forcing for per-step coupling
+├── interzone_mixing.rs  Brown-Solvason doorway flow, flat SPD/LU solvers, mixing Laplacian
 ├── boundary_rc.rs       Building geometry → RC network assembly
 ├── rc_network.rs        RCNetwork graph → Kirchhoff A_c/B_ext matrices
 ├── state_space.rs       ZOH discretization, full-column Woodbury coupling, matrix exponential, stepping
@@ -221,6 +224,23 @@ parity cases, and (4) performance assessment of the implicit base solve and
 coupling factorization.
 
 ---
+
+## Inter-Zone Doorway Mixing
+
+`DoorwayConfig` connections are evaluated once at step start from the
+step-start zone temperatures with the Brown and Solvason (1962) doorway law,
+dry-air-basis density from `moist_air_density_kg_m3`, standard gravity, and the
+default sharp-edged discharge coefficient `0.60`. The sensible conductance
+`h_mix = rho_da * cp * Q_vol` is evaluated directly without dividing by the
+temperature difference, so equal zone temperatures yield exact zero flow and
+conductance. The frozen conductances and the fixed operator's Green's vectors
+form an `E x E` doorway system (`thermal_solver/doorway.rs`) that composes
+simultaneously with both the full-column Woodbury step and the experimental
+`PerStepTarp` diagonal step. Thermal steps publish typed `InterzoneExchange`
+records with committed sensible flows; `HumiditySolver` consumes those shared
+dry-air mass flows in a simultaneous SPD M-matrix moisture solve with
+post-solve saturation clamping. Single-zone runs with no doorway connections
+keep the untouched scalar paths bit-for-bit.
 
 ## Per-Timestep Resolve Flow
 
@@ -554,8 +574,11 @@ exchange_w = Σ_j scale·(A_d − I)[zone, j]·T_j^n
 residual   = stored_w − exchange_w
 ```
 The Woodbury path absorbs the committed coupling corrections into the
-effective input vector `u_eff`; the legacy `PerStepTarp` path adds its
-diagonal terms `scale·(f − d·(T_z^n + T_z^{n+1}))` instead.
+effective input vector `u_eff`. When doorway mixing is active, both paths
+also include the committed doorway response `G f`. The legacy `PerStepTarp`
+path evaluates its fixed diagonal terms at the pre-doorway base state
+`T_base = T_z^{n+1} - G f`, using `scale·(f − d·(T_z^n + T_base))`, and then
+adds the doorway response separately.
 
 `exchange_w` reads the active model variant's precomputed row
 (`scale·(A_d − I)[zone, :]` and the driving-temperature `B_eff` columns),
@@ -609,9 +632,13 @@ the step's active coupling operator:
 - **Uncoupled** (no couplings): `solve_uncoupled_tail()` uses the base ZOH
   `B_d` column directly.
 
-All three paths solve a single linear equation for the HVAC input index that
-drives the zone output to the setpoint. The absolute column value is then
-reduced to the HVAC's own share by subtracting the current step's non-port
+All three scalar paths solve a single linear equation for the HVAC input index
+that drives the zone output to the setpoint; multi-zone and doorway-coupled
+targets instead use `solve_ideal_capacities_for_targets()`, which reuses the
+step's fixed-plus-doorway operator to solve all unique zone targets jointly
+through a pivoted `K x K` sensitivity matrix, resolving comfort bands and
+rejecting conflicting same-zone targets fail-closed. The absolute column value
+is then reduced to the HVAC's own share by subtracting the current step's non-port
 environmental zone-column injection (window solar, exterior-skin share,
 interior ScriptF longwave) and the non-HVAC port input vector: the prepare
 build's convective, radiant, and shortwave port contributions across every
@@ -648,8 +675,8 @@ radiative warm starts, so correcting the input and retrying does not reuse a
 surface state produced by the failed build. `DomainSolver::resolve` wraps its
 prepare and integrate phases in one transaction: if either phase fails, it
 restores the committed state captured at resolve entry, including the
-non-port environmental share and other solve-read state, so the
-untouched-state contract holds at the public boundary as well. Per-step
+non-port environmental share, doorway mixing state, and other solve-read
+state, so the untouched-state contract holds at the public boundary as well. Per-step
 diagnostic and reusable scratch buffers may be rebuilt on that retry; they are
 not committed thermal state.
 
@@ -691,6 +718,9 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl, `build_input_vector()` |
 | `hares-envelope/src/thermal_solver/config.rs` | Config types, EnvelopeComponentGains, wiring |
 | `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), full-column Woodbury ZOH step |
+| `hares-envelope/src/thermal_solver/doorway.rs` | Doorway mixing operator, combined balance terms, exchange publication |
+| `hares-envelope/src/thermal_solver/ideal_multi_zone.rs` | Coupled K x K ideal-HVAC back-solve and comfort-band active set |
+| `hares-envelope/src/interzone_mixing.rs` | Brown-Solvason doorway flow, flat Cholesky/LU solvers, mixing Laplacian |
 | `hares-envelope/src/thermal_solver/ports.rs` | Thermal-port convective, radiant, and shortwave input application |
 | `hares-envelope/src/thermal_solver/longwave.rs` | Exterior iterative + interior LWR application |
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |

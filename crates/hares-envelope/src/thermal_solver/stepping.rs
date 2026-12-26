@@ -372,6 +372,7 @@ impl ThermalSolver {
         work.config.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
         work.active_flow_model = None;
         work.invalidate_woodbury_factorization();
+        work.reset_doorway_mixing_state();
         work.invalidate_shared_prefix();
         // The shared iterative LWR path reads irradiance through these slots.
         // Use a compact design-day vector containing only iterative opaque
@@ -1012,6 +1013,21 @@ impl ThermalSolver {
         else {
             return 0.0;
         };
+        if self.doorway_mixing_active() {
+            return match self.solve_ideal_capacity_doorway_coupled(zone, target_c) {
+                Ok(capacity) => capacity,
+                Err(err) => {
+                    tracing::warn!(
+                        zone_id = zone.0,
+                        target_c,
+                        error = %err,
+                        "solve_ideal_capacity_for_target: doorway-coupled joint solve failed, \
+                         returning 0"
+                    );
+                    0.0
+                }
+            };
+        }
 
         let has_diag = !self.diag_coupling_buf.is_empty();
         let legacy_result = if has_diag {
@@ -1299,6 +1315,7 @@ impl ThermalSolver {
     pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
         use crate::state_space::{ColumnCoupling, coalesce_validated_column_couplings};
 
+        self.invalidate_doorway_operator();
         if self.raw_coupling_buf.capacity() < self.max_column_couplings
             || self.coupling_buf.capacity() < self.max_column_couplings
             || self.last_coupling.capacity() < self.max_column_couplings
@@ -1678,7 +1695,10 @@ impl ThermalSolver {
     /// carries the production coupled operator and is advanced by each
     /// sequential contraction, matching the operator the step applies to the
     /// corrected inputs.
-    fn floor_buoyancy_fluxes(&mut self, u: &DVector<f64>) -> std::result::Result<(), HaresError> {
+    pub(super) fn floor_buoyancy_fluxes(
+        &mut self,
+        u: &DVector<f64>,
+    ) -> std::result::Result<(), HaresError> {
         self.floor_buoyancy_base_next_into(u)?;
         self.floor_buoyancy_surface_fluxes(u)
     }
@@ -1715,34 +1735,40 @@ impl ThermalSolver {
                 &self.legacy_coupling_buf,
                 d_agg,
             );
-            return Ok(());
+        } else {
+            self.floor_buoyancy_d_agg.fill(0.0);
+            if self.coupling_buf.is_empty() || self.coupling_is_inert {
+                let n_x = self.solve_scratch.n_x();
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.step_from_nx_into(n_x, u, &mut self.floor_buoyancy_base_next);
+            } else {
+                let result = {
+                    let n_x = self.solve_scratch.n_x();
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.step_with_column_coupling_from_nx_into(
+                        n_x,
+                        u,
+                        &mut self.floor_buoyancy_base_next,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                result.map_err(|err| {
+                    HaresError::Envelope(format!(
+                        "floor buoyancy base next-state step failed: {err}"
+                    ))
+                })?;
+            }
         }
-        self.floor_buoyancy_d_agg.fill(0.0);
-        if self.coupling_buf.is_empty() || self.coupling_is_inert {
-            let n_x = self.solve_scratch.n_x();
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_from_nx_into(n_x, u, &mut self.floor_buoyancy_base_next);
-            return Ok(());
-        }
-        let result = {
-            let n_x = self.solve_scratch.n_x();
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_with_column_coupling_from_nx_into(
-                n_x,
-                u,
-                &mut self.floor_buoyancy_base_next,
-                &mut self.woodbury_scratch,
-            )
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!("floor buoyancy base next-state step failed: {err}"))
-        })
+        let mut base_next = std::mem::take(&mut self.floor_buoyancy_base_next);
+        let result = self.apply_doorway_operator_to_base(&mut base_next);
+        self.floor_buoyancy_base_next = base_next;
+        result
     }
 
     /// Builds `floor_buoyancy_base_next` from an already-computed
@@ -1771,29 +1797,35 @@ impl ThermalSolver {
                 &self.legacy_coupling_buf,
                 d_agg,
             );
-            return Ok(());
+        } else {
+            self.floor_buoyancy_d_agg.fill(0.0);
+            if self.coupling_buf.is_empty() || self.coupling_is_inert {
+                let rhs = self.solve_scratch.rhs();
+                self.floor_buoyancy_base_next.copy_from(rhs);
+            } else {
+                let result = {
+                    let rhs = self.solve_scratch.rhs();
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.step_with_column_coupling_from_raw_into(
+                        rhs,
+                        &mut self.floor_buoyancy_base_next,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                result.map_err(|err| {
+                    HaresError::Envelope(format!(
+                        "floor buoyancy base next-state step failed: {err}"
+                    ))
+                })?;
+            }
         }
-        self.floor_buoyancy_d_agg.fill(0.0);
-        if self.coupling_buf.is_empty() || self.coupling_is_inert {
-            self.floor_buoyancy_base_next
-                .copy_from(self.solve_scratch.rhs());
-            return Ok(());
-        }
-        let result = {
-            let rhs = self.solve_scratch.rhs();
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_with_column_coupling_from_raw_into(
-                rhs,
-                &mut self.floor_buoyancy_base_next,
-                &mut self.woodbury_scratch,
-            )
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!("floor buoyancy base next-state step failed: {err}"))
-        })
+        let mut base_next = std::mem::take(&mut self.floor_buoyancy_base_next);
+        let result = self.apply_doorway_operator_to_base(&mut base_next);
+        self.floor_buoyancy_base_next = base_next;
+        result
     }
 
     /// Fills `floor_buoyancy_response_buf` with the next-state response of a
@@ -1815,39 +1847,38 @@ impl ThermalSolver {
             })?,
             None => &response.d_base,
         };
+        let mut output = std::mem::take(&mut self.floor_buoyancy_response_buf);
         if self.diag_coupling_buf.is_empty()
             && (self.coupling_buf.is_empty() || self.coupling_is_inert)
         {
-            self.floor_buoyancy_response_buf.copy_from(raw);
-            return Ok(());
-        }
-        if !self.diag_coupling_buf.is_empty() {
+            output.copy_from(raw);
+        } else if !self.diag_coupling_buf.is_empty() {
             for row in 0..self.model.state_dim() {
                 let damp = self.floor_buoyancy_d_agg[row];
-                self.floor_buoyancy_response_buf[row] = if damp != 0.0 {
+                output[row] = if damp != 0.0 {
                     raw[row] / (1.0 + damp)
                 } else {
                     raw[row]
                 };
             }
-            return Ok(());
-        }
-        let result = {
-            let model = match active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
+        } else {
+            let result = {
+                let model = match active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.column_coupling_response_into(raw, &mut output, &mut self.woodbury_scratch)
             };
-            model.column_coupling_response_into(
-                raw,
-                &mut self.floor_buoyancy_response_buf,
-                &mut self.woodbury_scratch,
-            )
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!(
-                "floor buoyancy transfer response failed for surface {surface_idx}: {err}"
-            ))
-        })
+            if let Err(err) = result {
+                self.floor_buoyancy_response_buf = output;
+                return Err(HaresError::Envelope(format!(
+                    "floor buoyancy transfer response failed for surface {surface_idx}: {err}"
+                )));
+            }
+        }
+        let doorway = self.apply_doorway_operator_to_base(&mut output);
+        self.floor_buoyancy_response_buf = output;
+        doorway
     }
 
     /// Runs the sequential per-surface buoyancy balance against the current
@@ -2309,6 +2340,7 @@ impl ThermalSolver {
     ) -> Result<(), HaresError> {
         let previous_active_flow_model = self.active_flow_model;
         self.save_lwr_warm_starts();
+        self.save_doorway_mixing();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_trial_u
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2329,6 +2361,7 @@ impl ThermalSolver {
         // previously committed operator.
         self.active_flow_model = previous_active_flow_model;
         self.restore_lwr_warm_starts();
+        self.restore_doorway_mixing();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u
                 .copy_from(&self.floor_buoyancy_trial_u);
@@ -2362,6 +2395,7 @@ impl ThermalSolver {
             .copy_from_slice(&self.ext_temps_save_buf);
 
         self.build_coupling()?;
+        self.refresh_doorway_mixing(env)?;
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
         // zone-column result is the pre-transfer value the integration then
         // projects, so the nonlinear transfer is not counted twice. The raw
@@ -2495,6 +2529,7 @@ impl ThermalSolver {
         let previous_active_flow_model = self.active_flow_model;
         let previous_input_phase = self.input_phase;
         self.save_lwr_warm_starts();
+        self.save_doorway_mixing();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u_save_buf
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2538,6 +2573,7 @@ impl ThermalSolver {
         self.active_flow_model = previous_active_flow_model;
         self.input_phase = previous_input_phase;
         self.restore_lwr_warm_starts();
+        self.restore_doorway_mixing();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u
                 .copy_from(&self.floor_buoyancy_pre_u_save_buf);
@@ -2588,6 +2624,9 @@ impl ThermalSolver {
         // below, so the cached `N·x` survives into the step and balance; the
         // step's token check guards a model switch from `build_input_vector`.
         self.invalidate_solve_prefix();
+        if self.input_phase != ThermalInputPhase::Prepared {
+            self.refresh_doorway_mixing(env)?;
+        }
 
         // Save pre-step exterior surface temperatures so an error before the
         // step commits never advances the checkpointed `lwr_t_prev_c` warm
@@ -2736,6 +2775,16 @@ impl ThermalSolver {
                 self.woodbury_scratch.commit_step_products();
             }
         }
+        // The staged floor-buoyancy base state already carries the doorway
+        // operator; every other branch formed the fixed-operator base and
+        // completes the combined step here.
+        let base_has_doorway = buoyancy_base_next_valid && self.diag_coupling_buf.is_empty();
+        if !self.doorway_connections.is_empty() && !base_has_doorway {
+            let mut next = std::mem::take(&mut self.rhs_buf);
+            let result = self.apply_doorway_operator_to_base(&mut next);
+            self.rhs_buf = next;
+            result?;
+        }
 
         std::mem::swap(&mut self.x, &mut self.rhs_buf);
         *state_swapped = true;
@@ -2768,7 +2817,15 @@ impl ThermalSolver {
 
             let has_diag = !self.diag_coupling_buf.is_empty();
             let column_coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
-            if !column_coupled && !has_diag {
+            if self.doorway_operator_active {
+                let x_prev = std::mem::take(&mut self.rhs_buf);
+                let terms = self.combined_balance_terms_w(&u, &x_prev);
+                self.rhs_buf = x_prev;
+                let (external_w, internal_w, affine_w) = terms?;
+                self.thermal_balance_q_gains.push(external_w);
+                self.thermal_balance_q_gains.push(affine_w);
+                self.thermal_balance_q_loss = -internal_w;
+            } else if !column_coupled && !has_diag {
                 // Uncoupled step: external = B_d*u, internal = (A_d-I)*x_prev.
                 // The zero-state input product reuses the model's precomputed
                 // `N*0` so the control path stays bitwise with the uncoupled
@@ -2849,7 +2906,13 @@ impl ThermalSolver {
                     None => &self.model,
                 };
                 model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
-                if self.diag_coupling_buf.is_empty()
+                if !self.doorway_connections.is_empty() {
+                    let b_u_port = std::mem::take(&mut self.balance_buf_b);
+                    let response = self.fixed_linear_response_into(&b_u_port, &mut b_d_port);
+                    self.balance_buf_b = b_u_port;
+                    response?;
+                    self.apply_doorway_operator_to_base(&mut b_d_port)?;
+                } else if self.diag_coupling_buf.is_empty()
                     && (self.coupling_buf.is_empty() || self.coupling_is_inert)
                 {
                     model.step_u_only_into(&u_port, &mut b_d_port);
@@ -3018,6 +3081,17 @@ impl ThermalSolver {
                 }
             }
             let scale = c_zone / self.dt_s;
+            let n_states = self.model.state_dim();
+            let mut doorway_response = 0.0;
+            if self.doorway_operator_active {
+                for (edge, connection) in self.doorway_connections.iter().enumerate() {
+                    let h_mix = self.last_mixing[edge].sensible_conductance_w_k;
+                    let injection_w =
+                        h_mix * (self.x[connection.state_b] - self.x[connection.state_a]);
+                    doorway_response +=
+                        self.doorway_g_buf[edge * n_states + zone_state_idx] * injection_w;
+                }
+            }
             if self.diag_coupling_buf.is_empty() {
                 // Full-column Woodbury closure. The step is
                 // `x_next = A_d x_prev + B_d (u + sum_k q_k e_{c_k})`, so the
@@ -3054,14 +3128,16 @@ impl ThermalSolver {
                     );
             } else {
                 // Legacy PerStepTarp diagonal operator:
-                // `(I + D)·x_next = (N − D)·x_prev + B_eff·u + f`, so each
+                // `(I + D)·x_base = (N − D)·x_prev + B_eff·u + f`, so each
                 // entry `(idx, d, f)` at this node contributes
-                // `scale·(f − d·(t_prev + t_next))` to `stored_w`.
+                // `scale·(f − d·(t_prev + t_base))` to the fixed-operator
+                // storage. The doorway response is added separately below.
+                let t_base = t_next - doorway_response;
                 let coupled_w: f64 = self
                     .legacy_coupling_buf
                     .iter()
                     .filter(|&&(idx, _, _)| idx == zone_state_idx)
-                    .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_next)))
+                    .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_base)))
                     .sum();
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -3073,6 +3149,12 @@ impl ThermalSolver {
                 let direct_input_w = u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
                 let terms_w = direct_input_w + exchange_w + coupled_w;
                 self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+            }
+            if self.doorway_operator_active {
+                // The fixed-operator accounting above excludes the committed
+                // doorway correction `G f`, reconstructed from the post-step
+                // zone states and the fixed operator's Green's vectors.
+                self.component_gains.zone_air_balance_residual_w -= scale * doorway_response;
             }
         }
 
@@ -3291,6 +3373,7 @@ impl ThermalSolver {
             self.last_diag_coupling = None;
         }
         self.u_buf = u;
+        self.commit_doorway_sensible_flows();
 
         let y_next = std::mem::replace(&mut self.y_buf, DVector::zeros(0));
         self.format_domain_update(&y_next, latent_by_zone, out);
@@ -3618,6 +3701,12 @@ impl ThermalSolver {
         backup.active_flow_model = self.active_flow_model;
         backup.input_phase = self.input_phase;
         backup.last_prepared_natural_vent_flow_m3_s = self.last_prepared_natural_vent_flow_m3_s;
+        for (save, live) in backup.doorway_mixing.iter_mut().zip(&self.last_mixing) {
+            save.open_fraction = live.open_fraction;
+            save.volume_flow_m3_s = live.volume_flow_m3_s;
+            save.mass_flow_kg_s = live.mass_flow_kg_s;
+            save.sensible_conductance_w_k = live.sensible_conductance_w_k;
+        }
     }
 
     #[inline(never)]
@@ -3707,6 +3796,13 @@ impl ThermalSolver {
             None => self.diag_coupling_buf.clear(),
         }
         self.last_prepared_natural_vent_flow_m3_s = backup.last_prepared_natural_vent_flow_m3_s;
+        for (live, save) in self.last_mixing.iter_mut().zip(&backup.doorway_mixing) {
+            live.open_fraction = save.open_fraction;
+            live.volume_flow_m3_s = save.volume_flow_m3_s;
+            live.mass_flow_kg_s = save.mass_flow_kg_s;
+            live.sensible_conductance_w_k = save.sensible_conductance_w_k;
+        }
+        self.invalidate_doorway_operator();
         self.non_port_zone_input_buf.clear();
         self.non_hvac_port_input_buf.fill(0.0);
         self.raw_coupling_buf.clear();

@@ -1636,6 +1636,7 @@ pub(crate) fn build_default_solvers(
         interior_lwr_method,
         soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
         ground_domains,
+        multi_zone: building.is_multi_zone(),
         ..ThermalSolverConfig::new(indoor.id)
     };
     for (zone_idx, zone) in env.zones.iter().enumerate() {
@@ -2796,7 +2797,7 @@ pub(crate) fn build_default_solvers(
             resolved_natural_ventilation = Some(crate::resolved::resolved_natural_ventilation(
                 &config, &assembled,
             ));
-            thermal_cfg.natural_ventilation = Some(config);
+            thermal_cfg.natural_ventilation = vec![(indoor.id, config)];
         }
     }
 

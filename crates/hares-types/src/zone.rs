@@ -152,7 +152,7 @@ pub enum ZoneMapError {
 
 /// One inter-zone air exchange evaluated for a step: a doorway or other opening
 /// coupling two modelled zones.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct InterzoneExchange {
     /// Stable opening or connection identifier.
     pub connection_id: String,
@@ -171,6 +171,34 @@ pub struct InterzoneExchange {
     /// Water-vapour mass flow carried by the exchange [kg/s], when the
     /// humidity solver evaluated it.
     pub moisture_mass_flow_kg_s: Option<f64>,
+}
+
+impl Clone for InterzoneExchange {
+    fn clone(&self) -> Self {
+        Self {
+            connection_id: self.connection_id.clone(),
+            from_zone: self.from_zone,
+            to_zone: self.to_zone,
+            open_fraction: self.open_fraction,
+            volume_flow_m3_s: self.volume_flow_m3_s,
+            mass_flow_kg_s: self.mass_flow_kg_s,
+            sensible_w: self.sensible_w,
+            moisture_mass_flow_kg_s: self.moisture_mass_flow_kg_s,
+        }
+    }
+
+    /// Reuses the connection-id string allocation when its capacity suffices,
+    /// so the per-step `DomainUpdate::clone_from` publish allocates nothing.
+    fn clone_from(&mut self, source: &Self) {
+        self.connection_id.clone_from(&source.connection_id);
+        self.from_zone = source.from_zone;
+        self.to_zone = source.to_zone;
+        self.open_fraction = source.open_fraction;
+        self.volume_flow_m3_s = source.volume_flow_m3_s;
+        self.mass_flow_kg_s = source.mass_flow_kg_s;
+        self.sensible_w = source.sensible_w;
+        self.moisture_mass_flow_kg_s = source.moisture_mass_flow_kg_s;
+    }
 }
 
 #[cfg(test)]

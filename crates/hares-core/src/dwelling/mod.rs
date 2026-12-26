@@ -8080,7 +8080,34 @@ impl Dwelling {
                 }
             }
         }
+        let mut network_interzone_moisture_kg = 0.0_f64;
         for zone in &self.latest_env.zones {
+            let interzone_net_rate: f64 = self
+                .latest_env
+                .domains
+                .humidity
+                .get()
+                .map(|update| {
+                    update
+                        .interzone_exchanges
+                        .iter()
+                        .filter_map(|exchange| {
+                            exchange.moisture_mass_flow_kg_s.map(|rate| {
+                                (
+                                    exchange.to_zone == zone.id,
+                                    exchange.from_zone == zone.id,
+                                    rate,
+                                )
+                            })
+                        })
+                        .map(|(into_to, out_of_from, rate)| {
+                            (if into_to { rate } else { 0.0 })
+                                - (if out_of_from { rate } else { 0.0 })
+                        })
+                        .sum::<f64>()
+                })
+                .unwrap_or(0.0);
+            network_interzone_moisture_kg += dt_s * interzone_net_rate;
             let w_new = self.humidity_solver.humidity_ratio(zone.id);
             let w_old = self
                 .prev_humidity_ratios
@@ -8176,7 +8203,13 @@ impl Dwelling {
             // formula: actual_dW = total_moisture_effect / (rho * V * M).
             // For the semi-implicit case the relationship still holds because all
             // moisture effect terms go through the same effective mass denominator.
-            let expected_balance_kg = independent_physical_kg / moisture_mult;
+            let alpha = if m_dot_inf > 0.0 {
+                m_dot_inf * dt_s / (rho_air * zone.volume_m3 * moisture_mult)
+            } else {
+                0.0
+            };
+            let expected_balance_kg = independent_physical_kg / moisture_mult
+                + dt_s * interzone_net_rate / (moisture_mult * (1.0 + alpha));
 
             checker.check_moisture(
                 independent_physical_kg,
@@ -8217,6 +8250,16 @@ impl Dwelling {
                     condensation_kg,
                 });
             }
+        }
+        // Whole-network inter-zone moisture conservation: every connection's
+        // signed moisture flow enters one zone and leaves the other, so the
+        // network sum over all zones and connections is zero.
+        if network_interzone_moisture_kg.abs() > 1e-14 {
+            return Err(HaresError::InvariantViolation {
+                check_name: "moisture_interzone_network".to_string(),
+                value: network_interzone_moisture_kg,
+                tolerance: 1e-14,
+            });
         }
         Ok(())
     }

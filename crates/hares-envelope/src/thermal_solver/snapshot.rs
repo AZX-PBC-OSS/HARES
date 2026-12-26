@@ -844,6 +844,7 @@ impl ThermalSolver {
             }
         }
         self.invalidate_woodbury_factorization();
+        self.invalidate_doorway_operator();
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self

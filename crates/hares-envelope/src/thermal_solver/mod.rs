@@ -34,7 +34,9 @@
 //!   driven by `outdoor_temp_c`, unaffected by ground temperature.
 
 mod config;
+mod doorway;
 mod ground;
+mod ideal_multi_zone;
 mod infiltration;
 mod initialization;
 mod input_cache;
@@ -46,6 +48,7 @@ mod snapshot;
 mod solar;
 mod stepping;
 
+pub use ideal_multi_zone::IdealCapacityRequest;
 pub use snapshot::{
     GroundDomainSnapshot, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot,
 };
@@ -53,14 +56,14 @@ pub use stepping::SiteLocation;
 
 pub(crate) use config::Result;
 pub use config::{
-    AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
-    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, GroundDomainInitialization,
-    GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod,
-    InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
-    MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
-    StateSpaceWiring, ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare,
-    WindowSolarProperties,
+    AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
+    DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, FilmCoefficientModel,
+    FloorBuoyancySurface, GroundDomainInitialization, GroundInterface,
+    GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionInjection,
+    InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
+    KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
+    NaturalVentilationPolicy, StateSpaceWiring, ThermalSolverConfig, ThermalSolverError,
+    WindowDiffuseShare, WindowSolarProperties,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -76,6 +79,7 @@ use hares_types::{
 };
 use nalgebra::DVector;
 
+use crate::interzone_mixing::{InterzoneMixingRecord, PivotedLu};
 use crate::state_space::{
     ColumnCoupling, MAX_STACK_COUPLINGS, SolveScratch, StateSpaceModel, WoodburyScratch,
 };
@@ -261,6 +265,24 @@ struct ThermalResolveBackup {
     non_port_zone_input_w: Vec<(ZoneId, f64)>,
     ideal_capacity_degraded_zones: HashSet<ZoneId>,
     last_prepared_natural_vent_flow_m3_s: f64,
+    doorway_mixing: Vec<InterzoneMixingRecord>,
+}
+
+/// Construction-time geometry and connectivity of one configured doorway.
+/// Its step-start flow state lives in `ThermalSolver::last_mixing`, in the
+/// same order.
+#[derive(Debug, Clone)]
+struct DoorwayConnection {
+    connection_id: String,
+    zone_a: ZoneId,
+    zone_b: ZoneId,
+    state_a: usize,
+    state_b: usize,
+    input_col_a: usize,
+    input_col_b: usize,
+    width_m: f64,
+    height_m: f64,
+    discharge_coefficient: f64,
 }
 
 /// Solver-owned snapshot-validation scratch. `ThermalSolver` is `Sync` through
@@ -432,6 +454,75 @@ pub struct ThermalSolver {
     /// integrated step, persisted alongside the column couplings when the
     /// experimental model is configured.
     last_diag_coupling: Option<Vec<(usize, f64, f64)>>,
+    /// Configured doorway connections, parallel to `last_mixing`.
+    doorway_connections: Vec<DoorwayConnection>,
+    /// Step-start frozen doorway mixing state, parallel to
+    /// `doorway_connections`. This is the in-memory `last_mixing` seam the
+    /// snapshot-persistence slice will serialize; no schema version changes
+    /// here.
+    last_mixing: Vec<InterzoneMixingRecord>,
+    /// Backup of `last_mixing`'s numeric fields for transactional prepare and
+    /// integrate rollback.
+    doorway_mixing_save_buf: Vec<InterzoneMixingRecord>,
+    /// Committed sensible doorway heat flow from `from_zone` to `to_zone`
+    /// [W], parallel to `doorway_connections`, published on the thermal
+    /// `InterzoneExchange` records.
+    doorway_sensible_w_buf: Vec<f64>,
+    /// Flat linear-response vectors `g_e = Lin(B[:, c_a] - B[:, c_b])`
+    /// for every doorway, row-major `E x N`, allocated once.
+    doorway_g_buf: Vec<f64>,
+    /// Flat `E x E` doorway coupling matrix scratch, allocated once.
+    doorway_k_buf: Vec<f64>,
+    /// Doorway flow unknowns/rhs scratch, length `E`.
+    doorway_rhs_buf: Vec<f64>,
+    /// Reusable state-vector scratch for doorway operator assembly and
+    /// response evaluation.
+    doorway_raw_buf: DVector<f64>,
+    doorway_response_buf: DVector<f64>,
+    /// Scratch vectors for the combined affine balance decomposition when
+    /// doorway mixing is active.
+    combined_balance_ext: DVector<f64>,
+    combined_balance_int: DVector<f64>,
+    combined_balance_aff: DVector<f64>,
+    combined_balance_tmp: DVector<f64>,
+    /// Pivoted general solver over the `E x E` doorway coupling system.
+    doorway_lu: PivotedLu,
+    /// Whether the cached doorway Green's vectors and factorization match the
+    /// current step operator.
+    doorway_operator_valid: bool,
+    /// Whether any configured doorway has a positive step-start conductance.
+    doorway_operator_active: bool,
+    /// Flat `K x K` ideal-capacity sensitivity matrix scratch for the coupled
+    /// multi-zone target solve, sized to the zone solve count.
+    ideal_gain_matrix: Vec<f64>,
+    /// Compact active-set system matrix scratch for the band back-solve.
+    ideal_system_matrix: Vec<f64>,
+    /// Pivoted general solver over the `K x K` ideal-capacity system.
+    ideal_gain_lu: PivotedLu,
+    /// Unique target zones in first-seen request order and their solver
+    /// zone-solve-index positions.
+    ideal_request_zones: Vec<ZoneId>,
+    ideal_order: Vec<usize>,
+    ideal_active_order: Vec<usize>,
+    /// Per-request target arrays, in first-seen order.
+    ideal_base_temps: Vec<f64>,
+    ideal_final_temps: Vec<f64>,
+    ideal_capacities: Vec<f64>,
+    ideal_neutral_buf: Vec<f64>,
+    ideal_targets: Vec<f64>,
+    ideal_heat_bounds: Vec<f64>,
+    ideal_cool_bounds: Vec<f64>,
+    ideal_target_kind: Vec<u8>,
+    ideal_active: Vec<bool>,
+    ideal_rhs_buf: Vec<f64>,
+    ideal_single_out_buf: Vec<(ZoneId, f64)>,
+    ideal_base_state: DVector<f64>,
+    ideal_raw_buf: DVector<f64>,
+    ideal_response_buf: DVector<f64>,
+    ideal_floor_trial_u: DVector<f64>,
+    ideal_floor_coeff: Vec<f64>,
+    ideal_floor_flux: Vec<f64>,
+    ideal_floor_flux_next: Vec<f64>,
     /// Per-exterior-surface converged surface temperatures [°C] for LWR continuity.
     /// Indexed parallel to `config.exterior_surfaces`.
     exterior_surface_temps: Vec<f64>,
@@ -1393,6 +1484,7 @@ impl ThermalSolver {
         self.last_prepared_natural_vent_flow_m3_s = 0.0;
         self.last_prepared_duct_step_context =
             hares_physics::duct_model::DuctStepContext::default();
+        self.reset_doorway_mixing_state();
     }
 
     /// The non-air RC thermal mass node ids this solver's state vector
@@ -2221,7 +2313,7 @@ impl ThermalSolver {
                     || (zone.id == config.indoor_zone_id
                         && (config.ventilation_flow_m3_s != 0.0
                             || config.ventilation.flow_schedule_col.is_some()
-                            || config.natural_ventilation.is_some()
+                            || config.primary_natural_ventilation().is_some()
                             || config.supply_duct_leakage_m3_s != 0.0
                             || config.return_duct_leakage_m3_s != 0.0));
                 if !zone_has_airflow {
@@ -2733,6 +2825,168 @@ impl ThermalSolver {
             .collect();
         zone_sensible_columns.sort_by_key(|(zone, _)| *zone);
 
+        if let Some((zone, _)) = config
+            .natural_ventilation
+            .iter()
+            .find(|(zone, _)| *zone != config.indoor_zone_id)
+        {
+            return Err(ThermalSolverError::Configuration(format!(
+                "natural ventilation is configured for zone {} but multi-zone natural \
+                 ventilation is not supported yet; only the primary indoor zone {} may \
+                 declare it",
+                zone.0, config.indoor_zone_id.0
+            )));
+        }
+
+        let doorway_connections: Vec<DoorwayConnection> = config
+            .doorways
+            .iter()
+            .map(
+                |doorway| -> std::result::Result<DoorwayConnection, ThermalSolverError> {
+                    let context = format!("doorway '{}'", doorway.connection_id);
+                    let state_a =
+                        *wiring
+                            .zone_state_indices
+                            .get(&doorway.zone_a)
+                            .ok_or_else(|| {
+                                ThermalSolverError::Configuration(format!(
+                                    "{context}: zone_a {} has no state index in zone_state_indices",
+                                    doorway.zone_a.0
+                                ))
+                            })?;
+                    let state_b =
+                        *wiring
+                            .zone_state_indices
+                            .get(&doorway.zone_b)
+                            .ok_or_else(|| {
+                                ThermalSolverError::Configuration(format!(
+                                    "{context}: zone_b {} has no state index in zone_state_indices",
+                                    doorway.zone_b.0
+                                ))
+                            })?;
+                    if !env.zones.iter().any(|zone| zone.id == doorway.zone_a) {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "{context}: zone_a {} is absent from the environment zones",
+                            doorway.zone_a.0
+                        )));
+                    }
+                    if !env.zones.iter().any(|zone| zone.id == doorway.zone_b) {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "{context}: zone_b {} is absent from the environment zones",
+                            doorway.zone_b.0
+                        )));
+                    }
+                    let input_col_a = *wiring
+                        .zone_sensible_input_indices
+                        .get(&doorway.zone_a)
+                        .ok_or_else(|| {
+                            ThermalSolverError::Configuration(format!(
+                                "{context}: zone_a {} has no sensible input column",
+                                doorway.zone_a.0
+                            ))
+                        })?;
+                    let input_col_b = *wiring
+                        .zone_sensible_input_indices
+                        .get(&doorway.zone_b)
+                        .ok_or_else(|| {
+                            ThermalSolverError::Configuration(format!(
+                                "{context}: zone_b {} has no sensible input column",
+                                doorway.zone_b.0
+                            ))
+                        })?;
+                    let validate_sensible_injection = |side: &str,
+                                                       zone: ZoneId,
+                                                       state_idx: usize,
+                                                       input_idx: usize|
+                     -> std::result::Result<
+                        (),
+                        ThermalSolverError,
+                    > {
+                        for coupling_model in std::iter::once(&model).chain(
+                            config
+                                .ventilation
+                                .flow_models
+                                .iter()
+                                .map(|variant| &variant.model),
+                        ) {
+                            let coefficient = coupling_model.b_eff()[(state_idx, input_idx)];
+                            if !(coefficient.is_finite() && coefficient > 0.0) {
+                                return Err(ThermalSolverError::Configuration(format!(
+                                    "{context}: zone_{side} {} sensible input column {input_idx} \
+                                         must inject positively into its zone air state; doorway \
+                                         flow would otherwise be published without moving heat",
+                                    zone.0
+                                )));
+                            }
+                            validate_direct_coupling_site(
+                                coupling_model,
+                                state_idx,
+                                input_idx,
+                                || format!("{context}: zone_{side} {}", zone.0),
+                            )?;
+                        }
+                        Ok(())
+                    };
+                    validate_sensible_injection("a", doorway.zone_a, state_a, input_col_a)?;
+                    validate_sensible_injection("b", doorway.zone_b, state_b, input_col_b)?;
+                    Ok(DoorwayConnection {
+                        connection_id: doorway.connection_id.clone(),
+                        zone_a: doorway.zone_a,
+                        zone_b: doorway.zone_b,
+                        state_a,
+                        state_b,
+                        input_col_a,
+                        input_col_b,
+                        width_m: doorway.width_m,
+                        height_m: doorway.height_m,
+                        discharge_coefficient: doorway.discharge_coefficient,
+                    })
+                },
+            )
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let doorway_count = doorway_connections.len();
+        let last_mixing: Vec<InterzoneMixingRecord> = doorway_connections
+            .iter()
+            .map(|connection| InterzoneMixingRecord {
+                connection_id: connection.connection_id.clone(),
+                from_zone: connection.zone_a,
+                to_zone: connection.zone_b,
+                open_fraction: 0.0,
+                volume_flow_m3_s: 0.0,
+                mass_flow_kg_s: 0.0,
+                sensible_conductance_w_k: 0.0,
+            })
+            .collect();
+        let doorway_mixing_save_buf = last_mixing.clone();
+        let doorway_sensible_w_buf = vec![0.0_f64; doorway_count];
+        let doorway_g_buf = vec![0.0_f64; doorway_count.saturating_mul(n_states)];
+        let doorway_k_buf = vec![0.0_f64; doorway_count.saturating_mul(doorway_count)];
+        let doorway_rhs_buf = vec![0.0_f64; doorway_count];
+        let doorway_lu = PivotedLu::new(doorway_count);
+        let ideal_zone_count = zone_solve_indices.len();
+        let ideal_matrix_len = ideal_zone_count.saturating_mul(ideal_zone_count);
+        let ideal_gain_matrix = vec![0.0_f64; ideal_matrix_len];
+        let ideal_system_matrix = vec![0.0_f64; ideal_matrix_len];
+        let ideal_gain_lu = PivotedLu::new(ideal_zone_count);
+        let ideal_request_zones = Vec::with_capacity(ideal_zone_count);
+        let ideal_order = Vec::with_capacity(ideal_zone_count);
+        let ideal_active_order = Vec::with_capacity(ideal_zone_count);
+        let ideal_base_temps = vec![0.0_f64; ideal_zone_count];
+        let ideal_final_temps = vec![0.0_f64; ideal_zone_count];
+        let ideal_capacities = vec![0.0_f64; ideal_zone_count];
+        let ideal_neutral_buf = vec![0.0_f64; ideal_zone_count];
+        let ideal_targets = vec![0.0_f64; ideal_zone_count];
+        let ideal_heat_bounds = vec![0.0_f64; ideal_zone_count];
+        let ideal_cool_bounds = vec![0.0_f64; ideal_zone_count];
+        let ideal_target_kind = vec![0_u8; ideal_zone_count];
+        let ideal_active = vec![false; ideal_zone_count];
+        let ideal_rhs_buf = vec![0.0_f64; ideal_zone_count];
+        let ideal_single_out_buf = Vec::with_capacity(1);
+        let floor_count = config.floor_buoyancy_surfaces.len();
+        let ideal_floor_coeff = vec![0.0_f64; ideal_zone_count.saturating_mul(floor_count)];
+        let ideal_floor_flux = vec![0.0_f64; floor_count];
+        let ideal_floor_flux_next = vec![0.0_f64; floor_count];
+
         // Used unconditionally by `lwr_coupling_buf` below (and additionally by
         // cfg-gated diagnostic buffers), so this binding must not be cfg-gated.
         let n_ext_surfaces = config.exterior_surfaces.len();
@@ -2883,8 +3137,7 @@ impl ThermalSolver {
         // builds no model: there is nothing to solve, and the policy yields
         // zero flow regardless.
         let natural_ventilation_model = config
-            .natural_ventilation
-            .as_ref()
+            .primary_natural_ventilation()
             .filter(|nv| !nv.openings.is_empty())
             .map(|nv| NaturalVentilationModel::new(nv.openings.clone(), nv.terrain))
             .transpose()
@@ -2933,6 +3186,7 @@ impl ThermalSolver {
             non_port_zone_input_w: Vec::with_capacity(n_zones_for_latent),
             ideal_capacity_degraded_zones: HashSet::with_capacity(n_zones_for_latent),
             last_prepared_natural_vent_flow_m3_s: 0.0,
+            doorway_mixing: last_mixing.clone(),
         };
         Ok(Self {
             model,
@@ -2974,6 +3228,46 @@ impl ThermalSolver {
             active_flow_model: None,
             last_coupling,
             last_diag_coupling,
+            doorway_connections,
+            last_mixing,
+            doorway_mixing_save_buf,
+            doorway_sensible_w_buf,
+            doorway_g_buf,
+            doorway_k_buf,
+            doorway_rhs_buf,
+            doorway_raw_buf: DVector::zeros(n_states),
+            doorway_response_buf: DVector::zeros(n_states),
+            combined_balance_ext: DVector::zeros(n_states),
+            combined_balance_int: DVector::zeros(n_states),
+            combined_balance_aff: DVector::zeros(n_states),
+            combined_balance_tmp: DVector::zeros(n_states),
+            doorway_lu,
+            doorway_operator_valid: false,
+            doorway_operator_active: false,
+            ideal_gain_matrix,
+            ideal_system_matrix,
+            ideal_gain_lu,
+            ideal_request_zones,
+            ideal_order,
+            ideal_active_order,
+            ideal_base_temps,
+            ideal_final_temps,
+            ideal_capacities,
+            ideal_neutral_buf,
+            ideal_targets,
+            ideal_heat_bounds,
+            ideal_cool_bounds,
+            ideal_target_kind,
+            ideal_active,
+            ideal_rhs_buf,
+            ideal_single_out_buf,
+            ideal_base_state: DVector::zeros(n_states),
+            ideal_raw_buf: DVector::zeros(n_states),
+            ideal_response_buf: DVector::zeros(n_states),
+            ideal_floor_trial_u: DVector::zeros(n_inputs),
+            ideal_floor_coeff,
+            ideal_floor_flux,
+            ideal_floor_flux_next,
             latent_buf,
             exterior_surface_temps,
             initial_exterior_surface_temps,
@@ -4072,6 +4366,7 @@ impl ThermalSolver {
                 }
             }
         }
+        self.publish_interzone_exchanges(out);
     }
 
     /// Rebuilds the `surface_id` → irradiance-slot lookup and re-resolves the
@@ -4372,7 +4667,7 @@ impl ThermalSolver {
     /// natural-ventilation config, or with `close_on_hvac = false`.
     #[must_use]
     pub fn natural_ventilation_closes_on_hvac(&self) -> bool {
-        self.config.natural_ventilation.as_ref().is_some_and(|nv| {
+        self.config.primary_natural_ventilation().is_some_and(|nv| {
             nv.close_on_hvac
                 && !nv.openings.is_empty()
                 && !matches!(&nv.policy, NaturalVentilationPolicy::NoVent)
@@ -4740,7 +5035,9 @@ mod tests {
                 flow_models,
                 ..MechanicalVentilationParams::default()
             },
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -5199,7 +5496,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -5310,7 +5609,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -5365,7 +5666,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -5516,7 +5819,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -5619,7 +5924,9 @@ mod tests {
             infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach })],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6119,7 +6426,9 @@ mod tests {
             infiltration: vec![(ZoneId(1), method)],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6178,7 +6487,9 @@ mod tests {
             infiltration: vec![(ZoneId(1), method)],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6539,7 +6850,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6618,7 +6931,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6679,7 +6994,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6744,7 +7061,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6831,7 +7150,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6899,7 +7220,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -6977,7 +7300,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -7058,7 +7383,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -7144,7 +7471,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -7302,7 +7631,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -7480,7 +7811,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -7670,7 +8003,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -8048,7 +8383,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -8173,7 +8510,12 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(12.0)),
+            natural_ventilation: vec![(
+                ZoneId(1),
+                NaturalVentilationConfig::from_window_area(12.0),
+            )],
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -8266,7 +8608,12 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(12.0)),
+            natural_ventilation: vec![(
+                ZoneId(1),
+                NaturalVentilationConfig::from_window_area(12.0),
+            )],
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -8378,7 +8725,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -8553,7 +8902,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -8726,7 +9077,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_solar_zones: Vec::new(),
@@ -8841,7 +9194,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -8973,7 +9328,9 @@ mod tests {
                     infiltration: vec![],
                     ventilation_flow_m3_s: 0.0,
                     ventilation: MechanicalVentilationParams::default(),
-                    natural_ventilation: None,
+                    natural_ventilation: Vec::new(),
+                    doorways: Vec::new(),
+                    multi_zone: false,
                     supply_duct_leakage_m3_s: 0.0,
                     return_duct_leakage_m3_s: 0.0,
                     interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -9333,7 +9690,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -9408,7 +9767,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: vent_flow_m3_s,
             ventilation: vent,
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -9759,7 +10120,9 @@ mod tests {
                 balanced: false,
                 ..Default::default()
             },
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -9943,7 +10306,9 @@ mod tests {
                 infiltration: vec![],
                 ventilation_flow_m3_s: 0.0,
                 ventilation: MechanicalVentilationParams::default(),
-                natural_ventilation: None,
+                natural_ventilation: Vec::new(),
+                doorways: Vec::new(),
+                multi_zone: false,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -10430,7 +10795,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -10579,7 +10946,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -10854,7 +11223,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -10992,7 +11363,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -11783,7 +12156,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -11993,7 +12368,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -12119,7 +12496,9 @@ mod tests {
             infiltration: vec![],
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(1.0)),
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(1.0))],
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -15219,7 +15598,9 @@ mod tests {
                 },
             ],
             boundary_diagnostics,
-            natural_ventilation,
+            natural_ventilation: natural_ventilation
+                .map(|nv| vec![(ZoneId(1), nv)])
+                .unwrap_or_default(),
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut solver =
@@ -17958,7 +18339,9 @@ mod tests {
                 }],
                 ..MechanicalVentilationParams::default()
             },
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
@@ -18876,7 +19259,7 @@ mod tests {
             }],
             ..MechanicalVentilationParams::default()
         };
-        config.natural_ventilation = Some(nv);
+        config.natural_ventilation = vec![(ZoneId(1), nv)];
 
         let mut solver = ThermalSolver::new(model, wiring, config, dt_s, &env, 20.0).unwrap();
         let ports = PortSlots {

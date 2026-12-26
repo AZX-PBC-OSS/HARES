@@ -210,8 +210,7 @@ pub(crate) fn selected_nv_schedule_fraction(
         return Ok(None);
     }
     match config
-        .natural_ventilation
-        .as_ref()
+        .primary_natural_ventilation()
         .and_then(|nv| nv.policy.schedule())
     {
         Some(schedule) => schedule.value_at_stateless(env).map(Some),

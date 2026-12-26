@@ -240,7 +240,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
             // `None`; the fallback arm leaves the step's flow at zero.
             match (
                 natural_ventilation_model,
-                config.natural_ventilation.as_ref(),
+                config.natural_ventilation_for(zone.id),
             ) {
                 (Some(model), Some(nv)) => {
                     let conditions = AirflowConditions {
@@ -482,8 +482,7 @@ mod tests {
     /// `apply_infiltration_and_ventilation`.
     fn natural_ventilation_model(config: &ThermalSolverConfig) -> NaturalVentilationModel {
         let nv = config
-            .natural_ventilation
-            .as_ref()
+            .primary_natural_ventilation()
             .expect("the fixture config declares natural ventilation");
         NaturalVentilationModel::new(nv.openings.clone(), nv.terrain)
             .expect("the fixture openings build")
@@ -1023,7 +1022,9 @@ mod tests {
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 })],
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(0.5)),
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(0.5))],
+            doorways: Vec::new(),
+            multi_zone: false,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let model = natural_ventilation_model(&config);
@@ -1072,7 +1073,9 @@ mod tests {
         let config = ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 })],
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(0.5)),
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(0.5))],
+            doorways: Vec::new(),
+            multi_zone: false,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let model = natural_ventilation_model(&config);
@@ -1124,7 +1127,9 @@ mod tests {
                 (ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 }),
                 (ZoneId(2), InfiltrationMethod::Ach { ach: 0.0 }),
             ],
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(0.5)),
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(0.5))],
+            doorways: Vec::new(),
+            multi_zone: false,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let model = natural_ventilation_model(&config);
@@ -1565,7 +1570,9 @@ mod tests {
         use crate::thermal_solver::config::NaturalVentilationConfig;
 
         let config = ThermalSolverConfig {
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(2.0)),
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(2.0))],
+            doorways: Vec::new(),
+            multi_zone: false,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let model = natural_ventilation_model(&config);
@@ -1616,10 +1623,13 @@ mod tests {
                 (ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 }),
                 (ZoneId(2), InfiltrationMethod::Ach { ach: 0.0 }),
             ],
-            natural_ventilation: Some(NaturalVentilationConfig {
-                open_fraction: f64::NAN,
-                ..NaturalVentilationConfig::from_window_area(1.0)
-            }),
+            natural_ventilation: vec![(
+                ZoneId(2),
+                NaturalVentilationConfig {
+                    open_fraction: f64::NAN,
+                    ..NaturalVentilationConfig::from_window_area(1.0)
+                },
+            )],
             ..ThermalSolverConfig::new(ZoneId(2))
         };
         let model = natural_ventilation_model(&config);
@@ -1658,7 +1668,9 @@ mod tests {
                 (ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 }),
                 (ZoneId(2), InfiltrationMethod::Ach { ach: 0.0 }),
             ],
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(1.0)),
+            natural_ventilation: vec![(ZoneId(2), NaturalVentilationConfig::from_window_area(1.0))],
+            doorways: Vec::new(),
+            multi_zone: false,
             ..ThermalSolverConfig::new(ZoneId(2))
         };
         let model = natural_ventilation_model(&base_config);
@@ -1685,10 +1697,13 @@ mod tests {
         // Case 2: NaN open_fraction with closed comfort gate.
         let bad_fraction_config = ThermalSolverConfig {
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
-            natural_ventilation: Some(NaturalVentilationConfig {
-                open_fraction: f64::NAN,
-                ..NaturalVentilationConfig::from_window_area(1.0)
-            }),
+            natural_ventilation: vec![(
+                ZoneId(2),
+                NaturalVentilationConfig {
+                    open_fraction: f64::NAN,
+                    ..NaturalVentilationConfig::from_window_area(1.0)
+                },
+            )],
             ..base_config
         };
         let env_closed = make_two_zone_env(5.0, 2.0, 18.0, 18.0, 200.0, 300.0);
@@ -1732,14 +1747,17 @@ mod tests {
         ThermalSolverConfig {
             indoor_zone_id: ZoneId(1),
             infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 })],
-            natural_ventilation: Some(NaturalVentilationConfig {
-                openings: base.openings,
-                terrain: base.terrain,
-                open_fraction: base.open_fraction,
-                max_ach: base.max_ach,
-                close_on_hvac: true,
-                policy,
-            }),
+            natural_ventilation: vec![(
+                ZoneId(1),
+                NaturalVentilationConfig {
+                    openings: base.openings,
+                    terrain: base.terrain,
+                    open_fraction: base.open_fraction,
+                    max_ach: base.max_ach,
+                    close_on_hvac: true,
+                    policy,
+                },
+            )],
             ..ThermalSolverConfig::new(ZoneId(1))
         }
     }
@@ -1830,7 +1848,8 @@ mod tests {
         let mut config = policy_config(policy);
         let nv = config
             .natural_ventilation
-            .as_mut()
+            .first_mut()
+            .map(|(_, nv)| nv)
             .expect("policy_config declares natural ventilation");
         nv.open_fraction = open_fraction;
         nv.max_ach = max_ach;
@@ -2360,7 +2379,7 @@ mod tests {
             min_outdoor_temp_c: None,
             max_outdoor_temp_c: None,
         };
-        config.natural_ventilation = Some(nv);
+        config.natural_ventilation = vec![(ZoneId(1), nv)];
         let env = make_env(5.0, 3.0, 26.0, 300.0);
         let mut latent = Vec::new();
         let mut couplings = Vec::new();
@@ -2384,7 +2403,7 @@ mod tests {
         assert_eq!(coupling.nat_flow_m3_s, 0.0);
 
         // The same with no natural-ventilation configuration at all.
-        config.natural_ventilation = None;
+        config.natural_ventilation = Vec::new();
         couplings.clear();
         apply_infiltration_and_ventilation(
             &config,

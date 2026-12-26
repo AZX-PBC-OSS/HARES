@@ -582,7 +582,7 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
                 min_outdoor_temp_c: None,
                 max_outdoor_temp_c: None,
             };
-            config.natural_ventilation = Some(nv);
+            config.natural_ventilation = vec![(ZONE, nv)];
         }
 
         let mut solver =

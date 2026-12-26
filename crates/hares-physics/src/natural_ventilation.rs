@@ -43,11 +43,9 @@
 //! - ASHRAE Handbook of Fundamentals, Chapter 24 (wind pressure coefficients).
 
 use crate::air_properties::{check_air_density_plausible, moist_air_density_kg_m3};
+use crate::constants::GRAVITY_STANDARD_M_S2;
 use crate::infiltration::{TerrainClass, terrain_wind_speed, wind_incidence_angle_deg};
 use hares_types::HaresError;
-
-/// Standard gravitational acceleration [m/s^2].
-const GRAVITY_M_S2: f64 = 9.80665;
 
 /// Degrees to radians.
 const DEG_TO_RAD: f64 = std::f64::consts::PI / 180.0;
@@ -57,7 +55,7 @@ const TWO_THIRDS: f64 = 2.0 / 3.0;
 
 /// Default discharge coefficient for a fully open aperture (EnergyPlus
 /// `Discharge Coefficient` default, `DiscCoef = 0.60`).
-pub const DEFAULT_DISCHARGE_COEFFICIENT: f64 = 0.60;
+pub const DEFAULT_DISCHARGE_COEFFICIENT: f64 = crate::constants::DEFAULT_DOORWAY_DISCHARGE_COEFF;
 
 /// Density difference [kg/m^3] below which the aperture is treated as the
 /// isothermal open-orifice limit rather than the two-way buoyancy integral.
@@ -380,7 +378,7 @@ impl StepConstants {
     #[inline]
     fn new(rho_out: f64, rho_in: f64, wind_direction_deg: f64) -> Self {
         let drho = rho_out - rho_in;
-        let b = GRAVITY_M_S2 * drho;
+        let b = GRAVITY_STANDARD_M_S2 * drho;
         Self {
             rho_out,
             rho_in,
@@ -1408,7 +1406,7 @@ mod tests {
         let expected_volume_m3_s = (1.0 / 3.0)
             * DEFAULT_DISCHARGE_COEFFICIENT
             * area_m2
-            * (GRAVITY_M_S2 * height_m * drho / rho_bar).sqrt();
+            * (GRAVITY_STANDARD_M_S2 * height_m * drho / rho_bar).sqrt();
         let model_volume_m3_s = detail[0].inflow_kg_s / rho_bar;
         let relative_error =
             (model_volume_m3_s - expected_volume_m3_s).abs() / expected_volume_m3_s;

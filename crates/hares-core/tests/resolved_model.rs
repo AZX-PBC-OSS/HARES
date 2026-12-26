@@ -2383,8 +2383,7 @@ fn assert_natural_ventilation_mirrors_solver(dwelling: &Dwelling) {
     let config = dwelling
         .thermal_solver()
         .config()
-        .natural_ventilation
-        .as_ref()
+        .primary_natural_ventilation()
         .expect("the solver assembled a natural-ventilation config");
     assert_eq!(read_back.terrain, config.terrain);
     assert_eq!(read_back.open_fraction, config.open_fraction);
@@ -2707,7 +2706,7 @@ fn resolved_model_reports_no_natural_ventilation_without_operable_windows() {
             .thermal_solver()
             .config()
             .natural_ventilation
-            .is_none(),
+            .is_empty(),
         "the solver assembles no natural-ventilation config either"
     );
 }

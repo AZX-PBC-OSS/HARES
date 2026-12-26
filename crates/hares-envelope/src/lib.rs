@@ -14,6 +14,7 @@ pub mod boundary_rc;
 pub mod electrical_solver;
 pub mod fluid_solver;
 pub mod humidity_solver;
+pub mod interzone_mixing;
 pub mod longwave_radiation;
 pub mod rc_network;
 pub mod state_space;
@@ -38,6 +39,10 @@ pub use humidity_solver::{
     HUMIDITY_PAYLOAD_W_NEW_OFFSET, HUMIDITY_PAYLOAD_ZONE_ID_OFFSET, HumiditySolver,
     HumiditySolverConfig,
 };
+pub use interzone_mixing::{
+    DoorwayFlow, InlineCholesky, InterzoneMixingError, InterzoneMixingRecord, MixingEdge,
+    PivotedLu, assemble_mixing_laplacian, brown_solvason_doorway_flow,
+};
 pub use longwave_radiation::{
     EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW, ExteriorSurface,
     INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorSurface, SOLAR_ABSORPTANCE_DEFAULT,
@@ -53,9 +58,10 @@ pub use state_space::{
     van_loan_discretize,
 };
 pub use thermal_solver::{
-    AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
-    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, GroundDomainInitialization,
-    GroundDomainSnapshot, GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod,
+    AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
+    DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, FilmCoefficientModel,
+    FloorBuoyancySurface, GroundDomainInitialization, GroundDomainSnapshot, GroundInterface,
+    GroundInterfaceReconstruction, IdealCapacityRequest, InfiltrationMethod,
     InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
     InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
     MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,

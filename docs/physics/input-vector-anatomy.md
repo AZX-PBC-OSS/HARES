@@ -57,9 +57,13 @@ scheduled-ventilation residual, and the linearized exterior LWR branch
 (rad_frac==0) travel as `ColumnCoupling` records through the full-column
 Woodbury operator rather than through the `u` vector; each record carries its
 `input_col` and the coupled step injects `q_k` through that column of `B_d`
-(`x_next = x_raw + sum_k q_k B_d[:, input_col_k]`). Nonempty experimental
-per-step TARP records in `diag_coupling_buf` select the combined legacy
-diagonal operator for all state-dependent couplings (infiltration,
-mechanical and natural ventilation, scheduled residuals, and `rad_frac == 0`
-exterior LWR), not only convection. See `stepping.rs::build_coupling` and
+(`x_next = x_raw + sum_k q_k B_d[:, input_col_k]`). Doorway mixing similarly
+bypasses `u`: its step-start frozen sensible conductance is solved through the
+`E x E` doorway operator composed with the active fixed coupling operator and
+injects equal-and-opposite heat into the two zones' sensible columns
+(`doorway.rs`, `interzone_mixing.rs`). Nonempty experimental per-step TARP
+records in `diag_coupling_buf` select the combined legacy diagonal operator
+for all state-dependent couplings (infiltration, mechanical and natural
+ventilation, scheduled residuals, and `rad_frac == 0` exterior LWR), not only
+convection. See `stepping.rs::build_coupling` and
 `state_space.rs::finish_column_coupled_step_into`.

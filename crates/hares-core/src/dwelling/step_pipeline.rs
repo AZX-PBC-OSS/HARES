@@ -881,7 +881,7 @@ impl StepPipeline {
         // coil-curve and defrost work to every step without being read. Keep
         // the opt-out policy's delivery telemetry alive, but skip the work
         // only when no natural-ventilation policy exists at all.
-        let nv_configured = d.thermal_solver.config().natural_ventilation.is_some();
+        let nv_configured = !d.thermal_solver.config().natural_ventilation.is_empty();
         let preview_calls = nv_closes || (cfg!(feature = "observe") && nv_configured);
         if preview_calls {
             // Dynamic-duct previews need this step's open-window airflow, not
@@ -1018,7 +1018,7 @@ impl StepPipeline {
                     let interlock_consumes_solve = nv_closes && close_windows;
                     if interlock_consumes_solve {
                         d.solver_feedback_actor
-                            .collect_and_solve(&d.equipment, &mut d.thermal_solver);
+                            .collect_and_solve(&d.equipment, &mut d.thermal_solver)?;
                     }
                     self.ideal_capacity_solve_deferred = !interlock_consumes_solve;
                     // Step 1f: decide and queue solver feedback signals. The
@@ -1116,7 +1116,7 @@ impl StepPipeline {
         // ideal-only closure without changing a mode or target.
         let track_indoor_hvac_controls = d.thermal_solver.natural_ventilation_closes_on_hvac()
             || (cfg!(feature = "observe")
-                && d.thermal_solver.config().natural_ventilation.is_some());
+                && !d.thermal_solver.config().natural_ventilation.is_empty());
         let mut actor_touched_indoor_hvac = track_indoor_hvac_controls
             && d.actor_dispatch_buf
                 .iter()
@@ -1371,7 +1371,7 @@ impl StepPipeline {
             return Ok(());
         }
         d.solver_feedback_actor
-            .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+            .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver)?;
         // One-way open-window delivery latch: when the refreshed solve
         // produces natural-ventilation flow and an ideal unit will deliver,
         // close the windows once and re-solve. The latch never re-opens on
@@ -1401,7 +1401,7 @@ impl StepPipeline {
                 },
             )?;
             d.solver_feedback_actor
-                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver)?;
         }
         d.actor_dispatch_buf.clear();
         d.solver_feedback_actor
@@ -1470,7 +1470,7 @@ impl StepPipeline {
             )?;
             prepared_close = false;
             d.solver_feedback_actor
-                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver)?;
             need_redispatch = true;
             if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
                 &d.equipment,
@@ -1487,7 +1487,7 @@ impl StepPipeline {
             // the thermostat's deadband. Re-read the open solve under the
             // committed control before deciding to leave the windows open.
             d.solver_feedback_actor
-                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver)?;
             need_redispatch = true;
             if d.solver_feedback_actor.any_indoor_hvac_will_deliver(
                 &d.equipment,
@@ -1512,7 +1512,7 @@ impl StepPipeline {
                 },
             )?;
             d.solver_feedback_actor
-                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+                .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver)?;
             need_redispatch = true;
             // A target change can create ideal-only delivery while the
             // committed thermostat remains in its deadband. As in Step
@@ -1539,7 +1539,7 @@ impl StepPipeline {
                     },
                 )?;
                 d.solver_feedback_actor
-                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver);
+                    .collect_ideal_capacities_only(&d.equipment, &mut d.thermal_solver)?;
             }
         }
         if need_redispatch {
@@ -2047,9 +2047,9 @@ impl StepPipeline {
 
     /// The sequential-allocation leg for one `(zone, axis)` group.
     ///
-    /// Solves each distinct member target through the solver's shared prefix,
-    /// steps the real members in sequence order, then injects the
-    /// availability-gated virtual residual
+    /// Uses the actor's joint result for multi-zone groups and the legacy
+    /// shared-prefix scalar solve otherwise, steps the real members in
+    /// sequence order, then injects the availability-gated virtual residual
     /// for the unserved share. Each member is armed with its sequential share
     /// of the remaining real load, stepped without a second `update_control`
     /// (Step 2a stays the sole committing control pass), and its actual signed
@@ -2113,9 +2113,11 @@ impl StepPipeline {
             let request = match target {
                 Some(target_c) => {
                     if last_target != Some(target_c) {
-                        q_req = d
-                            .thermal_solver
-                            .solve_ideal_capacity_for_target(zone, target_c);
+                        q_req = d.solver_feedback_actor.capacity_for_sequential_target(
+                            &mut d.thermal_solver,
+                            zone,
+                            target_c,
+                        )?;
                         last_target = Some(target_c);
                     }
                     // The residual is sized once per group, on the first
