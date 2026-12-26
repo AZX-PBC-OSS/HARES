@@ -4,6 +4,7 @@ use nalgebra::{DMatrix, DVector};
 
 use crate::state_space::StateSpaceModel;
 
+use super::ground::{GroundSystem, resolve_ground_driver_temperature};
 use super::{Result, StateSpaceWiring, ThermalSolverError};
 use hares_types::{EnvironmentState, ZoneId};
 
@@ -31,7 +32,8 @@ pub(crate) fn initialize_steady_state(
     indoor_temp_c: f64,
     pinned_zones: &[ZoneId],
     soil_diffusivity_m2_per_day: f64,
-) -> Result<DVector<f64>> {
+    ground_system: &GroundSystem,
+) -> Result<(DVector<f64>, DVector<f64>)> {
     let n = model.state_dim();
     let m = model.input_dim();
 
@@ -42,20 +44,18 @@ pub(crate) fn initialize_steady_state(
             u[idx] = env.weather.outdoor_temp_c;
         }
     }
-    for (&idx, &depth_m) in wiring
+    for (&idx, &driver) in wiring
         .ground_temp_input_indices
         .iter()
-        .zip(wiring.ground_temp_input_depths_m.iter())
+        .zip(wiring.ground_drivers.iter())
     {
         if idx < m {
-            u[idx] = hares_physics::ground::kusuda_achenbach_temp(
-                depth_m,
-                env.weather.day_of_year,
-                env.weather.ground_t_mean_c,
-                env.weather.ground_t_amplitude_c,
-                env.weather.ground_phase_day,
+            u[idx] = resolve_ground_driver_temperature(
+                driver,
+                env,
                 soil_diffusivity_m2_per_day,
-            );
+                ground_system.domains(),
+            )?;
         }
     }
     for &idx in &wiring.indoor_temp_input_indices {
@@ -194,7 +194,7 @@ pub(crate) fn initialize_steady_state(
 
     if zone_fixes.is_empty() {
         return match model.steady_state(&u) {
-            Some(x) => Ok(x),
+            Some(x) => Ok((x, u)),
             None => {
                 // The fallback is legitimate (a uniform-temperature start),
                 // but silently initialising every state at the indoor
@@ -206,7 +206,7 @@ pub(crate) fn initialize_steady_state(
                      in initialize_steady_state; falling back to a uniform \
                      {indoor_temp_c} C initial state for every state"
                 );
-                Ok(DVector::from_element(model.state_dim(), indoor_temp_c))
+                Ok((DVector::from_element(model.state_dim(), indoor_temp_c), u))
             }
         };
     }
@@ -244,7 +244,7 @@ pub(crate) fn initialize_steady_state(
         for &(j, t_fixed) in zone_fixes.iter().rev() {
             x_full = x_full.insert_row(j, t_fixed);
         }
-        return Ok(x_full);
+        return Ok((x_full, u));
     }
 
     let x_reduced = if use_continuous {
@@ -266,7 +266,7 @@ pub(crate) fn initialize_steady_state(
                      -A_c matrix is singular); falling back to a uniform \
                      {indoor_temp_c} C initial state for every state"
                 );
-                return Ok(DVector::from_element(n, indoor_temp_c));
+                return Ok((DVector::from_element(n, indoor_temp_c), u));
             }
         }
     } else {
@@ -289,7 +289,7 @@ pub(crate) fn initialize_steady_state(
                      I - A_d matrix is singular); falling back to a uniform \
                      {indoor_temp_c} C initial state for every state"
                 );
-                return Ok(DVector::from_element(n, indoor_temp_c));
+                return Ok((DVector::from_element(n, indoor_temp_c), u));
             }
         }
     };
@@ -301,7 +301,7 @@ pub(crate) fn initialize_steady_state(
         x_full = x_full.insert_row(j, t_fixed);
     }
 
-    Ok(x_full)
+    Ok((x_full, u))
 }
 
 #[cfg(test)]
@@ -399,7 +399,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -427,15 +427,16 @@ mod tests {
             indoor_temp,
             &[],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         )
         .unwrap();
 
         // Expected: x = b * outdoor / (1 - a) = 0.2 * (-5) / 0.2 = -5
         let expected = b * outdoor_temp / (1.0 - a);
         assert!(
-            (x[0] - expected).abs() < 1e-10,
+            (x.0[0] - expected).abs() < 1e-10,
             "expected {expected}, got {}",
-            x[0]
+            x.0[0]
         );
     }
 
@@ -448,14 +449,32 @@ mod tests {
         let b = 0.5;
         let (model, mut wiring) = one_node_model(a, b);
         wiring.ground_temp_input_indices = vec![0];
-        wiring.ground_temp_input_depths_m = vec![1.5];
+        wiring.ground_drivers = vec![crate::boundary_rc::GroundDriver::legacy_kusuda(1.5)];
         let mut env = minimal_env(20.0, -5.0);
         // A non-zero amplitude makes the diffusivity observable: at zero
         // amplitude every diffusivity collapses to the annual mean.
         env.weather.ground_t_amplitude_c = 8.0;
 
-        let slow = initialize_steady_state(&model, &wiring, &env, 20.0, &[], 0.02).unwrap();
-        let fast = initialize_steady_state(&model, &wiring, &env, 20.0, &[], 0.10).unwrap();
+        let slow = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            20.0,
+            &[],
+            0.02,
+            &GroundSystem::default(),
+        )
+        .unwrap();
+        let fast = initialize_steady_state(
+            &model,
+            &wiring,
+            &env,
+            20.0,
+            &[],
+            0.10,
+            &GroundSystem::default(),
+        )
+        .unwrap();
 
         let expected_slow = b * hares_physics::ground::kusuda_achenbach_temp(
             1.5,
@@ -466,14 +485,14 @@ mod tests {
             0.02,
         ) / (1.0 - a);
         assert!(
-            (slow[0] - expected_slow).abs() < 1e-12,
+            (slow.0[0] - expected_slow).abs() < 1e-12,
             "the steady state must carry the supplied diffusivity's ground \
              temperature: expected {expected_slow}, got {}",
-            slow[0]
+            slow.0[0]
         );
         assert_ne!(
-            slow[0].to_bits(),
-            fast[0].to_bits(),
+            slow.0[0].to_bits(),
+            fast.0[0].to_bits(),
             "a diffusivity change must change the steady-state ground input"
         );
     }
@@ -497,7 +516,7 @@ mod tests {
             zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
             zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
             ground_temp_input_indices: vec![0],
-            ground_temp_input_depths_m: vec![1.5],
+            ground_drivers: vec![crate::boundary_rc::GroundDriver::legacy_kusuda(1.5)],
             c_zone_j_k: HashMap::from([(ZoneId(1), 1_000.0)]),
             ..Default::default()
         };
@@ -563,7 +582,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -582,15 +601,16 @@ mod tests {
             indoor,
             &[ZoneId(1)],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         )
         .unwrap();
 
-        assert_eq!(x.len(), 2);
+        assert_eq!(x.0.len(), 2);
         // State 0 should be pinned at indoor temp.
         assert!(
-            (x[0] - indoor).abs() < 1e-10,
+            (x.0[0] - indoor).abs() < 1e-10,
             "zone state should be pinned at {indoor}, got {}",
-            x[0]
+            x.0[0]
         );
 
         // Reduced system for state 1 (wall):
@@ -599,9 +619,9 @@ mod tests {
         //   x1 = (coupling*indoor + 0.2*outdoor) / (1 - a)
         let expected_wall = (coupling * indoor + 0.2 * outdoor) / (1.0 - a);
         assert!(
-            (x[1] - expected_wall).abs() < 1e-10,
+            (x.0[1] - expected_wall).abs() < 1e-10,
             "expected wall temp {expected_wall}, got {}",
-            x[1]
+            x.0[1]
         );
     }
 
@@ -630,7 +650,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -649,6 +669,7 @@ mod tests {
             indoor,
             &[ZoneId(2)],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         );
 
         match result {
@@ -683,7 +704,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -701,15 +722,16 @@ mod tests {
             indoor,
             &[],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         )
         .unwrap();
 
-        assert_eq!(x.len(), 2);
-        for i in 0..x.len() {
+        assert_eq!(x.0.len(), 2);
+        for i in 0..x.0.len() {
             assert!(
-                (x[i] - indoor).abs() < 1e-10,
+                (x.0[i] - indoor).abs() < 1e-10,
                 "state {i}: expected fallback to {indoor}, got {}",
-                x[i]
+                x.0[i]
             );
         }
     }
@@ -790,7 +812,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -815,10 +837,11 @@ mod tests {
                 indoor,
                 &[],
                 hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                &GroundSystem::default(),
             )
             .unwrap()
         };
-        assert_eq!(x.len(), 2);
+        assert_eq!(x.0.len(), 2);
         assert!(
             counter.count.load(std::sync::atomic::Ordering::SeqCst) > 0,
             "the uniform fallback must warn naming the site"
@@ -851,7 +874,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -876,13 +899,14 @@ mod tests {
                 indoor,
                 &[ZoneId(1)],
                 hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                &GroundSystem::default(),
             )
             .unwrap()
         };
         // The fallback substitutes the uniform indoor temperature for every
         // state: both the re-inserted pinned zone and the reduced state sit
         // at 21 C.
-        assert_eq!(x.as_slice(), &[21.0, 21.0]);
+        assert_eq!(x.0.as_slice(), &[21.0, 21.0]);
         assert_eq!(
             counter.count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -922,7 +946,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -947,10 +971,11 @@ mod tests {
                 indoor,
                 &[ZoneId(1)],
                 hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                &GroundSystem::default(),
             )
             .unwrap()
         };
-        assert_eq!(x.as_slice(), &[21.0, 21.0]);
+        assert_eq!(x.0.as_slice(), &[21.0, 21.0]);
         assert_eq!(
             counter.count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -993,7 +1018,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -1018,10 +1043,11 @@ mod tests {
                 indoor,
                 &[ZoneId(1)],
                 hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+                &GroundSystem::default(),
             )
             .unwrap()
         };
-        assert_eq!(x.as_slice(), &[21.0, 21.0, 21.0]);
+        assert_eq!(x.0.as_slice(), &[21.0, 21.0, 21.0]);
         assert_eq!(
             counter.count.load(std::sync::atomic::Ordering::SeqCst),
             1,
@@ -1057,7 +1083,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -1075,6 +1101,7 @@ mod tests {
             indoor,
             &[ZoneId(1)],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         );
 
         match result {
@@ -1122,7 +1149,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k,
@@ -1140,6 +1167,7 @@ mod tests {
             indoor,
             &[ZoneId(1)],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         );
 
         match result {
@@ -1186,7 +1214,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k,
@@ -1204,6 +1232,7 @@ mod tests {
             indoor,
             &[ZoneId(1)],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         );
 
         match result {
@@ -1247,7 +1276,7 @@ mod tests {
             zone_sensible_input_indices: HashMap::new(),
             outdoor_temp_input_indices: vec![0],
             ground_temp_input_indices: vec![],
-            ground_temp_input_depths_m: vec![],
+            ground_drivers: vec![],
             indoor_temp_input_indices: vec![],
             solar_input_indices: HashMap::new(),
             c_zone_j_k: HashMap::new(),
@@ -1271,6 +1300,7 @@ mod tests {
             indoor,
             &[ZoneId(1)],
             hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            &GroundSystem::default(),
         );
 
         match result {

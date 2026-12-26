@@ -204,8 +204,12 @@ pub struct EnvelopeComponentLoadsKwh {
     pub hvac_cooling_kwh: f64,
     /// Internal gains (occupants, equipment, lighting).
     pub internal_gains_kwh: f64,
-    /// Signed sensible heat deposited into modeled unconditioned duct zones.
-    /// This is not a direct injection into the conditioned zone.
+    /// Signed duct loss deposited into modeled unconditioned duct zones in
+    /// the active delivery direction (positive heating, negative cooling),
+    /// zero when duct-zone exchange assists the active delivery direction
+    /// (duct heat gain to the airstream in heating, or duct heat removal from
+    /// the airstream in cooling). This is not a direct injection into the
+    /// conditioned zone.
     pub duct_loss_kwh: f64,
     /// Net convection from internal-mass surfaces to zone air — OCHRE's
     /// "Internal Mass" component-load category. A zone air balance term

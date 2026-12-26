@@ -797,6 +797,31 @@ pub fn doe2_exterior_convection_coefficient(
     h_natural + h_forced
 }
 
+/// [`doe2_exterior_convection_coefficient`] with the tilt's `|cos(tilt)|`
+/// supplied by the caller.
+///
+/// Static-orientation solvers precompute `libm::cos(tilt_deg.to_radians()).abs()`
+/// once for a surface and reuse it every step; this entry point keeps the DOE-2
+/// composition in one place while letting that caller avoid a repeated
+/// transcendental. `abs_cos_tilt` must equal
+/// `libm::cos(tilt_deg.to_radians()).abs()` for the same `tilt_deg`; the result
+/// is then bit-for-bit identical to [`doe2_exterior_convection_coefficient`].
+#[inline]
+#[must_use]
+pub(crate) fn doe2_exterior_convection_coefficient_with_abs_cos(
+    tilt_deg: f64,
+    abs_cos_tilt: f64,
+    delta_t_k: f64,
+    above_hotter: bool,
+    forced_smooth_h: f64,
+    roughness: SurfaceRoughness,
+) -> f64 {
+    let h_natural = tarp_h_natural_with_abs_cos(tilt_deg, abs_cos_tilt, delta_t_k, above_hotter);
+    let h_smooth = (h_natural * h_natural + forced_smooth_h * forced_smooth_h).sqrt();
+    let h_forced = roughness.factor() * (h_smooth - h_natural);
+    h_natural + h_forced
+}
+
 /// Live DOE-2 exterior convection coefficient and its analytic derivative
 /// with respect to the exterior surface temperature.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1722,6 +1747,53 @@ mod tests {
                     tarp_h_natural_with_abs_cos(tilt_deg, abs_cos_tilt, 1.0, true).to_bits(),
                     "upward prefactor matches unit-delta-T TARP at tilt {tilt_deg}"
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn doe2_exterior_convection_with_abs_cos_matches_direct_entry_point_bit_for_bit() {
+        let tilts = [0.0_f64, 15.0, 45.0, 90.0, 120.0, 180.0];
+        let delta_ts = [0.0, 0.1, 2.0, 12.9, 40.0];
+        let winds = [0.0, 0.05, 2.5, 8.0];
+        let roughnesses = [
+            SurfaceRoughness::VeryRough,
+            SurfaceRoughness::Rough,
+            SurfaceRoughness::MediumRough,
+            SurfaceRoughness::MediumSmooth,
+            SurfaceRoughness::Smooth,
+            SurfaceRoughness::VerySmooth,
+        ];
+        for tilt_deg in tilts {
+            let abs_cos_tilt = libm::cos(tilt_deg.to_radians()).abs();
+            for delta_t_k in delta_ts {
+                for wind in winds {
+                    let forced_smooth_h = doe2_mowitt_windward_h(wind);
+                    for above_hotter in [true, false] {
+                        for roughness in roughnesses {
+                            assert_eq!(
+                                doe2_exterior_convection_coefficient_with_abs_cos(
+                                    tilt_deg,
+                                    abs_cos_tilt,
+                                    delta_t_k,
+                                    above_hotter,
+                                    forced_smooth_h,
+                                    roughness,
+                                )
+                                .to_bits(),
+                                doe2_exterior_convection_coefficient(
+                                    tilt_deg,
+                                    delta_t_k,
+                                    above_hotter,
+                                    forced_smooth_h,
+                                    roughness,
+                                )
+                                .to_bits(),
+                                "tilt {tilt_deg}, delta_t {delta_t_k}, wind {wind}, above_hotter {above_hotter}"
+                            );
+                        }
+                    }
+                }
             }
         }
     }

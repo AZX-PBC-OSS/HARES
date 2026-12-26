@@ -131,7 +131,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BENCH_TARGETS=(
     single_building fleet fleet_snapshot rl_step rc_solver metrics_request
     rl_episode output_row_plan diagnostics_report thermal_step checkpoint
-    invariant_cost borehole psychrometrics
+    invariant_cost borehole psychrometrics kiva_2d
 )
 
 # The bench targets the gate compiles but never runs: they prove the
@@ -1148,7 +1148,7 @@ STUB
     }
 
     local benches_pairs metadata_full
-    benches_pairs="single_building:hares-core fleet:hares-core fleet_snapshot:hares-core rl_step:hares-core metrics_request:hares-core rl_episode:hares-core output_row_plan:hares-core diagnostics_report:hares-core checkpoint:hares-core invariant_cost:hares-core rc_solver:hares-envelope thermal_step:hares-envelope borehole:hares-physics psychrometrics:hares-physics rl_batch_step:hares-python python_equipment:hares-python"
+    benches_pairs="single_building:hares-core fleet:hares-core fleet_snapshot:hares-core rl_step:hares-core metrics_request:hares-core rl_episode:hares-core output_row_plan:hares-core diagnostics_report:hares-core checkpoint:hares-core invariant_cost:hares-core rc_solver:hares-envelope thermal_step:hares-envelope borehole:hares-physics psychrometrics:hares-physics kiva_2d:hares-physics rl_batch_step:hares-python python_equipment:hares-python"
     metadata_full="$(stub_metadata "$benches_pairs")"
 
     local build_execs="$scratch/build-execs"

@@ -145,7 +145,7 @@ pub(super) fn telemetry_fields() -> Vec<TelemetryField> {
         ),
         TelemetryField::power_w(
             tk::DUCT_LOSS_W,
-            "Duct distribution loss: static-tier coil capacity times (1 - DSE), or dynamic-tier pre-duct cooling minus net conditioned delivery",
+            "Nonnegative duct distribution loss: static-tier coil capacity times (1 - DSE), or dynamic-tier pre-duct cooling minus net conditioned delivery, clamped at zero on a net gain",
         ),
         TelemetryField::power_w(
             tk::DUCT_INFILTRATION_W,

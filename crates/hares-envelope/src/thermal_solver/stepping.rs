@@ -32,7 +32,6 @@ use super::config::{AirflowControl, FilmCoefficientModel, StateSpaceWiring, Ther
 use super::longwave::SKIN_DAMPING_COUPLING_THRESHOLD;
 #[cfg(any(test, debug_assertions))]
 use super::solar::resnet_is_winter;
-use crate::boundary_rc::depth_mm_key;
 use crate::state_space::ScalarSolveTarget;
 
 /// Site coordinates and elevation for the solar-geometry and film-model
@@ -960,7 +959,8 @@ impl ThermalSolver {
         // projection is active: the absolute zone-column result is then the
         // pre-transfer value the integration projects, so the nonlinear
         // transfer is not counted twice. Without floor surfaces it is `last_u`.
-        let background: &DVector<f64> = {
+        let mut late_delta_applied = false;
+        {
             let base_background = if self.config.floor_buoyancy_surfaces.is_empty() {
                 &self.last_u
             } else {
@@ -974,19 +974,38 @@ impl ThermalSolver {
                         .iter_mut()
                         .zip(self.late_non_hvac_port_input_delta.iter())
                     {
+                        if late != 0.0 {
+                            late_delta_applied = true;
+                        }
                         *value += late;
                     }
                 }
                 ThermalInputPhase::Unprepared | ThermalInputPhase::Integrated => {}
             }
-            &self.ideal_background_buf
-        };
+        }
+        // A non-zero late delta can move a cross-source input that drives a
+        // massless Kiva ground interface, so re-solve the coupled driver
+        // columns before building the prefix and running the solve tails.
+        let background_refresh_result =
+            if late_delta_applied && self.ground_system.has_cross_surface_sources() {
+                self.ground_system.refresh_coupled_driver_columns(
+                    &self.x,
+                    &mut self.ideal_background_buf,
+                    &mut self.kiva_temperatures_buf,
+                )
+            } else {
+                Ok(())
+            };
+        if background_refresh_result.is_err() {
+            self.invalidate_solve_prefix();
+        }
+        let background: &DVector<f64> = &self.ideal_background_buf;
 
         // Shared per-step prefix: filled by the first solve call of the step
         // (or after any invalidation); later calls with unchanged x/background
         // reuse it. The prefix depends on x and the background only, not on
         // whether couplings are active.
-        if !self.shared_prefix_valid {
+        if background_refresh_result.is_ok() && !self.shared_prefix_valid {
             let token = ActiveModelToken(self.active_flow_model);
             let model = match self.active_flow_model {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -1013,61 +1032,64 @@ impl ThermalSolver {
             self.solve_tail_calls += 1;
         }
 
-        let total: std::result::Result<f64, HaresError> = if has_diag {
-            legacy_result.and_then(|()| {
+        let total: std::result::Result<f64, HaresError> =
+            if let Err(err) = background_refresh_result {
+                Err(err)
+            } else if has_diag {
+                legacy_result.and_then(|()| {
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model
+                        .solve_identity_coupled_tail(
+                            &self.x,
+                            background,
+                            ScalarSolveTarget {
+                                y_target: target_c,
+                                output_index: output_idx,
+                                input_index: input_idx,
+                            },
+                            &self.legacy_coupling_buf,
+                            &mut self.solve_scratch,
+                        )
+                        .map_err(|err| HaresError::Envelope(err.to_string()))
+                })
+            } else if self.last_coupling.is_empty() {
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
                 model
-                    .solve_identity_coupled_tail(
+                    .solve_uncoupled_tail(
                         &self.x,
                         background,
-                        ScalarSolveTarget {
-                            y_target: target_c,
-                            output_index: output_idx,
-                            input_index: input_idx,
-                        },
-                        &self.legacy_coupling_buf,
+                        target_c,
+                        output_idx,
+                        input_idx,
                         &mut self.solve_scratch,
                     )
                     .map_err(|err| HaresError::Envelope(err.to_string()))
-            })
-        } else if self.last_coupling.is_empty() {
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
+            } else {
+                woodbury_factor_result.unwrap_or(Ok(())).and_then(|()| {
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model
+                        .solve_column_coupled_tail(
+                            background,
+                            ScalarSolveTarget {
+                                y_target: target_c,
+                                output_index: output_idx,
+                                input_index: input_idx,
+                            },
+                            &mut self.solve_scratch,
+                            &mut self.woodbury_scratch,
+                        )
+                        .map_err(|err| HaresError::Envelope(err.to_string()))
+                })
             };
-            model
-                .solve_uncoupled_tail(
-                    &self.x,
-                    background,
-                    target_c,
-                    output_idx,
-                    input_idx,
-                    &mut self.solve_scratch,
-                )
-                .map_err(|err| HaresError::Envelope(err.to_string()))
-        } else {
-            woodbury_factor_result.unwrap_or(Ok(())).and_then(|()| {
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
-                };
-                model
-                    .solve_column_coupled_tail(
-                        background,
-                        ScalarSolveTarget {
-                            y_target: target_c,
-                            output_index: output_idx,
-                            input_index: input_idx,
-                        },
-                        &mut self.solve_scratch,
-                        &mut self.woodbury_scratch,
-                    )
-                    .map_err(|err| HaresError::Envelope(err.to_string()))
-            })
-        };
         match total {
             Ok(capacity) => {
                 // The solve returns the zone sensible column's absolute value;
@@ -2314,6 +2336,12 @@ impl ThermalSolver {
             // Identical buoyancy in both phases, after the coupling setup so the
             // effective resistance sees the same active coupling operator.
             self.apply_floor_buoyancy_forcing_from_rhs(&mut u)?;
+            // Buoyancy rewrites the sibling source columns used by a massless
+            // Kiva reconstruction. Refresh only the corrected vector; the
+            // separate pre-buoyancy background remains the ideal solve's input.
+            if self.ground_system.has_cross_surface_sources() {
+                self.refresh_kiva_ground_temperatures(&mut u)?;
+            }
             // The prefix was built from the prepared vector; when the previous
             // integrate left a late-arrival delta, the solve's background is
             // `prepared + late` and must refill `B_eff * background`.
@@ -2423,12 +2451,21 @@ impl ThermalSolver {
                 .copy_from(&self.floor_buoyancy_pre_u);
         }
         let mut state_swapped = false;
-        let result = self.integrate_inner_commit(ports, env, out, control, &mut state_swapped);
+        let mut ground_advanced = false;
+        let result = self.integrate_inner_commit(
+            ports,
+            env,
+            out,
+            control,
+            &mut state_swapped,
+            &mut ground_advanced,
+        );
         if result.is_err() {
             self.restore_failed_integrate(
                 previous_active_flow_model,
                 previous_input_phase,
                 state_swapped,
+                ground_advanced,
             );
         }
         result
@@ -2441,6 +2478,7 @@ impl ThermalSolver {
         previous_active_flow_model: Option<usize>,
         previous_input_phase: ThermalInputPhase,
         state_swapped: bool,
+        ground_advanced: bool,
     ) {
         // A failed integrate has not committed a new step. Restore every
         // state member the next ideal-capacity solve reads beside last_u
@@ -2461,6 +2499,9 @@ impl ThermalSolver {
         match &self.last_diag_coupling {
             Some(diag) => self.diag_coupling_buf.clone_from(diag),
             None => self.diag_coupling_buf.clear(),
+        }
+        if ground_advanced {
+            self.ground_system.restore_backup();
         }
         if state_swapped {
             std::mem::swap(&mut self.x, &mut self.rhs_buf);
@@ -2491,6 +2532,7 @@ impl ThermalSolver {
         out: &mut DomainUpdate,
         control: AirflowControl,
         state_swapped: &mut bool,
+        ground_advanced: &mut bool,
     ) -> Result<(), HaresError> {
         // last_u (rebuilt here) changes on this path, so the u-dependent
         // ideal-capacity prefix is stale. `x` does not change until the swap
@@ -2529,6 +2571,14 @@ impl ThermalSolver {
         } else {
             self.apply_integrate_floor_buoyancy(&mut u)?
         };
+        // The integrate-time buoyancy projection can change the same sibling
+        // sources as the prepare-time projection. Keep the committed ground
+        // driver and the exact soil-energy integral on the corrected vector.
+        if !self.config.floor_buoyancy_surfaces.is_empty()
+            && self.ground_system.has_cross_surface_sources()
+        {
+            self.refresh_kiva_ground_temperatures(&mut u)?;
+        }
 
         // Build the receipt's port vector while the previous state is still
         // available. Buoyancy makes the corrected input nonlinear in the raw
@@ -2643,6 +2693,207 @@ impl ThermalSolver {
         // `self.x` is now the next state: the cached `N·x` describes the
         // previous one and must not be reused by the next step.
         self.invalidate_n_x();
+        // -- Thermal balance terms for invariant check -----------------------------
+        //
+        // Compute the three terms the dwelling's thermal invariant needs.  For
+        // uncoupled steps the discrete-time identities are exact.  For coupled
+        // steps we use the SAME affine operator that production uses, so the
+        // balance closes to machine precision.
+        //
+        // Uncoupled:  x_next = A_d*x + B_d*u
+        // Coupled:    x_next = F*x + G*u + h   for the active coupled operator
+        //             (full-column Woodbury or legacy PerStepTarp diagonal)
+        //
+        // Partition stored (Sum C_i*dT_i/dt) into external (G*u), internal
+        // ((F-I)*x), and affine coupling (h) contributions.  Without coupling
+        // (h = 0) the three-term balance is identically zero for a correct
+        // solver.  With coupling, including h in the gain terms makes the
+        // balance exact.
+        //
+        // Computed in every build profile: the dwelling's
+        // check_step_invariants consumes the terms unconditionally.
+        {
+            self.thermal_balance_q_gains.clear();
+            self.thermal_balance_q_loss = 0.0;
+            let dt_s = self.dt_s;
+
+            let has_diag = !self.diag_coupling_buf.is_empty();
+            let column_coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
+            if !column_coupled && !has_diag {
+                // Uncoupled step: external = B_d*u, internal = (A_d-I)*x_prev.
+                // The zero-state input product reuses the model's precomputed
+                // `N*0` so the control path stays bitwise with the uncoupled
+                // operator before the Woodbury tail existed.
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.step_u_only_into(&u, &mut self.balance_buf_a);
+                let mut external_w = 0.0_f64;
+                for &(idx, c_j_k) in &self.balance_node_terms {
+                    external_w += c_j_k * self.balance_buf_a[idx] / dt_s;
+                }
+                self.thermal_balance_q_gains.push(external_w);
+                if !self.coupling_buf.is_empty() {
+                    // An inert column coupling has an exact zero affine term;
+                    // keep the coupled gain layout for the invariant consumer.
+                    self.thermal_balance_q_gains.push(0.0);
+                }
+
+                // (A_d*x_prev - x_prev) = (A_d - I)*x_prev
+                let a_d_x = &mut self.balance_buf_b;
+                model.step_from_nx_u_zero_into(self.solve_scratch.n_x(), a_d_x);
+                let mut internal_w = 0.0_f64;
+                for &(idx, c_j_k) in &self.balance_node_terms {
+                    internal_w += c_j_k * (a_d_x[idx] - self.rhs_buf[idx]) / dt_s;
+                }
+                self.thermal_balance_q_loss = -internal_w;
+            } else if has_diag {
+                let (external_w, internal_w, affine_w) = self.legacy_balance_terms(&u, dt_s)?;
+                self.thermal_balance_q_gains.push(external_w);
+                self.thermal_balance_q_gains.push(affine_w);
+                self.thermal_balance_q_loss = -internal_w;
+            } else {
+                let (external_w, internal_w, affine_w) = self.woodbury_balance_terms()?;
+                self.thermal_balance_q_gains.push(external_w);
+                self.thermal_balance_q_gains.push(affine_w);
+                self.thermal_balance_q_loss = -internal_w;
+            }
+
+            // The meter-versus-network reconciliation's read side (test
+            // and debug builds): the port-only input vector through the
+            // same operator the balance block just applied to the full
+            // vector (`B_d` when uncoupled, the full-column Woodbury
+            // response on a coupled step, or the legacy diagonal response
+            // under PerStepTarp). For buoyancy, the full-minus-environment corrected
+            // input difference restores that linear split. This is the
+            // ports' share of the gains term, the delivery the network
+            // actually receives, so the ports' meters compare against it
+            // directly (the delivered column of the run's energy-closure
+            // report is the meters' side of that comparison). The gap
+            // column beside it explains the meters-minus-receipt residual
+            // exactly: the port input total minus the receipt (the
+            // within-step boundary conduction and, on a coupled step, the
+            // coupling response it carries) plus the
+            // short-wave pass's glazing back-out (the visible gain's
+            // re-transmitted share that never enters `u`). A dropped
+            // injection is in neither part.
+            // The port passes are deterministic functions of the ports,
+            // wiring and season flag. They run before the state swap so the
+            // environment-only buoyancy baseline uses the previous state;
+            // they mutate only receipt scratch, not the integration input.
+            // On a capacitance-less model the node list is empty and
+            // the receipt reads zero: production cannot reach that state
+            // (the assembly errors on a capacitance-less zone), and the
+            // reconciliation treats a zero receipt against a live meter
+            // as the gap it is.
+            #[cfg(any(test, debug_assertions))]
+            {
+                // The corrected port vector was built before the state swap,
+                // including the full-minus-environment buoyancy attribution.
+                let u_port = receipt_u_port;
+                let shortwave_glazing_out_w = receipt_shortwave_glazing_out_w;
+                let mut b_d_port = std::mem::take(&mut self.port_receipt_bd_buf);
+                b_d_port.fill(0.0);
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
+                if self.diag_coupling_buf.is_empty()
+                    && (self.coupling_buf.is_empty() || self.coupling_is_inert)
+                {
+                    model.step_u_only_into(&u_port, &mut b_d_port);
+                } else if !self.diag_coupling_buf.is_empty() {
+                    // Legacy PerStepTarp response: `(I + D)^-1*B_d*u`, the
+                    // `u`-dependent half of the balance block's `g_u`.
+                    model.build_coupled_rhs_u_only(
+                        &u_port,
+                        &mut b_d_port,
+                        &self.legacy_coupling_buf,
+                    );
+                    for i in 0..b_d_port.len() {
+                        let d = self.balance_d_agg[i];
+                        if d != 0.0 {
+                            b_d_port[i] /= 1.0 + d;
+                        }
+                        b_d_port[i] -= self.balance_buf_a[i];
+                    }
+                } else {
+                    // Full-column Woodbury response R(B_d u_port), the
+                    // port-only share through the same coupled operator the
+                    // step and balance decomposition apply.
+                    let response_result = {
+                        let model = match self.active_flow_model {
+                            Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                            None => &self.model,
+                        };
+                        model.column_coupling_response_into(
+                            &self.balance_buf_b,
+                            &mut b_d_port,
+                            &mut self.woodbury_scratch,
+                        )
+                    };
+                    response_result.map_err(|err| {
+                        HaresError::Envelope(format!("port receipt coupled response failed: {err}"))
+                    })?;
+                }
+                let mut receipt_w = 0.0;
+                for &(idx, c_j_k) in &self.balance_node_terms {
+                    receipt_w += c_j_k * b_d_port[idx] / self.dt_s;
+                }
+                let mut uncoupled_receipt_w = 0.0;
+                for &(idx, c_j_k) in &self.balance_node_terms {
+                    uncoupled_receipt_w += c_j_k * self.balance_buf_b[idx] / self.dt_s;
+                }
+                // The within-step loss the receipt cannot store: the port
+                // input total minus the capacitance-weighted receipt. The
+                // column gains are the per-column form of the same identity,
+                // `Sum_j u_j*(1 - g_j)`, with `g_j` the column's storage share
+                // through the applied operator.
+                let u_port_total: f64 = u_port.iter().sum();
+                let mut gap_w = u_port_total - receipt_w;
+                // The short-wave pass's glazing back-out: the visible gain
+                // the meters carry whose re-transmitted share never enters
+                // `u` (the pass pools the port's short-wave with the
+                // transmitted diffuse solar, and the windows' transmittance
+                // share leaves back out through the glazing). A dropped
+                // injection is deliberately NOT part of this term: it is
+                // not a glazing loss, so it stays in the residual the
+                // reconciliation pins to zero.
+                gap_w += shortwave_glazing_out_w;
+                self.port_receipt_w = receipt_w;
+                self.port_receipt_uncoupled_w = uncoupled_receipt_w;
+                self.port_receipt_gap_w = gap_w;
+                self.port_receipt_bd_buf = b_d_port;
+                self.port_receipt_u_buf = u_port;
+            }
+        }
+
+        // Two-way Kiva operator splitting commits here: the HARES step has
+        // advanced against the start-of-step soil interface temperatures in
+        // `u`, and `self.rhs_buf` now holds the pre-step state `x_prev`. The
+        // equal-and-opposite interface energy computed from that exact discrete
+        // step updates the mapped soil face and advances each domain by the
+        // exact step `dt_s`. The balance/port-receipt block above is the last
+        // fallible work in the step so nothing can fail after ground commits;
+        // a multi-domain failure rolls back from the backup captured first,
+        // while a single-domain advance restores its own face boundaries.
+        if !self.ground_system.is_empty() {
+            let single_domain = self.ground_system.domains().len() == 1;
+            if !single_domain || cfg!(any(test, debug_assertions)) {
+                self.ground_system.capture_backup()?;
+            }
+            if !single_domain {
+                *ground_advanced = true;
+            }
+            let variant_index = self.active_flow_model.map_or(0, |idx| idx + 1);
+            self.ground_system
+                .advance(&self.rhs_buf, &u, self.dt_s, env, variant_index)?;
+            if single_domain {
+                *ground_advanced = true;
+            }
+        }
         // The airflow diagnostics were evaluated at the pre-step zone
         // temperature when `build_input_vector` ran. Re-evaluate them at the
         // committed post-step temperature now, so the reported component gains
@@ -2890,183 +3141,6 @@ impl ThermalSolver {
             tracing::debug!(stored_energy_w, "full-system stored energy change rate [W]");
         }
 
-        // ── Thermal balance terms for invariant check ─────────────────────────────
-        //
-        // Compute the three terms the dwelling's thermal invariant needs.  For
-        // uncoupled steps the discrete-time identities are exact.  For coupled
-        // steps we use the SAME affine operator that production uses, so the
-        // balance closes to machine precision.
-        //
-        // Uncoupled:  x_next = A_d·x + B_d·u
-        // Coupled:    x_next = F·x + G·u + h   for the active coupled operator
-        //             (full-column Woodbury or legacy PerStepTarp diagonal)
-        //
-        // Partition stored (Σ C_i·ΔT_i/dt) into external (G·u), internal
-        // ((F−I)·x), and affine coupling (h) contributions.  Without coupling
-        // (h ≡ 0) the three-term balance is identically zero for a correct
-        // solver.  With coupling, including h in the gain terms makes the
-        // balance exact.
-        //
-        // Computed in every build profile: the dwelling's
-        // check_step_invariants consumes the terms unconditionally.
-        {
-            self.thermal_balance_q_gains.clear();
-            self.thermal_balance_q_loss = 0.0;
-            let dt_s = self.dt_s;
-
-            let has_diag = !self.diag_coupling_buf.is_empty();
-            let column_coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
-            if !column_coupled && !has_diag {
-                // Uncoupled step: external = B_d·u, internal = (A_d-I)·x_prev.
-                // The zero-state input product reuses the model's precomputed
-                // `N·0` so the control path stays bitwise with the uncoupled
-                // operator before the Woodbury tail existed.
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
-                };
-                model.step_u_only_into(&u, &mut self.balance_buf_a);
-                let mut external_w = 0.0_f64;
-                for &(idx, c_j_k) in &self.balance_node_terms {
-                    external_w += c_j_k * self.balance_buf_a[idx] / dt_s;
-                }
-                self.thermal_balance_q_gains.push(external_w);
-                if !self.coupling_buf.is_empty() {
-                    // An inert column coupling has an exact zero affine term;
-                    // keep the coupled gain layout for the invariant consumer.
-                    self.thermal_balance_q_gains.push(0.0);
-                }
-
-                // (A_d·x_prev − x_prev) = (A_d − I)·x_prev
-                let a_d_x = &mut self.balance_buf_b;
-                model.step_from_nx_u_zero_into(self.solve_scratch.n_x(), a_d_x);
-                let mut internal_w = 0.0_f64;
-                for &(idx, c_j_k) in &self.balance_node_terms {
-                    internal_w += c_j_k * (a_d_x[idx] - self.rhs_buf[idx]) / dt_s;
-                }
-                self.thermal_balance_q_loss = -internal_w;
-            } else if has_diag {
-                let (external_w, internal_w, affine_w) = self.legacy_balance_terms(&u, dt_s)?;
-                self.thermal_balance_q_gains.push(external_w);
-                self.thermal_balance_q_gains.push(affine_w);
-                self.thermal_balance_q_loss = -internal_w;
-            } else {
-                let (external_w, internal_w, affine_w) = self.woodbury_balance_terms()?;
-                self.thermal_balance_q_gains.push(external_w);
-                self.thermal_balance_q_gains.push(affine_w);
-                self.thermal_balance_q_loss = -internal_w;
-            }
-
-            // The meter-versus-network reconciliation's read side (test
-            // and debug builds): the port-only input vector through the
-            // same operator the balance block just applied to the full
-            // vector (`B_d` when uncoupled, the full-column Woodbury
-            // response on a coupled step, or the legacy diagonal response
-            // under PerStepTarp). For buoyancy, the full-minus-environment corrected
-            // input difference restores that linear split. This is the
-            // ports' share of the gains term, the delivery the network
-            // actually receives, so the ports' meters compare against it
-            // directly (the delivered column of the run's energy-closure
-            // report is the meters' side of that comparison). The gap
-            // column beside it explains the meters-minus-receipt residual
-            // exactly: the port input total minus the receipt (the
-            // within-step boundary conduction and, on a coupled step, the
-            // coupling response it carries) plus the
-            // short-wave pass's glazing back-out (the visible gain's
-            // re-transmitted share that never enters `u`). A dropped
-            // injection is in neither part.
-            // The port passes are deterministic functions of the ports,
-            // wiring and season flag. They run before the state swap so the
-            // environment-only buoyancy baseline uses the previous state;
-            // they mutate only receipt scratch, not the integration input.
-            // On a capacitance-less model the node list is empty and
-            // the receipt reads zero: production cannot reach that state
-            // (the assembly errors on a capacitance-less zone), and the
-            // reconciliation treats a zero receipt against a live meter
-            // as the gap it is.
-            #[cfg(any(test, debug_assertions))]
-            {
-                // The corrected port vector was built before the state swap,
-                // including the full-minus-environment buoyancy attribution.
-                let u_port = receipt_u_port;
-                let shortwave_glazing_out_w = receipt_shortwave_glazing_out_w;
-                let mut b_d_port = std::mem::take(&mut self.port_receipt_bd_buf);
-                b_d_port.fill(0.0);
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
-                };
-                model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
-                if self.diag_coupling_buf.is_empty()
-                    && (self.coupling_buf.is_empty() || self.coupling_is_inert)
-                {
-                    model.step_u_only_into(&u_port, &mut b_d_port);
-                } else if !self.diag_coupling_buf.is_empty() {
-                    // Legacy PerStepTarp response: `(I + D)⁻¹·B_d·u`, the
-                    // `u`-dependent half of the balance block's `g_u`.
-                    model.build_coupled_rhs_u_only(
-                        &u_port,
-                        &mut b_d_port,
-                        &self.legacy_coupling_buf,
-                    );
-                    for i in 0..b_d_port.len() {
-                        let d = self.balance_d_agg[i];
-                        if d != 0.0 {
-                            b_d_port[i] /= 1.0 + d;
-                        }
-                        b_d_port[i] -= self.balance_buf_a[i];
-                    }
-                } else {
-                    // Full-column Woodbury response R(B_d u_port), the
-                    // port-only share through the same coupled operator the
-                    // step and balance decomposition apply.
-                    let response_result = {
-                        let model = match self.active_flow_model {
-                            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                            None => &self.model,
-                        };
-                        model.column_coupling_response_into(
-                            &self.balance_buf_b,
-                            &mut b_d_port,
-                            &mut self.woodbury_scratch,
-                        )
-                    };
-                    response_result.map_err(|err| {
-                        HaresError::Envelope(format!("port receipt coupled response failed: {err}"))
-                    })?;
-                }
-                let mut receipt_w = 0.0;
-                for &(idx, c_j_k) in &self.balance_node_terms {
-                    receipt_w += c_j_k * b_d_port[idx] / self.dt_s;
-                }
-                let mut uncoupled_receipt_w = 0.0;
-                for &(idx, c_j_k) in &self.balance_node_terms {
-                    uncoupled_receipt_w += c_j_k * self.balance_buf_b[idx] / self.dt_s;
-                }
-                // The within-step loss the receipt cannot store: the port
-                // input total minus the capacitance-weighted receipt. The
-                // column gains are the per-column form of the same identity,
-                // `Σ_j u_j·(1 − g_j)`, with `g_j` the column's storage share
-                // through the applied operator.
-                let u_port_total: f64 = u_port.iter().sum();
-                let mut gap_w = u_port_total - receipt_w;
-                // The short-wave pass's glazing back-out: the visible gain
-                // the meters carry whose re-transmitted share never enters
-                // `u` (the pass pools the port's short-wave with the
-                // transmitted diffuse solar, and the windows' transmittance
-                // share leaves back out through the glazing). A dropped
-                // injection is deliberately NOT part of this term: it is
-                // not a glazing loss, so it stays in the residual the
-                // reconciliation pins to zero.
-                gap_w += shortwave_glazing_out_w;
-                self.port_receipt_w = receipt_w;
-                self.port_receipt_uncoupled_w = uncoupled_receipt_w;
-                self.port_receipt_gap_w = gap_w;
-                self.port_receipt_bd_buf = b_d_port;
-                self.port_receipt_u_buf = u_port;
-            }
-        }
-
         // Publish the staged non-port environmental injection and the step's
         // non-HVAC convective share now that every fallible step has
         // succeeded.
@@ -3300,22 +3374,19 @@ impl ThermalSolver {
                     let t_zone = self.y_buf[zone_output_idx];
                     let t_driving = match driving_temp {
                         DrivingTemp::Outdoor => self.cached_outdoor_temp_c,
-                        DrivingTemp::Ground { depth_m } => {
-                            // Look up the cached Kusuda temperature for this depth.
-                            // The cached_ground_temps_c vec is parallel to
-                            // wiring.ground_temp_input_depths_m; depths are
-                            // matched by the same millimetre key used to build
-                            // `ground_cols` in `boundary_rc::assemble_building_rc`.
-                            let key = depth_mm_key(*depth_m);
+                        DrivingTemp::Ground(driver) => {
+                            // Look up the cached start-of-step driving
+                            // temperature by canonical driver key.
+                            let key = driver.key();
                             self.cached_ground_temps_c
                                 .iter()
-                                .zip(self.wiring.ground_temp_input_depths_m.iter())
-                                .find(|(_, d)| depth_mm_key(**d) == key)
+                                .zip(self.wiring.ground_drivers.iter())
+                                .find(|(_, d)| d.key() == key)
                                 .map(|(t, _)| *t)
                                 .expect(
-                                    "ground depth key must exist in the \
-                                             parallel depth cache; both are built \
-                                             in the same loop in apply_outdoor_inputs",
+                                    "ground driver key must exist in the parallel \
+                                     driver cache; both are built in the same loop \
+                                     in apply_outdoor_inputs",
                                 )
                         }
                     };
@@ -4038,6 +4109,14 @@ impl ThermalSolver {
                             "design-day floor buoyancy projection failed at timestep {t}: {err}"
                         ))
                     })?;
+                }
+                if work.ground_system.has_cross_surface_sources() {
+                    work.refresh_kiva_ground_temperatures(&mut u)
+                        .map_err(|err| {
+                            ThermalSolverError::Configuration(format!(
+                                "design-day Kiva ground refresh failed at timestep {t}: {err}"
+                            ))
+                        })?;
                 }
             }
 

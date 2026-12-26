@@ -5438,7 +5438,15 @@ class DwellingBlueprint:
         overrides: dict[str, Any] | None = ...,
         natural_ventilation: NaturalVentilationConfig | None = ...,
         **unexpected: object,
-    ) -> DwellingBlueprint: ...
+    ) -> DwellingBlueprint:
+        """Build a blueprint from HPXML inputs and settings.
+
+        ``overrides["envelope"]["soil_volumetric_heat_capacity_j_m3_k"]``
+        overrides the Kiva foundation soil volumetric heat capacity
+        [J/(m^3*K)]; absent, the physical HPXML soil conductivity divided by
+        diffusivity (``k / alpha``) governs. Non-finite, non-positive, or
+        non-numeric values fail closed at assembly."""
+        ...
     def equipment_names(self) -> list[str]: ...
     def hvac_stage_table(self, name: str) -> HvacStageTable | None:
         """The composition-resolved stage table for the named DX equipment,
@@ -5513,7 +5521,11 @@ class Dwelling:
     # single-instance blueprint spec may carry a custom instance name (the
     # equipment object's ``name`` argument). Keys never match a
     # ``SystemIdentifier``; an unknown, reserved-colliding, or ambiguous key
-    # raises ``HaresEquipmentError`` naming it.
+    # raises ``HaresEquipmentError`` naming it. The reserved ``"envelope"``
+    # override also accepts ``soil_volumetric_heat_capacity_j_m3_k``
+    # [J/(m^3*K)]; absent, the physical HPXML soil ``k / alpha`` capacity
+    # governs, and non-finite, non-positive, or non-numeric values fail
+    # closed at assembly.
     # ``scenario_sample`` is the pairing handle ``ScenarioSpec.sample_record``
     # returns: its overrides apply after the draw-key check, and a
     # mismatched (master seed, scenario id, building id) is refused before

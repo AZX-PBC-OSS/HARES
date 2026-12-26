@@ -1015,7 +1015,7 @@ fn kusuda_depth_correction_sign_reversal_in_summer_minneapolis() {
 /// production DOE-2 model in `epw.rs` now uses
 /// `DOE2_GROUND_REFERENCE_DEPTH_M = 3.048` m (10 ft OEM depth), and the thermal
 /// solver evaluates Kusuda-Achenbach at per-boundary foundation depth via
-/// `DrivingTemp::Ground { depth_m }`. This test is retained to document the
+/// `DrivingTemp::Ground(GroundDriver::LegacyKusuda { depth_m })`. This test is retained to document the
 /// magnitude of the error that was corrected.
 ///
 /// For a mid-latitude cold-climate site (Minneapolis-like parameters):
@@ -1111,7 +1111,7 @@ fn doe2_surface_temp_vs_kusuda_at_slab_depth_cold_climate_january() {
 ///
 /// Retained to document the pre-fix error magnitude. Current production uses
 /// `DOE2_GROUND_REFERENCE_DEPTH_M = 3.048` m (10 ft OEM depth) and per-boundary
-/// Kusuda-Achenbach depth correction via `DrivingTemp::Ground { depth_m }`.
+/// Kusuda-Achenbach depth correction via `DrivingTemp::Ground(GroundDriver::LegacyKusuda { depth_m })`.
 #[test]
 fn doe2_surface_temp_vs_kusuda_at_slab_depth_cold_climate_summer() {
     use hares_physics::ground::{

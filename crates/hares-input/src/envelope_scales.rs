@@ -1,11 +1,13 @@
-//! The reserved `envelope` override: the two factors that scale the
-//! envelope's resolved layers for calibration. They multiply the values
-//! the envelope LUT row (or the input's own material layers) resolved to,
-//! after that selection: the resistance scale never re-selects a row, so
-//! the fit surface in R is continuous, and capacitance moves only through
-//! the thermal-mass scale.
+//! The reserved `envelope` override: the calibration scales for the
+//! envelope's resolved layers and the optional soil volumetric heat
+//! capacity override for exact ground-model parity attribution. The scales
+//! multiply the values the envelope LUT row (or the input's own material
+//! layers) resolved to, after that selection: the resistance scale never
+//! re-selects a row, so the fit surface in R is continuous, and
+//! capacitance moves only through the thermal-mass scale.
 
 use hares_types::HaresError;
+use serde::Deserialize;
 
 /// The reserved override-map key the scales deserialise from.
 pub const ENVELOPE_OVERRIDE_KEY: &str = "envelope";
@@ -14,22 +16,51 @@ pub const ENVELOPE_OVERRIDE_KEY: &str = "envelope";
 /// `opaque_r_scale` on every layer's resistance, `thermal_mass_scale` on
 /// every such layer's capacitance. The films are unscaled and the row
 /// selection reads the declared R unscaled, so no scale ever changes the
-/// selected row. Slab boundaries (the ISO 13370 ground model) are outside
-/// both scales: their resistance comes from the ground model, not a
-/// construction layer's.
+/// selected row. Ground-coupled slabs and foundation walls are outside both
+/// scales: their coupled ground domains own the soil heat flow.
 #[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EnvelopeScales {
     /// Every opaque LUT or material layer's resistance multiplies by this,
     /// films unscaled; the row selection reads the declared R unscaled, so
-    /// the scale never re-selects a row. Slab boundaries (the ISO 13370
-    /// ground model) are outside the scale. Default 1.0, bounds
-    /// (0, 10].
+    /// the scale never re-selects a row. Ground-coupled slabs and foundation
+    /// walls are outside the scale. Default 1.0, bounds (0, 10].
     pub opaque_r_scale: f64,
     /// Every opaque LUT or material layer's capacitance multiplies by
-    /// this; the resistance never moves with it. Slab boundaries are
-    /// outside the scale. Default 1.0, bounds (0, 10].
+    /// this; the resistance never moves with it. Ground-coupled slabs and
+    /// foundation walls are outside the scale. Default 1.0, bounds (0, 10].
     pub thermal_mass_scale: f64,
+    /// Optional soil volumetric heat capacity override [J/(m^3*K)] for the
+    /// Kiva foundation domains. `None` derives `rho * cp` from the site's
+    /// physical HPXML conductivity and diffusivity (`k / alpha`) and is
+    /// omitted on serialization; a supplied value must be finite and positive.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_soil_capacity_override"
+    )]
+    pub soil_volumetric_heat_capacity_j_m3_k: Option<f64>,
+}
+
+/// A present soil-capacity override must be a finite positive JSON number:
+/// `null`, strings, booleans, arrays and objects are rejected rather than
+/// silently treated as an absent override.
+fn deserialize_soil_capacity_override<'de, D>(deserializer: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let value = serde_json::Value::deserialize(deserializer)?;
+    let number = value.as_f64().filter(|v| v.is_finite()).ok_or_else(|| {
+        serde::de::Error::custom(
+            "soil_volumetric_heat_capacity_j_m3_k must be a finite positive number",
+        )
+    })?;
+    if number <= 0.0 {
+        return Err(serde::de::Error::custom(format!(
+            "soil_volumetric_heat_capacity_j_m3_k must be finite and positive, got {number}"
+        )));
+    }
+    Ok(Some(number))
 }
 
 impl Default for EnvelopeScales {
@@ -37,6 +68,7 @@ impl Default for EnvelopeScales {
         Self {
             opaque_r_scale: 1.0,
             thermal_mass_scale: 1.0,
+            soil_volumetric_heat_capacity_j_m3_k: None,
         }
     }
 }
@@ -62,6 +94,14 @@ impl EnvelopeScales {
                 )));
             }
         }
+        if let Some(value) = self.soil_volumetric_heat_capacity_j_m3_k
+            && (!value.is_finite() || value <= 0.0)
+        {
+            return Err(HaresError::Dwelling(format!(
+                "the 'envelope' override's soil_volumetric_heat_capacity_j_m3_k must be \
+                 finite and positive, got {value}"
+            )));
+        }
         Ok(())
     }
 }
@@ -72,15 +112,18 @@ impl EnvelopeScales {
 /// fold addition).
 impl hares_types::DescribeFields for EnvelopeScales {
     fn fields() -> Vec<hares_types::FieldSchema> {
-        use hares_types::{Bounds, FieldMeta, describe};
+        use hares_types::{Bounds, FieldMeta, ValueType, describe};
         let bounds = Bounds {
             min: Some(0.0),
             min_exclusive: true,
             max: Some(10.0),
             max_exclusive: false,
         };
-        describe(
-            &EnvelopeScales::default(),
+        let mut fields = describe(
+            &EnvelopeScales {
+                soil_volumetric_heat_capacity_j_m3_k: Some(1.0),
+                ..EnvelopeScales::default()
+            },
             &[
                 (
                     "opaque_r_scale",
@@ -90,7 +133,7 @@ impl hares_types::DescribeFields for EnvelopeScales {
                             "every opaque construction layer's resistance multiplies by \
                              this, films unscaled; the LUT row is selected on the \
                              declared R unscaled, so the scale never re-selects a row. \
-                             Slab boundaries (the ISO 13370 ground model) and the \
+                             Ground-coupled slabs and foundation walls and the \
                              fenestration are outside the scale",
                         ),
                         ..Default::default()
@@ -102,14 +145,43 @@ impl hares_types::DescribeFields for EnvelopeScales {
                         bounds: Some(bounds),
                         description: Some(
                             "every opaque construction layer's capacitance multiplies \
-                             by this; the resistance never moves with it. Slab \
-                             boundaries and the fenestration are outside the scale",
+                             by this; the resistance never moves with it. Ground-coupled \
+                             slabs and foundation walls and the fenestration are outside \
+                             the scale",
                         ),
                         ..Default::default()
                     },
                 ),
+                (
+                    "soil_volumetric_heat_capacity_j_m3_k",
+                    FieldMeta {
+                        bounds: Some(Bounds {
+                            min: Some(0.0),
+                            min_exclusive: true,
+                            max: None,
+                            max_exclusive: false,
+                        }),
+                        unit: Some("J/(m^3*K)"),
+                        description: Some(
+                            "optional soil volumetric heat capacity override for the \
+                             Kiva foundation domains; absent derives the physical \
+                             k / alpha capacity from the site soil conductivity and \
+                             diffusivity",
+                        ),
+                    },
+                ),
             ],
-        )
+        );
+        // The sample supplies some numeric override so the optional field is
+        // present; publish its absent-by-default value explicitly.
+        if let Some(field) = fields
+            .iter_mut()
+            .find(|field| field.name == "soil_volumetric_heat_capacity_j_m3_k")
+        {
+            field.value_type = ValueType::Number;
+            field.default = serde_json::Value::Null;
+        }
+        fields
     }
 }
 
@@ -147,6 +219,7 @@ mod tests {
                 } else {
                     1.0
                 },
+                soil_volumetric_heat_capacity_j_m3_k: None,
             };
             let err = scales.validate().expect_err("out of bounds");
             assert!(
@@ -160,6 +233,7 @@ mod tests {
             let scales = EnvelopeScales {
                 opaque_r_scale: value,
                 thermal_mass_scale: value,
+                soil_volumetric_heat_capacity_j_m3_k: None,
             };
             scales
                 .validate()
@@ -186,6 +260,42 @@ mod tests {
         assert!(
             err.to_string().contains("opaque_r_scales"),
             "the error names the unknown field: {err}"
+        );
+    }
+
+    #[test]
+    fn default_and_overridden_scales_round_trip_through_serde_json() {
+        let default_json =
+            serde_json::to_value(EnvelopeScales::default()).expect("default serializes");
+        assert!(
+            default_json
+                .get("soil_volumetric_heat_capacity_j_m3_k")
+                .is_none(),
+            "absent soil capacity override must be omitted on serialization, got {default_json}"
+        );
+        let round_tripped: EnvelopeScales = serde_json::from_value(default_json)
+            .expect("serialized default EnvelopeScales must deserialize back");
+        assert_eq!(round_tripped, EnvelopeScales::default());
+
+        let overridden = EnvelopeScales {
+            opaque_r_scale: 1.2,
+            thermal_mass_scale: 0.9,
+            soil_volumetric_heat_capacity_j_m3_k: Some(2.0e6),
+        };
+        let overridden_json =
+            serde_json::to_value(overridden).expect("overridden scales serialize");
+        let round_tripped_overridden: EnvelopeScales = serde_json::from_value(overridden_json)
+            .expect("serialized overridden EnvelopeScales must deserialize back");
+        assert_eq!(round_tripped_overridden, overridden);
+
+        let err = serde_json::from_value::<EnvelopeScales>(serde_json::json!({
+            "soil_volumetric_heat_capacity_j_m3_k": null,
+        }))
+        .expect_err("explicit null must still be rejected");
+        assert!(
+            err.to_string()
+                .contains("soil_volumetric_heat_capacity_j_m3_k"),
+            "explicit null error must name the field: {err}"
         );
     }
 }

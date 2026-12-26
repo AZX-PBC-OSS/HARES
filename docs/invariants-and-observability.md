@@ -342,7 +342,7 @@ envelope solver:
 | `internal_gain_w`        | W    | Appliances, lighting, occupancy: convective, radiant and short-wave |
 | `jacket_loss_w`          | W    | Equipment shell losses summed across all modeled zones |
 | `indoor_jacket_loss_w`   | W    | Equipment shell losses deposited into the indoor zone |
-| `duct_loss_w`            | W    | Signed duct losses deposited into modeled unconditioned zones |
+| `duct_loss_w`            | W    | Signed active-direction duct loss in modeled unconditioned zones, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling) |
 | `infiltration_by_zone`   | W    | Per-zone infiltration breakdown              |
 | `interior_lwr_by_zone`   | W    | Per-zone interior LWR net heat gains         |
 

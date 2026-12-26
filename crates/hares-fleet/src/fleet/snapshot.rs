@@ -45,6 +45,10 @@ pub(super) const DIRECTORY_ENTRY_LEN: usize = 24;
 pub(super) const CRC_LEN: usize = 4;
 /// The minimum frame length: a fixed header and the integrity trailer.
 const MIN_FRAME_LEN: usize = HEADER_LEN + CRC_LEN;
+/// CRC-32/ISCSI over frames, slicing-by-16: the same output bits as the
+/// default byte-wise table, an order of magnitude faster over large frames.
+static FRAME_CRC: crc::Crc<u32, crc::Table<16>> =
+    crc::Crc::<u32, crc::Table<16>>::new(&crc::CRC_32_ISCSI);
 
 /// The per-entry payload's borrowed encoder: a checkpoint beside its
 /// runtime sidecar. `postcard` encodes a struct as its fields in order
@@ -195,7 +199,7 @@ impl FleetSnapshot {
         for payload in &payloads {
             frame.extend_from_slice(payload);
         }
-        let crc = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(&frame);
+        let crc = FRAME_CRC.checksum(&frame);
         frame.extend_from_slice(&crc.to_le_bytes());
         debug_assert_eq!(frame.len(), total_len);
         Ok(frame)
@@ -313,7 +317,7 @@ impl<'a> FrameRef<'a> {
                 .try_into()
                 .expect("the length check guarantees a 4-byte trailer"),
         );
-        let computed_crc = crc::Crc::<u32>::new(&crc::CRC_32_ISCSI).checksum(body);
+        let computed_crc = FRAME_CRC.checksum(body);
         if stored_crc != computed_crc {
             return Err(malformed(format!(
                 "frame CRC-32/ISCSI mismatch: stored {stored_crc:#010x}, computed {computed_crc:#010x}"
@@ -596,12 +600,20 @@ fn check_target(
     Ok(())
 }
 
-/// Encodes one entry's checkpoint and runtime sidecar.
+/// Encodes one entry's checkpoint and runtime sidecar, presizing the payload
+/// buffer from the checkpoint's payload-proportional capacity tier plus the
+/// runtime sidecar's own estimate.
 fn encode_entry(entry: &SnapshotEntry) -> Result<Vec<u8>> {
-    postcard::to_allocvec(&FleetDwellingPayloadRef {
-        checkpoint: &entry.checkpoint,
-        runtime: &entry.runtime,
-    })
+    let initial_capacity = entry
+        .checkpoint
+        .postcard_initial_capacity(entry.runtime.postcard_payload_estimate());
+    postcard::to_extend(
+        &FleetDwellingPayloadRef {
+            checkpoint: &entry.checkpoint,
+            runtime: &entry.runtime,
+        },
+        Vec::with_capacity(initial_capacity),
+    )
     .map_err(|err| FleetError::MalformedSnapshot {
         message: format!(
             "dwelling {} payload encode failed: {err}",

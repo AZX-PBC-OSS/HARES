@@ -33,7 +33,11 @@ const SKIN_SOLVE_MAX_TEMP_C: f64 = 200.0;
 /// Certified bracket-width tolerance [K] for the exterior-skin solve.
 const SKIN_SOLVE_X_TOL_K: f64 = 1e-10;
 /// Iteration budget for the exterior-skin safeguarded-Newton solve.
-const SKIN_SOLVE_MAX_ITER: u32 = 64;
+// The full-bracket fallback works in y = cbrt(T_surface - T_air): a near-air
+// root can need 45 bisections to reach skin_x_tol_y, and non-halving Newton
+// attempts can consume the remainder before certification. Keep enough budget
+// for that cold path while leaving the hot local path unchanged.
+const SKIN_SOLVE_MAX_ITER: u32 = 128;
 /// Minimum dimensionless explicit feedback gain `H * b` (`H` in W/K, `b` the
 /// active flow model's injection-column state response in K/W) at which the
 /// semi-implicit damping coupling is materialized in `build_coupling`. Gains
@@ -1797,7 +1801,7 @@ impl ThermalSolver {
         &mut self,
         u: &mut DVector<f64>,
         env: &EnvironmentState,
-    ) {
+    ) -> Result<(), HaresError> {
         self.lwr_by_zone_buf.clear();
         // The Kusuda registry is refreshed once per build by
         // `apply_outdoor_inputs`; refresh here too so a direct caller (a test,
@@ -1849,6 +1853,11 @@ impl ThermalSolver {
             );
 
             // Reuse pre-allocated buffers for iterative interior surface temperatures.
+            // Borrow the ground caches as disjoint fields so the interior LWR
+            // loop can resolve ground-driven surfaces while holding `buf`.
+            let ground_cache = &self.ground_temp_cache;
+            let ground_system = &mut self.ground_system;
+            let state_x = &self.x;
             let buf = &mut self.interior_surf_temps_buf;
             let base_buf = &mut self.interior_surf_base_buf;
             let prev_buf = &mut self.interior_surf_prev_buf;
@@ -1861,9 +1870,22 @@ impl ThermalSolver {
                     // instead of state vector node.
                     match dt {
                         super::config::DrivingTemp::Outdoor => env.weather.outdoor_temp_c,
-                        super::config::DrivingTemp::Ground { depth_m } => {
-                            self.ground_temp_cache.temp_at(depth_m)
-                        }
+                        super::config::DrivingTemp::Ground(driver) => match driver {
+                            crate::boundary_rc::GroundDriver::LegacyKusuda { depth_m } => {
+                                ground_cache.temp_at(depth_m)
+                            }
+                            crate::boundary_rc::GroundDriver::KivaInterface { domain, face } => {
+                                ground_system
+                                    .coupled_interface_temperature(domain, face, state_x, u)
+                                    .map_err(|err| {
+                                        HaresError::Envelope(format!(
+                                            "interior LWR zone {:?} Kiva ground interface at \
+                                             domain {domain} face {face:?}: {err}",
+                                            zone_cfg.zone_id
+                                        ))
+                                    })?
+                            }
+                        },
                     }
                 } else if s.state_index < self.x.len() {
                     self.x[s.state_index]
@@ -2057,6 +2079,7 @@ impl ThermalSolver {
             self.lwr_by_zone_buf
                 .push((zone_cfg.zone_id, zone_exchange / 2.0));
         }
+        Ok(())
     }
 }
 
@@ -3933,7 +3956,7 @@ mod tests {
     /// mis-wiring") must cover the ground-node wiring too. A
     /// `ground_temp_input_indices` entry beyond the model's input dimension
     /// passes the ground-depth presence check (the depth IS in
-    /// `ground_temp_input_depths_m`) but breaks the cache/depths
+    /// `ground_drivers`) but breaks the cache/drivers
     /// parallelism: `apply_outdoor_inputs` skips the out-of-range column
     /// (`if idx < u.len()`), so `cached_ground_temps_c` never receives that
     /// depth's entry, and the first step's per-boundary accumulation hits
@@ -3969,7 +3992,7 @@ mod tests {
             // Column 5 does not exist (input_dim = 2): the depth itself is
             // registered, so the presence check alone cannot catch it.
             ground_temp_input_indices: vec![5],
-            ground_temp_input_depths_m: vec![2.0],
+            ground_drivers: vec![crate::boundary_rc::GroundDriver::legacy_kusuda(2.0)],
             ..Default::default()
         };
         let config = ThermalSolverConfig {
@@ -3977,7 +4000,9 @@ mod tests {
             boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
                 zone_id: ZoneId(1),
                 ua_w_k: 20.0,
-                driving_temp: DrivingTemp::Ground { depth_m: 2.0 },
+                driving_temp: DrivingTemp::Ground(crate::boundary_rc::GroundDriver::legacy_kusuda(
+                    2.0,
+                )),
                 category: BoundaryCategory::Wall,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
@@ -3993,7 +4018,7 @@ mod tests {
     }
 
     /// Ground input wiring must be parallel: `ground_temp_input_indices`
-    /// and `ground_temp_input_depths_m` in lockstep. A length mismatch
+    /// and `ground_drivers` in lockstep. A length mismatch
     /// (e.g. one valid index registered against two depths) passes the
     /// depth-presence check — the diagnostic's depth IS in the list — but
     /// the runtime cache is built by zipping the two vecs, so the extra
@@ -4030,7 +4055,10 @@ mod tests {
             // depth (8.0) is present in the depths list, so the presence
             // check alone passes — only the parallelism check catches it.
             ground_temp_input_indices: vec![0],
-            ground_temp_input_depths_m: vec![2.0, 8.0],
+            ground_drivers: vec![
+                crate::boundary_rc::GroundDriver::legacy_kusuda(2.0),
+                crate::boundary_rc::GroundDriver::legacy_kusuda(8.0),
+            ],
             ..Default::default()
         };
         let config = ThermalSolverConfig {
@@ -4038,7 +4066,9 @@ mod tests {
             boundary_diagnostics: vec![BoundaryDiagnosticInfo::SteadyState {
                 zone_id: ZoneId(1),
                 ua_w_k: 20.0,
-                driving_temp: DrivingTemp::Ground { depth_m: 8.0 },
+                driving_temp: DrivingTemp::Ground(crate::boundary_rc::GroundDriver::legacy_kusuda(
+                    8.0,
+                )),
                 category: BoundaryCategory::Wall,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
@@ -4433,7 +4463,9 @@ mod tests {
         let mut changed = env.clone();
         changed.zones[0].temperature_c = env.zones[0].temperature_c + 4.0;
         let mut u = DVector::zeros(2);
-        solver.apply_interior_longwave_inputs(&mut u, &changed);
+        solver
+            .apply_interior_longwave_inputs(&mut u, &changed)
+            .unwrap();
         assert_eq!(
             solver.prev_zone_temps_c.get(&zone).copied(),
             seeded,
@@ -4444,7 +4476,9 @@ mod tests {
         // committed zone temperature and emits the lag event.
         let subscriber = WarningCapture::new("lag observable");
         let guard = subscriber.install();
-        solver.apply_interior_longwave_inputs(&mut u, &changed);
+        solver
+            .apply_interior_longwave_inputs(&mut u, &changed)
+            .unwrap();
         drop(guard);
         assert_eq!(
             solver.prev_zone_temps_c.get(&zone).copied(),
@@ -4859,5 +4893,108 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn design_day_natural_skin_certifies_a_near_air_root_within_the_bracket_budget() {
+        use std::collections::HashMap;
+
+        use crate::state_space::{OutputMapping, StateSpaceModel};
+        use crate::thermal_solver::{
+            BoundaryCategory, ExteriorSurfaceInfo, StateSpaceWiring, ThermalSolverConfig,
+        };
+        use hares_types::ZoneId;
+        use nalgebra::DMatrix;
+
+        // A fleet cooling-design-day wall sitting at the zero-forced-convection
+        // near-air crossing needs more than 64 iterations to certify.
+        let air_temp_c = 24.287_689_722_841_247_f64;
+        let t_node_c = 24.287_395_248_182_133_f64;
+        let warm_surface_c = 24.266_125_818_610_732_f64;
+        let info = ExteriorSurfaceInfo {
+            surface_id: 200,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 13.935_456_000_000_013,
+            emissivity: 0.9,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.202_406_824_681_598,
+            rad_res_k_w: 0.011_382_781_196_234_896,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.52,
+            baseline_conductance_w_k: 70.070_149_075_888_7,
+            absorptance: 0.8,
+            boundary_category: Some(BoundaryCategory::Wall),
+            u_factor_w_m2_k: 0.0,
+            h_out_w_m2_k: 1.0 / 0.03,
+            sky_dome_factor: 1.0,
+        };
+        let mut env = window_lwr_env();
+        env.weather.outdoor_temp_c = air_temp_c;
+        env.weather.sky_temp_c = air_temp_c;
+        let a_c = DMatrix::from_row_slice(1, 1, &[-1.0 / (2.0 * 50_000.0)]);
+        let b_c = DMatrix::from_row_slice(1, 2, &[1.0 / (2.0 * 50_000.0), 1.0 / 50_000.0]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            exterior_surfaces: vec![info],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver =
+            crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, &env, 22.0)
+                .unwrap();
+        solver.x[0] = t_node_c;
+        solver.exterior_surface_temps[0] = warm_surface_c;
+        let mut u = DVector::zeros(2);
+        solver
+            .apply_exterior_longwave_forcing(&mut u, air_temp_c, air_temp_c, &[])
+            .expect("near-air natural skin balance must certify");
+
+        let solved_surface_c = solver.exterior_surface_temps[0];
+        let t_surf_init = info.rad_frac * t_node_c + (1.0 - info.rad_frac) * air_temp_c;
+        let t_air_k = air_temp_c + CELSIUS_TO_KELVIN;
+        let e_factor = info.emissivity * STEFAN_BOLTZMANN * info.area_m2;
+        let q_lw =
+            e_factor * (fourth_power(t_air_k) - fourth_power(solved_surface_c + CELSIUS_TO_KELVIN));
+        let forced_smooth_h = doe2_live_forced_h_for_surface(
+            doe2_is_horizontal_from_cos_tilt(libm::cos(info.tilt_deg.to_radians())),
+            info.azimuth_deg,
+            0.0,
+            0.0,
+            info.local_wind_factor,
+        );
+        let convection = ExteriorConvectionPrepared::new(
+            info.tilt_deg,
+            libm::cos(info.tilt_deg.to_radians()),
+            forced_smooth_h,
+            info.roughness_factor,
+        );
+        let h_live = convection.h_at_delta_cuberoot(libm::cbrt(solved_surface_c - air_temp_c));
+        let delta_q_conv = (h_live * info.area_m2 - info.baseline_conductance_w_k)
+            * (air_temp_c - solved_surface_c);
+        let residual = solved_surface_c - t_surf_init - (q_lw + delta_q_conv) * info.rad_res_k_w;
+        assert!(
+            residual.abs() < 1e-8,
+            "near-air natural skin solve must close the skin balance, residual {residual:.3e} K"
+        );
+        let expected_injected = (q_lw + delta_q_conv) * info.rad_frac;
+        assert!(
+            (u[1] - expected_injected).abs() < 1e-6,
+            "injected flux {} W must match the live balance share {expected_injected} W",
+            u[1]
+        );
     }
 }

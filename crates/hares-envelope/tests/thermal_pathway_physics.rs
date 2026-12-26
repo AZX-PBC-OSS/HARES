@@ -82,7 +82,7 @@ fn ground_temperature_drives_zone() {
         zone_sensible_input_indices: HashMap::from([(ZONE, 2)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![1],
-        ground_temp_input_depths_m: vec![0.0],
+        ground_drivers: vec![hares_envelope::GroundDriver::legacy_kusuda(0.0)],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -235,7 +235,7 @@ fn interior_solar_distribution_damps_peak_temp() {
         zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -340,7 +340,7 @@ fn rc_network_exposes_ground_column() {
         framing_factor: None,
         interior_emissivity: 0.9,
         exterior_emissivity: 0.9,
-        foundation_depth_m: 0.0,
+        ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
         used_default_r: false,
@@ -460,7 +460,7 @@ fn one_surface_solver(
         zone_sensible_input_indices: HashMap::from([(ZONE, 2)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -802,7 +802,7 @@ fn kusuda_ground_temperature_uses_depth_and_configured_diffusivity() {
         zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
         outdoor_temp_input_indices: vec![],
         ground_temp_input_indices: vec![0],
-        ground_temp_input_depths_m: vec![depth_m],
+        ground_drivers: vec![hares_envelope::GroundDriver::legacy_kusuda(depth_m)],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::new(),
@@ -1016,7 +1016,7 @@ fn ground_coupled_rc_steady_state_is_isothermal_at_kusuda_temperature() {
         framing_factor: None,
         interior_emissivity: 0.9,
         exterior_emissivity: 0.9,
-        foundation_depth_m: 2.4,
+        ground_driver: hares_envelope::GroundDriver::legacy_kusuda(2.4),
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
         used_default_r: false,
@@ -2123,7 +2123,7 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
         zone_sensible_input_indices: HashMap::from([(ZONE, 1)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![],
-        ground_temp_input_depths_m: vec![],
+        ground_drivers: vec![],
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::new(),
         c_zone_j_k: HashMap::from([(ZONE, cz)]),
@@ -2448,7 +2448,9 @@ fn floor_buoyancy_refresh_prepared_port_inputs_lands_on_target_and_restores_bitw
 
         solver.prepare_inputs(&pre_prepare_ports, &env).unwrap();
         assert!(
-            solver.refresh_prepared_port_inputs(&refreshed_ports, &env),
+            solver
+                .refresh_prepared_port_inputs(&refreshed_ports, &env)
+                .expect("the refresh returns"),
             "changed post-prepare gains must refresh"
         );
         let snapshot = solver.snapshot_state();

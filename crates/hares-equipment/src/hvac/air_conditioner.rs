@@ -74,7 +74,7 @@ use dynamic_cooling::{
 
 use super::default_curves::BiquadraticCurveSource;
 use super::duct_distribution::{
-    DuctDistributionSnapshot, DuctDistributionState, DynamicDuctDelivery,
+    DuctDistributionSnapshot, DuctDistributionState, DynamicDuctDelivery, directional_duct_loss_w,
 };
 use super::heat_pump::mini_split_fallback_capacity_ratios;
 use super::hvac_core::{BiquadraticStageEvaluation, MAX_SPEEDS};
@@ -323,6 +323,7 @@ struct AirConditionerState {
     startup_c_d: f64,
     startup_time_since_start_min: f64,
     startup_was_on: bool,
+    startup_reset_count: u64,
     plf_state: f64,
     last_speed_index: usize,
     last_speed_frac: f64,
@@ -383,7 +384,9 @@ struct AirConditionerState {
 // band and the demand-response timer before mutating any state.
 // Version 9: added the postcard-safe duct-distribution snapshot beside the
 // runtime state; a v8 blob is refused.
-const AC_CHECKPOINT_VERSION: u32 = 9;
+// Version 10: added `startup_reset_count` so a restored unit's startup timer
+// counter matches the continuous run; a v9 blob is refused.
+const AC_CHECKPOINT_VERSION: u32 = 10;
 
 /// The economizer's resolved declaration: the config's damper and changeover
 /// with the damper's minimum flow clamped to its limit (the clamp counted at
@@ -2580,9 +2583,11 @@ impl CoolingCore {
                 duct_zone_sensible_w: airstream_sensible_w.min(0.0) * duct_loss_fraction,
                 duct_zone_latent_w: airstream_latent_w * duct_loss_fraction,
                 infiltration_sensible_w: 0.0,
-                duct_loss_w: -(airstream_sensible_w + airstream_latent_w)
-                    + served_net_sensible_w
-                    + served_net_latent_w,
+                duct_loss_w: directional_duct_loss_w(
+                    -(airstream_sensible_w + airstream_latent_w)
+                        + served_net_sensible_w
+                        + served_net_latent_w,
+                ),
                 held_off: false,
             }
         };
@@ -2661,9 +2666,11 @@ impl CoolingCore {
                                     ..DynamicDuctDelivery::default()
                                 });
                             } else {
-                                let duct_loss_w = -(airstream_sensible_w + airstream_latent_w)
-                                    + forward.served_sensible_w
-                                    + forward.served_latent_w;
+                                let duct_loss_w = directional_duct_loss_w(
+                                    -(airstream_sensible_w + airstream_latent_w)
+                                        + forward.served_sensible_w
+                                        + forward.served_latent_w,
+                                );
                                 dynamic_delivery = Some(DynamicDuctDelivery {
                                     served_sensible_w: forward.served_sensible_w,
                                     served_latent_w: forward.served_latent_w,
@@ -4615,6 +4622,7 @@ impl CoolingCore {
                 startup_c_d: self.hvac.runtime.startup.c_d,
                 startup_time_since_start_min: self.hvac.runtime.startup.time_since_start_min,
                 startup_was_on: self.hvac.runtime.startup.was_on,
+                startup_reset_count: self.hvac.runtime.startup.reset_count,
                 plf_state: self.hvac.runtime.plf_state,
                 last_speed_index: self.hvac.runtime.last_speed_index,
                 last_speed_frac: self.hvac.runtime.last_speed_frac,
@@ -4739,6 +4747,7 @@ impl CoolingCore {
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
+        self.hvac.runtime.startup.reset_count = decoded.startup_reset_count;
         self.hvac.runtime.plf_state = decoded.plf_state;
         self.hvac.runtime.last_speed_index = decoded.last_speed_index;
         self.hvac.runtime.last_speed_frac = decoded.last_speed_frac;
@@ -10556,10 +10565,11 @@ mod tests {
         );
     }
 
-    /// `startup_was_on`, `startup_c_d`, and `startup_time_since_start_min`
-    /// must survive a checkpoint round-trip. The edge-detection flag `was_on`
-    /// gates whether the next on-step fires a fresh startup ramp; losing it
-    /// at checkpoint would spuriously re-trigger the ramp on restore.
+    /// `startup_was_on`, `startup_c_d`, `startup_time_since_start_min`, and
+    /// `reset_count` must survive a checkpoint round-trip. The edge-detection
+    /// flag `was_on` gates whether the next on-step fires a fresh startup
+    /// ramp; losing it at checkpoint would spuriously re-trigger the ramp on
+    /// restore, and losing `reset_count` diverges the diagnostic counter.
     #[test]
     fn startup_config_survives_checkpoint_ac() {
         let cfg = ac_config_with(|typed| {
@@ -10600,6 +10610,7 @@ mod tests {
         );
 
         let saved_c_d = eq.core.hvac.runtime.startup.c_d;
+        eq.core.hvac.runtime.startup.reset_count = 4;
 
         let state = eq.save_state().unwrap();
 
@@ -10623,6 +10634,10 @@ mod tests {
         assert!(
             (restored.core.hvac.runtime.startup.time_since_start_min - saved_timer).abs() < 1e-12,
             "time_since_start_min must survive checkpoint round-trip"
+        );
+        assert_eq!(
+            restored.core.hvac.runtime.startup.reset_count, 4,
+            "reset_count must survive checkpoint round-trip"
         );
     }
 
@@ -12629,10 +12644,10 @@ mod tests {
         );
     }
     #[test]
-    fn checkpoint_version_is_pinned_at_nine() {
-        assert_eq!(<AirConditioner as Equipment>::checkpoint_version(), 9);
-        assert_eq!(<RoomAC as Equipment>::checkpoint_version(), 9);
-        assert_eq!(AC_CHECKPOINT_VERSION, 9);
+    fn checkpoint_version_is_pinned_at_ten() {
+        assert_eq!(<AirConditioner as Equipment>::checkpoint_version(), 10);
+        assert_eq!(<RoomAC as Equipment>::checkpoint_version(), 10);
+        assert_eq!(AC_CHECKPOINT_VERSION, 10);
     }
 
     fn corrupt_ac_checkpoint(

@@ -382,30 +382,6 @@ fn checkpoint_path(name: &str) -> std::path::PathBuf {
 /// value's bits, including the distinction between `0.0` and `-0.0`.
 fn checkpoint_digest(dwelling: &Dwelling) -> String {
     let checkpoint = dwelling.save_checkpoint().expect("checkpoint saves");
-    #[cfg(feature = "observe")]
-    let value = {
-        let mut value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
-        // Under `observe`, `STARTUP_TIMER_RESET_COUNT` counts off-to-on starts
-        // since the equipment instance was constructed and is not persisted in
-        // HVAC state blobs; strip only that non-persisted diagnostic counter so
-        // every persisted state, report, metric, and telemetry field stays pinned.
-        if let Some(telemetry_map) = value
-            .get_mut("env_equipment_telemetry")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            for entry in telemetry_map.values_mut() {
-                if let Some(fields) = entry
-                    .as_array_mut()
-                    .and_then(|pair| pair.first_mut())
-                    .and_then(serde_json::Value::as_object_mut)
-                {
-                    fields.remove(hares_types::telemetry_keys::STARTUP_TIMER_RESET_COUNT);
-                }
-            }
-        }
-        value
-    };
-    #[cfg(not(feature = "observe"))]
     let value = serde_json::to_value(checkpoint).expect("checkpoint converts to JSON");
     serde_json::to_string(&value).expect("canonical JSON serializes")
 }
@@ -1126,5 +1102,238 @@ fn preserved_furnace_swap_then_live_duct_sealing_checkpoints_and_resumes_bitwise
             .save_checkpoint()
             .expect("final continuous checkpoint"),
         "the resumed run keeps every checkpoint field bit-identical to the continuous run"
+    );
+}
+
+// -- Full-year Kiva foundation checkpoint continuity -------------------
+
+/// Hourly full-year simulation config for the Kiva checkpoint continuity
+/// proofs: 8,760 steps, no reports or metrics so the run isolates the
+/// physics state.
+fn full_year_kiva_sim_config() -> SimulationConfig {
+    let config = SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+            .expect("start timestamp"),
+        duration: Duration::days(365),
+        time_res: Duration::hours(1),
+        reports: Vec::new(),
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 10_000,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: Default::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    };
+    config.validate().expect("the full-year config validates");
+    config
+}
+
+fn kiva_full_year_dwelling(kind: &str) -> Dwelling {
+    let root = project_root();
+    let defaults = DefaultsSource::directory(root.join("python/hares/defaults"));
+    let (hpxml, schedule, weather) = match kind {
+        "slab" => {
+            let home = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+            (
+                home.join("building.xml"),
+                Some(home.join("schedule.csv")),
+                home.join("weather.epw"),
+            )
+        }
+        "conditioned_basement" => (
+            root.join("tests/fixtures/hpxml/ochre_samples/base.xml"),
+            Some(root.join("data/examples/BEopt_example_schedule.csv")),
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        other => panic!("unknown full-year Kiva fixture {other}"),
+    };
+    let dwelling = Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(hpxml),
+        schedule: schedule.map(InputSource::Path),
+        weather: WeatherInput::Path(weather),
+        defaults,
+        settings: DwellingSettings::new(full_year_kiva_sim_config(), None, 1, None),
+    })
+    .expect("the full-year Kiva dwelling builds");
+    let domains = &dwelling.thermal_solver().config().ground_domains;
+    assert_eq!(domains.len(), 1, "{kind}: one connected foundation group");
+    if kind == "slab" {
+        assert_eq!(domains[0].domain.below_grade_depth_m, 0.0);
+    } else {
+        assert!(domains[0].domain.below_grade_depth_m > 0.0);
+    }
+    assert!(dwelling.thermal_solver().ground_domain(0).is_some());
+    dwelling
+}
+
+/// A full-year hourly run resumed from a mid-year Kiva checkpoint matches
+/// the uninterrupted run bitwise on every tail step and the final complete
+/// state, for both a slab-on-grade and a conditioned-basement dwelling.
+#[test]
+fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
+    for kind in ["slab", "conditioned_basement"] {
+        let mut continuous = kiva_full_year_dwelling(kind);
+        let checkpoint_step = 4380_usize;
+        for step in 0..checkpoint_step {
+            continuous
+                .step()
+                .unwrap_or_else(|err| panic!("{kind}: pre-checkpoint step {step} failed: {err}"));
+        }
+        let checkpoint = continuous
+            .save_checkpoint()
+            .unwrap_or_else(|err| panic!("{kind}: checkpoint save failed: {err}"));
+        assert_eq!(checkpoint.format_version, 41, "{kind}: checkpoint version");
+        assert_eq!(
+            checkpoint.thermal.schema_version, 10,
+            "{kind}: snapshot schema"
+        );
+        assert_eq!(
+            checkpoint.thermal.ground_domains.len(),
+            1,
+            "{kind}: the checkpoint carries the Kiva ground domain"
+        );
+        assert!(
+            !checkpoint.thermal.ground_domains[0]
+                .state
+                .cell_temperatures_c
+                .is_empty(),
+            "{kind}: the checkpoint carries the soil cell temperatures"
+        );
+        if kind == "conditioned_basement" {
+            assert_eq!(
+                checkpoint.thermal.ground_domains[0].faces.len(),
+                2,
+                "the basement domain persists both floor and wall faces"
+            );
+        }
+
+        let json = checkpoint
+            .to_json_bytes()
+            .unwrap_or_else(|err| panic!("{kind}: checkpoint JSON encode failed: {err}"));
+        let decoded = hares_core::DwellingCheckpoint::deserialize_gated(&json)
+            .unwrap_or_else(|err| panic!("{kind}: checkpoint JSON decode failed: {err}"));
+        assert_eq!(
+            decoded.thermal.ground_domains.len(),
+            checkpoint.thermal.ground_domains.len(),
+            "{kind}: ground domain count across the checkpoint JSON round trip"
+        );
+        for (expected, actual) in checkpoint
+            .thermal
+            .ground_domains
+            .iter()
+            .zip(&decoded.thermal.ground_domains)
+        {
+            assert_eq!(
+                actual
+                    .state
+                    .cell_temperatures_c
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .state
+                    .cell_temperatures_c
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "{kind}: compact ground-domain cell temperatures must round-trip bitwise"
+            );
+            assert_eq!(
+                actual
+                    .state
+                    .pending_interface_temperatures_c
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .state
+                    .pending_interface_temperatures_c
+                    .iter()
+                    .map(|value| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "{kind}: compact ground-domain pending interface temperatures must round-trip bitwise"
+            );
+        }
+
+        let mut resumed = kiva_full_year_dwelling(kind);
+        resumed
+            .load_checkpoint(decoded)
+            .unwrap_or_else(|err| panic!("{kind}: checkpoint restore failed: {err}"));
+
+        for step in checkpoint_step..(365 * 24) {
+            let expected = continuous
+                .step()
+                .unwrap_or_else(|err| panic!("{kind}: continuous step {step} failed: {err}"));
+            let actual = resumed
+                .step()
+                .unwrap_or_else(|err| panic!("{kind}: resumed step {step} failed: {err}"));
+            assert_step_bitwise(
+                &actual,
+                &expected,
+                &format!("{kind}: post-resume step {step}"),
+            );
+        }
+        assert_eq!(
+            checkpoint_digest(&resumed),
+            checkpoint_digest(&continuous),
+            "{kind}: the resumed full-year final state is bitwise the continuous run's"
+        );
+    }
+}
+
+/// A v40 checkpoint carrying a v10 Kiva snapshot payload is rejected by the
+/// version gate naming both versions, before any state mutation, both when
+/// restored into a live dwelling and when decoded from JSON.
+#[test]
+fn kiva_full_year_rejects_a_v40_checkpoint_at_the_version_gate() {
+    let mut dwelling = kiva_full_year_dwelling("conditioned_basement");
+    for _ in 0..4 {
+        dwelling.step().expect("pre-save step");
+    }
+    let mut stale = dwelling.save_checkpoint().expect("checkpoint saves");
+    stale.format_version = 40;
+    let before = checkpoint_digest(&dwelling);
+    let err = dwelling
+        .load_checkpoint(stale.clone())
+        .expect_err("a v40 checkpoint must be rejected");
+    let message = err.to_string();
+    assert!(
+        message.contains("version mismatch")
+            && message.contains("file=40")
+            && message.contains("expected=41"),
+        "the refusal names both versions: {message}"
+    );
+    assert_eq!(
+        checkpoint_digest(&dwelling),
+        before,
+        "the rejected restore leaves the live dwelling unchanged"
+    );
+
+    let mut body: serde_json::Value =
+        serde_json::to_value(&stale).expect("the stale checkpoint serializes");
+    body["format_version"] = serde_json::json!(40);
+    let json_bytes = serde_json::to_vec(&body).expect("stale JSON serializes");
+    let err = hares_core::DwellingCheckpoint::deserialize_gated(&json_bytes)
+        .expect_err("the gated JSON decode rejects v40");
+    let message = err.to_string();
+    assert!(
+        message.contains("version mismatch")
+            && message.contains("file=40")
+            && message.contains("expected=41"),
+        "the JSON gate names both versions: {message}"
     );
 }

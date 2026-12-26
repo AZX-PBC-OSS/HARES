@@ -1,7 +1,7 @@
 //! Prepared-step non-HVAC port refresh for the ideal-capacity solve.
 
 use chrono::Datelike as _;
-use hares_types::{EnvironmentState, PortSlots};
+use hares_types::{EnvironmentState, HaresError, PortSlots};
 
 use super::ThermalInputPhase;
 use super::ThermalSolver;
@@ -47,19 +47,26 @@ impl ThermalSolver {
     /// delta suits the coordinated pipeline, whose deferred source and storage
     /// gains are not thermal-stage loads.
     ///
-    /// Returns `false` when the solver is not in the prepared phase or the
+    /// Returns `Ok(false)` when the solver is not in the prepared phase or the
     /// current non-HVAC port vector already matches the prepared one with no
     /// late delta to clear. Otherwise the prepared port share is updated and
-    /// `true` signals the caller to re-collect ideal capacities. On the
-    /// floor-buoyancy path the pre-buoyancy background is updated in place and
-    /// the projected `last_u` is left to the upcoming integrate, which rebuilds
-    /// it from the step's full ports; the cached `N·x`, the airflow and
+    /// `Ok(true)` signals the caller to re-collect ideal capacities. On the
+    /// floor-buoyancy path the pre-buoyancy background is updated and the
+    /// projected `last_u` is left to the upcoming integrate, which rebuilds it
+    /// from the step's full ports; the cached `N*x`, the airflow and
     /// environment captures, and the Woodbury factorization stay intact.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaresError::Envelope`] when a cross-source coupled Kiva
+    /// driver cannot be re-solved from the updated background. The committed
+    /// prepared background, recorded port sources, late delta, and solve
+    /// prefix are left unchanged so the caller can reject the ports and retry.
     pub fn refresh_prepared_port_inputs(
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
-    ) -> bool {
+    ) -> Result<bool, HaresError> {
         self.refresh_prepared_port_inputs_with_late_delta(ports, env, LateDeltaMode::Clear)
     }
 
@@ -71,16 +78,22 @@ impl ThermalSolver {
     /// late delta carries the previous step's thermal-stage non-HVAC gains
     /// (duct losses and water-heater jacket losses) into the ideal-capacity
     /// solve instead of dropping them. Because the retained delta is
-    /// intentional, an unchanged port background returns `false` without
+    /// intentional, an unchanged port background returns `Ok(false)` without
     /// clearing it or triggering a redundant ideal solve; a changed background
-    /// updates the prepared share and returns `true`, exactly as the clearing
-    /// refresh does. Direct solver callers and the coordinated pipeline use
-    /// [`Self::refresh_prepared_port_inputs`].
+    /// updates the prepared share and returns `Ok(true)`, exactly as the
+    /// clearing refresh does. Direct solver callers and the coordinated
+    /// pipeline use [`Self::refresh_prepared_port_inputs`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HaresError::Envelope`] under the same cross-source Kiva
+    /// driver solve failure as [`Self::refresh_prepared_port_inputs`], with
+    /// the same unchanged-state guarantee.
     pub fn refresh_prepared_port_inputs_retaining_late_delta(
         &mut self,
         ports: &PortSlots,
         env: &EnvironmentState,
-    ) -> bool {
+    ) -> Result<bool, HaresError> {
         self.refresh_prepared_port_inputs_with_late_delta(ports, env, LateDeltaMode::Retain)
     }
 
@@ -91,9 +104,9 @@ impl ThermalSolver {
         ports: &PortSlots,
         env: &EnvironmentState,
         mode: LateDeltaMode,
-    ) -> bool {
+    ) -> Result<bool, HaresError> {
         if self.input_phase != ThermalInputPhase::Prepared {
-            return false;
+            return Ok(false);
         }
         let clears_late_delta = matches!(mode, LateDeltaMode::Clear);
         let had_late_delta = self
@@ -114,11 +127,11 @@ impl ThermalSolver {
                 })
         {
             if !clears_late_delta || !had_late_delta {
-                return false;
+                return Ok(false);
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
-            return true;
+            return Ok(true);
         }
         let no_current_port_gains = ports.thermal.iter().all(|thermal| {
             thermal.sensible_gain_w == 0.0
@@ -127,11 +140,11 @@ impl ThermalSolver {
         });
         if no_current_port_gains && self.non_hvac_port_input_w.iter().all(|&value| value == 0.0) {
             if !clears_late_delta || !had_late_delta {
-                return false;
+                return Ok(false);
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
-            return true;
+            return Ok(true);
         }
         // Recompute the current non-HVAC port-only vector through the same
         // traversal `build_input_vector` owns. The full-vector target is a
@@ -167,17 +180,43 @@ impl ThermalSolver {
             .iter()
             .zip(self.non_hvac_port_input_w.iter())
             .any(|(&new, &old)| new != old);
-        self.record_prepared_non_hvac_ports(ports);
         if !ports_changed {
+            self.record_prepared_non_hvac_ports(ports);
             if !clears_late_delta || !had_late_delta {
-                return false;
+                return Ok(false);
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
-            return true;
+            return Ok(true);
         }
 
-        if self.config.floor_buoyancy_surfaces.is_empty() {
+        if self.ground_system.has_cross_surface_sources() {
+            // Stage the port-updated background in the preallocated scratch
+            // and re-solve the coupled Kiva driver columns before committing,
+            // so a rejected cross-source input leaves the committed background
+            // and recorded sources untouched.
+            if self.config.floor_buoyancy_surfaces.is_empty() {
+                self.ideal_background_buf.copy_from(&self.last_u);
+            } else {
+                self.ideal_background_buf
+                    .copy_from(&self.floor_buoyancy_pre_u);
+            }
+            for i in 0..self.ideal_background_buf.len() {
+                self.ideal_background_buf[i] +=
+                    self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
+            }
+            self.ground_system.refresh_coupled_driver_columns(
+                &self.x,
+                &mut self.ideal_background_buf,
+                &mut self.kiva_temperatures_buf,
+            )?;
+            if self.config.floor_buoyancy_surfaces.is_empty() {
+                self.last_u.copy_from(&self.ideal_background_buf);
+            } else {
+                self.floor_buoyancy_pre_u
+                    .copy_from(&self.ideal_background_buf);
+            }
+        } else if self.config.floor_buoyancy_surfaces.is_empty() {
             for i in 0..self.last_u.len() {
                 self.last_u[i] += self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
             }
@@ -192,7 +231,8 @@ impl ThermalSolver {
         if clears_late_delta {
             self.late_non_hvac_port_input_delta.fill(0.0);
         }
+        self.record_prepared_non_hvac_ports(ports);
         self.shared_prefix_valid = false;
-        true
+        Ok(true)
     }
 }

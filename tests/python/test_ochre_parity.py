@@ -535,20 +535,23 @@ def test_parity_records(
 # does, so over the 24 h cold-start window the heating draw moves 22.0459 to
 # 24.4701 kWh and the total 43.4534 to 45.8775 kWh (the OCHRE side is the
 # vendor's own, unmoved; water heating, cooling, and the other end uses are
-# unchanged).
+# unchanged). Re-captured for the 2D Kiva ground domains with the annual-mean
+# deep baseline and seasonal lead-in: the heating draw moves
+# 24.4701 to 24.0117 kWh and the total 45.8775 to 45.4191 kWh (the OCHRE side
+# and the water heating record are unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 24.4701
+PARITY_24H_HEATING_HARES_KWH = 24.0117
 PARITY_24H_COOLING_OCHRE_KWH = 0.9500
 PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 45.8775
+PARITY_24H_TOTAL_HARES_KWH = 45.4191
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 24.470 kWh over 24 h (-21.1%): HARES "
-        "holds the heating setpoint through the thermostat deadband at 60 s "
+        "OCHRE 30.997 kWh against HARES 24.012 kWh over 24 h (-22.5%): HARES "
+        "runs load-to-setpoint control holding the heating setpoint at 60 s "
         "while OCHRE's discrete bang-bang lets the zone drift to the turn-on "
         "edge; HARES converts the single-speed HSPF to its 47 F gross rated compressor COP "
         "through the OpenStudio-HPXML regression while OCHRE 0.9.2 keeps the "
@@ -557,10 +560,10 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "defrost policy and unified DefrostEIRFT evaluation, the defrost "
         "consolidation, the two envelope models' capacitance placement "
         "(DIVERGENCES D-012's class), OCHRE's double-counted duct thermal "
-        "regain (DIVERGENCES D-065), the slab floor's ISO 13370 ground model "
-        "(DIVERGENCES D-043), live DOE-2 exterior convection and full-column "
-        "infiltration coupling (DIVERGENCES D-064), and the cubic blower "
-        "affinity law (DIVERGENCES D-056) widen the gap"
+        "regain (DIVERGENCES D-065), the slab floor's compact 2D Kiva ground "
+        "domain (DIVERGENCES D-069), live DOE-2 exterior convection and "
+        "full-column infiltration coupling (DIVERGENCES D-064), and the cubic "
+        "blower affinity law (DIVERGENCES D-056) widen the gap"
     ),
     "HVAC Cooling Electric Power (kW)": (
         "OCHRE 0.950 kWh against HARES 0.0 kWh over 24 h: OCHRE bills the "
@@ -582,7 +585,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 45.878 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 45.419 kWh over 24 h: the sum of the "
         "four declared end-use divergences above"
     ),
 }

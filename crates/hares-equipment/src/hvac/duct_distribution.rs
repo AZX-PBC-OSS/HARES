@@ -196,8 +196,28 @@ pub(crate) struct DynamicDuctDelivery {
     pub duct_zone_sensible_w: f64,
     pub duct_zone_latent_w: f64,
     pub infiltration_sensible_w: f64,
+    /// Nonnegative duct-loss telemetry: the pre-duct airstream loss in the
+    /// active delivery direction, clamped at zero when the net exchange is a
+    /// gain (`HVAC Duct Losses (W)` is a loss magnitude, never a gain).
     pub duct_loss_w: f64,
     pub held_off: bool,
+}
+
+/// The nonnegative `HVAC Duct Losses (W)` telemetry value for a dynamic duct
+/// delivery.
+///
+/// The signed pre-duct-minus-delivery value already includes duct conduction,
+/// leakage, outdoor makeup, infiltration, and interzone mixing. Clamp it at
+/// zero so a net gain is never published as a loss. A smaller heat gain in
+/// the duct zone must not hide a larger net loss elsewhere in the delivery.
+/// Non-finite values pass through unchanged so the telemetry latch can reject
+/// them instead of publishing a plausible zero.
+pub(crate) fn directional_duct_loss_w(net_loss_w: f64) -> f64 {
+    if net_loss_w.is_finite() {
+        net_loss_w.max(0.0)
+    } else {
+        net_loss_w
+    }
 }
 
 /// A static ASHRAE 152 split as fractions of gross output.
@@ -2118,7 +2138,10 @@ pub(crate) fn evaluate_dynamic_step_delivery(
     Ok(Some(delivery))
 }
 
-/// Build the physical delivery summary from a dynamic forward result.
+/// Build the heating delivery summary from a dynamic forward result.
+///
+/// Every caller is a heating stage (furnace, heat-pump heater, or simple
+/// heating unit), so the duct-loss telemetry uses the heating direction.
 pub(crate) fn dynamic_delivery_from_forward(
     forward: &DuctForwardResult,
     airstream_pre_w: f64,
@@ -2130,7 +2153,9 @@ pub(crate) fn dynamic_delivery_from_forward(
         duct_zone_sensible_w: forward.duct_zone_sensible_w,
         duct_zone_latent_w: forward.duct_zone_latent_w,
         infiltration_sensible_w: forward.infiltration_sensible_w,
-        duct_loss_w: airstream_pre_w - forward.served_sensible_w - forward.served_latent_w,
+        duct_loss_w: directional_duct_loss_w(
+            airstream_pre_w - forward.served_sensible_w - forward.served_latent_w,
+        ),
         held_off,
     }
 }
@@ -2143,6 +2168,55 @@ mod tests {
 
     fn make_hvac() -> HvacEquipment {
         HvacEquipment::new(HvacEquipmentType::GasFurnace, ZoneId(1))
+    }
+
+    #[test]
+    fn directional_duct_loss_preserves_non_finite_values_and_clamps_finite_net_gains() {
+        assert!(super::directional_duct_loss_w(f64::NAN).is_nan());
+        assert_eq!(super::directional_duct_loss_w(f64::INFINITY), f64::INFINITY);
+        assert_eq!(
+            super::directional_duct_loss_w(f64::NEG_INFINITY),
+            f64::NEG_INFINITY
+        );
+        assert_eq!(super::directional_duct_loss_w(-25.0), 0.0);
+        assert_eq!(super::directional_duct_loss_w(25.0), 25.0);
+    }
+
+    #[test]
+    fn warm_duct_zone_heating_reports_zero_directional_duct_loss() {
+        let mut hvac = make_hvac();
+        hvac.init_duct_distribution(
+            &complete_duct_config(Some(2)),
+            &distribution_inputs(10_000.0, 0.47),
+        )
+        .unwrap();
+        hvac.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.02,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        });
+        let mut env = env_with_zones();
+        env.zones
+            .iter_mut()
+            .find(|zone| zone.id == ZoneId(2))
+            .expect("the duct zone exists")
+            .temperature_c = 60.0;
+        let resolution = hvac.resolve_dynamic_duct(&env).unwrap();
+        let step = super::resolve_simple_heating_dynamic(&resolution, 5_000.0, 2_000.0).unwrap();
+        let super::SimpleDynamicStep::Dynamic { delivery, .. } = step else {
+            panic!("the complete geometry must resolve dynamically");
+        };
+        assert!(
+            delivery.duct_zone_sensible_w < 0.0,
+            "the warm duct zone must physically lose heat to the heating airstream, got {} W",
+            delivery.duct_zone_sensible_w
+        );
+        assert_eq!(
+            delivery.duct_loss_w, 0.0,
+            "HVAC Duct Losses is a nonnegative loss magnitude: a net duct-zone heat gain reports zero"
+        );
     }
 
     /// DSE is a direct capacity multiplier: 10000 * 0.80 = 8000 W.
@@ -3372,6 +3446,69 @@ mod tests {
         assert!(
             (delivery.duct_loss_w - expected).abs() < 1.0e-9,
             "loss telemetry must use pre-duct airstream heat: expected {expected}, got {}",
+            delivery.duct_loss_w
+        );
+    }
+
+    #[test]
+    fn dynamic_loss_telemetry_preserves_net_loss_when_the_duct_zone_adds_some_heat() {
+        let mut hvac = make_hvac();
+        let mut duct = complete_duct_config(Some(2));
+        duct.duct_supply_ua_w_k = Some(0.01);
+        duct.duct_return_ua_w_k = Some(0.01);
+        duct.duct_supply_leakage_frac = Some(0.05);
+        duct.duct_return_leakage_frac = Some(0.03);
+        hvac.init_duct_distribution(&duct, &distribution_inputs(10_000.0, 0.47))
+            .unwrap();
+        hvac.set_duct_step_context(hares_physics::duct_model::DuctStepContext {
+            raw_infiltration_m3_s: 0.03,
+            mechanical_supply_m3_s: 0.02,
+            mechanical_exhaust_m3_s: 0.02,
+            mechanical_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+        });
+        let mut env = env_with_zones();
+        env.zones
+            .iter_mut()
+            .find(|zone| zone.id == ZoneId(2))
+            .expect("the duct zone exists")
+            .temperature_c = 30.0;
+        env.weather.outdoor_temp_c = -50.0;
+        let DynamicDuctResolution::Dynamic {
+            stage,
+            conditions,
+            context,
+        } = hvac.resolve_dynamic_duct(&env).unwrap()
+        else {
+            panic!("the complete geometry must resolve dynamically");
+        };
+        let model = hares_physics::duct_model::LinearAirstreamModel {
+            full_on_sensible_w: 5_000.0,
+            full_on_latent_w: 0.0,
+        };
+        let forward =
+            super::forward_dynamic_at_plr(&stage, &conditions, &context, &model, 1.0).unwrap();
+        assert!(
+            forward.duct_zone_sensible_w < 0.0,
+            "the warm duct zone must add some heat to the heating airstream"
+        );
+        assert!(
+            forward.infiltration_sensible_w < 0.0,
+            "cold duct-driven infiltration must remove heat from the served zone"
+        );
+        let expected = 5_000.0 - forward.served_sensible_w - forward.served_latent_w;
+        assert!(
+            expected > 0.0,
+            "the infiltration loss must exceed the duct-zone heat gain: expected={expected}, duct_zone={}, infiltration={}, served_sensible={}, served_latent={}",
+            forward.duct_zone_sensible_w,
+            forward.infiltration_sensible_w,
+            forward.served_sensible_w,
+            forward.served_latent_w
+        );
+        let delivery = super::dynamic_delivery_from_forward(&forward, 5_000.0, false);
+        assert!(
+            (delivery.duct_loss_w - expected).abs() < 1.0e-9,
+            "a small duct-zone heat gain must not erase the larger net loss: expected {expected}, got {}",
             delivery.duct_loss_w
         );
     }

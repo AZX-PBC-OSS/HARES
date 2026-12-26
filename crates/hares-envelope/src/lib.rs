@@ -8,6 +8,8 @@
 static TEST_ALLOCATOR: hares_types::alloc_count::CountingAllocator =
     hares_types::alloc_count::CountingAllocator;
 
+pub use hares_physics::kiva_2d::FoundationFace;
+
 pub mod boundary_rc;
 pub mod electrical_solver;
 pub mod fluid_solver;
@@ -19,10 +21,11 @@ pub mod thermal_solver;
 
 pub use boundary_rc::{
     BoundaryDiagnostic, BoundaryInput, BoundaryRcError, BuildingRC, EnvelopeDiagnostics,
-    ExteriorTarget, FloatingSurfaceSchurMap, InteriorLwrMethod, LayerInput, PlannedMaterialLayer,
-    PlannedMaterialStack, PrecomputedRCLayer, RCPath, SkinCoupling, SurfaceLayerInfo, ZoneInput,
-    assemble_building_rc, assemble_building_rc_with_schur_targets, derive_zone_capacitances,
-    parallel_path_conductivity, plan_material_layers, skin_rad_coupling,
+    ExteriorTarget, FloatingSurfaceSchurMap, GroundDriver, InteriorLwrMethod, LayerInput,
+    MAX_UNIQUE_GROUND_DRIVERS, PlannedMaterialLayer, PlannedMaterialStack, PrecomputedRCLayer,
+    RCPath, SkinCoupling, SurfaceLayerInfo, ZoneInput, assemble_building_rc,
+    assemble_building_rc_with_schur_targets, derive_zone_capacitances, parallel_path_conductivity,
+    plan_material_layers, skin_rad_coupling,
 };
 pub use electrical_solver::{
     BusElectricalState, ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError,
@@ -51,10 +54,12 @@ pub use state_space::{
 };
 pub use thermal_solver::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, EnvelopeComponentGains,
-    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, InfiltrationMethod,
+    ExteriorSurfaceInfo, FilmCoefficientModel, FloorBuoyancySurface, GroundDomainInitialization,
+    GroundDomainSnapshot, GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod,
     InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
-    NaturalVentilationConfig, NaturalVentilationPolicy, StateSpaceWiring,
-    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
-    ThermalSolverConfig, ThermalSolverError, WindowSolarProperties, ZoneSensibleBreakdown,
+    InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
+    MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
+    StateSpaceWiring, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot,
+    ThermalSolver, ThermalSolverConfig, ThermalSolverError, WindowSolarProperties,
+    ZoneSensibleBreakdown,
 };

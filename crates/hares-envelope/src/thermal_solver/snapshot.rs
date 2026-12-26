@@ -3,15 +3,14 @@
 
 use std::collections::HashMap;
 
+use hares_physics::kiva_2d::{FoundationFace, GroundDomainState};
 use hares_types::ZoneId;
 use nalgebra::DVector;
 use serde::{Deserialize, Serialize};
 
 use super::config::{FilmCoefficientModel, Result, ThermalSolverError};
 use super::{ThermalSolver, validate_direct_coupling_site, validate_legacy_divisor};
-use crate::state_space::{
-    ColumnCoupling, RCOND_THRESHOLD, StateSpaceError, WoodburyScratch, ZERO_GAIN_EPSILON,
-};
+use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON};
 
 /// The schema version of the serialized [`ThermalSnapshot`], independent of
 /// the dwelling checkpoint's `CHECKPOINT_VERSION`: this version tracks this
@@ -71,7 +70,14 @@ use crate::state_space::{
 /// integrated) in place of two independent booleans, preventing a
 /// post-integrate, standalone-integrate, or restored ideal solve from adding
 /// gains twice and making the redundant fourth state unrepresentable.
-pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 9;
+///
+/// v10: the snapshot carries each solver-owned 2D Kiva ground domain's soil
+/// cell temperatures and pending interface temperatures in deterministic
+/// construction order, tagged with the construction-order domain index and
+/// face map so a same-shaped domain reordering cannot be restored into the
+/// wrong HARES coupling. A restored run resumes the two-way soil coupling
+/// bit-for-bit.
+pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 10;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
 /// port baseline, and the late-arrival delta).
@@ -87,6 +93,23 @@ pub enum ThermalInputPhase {
     Unprepared,
     Prepared,
     Integrated,
+}
+
+/// One solver-owned Kiva ground domain entry in a [`ThermalSnapshot`].
+///
+/// The state vectors alone are not identity: two domains can share the same
+/// cell and pending-interface lengths while mapping to different HARES
+/// couplings. The construction-order `domain_index` and ordered `faces` tag
+/// pin each state to the domain mapping it was written for, so swapped or
+/// foreign entries fail closed before any solver mutation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GroundDomainSnapshot {
+    /// Construction-order index of the domain in the solver configuration.
+    pub domain_index: usize,
+    /// Ordered face map of the domain (`Floor`, then `Wall` when present).
+    pub faces: Vec<FoundationFace>,
+    /// Soil cell temperatures and pending interface temperatures.
+    pub state: GroundDomainState,
 }
 
 /// Captured thermal state for checkpoint save/restore: every piece of
@@ -172,6 +195,12 @@ pub struct ThermalSnapshot {
     /// [`ThermalSolver::set_natural_ventilation_open_fraction_override`].
     /// `None` executes the policy's configured arithmetic.
     pub natural_ventilation_open_fraction_override: Option<f64>,
+    /// Solver-owned 2D Kiva ground domains' identity and state in deterministic
+    /// construction order. Empty when the solver has no Kiva ground domains.
+    /// The default lets a pre-v10 payload reach the schema-version check instead
+    /// of failing on the new field first.
+    #[serde(default)]
+    pub ground_domains: Vec<GroundDomainSnapshot>,
 }
 
 /// Upper bound on the reference temperatures a restored coupling may carry
@@ -236,9 +265,19 @@ fn check_finite(field: &str, values: &[f64]) -> Result<()> {
 fn check_nested(field: &str, got: &[Vec<f64>], expected: &[Vec<f64>]) -> Result<()> {
     check_len(field, got.len(), expected.len())?;
     for (i, (zone, live)) in got.iter().zip(expected).enumerate() {
-        let zone_field = format!("{field}[{i}]");
-        check_len(&zone_field, zone.len(), live.len())?;
-        check_finite(&zone_field, zone)?;
+        if zone.len() != live.len() {
+            return Err(invalid(format!(
+                "{field}[{i}] length: got {}, expected {}",
+                zone.len(),
+                live.len()
+            )));
+        }
+        if let Some(j) = zone.iter().position(|v| !v.is_finite()) {
+            return Err(invalid(format!(
+                "non-finite {field}[{i}][{j}]: {}",
+                zone[j]
+            )));
+        }
     }
     Ok(())
 }
@@ -282,6 +321,7 @@ impl ThermalSolver {
             input_phase: self.input_phase,
             natural_ventilation_open_fraction_override: self
                 .natural_ventilation_open_fraction_override,
+            ground_domains: self.ground_system.snapshot_states(),
         }
     }
 
@@ -303,6 +343,9 @@ impl ThermalSolver {
                 snap.schema_version, THERMAL_SNAPSHOT_SCHEMA_VERSION
             )));
         }
+        self.ground_system
+            .validate_snapshot_states(&snap.ground_domains)
+            .map_err(invalid)?;
         if let Some(idx) = snap.active_flow_model
             && idx >= self.config.ventilation.flow_models.len()
         {
@@ -530,70 +573,27 @@ impl ThermalSolver {
             // the column-only Woodbury system is not the one restore will use.
             return Ok(());
         }
-        if couplings.len() == 1 {
-            // Allocation-free scalar validation for the common single
-            // coupling case: a restore must not construct a Woodbury scratch
-            // on the heap just to reject a non-invertible or zero-gain state.
-            let coupling = couplings[0];
-            let b_eff = active_model.b_eff();
-            let b_at_site = b_eff[(coupling.state_idx, coupling.input_col)];
-            let pivot = 1.0 + coupling.conductance_w_k * b_at_site;
-            if !pivot.is_finite() {
-                return Err(invalid(format!(
-                    "last_coupling does not define an invertible Woodbury system: {}",
-                    StateSpaceError::NonFiniteCouplingMatrix {
-                        row: 0,
-                        col: 0,
-                        value: pivot,
-                    }
-                )));
-            }
-            let scale = 1.0_f64.max(pivot.abs());
-            if pivot.abs() <= RCOND_THRESHOLD * scale {
-                return Err(invalid(format!(
-                    "last_coupling does not define an invertible Woodbury system: {}",
-                    StateSpaceError::SingularCouplingMatrix { pivot, scale }
-                )));
-            }
-            let c_mat = active_model.c();
-            let d_mat = active_model.d();
-            let n = active_model.state_dim();
+        if couplings.len() <= MAX_STACK_COUPLINGS {
+            // Stack-buffered validation: a restore must not construct a
+            // Woodbury scratch on the heap just to reject a non-invertible or
+            // zero-gain state.
+            let factored = active_model
+                .factor_column_couplings_stack(couplings)
+                .map_err(|err| {
+                    invalid(format!(
+                        "last_coupling does not define an invertible Woodbury system: {err}"
+                    ))
+                })?;
             for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
                 let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
                     continue;
                 };
-                let mut uncoupled = d_mat[(output_idx, input_idx)];
-                for i in 0..n {
-                    uncoupled += c_mat[(output_idx, i)] * b_eff[(i, input_idx)];
-                }
-                let rhs = -coupling.conductance_w_k * b_eff[(coupling.state_idx, input_idx)];
-                if !rhs.is_finite() {
-                    return Err(invalid(format!(
-                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {}",
-                        StateSpaceError::NonFiniteCouplingValue {
-                            stage: "coupling_rhs",
-                            index: 0,
-                            value: rhs,
-                        }
-                    )));
-                }
-                let dq = rhs / pivot;
-                if !dq.is_finite() {
-                    return Err(invalid(format!(
-                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {}",
-                        StateSpaceError::NonFiniteCouplingValue {
-                            stage: "dq",
-                            index: 0,
-                            value: dq,
-                        }
-                    )));
-                }
-                let mut coupled = d_mat[(output_idx, input_idx)];
-                for i in 0..n {
-                    let mut gain_i = b_eff[(i, input_idx)];
-                    gain_i += dq * b_eff[(i, coupling.input_col)];
-                    coupled += c_mat[(output_idx, i)] * gain_i;
-                }
+                let uncoupled = active_model.uncoupled_effective_gain(output_idx, input_idx);
+                let coupled = factored.effective_gain(output_idx, input_idx).map_err(|err| {
+                    invalid(format!(
+                        "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {err}"
+                    ))
+                })?;
                 if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
                     return Err(invalid(format!(
                         "last_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
@@ -603,7 +603,11 @@ impl ThermalSolver {
             }
             return Ok(());
         }
-        let mut scratch = WoodburyScratch::new(n_states, couplings.len());
+        // Above the stack threshold, reuse the solver's preallocated
+        // validation scratch so validation stays allocation-free up to the
+        // configured coupling capacity and leaves the active Woodbury step
+        // scratch and its committed products untouched.
+        let mut scratch = self.validation_scratch.lock();
         active_model
             .factor_column_couplings(couplings, &mut scratch)
             .map_err(|err| {
@@ -612,20 +616,13 @@ impl ThermalSolver {
                 ))
             })?;
 
-        let zero_damping = DVector::zeros(n_states);
-        let mut gain = DVector::zeros(n_states);
         for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
             let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
                 continue;
             };
-            let uncoupled = active_model.identity_coupled_effective_gain(
-                output_idx,
-                input_idx,
-                &zero_damping,
-                &mut gain,
-            );
-            let coupled = active_model
-                .column_coupled_effective_gain(output_idx, input_idx, &mut gain, &mut scratch)
+            let uncoupled = active_model.uncoupled_effective_gain(output_idx, input_idx);
+            let coupled = scratch
+                .effective_gain(active_model, couplings, output_idx, input_idx)
                 .map_err(|err| {
                     invalid(format!(
                         "last_coupling makes zone {zone:?}'s ideal-capacity gain unsolvable: {err}"
@@ -793,6 +790,13 @@ impl ThermalSolver {
     /// capacity solve bit-identically.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
         self.validate_snapshot(snap)?;
+        // Restore the Kiva domains before mutating any other solver field:
+        // `validate_snapshot` has already validated every domain/state vector
+        // and mapping, and this keeps an unexpected restore error from
+        // leaving a partially restored solver behind.
+        self.ground_system
+            .restore_snapshot_states(&snap.ground_domains)
+            .map_err(invalid)?;
 
         self.invalidate_shared_prefix();
         // The restored x, last_u and exterior warm start are not what the

@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 
 use crate::NodeId;
+use crate::boundary_rc::GroundDriver;
 use crate::state_space::VentilationFlowModel;
 use hares_physics::duct_model::MechanicalVentilationDirection;
 use hares_physics::infiltration::TerrainClass;
+use hares_physics::kiva_2d::{DailyWeather, GroundDomain2DConfig, HarmonicWeather};
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::{GlazingCurve, OverhangGeometry};
 use hares_types::{ScheduleSource, ZoneId};
@@ -67,14 +69,78 @@ pub enum BoundaryDiagnosticInfo {
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DrivingTemp {
     Outdoor,
-    /// Ground temperature at a specific foundation depth.
-    ///
-    /// The Kusuda-Achenbach model is used at runtime to compute the
-    /// depth-attenuated, phase-shifted ground temperature at `depth_m`
-    /// metres below grade. Depth 0.0 = surface (DOE-2 model).
-    Ground {
-        depth_m: f64,
+    /// Ground driving temperature supplied by a [`GroundDriver`]: either the
+    /// legacy Kusuda-Achenbach depth temperature or a 2D Kiva domain face
+    /// interface temperature.
+    Ground(GroundDriver),
+}
+
+/// How a solver-owned 2D Kiva ground domain is initialized at construction.
+#[derive(Debug, Clone)]
+pub enum GroundDomainInitialization {
+    /// Annual daily weather history for the annual-mean deep-ground
+    /// steady-state baseline followed by four 30-day implicit lead-in steps
+    /// covering `start_day_of_year - 120` through `start_day_of_year`. Each
+    /// lead-in step uses block-averaged daily weather and a seasonally
+    /// estimated indoor temperature. A non-annual history
+    /// falls back to the explicitly approximate harmonic profile with a
+    /// warning.
+    WeatherHistory {
+        days: Vec<DailyWeather>,
+        start_day_of_year: f64,
     },
+    /// Explicitly approximate analytic harmonic soil profile for non-annual
+    /// weather.
+    ApproximateHarmonic(HarmonicWeather),
+}
+
+/// Configuration for one solver-owned 2D Kiva ground domain.
+#[derive(Debug, Clone)]
+pub struct KivaGroundDomainConfig {
+    /// Validated domain geometry and soil/grade properties.
+    pub domain: GroundDomain2DConfig,
+    /// Initialization sequence run once at solver construction.
+    pub initialization: GroundDomainInitialization,
+    /// Indoor-air-to-floor-face resistance during weather-history
+    /// initialization [m^2*K/W].
+    pub floor_surface_resistance_m2_k_w: f64,
+    /// Indoor-air-to-wall-face resistance during weather-history
+    /// initialization [m^2*K/W].
+    pub wall_surface_resistance_m2_k_w: f64,
+    /// Meteorological-to-grade wind factor applied to the environment wind
+    /// speed before the soil grade convection model (1.0 for wind already at
+    /// the 0.03 m grade centroid).
+    pub local_wind_factor: f64,
+}
+
+/// Reconstruction of a floating StarMesh surface temperature and its source
+/// terms. External and source entries are `(input_column, weight)` pairs;
+/// state entries are `(state_row, weight)` pairs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundInterfaceReconstruction {
+    /// Schur-complement weights reconstructing the surface temperature from
+    /// the reduced HARES state rows.
+    pub temp_from_state: Vec<(usize, f64)>,
+    /// Schur-complement weights reconstructing the surface temperature from
+    /// environmental input columns, including the ground driver itself.
+    pub temp_from_ext: Vec<(usize, f64)>,
+    /// Cross-surface Thevenin source input columns and weights.
+    pub cross_sources: Vec<(usize, f64)>,
+}
+
+/// Coupling between one HARES exterior-face path and a 2D Kiva soil face.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroundInterface {
+    /// Kiva interface driver this path belongs to.
+    pub driver: GroundDriver,
+    /// State-vector row of the HARES outer face (outer material node for an
+    /// RC path, or the zone air node for a direct-zone path).
+    pub state_index: usize,
+    /// Conductance from that state to the soil interface [W/K].
+    pub conductance_w_k: f64,
+    /// Exact floating-surface reconstruction for a massless StarMesh path.
+    /// `None` for an outer-node RC path or a direct-zone ScriptF path.
+    pub reconstruction: Option<GroundInterfaceReconstruction>,
 }
 
 /// Per-boundary data for per-step interior convection injection.
@@ -891,14 +957,14 @@ pub struct StateSpaceWiring {
     pub outdoor_temp_input_indices: Vec<usize>,
     /// B-matrix columns driving ground-connected boundaries [°C].
     /// Each entry is a column index in B_ext. The parallel vec
-    /// `ground_temp_input_depths_m` holds the foundation depth for each column.
+    /// `ground_drivers` holds the driver for each column.
     pub ground_temp_input_indices: Vec<usize>,
-    /// Foundation depth (m) for each entry in `ground_temp_input_indices`.
+    /// Ground driver for each entry in `ground_temp_input_indices`.
     ///
-    /// Same length as `ground_temp_input_indices`. Each depth is used to
-    /// evaluate `kusuda_achenbach_temp` for the corresponding B-matrix column
-    /// at each timestep. 0.0 = grade surface.
-    pub ground_temp_input_depths_m: Vec<f64>,
+    /// Same length as `ground_temp_input_indices`. Legacy Kusuda drivers are
+    /// evaluated from the weather parameters at their depth; Kiva interface
+    /// drivers read their domain face's coupled interface temperature.
+    pub ground_drivers: Vec<GroundDriver>,
     /// B-matrix columns carrying indoor air temperature [°C] as an external input.
     ///
     /// Empty in the standard RC topology where zone air nodes are internal states
@@ -957,6 +1023,10 @@ pub enum FilmCoefficientModel {
     /// injected as explicit forcing rather than a static A-matrix conductance.
     ///
     /// Reference: Walton, G. N. 1983. TARP Reference Manual, NBSSIR 83-2655, Eqs. 90-92.
+    ///
+    /// Rejected at construction when `KivaInterface` ground interfaces are
+    /// configured: the diagonal operator advances HARES through a different
+    /// discrete step than the exact ZOH interface-energy integration.
     PerStepTarp,
 }
 
@@ -1059,6 +1129,10 @@ pub struct ThermalSolverConfig {
     /// non-finite or non-positive value is rejected by
     /// [`crate::ThermalSolver::new`].
     pub soil_diffusivity_m2_per_day: f64,
+    /// Solver-owned 2D Kiva ground domains, in deterministic snapshot order.
+    pub ground_domains: Vec<KivaGroundDomainConfig>,
+    /// HARES exterior-face paths coupled to Kiva ground domain faces.
+    pub ground_interfaces: Vec<GroundInterface>,
 }
 
 impl ThermalSolverConfig {
@@ -1281,6 +1355,82 @@ impl ThermalSolverConfig {
                 }
             }
         }
+        for (idx, interface) in self.ground_interfaces.iter().enumerate() {
+            let label = format!("ground interface {idx}");
+            if !matches!(interface.driver, GroundDriver::KivaInterface { .. }) {
+                return Err(format!(
+                    "{label}: driver {:?} is not a KivaInterface driver",
+                    interface.driver
+                ));
+            }
+            if interface.state_index >= n_states {
+                return Err(format!(
+                    "{label}: state_index {} out of range (model has {n_states} states)",
+                    interface.state_index
+                ));
+            }
+            if !interface.conductance_w_k.is_finite() || interface.conductance_w_k <= 0.0 {
+                return Err(format!(
+                    "{label}: conductance_w_k must be finite and positive, got {}",
+                    interface.conductance_w_k
+                ));
+            }
+            if let Some(reconstruction) = &interface.reconstruction {
+                for &(row, weight) in &reconstruction.temp_from_state {
+                    if row >= n_states || !weight.is_finite() {
+                        return Err(format!(
+                            "{label}: reconstruction state row {row} or weight {weight} is invalid"
+                        ));
+                    }
+                }
+                for &(col, weight) in reconstruction
+                    .temp_from_ext
+                    .iter()
+                    .chain(&reconstruction.cross_sources)
+                {
+                    if col >= n_inputs || !weight.is_finite() {
+                        return Err(format!(
+                            "{label}: reconstruction input column {col} or weight {weight} is invalid"
+                        ));
+                    }
+                }
+            }
+        }
+        for (idx, setup) in self.ground_domains.iter().enumerate() {
+            for (field, value) in [
+                (
+                    "floor_surface_resistance_m2_k_w",
+                    setup.floor_surface_resistance_m2_k_w,
+                ),
+                (
+                    "wall_surface_resistance_m2_k_w",
+                    setup.wall_surface_resistance_m2_k_w,
+                ),
+            ] {
+                if !value.is_finite() || value < 0.0 {
+                    return Err(format!(
+                        "ground domain {idx}: {field} must be finite and non-negative, got \
+                         {value}"
+                    ));
+                }
+            }
+            if !setup.local_wind_factor.is_finite() || setup.local_wind_factor < 0.0 {
+                return Err(format!(
+                    "ground domain {idx}: local_wind_factor must be finite and non-negative, \
+                     got {}",
+                    setup.local_wind_factor
+                ));
+            }
+        }
+        if self.film_coefficient_model == FilmCoefficientModel::PerStepTarp
+            && !self.ground_interfaces.is_empty()
+        {
+            return Err("KivaInterface ground coupling is not supported with \
+                 FilmCoefficientModel::PerStepTarp: the diagonal PerStepTarp operator advances \
+                 HARES through a different discrete step than the exact ZOH interface-energy \
+                 integration; use FilmCoefficientModel::AshraeSimple"
+                .to_string());
+        }
         Ok(())
     }
 }
@@ -1311,6 +1461,8 @@ impl ThermalSolverConfig {
             floor_buoyancy_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            ground_domains: Vec::new(),
+            ground_interfaces: Vec::new(),
         }
     }
 }
@@ -1521,7 +1673,10 @@ pub struct EnvelopeComponentGains {
     /// for verifying equipment in unconditioned zones produces expected output.
     #[cfg(feature = "observe")]
     pub jacket_loss_by_zone: Vec<(ZoneId, f64)>,
-    /// Duct distribution losses (W) -- heat deposited into the duct zone, removed from delivered capacity.
+    /// Duct distribution diagnostic (W): the signed duct loss in the active
+    /// delivery direction (positive heating, negative cooling), zero when the
+    /// duct zone adds heat against that direction. The physical duct-zone
+    /// deposit stays in the port accumulators and zone energy balance.
     pub duct_loss_w: f64,
     /// Dehumidifier sensible heat gain to the indoor zone (W).
     /// Standalone dehumidifiers are zone HVAC equipment (EnergyPlus Eng. Ref.,

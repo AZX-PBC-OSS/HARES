@@ -186,7 +186,7 @@ pub fn floor_buoyancy_solver_with_window_column(
         framing_factor: None,
         interior_emissivity: 0.9,
         exterior_emissivity: 0.9,
-        foundation_depth_m: 0.0,
+        ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
         reported_r_total_m2_k_w: None,
         #[cfg(feature = "observe")]
         used_default_r: false,
@@ -239,7 +239,7 @@ pub fn floor_buoyancy_solver_with_window_column(
         zone_sensible_input_indices: HashMap::from([(ZONE, zone_col)]),
         outdoor_temp_input_indices: rc.outdoor_col.into_iter().collect(),
         ground_temp_input_indices: rc.ground_cols.iter().map(|(_, c)| *c).collect(),
-        ground_temp_input_depths_m: rc.ground_cols.iter().map(|(d, _)| *d).collect(),
+        ground_drivers: rc.ground_cols.iter().map(|(d, _)| *d).collect(),
         indoor_temp_input_indices: vec![],
         solar_input_indices: HashMap::from([(99, window_col)]),
         c_zone_j_k: HashMap::from([(ZONE, c_zone)]),

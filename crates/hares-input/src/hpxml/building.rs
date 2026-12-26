@@ -247,13 +247,12 @@ pub struct Boundary {
     /// A programmatic foundation wall may carry the centroid depth of its
     /// below-grade portion (typically `DepthBelowGrade / 2.0`); a parsed
     /// ground-coupled wall instead carries its typed spec's burial depth and
-    /// leaves this `None`, and assembly (`convert_building_boundaries`) drives
-    /// Kusuda-Achenbach with the ISO 13370 equivalent depth `z_eq`. For parsed
-    /// slabs: the resolved burial depth from the connected ground-coupled
-    /// foundation walls' weighted mean or the slab's own `<DepthBelowGrade>`
-    /// (see [`SlabThermalSpec`]), with assembly driving Kusuda-Achenbach with
-    /// the ISO 13370 equivalent depth `z_eq` instead. `None` for above-grade
-    /// boundaries. Populated during HPXML post-processing.
+    /// leaves this `None`, and assembly (`convert_building_boundaries`) places
+    /// its coupled 2D Kiva ground domain at that depth. For parsed slabs: the
+    /// resolved burial depth from the connected ground-coupled foundation
+    /// walls' weighted mean or the slab's own `<DepthBelowGrade>` (see
+    /// [`SlabThermalSpec`]), used as the Kiva domain depth. `None` for
+    /// above-grade boundaries. Populated during HPXML post-processing.
     pub foundation_depth_m: Option<f64>,
     /// The complete SI thermal spec of a slab boundary, populated only for
     /// [`BoundaryType::Slab`]. It carries the space-matched burial depth and
@@ -535,6 +534,11 @@ pub struct Building {
     /// `<Site><Soil><extension><Diffusivity>`, defaulting to
     /// [`hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY`].
     pub soil_diffusivity_m2_per_day: f64,
+    /// Optional soil volumetric heat capacity override [J/(m^3*K)].
+    /// `None` derives the physical `k / alpha` capacity from the site's
+    /// conductivity and diffusivity. Set only from an explicit calibration
+    /// or assembly override, never from a hidden soil default.
+    pub soil_volumetric_heat_capacity_j_m3_k: Option<f64>,
     /// Raw HPXML parse tree retained for downstream consumers that still read
     /// fields which have not been promoted to typed members on `Building`.
     pub details_xml: XmlNode,
@@ -1993,6 +1997,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             .filter(|zone| !zone.is_empty()),
         soil_conductivity_w_m_k: site_soil.conductivity_w_m_k,
         soil_diffusivity_m2_per_day: site_soil.diffusivity_m2_per_day,
+        soil_volumetric_heat_capacity_j_m3_k: None,
         unavailable_periods: crate::unavailable_periods::parse_unavailable_periods(root)?,
         eri_calculation_version: root
             .path(&[&SOFTWARE_INFO, &EXTENSION, &ERI_CALCULATION, &VERSION])

@@ -186,7 +186,7 @@ selected CSV row; on, an unmatched filter, ambiguity, an unknown or unresolved
 name, or a minimal-R clamp that would discard matched filters fails the build
 naming the boundary. A missing material stack fails closed in both modes, and on
 standard-film-owned LUT and `FallbackR` boundaries (excluding usable explicit
-material layers, fenestration, ISO 13370 slabs, and typed or ground-coupled
+material layers, fenestration, slab boundaries, and typed or ground-coupled
 foundation walls) a non-finite declared R-value or a declared assembly R at or
 below its standard film sum also fails closed in both modes. On those LUT and
 `FallbackR` paths a declared assembly R is material-only after subtracting the
@@ -199,7 +199,7 @@ and the selected provenance reaches `ResolvedBoundary.lut`.
 
 ## 3. Boundary-to-BoundaryInput Conversion
 
-**Source**: `crates/hares-core/src/dwelling/conversions.rs`
+**Source**: `crates/hares-core/src/dwelling/envelope_lut.rs` and `crates/hares-envelope/src/boundary_rc.rs`
 
 ```rust
 pub struct BoundaryInput {
@@ -216,7 +216,22 @@ pub struct BoundaryInput {
 
 **Priority logic**:
 1. Slabs, fenestration, and boundaries with explicit `material_layers` bypass
-   the LUT; explicit layers populate `material_layers` directly
+   the LUT; explicit layers populate `material_layers` directly. HPXML slabs
+   and below-grade foundation walls keep their real layers and couple their
+   exterior face to a compact 2D Kiva `GroundDomain2D` through
+   `GroundDriver::KivaInterface`; programmatic `BoundaryType::Slab`
+   boundaries also route to Kiva, while programmatic `Floor` boundaries stay
+   on the legacy Kusuda driver. One `GroundDomain2D` owns a single burial
+   depth. Connected walls must agree on one burial depth and connected slabs
+   without walls must agree on one burial depth, both within a machine
+   round-off envelope; wall-wall and slab-slab conflicts fail closed at
+   assembly. A connected slab whose resolved burial depth matches the uniform
+   wall depth times `min(1, wall length / exposed perimeter)` is accepted as
+   the parser's walkout dilution; any other wall-slab depth mismatch fails
+   closed naming the wall, slab, both depths, and the expected depth. When
+   walls are present the single domain uses the maximum of the uniform wall
+   depth and all slab depths (explicit per-member-depth Kiva domains are
+   deferred).
 2. Other opaque boundaries attempt a LUT lookup using boundary name +
    construction metadata + assembly R-value
 3. If the LUT returns a row: populate `precomputed_rc`
@@ -235,8 +250,10 @@ pub struct BoundaryInput {
 ```
 NodeId(1) .. NodeId(n_zones)     → Zone air nodes (conditioned, attic, garage, etc.)
 NodeId(1000) .. NodeId(1000+N)   → Material layer capacitance nodes (allocated sequentially)
+NodeId(u32::MAX - 100) ..= NodeId(u32::MAX - 2)
+                                  -> Ground driving nodes, one per ordered ground driver (99 maximum)
 NodeId(u32::MAX - 1)             → OUTDOOR_NODE (external driving input)
-NodeId(u32::MAX)                 → GROUND_NODE (external driving input)
+NodeId(u32::MAX)                 -> Legacy single-ground reference ID, outside the per-driver table
 ```
 
 ### Zone Air Node Capacitance

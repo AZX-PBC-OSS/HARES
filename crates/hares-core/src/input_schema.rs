@@ -508,8 +508,9 @@ mod tests {
     }
 
     /// The reserved `envelope` class lists the two scales with default 1.0
-    /// and bounds (0, 10], and the enforcement still rejects an unknown
-    /// field naming it (the schema's own envelope-scales acceptance).
+    /// and bounds (0, 10] plus the optional positive soil volumetric heat
+    /// capacity override, and the enforcement still rejects an unknown field
+    /// naming it (the schema's own envelope-scales acceptance).
     #[test]
     fn envelope_scales_described_with_bounds() {
         use hares_types::ValueType;
@@ -521,13 +522,24 @@ mod tests {
             .expect("the reserved 'envelope' override is published");
         let mut names: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
         names.sort_unstable();
-        assert_eq!(names, ["opaque_r_scale", "thermal_mass_scale"]);
-        for field in &class.fields {
+        assert_eq!(
+            names,
+            [
+                "opaque_r_scale",
+                "soil_volumetric_heat_capacity_j_m3_k",
+                "thermal_mass_scale"
+            ]
+        );
+        for name in ["opaque_r_scale", "thermal_mass_scale"] {
+            let field = class
+                .fields
+                .iter()
+                .find(|field| field.name == name)
+                .expect("the scale field is published");
             assert_eq!(
                 field.value_type,
                 ValueType::Number,
-                "{}: a scale is a float",
-                field.name
+                "{name}: a scale is a float"
             );
             assert_eq!(field.default, serde_json::json!(1.0), "the unit default");
             let bounds = field.bounds.expect("the bounds are published");
@@ -536,6 +548,17 @@ mod tests {
             assert_eq!(bounds.max, Some(10.0));
             assert!(!bounds.max_exclusive, "ten is included");
         }
+        let soil = class
+            .fields
+            .iter()
+            .find(|field| field.name == "soil_volumetric_heat_capacity_j_m3_k")
+            .expect("the soil override field is published");
+        assert_eq!(soil.value_type, ValueType::Number);
+        assert!(soil.default.is_null(), "absent by default");
+        let bounds = soil.bounds.expect("the soil bounds are published");
+        assert_eq!(bounds.min, Some(0.0));
+        assert!(bounds.min_exclusive, "zero is excluded");
+        assert_eq!(bounds.max, None);
         let err = hares_input::EnvelopeScales::validate(
             &serde_json::from_value::<hares_input::EnvelopeScales>(serde_json::json!({
                 "opaque_r_scale": 0.0,

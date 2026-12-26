@@ -53,7 +53,7 @@
 //!   equipment's SHR write runs in the window's steady state (twenty
 //!   cooling steps, zero each);
 //! - the June gas-water-heater window (the cz5a minisplit with its gas
-//!   water heater, a 64-step warm-in then the asserted window) pins
+//!   water heater, a 65-step warm-in then the asserted window) pins
 //!   the gas water heater's steady state (the burner fires
 //!   every window step, zero each) and the minisplit's first cooling
 //!   step's SHR registration, schema adoption and capacity-cache fill
@@ -67,7 +67,7 @@
 //!   steady-state allocations;
 //! - the custom-curve June cooling window (the cz5a minisplit with a
 //!   dwelling-level `curves` override carrying four stages and per-stage
-//!   flow-fraction bounds, a 480-step warm-in then 96 asserted steps)
+//!   flow-fraction bounds, a 552-step warm-in then 96 asserted steps)
 //!   pins zero steady-state allocations while verifying the overridden
 //!   curves surface on `hvac_stage_table` and alter runtime cooling draw;
 //! - the recording-enabled January window (the cz6b parity dwelling with
@@ -229,14 +229,14 @@ fn june_selfconsumption_dwelling() -> Dwelling {
 }
 
 /// The June gas-water-heater window's dwelling: the cz5a minisplit
-/// fixture (the gas water heater, the draft-inducer fan), six days
-/// configured (64 warm-in steps, then 96 asserted).
+/// fixture (the gas water heater, the draft-inducer fan), seven days
+/// configured (65 warm-in steps, then 96 asserted).
 fn june_gas_water_heater_dwelling() -> Dwelling {
     window_dwelling(
         "cz5a_minisplit_gas_wh",
         Some("2023-06-01T00:00:00-07:00"),
         None,
-        576,
+        672,
     )
 }
 
@@ -401,7 +401,8 @@ fn the_june_selfconsumption_steps_pin_their_named_event_writes() {
 /// lowers the window's solar gain, and the exact-Schur slab distributes its
 /// absorbed solar through the full radiation network, delivering more of it
 /// directly to zone air, so the mild June cooling load first turns on after 65
-/// warm-in steps; the warm-in is re-pinned to that step.
+/// warm-in steps; the warm-in is re-pinned to that step after the Kiva
+/// annual-mean deep baseline and full seasonal lead-in.
 /// The dense `Telemetry` storage makes that step's SHR registration and
 /// snapshot adoption explicit, with the resolved per-stage curves keeping
 /// the curve-index clamp at zero (so no clamp-source record is written):
@@ -598,14 +599,14 @@ fn custom_curve_cooling_dwelling() -> Dwelling {
         "cz5a_minisplit_gas_wh",
         Some("2023-06-01T00:00:00-07:00"),
         Some(overrides),
-        576,
+        672,
         Vec::new(),
         None,
     );
     Dwelling::from_config(config).expect("the custom-curve dwelling builds")
 }
 
-/// The custom-curve cooling window: after a 480-step warm-in that covers the
+/// The custom-curve cooling window: after a 552-step warm-in that covers the
 /// cooler's first cooling step, 96 steps between two allocation-counter
 /// reads allocate exactly zero. Cooling runs inside the asserted window, and
 /// the four temperature-curve stages cover every runtime stage without a
@@ -642,7 +643,7 @@ fn the_custom_multi_stage_curve_steps_allocate_nothing() {
     );
 
     let mut step_result = StepResult::default();
-    step_n(&mut dwelling, &mut step_result, 480, "warm-in");
+    step_n(&mut dwelling, &mut step_result, 552, "warm-in");
 
     let ran = dwelling.equipment().iter().any(|eq| {
         eq.descriptor().name == "MSHP Cooler"
@@ -691,7 +692,7 @@ fn the_custom_multi_stage_curve_steps_allocate_nothing() {
     // verify the summed electrical draw diverges.
     let mut baseline = june_gas_water_heater_dwelling();
     let mut baseline_result = StepResult::default();
-    step_n(&mut baseline, &mut baseline_result, 480, "baseline warm-in");
+    step_n(&mut baseline, &mut baseline_result, 552, "baseline warm-in");
     let mut baseline_net_electric_w = 0.0;
     for step in 0..96 {
         baseline
@@ -1770,4 +1771,83 @@ fn the_sixty_second_heat_pump_steps_allocate_nothing_in_steady_state() {
             after - before,
         );
     }
+}
+
+/// A conditioned-basement dwelling whose single Kiva ground domain couples
+/// both the slab Floor face and the below-grade FoundationWall face. After a
+/// warm-in, steady-state full-dwelling steps perform zero heap allocations,
+/// proving the two-face ground coupling stays allocation-free in the hot loop.
+#[test]
+fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
+    use hares_input::{DefaultsSource, InputSource, SimulationConfig, WeatherInput};
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let sim_config = SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: chrono::DateTime::parse_from_rfc3339("2019-01-15T00:00:00-07:00")
+            .expect("start time"),
+        duration: chrono::Duration::hours(48),
+        time_res: chrono::Duration::seconds(900),
+        reports: Vec::new(),
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 10_000,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: Default::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    };
+    let mut dwelling = Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base.xml")),
+        schedule: Some(InputSource::Path(
+            root.join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 1, None),
+    })
+    .expect("the conditioned-basement dwelling builds");
+    let domains = &dwelling.thermal_solver().config().ground_domains;
+    assert_eq!(domains.len(), 1, "one connected basement foundation group");
+    assert!(
+        domains[0].domain.below_grade_depth_m > 0.0,
+        "the basement domain carries the below-grade wall face"
+    );
+    assert!(dwelling.thermal_solver().ground_domain(0).is_some());
+
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 32, "basement warm-in");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    step_n(&mut dwelling, &mut step_result, 96, "basement asserted");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the Kiva two-face conditioned-basement step allocated {} times over 96 \
+         steady-state steps",
+        after - before
+    );
+    let state = dwelling
+        .thermal_solver()
+        .ground_domain(0)
+        .expect("domain")
+        .export_state();
+    assert!(
+        state.cell_temperatures_c.iter().all(|t| t.is_finite()),
+        "the coupled soil state stays finite"
+    );
 }

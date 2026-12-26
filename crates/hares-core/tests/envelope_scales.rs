@@ -2,7 +2,7 @@
 //! factors act on the selected LUT row's values, never on the selection
 //! itself. The resistance scale multiplies every opaque layer's resistance
 //! and the thermal-mass scale every such layer's capacitance, films
-//! unscaled and the ISO 13370 slab outside both, so the resolved R is
+//! unscaled and the Kiva-coupled slab and ground walls outside both, so the resolved R is
 //! continuous in the scale where the row's capacitance never moves.
 
 use std::path::PathBuf;
@@ -103,7 +103,7 @@ fn resolved_for(config: DwellingConfig) -> ResolvedModel {
 }
 
 /// The opaque boundaries the scales act on: every boundary that is neither
-/// the ISO 13370 slab, a ground-coupled ISO 13370 foundation wall, nor
+/// the Kiva-coupled slab, a Kiva-coupled foundation wall, nor
 /// fenestration.
 fn scaled_boundaries(model: &ResolvedModel) -> Vec<&ResolvedBoundary> {
     model
@@ -116,6 +116,7 @@ fn scaled_boundaries(model: &ResolvedModel) -> Vec<&ResolvedBoundary> {
                     | hares_input::hpxml::BoundaryType::Window
                     | hares_input::hpxml::BoundaryType::Skylight
             ) && b.r_source != RValueSource::FoundationWallIso13370
+                && b.r_source != RValueSource::KivaFoundationWall
         })
         .collect()
 }
@@ -232,7 +233,7 @@ fn thermal_mass_scale_moves_capacitance_only() {
 /// The resolved R is continuous in the scale: across 200 scales from 0.5
 /// to 2.0, every opaque non-slab boundary's `r_effective_m2k_w` minus its
 /// films is proportional to the scale, with no step at a row boundary, and
-/// the boundaries the scales do not act on (the ISO 13370 slab, the
+/// the boundaries the scales do not act on (the Kiva-coupled slab, the
 /// fenestration) do not move at all.
 #[test]
 fn resolved_r_is_continuous_in_the_scale() {
@@ -249,7 +250,8 @@ fn resolved_r_is_continuous_in_the_scale() {
                 hares_input::hpxml::BoundaryType::Slab
                     | hares_input::hpxml::BoundaryType::Window
                     | hares_input::hpxml::BoundaryType::Skylight
-            ) && scaled.r_source != RValueSource::FoundationWallIso13370;
+            ) && scaled.r_source != RValueSource::FoundationWallIso13370
+                && scaled.r_source != RValueSource::KivaFoundationWall;
             if opaque {
                 let relative = (material / unscaled_material - scale).abs() / scale;
                 assert!(

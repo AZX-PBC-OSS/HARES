@@ -3686,13 +3686,14 @@ mod tests {
                 > restored.telemetry().get(tk::PUMP_POWER_KW).unwrap(),
             "fixture: total power must include more than the pump alone"
         );
-        // The warm-up is one extra cooling start that the continuous
-        // reference never had. Account for that history explicitly, then
-        // compare every state-determined channel by its exact float bits.
+        // The checkpoint carries the source's startup timer-reset count, so
+        // the restored unit's warm-up start does not leak into the resumed
+        // trajectory: compare every state-determined channel by its exact
+        // float bits.
         #[cfg(feature = "observe")]
         assert_eq!(
             restored.telemetry().get(tk::STARTUP_TIMER_RESET_COUNT),
-            Some(eq.telemetry().get(tk::STARTUP_TIMER_RESET_COUNT).unwrap() + 1.0)
+            eq.telemetry().get(tk::STARTUP_TIMER_RESET_COUNT)
         );
         let mut restored_values: std::collections::BTreeMap<&str, u64> = restored
             .telemetry()
@@ -5015,10 +5016,10 @@ mod tests {
     }
 
     #[test]
-    fn checkpoint_version_is_pinned_at_nine() {
-        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 9);
-        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 9);
-        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 9);
+    fn checkpoint_version_is_pinned_at_ten() {
+        assert_eq!(<HpCooler as Equipment>::checkpoint_version(), 10);
+        assert_eq!(<GshpCooler as Equipment>::checkpoint_version(), 10);
+        assert_eq!(<WshpCooler as Equipment>::checkpoint_version(), 10);
         let environment = cooling_env(26.0, 35.0);
         for class in ["ASHP Cooler", "MSHP Cooler", "GSHP Cooler", "WSHP Cooler"] {
             let cfg = cooler_config_with_controller(class, HvacControllerMetadata::default());
@@ -5027,8 +5028,8 @@ mod tests {
             let blob = eq.save_state().unwrap();
             assert_eq!(
                 u32::from_le_bytes(blob[..4].try_into().unwrap()),
-                9,
-                "{class}: checkpoint blob header must match AC version 9"
+                10,
+                "{class}: checkpoint blob header must match AC version 10"
             );
         }
     }

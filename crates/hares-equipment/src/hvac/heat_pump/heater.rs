@@ -412,6 +412,7 @@ struct HeaterState {
     startup_c_d: f64,
     startup_time_since_start_min: f64,
     startup_was_on: bool,
+    startup_reset_count: u64,
     thermostat_hysteresis_c: f64,
     controller: HvacControllerSnapshot,
     time_at_current_speed_s: f64,
@@ -441,7 +442,9 @@ struct HeaterState {
 // band and the demand-response timer before mutating any state.
 // Version 10: added the postcard-safe duct-distribution snapshot beside the
 // runtime state; a v9 blob is refused.
-const HEATER_CHECKPOINT_VERSION: u32 = 10;
+// Version 11: added `startup_reset_count` so a restored unit's startup timer
+// counter matches the continuous run; a v10 blob is refused.
+const HEATER_CHECKPOINT_VERSION: u32 = 11;
 
 #[derive(Clone, Copy)]
 struct HeaterControl {
@@ -5115,6 +5118,7 @@ impl HeatPumpHeaterCore {
                 startup_c_d: self.hvac.runtime.startup.c_d,
                 startup_time_since_start_min: self.hvac.runtime.startup.time_since_start_min,
                 startup_was_on: self.hvac.runtime.startup.was_on,
+                startup_reset_count: self.hvac.runtime.startup.reset_count,
                 thermostat_hysteresis_c: self.hvac.thermostat_fsm.thermostat.hysteresis_c,
                 controller: HvacControllerSnapshot::new(
                     self.hvac.controller,
@@ -5215,6 +5219,7 @@ impl HeatPumpHeaterCore {
         self.hvac.runtime.startup.c_d = decoded.startup_c_d;
         self.hvac.runtime.startup.time_since_start_min = decoded.startup_time_since_start_min;
         self.hvac.runtime.startup.was_on = decoded.startup_was_on;
+        self.hvac.runtime.startup.reset_count = decoded.startup_reset_count;
         self.hvac.runtime.plf_state = decoded.plf_state;
         self.hvac.runtime.last_speed_index = decoded.last_speed_index;
         self.hvac.runtime.last_speed_frac = decoded.last_speed_frac;
@@ -13788,10 +13793,11 @@ mod tests {
         );
     }
 
-    /// `startup_was_on`, `startup_c_d`, and `startup_time_since_start_min`
-    /// must survive a checkpoint round-trip. The edge-detection flag `was_on`
-    /// gates whether the next on-step fires a fresh startup ramp; losing it
-    /// at checkpoint would spuriously re-trigger the ramp on restore.
+    /// `startup_was_on`, `startup_c_d`, `startup_time_since_start_min`, and
+    /// `reset_count` must survive a checkpoint round-trip. The edge-detection
+    /// flag `was_on` gates whether the next on-step fires a fresh startup
+    /// ramp; losing it at checkpoint would spuriously re-trigger the ramp on
+    /// restore, and losing `reset_count` diverges the diagnostic counter.
     #[test]
     fn startup_config_survives_checkpoint_heater() {
         let cfg = heater_config_with(|typed| {
@@ -13808,6 +13814,7 @@ mod tests {
         eq.core.hvac.runtime.startup.c_d = 0.25;
         eq.core.hvac.runtime.startup.time_since_start_min = 2.5;
         eq.core.hvac.runtime.startup.was_on = true;
+        eq.core.hvac.runtime.startup.reset_count = 4;
 
         let saved_c_d = eq.core.hvac.runtime.startup.c_d;
         let saved_timer = eq.core.hvac.runtime.startup.time_since_start_min;
@@ -13834,6 +13841,10 @@ mod tests {
         assert!(
             (restored.core.hvac.runtime.startup.time_since_start_min - saved_timer).abs() < 1e-12,
             "time_since_start_min must survive checkpoint round-trip"
+        );
+        assert_eq!(
+            restored.core.hvac.runtime.startup.reset_count, 4,
+            "reset_count must survive checkpoint round-trip"
         );
     }
 
@@ -15299,11 +15310,11 @@ mod tests {
         );
     }
     #[test]
-    fn checkpoint_version_is_pinned_at_ten() {
-        assert_eq!(HEATER_CHECKPOINT_VERSION, 10);
+    fn checkpoint_version_is_pinned_at_eleven() {
+        assert_eq!(HEATER_CHECKPOINT_VERSION, 11);
         assert_eq!(
             <super::HeatPumpHeaterCore as Equipment>::checkpoint_version(),
-            10
+            11
         );
         for (class, version) in [
             (
@@ -15323,7 +15334,7 @@ mod tests {
                 <super::WshpHeater as Equipment>::checkpoint_version(),
             ),
         ] {
-            assert_eq!(version, 10, "{class}: wrapper checkpoint version");
+            assert_eq!(version, 11, "{class}: wrapper checkpoint version");
         }
         for class in ["ASHP Heater", "MSHP Heater", "GSHP Heater", "WSHP Heater"] {
             let cfg = heater_class_config(class, HvacControllerMetadata::default());
@@ -15332,7 +15343,7 @@ mod tests {
             let blob = eq.save_state().unwrap();
             assert_eq!(
                 u32::from_le_bytes(blob[..4].try_into().unwrap()),
-                10,
+                11,
                 "{class}"
             );
         }

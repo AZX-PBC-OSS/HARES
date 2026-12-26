@@ -448,6 +448,104 @@ impl SolveScratch {
     }
 }
 
+/// Maximum number of column couplings validated on the stack without heap
+/// allocation; larger coupling sets fall back to [`WoodburyScratch`].
+pub(crate) const MAX_STACK_COUPLINGS: usize = 16;
+
+/// Stack-buffered column-coupling factorization for read-only validation.
+///
+/// Borrows the model and couplings it factors, so a mismatched model is
+/// unrepresentable, and owns no heap allocation.
+pub(crate) struct StackColumnCouplingFactorization<'a> {
+    model: &'a StateSpaceModel,
+    couplings: &'a [ColumnCoupling],
+    factorization: CouplingFactorization,
+    lu: [f64; MAX_STACK_COUPLINGS * MAX_STACK_COUPLINGS],
+    pivots: [usize; MAX_STACK_COUPLINGS],
+}
+
+impl StackColumnCouplingFactorization<'_> {
+    /// Effective gain of `output_index` per unit of `input_index` under the
+    /// factored column couplings, accumulated without heap allocation. Matches
+    /// [`StateSpaceModel::column_coupled_effective_gain`] bit-for-bit and
+    /// reports the same typed errors.
+    pub(crate) fn effective_gain(&self, output_index: usize, input_index: usize) -> Result<f64> {
+        let mut rhs = [0.0_f64; MAX_STACK_COUPLINGS];
+        let mut dq = [0.0_f64; MAX_STACK_COUPLINGS];
+        column_coupled_effective_gain_from_factors(
+            self.model,
+            self.couplings,
+            self.factorization,
+            &self.lu,
+            &self.pivots,
+            &mut rhs,
+            &mut dq,
+            output_index,
+            input_index,
+        )
+    }
+}
+
+/// Effective gain of `output_index` per unit of `input_index` from an
+/// already-factored coupling matrix, streaming each state row into the
+/// `effective_gain` sum. Shared by stack validation and the persistent
+/// validation scratch; requires `rhs`/`dq` buffers of at least
+/// `couplings.len()` and allocates nothing.
+#[allow(clippy::too_many_arguments)]
+fn column_coupled_effective_gain_from_factors(
+    model: &StateSpaceModel,
+    couplings: &[ColumnCoupling],
+    factorization: CouplingFactorization,
+    lu: &[f64],
+    pivots: &[usize],
+    rhs: &mut [f64],
+    dq: &mut [f64],
+    output_index: usize,
+    input_index: usize,
+) -> Result<f64> {
+    if output_index >= model.output_dim() {
+        return Err(StateSpaceError::OutputIndexOutOfBounds {
+            output_index,
+            output_dim: model.output_dim(),
+        });
+    }
+    if input_index >= model.input_dim() {
+        return Err(StateSpaceError::InputIndexOutOfBounds {
+            index: input_index,
+            input_dim: model.input_dim(),
+        });
+    }
+    let n = model.state_dim();
+    let m = couplings.len();
+    for (k, coupling) in couplings.iter().enumerate() {
+        rhs[k] = -coupling.conductance_w_k * model.b_eff[(coupling.state_idx, input_index)];
+    }
+    solve_factored_into(factorization, m, lu, pivots, &rhs[..m], &mut dq[..m], "dq")?;
+    let mut effective_gain = model.d[(output_index, input_index)];
+    for i in 0..n {
+        let mut gain_i = model.b_eff[(i, input_index)];
+        for (k, coupling) in couplings.iter().enumerate() {
+            gain_i += dq[k] * model.b_eff[(i, coupling.input_col)];
+        }
+        if !gain_i.is_finite() {
+            return Err(StateSpaceError::NonFiniteCouplingValue {
+                stage: "effective_gain_vector",
+                index: i,
+                value: gain_i,
+            });
+        }
+        effective_gain += model.c[(output_index, i)] * gain_i;
+    }
+    if !effective_gain.is_finite() {
+        return Err(StateSpaceError::NonFiniteCouplingValue {
+            stage: "effective_gain",
+            index: output_index,
+            value: effective_gain,
+        });
+    }
+    Ok(effective_gain)
+}
+
 /// Factorization selected for the active `M = I_m + H B_d[I, C]` system.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CouplingFactorization {
@@ -658,6 +756,47 @@ impl WoodburyScratch {
             ..
         } = self;
         solve_factored_into(*factorization, m, lu, pivots, &rhs[..m], &mut dq[..m], "dq")
+    }
+
+    /// Effective gain of `output_index` per unit of `input_index` under this
+    /// scratch's active factorization, computed in-place without allocating.
+    /// Matches [`StateSpaceModel::column_coupled_effective_gain`] bit-for-bit
+    /// and reports the same typed errors.
+    pub(crate) fn effective_gain(
+        &mut self,
+        model: &StateSpaceModel,
+        couplings: &[ColumnCoupling],
+        output_index: usize,
+        input_index: usize,
+    ) -> Result<f64> {
+        model.validate_coupling_scratch(self)?;
+        if self.m != couplings.len() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "coupling scratch holds {} couplings but {} were supplied",
+                self.m,
+                couplings.len()
+            )));
+        }
+        let m = self.m;
+        let WoodburyScratch {
+            factorization,
+            lu,
+            pivots,
+            rhs,
+            dq,
+            ..
+        } = self;
+        column_coupled_effective_gain_from_factors(
+            model,
+            couplings,
+            *factorization,
+            &lu[..m * m],
+            &pivots[..m],
+            &mut rhs[..m],
+            &mut dq[..m],
+            output_index,
+            input_index,
+        )
     }
 }
 
@@ -1518,6 +1657,44 @@ impl StateSpaceModel {
         (self.c.row(output_index) * &*gain)[0] + self.d[(output_index, input_index)]
     }
 
+    /// Factors a column coupling system for read-only validation using stack
+    /// storage, with no heap allocation for up to [`MAX_STACK_COUPLINGS`]
+    /// couplings.
+    pub(crate) fn factor_column_couplings_stack<'a>(
+        &'a self,
+        couplings: &'a [ColumnCoupling],
+    ) -> Result<StackColumnCouplingFactorization<'a>> {
+        let m = couplings.len();
+        if m > MAX_STACK_COUPLINGS {
+            return Err(StateSpaceError::CouplingCapacityExceeded {
+                required: m,
+                capacity: MAX_STACK_COUPLINGS,
+            });
+        }
+        validate_column_couplings(couplings, self.state_dim(), self.input_dim())?;
+        let mut lu = [0.0_f64; MAX_STACK_COUPLINGS * MAX_STACK_COUPLINGS];
+        let mut pivots = [0usize; MAX_STACK_COUPLINGS];
+        let factorization =
+            self.factor_coupling_matrix_into(couplings, &mut lu[..m * m], &mut pivots[..m])?;
+        Ok(StackColumnCouplingFactorization {
+            model: self,
+            couplings,
+            factorization,
+            lu,
+            pivots,
+        })
+    }
+
+    /// Uncoupled effective gain of `output_index` per unit of `input_index`,
+    /// accumulated without heap allocation.
+    pub(crate) fn uncoupled_effective_gain(&self, output_index: usize, input_index: usize) -> f64 {
+        let mut effective_gain = self.d[(output_index, input_index)];
+        for i in 0..self.state_dim() {
+            effective_gain += self.c[(output_index, i)] * self.b_eff[(i, input_index)];
+        }
+        effective_gain
+    }
+
     /// Factors the active column coupling system `M = I_m + H B_d[I, C]`
     /// into `scratch` without heap allocation.
     ///
@@ -1583,17 +1760,34 @@ impl StateSpaceModel {
             scratch.conductances.push(coupling.conductance_w_k);
             scratch.driving_temps.push(coupling.driving_temp_c);
         }
+        scratch.factorization = self.factor_coupling_matrix_into(
+            couplings,
+            &mut scratch.lu[..m * m],
+            &mut scratch.pivots[..m],
+        )?;
+        Ok(())
+    }
+
+    /// Assembles `M = I_m + H B_d[I, C]` into `lu` and factors it into the
+    /// scalar, closed-form two-coupling, or partial-pivoting LU form. Shared
+    /// by the persistent-scratch and stack-buffered validation paths.
+    fn factor_coupling_matrix_into(
+        &self,
+        couplings: &[ColumnCoupling],
+        lu: &mut [f64],
+        pivots: &mut [usize],
+    ) -> Result<CouplingFactorization> {
+        let m = couplings.len();
         if m == 0 {
-            scratch.factorization = CouplingFactorization::Empty;
-            return Ok(());
+            return Ok(CouplingFactorization::Empty);
         }
 
         let mut scale = 1.0_f64;
         for k in 0..m {
-            let conductance = scratch.conductances[k];
-            let state_idx = scratch.state_indices[k];
+            let conductance = couplings[k].conductance_w_k;
+            let state_idx = couplings[k].state_idx;
             for l in 0..m {
-                let input_col = scratch.input_cols[l];
+                let input_col = couplings[l].input_col;
                 let identity = if k == l { 1.0 } else { 0.0 };
                 let value = identity + conductance * self.b_eff[(state_idx, input_col)];
                 if !value.is_finite() {
@@ -1604,24 +1798,23 @@ impl StateSpaceModel {
                     });
                 }
                 scale = scale.max(value.abs());
-                scratch.lu[k * m + l] = value;
+                lu[k * m + l] = value;
             }
         }
 
         if m == 1 {
-            let pivot = scratch.lu[0];
+            let pivot = lu[0];
             if pivot.abs() <= RCOND_THRESHOLD * scale {
                 return Err(StateSpaceError::SingularCouplingMatrix { pivot, scale });
             }
-            scratch.factorization = CouplingFactorization::Scalar;
-            return Ok(());
+            return Ok(CouplingFactorization::Scalar);
         }
 
         if m == 2 {
-            let a = scratch.lu[0];
-            let b = scratch.lu[1];
-            let c = scratch.lu[2];
-            let d = scratch.lu[3];
+            let a = lu[0];
+            let b = lu[1];
+            let c = lu[2];
+            let d = lu[3];
             let det = a * d - b * c;
             let det_scale = scale * scale;
             if det.is_finite()
@@ -1632,19 +1825,16 @@ impl StateSpaceModel {
                 let inv_det = 1.0 / det;
                 let inverse = [d * inv_det, -b * inv_det, -c * inv_det, a * inv_det];
                 if inverse.iter().all(|value| value.is_finite()) {
-                    scratch.lu[..4].copy_from_slice(&inverse);
-                    scratch.factorization = CouplingFactorization::ClosedTwo;
-                    return Ok(());
+                    lu[..4].copy_from_slice(&inverse);
+                    return Ok(CouplingFactorization::ClosedTwo);
                 }
             }
-            factor_lu_in_place(2, &mut scratch.lu[..4], &mut scratch.pivots[..2], scale)?;
-            scratch.factorization = CouplingFactorization::Lu;
-            return Ok(());
+            factor_lu_in_place(2, &mut lu[..4], &mut pivots[..2], scale)?;
+            return Ok(CouplingFactorization::Lu);
         }
 
-        factor_lu_in_place(m, &mut scratch.lu[..m * m], &mut scratch.pivots[..m], scale)?;
-        scratch.factorization = CouplingFactorization::Lu;
-        Ok(())
+        factor_lu_in_place(m, &mut lu[..m * m], &mut pivots[..m], scale)?;
+        Ok(CouplingFactorization::Lu)
     }
 
     /// Full-column Woodbury step using an already-computed `n_x = A_d x` and
@@ -6123,6 +6313,317 @@ mod tests {
         assert!(out.iter().all(|value| value.is_finite()));
         assert!((out[0] - 2.0e7).abs() <= 1e-6, "out[0]={}", out[0]);
         assert_eq!(out[1], 0.0);
+    }
+
+    #[test]
+    fn stack_column_coupling_factorization_matches_woodbury_scratch() {
+        let model = column_coupling_test_model();
+        let all = test_column_couplings();
+        let badly_scaled = StateSpaceModel::from_discrete(
+            DMatrix::identity(2, 2) * 0.5,
+            DMatrix::from_row_slice(2, 2, &[0.0, 1.0e6, 0.0, 0.0]),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 2),
+        )
+        .expect("badly scaled model builds");
+        let badly_scaled_couplings = [
+            ColumnCoupling {
+                state_idx: 0,
+                input_col: 0,
+                conductance_w_k: 1.0,
+                driving_temp_c: 0.0,
+            },
+            ColumnCoupling {
+                state_idx: 1,
+                input_col: 1,
+                conductance_w_k: 1.0,
+                driving_temp_c: 20.0,
+            },
+        ];
+        let cases: [(&str, &StateSpaceModel, &[ColumnCoupling]); 5] = [
+            ("empty", &model, &all[..0]),
+            ("scalar", &model, &all[..1]),
+            ("closed two", &model, &all[..2]),
+            ("pivoted lu two", &badly_scaled, &badly_scaled_couplings),
+            ("general lu three", &model, &all[..3]),
+        ];
+        for (label, case_model, couplings) in cases {
+            let mut scratch = WoodburyScratch::new(case_model.state_dim(), couplings.len());
+            case_model
+                .factor_column_couplings(couplings, &mut scratch)
+                .unwrap_or_else(|err| panic!("{label}: scratch factor failed: {err}"));
+            let factored = case_model
+                .factor_column_couplings_stack(couplings)
+                .unwrap_or_else(|err| panic!("{label}: stack factor failed: {err}"));
+            let zero_damping = DVector::zeros(case_model.state_dim());
+            let mut gain = DVector::zeros(case_model.state_dim());
+            for output_index in 0..case_model.output_dim() {
+                for input_index in 0..case_model.input_dim() {
+                    let expected_coupled = case_model
+                        .column_coupled_effective_gain(
+                            output_index,
+                            input_index,
+                            &mut gain,
+                            &mut scratch,
+                        )
+                        .unwrap_or_else(|err| panic!("{label}: scratch gain failed: {err}"));
+                    let actual_coupled = factored
+                        .effective_gain(output_index, input_index)
+                        .unwrap_or_else(|err| panic!("{label}: stack gain failed: {err}"));
+                    assert_eq!(
+                        actual_coupled.to_bits(),
+                        expected_coupled.to_bits(),
+                        "{label}: coupled gain ({output_index}, {input_index}) must match bit-for-bit"
+                    );
+                    let expected_uncoupled = case_model.identity_coupled_effective_gain(
+                        output_index,
+                        input_index,
+                        &zero_damping,
+                        &mut gain,
+                    );
+                    let actual_uncoupled =
+                        case_model.uncoupled_effective_gain(output_index, input_index);
+                    let tolerance = 4.0 * f64::EPSILON * expected_uncoupled.abs().max(1.0);
+                    assert!(
+                        (actual_uncoupled - expected_uncoupled).abs() <= tolerance,
+                        "{label}: uncoupled gain ({output_index}, {input_index}) drifted: \
+                         {actual_uncoupled} vs {expected_uncoupled}"
+                    );
+                }
+            }
+        }
+
+        // Error parity: singular and non-finite matrices, non-finite RHS and
+        // dq values, and non-finite effective gains.
+        let singular = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(1, 1, &[0.5]),
+            DMatrix::from_row_slice(1, 1, &[0.5]),
+            DMatrix::identity(1, 1),
+            DMatrix::zeros(1, 1),
+        )
+        .expect("singular model builds");
+        let singular_couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: -2.0,
+            driving_temp_c: 10.0,
+        }];
+        let nonfinite = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(1, 1, &[0.5]),
+            DMatrix::from_row_slice(1, 1, &[f64::NAN]),
+            DMatrix::identity(1, 1),
+            DMatrix::zeros(1, 1),
+        )
+        .expect("non-finite model builds");
+        let nonfinite_couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 1.0,
+            driving_temp_c: 10.0,
+        }];
+        let rhs_overflow = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+            DMatrix::from_row_slice(2, 2, &[1.0e308, 0.0, 0.0, 0.0]),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 2),
+        )
+        .expect("rhs overflow model builds");
+        let rhs_overflow_couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 1,
+            conductance_w_k: 10.0,
+            driving_temp_c: 10.0,
+        }];
+        let dq_overflow = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+            DMatrix::from_row_slice(2, 2, &[-1.7e308, -0.5, 0.0, 0.0]),
+            DMatrix::identity(2, 2),
+            DMatrix::zeros(2, 2),
+        )
+        .expect("dq overflow model builds");
+        let dq_overflow_couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 1,
+            conductance_w_k: 1.0,
+            driving_temp_c: 10.0,
+        }];
+        let gain_overflow = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 0.5]),
+            DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 1.0, 0.0]),
+            DMatrix::from_row_slice(1, 2, &[f64::MAX, f64::MAX]),
+            DMatrix::zeros(1, 2),
+        )
+        .expect("gain overflow model builds");
+        let gain_overflow_couplings = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 0.0,
+            driving_temp_c: 10.0,
+        }];
+        let error_cases: [(&str, &StateSpaceModel, &[ColumnCoupling], usize, usize); 5] = [
+            ("singular", &singular, &singular_couplings, 0, 0),
+            ("non-finite matrix", &nonfinite, &nonfinite_couplings, 0, 0),
+            (
+                "non-finite rhs",
+                &rhs_overflow,
+                &rhs_overflow_couplings,
+                0,
+                0,
+            ),
+            ("non-finite dq", &dq_overflow, &dq_overflow_couplings, 0, 0),
+            (
+                "non-finite gain",
+                &gain_overflow,
+                &gain_overflow_couplings,
+                0,
+                0,
+            ),
+        ];
+        for (label, case_model, couplings, output_index, input_index) in error_cases {
+            let mut scratch = WoodburyScratch::new(case_model.state_dim(), couplings.len());
+            let mut gain = DVector::zeros(case_model.state_dim());
+            let scratch_result = case_model
+                .factor_column_couplings(couplings, &mut scratch)
+                .and_then(|()| {
+                    case_model.column_coupled_effective_gain(
+                        output_index,
+                        input_index,
+                        &mut gain,
+                        &mut scratch,
+                    )
+                });
+            let stack_result = case_model
+                .factor_column_couplings_stack(couplings)
+                .and_then(|factored| factored.effective_gain(output_index, input_index));
+            let scratch_error =
+                scratch_result.expect_err(&format!("{label}: scratch path must fail"));
+            let stack_error = stack_result.expect_err(&format!("{label}: stack path must fail"));
+            assert_eq!(
+                stack_error.to_string(),
+                scratch_error.to_string(),
+                "{label}: stack and scratch paths must report the same error"
+            );
+        }
+
+        let too_many = vec![
+            ColumnCoupling {
+                state_idx: 0,
+                input_col: 0,
+                conductance_w_k: 1.0,
+                driving_temp_c: 10.0,
+            };
+            MAX_STACK_COUPLINGS + 1
+        ];
+        assert!(matches!(
+            model.factor_column_couplings_stack(&too_many),
+            Err(StateSpaceError::CouplingCapacityExceeded {
+                required,
+                capacity,
+            }) if required == MAX_STACK_COUPLINGS + 1 && capacity == MAX_STACK_COUPLINGS
+        ));
+    }
+
+    #[test]
+    fn stack_column_coupling_capacity_boundary_is_allocation_free() {
+        let n = MAX_STACK_COUPLINGS;
+        let identity = DMatrix::identity(n, n);
+        let model = StateSpaceModel::from_discrete(
+            identity.clone() * 0.5,
+            identity.clone() * 0.1,
+            identity,
+            DMatrix::zeros(n, n),
+        )
+        .expect("capacity-boundary model builds");
+        let couplings: Vec<ColumnCoupling> = (0..n)
+            .map(|index| ColumnCoupling {
+                state_idx: index,
+                input_col: index,
+                conductance_w_k: 0.5 + index as f64 * 0.25,
+                driving_temp_c: 20.0,
+            })
+            .collect();
+
+        let mut scratch = WoodburyScratch::new(n, n);
+        let mut gain = DVector::zeros(n);
+        model
+            .factor_column_couplings(&couplings, &mut scratch)
+            .expect("persistent-scratch factorization succeeds");
+        let expected = model
+            .column_coupled_effective_gain(n / 2, n / 2, &mut gain, &mut scratch)
+            .expect("persistent-scratch effective gain succeeds");
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test build installs the counting allocator");
+        let factored = model
+            .factor_column_couplings_stack(&couplings)
+            .expect("stack factorization succeeds at capacity");
+        let actual = factored
+            .effective_gain(n / 2, n / 2)
+            .expect("stack effective gain succeeds at capacity");
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test build installs the counting allocator");
+
+        assert_eq!(actual.to_bits(), expected.to_bits());
+        assert_eq!(
+            after - before,
+            0,
+            "stack factorization and effective-gain validation allocated at the {n}-coupling boundary"
+        );
+    }
+
+    #[test]
+    fn woodbury_scratch_in_place_effective_gain_matches_buffer_path_above_stack_capacity() {
+        let n = MAX_STACK_COUPLINGS + 1;
+        let identity = DMatrix::identity(n, n);
+        let model = StateSpaceModel::from_discrete(
+            identity.clone() * 0.5,
+            identity.clone() * 0.1,
+            identity,
+            DMatrix::zeros(n, n),
+        )
+        .expect("above-stack-capacity model builds");
+        let couplings: Vec<ColumnCoupling> = (0..n)
+            .map(|index| ColumnCoupling {
+                state_idx: index,
+                input_col: index,
+                conductance_w_k: 0.5 + index as f64 * 0.25,
+                driving_temp_c: 20.0,
+            })
+            .collect();
+        let mut scratch = WoodburyScratch::new(n, n);
+        model
+            .factor_column_couplings(&couplings, &mut scratch)
+            .expect("above-stack-capacity factorization succeeds");
+        let mut gain = DVector::zeros(n);
+        for output_index in [0, n / 2, n - 1] {
+            for input_index in [0, n / 2, n - 1] {
+                let expected = model
+                    .column_coupled_effective_gain(
+                        output_index,
+                        input_index,
+                        &mut gain,
+                        &mut scratch,
+                    )
+                    .expect("buffer-path effective gain succeeds");
+                let before = hares_types::alloc_count::thread_allocations()
+                    .expect("the test build installs the counting allocator");
+                let actual = scratch
+                    .effective_gain(&model, &couplings, output_index, input_index)
+                    .expect("in-place effective gain succeeds");
+                let after = hares_types::alloc_count::thread_allocations()
+                    .expect("the test build installs the counting allocator");
+                assert_eq!(
+                    actual.to_bits(),
+                    expected.to_bits(),
+                    "in-place effective gain ({output_index}, {input_index}) must match the buffer path"
+                );
+                assert_eq!(
+                    after - before,
+                    0,
+                    "in-place effective gain ({output_index}, {input_index}) allocated above the stack threshold"
+                );
+            }
+        }
     }
 
     #[test]

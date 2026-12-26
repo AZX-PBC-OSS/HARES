@@ -262,6 +262,12 @@ pub enum RValueSource {
     /// `R_fictitious + R_wall + R_si` zone-to-ground resistance a
     /// ground-coupled foundation wall reports. No declared R drives it.
     FoundationWallIso13370,
+    /// A Kiva-coupled slab's real construction layers (concrete, carpet, and
+    /// whole-slab insulation) driving a 2D Kiva ground domain.
+    KivaSlab,
+    /// A Kiva-coupled below-grade foundation wall's real construction layers
+    /// (structure, finish, and insulation) driving a 2D Kiva ground domain.
+    KivaFoundationWall,
 }
 
 impl RValueSource {
@@ -276,6 +282,8 @@ impl RValueSource {
             Self::FallbackR => "fallback R",
             Self::SlabIso13370 => "ISO 13370 slab",
             Self::FoundationWallIso13370 => "ISO 13370 foundation wall",
+            Self::KivaSlab => "Kiva 2D slab",
+            Self::KivaFoundationWall => "Kiva 2D foundation wall",
         }
     }
 }
@@ -285,9 +293,9 @@ impl RValueSource {
 /// and the kept layers' own resistances and capacitances (per area), outside
 /// to inside. A same-zone fin's series runs from its zero-flux plane to its
 /// inside face; its node-centred wiring omits the cut surface's opening stub.
-/// Layers are empty for slab and below-grade ground-coupled foundation wall
-/// (ISO 13370) boundaries: their zone-to-ground resistance is reported as a
-/// whole, not as a layer stack.
+/// Kiva-coupled slabs and below-grade foundation walls report their real
+/// construction layers; their soil heat flow lives in the coupled 2D ground
+/// domain.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedBoundary {
     pub id: String,
@@ -297,13 +305,9 @@ pub struct ResolvedBoundary {
     /// same-zone fin this runs from the zero-flux plane to the inside face.
     pub r_effective_m2k_w: f64,
     /// Interior plus exterior film resistance (the exterior film zero
-    /// where the assembly applies none). For a slab or a below-grade
-    /// ground-coupled foundation wall this is the RC network's
-    /// convection-only StarMesh film, while
-    /// [`r_effective_m2k_w`](Self::r_effective_m2k_w) is the ISO 13370
-    /// zone-to-ground total (which carries the standard's 0.17 m²·K/W
-    /// slab or 0.13 m²·K/W wall surface resistance instead), so the two do
-    /// not sum to the boundary's `r_effective`.
+    /// where the assembly applies none). With the reported layers this sums
+    /// to [`r_effective_m2k_w`](Self::r_effective_m2k_w), except for a legacy
+    /// ISO ground boundary's zone-to-ground total with no layer list.
     pub films_m2k_w: f64,
     /// The boundary's full-stack thermal capacitance, including layers
     /// outside a same-zone adiabatic cut (matching
@@ -317,9 +321,8 @@ pub struct ResolvedBoundary {
     pub same_zone: bool,
     /// The winning source of the boundary's resistance (the opaque-R
     /// precedence): the declared assembly R-value, the LUT row's own
-    /// construction R, the explicit material layers, the fallback, the
-    /// ISO 13370 slab ground model, or the ISO 13370 below-grade
-    /// foundation wall ground model.
+    /// construction R, the explicit material layers, the fallback, or the
+    /// Kiva 2D slab or below-grade foundation wall construction stack.
     pub r_source: RValueSource,
     pub layers: Vec<ResolvedLayer>,
     /// The selected envelope LUT row's full provenance: the row identity,
@@ -629,13 +632,13 @@ pub(crate) fn resolved_envelope(
             input.reported_r_total_m2_k_w.is_some(),
             bd.foundation_wall_spec.is_some(),
         )?;
-        // The diagnostic supplies the effective resistance. Outside the ISO
-        // ground models it is the network's series with films included: an
+        // The diagnostic supplies the effective resistance. Outside the legacy
+        // ISO ground models it is the network's series with films included: an
         // outside-facing boundary's full layer series plus both films, or a
         // same-zone fin's kept-layer series plus the one interior film, so the
-        // read-back's layers satisfy `sum(layers) + films == r_effective`. An
-        // ISO ground boundary instead reports its zone-to-ground total and no
-        // layer list, as documented on `ResolvedBoundary`.
+        // read-back's layers satisfy `sum(layers) + films == r_effective`. A
+        // legacy ISO ground boundary instead reports its zone-to-ground total
+        // and no layer list.
         let r_effective_m2k_w = diagnostic.r_total_m2_k_w;
         // The LUT provenance is index-aligned with the boundary inputs (and
         // thus with `building.boundaries`), so it is read strictly by the
@@ -690,9 +693,8 @@ pub(crate) fn resolved_envelope(
 /// one is declared, else the row's own), the material layers' effective
 /// resistances (the framing correction the parallel-path method applies)
 /// when it took the material path, and a single layer carrying the
-/// fallback assembly R when no layer stack exists. ISO 13370 slabs and
-/// below-grade foundation walls report no layers: their zone-to-ground
-/// resistance is reported as a whole, not as a layer stack.
+/// fallback assembly R when no layer stack exists. Kiva-coupled slabs and
+/// below-grade foundation walls report their real construction layer stacks.
 fn resolved_layers(
     input: &BoundaryInput,
     same_zone: bool,
@@ -701,10 +703,20 @@ fn resolved_layers(
     iso_foundation_wall: bool,
     typed_foundation_wall: bool,
 ) -> Result<(Vec<ResolvedLayer>, RValueSource), HaresError> {
-    if *kind == BoundaryType::Slab {
+    let kiva_coupled = matches!(
+        input.ground_driver,
+        hares_envelope::GroundDriver::KivaInterface { .. }
+    );
+    let kiva_source = match kind {
+        BoundaryType::Slab => Some(RValueSource::KivaSlab),
+        BoundaryType::FoundationWall => Some(RValueSource::KivaFoundationWall),
+        _ => None,
+    }
+    .filter(|_| kiva_coupled);
+    if *kind == BoundaryType::Slab && kiva_source.is_none() {
         return Ok((Vec::new(), RValueSource::SlabIso13370));
     }
-    if *kind == BoundaryType::FoundationWall && iso_foundation_wall {
+    if *kind == BoundaryType::FoundationWall && iso_foundation_wall && kiva_source.is_none() {
         return Ok((Vec::new(), RValueSource::FoundationWallIso13370));
     }
     if !input.precomputed_rc.is_empty() {
@@ -717,7 +729,9 @@ fn resolved_layers(
             })
             .collect::<Vec<_>>();
         let kept = same_zone_kept_layers(layers, same_zone)?;
-        let source = if typed_foundation_wall {
+        let source = if let Some(source) = kiva_source {
+            source
+        } else if typed_foundation_wall {
             RValueSource::MaterialLayers
         } else if has_declared_r {
             RValueSource::DeclaredAssemblyR
@@ -736,11 +750,11 @@ fn resolved_layers(
         // The fallback-R path: the one lumped resistance the network
         // builds, reported as the single layer it is. The declared
         // assembly R is the lump's source when one is declared.
-        let source = if has_declared_r {
+        let source = kiva_source.unwrap_or(if has_declared_r {
             RValueSource::DeclaredAssemblyR
         } else {
             RValueSource::FallbackR
-        };
+        });
         return Ok((
             vec![ResolvedLayer {
                 r_m2k_w: input.fallback_r_m2_k_w,
@@ -897,7 +911,7 @@ mod tests {
             path: RCPath::Precomputed,
             inner_node: None,
             interior_emissivity: input.interior_emissivity,
-            foundation_depth_m: input.foundation_depth_m,
+            ground_driver: input.ground_driver,
             #[cfg(feature = "observe")]
             same_zone_kept_half: None,
             #[cfg(feature = "observe")]
@@ -1006,7 +1020,7 @@ mod tests {
             framing_factor: None,
             interior_emissivity: 0.9,
             exterior_emissivity: 0.9,
-            foundation_depth_m: 0.0,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
             reported_r_total_m2_k_w: None,
             #[cfg(feature = "observe")]
             used_default_r: false,

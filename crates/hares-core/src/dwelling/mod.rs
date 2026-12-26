@@ -3349,6 +3349,7 @@ fn assemble_from_blueprint_with_seed(
             building: &bp.building,
             defaults: &defaults,
             weather_avgs: &bp.weather_avgs,
+            daily_weather_history: &bp.daily_weather_history,
             equipment_specs: &equipment_specs,
             overrides: config.overrides.as_ref(),
             natural_ventilation: natural_ventilation.as_ref(),
@@ -15269,6 +15270,7 @@ occupancy = 1.0
             climate_zone_iecc: None,
             soil_conductivity_w_m_k: hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+            soil_volumetric_heat_capacity_j_m3_k: None,
             unavailable_periods: Vec::new(),
             details_xml: XmlNode {
                 name: String::new(),
@@ -23808,9 +23810,10 @@ latent_gain_fraction = 0.08
         );
     }
 
-    /// The minimum-day-count test's candidate is the leap fixture: with live
-    /// exterior convection and dynamic HPXML duct losses the warm-up transient
-    /// converges on day 3; min_days = 5 still runs exactly five days.
+    /// The minimum-day-count test's candidate is the leap fixture: with the
+    /// coupled 2D Kiva foundation and dynamic HPXML duct losses the warm-up
+    /// transient converges on day 2; min_days = 5 still runs exactly five
+    /// days.
     #[test]
     fn warmup_min_days_is_honoured() {
         let default_days = {
@@ -23828,13 +23831,13 @@ latent_gain_fraction = 0.08
                     ..
                 } => {
                     assert!(converged);
-                    assert_eq!(*days_run, 3, "the leap candidate converges on day 3");
+                    assert_eq!(*days_run, 2, "the leap candidate converges on day 2");
                     *days_run
                 }
                 other => panic!("expected Ran, got {other:?}"),
             }
         };
-        assert_eq!(default_days, 3);
+        assert_eq!(default_days, 2);
 
         let config = parity_candidate(
             "cz4a_ashp_hpwh",
@@ -23976,6 +23979,123 @@ latent_gain_fraction = 0.08
             dwelling.step().unwrap_or_else(|err| {
                 panic!("production step {step} of the configured 24 must run: {err}")
             });
+        }
+    }
+
+    /// Warm-up advances the coupled Kiva soil state and the production-state
+    /// restore preserves that converged foundation state bitwise against the
+    /// same warm-up run without production restoration. Covered for both a
+    /// slab-on-grade and a conditioned-basement Kiva dwelling.
+    #[test]
+    fn warmup_keeps_converged_kiva_soil_state_across_production_restore() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let basement_config = || {
+            let sim_config = hares_input::SimulationConfig {
+                metrics_min_hvac_runtime_fraction:
+                    hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+                metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+                daylight_saving: hares_input::DaylightSavingMode::default(),
+                grid: Default::default(),
+                max_memory_rows: None,
+                scenario_seed: None,
+                schedule_diversity: Default::default(),
+                start_time: DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00")
+                    .expect("start time"),
+                duration: chrono::Duration::days(2),
+                time_res: chrono::Duration::seconds(900),
+                reports: Vec::new(),
+                diagnostics: false,
+                metrics: false,
+                output_chunk_size: 1024,
+                setpoint_deadband_c: None,
+                master_seed: 0,
+                civil_timezone: None,
+                site_location: hares_input::SiteLocationOverride::default(),
+                max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+                health_policy: hares_input::HealthPolicy::default(),
+                first_hour_interpolation: Default::default(),
+                weather_year: hares_input::WeatherYear::default(),
+                warmup: hares_input::Warmup::Disabled,
+                strict_envelope_lut: false,
+            };
+            DwellingConfig {
+                hpxml: InputSource::Path(root.join("tests/fixtures/hpxml/ochre_samples/base.xml")),
+                schedule: Some(InputSource::Path(
+                    root.join("data/examples/BEopt_example_schedule.csv"),
+                )),
+                weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
+                defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+                settings: DwellingSettings::new(sim_config, None, 1, None),
+            }
+        };
+        let candidates: Vec<(&str, DwellingConfig)> = vec![
+            (
+                "slab",
+                parity_candidate(
+                    "cz4a_ashp_hpwh",
+                    "2023-01-01T00:00:00-07:00",
+                    900,
+                    hares_input::Warmup::Disabled,
+                ),
+            ),
+            ("conditioned_basement", basement_config()),
+        ];
+        for (label, config) in candidates {
+            let warmup = hares_input::WarmupConfig {
+                max_days: 2,
+                ..hares_input::WarmupConfig::default()
+            };
+            let mut expected =
+                Dwelling::from_config(config.clone()).expect("the reference candidate builds");
+            WarmupRunner::run_silent(&mut expected, &warmup).expect("the reference warm-up runs");
+            let expected_soil = expected
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("domain")
+                .export_state();
+
+            let mut dwelling = Dwelling::from_config(config).expect("the candidate builds");
+            let domains = &dwelling.thermal_solver().config().ground_domains;
+            assert_eq!(domains.len(), 1, "{label}: one Kiva ground domain");
+            if label == "conditioned_basement" {
+                assert!(
+                    domains[0].domain.below_grade_depth_m > 0.0,
+                    "{label}: the basement domain has both foundation faces"
+                );
+            }
+            let initial_soil = dwelling
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("domain")
+                .export_state();
+            dwelling
+                .run_warmup_converged(&warmup)
+                .expect("caller-driven warm-up runs");
+            let warmed_soil = dwelling
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("domain")
+                .export_state();
+            assert_ne!(
+                warmed_soil.cell_temperatures_c, initial_soil.cell_temperatures_c,
+                "{label}: warm-up must advance the coupled Kiva soil state"
+            );
+            assert_eq!(
+                warmed_soil, expected_soil,
+                "{label}: production restoration must preserve the warmed soil state bitwise"
+            );
+            assert!(
+                warmed_soil
+                    .cell_temperatures_c
+                    .iter()
+                    .all(|value| value.is_finite()),
+                "{label}: warmed soil temperatures stay finite"
+            );
+            // run_warmup_converged restored production stochastic/tariff state
+            // and rewound the clock without resetting the converged thermal
+            // foundation state proved above.
+            let production_clock = dwelling.clock.current_step();
+            assert_eq!(production_clock, 0, "{label}: production clock rewound");
         }
     }
 

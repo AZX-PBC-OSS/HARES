@@ -340,7 +340,7 @@ fn bench_solver_with_infiltration(
         zone_sensible_input_indices: HashMap::from([(ZONE, 7)]),
         outdoor_temp_input_indices: vec![0],
         ground_temp_input_indices: vec![1],
-        ground_temp_input_depths_m: vec![0.5],
+        ground_drivers: vec![hares_envelope::GroundDriver::legacy_kusuda(0.5)],
         c_zone_j_k: HashMap::from([(ZONE, c_zone)]),
         ..Default::default()
     };

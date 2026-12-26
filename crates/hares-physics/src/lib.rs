@@ -12,6 +12,7 @@ pub mod film_coefficients;
 pub mod ground;
 pub mod hvac_ratings;
 pub mod infiltration;
+pub mod kiva_2d;
 pub mod natural_ventilation;
 pub mod psychrometrics;
 pub mod pump;
@@ -38,6 +39,12 @@ pub use duct_model::{
     linear_plf_sensible_critical_points,
 };
 pub use hvac_ratings::*;
+pub use kiva_2d::{
+    DailyWeather, FoundationFace, FoundationFaceBoundary, FoundationInsulation, GradeForcing,
+    GradeProperties, GroundDomain2D, GroundDomain2DConfig, GroundDomainState, HarmonicWeather,
+    InitializationMode, InitializationReport, Kiva2DError, StepOutcome, WeatherHistory,
+    WeatherHistoryInitialization,
+};
 
 /// The residential electrical service domain types, re-exported so the
 /// physics crate's service-aware sizing can name them without a direct

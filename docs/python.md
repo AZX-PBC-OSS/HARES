@@ -353,7 +353,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 40).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 41).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -496,6 +496,49 @@ with `names` and the per-zone `temperature_c`. A conditioned attic,
 garage or foundation merges into the conditioned zone at parse, so only
 the `Conditioned` zone type reports `is_conditioned == True`.
 
+
+## Ground-coupled foundations
+
+HPXML slab floors and below-grade foundation walls couple two-way to a
+compact 2D Kiva ground domain: one deterministic `GroundDomain2D` per
+connected foundation group, with the real slab concrete, carpet, whole-slab
+insulation and typed wall layers kept in the RC stack and no ISO 13370
+fictitious soil layer or equivalent depth. Soil conductivity `k` and
+diffusivity `alpha` come from the HPXML `<Soil>` element (`rho * cp = k /
+alpha`), never OpenStudio's 0.1 Btu/(lb*F) default. The reserved envelope
+override's `soil_volumetric_heat_capacity_j_m3_k` replaces that capacity; a
+present value must be a finite positive number, and non-numeric, `null`,
+non-finite, zero, or negative values fail closed at assembly on both
+`Dwelling.from_hpxml` and `DwellingBlueprint.from_hpxml`. Each Kiva domain
+owns one burial depth. Connected walls must agree on one burial depth and
+connected slabs without walls must agree on one burial depth, both within a
+machine round-off envelope; wall-wall and slab-slab conflicts fail closed at
+assembly. A connected slab whose resolved burial depth matches the uniform
+wall depth times `min(1, wall length / exposed perimeter)` is accepted as the
+parser's walkout dilution; any other wall-slab depth mismatch fails closed at
+assembly naming the wall, slab, both depths, and the expected depth. When
+walls are present the single domain uses the maximum of the uniform wall
+depth and all slab depths; explicit per-member-depth Kiva domains are
+deferred future work.
+
+Programmatic `Floor` boundaries and BESTEST keep the legacy Kusuda ground
+driver. `Dwelling.resolved_model()["boundaries"]` reports each Kiva-coupled
+slab and below-grade wall's real layers with `r_source` `"Kiva 2D slab"` or
+`"Kiva 2D foundation wall"`, and a boundary without a Kiva driver keeps its
+ISO 13370 source label. Weather-history initialization runs once at assembly:
+an annual-mean dry-bulb deep-ground steady-state baseline followed by four
+30-day implicit lead-in steps covering `start_day - 120` through `start_day`,
+each driven by block-averaged daily weather and a seasonally estimated indoor
+temperature; non-annual weather history takes an
+explicitly labeled approximate harmonic fallback and emits one structured
+`WarningLog` entry naming the day count and fallback. Checkpoints and `SteppableFleet` snapshots
+persist soil temperatures and pending interface state under
+`CHECKPOINT_VERSION` 41 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 10; in JSON the
+two ground-domain temperature vectors are packed little-endian `f64` bit
+patterns in padded standard base64, while postcard keeps the plain binary
+encoding, and checkpoints written by earlier builds are rejected with a
+version-mismatch error.
+
 ## Equipment overrides
 
 The `overrides` keyword on `Dwelling.from_hpxml`, `DwellingBlueprint.from_hpxml`
@@ -516,6 +559,15 @@ match class and instance names, never a `SystemIdentifier`. An unknown key
 removed unit) or a key that collides with a reserved override key (`all`,
 `*`, `envelope`) or matches multiple ambiguous targets fails closed with
 `HaresEquipmentError` naming the key.
+
+The reserved `"envelope"` key configures envelope scaling and foundation
+ground coupling rather than equipment. Its optional
+`soil_volumetric_heat_capacity_j_m3_k` entry [J/(m^3*K)] overrides the
+physical HPXML soil volumetric heat capacity (`k / alpha` from the HPXML soil
+conductivity and diffusivity) used by every compact 2D ground domain. Absent,
+the physical HPXML value governs; `null`, non-numeric, non-finite, zero, or
+negative values fail closed at assembly with an error naming the field. Both
+`Dwelling.from_hpxml` and `DwellingBlueprint.from_hpxml` accept it.
 
 ```python
 from datetime import timedelta
@@ -854,9 +906,8 @@ dwelling resumes the same trajectory as the continuous run.
 `restore_building_state` is deliberately different: it keeps the current
 equipment roster and its controller metadata instead of restoring equipment
 blobs, resets the building shell state, and clears the transient
-non-addressable count. The six HVAC per-equipment checkpoint versions advance
-for the persisted controller and band fields while the global
-`CHECKPOINT_VERSION` stays `36`.
+non-addressable count. The six HVAC per-equipment checkpoint versions persist the controller and
+band fields; the current global `CHECKPOINT_VERSION` is `41`.
 
 ```python
 dw.queue_end_use_control(
@@ -2056,6 +2107,34 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-25: `GroundDomainState` temperature vectors encode in human-readable
+  JSON as one padded standard-base64 string of packed little-endian `f64` bit
+  patterns, failing closed on non-finite values on both encode and decode,
+  while binary postcard and the schema-reflection trace keep the plain
+  `Vec<f64>` encoding (`CHECKPOINT_VERSION` stays 41 and
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays 10);
+  `DwellingCheckpoint::validate_for_json` walks `thermal.ground_domains` and
+  rejects non-finite cell or pending-interface temperatures. The banded
+  Cholesky weather-history solver reuses one call-local scratch across all
+  five solves, hoists state-independent matrix assembly out of the Newton
+  loop, computes the residual with the five-point stencil, and scales the
+  factor and triangular solves by reciprocal pivots, leaving
+  `kiva_2d/init_weather_history` at a 0.26 ms median (was 0.42 ms). The
+  ground-domain initialization cache, which had zero hits across distinct fleet
+  dwellings, is removed.
+  Reciprocal scaling moves initialized soil temperatures by ~1-2 ULP: ten
+  golden manifests re-capture cleanly from a clean committed tree
+  with `git_dirty=false` under the default and `-F dst` `compare-all` lanes
+  (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`, and
+  `weather_wrap_900s`), while `fleet_same_offset_300s` and
+  `resstock_2025_fleet` stay bitwise identical. Golden energy metrics move by
+  at most `2.5430876513414197e-14` relative and `3.387867764104158e-11 kWh`
+  absolute (at `consumer_shape_900s`
+  `metrics[0].envelope_loads_kwh.hvac_heating_kwh`), discrete health
+  counters are unchanged, and no control threshold flips.
 - 2026-12-24: Every real HVAC class now runs solver-driven load-to-setpoint
   control at every timestep, retiring the sub-300 s proportional-band duty and
   its netted internal-gain correction. The 60 s movements recorded below come
@@ -2074,20 +2153,27 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `0.065004` C on `cz2a_pv_ev` (was `1.053321`), `0.065011` C on
   `cz4a_ashp_hpwh` (was `1.053108`), and `0.081125` C on
   `cz4a_ashp_hpwh_active` (was `1.044741`), whose pre-existing attic lock
-  re-anchors to the measured `1.619794` C (was `1.541979`), and the
+  re-anchors to the measured `1.619794` C under the control-law change and
+  1.654315 C with the 2D Kiva ground domains (was `1.541979`), and the
   `resstock_bldg0112631_24h` reference anchors re-anchor to the measured
-  `49.49825969060923` kWh HVAC energy and `0.18251371215560605` kW peak. The
-  `resstock_2025_fleet` golden manifest recaptures for the intended 60 s
-  control-law change (8 aggregate product digests move, metrics stay empty);
-  the other eleven manifests compare 0-ULP identical under default and
-  `-F dst`. Public control variants, `CHECKPOINT_VERSION` (`40`),
+  `49.49825969060923` kWh HVAC energy and `0.18251371215560605` kW peak (the
+  HARES actual side re-anchors to `53.54789340197004` kWh and
+  `0.920574626213201` kW with the 2D Kiva ground domains; its water-heating
+  actual re-anchors to `12.660668448000237` kWh). The `resstock_2025_fleet`
+  golden manifest recaptures for the intended 60 s control-law change (8
+  aggregate product digests move, metrics stay empty); the 2026-12-23 compact
+  2D Kiva ground domains entry records the ten manifests that move again.
+  Public control variants, `CHECKPOINT_VERSION` (`40`),
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`9`), the per-equipment checkpoint
-  versions, and `HARESFS\0 ENVELOPE_VERSION` (`3`) are unchanged. The existing
-  Python control-signal API is unchanged: `Signal.NonHvacZoneInput` remains
-  accepted as a documented no-op for built-in HVAC and stays usable by custom
-  equipment. The separate Kiva `initialize_from_weather_history` spring and
-  summer start defect stays in #291 PR 3 scope and none of the numbers here
-  measure it.
+  versions, and `HARESFS\0 ENVELOPE_VERSION` (`3`) are unchanged by the
+  control-law change; the 2026-12-23 compact 2D Kiva ground domains change
+  advances the global pins to 41 and 10 and the air-conditioner and
+  heat-pump-heater per-equipment pins to 10 and 11. The existing Python control-signal API is unchanged:
+  `Signal.NonHvacZoneInput` remains accepted as a documented no-op for
+  built-in HVAC and stays usable by custom equipment. The separate Kiva
+  `initialize_from_weather_history` spring and summer start defect is repaired
+  as recorded in the 2026-12-23 compact 2D Kiva ground domains entry; the
+  control-law figures in this entry did not include that repair.
 - 2026-12-23: Dynamic-ducted cooling now holds off only when sensible or net
   total enthalpy delivery is non-cooling, rather than whenever humid duct
   leakage adds positive latent heat. Ideal reachability searches lower
@@ -2100,6 +2186,133 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `3677.2552065204304 kWh` instead of `3670.823396158762 kWh`, unmet load is
   `101.75 h` instead of `103.75 h`, and comfort time is `8658.25 h` instead of
   `8656.25 h`.
+- 2026-12-23: Compact 2D Kiva ground domains for HPXML slabs and below-grade
+  foundation walls. One deterministic `GroundDomain2D` per connected
+  foundation group resolves the soil in a compact 2D finite-volume section
+  (`L_p = A / P_exposed`, 40 m adiabatic far field, 40 m adiabatic deep
+  boundary, graded mesh with 0.2 m minimum cell, preallocated Peaceman-
+  Rachford ADI and Thomas scratch) driven by physical HPXML soil `k` and
+  diffusivity (`rho * cp = k / alpha`) and by the optional
+  `overrides["envelope"]["soil_volumetric_heat_capacity_j_m3_k"]` finite
+  positive override, which fails closed on `null`, non-numeric, non-finite,
+  zero, or negative values on both `Dwelling` and `DwellingBlueprint`.
+  Slabs and below-grade walls keep their real concrete, carpet, whole-slab
+  insulation, and typed wall layers with no ISO `r_fictitious` or `z_eq`;
+  programmatic `Floor` boundaries and BESTEST stay on the legacy Kusuda
+  driver with 0-ULP unchanged results, and the ISO 13370 functions remain
+  analytical oracles. Per-step coupling advances HARES against the
+  start-of-step soil interface temperature, applies the equal-and-opposite
+  exterior-face flux to the mapped soil face, and advances the domain by
+  exact `dt_s` only on a committed integrate, with bitwise rollback on
+  failure. `THERMAL_SNAPSHOT_SCHEMA_VERSION` advances from `9` to `10` and
+  `CHECKPOINT_VERSION` from `40` to `41`; the air-conditioner and
+  heat-pump-heater per-equipment checkpoints advance from `9` to `10` and
+  `10` to `11` to persist `startup_reset_count`; `ThermalSnapshot` serializes
+  soil temperatures and pending interface state in deterministic construction
+  order and validates schema version, domain count, lengths, finiteness,
+  and mapping before mutating state, and checkpoints written by earlier
+  builds are rejected with a version-mismatch error. `Dwelling.resolved_model()`
+  reports `"Kiva 2D slab"` and `"Kiva 2D foundation wall"` resistance sources
+  with their real layers. Weather-history initialization uses an annual-mean
+  dry-bulb deep-ground steady baseline and four 30-day block-averaged lead-in
+  steps covering `start_day - 120` through `start_day` with a seasonal indoor
+  boundary, replacing the single-day no-solar steady solve
+  and three steps stopping 30 days early that collapsed spring and summer
+  start cooling. Ten golden manifests re-captured cleanly from a clean
+  committed tree with `git_dirty=false` under the default and `-F dst` `compare-all` lanes
+  (`fleet_same_offset_300s` and `resstock_2025_fleet` stay bitwise
+  identical): `consumer_shape_900s` heating 2284.17 to 2031.70 kWh, cooling
+  3677.26 to 7690.84 kWh, comfort 8658.25 to 8657.25 h, and duct loss
+  34.4743 to -1364.82 kWh; `der_pv_battery_900s` cooling 6.8987 to 9.3472
+  kWh, comfort 163.75 to 162.5 h, and duct loss -1.5146 to -2.0521 kWh;
+  `der_pv_battery_ev_900s` heating 6.6026 to 0.0 kWh, cooling 30.0815 to
+  70.3911 kWh, comfort 163.5 to 161.0 h, and duct loss -2.7167 to -8.7285
+  kWh; `economizer_shoulder_season` heating 228.003 to 249.763 kWh, cooling
+  22.5507 to 17.5873 kWh, and duct loss 41.878 to 47.1626 kWh;
+  `fleet_mixed_offset` home 1 heating 60.2749 to 65.8815 kWh, home 2 heating
+  102.995 to 109.554 kWh, and home 2 duct loss 39.2408 to 42.2260 kWh;
+  `full_year_900s_dst` heating 10355.83 to 9298.29 kWh, cooling 576.849 to
+  1274.76 kWh, duct loss 1518.00 to 1269.14 kWh, and comfort 8655.25 to
+  8634.0 h; `full_year_hourly` heating 9096.48 to 8141.90 kWh, cooling
+  825.883 to 1661.78 kWh, duct loss 1684.14 to 1340.43 kWh, and comfort
+  8593.0 to 8577.0 h; `leap_year_february_900s` heating 197.313 to 213.770
+  kWh and duct loss 30.2859 to 32.8119 kWh; `month_boundary_billing_3600s`
+  heating 747.152 to 792.384 kWh and duct loss 150.606 to 159.724 kWh; and
+  `weather_wrap_900s` heating 298.301 to 324.848 kWh and duct loss 45.7867
+  to 49.8614 kWh. All 13 Rust parity fixtures and BESTEST pass; the
+  recorded two-sided 2 percent parity anchors re-anchor to the measurements
+  with the 2D Kiva ground domains (`cz4a_ashp_hpwh_active` attic MAE 1.654315 C,
+  `cz6b_resistance_res_wh` 4.795982/6.383620 kWh HVAC and
+  5.116342/6.703980 kWh total site, and `resstock_bldg0112631_24h` HVAC
+  actual 53.547893 kWh / 0.920575 kW peak and water-heating actual
+  12.660668 kWh), and the Rust parity references keep OCHRE on its ideal
+  load-to-setpoint path. The Python OCHRE parity suite passes (20 passed, 7
+  strict xfails); the 24 h BEopt OCHRE heating record moves from the
+  control-law value 24.4701 to 24.0117 kWh and the total from 45.8775 to 45.4191 kWh,
+  while the OCHRE side and the water heating record are unchanged. The 48 h
+  BEopt OCHRE trace records re-pin under the
+  unchanged 2 percent two-sided margin: 48 h heating `22.7712` to `24.8884`
+  kWh, worst 6 h zone divergence `2.2492` to `2.1208` C, 48 h mean `0.4836`
+  to `0.4492` C, overnight worst `1.1470` to `1.1403` C, and overnight mean
+  `0.4600` to `0.4315` C. The observe-build conditioned ideal winter oracle's
+  500 W ballpark heating bound moves to 600 W for the measured 489 W
+  compact-Kiva floor-coupling difference (total heating-mean delta 543 W).
+  The cz4a diagnostics snapshot
+  (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`) re-captures from
+  the live run for this Kiva initialization repair: all 60 of 60 data rows
+  move, with the first step's zone 1 thermal gain moving from `11842.3` to
+  `11817.1` W. The external 42-home `DSE = 1.0` EnergyPlus
+  comparison recorded for the pre-repair full-year runs scored all 42 homes
+  `ok`, with a pre-DSE cooling-load median residual of +0.53 percent for all
+  19 Slab homes (-0.36 percent over the 4 natural `DSE = 1.0` Slab homes)
+  and -7.76 percent for all 7 Heated Basement homes. The post-repair 42-home
+  `DSE = 1.0` EnergyPlus Tier 1B comparison scores 38 of 42 homes `ok`,
+  matching the base count, with the same 4 pre-existing adapter failures
+  remaining unscored; `bldg0005659` is restored to `ok`, all 37 previously
+  scored homes are unchanged from the prior branch head, and research findings
+  fall from 40 to 11 across all 42 homes (36 to 9 on the 37 previously
+  scored). Delivered cooling residual versus EnergyPlus moves from -17.19 to
+  -1.60 percent, net electric from -6.71 to -2.61 percent, full RMSE mean from
+  0.545640 to 0.505634 kW (31 improved, 7 worse), and mean absolute NMBE from
+  7.96 to 3.40 percent. Delivered heating aggregate bias moves from +0.41 to
+  -4.84 percent (+0.28 to -4.87 percent on the 37 previously scored homes)
+  while per-home heating mean absolute error improves from 36.05 to 22.88
+  percent; the heating median abs error moves from 9.60 to 10.91 percent, and
+  7 homes have higher full RMSE. Both canonical NIST NZERTF Year 1 and Year 2
+  fixtures initialize and run with converged warmups and zero health
+  counters: Year 1 HVAC moves from 3227.253 to 3289.066 kWh (+1.92 percent),
+  Year 2 HVAC from 3643.761 to 3583.448 kWh (-1.66 percent), and Year 2
+  dehumidifier from 589.686 to 403.030 kWh (-31.65 percent). Indoor 20-probe
+  RMSE rises from 0.8286 to 0.9462 C (Year 1) and from 1.0335 to 1.1217 C
+  (Year 2), increasing the pre-existing warm bias by about 0.11 and 0.10 C.
+  The measured intrinsic Kiva cost is
+  0.72 microseconds per `kiva_2d/adi_step` on the slab geometry, 0.92
+  microseconds per `kiva_2d/adi_step_basement` on the 194-cell basement
+  geometry, and 0.26 milliseconds for annual weather-history initialization.
+  The full interleaved screen round pairs 131 benchmarks with 0 regressions
+  and 0 screen flags; the 3 new `kiva_2d` benchmarks are unpaired against
+  base. Host glibc 2.39 sensitive 3-round medians are
+  `single_building/1_year` 1.138 (rounds 1.138, 1.145, 1.123; median within
+  the 1.15 local guard), `single_building/30_day` 1.118,
+  `fleet_snapshot/json_snapshot/10` 1.068, and
+  `fleet_snapshot/json_snapshot/500` 1.020. CI image glibc 2.43 paired runs
+  give `fleet_snapshot/json_snapshot/500` 1.017 median across 10 rounds
+  (range 0.944-1.103) and `json_snapshot/100` 1.119 across 3 rounds. A host
+  glibc 2.39 3-round `json_snapshot/100` check saw two allocator-trim
+  outliers (1.290, 1.304, then 1.024), while fixed 10-round medians remained
+  1.085 on host glibc 2.39 and 1.102 under glibc 2.43, reflecting
+  per-process glibc trim/page-fault sensitivity in single rounds. Every other
+  measured median remains within the standing 1.20 gate with no accepted-ratio
+  exemptions and the local 1.15 guard unchanged. Duct-loss diagnostics now
+  follow the active delivery direction: `HVAC Duct Losses (W)` is a
+  nonnegative net duct-loss magnitude
+  clamped at zero on a net gain, while `Duct Loss Heat Gain - Indoor (W)` is
+  signed by heating or cooling and zero when duct-zone exchange assists the
+  active delivery direction (duct heat gain to the airstream in heating, or
+  duct heat removal from the airstream in cooling). A smaller duct-zone heat gain no
+  longer hides a larger net loss elsewhere in the delivery, while the physical
+  exchange remains in the duct-zone energy balance; no golden manifest moves
+  because none reaches that state.
 - 2026-12-22: Pre-thermal non-HVAC port refresh, dual-bound ideal HVAC
   control, and BESTEST gross south-wall and rural-terrain geometry. The
   dwelling pipeline refreshes the thermal solver's prepared non-HVAC port
@@ -2415,7 +2628,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   surfaces solve the exact solar, longwave, and convection balance in the
   signed cube-root coordinate with the allocation-free
   `safeguarded_newton_with_stats_early_certification` companion
-  (`[-100, 200] C`, `1e-10 K`, `max_iter = 64`) and zero matrix rebuilds or
+  (`[-100, 200] C`, `1e-10 K`, `max_iter = 128`) and zero matrix rebuilds or
   hot-loop allocations; eliminated-skin damping above the 0.15 dimensionless
   feedback-gain threshold (evaluated in `build_coupling` against the active
   flow model's `B_eff`) enters the semi-implicit diagonal as a
