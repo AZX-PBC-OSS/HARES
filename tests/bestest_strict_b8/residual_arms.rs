@@ -66,39 +66,52 @@ const SCRIPTF_ARM_CLOSURE_MAX_W: f64 = 1e-10;
 const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
-/// min C)`, printed at round-trip precision. The corrected lightweight timber
-/// floor (650 kg/m3, 1200 J/(kg K)) re-based the four lightweight controls
-/// (600, 600FF, 195, 395); the heavyweight controls (900, 900FF) remain
+/// min C)`, printed at round-trip precision, with their `f64::to_bits()`
+/// anchors matching `tests/bestest/mod.rs::zero_ulp_pin`. The certified
+/// live-window skin Newton solve and scalar `m = 1` Woodbury path re-measured
+/// Case 900 heating (`0x409d1be724d1068e`) and cooling (`0x40a408afe5232eee`)
+/// plus Case 900FF minimum zone temperature (`0x3fe76ed1e3ed0b31`) by 1-3
+/// ULP; the other controls, including 600, 600FF, 195 and 395, remain
 /// bitwise unchanged. The pins are the current production runs' bitwise
 /// output; a future physics change re-bases them with its own measured
 /// movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4532.727642620939,
-            5882.847006453437,
-            27.00000000000002,
-            19.99999999999999,
+            4532.727642620939, // 0x40b1b4ba46c96c1c
+            5882.847006453437, // 0x40b6fad8d56a3903
+            27.00000000000002, // 0x403b000000000006
+            19.99999999999999, // 0x4033fffffffffffd
         ),
         "900" => (
-            1862.9757263813262,
-            2564.343545054892,
-            27.000000000000014,
-            19.99999999999999,
+            1862.9757263813258, // 0x409d1be724d1068e
+            2564.3435450548923, // 0x40a408afe5232eee
+            27.000000000000014, // 0x403b000000000004
+            19.99999999999999,  // 0x4033fffffffffffd
         ),
-        "600FF" => (0.0, 0.0, 66.01285457268399, -12.825459174151641),
-        "900FF" => (0.0, 0.0, 44.72847225412827, 0.7322778178862337),
+        "600FF" => (
+            0.0,                 // 0x0000000000000000
+            0.0,                 // 0x0000000000000000
+            66.01285457268399,   // 0x405080d29bfc5209
+            -12.825459174151641, // 0xc029a6a295ba5435
+        ),
+        "900FF" => (
+            0.0,                // 0x0000000000000000
+            0.0,                // 0x0000000000000000
+            44.72847225412827,  // 0x40465d3e942dc31d
+            0.7322778178862334, // 0x3fe76ed1e3ed0b31
+        ),
         "195" => (
-            4353.105031960523,
-            699.7728543621507,
-            20.00000000000001,
-            19.99999999999999,
+            4353.105031960523, // 0x40b1011ae35fe37b
+            699.7728543621507, // 0x4085de2ece449011
+            20.00000000000001, // 0x4034000000000003
+            19.99999999999999, // 0x4033fffffffffffd
         ),
         "395" => (
-            4918.626317950703,
-            10.443694518034269,
-            27.00000000000001,
-            19.99999999999999,
+            4918.626317950703,  // 0x40b336a0565f8b2b
+            10.443694518034269, // 0x4024e32bed88be4b
+            27.00000000000001,  // 0x403b000000000003
+            19.99999999999999,  // 0x4033fffffffffffd
         ),
         _ => panic!("no control pin for case {case_id}"),
     }
