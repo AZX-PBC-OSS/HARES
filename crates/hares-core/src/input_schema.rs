@@ -52,7 +52,11 @@ fn assemble(defaults_files: Vec<String>) -> InputSchema {
     override_classes.push(OverrideClassSchema {
         name: hares_input::ENVELOPE_OVERRIDE_KEY.to_string(),
         description: "the reserved 'envelope' override: the calibration scales the resolved \
-             envelope layers multiply by, applied after the LUT row selection"
+             envelope layers multiply by, applied after the LUT row selection, the Kiva \
+             soil volumetric heat capacity mode (physical HPXML k / alpha or the pinned \
+             OpenStudio-HPXML BaseMaterial.Soil values written into ResStock/EnergyPlus \
+             Foundation:Kiva:Settings inputs), and the optional numeric soil capacity \
+             override"
             .to_string(),
         fields: <hares_input::EnvelopeScales as DescribeFields>::fields(),
     });
@@ -508,9 +512,10 @@ mod tests {
     }
 
     /// The reserved `envelope` class lists the two scales with default 1.0
-    /// and bounds (0, 10] plus the optional positive soil volumetric heat
-    /// capacity override, and the enforcement still rejects an unknown field
-    /// naming it (the schema's own envelope-scales acceptance).
+    /// and bounds (0, 10], the soil capacity mode with its default token, and
+    /// the optional positive soil volumetric heat capacity override, and the
+    /// enforcement still rejects an unknown field naming it (the schema's own
+    /// envelope-scales acceptance).
     #[test]
     fn envelope_scales_described_with_bounds() {
         use hares_types::ValueType;
@@ -526,9 +531,26 @@ mod tests {
             names,
             [
                 "opaque_r_scale",
+                "soil_capacity_mode",
                 "soil_volumetric_heat_capacity_j_m3_k",
                 "thermal_mass_scale"
             ]
+        );
+        let mode = class
+            .fields
+            .iter()
+            .find(|field| field.name == "soil_capacity_mode")
+            .expect("the soil capacity mode field is published");
+        assert_eq!(mode.value_type, ValueType::String);
+        assert_eq!(mode.default, serde_json::json!("physical_hpxml"));
+        assert!(mode.bounds.is_none(), "the mode enum carries no bounds");
+        let description = mode
+            .description
+            .as_deref()
+            .expect("the mode field describes its tokens");
+        assert!(
+            description.contains("physical_hpxml") && description.contains("energyplus_parity"),
+            "the description names both mode tokens: {description}"
         );
         for name in ["opaque_r_scale", "thermal_mass_scale"] {
             let field = class

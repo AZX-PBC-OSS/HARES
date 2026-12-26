@@ -231,6 +231,23 @@ def test_input_schema_defaults_files_equal_files_read():
     assert schema["defaults_files"] == expected
 
 
+def test_input_schema_publishes_the_envelope_soil_capacity_mode():
+    """The reserved `envelope` override publishes the soil capacity mode as a
+    string defaulting to the physical HPXML capacity."""
+    import hares
+
+    schema = hares.input_schema()
+    classes = {class_schema["name"]: class_schema for class_schema in schema["override_classes"]}
+    assert "envelope" in classes, "the schema must publish the reserved envelope override"
+    fields = {field["name"]: field for field in classes["envelope"]["fields"]}
+    mode = fields.get("soil_capacity_mode")
+    assert mode is not None, "the envelope override publishes soil_capacity_mode"
+    assert mode["value_type"] == "string"
+    assert mode["default"] == "physical_hpxml"
+    assert "energyplus_parity" in mode["description"]
+    assert "soil_volumetric_heat_capacity_j_m3_k" in fields
+
+
 def test_input_schema_publishes_the_natural_ventilation_override_class():
     """The reserved `natural_ventilation` override is published with the
     operable-window policy's fields and their types."""

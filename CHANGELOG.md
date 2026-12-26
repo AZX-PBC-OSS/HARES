@@ -13,6 +13,24 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
+  `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default
+  `"physical_hpxml"`). It overrides only the soil volumetric heat capacity to
+  the pinned OpenStudio-HPXML `BaseMaterial.Soil` values written into
+  ResStock/EnergyPlus `Foundation:Kiva:Settings` inputs
+  (`1842.3 * 418.7 = 771,371.01 J/(m^3*K)`, not the EnergyPlus IDD object
+  defaults) while retaining the HPXML soil conductivity; the physical HPXML
+  `k / alpha` default, the numeric
+  `soil_volumetric_heat_capacity_j_m3_k` override, default trajectories and
+  wire bytes, and the checkpoint, thermal snapshot, and envelope schema
+  versions are unchanged. Combining the parity mode with the numeric capacity
+  override fails closed naming both fields, and unknown mode tokens fail
+  closed at assembly.
+
+- Changed: replay `overrides.json` loading rejects duplicate object keys at
+  every depth, reporting the offending key instead of silently keeping the
+  last value.
+
 - Changed: Python equipment wrappers reject Python `bool` for integer ID
   keywords (`zone_id`, `electrical_bus_id`, `backed_buses` elements, and
   `boiler_loop_id`), equipment/port declaration IDs, `StepPorts` write IDs,

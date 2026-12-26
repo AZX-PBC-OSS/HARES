@@ -127,7 +127,7 @@ pub fn convert_building_boundaries(
         avg_ambient_c,
         avg_ground_c,
         terrain: site_type_to_terrain(building.site.site_type.as_ref()),
-        soil_volumetric_heat_capacity_j_m3_k: None,
+        envelope_scales: hares_input::EnvelopeScales::default(),
     };
     convert_building_boundaries_with_site(building, n_zones, defaults, site, policy)
 }
@@ -138,10 +138,10 @@ pub(crate) struct BoundaryConversionSite {
     pub(crate) avg_ambient_c: f64,
     pub(crate) avg_ground_c: f64,
     pub(crate) terrain: hares_physics::infiltration::TerrainClass,
-    /// Optional soil volumetric heat capacity override from the reserved
-    /// `envelope` override; `None` lets the building's own value or the
-    /// physical `k / alpha` capacity govern.
-    pub(crate) soil_volumetric_heat_capacity_j_m3_k: Option<f64>,
+    /// The reserved `envelope` override, whose soil capacity mode and
+    /// optional numeric capacity resolve the Kiva ground domains' soil
+    /// volumetric heat capacity together with the building's own field.
+    pub(crate) envelope_scales: hares_input::EnvelopeScales,
 }
 
 /// [`convert_building_boundaries`] with the site's terrain class resolved by
@@ -159,7 +159,7 @@ pub(crate) fn convert_building_boundaries_with_site(
         avg_ambient_c,
         avg_ground_c,
         terrain,
-        soil_volumetric_heat_capacity_j_m3_k,
+        envelope_scales,
     } = site;
     use hares_input::hpxml::{BoundaryType, ZoneType};
     use hares_physics::film_coefficients::film_resistances;
@@ -186,8 +186,8 @@ pub(crate) fn convert_building_boundaries_with_site(
             .map_err(|err| HaresError::Dwelling(format!("slab boundary '{}': {err}", bd.id)))?;
         slab_resolutions.insert(index, resolved);
     }
-    let effective_soil_capacity =
-        soil_volumetric_heat_capacity_j_m3_k.or(building.soil_volumetric_heat_capacity_j_m3_k);
+    let effective_soil_capacity = envelope_scales
+        .resolve_soil_volumetric_heat_capacity(building.soil_volumetric_heat_capacity_j_m3_k)?;
     let (ground_domains, ground_drivers_by_boundary) = plan_kiva_ground_domains(
         building,
         &slab_resolutions,
@@ -1669,8 +1669,9 @@ mod tests {
 
     use super::super::conversions::tests::{load_defaults_store, minimal_building};
     use super::{
-        BoundaryConversion, DEFAULT_R_M2_K_W, EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER,
-        Result, convert_building_boundaries,
+        BoundaryConversion, BoundaryConversionSite, DEFAULT_R_M2_K_W, EMISSIVITY_DEFAULT,
+        EMISSIVITY_RADIANT_BARRIER, Result, convert_building_boundaries,
+        convert_building_boundaries_with_site,
     };
 
     const LUT_BOUNDARY_TYPES_HEADER: &str = "Boundary Name,Boundary Type,Finish Type,Construction Type,Insulation Details,Assembly R Value\n";
@@ -3085,6 +3086,81 @@ mod tests {
             10.0,
             hares_input::LutFilterPolicy::RelaxAndWarn,
         )
+    }
+
+    fn convert_slab_with_site(
+        store: &hares_input::DefaultsStore,
+        envelope_scales: hares_input::EnvelopeScales,
+        building: &hares_input::Building,
+    ) -> Result<BoundaryConversion> {
+        convert_building_boundaries_with_site(
+            building,
+            1,
+            store,
+            BoundaryConversionSite {
+                avg_wind_m_s: 2.0,
+                avg_ambient_c: 10.0,
+                avg_ground_c: 10.0,
+                terrain: super::site_type_to_terrain(building.site.site_type.as_ref()),
+                envelope_scales,
+            },
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+    }
+
+    /// The parity soil capacity mode resolves the pinned OpenStudio-HPXML
+    /// `BaseMaterial.Soil` capacity written into ResStock/EnergyPlus
+    /// `Foundation:Kiva:Settings` inputs into the Kiva domain, rejects a
+    /// programmatic building capacity, and
+    /// the physical default keeps the building capacity's existing precedence.
+    #[test]
+    fn parity_soil_mode_resolves_the_pinned_capacity_and_rejects_a_building_capacity() {
+        use hares_input::{EnvelopeScales, SoilCapacityMode};
+        use hares_physics::kiva_2d::ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K;
+
+        let store = load_defaults_store();
+        let parity = EnvelopeScales {
+            soil_capacity_mode: SoilCapacityMode::EnergyPlusParity,
+            ..EnvelopeScales::default()
+        };
+        let slab = slab_building(concrete_slab_spec());
+        let conversion =
+            convert_slab_with_site(&store, parity, &slab).expect("the parity slab converts");
+        let domain = &conversion.ground_domains[0].domain;
+        assert_eq!(
+            domain
+                .soil_volumetric_heat_capacity_j_m3_k
+                .map(f64::to_bits),
+            Some(ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K.to_bits())
+        );
+        assert_eq!(
+            domain
+                .soil_volumetric_heat_capacity_j_m3_k
+                .map(f64::to_bits),
+            Some(771_371.01_f64.to_bits())
+        );
+
+        let mut programmatic = slab_building(concrete_slab_spec());
+        programmatic.soil_volumetric_heat_capacity_j_m3_k = Some(8.0e6);
+        let err = convert_slab_with_site(&store, parity, &programmatic)
+            .expect_err("parity plus a programmatic building capacity fails closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("soil_capacity_mode")
+                && message.contains("soil_volumetric_heat_capacity_j_m3_k")
+                && message.contains("energyplus_parity"),
+            "the conflict error names both fields and the mode: {message}"
+        );
+
+        let physical = convert_slab_with_site(&store, EnvelopeScales::default(), &programmatic)
+            .expect("the building capacity converts under the physical default");
+        assert_eq!(
+            physical.ground_domains[0]
+                .domain
+                .soil_volumetric_heat_capacity_j_m3_k,
+            Some(8.0e6),
+            "the physical default keeps the programmatic building capacity"
+        );
     }
 
     /// A ground-coupled foundation wall boundary carrying an optional typed SI

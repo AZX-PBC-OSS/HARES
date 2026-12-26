@@ -5445,7 +5445,17 @@ class DwellingBlueprint:
         overrides the Kiva foundation soil volumetric heat capacity
         [J/(m^3*K)]; absent, the physical HPXML soil conductivity divided by
         diffusivity (``k / alpha``) governs. Non-finite, non-positive, or
-        non-numeric values fail closed at assembly."""
+        non-numeric values fail closed at assembly.
+        ``overrides["envelope"]["soil_capacity_mode"]`` selects
+        ``"physical_hpxml"`` (the default physical ``k / alpha`` capacity) or
+        ``"energyplus_parity"``, which resolves only the capacity to the
+        pinned OpenStudio-HPXML ``BaseMaterial.Soil`` values written into
+        ResStock/EnergyPlus ``Foundation:Kiva:Settings`` inputs
+        (``1842.3 * 418.7 = 771,371.01 J/(m^3*K)``, not the EnergyPlus IDD
+        object defaults) while retaining the HPXML conductivity. Combining
+        ``"energyplus_parity"`` with
+        ``soil_volumetric_heat_capacity_j_m3_k`` fails closed naming both
+        fields, and unknown tokens fail closed at assembly."""
         ...
     def equipment_names(self) -> list[str]: ...
     def hvac_stage_table(self, name: str) -> HvacStageTable | None:
@@ -5525,7 +5535,13 @@ class Dwelling:
     # override also accepts ``soil_volumetric_heat_capacity_j_m3_k``
     # [J/(m^3*K)]; absent, the physical HPXML soil ``k / alpha`` capacity
     # governs, and non-finite, non-positive, or non-numeric values fail
-    # closed at assembly.
+    # closed at assembly. Its ``soil_capacity_mode`` accepts
+    # ``"physical_hpxml"`` (default) or ``"energyplus_parity"`` (the pinned
+    # OpenStudio-HPXML ``BaseMaterial.Soil`` values written into
+    # ResStock/EnergyPlus ``Foundation:Kiva:Settings`` inputs,
+    # ``1842.3 * 418.7 = 771,371.01 J/(m^3*K)``, not the EnergyPlus IDD
+    # object defaults, with the HPXML conductivity); combining the parity mode
+    # with the numeric capacity fails closed naming both fields.
     # ``scenario_sample`` is the pairing handle ``ScenarioSpec.sample_record``
     # returns: its overrides apply after the draw-key check, and a
     # mismatched (master seed, scenario id, building id) is refused before

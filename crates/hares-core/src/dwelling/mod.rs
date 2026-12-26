@@ -3325,8 +3325,9 @@ fn assemble_from_blueprint_with_seed(
         warnings.push_warning(warning);
     }
     // The envelope scales, extracted and validated at the assembly
-    // boundary: the reserved `envelope` override's two factors, unit until
-    // a caller names them.
+    // boundary: the reserved `envelope` override's two scale factors (unit
+    // until a caller names them), its soil capacity mode, and its optional
+    // numeric soil capacity, including the mode/capacity conflict check.
     let envelope_scales = conversions::extract_envelope_scales(config.overrides.as_ref())?;
     // The natural-ventilation override, extracted and validated at the same
     // assembly boundary: the operable-window control policy the solver's
