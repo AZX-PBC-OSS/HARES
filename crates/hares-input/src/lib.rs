@@ -57,7 +57,7 @@ pub use envelope_lut::{
     EnvelopeLutError, EnvelopeLutProvenance, FilterOutcome, LutFilterColumn, LutFilterPolicy,
     LutRowRef, PrecomputedLayer, RowSelection, resolve_boundary_name,
 };
-pub use envelope_scales::{ENVELOPE_OVERRIDE_KEY, EnvelopeScales};
+pub use envelope_scales::{ENVELOPE_OVERRIDE_KEY, EnvelopeScales, SoilCapacityMode};
 pub use epw::{
     DesignConditions, SkyTempModel, berdahl_martin_sky_emissivity, clark_allen_sky_emissivity,
     compute_sky_temp_c, monthly_day_counts, parse_epw, parse_epw_location_state,

@@ -1334,8 +1334,7 @@ pub(crate) fn build_default_solvers(
             avg_ambient_c: weather_avgs.avg_ambient_c,
             avg_ground_c: weather_avgs.avg_ground_c,
             terrain,
-            soil_volumetric_heat_capacity_j_m3_k: envelope_scales
-                .soil_volumetric_heat_capacity_j_m3_k,
+            envelope_scales: *envelope_scales,
         },
         lut_policy,
     )?;

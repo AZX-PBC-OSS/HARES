@@ -1,6 +1,7 @@
-"""Kiva foundation soil volumetric heat capacity override: physical HPXML
-defaults, the reserved envelope override's propagation and transient-storage
-effect, fail-closed invalid values, and parity across both Python dwelling
+"""Kiva foundation soil volumetric heat capacity override and capacity mode:
+physical HPXML defaults, the reserved envelope override's propagation and
+transient-storage effect, the explicit energyplus_parity preset, fail-closed
+invalid or conflicting values, and parity across both Python dwelling
 construction entry points."""
 
 from __future__ import annotations
@@ -19,6 +20,10 @@ from hares._hares_types import StepResult
 BTU_HR_FT_F_TO_W_M_K = 1.730_734_666
 FT2_H_TO_M2_DAY = 2.229_672_96
 SECONDS_PER_DAY = 86_400.0
+# Pinned OpenStudio-HPXML BaseMaterial.Soil values written into ResStock /
+# EnergyPlus Foundation:Kiva:Settings inputs (not the EnergyPlus IDD defaults):
+# 1842.3 kg/m^3 * 418.7 J/(kg*K) = 771,371.01 J/(m^3*K).
+ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K = 1842.3 * 418.7
 
 
 def _soil_hpxml(tmp_path: Path) -> tuple[str, float]:
@@ -125,6 +130,90 @@ def test_valid_soil_override_changes_transient_storage_and_matches_across_entry_
         "changing the soil volumetric heat capacity must change the transient "
         f"soil storage response: default={default_temps[-1]}, "
         f"overridden={overridden_temps[-1]}"
+    )
+
+
+@pytest.mark.parametrize("constructor", ["dwelling", "blueprint"])
+def test_energyplus_parity_soil_mode_matches_the_pinned_numeric_capacity(
+    constructor: str, tmp_path: Path
+) -> None:
+    """The explicit energyplus_parity mode resolves to exactly 771,371.01
+    J/(m^3*K) while retaining the HPXML conductivity: it reproduces naming
+    that capacity through the numeric override bitwise and differs from the
+    physical HPXML k / alpha default."""
+    hpxml, _ = _soil_hpxml(tmp_path)
+    parity = _free_float_trajectory(
+        constructor, hpxml, {"envelope": {"soil_capacity_mode": "energyplus_parity"}}
+    )
+    numeric = _free_float_trajectory(
+        constructor,
+        hpxml,
+        {
+            "envelope": {
+                "soil_volumetric_heat_capacity_j_m3_k": (
+                    ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K
+                )
+            }
+        },
+    )
+    default_steps = _free_float_trajectory(constructor, hpxml, None)
+    assert parity == numeric, (
+        "energyplus_parity must resolve to exactly 1842.3 * 418.7 = "
+        "771,371.01 J/(m^3*K), matching the explicit numeric capacity bitwise"
+    )
+    assert parity != default_steps, (
+        "the parity soil capacity must differ from the physical HPXML k / alpha default"
+    )
+
+
+@pytest.mark.parametrize("constructor", ["dwelling", "blueprint"])
+def test_parity_soil_mode_conflicts_with_numeric_capacity(constructor: str) -> None:
+    """Combining energyplus_parity with the numeric capacity override fails
+    closed naming both fields and the mode."""
+    overrides = {
+        "envelope": {
+            "soil_capacity_mode": "energyplus_parity",
+            "soil_volumetric_heat_capacity_j_m3_k": (
+                ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K
+            ),
+        }
+    }
+    with pytest.raises(ValueError) as exc_info:
+        _build(constructor, HPXML, overrides)
+    message = str(exc_info.value)
+    assert (
+        "soil_capacity_mode" in message
+        and "soil_volumetric_heat_capacity_j_m3_k" in message
+        and "energyplus_parity" in message
+    ), f"the conflict error must name both fields and the mode: {message}"
+
+
+INVALID_SOIL_CAPACITY_MODES: list[tuple[str, Any]] = [
+    ("unknown", "energy_plus_parity"),
+    ("physical", "physical"),
+    ("number", 1),
+    ("bool", True),
+    ("list", ["energyplus_parity"]),
+    ("dict", {"mode": "energyplus_parity"}),
+    ("none", None),
+]
+
+
+@pytest.mark.parametrize(
+    ("label", "value"),
+    INVALID_SOIL_CAPACITY_MODES,
+    ids=[x[0] for x in INVALID_SOIL_CAPACITY_MODES],
+)
+@pytest.mark.parametrize("constructor", ["dwelling", "blueprint"])
+def test_invalid_soil_capacity_mode_fails_closed(constructor: str, label: str, value: Any) -> None:
+    """Unknown tokens and non-string soil capacity modes fail closed naming
+    the mode field."""
+    overrides = {"envelope": {"soil_capacity_mode": value}}
+    with pytest.raises(ValueError) as exc_info:
+        _build(constructor, HPXML, overrides)
+    message = str(exc_info.value)
+    assert "soil_capacity_mode" in message, (
+        f"{label}/{constructor}: failure must name the mode field: {message}"
     )
 
 

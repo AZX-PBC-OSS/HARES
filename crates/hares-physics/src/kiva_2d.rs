@@ -87,6 +87,31 @@ pub const DEFAULT_GRADE_THERMAL_EMISSIVITY: f64 = 0.9;
 pub const DEFAULT_GRADE_SURFACE_ROUGHNESS_M: f64 = 0.03;
 /// Default grade centroid height at which local wind is evaluated `[m]`.
 pub const DEFAULT_GRADE_WIND_HEIGHT_M: f64 = 0.03;
+/// OpenStudio-HPXML `BaseMaterial.Soil` soil density `[kg/m^3]` written into
+/// ResStock/EnergyPlus `Foundation:Kiva:Settings` inputs, not the EnergyPlus
+/// IDD object default (1842 kg/m^3 in the vendored 24.1 IDD).
+///
+/// OpenStudio-HPXML writes the `BaseMaterial.Soil` defaults (`115 lb/ft^3`,
+/// `0.1 Btu/(lb*F)`) into every `Foundation:Kiva:Settings` in the cached
+/// ResStock `in.idf` inputs and ignores the HPXML `<Soil><Diffusivity>`.
+/// HARES keeps the physical HPXML `k / alpha` capacity as its default; this
+/// value exists only for the explicit EnergyPlus-parity capacity mode.
+pub const ENERGYPLUS_SOIL_DENSITY_KG_M3: f64 = 1842.3;
+/// OpenStudio-HPXML `BaseMaterial.Soil` soil specific heat `[J/(kg*K)]`
+/// (the OpenStudio-HPXML `0.1 Btu/(lb*F)` soil default) written into
+/// ResStock/EnergyPlus `Foundation:Kiva:Settings` inputs, not the EnergyPlus
+/// IDD object default (419 J/(kg*K) in the vendored 24.1 IDD).
+pub const ENERGYPLUS_SOIL_SPECIFIC_HEAT_J_KG_K: f64 = 418.7;
+/// The pinned OpenStudio-HPXML `BaseMaterial.Soil` soil volumetric heat
+/// capacity `[J/(m^3*K)]` written into ResStock/EnergyPlus
+/// `Foundation:Kiva:Settings` inputs: `1842.3 * 418.7 = 771,371.01`.
+///
+/// Not a physical soil property and not the EnergyPlus IDD object default
+/// (`1842 * 419 = 771,798`): an OpenStudio-HPXML input default used for
+/// explicit EnergyPlus-parity attribution. The product and the decimal literal
+/// `771_371.01` have the same binary64 representation.
+pub const ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K: f64 =
+    ENERGYPLUS_SOIL_DENSITY_KG_M3 * ENERGYPLUS_SOIL_SPECIFIC_HEAT_J_KG_K;
 /// Maximum persistent state-plus-scratch footprint per domain `[bytes]`.
 pub const KIVA_MAX_DOMAIN_MEMORY_BYTES: usize = 8 * 1024;
 

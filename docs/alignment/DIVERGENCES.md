@@ -3879,8 +3879,8 @@ the references' differing scopes.
   temperature cache (D-018). OpenStudio-HPXML and EnergyPlus resolve a
   foundation through a two-dimensional Kiva ground domain driven by the
   HPXML `<Soil>` conductivity and diffusivity, and their cached `in.idf`
-  `Foundation:Kiva:Settings` carries the EnergyPlus soil density and
-  specific heat.
+  `Foundation:Kiva:Settings` carries the OpenStudio-HPXML
+  `BaseMaterial.Soil` density and specific heat values.
 - **HARES behavior (since this change):** `crates/hares-physics/src/kiva_2d.rs`
   implements a compact 2D finite-volume ground domain with Peaceman-Rachford
   ADI. One deterministic `GroundDomain2D` is built per connected foundation
@@ -3914,7 +3914,16 @@ the references' differing scopes.
   OpenStudio's 0.1 Btu/(lb*F) default; the optional
   `soil_volumetric_heat_capacity_j_m3_k` override threads through `Building`,
   `DwellingConfig`, the reserved `envelope` override namespace, and the
-  Python stub, failing closed on invalid values. Each domain initializes from
+  Python stub, failing closed on invalid values. The reserved `envelope`
+  override's `soil_capacity_mode` defaults to `physical_hpxml` and accepts
+  `energyplus_parity`, an explicit fail-closed parity preset that resolves
+  only the volumetric heat capacity to the pinned OpenStudio-HPXML
+  `BaseMaterial.Soil` values written into ResStock/EnergyPlus
+  `Foundation:Kiva:Settings` inputs (`1842.3 * 418.7 = 771,371.01 J/(m^3*K)`,
+  not the EnergyPlus IDD object defaults) while retaining the HPXML
+  conductivity; it cannot be combined with an explicit capacity and is not a
+  default physics change. Each domain
+  initializes from
   daily weather history with an annual-mean dry-bulb deep-ground steady
   baseline and four 30-day block-averaged lead-in steps (zero solar and a
   seasonal indoor boundary) covering `start_day - 120` through `start_day`;

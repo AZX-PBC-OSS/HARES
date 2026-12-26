@@ -31,6 +31,94 @@ use sha2::Digest;
 use crate::dwelling::{Dwelling, DwellingConfig, DwellingSettings};
 use crate::result::{BuildInfo, RunResult, TariffRecord};
 
+/// A JSON value whose object keys are unique at every depth. Replay overrides
+/// must not collapse a repeated key before their typed validation sees it.
+struct UniqueKeyJsonValue(serde_json::Value);
+
+impl<'de> Deserialize<'de> for UniqueKeyJsonValue {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct UniqueKeyVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for UniqueKeyVisitor {
+            type Value = UniqueKeyJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON value with unique object keys")
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::Bool(value)))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::from(value)))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::from(value)))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E>
+            where
+                E: serde::de::Error,
+            {
+                serde_json::Number::from_f64(value)
+                    .map(|number| UniqueKeyJsonValue(serde_json::Value::Number(number)))
+                    .ok_or_else(|| E::custom("a JSON number must be finite"))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::String(
+                    value.to_string(),
+                )))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::String(value)))
+            }
+
+            fn visit_none<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(UniqueKeyJsonValue(serde_json::Value::Null))
+            }
+
+            fn visit_seq<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                let mut values = Vec::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some(value) = access.next_element::<UniqueKeyJsonValue>()? {
+                    values.push(value.0);
+                }
+                Ok(UniqueKeyJsonValue(serde_json::Value::Array(values)))
+            }
+
+            fn visit_map<A>(self, mut access: A) -> Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                let mut map = serde_json::Map::with_capacity(access.size_hint().unwrap_or(0));
+                while let Some(key) = access.next_key::<String>()? {
+                    if map.contains_key(&key) {
+                        return Err(serde::de::Error::custom(format!("duplicate key '{key}'")));
+                    }
+                    let value = access.next_value::<UniqueKeyJsonValue>()?;
+                    map.insert(key, value.0);
+                }
+                Ok(UniqueKeyJsonValue(serde_json::Value::Object(map)))
+            }
+        }
+
+        deserializer.deserialize_any(UniqueKeyVisitor)
+    }
+}
+
 /// The manifest's schema version: bumped when the manifest's shape
 /// changes in a way an older export cannot load. Version 2 dropped the
 /// `initialization_duration_s` key: the warm-up lives in the embedded
@@ -552,11 +640,15 @@ pub fn load(dir: &Path, defaults_base: &Path) -> Result<Replay, HaresError> {
     // file destinations resolved inside the export directory, the
     // overrides when the export carries them.
     let overrides = match std::fs::read_to_string(dir.join("overrides.json")) {
-        Ok(json) => Some(serde_json::from_str(&json).map_err(|err| {
-            HaresError::Io(format!(
-                "the replay's overrides.json could not be read: {err}"
-            ))
-        })?),
+        Ok(json) => Some(
+            serde_json::from_str::<UniqueKeyJsonValue>(&json)
+                .map(|value| value.0)
+                .map_err(|err| {
+                    HaresError::Io(format!(
+                        "the replay's overrides.json could not be read: {err}"
+                    ))
+                })?,
+        ),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => {
             return Err(HaresError::Io(format!(

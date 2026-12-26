@@ -505,13 +505,26 @@ connected foundation group, with the real slab concrete, carpet, whole-slab
 insulation and typed wall layers kept in the RC stack and no ISO 13370
 fictitious soil layer or equivalent depth. Soil conductivity `k` and
 diffusivity `alpha` come from the HPXML `<Soil>` element (`rho * cp = k /
-alpha`), never OpenStudio's 0.1 Btu/(lb*F) default. The reserved envelope
-override's `soil_volumetric_heat_capacity_j_m3_k` replaces that capacity; a
-present value must be a finite positive number, and non-numeric, `null`,
-non-finite, zero, or negative values fail closed at assembly on both
-`Dwelling.from_hpxml` and `DwellingBlueprint.from_hpxml`. Each Kiva domain
-owns one burial depth. Connected walls must agree on one burial depth and
-connected slabs without walls must agree on one burial depth, both within a
+alpha`); OpenStudio's 0.1 Btu/(lb*F) default is not applied on that default
+path. The reserved envelope override's
+`soil_volumetric_heat_capacity_j_m3_k` replaces that capacity; a present
+value must be a finite positive number, and non-numeric, `null`, non-finite,
+zero, or negative values fail closed at assembly on
+`Dwelling.from_hpxml` and on `DwellingBlueprint.validate()` or `build()`. The
+override's
+`soil_capacity_mode` names the capacity model: `physical_hpxml` (the
+default) keeps the physical HPXML `k / alpha` capacity, while
+`energyplus_parity` is an explicit, opt-in parity preset that overrides
+only the volumetric heat capacity to the pinned OpenStudio-HPXML
+`BaseMaterial.Soil` values written into ResStock/EnergyPlus
+`Foundation:Kiva:Settings` inputs (`1842.3 * 418.7 = 771,371.01 J/(m^3*K)`,
+not the EnergyPlus IDD object defaults) while retaining the HPXML soil
+conductivity. It is for EnergyPlus attribution, not a physical soil
+property, and combining it with
+`soil_volumetric_heat_capacity_j_m3_k` fails closed naming both fields.
+Unknown mode tokens and non-string values fail closed at assembly. Each Kiva
+domain owns one burial depth. Connected walls must agree on one burial depth
+and connected slabs without walls must agree on one burial depth, both within a
 machine round-off envelope; wall-wall and slab-slab conflicts fail closed at
 assembly. A connected slab whose resolved burial depth matches the uniform
 wall depth times `min(1, wall length / exposed perimeter)` is accepted as the
@@ -537,7 +550,9 @@ persist soil temperatures and pending interface state under
 two ground-domain temperature vectors are packed little-endian `f64` bit
 patterns in padded standard base64, while postcard keeps the plain binary
 encoding, and checkpoints written by earlier builds are rejected with a
-version-mismatch error.
+version-mismatch error. Checkpoints do not persist the soil capacity or its
+mode, so a restore must use the same soil override configuration that
+wrote the checkpoint.
 
 ## Equipment overrides
 
@@ -566,7 +581,14 @@ ground coupling rather than equipment. Its optional
 physical HPXML soil volumetric heat capacity (`k / alpha` from the HPXML soil
 conductivity and diffusivity) used by every compact 2D ground domain. Absent,
 the physical HPXML value governs; `null`, non-numeric, non-finite, zero, or
-negative values fail closed at assembly with an error naming the field. Both
+negative values fail closed at assembly with an error naming the field. Its
+optional `soil_capacity_mode` entry accepts `physical_hpxml` (default) or
+`energyplus_parity`, which resolves to the pinned OpenStudio-HPXML
+`BaseMaterial.Soil` preset (`771,371.01 J/(m^3*K)`) written into
+ResStock/EnergyPlus `Foundation:Kiva:Settings` inputs, not the EnergyPlus
+IDD object defaults, while keeping the HPXML conductivity; combining it with
+`soil_volumetric_heat_capacity_j_m3_k` fails closed naming both fields, and
+unknown tokens or non-string values fail closed naming the mode field. Both
 `Dwelling.from_hpxml` and `DwellingBlueprint.from_hpxml` accept it.
 
 ```python

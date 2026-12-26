@@ -1001,15 +1001,11 @@ fn deep_basement_slab_has_realistic_ground_conductance() {
     drop(dir);
 }
 
-/// Non-default site soil properties follow the real HPXML-to-dwelling path:
-/// conductivity and diffusivity both reach the Kiva ground domain, and
-/// diffusivity also reaches the thermal solver's ground-temperature
-/// configuration.
-#[test]
-fn site_soil_reaches_the_slab_kernel_and_solver_config() {
-    use hares_physics::ground::{
-        DEFAULT_SOIL_CONDUCTIVITY_W_M_K, ISO13370_CONCRETE_CONDUCTIVITY_W_M_K,
-    };
+/// The ochre-samples home edited with explicit non-default site soil
+/// (`Conductivity` 1.1 Btu/(h*ft*F), `Diffusivity` 0.02288 ft^2/hr), the temp
+/// directory owning the file, its path, and the parsed building.
+fn site_soil_fixture() -> (tempfile::TempDir, PathBuf, hares_input::Building) {
+    use hares_physics::ground::DEFAULT_SOIL_CONDUCTIVITY_W_M_K;
 
     let original =
         std::fs::read_to_string(project_root().join("tests/fixtures/hpxml/ochre_samples/base.xml"))
@@ -1023,12 +1019,23 @@ fn site_soil_reaches_the_slab_kernel_and_solver_config() {
     assert_ne!(edited, original, "the fixture gains explicit site soil");
     let (dir, path) = temp_file::temp_file("base-site-soil.xml");
     std::fs::write(&path, edited).expect("the edited fixture writes");
-
     let building = hares_input::parse_hpxml(&path).expect("the edited HPXML parses");
     assert_ne!(
         building.soil_conductivity_w_m_k, DEFAULT_SOIL_CONDUCTIVITY_W_M_K,
         "the fixture must exercise non-default conductivity"
     );
+    (dir, path, building)
+}
+
+/// Non-default site soil properties follow the real HPXML-to-dwelling path:
+/// conductivity and diffusivity both reach the Kiva ground domain, and
+/// diffusivity also reaches the thermal solver's ground-temperature
+/// configuration.
+#[test]
+fn site_soil_reaches_the_slab_kernel_and_solver_config() {
+    use hares_physics::ground::ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
+
+    let (dir, path, building) = site_soil_fixture();
     let slab_idx = building
         .boundaries
         .iter()
@@ -1081,11 +1088,14 @@ mod kiva_soil_override {
         DEFAULT_SOIL_CONDUCTIVITY_W_M_K, DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
     };
 
-    fn soil_override_config(value: serde_json::Value) -> DwellingConfig {
+    fn envelope_override_config(envelope: serde_json::Value) -> DwellingConfig {
         let mut config = base_xml_config(24 * 3600, None);
-        config.settings.overrides =
-            Some(serde_json::json!({"envelope": {"soil_volumetric_heat_capacity_j_m3_k": value}}));
+        config.settings.overrides = Some(serde_json::json!({"envelope": envelope}));
         config
+    }
+
+    fn soil_override_config(value: serde_json::Value) -> DwellingConfig {
+        envelope_override_config(serde_json::json!({"soil_volumetric_heat_capacity_j_m3_k": value}))
     }
 
     /// The reserved `envelope` override's soil volumetric heat capacity
@@ -1181,6 +1191,169 @@ mod kiva_soil_override {
             direct_state.cell_temperatures_c, baseline_state.cell_temperatures_c,
             "changing soil volumetric heat capacity must change the transient soil state"
         );
+    }
+
+    /// The explicit `energyplus_parity` soil capacity mode resolves to the
+    /// pinned OpenStudio-HPXML `BaseMaterial.Soil` capacity written into
+    /// ResStock/EnergyPlus `Foundation:Kiva:Settings` inputs on both
+    /// construction entry points, keeps the HPXML-declared conductivity and
+    /// diffusivity inputs, reaches the live Kiva domain, matches naming the
+    /// same capacity through the numeric override bit for bit, and differs
+    /// from the physical default.
+    #[test]
+    fn energyplus_parity_soil_mode_reaches_both_paths_and_the_kiva_domain() {
+        use hares_physics::kiva_2d::ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K;
+
+        let (dir, path, building) = site_soil_fixture();
+
+        let config = |envelope: Option<serde_json::Value>| {
+            let mut config = base_xml_config(24 * 3600, None);
+            config.hpxml = InputSource::Path(path.clone());
+            config.settings.overrides =
+                envelope.map(|value| serde_json::json!({"envelope": value}));
+            config
+        };
+        let parity_mode = || serde_json::json!({"soil_capacity_mode": "energyplus_parity"});
+
+        let blueprint = DwellingBlueprint::from_config(config(Some(parity_mode())))
+            .expect("the parity blueprint builds");
+        blueprint
+            .validate()
+            .expect("the parity blueprint validates");
+        let from_blueprint = blueprint
+            .build()
+            .expect("the parity blueprint builds a dwelling");
+        let direct = Dwelling::from_config(config(Some(parity_mode())))
+            .expect("the parity direct dwelling builds");
+
+        for dwelling in [&direct, &from_blueprint] {
+            let domain = &dwelling.thermal_solver().config().ground_domains[0].domain;
+            assert_eq!(
+                domain
+                    .soil_volumetric_heat_capacity_j_m3_k
+                    .map(f64::to_bits),
+                Some(771_371.01_f64.to_bits()),
+                "energyplus_parity resolves to exactly 771,371.01 J/(m^3*K)"
+            );
+            assert_eq!(
+                domain
+                    .soil_volumetric_heat_capacity_j_m3_k
+                    .map(f64::to_bits),
+                Some(ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K.to_bits())
+            );
+            assert_eq!(
+                domain.soil_conductivity_w_m_k.to_bits(),
+                building.soil_conductivity_w_m_k.to_bits(),
+                "the parity mode retains the HPXML-declared conductivity"
+            );
+            assert_eq!(
+                domain.soil_diffusivity_m2_per_day.to_bits(),
+                building.soil_diffusivity_m2_per_day.to_bits(),
+                "the domain keeps the declared diffusivity input; Kiva derives the \
+                 effective diffusivity from the capacity"
+            );
+            let runtime = dwelling
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("the Kiva domain");
+            assert_eq!(
+                runtime.volumetric_heat_capacity_j_m3_k().to_bits(),
+                771_371.01_f64.to_bits(),
+                "the live Kiva domain receives the resolved parity capacity"
+            );
+        }
+
+        let numeric = Dwelling::from_config(config(Some(serde_json::json!({
+            "soil_volumetric_heat_capacity_j_m3_k": 771_371.01,
+        }))))
+        .expect("the numeric override dwelling builds");
+        let baseline = Dwelling::from_config(config(None)).expect("the baseline dwelling builds");
+        let mut direct = direct;
+        let mut from_blueprint = from_blueprint;
+        let mut numeric = numeric;
+        let mut baseline = baseline;
+        for _ in 0..24 {
+            direct.step().expect("parity direct step");
+            from_blueprint.step().expect("parity blueprint step");
+            numeric.step().expect("numeric step");
+            baseline.step().expect("baseline step");
+        }
+        let export = |dwelling: &Dwelling| {
+            dwelling
+                .thermal_solver()
+                .ground_domain(0)
+                .expect("domain")
+                .export_state()
+        };
+        let parity_state = export(&direct);
+        assert_eq!(parity_state, export(&from_blueprint));
+        assert_eq!(
+            parity_state,
+            export(&numeric),
+            "energyplus_parity equals naming the pinned capacity through the numeric override"
+        );
+        assert_ne!(
+            parity_state.cell_temperatures_c,
+            export(&baseline).cell_temperatures_c,
+            "the parity mode changes the transient soil state from the physical default"
+        );
+        drop(dir);
+    }
+
+    #[test]
+    fn invalid_soil_capacity_modes_and_conflicts_fail_closed() {
+        for (label, mode) in [
+            ("unknown token", serde_json::json!("energy_plus_parity")),
+            ("physical", serde_json::json!("physical")),
+            ("number", serde_json::json!(1)),
+            ("bool", serde_json::json!(true)),
+            ("null", serde_json::json!(null)),
+            ("array", serde_json::json!(["energyplus_parity"])),
+            ("object", serde_json::json!({"mode": "energyplus_parity"})),
+        ] {
+            let config = envelope_override_config(serde_json::json!({
+                "soil_capacity_mode": mode,
+            }));
+            let err = Dwelling::from_config(config)
+                .err()
+                .expect("an invalid soil capacity mode must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains("soil_capacity_mode"),
+                "{label}: the error names the mode field: {message}"
+            );
+        }
+
+        let conflict = || {
+            envelope_override_config(serde_json::json!({
+                "soil_capacity_mode": "energyplus_parity",
+                "soil_volumetric_heat_capacity_j_m3_k": 771_371.01,
+            }))
+        };
+        let direct_err = Dwelling::from_config(conflict())
+            .err()
+            .expect("parity plus a numeric capacity fails closed");
+        let blueprint =
+            DwellingBlueprint::from_config(conflict()).expect("the conflicting blueprint builds");
+        let validate_err = blueprint
+            .validate()
+            .expect_err("parity plus a numeric capacity fails validation");
+        let build_err = blueprint
+            .build()
+            .err()
+            .expect("parity plus a numeric capacity fails build");
+        for message in [
+            direct_err.to_string(),
+            validate_err.to_string(),
+            build_err.to_string(),
+        ] {
+            assert!(
+                message.contains("soil_capacity_mode")
+                    && message.contains("soil_volumetric_heat_capacity_j_m3_k")
+                    && message.contains("energyplus_parity"),
+                "the conflict error names both fields and the mode: {message}"
+            );
+        }
     }
 
     #[test]

@@ -1206,16 +1206,20 @@ fn check_layer_removed_keys(
 }
 
 /// The reserved `envelope` override, deserialised and validated: the
-/// scales the boundary construction multiplies its selected layers by.
-/// Absent from the map (the setting `None` or the key absent), the unit
-/// default. A malformed object (a non-object value, a field the struct
-/// does not declare) or an out-of-bounds field is an error naming the key
-/// and the field, at the assembly boundary before any side effect.
+/// scales the boundary construction multiplies its selected layers by, the
+/// Kiva soil capacity mode, and the optional numeric soil capacity override.
+/// Absent from the map (the setting `None` or the key absent), the unit scale
+/// default and the `physical_hpxml` mode. A malformed object (a non-object
+/// value, a field the struct does not declare), an out-of-bounds or invalid
+/// field, or an `energyplus_parity` mode combined with a numeric capacity in
+/// the override is an error naming the key and the field, at the assembly
+/// boundary before any side effect.
 ///
 /// # Errors
 ///
-/// [`HaresError::Dwelling`] naming the key and the offending field when
-/// the object does not deserialise or its fields are out of bounds.
+/// [`HaresError::Dwelling`] naming the key and the offending field when the
+/// object does not deserialise, its fields are out of bounds or invalid, or
+/// the parity mode conflicts with a numeric capacity override.
 pub(crate) fn extract_envelope_scales(overrides: Option<&Value>) -> Result<EnvelopeScales> {
     let Some(value) = overrides.and_then(|root| root.get(hares_input::ENVELOPE_OVERRIDE_KEY))
     else {

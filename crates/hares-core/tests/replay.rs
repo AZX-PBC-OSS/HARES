@@ -481,6 +481,78 @@ fn replay_overrides_null_round_trips() {
     assert_runs_bitwise_equal(&original, &result, "null-override replay vs original");
 }
 
+/// A replay's raw override JSON may not hide a conflicting soil mode behind
+/// a duplicate key. The typed envelope contract rejects parity plus a numeric
+/// capacity, so the JSON boundary must reject the duplicate before a map's
+/// last-value-wins representation can erase it.
+#[test]
+fn replay_rejects_duplicate_envelope_soil_capacity_mode_keys() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let mut config = consumer_shape_config(inputs.path(), 4 * 3600, false);
+    config.settings.overrides = Some(json!({
+        "envelope": { "soil_capacity_mode": "energyplus_parity" },
+    }));
+    let original = run(config);
+
+    let export = tempfile::tempdir().expect("the export directory");
+    original
+        .export_replay(export.path())
+        .expect("the export writes");
+    std::fs::write(
+        exported_file(export.path(), "overrides.json"),
+        r#"{
+  "envelope": {
+    "soil_capacity_mode": "energyplus_parity",
+    "soil_capacity_mode": "physical_hpxml",
+    "soil_volumetric_heat_capacity_j_m3_k": 8000000.0
+  }
+}"#,
+    )
+    .expect("the duplicate-key override writes");
+
+    let Err(err) = replay::load(export.path(), &repo_root().join("python/hares/defaults")) else {
+        panic!("a duplicate soil capacity mode must fail the replay load");
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("duplicate") && message.contains("soil_capacity_mode"),
+        "the rejection names the duplicate field: {message}"
+    );
+}
+
+/// Recursive duplicate-key rejection reaches an object nested inside an
+/// array: the element walk enters the same map visitor as the root and
+/// envelope objects.
+#[test]
+fn replay_rejects_duplicate_keys_inside_array_elements() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let config = consumer_shape_config(inputs.path(), 3600, false);
+    let original = run(config);
+
+    let export = tempfile::tempdir().expect("the export directory");
+    original
+        .export_replay(export.path())
+        .expect("the export writes");
+    std::fs::write(
+        exported_file(export.path(), "overrides.json"),
+        r#"{
+  "items": [
+    { "nested": { "duplicate_field": 1, "duplicate_field": 2 } }
+  ]
+}"#,
+    )
+    .expect("the array-nested duplicate-key override writes");
+
+    let Err(err) = replay::load(export.path(), &repo_root().join("python/hares/defaults")) else {
+        panic!("a duplicate key inside an array element must fail the replay load");
+    };
+    let message = err.to_string();
+    assert!(
+        message.contains("duplicate") && message.contains("duplicate_field"),
+        "the rejection names the duplicate key: {message}"
+    );
+}
+
 /// `replay_natural_ventilation_override_round_trips`: the reserved
 /// `natural_ventilation` override, including explicit JSON `null` cutoffs,
 /// exports into `overrides.json` and replays bitwise equal.

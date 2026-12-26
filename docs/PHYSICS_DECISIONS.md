@@ -6558,13 +6558,28 @@ roughness class, solar absorptance 0.9, thermal emissivity 0.9, absorbed
 horizontal solar `0.9 * GHI`, and longwave exchange with the supplied sky
 temperature. Soil properties default to the physical HPXML `<Soil>`
 conductivity `k` and diffusivity `alpha` with `rho * cp = k / alpha`;
-OpenStudio's 0.1 Btu/(lb*F)
-soil default is never applied. The optional
+OpenStudio's 0.1 Btu/(lb*F) soil default is not applied on that default path.
+The optional
 `soil_volumetric_heat_capacity_j_m3_k` override (J/(m^3*K)) is threaded
 through `Building`, `DwellingConfig`, and the reserved `envelope` override
 namespace on both `Dwelling` and `DwellingBlueprint`, and through the Python
 stub; a present value must be a finite positive JSON number, and `null`,
 non-numeric, non-finite, zero, or negative values fail closed at assembly.
+The reserved `envelope` override's `soil_capacity_mode` names the capacity
+model: `physical_hpxml` (the default) keeps the physical HPXML `k / alpha`
+capacity, while `energyplus_parity` is an explicit, fail-closed parity
+preset that overrides only the volumetric heat capacity to the pinned
+OpenStudio-HPXML `BaseMaterial.Soil` values written into ResStock/EnergyPlus
+`Foundation:Kiva:Settings` inputs (`1842.3 * 418.7 = 771,371.01 J/(m^3*K)`,
+not the EnergyPlus IDD object defaults) and retains the HPXML conductivity,
+so Kiva derives its effective diffusivity from `k / (rho * cp)`. The parity
+preset is for attribution against EnergyPlus inputs, not a physical soil
+property, and never governs
+by default. Combining it with an explicit numeric override (or a
+programmatic `Building` capacity) fails closed naming both fields, and
+unknown tokens fail closed at assembly. The mode threads through the same
+single resolution path as the numeric override into every Kiva ground
+domain.
 Foundation insulation is accepted as full under-slab resistance, optional
 vertical or horizontal edge insulation, and optional basement wall
 insulation; combining exterior horizontal edge insulation with partial

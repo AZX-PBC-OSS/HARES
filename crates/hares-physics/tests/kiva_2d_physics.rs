@@ -673,6 +673,69 @@ fn soil_volumetric_heat_capacity_override_changes_transient_response() {
 }
 
 #[test]
+fn energyplus_parity_capacity_constant_is_the_pinned_product_and_drives_the_domain() {
+    use hares_physics::kiva_2d::{
+        ENERGYPLUS_SOIL_DENSITY_KG_M3, ENERGYPLUS_SOIL_SPECIFIC_HEAT_J_KG_K,
+        ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K,
+    };
+
+    assert_eq!(
+        ENERGYPLUS_SOIL_DENSITY_KG_M3.to_bits(),
+        1842.3_f64.to_bits()
+    );
+    assert_eq!(
+        ENERGYPLUS_SOIL_SPECIFIC_HEAT_J_KG_K.to_bits(),
+        418.7_f64.to_bits()
+    );
+    assert_eq!(
+        ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K.to_bits(),
+        771_371.01_f64.to_bits(),
+        "1842.3 * 418.7 and 771,371.01 have the same binary64 representation"
+    );
+    assert_eq!(
+        ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K,
+        ENERGYPLUS_SOIL_DENSITY_KG_M3 * ENERGYPLUS_SOIL_SPECIFIC_HEAT_J_KG_K
+    );
+
+    let mut parity_config = slab_config(140.0, 50.0);
+    parity_config.soil_volumetric_heat_capacity_j_m3_k =
+        Some(ENERGYPLUS_SOIL_VOLUMETRIC_HEAT_CAPACITY_J_M3_K);
+    let mut parity = GroundDomain2D::new(&parity_config).expect("parity domain");
+    assert_eq!(
+        parity.volumetric_heat_capacity_j_m3_k().to_bits(),
+        771_371.01_f64.to_bits(),
+        "the domain uses the pinned OpenStudio-HPXML BaseMaterial.Soil capacity and keeps \
+         the configured conductivity"
+    );
+    assert_eq!(
+        parity_config.soil_conductivity_w_m_k.to_bits(),
+        SOIL_K_W_M_K.to_bits()
+    );
+
+    // The parity capacity is below the physical k / alpha default here, so the
+    // soil responds faster to the same floor flux.
+    let mut physical = GroundDomain2D::new(&slab_config(140.0, 50.0)).expect("physical domain");
+    assert!(
+        physical.volumetric_heat_capacity_j_m3_k() > 771_371.01,
+        "the fixture's physical capacity must differ from the parity capacity"
+    );
+    let forcing = grade_forcing(5.0, 200.0, 3.0);
+    for domain in [&mut physical, &mut parity] {
+        domain
+            .set_face_flux_w(FoundationFace::Floor, 500.0)
+            .expect("floor flux");
+        domain.advance(3_600.0, &forcing).expect("transient step");
+    }
+    let physical_top = physical.cell_temperature_c(0, 0).expect("top cell active") - 10.0;
+    let parity_top = parity.cell_temperature_c(0, 0).expect("top cell active") - 10.0;
+    assert!(
+        parity_top.abs() > physical_top.abs(),
+        "the lower parity capacity makes the soil respond faster: physical={physical_top}, \
+         parity={parity_top}"
+    );
+}
+
+#[test]
 fn steady_solution_is_a_fixed_point_across_slab_basement_insulated_and_low_wind_cases() {
     let mut insulated_basement = basement_config(140.0, 50.0, 2.4);
     insulated_basement.insulation.whole_slab_r_m2_k_w = 0.9;
