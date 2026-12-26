@@ -237,6 +237,9 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<py_catalogue::PyCatalogue>()?;
     m.add_class::<py_catalogue::PyVariable>()?;
     m.add_class::<py_result::PyRunResult>()?;
+    m.add_class::<py_result::PyCapabilityFlags>()?;
+    m.add_class::<py_result::PyModelValidity>()?;
+    m.add_class::<py_result::PyModelCorrectionValidity>()?;
     m.add_class::<py_result::PyReportResult>()?;
     m.add_class::<py_result::PyRunHealth>()?;
     m.add_class::<py_result::PyEnergyClosureReport>()?;

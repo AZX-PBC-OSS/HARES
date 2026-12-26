@@ -39,6 +39,18 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   and `None` on optional keywords behave as before, and the checkpoint,
   thermal snapshot, envelope, and equipment schema versions are unchanged.
 
+- Added: versioned, machine-readable run model metadata on `RunResult`:
+  `capability_flags` (the active model corrections derived from the run's
+  resolved model and equipment roster: 2D Kiva or retained ISO 13370 ground
+  coupling, envelope RC layer split and band-limited ladder, and HVAC
+  load-to-setpoint control) and `model_validity` (each correction's
+  applicability state and the overall validity scope, metadata contract
+  version `1`). Rust exposes both records with `serde::Serialize`; Python
+  exposes `CapabilityFlags`, `ModelValidity` and `ModelCorrectionValidity`
+  handles. Existing `RunResult` fields and serialization are unchanged, and
+  no physics results, golden outputs, validation bands or wire/envelope/
+  checkpoint versions move.
+
 - Added: opt-in first-law equipment state continuity across live replacement.
   `StateTransferPolicy::{Fresh, Preserve}` in Rust and keyword-only
   `transfer_state=False` on `Dwelling.replace_equipment` in Python default to

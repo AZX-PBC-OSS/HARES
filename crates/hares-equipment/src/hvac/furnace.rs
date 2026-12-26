@@ -290,6 +290,10 @@ impl Equipment for ElectricFurnace {
         self.hvac.hvac_load_fraction()
     }
 
+    fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+        Some(self.hvac.uses_load_to_setpoint_control())
+    }
+
     fn hvac_sequence_rank(&self) -> Option<u32> {
         self.hvac.hvac_sequence_rank()
     }
@@ -1354,6 +1358,10 @@ impl Equipment for GasFurnace {
 
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+        Some(self.hvac.uses_load_to_setpoint_control())
     }
 
     fn hvac_sequence_rank(&self) -> Option<u32> {

@@ -688,6 +688,10 @@ impl Equipment for AirConditioner {
         self.core.hvac.hvac_load_fraction()
     }
 
+    fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+        Some(self.core.hvac.uses_load_to_setpoint_control())
+    }
+
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
         crate::validate_equipment_signal(self, signal)
     }
@@ -932,6 +936,10 @@ impl Equipment for RoomAC {
 
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.core.hvac.hvac_load_fraction()
+    }
+
+    fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+        Some(self.core.hvac.uses_load_to_setpoint_control())
     }
 
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {

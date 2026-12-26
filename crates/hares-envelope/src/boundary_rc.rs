@@ -246,6 +246,20 @@ pub fn split_rc_layer_count(r_m2_k_w: f64, c_j_m2_k: f64) -> usize {
     }
 }
 
+/// Whether a two-faced material boundary layer with areal resistance
+/// `r_m2_k_w` and areal capacitance `c_j_m2_k` resolves past the
+/// five-sub-node cap and therefore condenses to the fitted band-limited
+/// ladder. Two-faced precomputed LUT layers retain their supplied
+/// discretization and never take this reduction.
+///
+/// Same-zone fins never take the reduction whatever their sub-layer count;
+/// callers test that separately. The predicate is the single owner of the
+/// reduction's selection rule, so the run's capability metadata reads the
+/// same decision as assembly instead of restating the cap.
+pub fn resolves_to_band_limited_ladder(r_m2_k_w: f64, c_j_m2_k: f64) -> bool {
+    split_rc_layer_count(r_m2_k_w, c_j_m2_k) > MAX_RESOLVED_SUBNODES
+}
+
 /// The per-boundary ceiling on a same-zone fin's resolved sub-layer nodes.
 ///
 /// A same-zone fin's chain is a dead-end that never takes the band-limited
@@ -2947,7 +2961,12 @@ impl RcGraphState {
             } else {
                 split_layer_count(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k)
             };
-            if n > MAX_RESOLVED_SUBNODES && !params.same_zone {
+            if !params.same_zone
+                && resolves_to_band_limited_ladder(
+                    thickness_m / k_eff,
+                    density_kg_m3 * specific_heat_j_kg_k * thickness_m,
+                )
+            {
                 // The same layer material reduces to the same ladder: the
                 // memo keys the layer's own quantities to the bits (the
                 // conservative exact-match key), so repeated faces (the

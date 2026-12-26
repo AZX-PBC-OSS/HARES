@@ -12,8 +12,10 @@ use pyo3::types::{PyDict, PyList};
 use pyo3_arrow::PyTable;
 
 use hares_core::{
-    BuildInfo as RustBuildInfo, ClosureRow as RustClosureRow,
-    EnergyClosureReport as RustEnergyClosureReport, EquipmentProvenance as RustEquipmentProvenance,
+    BuildInfo as RustBuildInfo, CapabilityFlags as RustCapabilityFlags,
+    ClosureRow as RustClosureRow, EnergyClosureReport as RustEnergyClosureReport,
+    EquipmentProvenance as RustEquipmentProvenance,
+    ModelCorrectionValidity as RustModelCorrectionValidity, ModelValidity as RustModelValidity,
     Provenance as RustProvenance, ReportOutput, ReportResult as RustReportResult,
     RunResult as RustRunResult, WarmupOutcome as RustWarmupOutcome,
     WarmupResiduals as RustWarmupResiduals, ZoneClosureRow as RustZoneClosureRow,
@@ -53,7 +55,8 @@ fn record_dict<'py>(py: Python<'py>, record: &RustInputRecord) -> PyResult<Bound
 }
 
 /// One finished run's result: the reports' delivered outputs, the metrics,
-/// the health totals, the warning record and the provenance.
+/// the health totals, the warning record, the versioned capability flags and
+/// model validity, and the provenance.
 #[pyclass(frozen, name = "RunResult")]
 #[derive(Clone)]
 pub struct PyRunResult {
@@ -151,6 +154,25 @@ impl PyRunResult {
         self.inner.warnings_dropped
     }
 
+    /// The model corrections active in this run, derived from the run's
+    /// resolved model and equipment roster at finalisation.
+    #[getter]
+    fn capability_flags(&self) -> PyCapabilityFlags {
+        PyCapabilityFlags {
+            inner: self.inner.capability_flags.clone(),
+        }
+    }
+
+    /// The run's model validity: each engine model correction's
+    /// applicability to this run's configuration and the overall scope of
+    /// the corrected model the run covers.
+    #[getter]
+    fn model_validity(&self) -> PyModelValidity {
+        PyModelValidity {
+            inner: self.inner.model_validity.clone(),
+        }
+    }
+
     /// What produced the run.
     #[getter]
     fn provenance(&self) -> PyProvenance {
@@ -181,6 +203,162 @@ impl PyRunResult {
             self.inner.warnings.len(),
             self.inner.warnings_dropped,
         )
+    }
+}
+
+/// The model corrections active in one run, each flag derived from the
+/// run's resolved model configuration.
+#[pyclass(frozen, name = "CapabilityFlags")]
+pub struct PyCapabilityFlags {
+    inner: RustCapabilityFlags,
+}
+
+#[pymethods]
+impl PyCapabilityFlags {
+    /// Contract version (`MODEL_METADATA_VERSION`).
+    #[getter]
+    fn version(&self) -> u32 {
+        self.inner.version
+    }
+
+    /// True when a slab boundary resolved through a corrected ground-coupling
+    /// model: the 2D Kiva ground domain on the live HPXML path or the
+    /// retained ISO 13370 reduced annual-harmonic path.
+    #[getter]
+    fn ground_coupling_iso13370_slab(&self) -> bool {
+        self.inner.ground_coupling_iso13370_slab
+    }
+
+    /// True when a below-grade foundation wall resolved through a corrected
+    /// ground-coupling model: the 2D Kiva ground domain on the live HPXML
+    /// path or the retained ISO 13370 steady-state and whole-basement
+    /// periodic path.
+    #[getter]
+    fn ground_coupling_iso13370_foundation_wall(&self) -> bool {
+        self.inner.ground_coupling_iso13370_foundation_wall
+    }
+
+    /// True when at least one resolved boundary layer splits into multiple
+    /// diurnal RC sub-layers.
+    #[getter]
+    fn envelope_rc_split(&self) -> bool {
+        self.inner.envelope_rc_split
+    }
+
+    /// True when at least one two-faced material boundary layer exceeds the
+    /// five-sub-node cap and condenses to the band-limited ladder.
+    #[getter]
+    fn envelope_band_limited_ladder(&self) -> bool {
+        self.inner.envelope_band_limited_ladder
+    }
+
+    /// True when at least one space-conditioning HVAC unit runs the
+    /// solver-driven load-to-setpoint part-load control law.
+    #[getter]
+    fn hvac_load_to_setpoint(&self) -> bool {
+        self.inner.hvac_load_to_setpoint
+    }
+
+    fn __repr__(&self) -> String {
+        let python_bool = |value| if value { "True" } else { "False" };
+        format!(
+            "CapabilityFlags(version={}, ground_coupling_iso13370_slab={}, \
+             ground_coupling_iso13370_foundation_wall={}, envelope_rc_split={}, \
+             envelope_band_limited_ladder={}, hvac_load_to_setpoint={})",
+            self.inner.version,
+            python_bool(self.inner.ground_coupling_iso13370_slab),
+            python_bool(self.inner.ground_coupling_iso13370_foundation_wall),
+            python_bool(self.inner.envelope_rc_split),
+            python_bool(self.inner.envelope_band_limited_ladder),
+            python_bool(self.inner.hvac_load_to_setpoint),
+        )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// One model correction's applicability to a run.
+#[pyclass(frozen, name = "ModelCorrectionValidity")]
+pub struct PyModelCorrectionValidity {
+    inner: RustModelCorrectionValidity,
+}
+
+#[pymethods]
+impl PyModelCorrectionValidity {
+    /// The correction's stable machine-readable name.
+    #[getter]
+    fn correction(&self) -> String {
+        self.inner.correction.as_str().to_string()
+    }
+
+    /// How the correction applies to the run: `"active"`, `"inactive"` or
+    /// `"not_applicable"`.
+    #[getter]
+    fn state(&self) -> String {
+        self.inner.state.as_str().to_string()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ModelCorrectionValidity(correction='{}', state='{}')",
+            self.inner.correction.as_str(),
+            self.inner.state.as_str(),
+        )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
+    }
+}
+
+/// The run's model validity: each engine model correction's applicability
+/// to the run's configuration and the overall scope of the corrected model
+/// the run covers.
+#[pyclass(frozen, name = "ModelValidity")]
+pub struct PyModelValidity {
+    inner: RustModelValidity,
+}
+
+#[pymethods]
+impl PyModelValidity {
+    /// Contract version (`MODEL_METADATA_VERSION`).
+    #[getter]
+    fn version(&self) -> u32 {
+        self.inner.version
+    }
+
+    /// The scope of the run's model validity: `"full"`, `"partial"` or
+    /// `"not_applicable"`.
+    #[getter]
+    fn scope(&self) -> String {
+        self.inner.scope.as_str().to_string()
+    }
+
+    /// One entry per model correction, in canonical order.
+    #[getter]
+    fn corrections(&self) -> Vec<PyModelCorrectionValidity> {
+        self.inner
+            .corrections
+            .iter()
+            .map(|entry| PyModelCorrectionValidity {
+                inner: entry.clone(),
+            })
+            .collect()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ModelValidity(version={}, scope='{}', corrections_count={})",
+            self.inner.version,
+            self.inner.scope.as_str(),
+            self.inner.corrections.len(),
+        )
+    }
+
+    fn __eq__(&self, other: &Self) -> bool {
+        self.inner == other.inner
     }
 }
 

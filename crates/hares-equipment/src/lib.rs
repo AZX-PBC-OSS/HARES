@@ -47,9 +47,9 @@ use std::time::Duration;
 
 use hares_types::{
     BmsMode, BusId, ChargingStrategy, ControlSignal, CoreCapabilities, DRLevel, ElectricalService,
-    EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId, EvConnectionState,
-    GridExportRule, HaresError, OperatingMode, PlugInPolicy, PortDeclaration, PortSlots,
-    UsageGroup, Warning, demand_response_command, ensure_signal_supported,
+    EndUse, EnvironmentState, EquipmentDescriptor, EquipmentHealthCounts, EquipmentId,
+    EvConnectionState, GridExportRule, HaresError, OperatingMode, PlugInPolicy, PortDeclaration,
+    PortSlots, UsageGroup, Warning, demand_response_command, ensure_signal_supported,
 };
 
 /// Nameplate pack-preconditioning capability an EV publishes so its driver
@@ -1039,6 +1039,33 @@ pub trait Equipment: Send + Sync {
     /// `<= 0.0` means the unit is configured off and stays in `Standby`.
     fn hvac_load_fraction(&self) -> Option<f64> {
         None
+    }
+
+    /// Whether this unit's configured control law is the solver-driven
+    /// load-to-setpoint part-load law for a step of `time_res_s` seconds.
+    ///
+    /// `Some(true)` for a space-conditioning HVAC unit explicitly configured
+    /// to run load-to-setpoint, `Some(false)` for one whose configuration
+    /// takes another part-load path (the generic `Ideal HVAC` unit's `off`
+    /// mode or `auto` mode at a fine timestep on a fixed-speed unit, the
+    /// generic thermostat opt-out, or a custom unit that has not declared the
+    /// law), and `None` for equipment that is not a space-conditioning HVAC
+    /// unit. This is a configuration-level contract: it must not consult
+    /// transient per-step solver state or cached ideal targets, because the
+    /// run's capability metadata calls it at finalisation after the last step
+    /// may have been forced off or idle. For `EndUse::HVAC_HEATING` and
+    /// `EndUse::HVAC_COOLING` the default reports `Some(false)`; a custom
+    /// implementation whose configured law is load-to-setpoint overrides
+    /// this method to return `Some(true)` (or its configured answer). The
+    /// run's capability metadata reads this method so its
+    /// `hvac_load_to_setpoint` flag reflects the same control-law selection
+    /// the step runs.
+    fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+        let end_use = &self.descriptor().end_use;
+        if *end_use != EndUse::HVAC_HEATING && *end_use != EndUse::HVAC_COOLING {
+            return None;
+        }
+        Some(false)
     }
 
     /// The HPXML per-axis source-sequence rank this unit was resolved with,
@@ -2032,6 +2059,7 @@ mod tests {
         hvac_controller_updates: Vec<HvacControllerUpdate>,
         validate_signal_rejection: Option<&'static str>,
         applied_signals: Vec<ControlSignal>,
+        ideal_target: Option<(ZoneId, f64)>,
         ideal_band_targets: Option<(ZoneId, f64, f64)>,
     }
 
@@ -2069,6 +2097,7 @@ mod tests {
                 hvac_controller_updates: Vec::new(),
                 validate_signal_rejection: None,
                 applied_signals: Vec::new(),
+                ideal_target: None,
                 ideal_band_targets: None,
             }
         }
@@ -2270,6 +2299,10 @@ mod tests {
             self.pv_roof_attachments.clone()
         }
 
+        fn ideal_target(&self) -> Option<(ZoneId, f64)> {
+            self.ideal_target
+        }
+
         fn ideal_band_targets(&self) -> Option<(ZoneId, f64, f64)> {
             self.ideal_band_targets
         }
@@ -2343,6 +2376,85 @@ mod tests {
         inner: MockEquipment,
     }
     delegate_equipment!(WrappedMock, inner, MockEquipment);
+
+    /// A `delegate_equipment!` wrapper over the real `IdealHvac`, so the
+    /// control-law forwarding is exercised on a configured built-in whose
+    /// answer can differ from the trait default.
+    struct WrappedIdealHvac {
+        inner: crate::hvac::ideal_hvac::IdealHvac,
+    }
+    delegate_equipment!(WrappedIdealHvac, inner, crate::hvac::ideal_hvac::IdealHvac);
+
+    /// A custom HVAC implementation that explicitly declares the configured
+    /// load-to-setpoint law, unlike `MockEquipment` which inherits the trait
+    /// default.
+    struct ExplicitLoadToSetpointMock {
+        inner: MockEquipment,
+    }
+
+    impl Equipment for ExplicitLoadToSetpointMock {
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            self.inner.resolved_parameters()
+        }
+
+        fn descriptor(&self) -> &EquipmentDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn rename(&mut self, name: String) {
+            self.inner.rename(name);
+        }
+
+        fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
+            self.inner.set_equipment_id(id)
+        }
+
+        fn ports(&self) -> &[PortDeclaration] {
+            self.inner.ports()
+        }
+
+        fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+            self.inner.init(config, env)
+        }
+
+        fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+            self.inner.update_control(env)
+        }
+
+        fn step(
+            &mut self,
+            env: &EnvironmentState,
+            dt: Duration,
+            ports: &mut PortSlots,
+        ) -> Result<(), hares_types::HaresError> {
+            self.inner.step(env, dt, ports)
+        }
+
+        fn telemetry(&self) -> &Telemetry {
+            self.inner.telemetry()
+        }
+
+        fn core_output(&self) -> &CoreOutput {
+            self.inner.core_output()
+        }
+
+        fn save_state(&self) -> crate::Result<Vec<u8>> {
+            self.inner.save_state()
+        }
+
+        fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
+            self.inner.load_state(state)
+        }
+
+        fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
+            self.inner.apply_signal(signal)
+        }
+
+        fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+            let end_use = &self.inner.descriptor.end_use;
+            (*end_use == EndUse::HVAC_HEATING || *end_use == EndUse::HVAC_COOLING).then_some(true)
+        }
+    }
 
     /// The live DER seam forwards through `delegate_equipment!` too: a
     /// wrapper that fell back to the trait defaults would reject every
@@ -3722,7 +3834,62 @@ mod tests {
     }
 
     #[test]
-    fn detached_equipment_and_delegate_equipment_forward_ideal_band_targets() {
+    fn custom_hvac_defaults_to_inactive_load_to_setpoint() {
+        let mut equipment = MockEquipment::new(ControlCapabilities::empty());
+        equipment.descriptor.end_use = EndUse::HVAC_HEATING;
+
+        assert_eq!(equipment.hvac_load_to_setpoint(60), Some(false));
+    }
+
+    #[test]
+    fn custom_hvac_default_never_samples_live_ideal_targets() {
+        for (ideal_target, ideal_band_targets) in [
+            (Some((ZoneId(1), 20.0)), None),
+            (None, Some((ZoneId(1), 20.0, 26.0))),
+            (Some((ZoneId(1), 20.0)), Some((ZoneId(1), 20.0, 26.0))),
+        ] {
+            let mut equipment = MockEquipment::new(ControlCapabilities::IDEAL_CAPACITY);
+            for end_use in [EndUse::HVAC_HEATING, EndUse::HVAC_COOLING] {
+                equipment.descriptor.end_use = end_use.clone();
+                equipment.ideal_target = ideal_target;
+                equipment.ideal_band_targets = ideal_band_targets;
+
+                assert_eq!(
+                    equipment.hvac_load_to_setpoint(60),
+                    Some(false),
+                    "the default must not sample {end_use:?} ideal targets"
+                );
+            }
+            equipment.descriptor.end_use = EndUse::OTHER;
+            assert_eq!(equipment.hvac_load_to_setpoint(60), None);
+        }
+    }
+
+    #[test]
+    fn explicit_custom_hvac_override_reports_active_without_live_targets() {
+        let mut mock = MockEquipment::new(ControlCapabilities::empty());
+        mock.descriptor.end_use = EndUse::HVAC_HEATING;
+        assert!(mock.ideal_target().is_none());
+        assert!(mock.ideal_band_targets().is_none());
+        let equipment = ExplicitLoadToSetpointMock { inner: mock };
+        assert_eq!(
+            equipment.hvac_load_to_setpoint(60),
+            Some(true),
+            "an explicit override reports its configured law even with no live targets"
+        );
+
+        let mut mock = MockEquipment::new(ControlCapabilities::empty());
+        mock.descriptor.end_use = EndUse::HVAC_COOLING;
+        let equipment = ExplicitLoadToSetpointMock { inner: mock };
+        assert_eq!(equipment.hvac_load_to_setpoint(60), Some(true));
+
+        let mut mock = MockEquipment::new(ControlCapabilities::empty());
+        mock.descriptor.end_use = EndUse::OTHER;
+        let equipment = ExplicitLoadToSetpointMock { inner: mock };
+        assert_eq!(equipment.hvac_load_to_setpoint(60), None);
+    }
+
+    fn ideal_hvac_config_with_mode(mode: &str) -> EquipmentConfig {
         let mut cfg = EquipmentConfig::from_typed(
             "IH-detached".to_string(),
             "Ideal HVAC".to_string(),
@@ -3737,7 +3904,13 @@ mod tests {
         cfg.test_extras_mut()
             .insert("capacity_w".into(), 10_000.0.into());
         cfg.test_extras_mut()
-            .insert("ideal_capacity_mode".into(), "on".into());
+            .insert("ideal_capacity_mode".into(), mode.into());
+        cfg
+    }
+
+    #[test]
+    fn detached_equipment_and_delegate_equipment_forward_ideal_band_targets() {
+        let cfg = ideal_hvac_config_with_mode("on");
         let env = sample_env();
         let mut inner = crate::hvac::ideal_hvac::IdealHvac::new(cfg.clone());
         inner.init(&cfg, &env).expect("init IdealHvac");
@@ -3763,6 +3936,70 @@ mod tests {
             wrapper.ideal_band_targets(),
             Some((ZoneId(2), 19.0, 25.0)),
             "delegate_equipment! must forward ideal_band_targets to the wrapped equipment"
+        );
+    }
+
+    #[test]
+    fn detached_equipment_and_delegate_equipment_forward_load_to_setpoint_law() {
+        let env = sample_env();
+        let forced_off_ideal = || {
+            let cfg = ideal_hvac_config_with_mode("on");
+            let mut inner = crate::hvac::ideal_hvac::IdealHvac::new(cfg.clone());
+            inner.init(&cfg, &env).expect("init IdealHvac");
+            inner
+                .apply_control(&ControlSignal::ModeOverride {
+                    mode: OperatingMode::Off,
+                })
+                .expect("force IdealHvac off");
+            inner.update_control(&env);
+            assert!(inner.ideal_target().is_none());
+            assert!(inner.ideal_band_targets().is_none());
+            assert_eq!(inner.hvac_load_to_setpoint(60), Some(true));
+            inner
+        };
+
+        let detached = crate::DetachedEquipment::new(Box::new(forced_off_ideal()), Box::new(()));
+        assert_eq!(
+            detached.hvac_load_to_setpoint(60),
+            Some(true),
+            "DetachedEquipment must forward a configured load-to-setpoint law even when \
+             the final step is idle with no live targets"
+        );
+
+        let wrapper = WrappedIdealHvac {
+            inner: forced_off_ideal(),
+        };
+        assert_eq!(
+            wrapper.hvac_load_to_setpoint(60),
+            Some(true),
+            "delegate_equipment! must forward a configured load-to-setpoint law even when \
+             the final step is idle with no live targets"
+        );
+
+        let configured_off_ideal = || {
+            let cfg = ideal_hvac_config_with_mode("off");
+            let mut inner = crate::hvac::ideal_hvac::IdealHvac::new(cfg.clone());
+            inner.init(&cfg, &env).expect("init IdealHvac");
+            inner.update_control(&env);
+            assert_eq!(inner.hvac_load_to_setpoint(60), Some(false));
+            inner
+        };
+
+        let detached =
+            crate::DetachedEquipment::new(Box::new(configured_off_ideal()), Box::new(()));
+        assert_eq!(
+            detached.hvac_load_to_setpoint(60),
+            Some(false),
+            "DetachedEquipment must forward a configured non-ideal law"
+        );
+
+        let wrapper = WrappedIdealHvac {
+            inner: configured_off_ideal(),
+        };
+        assert_eq!(
+            wrapper.hvac_load_to_setpoint(60),
+            Some(false),
+            "delegate_equipment! must forward a configured non-ideal law"
         );
     }
 }

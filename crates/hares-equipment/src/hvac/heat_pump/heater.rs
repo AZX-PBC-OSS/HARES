@@ -586,6 +586,10 @@ impl Equipment for HeatPumpHeaterCore {
         self.hvac.hvac_load_fraction()
     }
 
+    fn hvac_load_to_setpoint(&self, _time_res_s: i64) -> Option<bool> {
+        Some(self.hvac.uses_load_to_setpoint_control())
+    }
+
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
         crate::validate_equipment_signal(self, signal)
     }
