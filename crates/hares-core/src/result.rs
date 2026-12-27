@@ -12,9 +12,10 @@ use hares_input::Frequency;
 use hares_output::metrics::{
     EfficiencyMetrics, EnvelopeComponentLoadsKwh, FullSimulationMetrics, GasEnergyMetrics,
     GridInteractionMetrics, PeakPowerKw, Reliability, SimulationCoverage, SimulationMetrics,
-    TotalEnergyKwh,
+    TotalEnergyKwh, ZoneMetrics,
 };
 use hares_types::{HaresError, Warning, ZoneId};
+use std::collections::BTreeMap;
 
 use crate::dwelling::DwellingSettings;
 use crate::health::RunHealth;
@@ -53,6 +54,12 @@ pub struct RunMetrics {
     pub metrics_reliability: Reliability,
     /// Gas energy metrics. `None` when no gas power column was present.
     pub gas_energy: Option<GasEnergyMetrics>,
+    /// Per-zone metrics keyed by zone key on multi-zone runs.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zone_metrics: BTreeMap<String, ZoneMetrics>,
+    /// Worst eligible conditioned zone's unmet-load hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_zone_unmet_load_hours: Option<f64>,
 }
 
 impl From<FullSimulationMetrics> for RunMetrics {
@@ -73,6 +80,8 @@ impl From<FullSimulationMetrics> for RunMetrics {
                     coverage,
                     nan_step_count,
                     metrics_reliability,
+                    zone_metrics,
+                    worst_zone_unmet_load_hours,
                 },
             gas_energy,
         } = full;
@@ -91,6 +100,8 @@ impl From<FullSimulationMetrics> for RunMetrics {
             nan_step_count,
             metrics_reliability,
             gas_energy,
+            zone_metrics,
+            worst_zone_unmet_load_hours,
         }
     }
 }

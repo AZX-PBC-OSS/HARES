@@ -228,7 +228,7 @@ impl ThermalSolver {
 
     /// Builds and factors the step's doorway Green's vectors and `E x E`
     /// coupling operator once per fixed operator state.
-    fn ensure_doorway_operator(&mut self) -> std::result::Result<(), HaresError> {
+    pub(super) fn ensure_doorway_operator(&mut self) -> std::result::Result<(), HaresError> {
         if self.doorway_operator_valid {
             return Ok(());
         }
@@ -403,6 +403,35 @@ impl ThermalSolver {
             let from_temp = self.x[connection.state_a];
             let to_temp = self.x[connection.state_b];
             self.doorway_sensible_w_buf[index] = h_mix * (from_temp - to_temp);
+        }
+    }
+
+    /// Adds each committed doorway sensible exchange to its endpoint zones'
+    /// per-zone inter-zone sensible gain: positive flow from `zone_a` to
+    /// `zone_b` cools `zone_a` and heats `zone_b`.
+    pub(super) fn apply_doorway_zone_gains(&mut self) {
+        if self.doorway_connections.is_empty() {
+            return;
+        }
+        for (connection, &flow) in self
+            .doorway_connections
+            .iter()
+            .zip(&self.doorway_sensible_w_buf)
+        {
+            if let Ok(index) = self
+                .component_gains
+                .by_zone
+                .binary_search_by_key(&connection.zone_a, |(z, _)| *z)
+            {
+                self.component_gains.by_zone[index].1.interzone_heat_gain_w -= flow;
+            }
+            if let Ok(index) = self
+                .component_gains
+                .by_zone
+                .binary_search_by_key(&connection.zone_b, |(z, _)| *z)
+            {
+                self.component_gains.by_zone[index].1.interzone_heat_gain_w += flow;
+            }
         }
     }
 

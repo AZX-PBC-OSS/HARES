@@ -229,6 +229,34 @@ fn doorway_mixing_closes_affine_balance_with_woodbury_and_infiltration() {
             "ua_ext={ua_ext}: Woodbury indoor-zone balance omitted doorway flow: {} W",
             solver.component_gains().zone_air_balance_residual_w
         );
+        let gains = solver.component_gains();
+        assert_eq!(gains.by_zone.len(), n);
+        assert!(
+            gains.by_zone.windows(2).all(|pair| pair[0].0 < pair[1].0),
+            "per-zone gains must be sorted by zone id"
+        );
+        let interzone_sum: f64 = gains
+            .by_zone
+            .iter()
+            .map(|(_, zone)| zone.interzone_heat_gain_w)
+            .sum();
+        assert!(
+            interzone_sum.abs() < 1e-9,
+            "per-zone interzone heat must sum to zero: {interzone_sum} W"
+        );
+        let hvac_sum: f64 = gains
+            .by_zone
+            .iter()
+            .map(|(_, zone)| zone.hvac_heating_w + zone.hvac_cooling_w)
+            .sum();
+        assert!((hvac_sum - (gains.hvac_heating_w + gains.hvac_cooling_w)).abs() < 1e-9);
+        for (zone, zone_gains) in &gains.by_zone {
+            assert!(
+                zone_gains.zone_air_balance_residual_w.abs() < 1e-8,
+                "ua_ext={ua_ext}: zone {zone:?} balance residual {} W",
+                zone_gains.zone_air_balance_residual_w
+            );
+        }
         let direct_stored: f64 = solver
             .state_vector()
             .iter()
@@ -1042,4 +1070,145 @@ fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
         zone_shift > 1e-6,
         "floor-buoyancy projection must be active: {zone_shift} W"
     );
+}
+
+#[test]
+fn doorway_snapshot_round_trips_mixing_and_rebuilds_operator_for_direct_ideal_solve() {
+    let temps = [24.0, 18.0, 21.0];
+    let humidity = [0.008; 3];
+    let dt_s = 300.0;
+    let env = zone_chain_env(3, &temps, dt_s, &humidity);
+    let caps = [25_000.0, 22_000.0, 28_000.0];
+    let doorways = chain_doorways(3);
+    let mut continuous =
+        n_zone_doorway_solver(&env, dt_s, &caps, 20.0, Some(0.5), doorways.clone());
+    let ports = n_zone_ports(3);
+    continuous
+        .resolve_new(&ports, &env, Duration::from_secs_f64(dt_s))
+        .expect("doorway step");
+    let snapshot = continuous.snapshot_state();
+    assert_eq!(snapshot.last_mixing.len(), 2);
+    assert!(
+        snapshot
+            .last_mixing
+            .iter()
+            .all(|record| record.h_mix_w_k > 0.0),
+        "the fixture must carry active doorway mixing"
+    );
+    // Snapshot records are in deterministic connection-id order.
+    assert!(
+        snapshot
+            .last_mixing
+            .windows(2)
+            .all(|pair| pair[0].connection_id < pair[1].connection_id)
+    );
+
+    let mut restored = n_zone_doorway_solver(&env, dt_s, &caps, 20.0, Some(0.5), doorways);
+    restored
+        .restore_state(&snapshot)
+        .expect("valid doorway snapshot restores");
+    assert_eq!(restored.snapshot_state(), snapshot);
+
+    let requests = [
+        IdealCapacityRequest {
+            zone: ZoneId(1),
+            target_c: 22.0,
+            cooling_band_c: None,
+        },
+        IdealCapacityRequest {
+            zone: ZoneId(2),
+            target_c: 20.0,
+            cooling_band_c: None,
+        },
+        IdealCapacityRequest {
+            zone: ZoneId(3),
+            target_c: 21.0,
+            cooling_band_c: None,
+        },
+    ];
+    let mut continuous_caps = Vec::new();
+    let mut restored_caps = Vec::new();
+    continuous
+        .solve_ideal_capacities_for_targets(&requests, &mut continuous_caps)
+        .expect("continuous ideal solve");
+    restored
+        .solve_ideal_capacities_for_targets(&requests, &mut restored_caps)
+        .expect("restored ideal solve");
+    assert_eq!(restored_caps.len(), continuous_caps.len());
+    for ((zone_a, cap_a), (zone_b, cap_b)) in restored_caps.iter().zip(&continuous_caps) {
+        assert_eq!(zone_a, zone_b);
+        assert_eq!(cap_a.to_bits(), cap_b.to_bits(), "zone {zone_a:?} capacity");
+    }
+}
+
+#[test]
+fn doorway_snapshot_rejects_malformed_mixing_atomically() {
+    let temps = [24.0, 18.0, 21.0];
+    let humidity = [0.008; 3];
+    let dt_s = 300.0;
+    let env = zone_chain_env(3, &temps, dt_s, &humidity);
+    let caps = [25_000.0, 22_500.0, 28_000.0];
+    let mut solver = n_zone_doorway_solver(&env, dt_s, &caps, 20.0, Some(0.5), chain_doorways(3));
+    let ports = n_zone_ports(3);
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs_f64(dt_s))
+        .expect("doorway step");
+    let valid = solver.snapshot_state();
+    let before = solver.snapshot_state();
+
+    let mut bad_cases: Vec<(hares_envelope::ThermalSnapshot, &str)> = Vec::new();
+    let mut bad = valid.clone();
+    bad.last_mixing[0].h_mix_w_k = f64::NAN;
+    bad_cases.push((bad, "h_mix_w_k"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].mass_flow_kg_s = -1.0;
+    bad_cases.push((bad, "mass_flow_kg_s"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].volume_flow_m3_s = f64::INFINITY;
+    bad_cases.push((bad, "volume_flow_m3_s"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].open_fraction = 1.5;
+    bad_cases.push((bad, "open_fraction"));
+    let mut bad = valid.clone();
+    bad.last_mixing.swap(0, 1);
+    bad_cases.push((bad, "strictly increasing"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].connection_id = "unknown-door".to_string();
+    bad_cases.push((bad, "unknown doorway connection"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].from_zone = bad.last_mixing[0].to_zone;
+    bad_cases.push((bad, "connects zone"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].from_zone = ZoneId(99);
+    bad_cases.push((bad, "configured doorway connects"));
+    let mut bad = valid.clone();
+    bad.last_mixing.pop();
+    bad_cases.push((bad, "last_mixing carries"));
+    let mut bad = valid.clone();
+    bad.x.pop();
+    bad_cases.push((bad, "x length"));
+    let mut bad = valid.clone();
+    bad.last_u.pop();
+    bad_cases.push((bad, "last_u length"));
+    let mut bad = valid.clone();
+    bad.last_mixing[0].h_mix_w_k = 1.0e300;
+    bad_cases.push((bad, "doorway"));
+    let mut bad = valid.clone();
+    bad.schema_version = 10;
+    bad_cases.push((bad, "schema version"));
+
+    for (bad, expected) in bad_cases {
+        let err = solver
+            .restore_state(&bad)
+            .expect_err("malformed doorway snapshot must fail closed");
+        assert!(
+            err.to_string().contains(expected),
+            "error must name '{expected}', got: {err}"
+        );
+        assert_eq!(
+            solver.snapshot_state(),
+            before,
+            "a rejected doorway restore must leave the solver unchanged"
+        );
+    }
 }

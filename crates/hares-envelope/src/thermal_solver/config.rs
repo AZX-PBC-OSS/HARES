@@ -1191,7 +1191,8 @@ pub struct ThermalSolverConfig {
     pub window_properties: HashMap<u32, WindowSolarProperties>,
     /// Map from window surface_id to the zone it belongs to.
     /// Used by the interior solar distribution to route transmitted solar
-    /// to the correct zone's interior surfaces.
+    /// to the correct zone's interior surfaces. Every multi-zone window must
+    /// have a wired owning zone so per-zone and aggregate solar stay complete.
     pub window_zone_ids: HashMap<u32, ZoneId>,
     /// The window surface ids, sorted ascending. The diffuse distribution's
     /// window shares accumulate in this order: a HashMap's per-process
@@ -1851,6 +1852,38 @@ pub struct WindowSolarTotals {
     pub through_glass_w: f64,
 }
 
+/// Per-zone envelope component gains (W) for one modelled zone.
+///
+/// Values use the same sign convention as [`EnvelopeComponentGains`]:
+/// positive means heat flowing into the zone. `interzone_heat_gain_w` is the
+/// committed doorway buoyancy sensible exchange net into this zone, and
+/// `interzone_partition_heat_gain_w` is the inside-face convection from closed
+/// inter-zone partitions into this zone.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ZoneEnvelopeGains {
+    /// Through-glass transmitted solar only, matching the legacy output
+    /// column and per-zone envelope-load metric.
+    pub window_solar_w: f64,
+    /// Transmitted solar plus the inward-flowing glass-absorbed share, the
+    /// energy-conserving injection into this zone.
+    pub window_injected_w: f64,
+    pub wall_heat_gain_w: f64,
+    pub floor_heat_gain_w: f64,
+    pub roof_heat_gain_w: f64,
+    pub window_heat_gain_w: f64,
+    pub internal_mass_heat_gain_w: f64,
+    pub interzone_partition_heat_gain_w: f64,
+    pub interzone_heat_gain_w: f64,
+    pub infiltration_w: f64,
+    pub ventilation_w: f64,
+    pub natural_ventilation_w: f64,
+    pub interior_lwr_w: f64,
+    pub internal_gain_w: f64,
+    pub hvac_heating_w: f64,
+    pub hvac_cooling_w: f64,
+    pub zone_air_balance_residual_w: f64,
+}
+
 /// Per-timestep envelope component gains (W) for output/diagnostics.
 ///
 /// Values are signed: positive = heat flowing INTO the indoor zone, except
@@ -1970,6 +2003,10 @@ pub struct EnvelopeComponentGains {
     /// Per-zone interior LWR total exchange activity (W) (Σ|q_i|/2 per zone).
     /// See [`Self::interior_lwr_w`] for the physical meaning.
     pub interior_lwr_by_zone: Vec<(ZoneId, f64)>,
+    /// Per-zone envelope component gains, sorted by zone id. The legacy
+    /// fields mirrored by these records remain indoor aliases on single-zone
+    /// models and become dwelling sums on multi-zone models.
+    pub by_zone: Vec<(ZoneId, ZoneEnvelopeGains)>,
     /// Net sensible heat delivered from wall-boundary interior surfaces to
     /// zone air (W) -- the inside-face convection term (EnergyPlus ERM 26.1 --
     /// "Inside Heat Balance": Interior Convection; TARP per Walton 1983),
@@ -2153,6 +2190,7 @@ impl Clone for EnvelopeComponentGains {
             residual_ideal_hvac_w: self.residual_ideal_hvac_w,
             infiltration_by_zone: self.infiltration_by_zone.clone(),
             interior_lwr_by_zone: self.interior_lwr_by_zone.clone(),
+            by_zone: self.by_zone.clone(),
             wall_heat_gain_w: self.wall_heat_gain_w,
             floor_heat_gain_w: self.floor_heat_gain_w,
             roof_heat_gain_w: self.roof_heat_gain_w,
@@ -2246,6 +2284,7 @@ impl Clone for EnvelopeComponentGains {
             .clone_from(&source.infiltration_by_zone);
         self.interior_lwr_by_zone
             .clone_from(&source.interior_lwr_by_zone);
+        self.by_zone.clone_from(&source.by_zone);
         self.wall_heat_gain_w = source.wall_heat_gain_w;
         self.floor_heat_gain_w = source.floor_heat_gain_w;
         self.roof_heat_gain_w = source.roof_heat_gain_w;

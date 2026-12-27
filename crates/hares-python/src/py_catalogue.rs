@@ -236,7 +236,9 @@ impl PyCatalogue {
 
     /// Builds a catalogue from `to_json`'s JSON array of variable
     /// definitions. A duplicate column name is a `ValueError` naming both
-    /// sources.
+    /// sources. The multi-zone source marker round trips, but richer zone
+    /// metrics metadata, including setpoint axes, does not; scoring a multi-zone table through the
+    /// rebuilt catalogue is refused rather than taking the legacy path.
     #[classmethod]
     fn from_json(_cls: &Bound<'_, PyType>, json_str: &str) -> PyResult<Self> {
         let defs: Vec<hares_output::VariableDef> = serde_json::from_str(json_str)

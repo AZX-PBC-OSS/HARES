@@ -77,6 +77,12 @@ impl ThermalSolver {
     ) -> super::config::WindowSolarTotals {
         let mut total_w = 0.0;
         let mut through_glass_w = 0.0;
+        for (_, value) in &mut self.window_solar_by_zone_buf {
+            *value = 0.0;
+        }
+        for (_, value) in &mut self.window_through_glass_by_zone_buf {
+            *value = 0.0;
+        }
         let month = env.current_time.month();
         let is_winter = resnet_is_winter(month);
 
@@ -136,13 +142,28 @@ impl ThermalSolver {
                 )
             });
 
-            total_w += match injected_transmitted_w {
+            let injected_window_w = match injected_transmitted_w {
                 Some((w, _glazing_out_w)) => w,
                 None => {
                     u[win.air_input_index] += transmitted_total_w;
                     transmitted_total_w
                 }
             };
+            total_w += injected_window_w;
+            if let Some(zone_id) = win.zone_id {
+                if let Ok(index) = self
+                    .window_solar_by_zone_buf
+                    .binary_search_by_key(&zone_id, |(zone, _)| *zone)
+                {
+                    self.window_solar_by_zone_buf[index].1 += absorbed_zone_w + injected_window_w;
+                }
+                if let Ok(index) = self
+                    .window_through_glass_by_zone_buf
+                    .binary_search_by_key(&zone_id, |(zone, _)| *zone)
+                {
+                    self.window_through_glass_by_zone_buf[index].1 += transmitted_total_w;
+                }
+            }
 
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
             self.window_solar_diag_buf
@@ -398,6 +419,8 @@ pub(super) struct ResolvedSolarWindow {
     /// Index into `ThermalSolver::prepared_solar_zones` when the window's zone
     /// has an interior distribution, else `None`.
     zone_slot: Option<usize>,
+    /// Owning modelled zone of the window, when declared.
+    zone_id: Option<ZoneId>,
     area_m2: f64,
     transmittance_summer: f64,
     transmittance_winter: f64,
@@ -815,6 +838,7 @@ impl ThermalSolver {
             solar_input_index,
             air_input_index,
             zone_slot,
+            zone_id,
             area_m2: win.area_m2,
             transmittance_summer: win.transmittance,
             transmittance_winter: win.winter_transmittance,

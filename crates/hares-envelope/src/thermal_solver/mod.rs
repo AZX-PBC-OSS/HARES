@@ -50,7 +50,8 @@ mod stepping;
 
 pub use ideal_multi_zone::IdealCapacityRequest;
 pub use snapshot::{
-    GroundDomainSnapshot, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot,
+    GroundDomainSnapshot, MixingSnapshotRecord, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase,
+    ThermalSnapshot,
 };
 pub use stepping::SiteLocation;
 
@@ -63,7 +64,7 @@ pub use config::{
     InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
     KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
     NaturalVentilationPolicy, StateSpaceWiring, ThermalSolverConfig, ThermalSolverError,
-    WindowDiffuseShare, WindowSolarProperties,
+    WindowDiffuseShare, WindowSolarProperties, ZoneEnvelopeGains,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -589,10 +590,19 @@ pub struct ThermalSolver {
     natural_ventilation_open_fraction_override: Option<f64>,
     /// Pre-allocated scratch buffer for per-zone infiltration gains; swapped into component_gains.
     infiltration_by_zone_buf: Vec<(ZoneId, f64)>,
+    /// Pre-allocated scratch buffer for per-zone envelope gains; swapped into
+    /// `component_gains.by_zone` each step.
+    by_zone_gains_buf: Vec<(ZoneId, ZoneEnvelopeGains)>,
     /// Pre-allocated buffer for solar distribution absorbed values.
     solar_absorbed_buf: Vec<f64>,
     /// Pre-allocated buffer for interior LWR per-zone results.
     lwr_by_zone_buf: Vec<(ZoneId, f64)>,
+    /// Pre-allocated per-zone window solar injected power, parallel to the
+    /// sorted environment zones; refreshed by `apply_solar_inputs`.
+    window_solar_by_zone_buf: Vec<(ZoneId, f64)>,
+    /// Pre-allocated per-zone through-glass solar, excluding the glass's
+    /// inward absorbed share, in the same sorted zone order.
+    window_through_glass_by_zone_buf: Vec<(ZoneId, f64)>,
     /// Accumulator for window exterior LWR beyond U-factor assumption [W].
     /// Set during `apply_exterior_longwave_inputs_iterative`.
     window_exterior_lwr_w: f64,
@@ -649,7 +659,12 @@ pub struct ThermalSolver {
     /// forced-flow step closes against the operator that actually moved the
     /// state, including direct zone-air Norton surface columns from StarMesh
     /// Schur reduction. See [`ZoneExchangeRow`].
-    zone_exchange_rows: Vec<ZoneExchangeRow>,
+    /// Per-model-variant per-zone exchange rows, sorted by zone id:
+    /// variant 0 is the base model, variant i+1 its flow-model variant.
+    zone_exchange_rows: Vec<Vec<(ZoneId, ZoneExchangeRow)>>,
+    /// Reusable per-zone air heat-balance residuals for one step, sorted by
+    /// zone id, published into `component_gains.by_zone` after the loop.
+    zone_balance_residual_buf: Vec<(ZoneId, f64)>,
     /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
     /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
     /// the incoming surface-id sequence changes; capacity is retained across
@@ -865,10 +880,6 @@ pub struct ThermalSolver {
     /// `format_domain_update` updates temperatures without per-step HashMap
     /// lookups.
     zone_temps_output_indices: Vec<usize>,
-    /// Pre-resolved `(state_idx, c_zone, input_idx)` for `config.indoor_zone_id`
-    /// so `integrate_inner`'s zone-air balance residual avoids per-step HashMap
-    /// lookups.
-    indoor_zone_balance_indices: Option<(usize, f64, usize)>,
     /// Pre-resolved `(zone, state_idx, c_zone, input_idx)` tuples for
     /// `integrate_inner`'s per-zone energy-balance closure pass (eliminates
     /// per-step `HashMap` lookups on static wiring maps).
@@ -1583,11 +1594,16 @@ impl ThermalSolver {
 
     /// The active model variant's precomputed [`ZoneExchangeRow`]: the base
     /// model's row when no variant is active, else the selected variant's.
+    #[cfg(test)]
     fn active_zone_exchange_row(&self) -> &ZoneExchangeRow {
-        match self.active_flow_model {
+        let rows = match self.active_flow_model {
             Some(idx) => &self.zone_exchange_rows[idx + 1],
             None => &self.zone_exchange_rows[0],
-        }
+        };
+        rows.iter()
+            .find(|(zone, _)| *zone == self.config.indoor_zone_id)
+            .map(|(_, row)| row)
+            .expect("the indoor zone exchange row is precomputed at construction")
     }
 
     /// The active variant's nominal forced conductance [W/K], `None` when the
@@ -2078,12 +2094,59 @@ impl ThermalSolver {
         env: &EnvironmentState,
         indoor_temp_c: f64,
     ) -> Result<Self> {
+        let primary = config.indoor_zone_id;
+        Self::new_with_conditioned_zones(
+            model,
+            wiring,
+            config,
+            dt_s,
+            env,
+            indoor_temp_c,
+            &[primary],
+        )
+    }
+
+    /// Constructs the solver while pinning every conditioned zone in
+    /// `conditioned_zone_ids` to its own initial environment temperature in
+    /// the steady-state initial solve. [`Self::new`] is the single-zone
+    /// wrapper that pins only the legacy primary zone.
+    pub fn new_with_conditioned_zones(
+        model: StateSpaceModel,
+        wiring: StateSpaceWiring,
+        config: ThermalSolverConfig,
+        dt_s: f64,
+        env: &EnvironmentState,
+        indoor_temp_c: f64,
+        conditioned_zone_ids: &[ZoneId],
+    ) -> Result<Self> {
         // Structural wiring contract: fails fast with the offending surface
         // named (out-of-range indices, non-physical coupling parameters,
         // duplicate surface registration) instead of silently mis-wiring.
         config
             .validate(model.state_dim(), model.input_dim())
             .map_err(ThermalSolverError::Configuration)?;
+        if config.multi_zone {
+            // Per-zone solar attribution and the aggregate sums both need an
+            // owning zone input. Accepting an unmapped window would simulate
+            // its flux but drop it from the recomputed multi-zone totals.
+            let mut window_ids: Vec<u32> = config.window_properties.keys().copied().collect();
+            window_ids.sort_unstable();
+            for surface_id in window_ids {
+                let Some(zone_id) = config.window_zone_ids.get(&surface_id) else {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "surface {surface_id}: multi-zone window has no owning zone in window_zone_ids"
+                    )));
+                };
+                if !wiring.zone_sensible_input_indices.contains_key(zone_id)
+                    || !env.zones.iter().any(|zone| zone.id == *zone_id)
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "surface {surface_id}: window_zone_ids names zone {} with no modelled sensible input column",
+                        zone_id.0
+                    )));
+                }
+            }
+        }
         let n_zone_scheduled_flows = config.ventilation.zone_flow_schedule_cols.len();
 
         // Site soil diffusivity is threaded into every Kusuda-Achenbach
@@ -2641,12 +2704,17 @@ impl ThermalSolver {
             }
         }
         let window_diagnostic_residual_w = vec![0.0; config.boundary_diagnostics.len()];
+        let pinned_zones: Vec<ZoneId> = if conditioned_zone_ids.is_empty() {
+            vec![config.indoor_zone_id]
+        } else {
+            conditioned_zone_ids.to_vec()
+        };
         let (x, initial_u) = initialize_steady_state(
             &model,
             &wiring,
             env,
             indoor_temp_c,
-            &[config.indoor_zone_id],
+            &pinned_zones,
             config.soil_diffusivity_m2_per_day,
             &ground_system,
         )?;
@@ -2817,18 +2885,6 @@ impl ThermalSolver {
             .iter()
             .map(|(zone, _)| wiring.zone_output_indices[zone])
             .collect();
-        let indoor_zone_balance_indices = match (
-            wiring.zone_state_indices.get(&config.indoor_zone_id),
-            wiring.c_zone_j_k.get(&config.indoor_zone_id),
-            wiring
-                .zone_sensible_input_indices
-                .get(&config.indoor_zone_id),
-        ) {
-            (Some(&state_idx), Some(&c_zone), Some(&input_idx)) => {
-                Some((state_idx, c_zone, input_idx))
-            }
-            _ => None,
-        };
         let mut zone_energy_balance_specs: Vec<(ZoneId, usize, f64, usize)> = wiring
             .zone_state_indices
             .iter()
@@ -3048,20 +3104,36 @@ impl ThermalSolver {
         // active variant's row, so a forced-flow step's balance closes against
         // the operator that actually moved the state.
         let zone_exchange_rows = {
+            let mut zone_ids: Vec<ZoneId> = zone_energy_balance_specs
+                .iter()
+                .map(|(zone, _, _, _)| *zone)
+                .collect();
+            zone_ids.sort_unstable();
+            zone_ids.dedup();
             let mut rows = Vec::with_capacity(1 + config.ventilation.flow_models.len());
-            rows.push(precompute_zone_exchange_row(
-                &model,
-                &wiring,
-                config.indoor_zone_id,
-                dt_s,
-            ));
+            rows.push(
+                zone_ids
+                    .iter()
+                    .map(|&zone| {
+                        (
+                            zone,
+                            precompute_zone_exchange_row(&model, &wiring, zone, dt_s),
+                        )
+                    })
+                    .collect::<Vec<_>>(),
+            );
             for variant in &config.ventilation.flow_models {
-                rows.push(precompute_zone_exchange_row(
-                    &variant.model,
-                    &wiring,
-                    config.indoor_zone_id,
-                    dt_s,
-                ));
+                rows.push(
+                    zone_ids
+                        .iter()
+                        .map(|&zone| {
+                            (
+                                zone,
+                                precompute_zone_exchange_row(&variant.model, &wiring, zone, dt_s),
+                            )
+                        })
+                        .collect::<Vec<_>>(),
+                );
             }
             rows
         };
@@ -3214,6 +3286,14 @@ impl ThermalSolver {
             config.soil_diffusivity_m2_per_day,
         );
 
+        let initial_by_zone: Vec<(ZoneId, ZoneEnvelopeGains)> = {
+            let mut zones: Vec<ZoneId> = env.zones.iter().map(|z| z.id).collect();
+            zones.sort_unstable();
+            zones
+                .into_iter()
+                .map(|zone| (zone, ZoneEnvelopeGains::default()))
+                .collect()
+        };
         let resolve_backup = ThermalResolveBackup {
             last_u: DVector::zeros(n_inputs),
             floor_buoyancy_pre_u: DVector::zeros(n_inputs),
@@ -3383,13 +3463,12 @@ impl ThermalSolver {
             // init (hot-path discipline: no per-timestep heap allocation).
             // `prepare_inputs` refills it in place each step, reusing the
             // allocation via `std::mem::take` before the struct is replaced.
-            #[cfg(feature = "observe")]
             component_gains: EnvelopeComponentGains {
+                #[cfg(feature = "observe")]
                 jacket_loss_by_zone: Vec::with_capacity(n_zones_for_latent),
+                by_zone: initial_by_zone.clone(),
                 ..EnvelopeComponentGains::default()
             },
-            #[cfg(not(feature = "observe"))]
-            component_gains: EnvelopeComponentGains::default(),
             interior_surf_temps_buf: Vec::with_capacity(max_interior_surfaces),
             interior_surf_base_buf: Vec::with_capacity(max_interior_surfaces),
             interior_surf_prev_buf: Vec::with_capacity(max_interior_surfaces),
@@ -3403,8 +3482,19 @@ impl ThermalSolver {
             natural_ventilation_model,
             natural_ventilation_open_fraction_override: None,
             infiltration_by_zone_buf: Vec::with_capacity(env.zones.len()),
+            by_zone_gains_buf: initial_by_zone,
             solar_absorbed_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
+            window_solar_by_zone_buf: {
+                let mut zones: Vec<ZoneId> = env.zones.iter().map(|z| z.id).collect();
+                zones.sort_unstable();
+                zones.into_iter().map(|zone| (zone, 0.0)).collect()
+            },
+            window_through_glass_by_zone_buf: {
+                let mut zones: Vec<ZoneId> = env.zones.iter().map(|z| z.id).collect();
+                zones.sort_unstable();
+                zones.into_iter().map(|zone| (zone, 0.0)).collect()
+            },
             window_exterior_lwr_w: 0.0,
             skin_bracket_air_bits: u64::MAX,
             skin_y_lo: 0.0,
@@ -3469,8 +3559,8 @@ impl ThermalSolver {
             energy_balance_residuals: HashMap::with_capacity(n_zones_for_latent),
             zone_air_stored_w: HashMap::with_capacity(n_zones_for_latent),
             zone_temps_output_indices,
-            indoor_zone_balance_indices,
             zone_energy_residuals_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
+            zone_balance_residual_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
             zone_energy_balance_specs,
             zone_coupling_indices,
             zone_sensible_columns,
@@ -4213,6 +4303,44 @@ impl ThermalSolver {
             std::mem::take(&mut self.component_gains.infiltration_by_zone);
         let prev_interior_lwr_by_zone =
             std::mem::take(&mut self.component_gains.interior_lwr_by_zone);
+        let mut by_zone = std::mem::take(&mut self.by_zone_gains_buf);
+        for (_, gains) in &mut by_zone {
+            *gains = ZoneEnvelopeGains::default();
+        }
+        for coupling in &self.infiltration_buf {
+            if let Ok(index) = by_zone.binary_search_by_key(&coupling.zone, |(zone, _)| *zone) {
+                let gains = &mut by_zone[index].1;
+                gains.infiltration_w = coupling.q_infiltration_w;
+                gains.ventilation_w = coupling.q_forced_vent_w;
+                gains.natural_ventilation_w = coupling.q_natural_vent_w;
+            }
+        }
+        for &(zone, value) in &self.lwr_by_zone_buf {
+            if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
+                by_zone[index].1.interior_lwr_w = value;
+            }
+        }
+        for &(zone, value) in &self.window_solar_by_zone_buf {
+            if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
+                by_zone[index].1.window_injected_w = value;
+            }
+        }
+        for &(zone, value) in &self.window_through_glass_by_zone_buf {
+            if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
+                by_zone[index].1.window_solar_w = value;
+            }
+        }
+        for acc in &ports.thermal {
+            if let Ok(index) = by_zone.binary_search_by_key(&acc.zone, |(zone, _)| *zone) {
+                let gains = &mut by_zone[index].1;
+                gains.hvac_heating_w = acc.sensible_for_category(ThermalCategory::HvacHeating);
+                gains.hvac_cooling_w = acc.sensible_for_category(ThermalCategory::HvacCooling);
+                gains.internal_gain_w = acc.sensible_for_category(ThermalCategory::InternalGain)
+                    + acc.radiant_for_category(ThermalCategory::InternalGain)
+                    + acc.shortwave_gain_w;
+            }
+        }
+        let prev_by_zone = std::mem::take(&mut self.component_gains.by_zone);
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
         let (ext_surface_diag, int_surface_diag, window_solar_diag) = {
             let ext = std::mem::take(&mut self.component_gains.ext_surface_diag);
@@ -4246,6 +4374,7 @@ impl ThermalSolver {
             residual_ideal_hvac_w,
             infiltration_by_zone,
             interior_lwr_by_zone,
+            by_zone,
             wall_heat_gain_w: 0.0,
             floor_heat_gain_w: 0.0,
             roof_heat_gain_w: 0.0,
@@ -4342,6 +4471,7 @@ impl ThermalSolver {
 
         self.infiltration_by_zone_buf = prev_infiltration_by_zone;
         self.lwr_by_zone_buf = prev_interior_lwr_by_zone;
+        self.by_zone_gains_buf = prev_by_zone;
 
         Ok((u, latent_by_zone))
     }
@@ -9243,7 +9373,11 @@ mod tests {
             node_index: HashMap::new(),
         };
 
-        let make_solver = |radiation_frac: f64| -> ThermalSolver {
+        let make_solver = |radiation_frac: f64,
+                           multi_zone: bool,
+                           map_window: bool,
+                           commit: bool|
+         -> Result<ThermalSolver, ThermalSolverError> {
             let win_props = WindowSolarProperties {
                 shgc,
                 winter_shgc: shgc,
@@ -9262,7 +9396,11 @@ mod tests {
                     hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
                 indoor_zone_id: ZoneId(1),
                 window_properties: HashMap::from([(window_surface_id, win_props)]),
-                window_zone_ids: HashMap::new(),
+                window_zone_ids: if map_window {
+                    HashMap::from([(window_surface_id, ZoneId(1))])
+                } else {
+                    HashMap::new()
+                },
                 window_ids_sorted: Vec::new(),
                 exterior_surfaces: vec![],
                 interior_lwr_zones: vec![],
@@ -9271,7 +9409,7 @@ mod tests {
                 ventilation: MechanicalVentilationParams::default(),
                 natural_ventilation: Vec::new(),
                 doorways: Vec::new(),
-                multi_zone: false,
+                multi_zone,
                 supply_duct_leakage_m3_s: 0.0,
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
@@ -9285,15 +9423,20 @@ mod tests {
                 ground_interfaces: Vec::new(),
             };
             let mut solver =
-                ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, &env, zone_temp)
-                    .unwrap();
+                ThermalSolver::new(model.clone(), wiring.clone(), cfg, 60.0, &env, zone_temp)?;
             solver.x[0] = zone_temp;
             let ports = PortSlots {
                 thermal: vec![ThermalAccumulator::new(ZoneId(1))],
                 ..Default::default()
             };
-            solver.prepare_inputs(&ports, &env).unwrap();
-            solver
+            if commit {
+                solver
+                    .resolve_new(&ports, &env, Duration::from_secs(60))
+                    .unwrap();
+            } else {
+                solver.prepare_inputs(&ports, &env).unwrap();
+            }
+            Ok(solver)
         };
 
         let iam = window_iam(5.0_f64.to_radians(), GlazingCurve::from_u_shgc(u, shgc));
@@ -9310,7 +9453,7 @@ mod tests {
         );
 
         for n_i in [radiation_frac, 0.2, 0.5, 0.9, 1.0] {
-            let solver = make_solver(n_i);
+            let solver = make_solver(n_i, false, true, false).unwrap();
             let gains = solver.component_gains();
             assert!(
                 (gains.window_through_glass_w - expected_through_glass).abs() < 1e-9,
@@ -9324,11 +9467,25 @@ mod tests {
                 gains.window_solar_w,
                 expected_injected
             );
+            let zone_gains = &gains.by_zone[0].1;
+            assert!(
+                (zone_gains.window_solar_w - expected_through_glass).abs() < 1e-9,
+                "N_i={n_i}: per-zone transmitted solar {} != area*tau*POA {}",
+                zone_gains.window_solar_w,
+                expected_through_glass
+            );
             assert!(
                 gains.window_solar_w > gains.window_through_glass_w,
                 "N_i={n_i}: the absorbed-inward share must be part of the injection total only"
             );
         }
+
+        let err = make_solver(radiation_frac, true, false, true)
+            .expect_err("a multi-zone window needs an owning zone for per-zone solar totals");
+        assert!(
+            err.to_string().contains("55") && err.to_string().contains("window_zone_ids"),
+            "the refusal names the unmapped window and configuration field: {err}"
+        );
     }
 
     /// Iterative LWR solver with rad_frac produces a different zone temperature

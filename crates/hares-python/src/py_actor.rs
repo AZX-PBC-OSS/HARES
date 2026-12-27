@@ -2581,6 +2581,7 @@ mod tests {
             let input = CatalogueInput {
                 equipment: Vec::new(),
                 zones: Vec::new(),
+                zone_metrics: Vec::new(),
                 actors: vec![CatalogueActor {
                     name: Arc::from("probe"),
                     output_variables: wrapper.output_variables().to_vec(),
@@ -2588,6 +2589,8 @@ mod tests {
                 buses: Vec::new(),
                 island_components: Vec::new(),
                 has_immediate_transfer: false,
+                multi_zone: false,
+                doorways: Vec::new(),
             };
             let catalogue =
                 build_catalogue(&input).expect("the catalogue builds from the declarations");

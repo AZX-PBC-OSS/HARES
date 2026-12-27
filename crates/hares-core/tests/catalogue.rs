@@ -175,6 +175,7 @@ fn all_classes_catalogue() -> hares_output::Catalogue {
             (ZoneId(2), "Attic".to_string()),
             (ZoneId(3), "Basement".to_string()),
         ],
+        zone_metrics: Vec::new(),
         actors: built_in_actors()
             .iter()
             .map(|a| CatalogueActor {
@@ -185,6 +186,8 @@ fn all_classes_catalogue() -> hares_output::Catalogue {
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     build_catalogue(&input).expect("the all-classes catalogue builds")
 }
@@ -515,6 +518,7 @@ fn duplicate_variable_name_is_an_assembly_error() {
     let input = CatalogueInput {
         equipment: Vec::new(),
         zones: Vec::new(),
+        zone_metrics: Vec::new(),
         actors: vec![
             CatalogueActor {
                 name: Arc::from("shared_name"),
@@ -528,6 +532,8 @@ fn duplicate_variable_name_is_an_assembly_error() {
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     let err = build_catalogue(&input).expect_err("a duplicate name is an assembly error");
     let message = err.to_string();
@@ -544,6 +550,7 @@ fn energy_variable_declared_mean_is_rejected() {
     let input = CatalogueInput {
         equipment: Vec::new(),
         zones: Vec::new(),
+        zone_metrics: Vec::new(),
         actors: vec![CatalogueActor {
             name: Arc::from("energy_mean"),
             output_variables: vec![TelemetryField::full(
@@ -558,6 +565,8 @@ fn energy_variable_declared_mean_is_rejected() {
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     let err = build_catalogue(&input).expect_err("Energy must aggregate as Sum");
     assert!(
@@ -574,6 +583,7 @@ fn last_aggregation_on_a_non_quantity_is_rejected() {
     let input = CatalogueInput {
         equipment: Vec::new(),
         zones: Vec::new(),
+        zone_metrics: Vec::new(),
         actors: vec![CatalogueActor {
             name: Arc::from("last_power"),
             output_variables: vec![TelemetryField::full(
@@ -588,6 +598,8 @@ fn last_aggregation_on_a_non_quantity_is_rejected() {
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     let err = build_catalogue(&input).expect_err("Last is legal only for a Quantity");
     assert!(
@@ -955,10 +967,13 @@ fn contradicting_equipment_declarations_fail_assembly() {
             },
         ],
         zones: Vec::new(),
+        zone_metrics: Vec::new(),
         actors: Vec::new(),
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     let err = build_catalogue(&input).expect_err("a contradicted channel is an assembly error");
     let message = err.to_string();
@@ -991,10 +1006,13 @@ fn static_column_contradicting_a_declared_channel_fails_assembly() {
             publishes_declared_telemetry_columns: false,
         }],
         zones: Vec::new(),
+        zone_metrics: Vec::new(),
         actors: Vec::new(),
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     let err = build_catalogue(&input).expect_err("a contradicted column is an assembly error");
     let message = err.to_string();
@@ -1208,4 +1226,413 @@ occupancy = 0.0
     )
     .expect("write toml");
     path
+}
+
+/// The multi-zone catalogue carries per-zone temperature, humidity, setpoint,
+/// envelope, inter-zone and per-connection doorway columns while the
+/// single-zone schema stays on the legacy column set.
+#[test]
+fn multi_zone_catalogue_emits_per_zone_and_per_connection_columns() {
+    let zones = vec![
+        (ZoneId(1), "Living".to_string()),
+        (ZoneId(2), "Study".to_string()),
+        (ZoneId(3), "Sunroom".to_string()),
+    ];
+    let multi_zone = build_catalogue(&CatalogueInput {
+        zones: zones.clone(),
+        multi_zone: true,
+        doorways: vec!["living-sunroom-door".to_string()],
+        ..Default::default()
+    })
+    .expect("multi-zone catalogue builds");
+    for name in [
+        "Temperature - Living (C)",
+        "Temperature - Study (C)",
+        "Temperature - Sunroom (C)",
+        "Humidity Ratio - Living (kg/kg)",
+        "Relative Humidity - Living (%)",
+        "Scheduled Heating Setpoint - Living (C)",
+        "Scheduled Cooling Setpoint - Living (C)",
+        "Runtime Heating Setpoint - Living (C)",
+        "Runtime Cooling Setpoint - Living (C)",
+        "Wall Heat Gain - Living (W)",
+        "Floor Heat Gain - Living (W)",
+        "Roof Heat Gain - Living (W)",
+        "Window Heat Gain - Living (W)",
+        "Internal Mass Heat Gain - Living (W)",
+        "Interzone Partition Heat Gain - Living (W)",
+        "Interzone Sensible Heat Gain - Living (W)",
+        "Zone Air Heat Balance Residual - Living (W)",
+        "Doorway living-sunroom-door Volume Flow (m3/s)",
+        "Doorway living-sunroom-door Mass Flow (kg/s)",
+        "Doorway living-sunroom-door Sensible Heat Flow (W)",
+        "Doorway living-sunroom-door Moisture Flow (kg/s)",
+    ] {
+        assert!(
+            multi_zone.resolve(name).is_some(),
+            "multi-zone catalogue must declare '{name}'"
+        );
+    }
+    let single_zone = build_catalogue(&CatalogueInput {
+        zones: vec![(ZoneId(1), "Indoor".to_string())],
+        ..Default::default()
+    })
+    .expect("single-zone catalogue builds");
+    for name in [
+        "Temperature - Living (C)",
+        "Relative Humidity - Indoor (%)",
+        "Doorway living-sunroom-door Volume Flow (m3/s)",
+        "Interzone Sensible Heat Gain - Indoor (W)",
+    ] {
+        assert!(
+            single_zone.resolve(name).is_none(),
+            "single-zone catalogue must keep legacy schema: unexpected '{name}'"
+        );
+    }
+}
+
+/// Duplicate and reserved display names fall back to canonical zone keys
+/// instead of colliding with one another or the aggregate Indoor column.
+#[test]
+fn multi_zone_duplicate_display_names_fall_back_to_zone_keys() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("duplicate_zone_names.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Shared"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Shared"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Indoor"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+
+[[zones]]
+key = "ground_room"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Ground"
+floor_area_m2 = 4.0
+volume_m3 = 10.8
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.4
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+output_chunk_size = 64
+master_seed = 11
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 7 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 52.0
+zone_volume_m3 = 140.4
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 8.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write duplicate-name TOML");
+
+    let mut dwelling = hares_core::Dwelling::from_toml_config(&path)
+        .expect("duplicate display names use unique canonical fallbacks");
+    let result = dwelling.simulate().expect("the multi-zone run completes");
+    let names = dwelling.output_column_names().expect("recorded columns");
+    for expected in [
+        "Temperature - bedroom (C)",
+        "Temperature - living (C)",
+        "Temperature - sunroom (C)",
+        "Temperature - ground_room (C)",
+    ] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "canonical fallback column '{expected}' is present"
+        );
+    }
+    assert!(
+        !names.iter().any(|name| name == "Temperature - Shared (C)"),
+        "the duplicated display name is not emitted"
+    );
+    let metrics = result.metrics.as_ref().expect("metrics requested");
+    assert_eq!(metrics.zone_metrics.len(), 4);
+    assert_eq!(metrics.zone_metrics["bedroom"].display_name, "bedroom");
+    assert_eq!(metrics.zone_metrics["living"].display_name, "living");
+    assert_eq!(metrics.zone_metrics["sunroom"].display_name, "sunroom");
+    assert_eq!(
+        metrics.zone_metrics["ground_room"].display_name,
+        "ground_room"
+    );
+}
+
+/// A real multi-zone run writes per-zone rows, the conditioned-floor-area
+/// weighted indoor temperature, per-zone setpoints and per-connection doorway
+/// flows, while the floating sunroom is excluded from the aggregate column.
+#[test]
+fn multi_zone_run_records_per_zone_and_doorway_output_columns() {
+    use arrow::array::Float64Array;
+    use arrow::record_batch::RecordBatch;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("multizone_outputs.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+
+[[zones]]
+key = "attic"
+kind = "attic"
+conditioning = "conditioned"
+display_name = "Attic"
+floor_area_m2 = 10.0
+volume_m3 = 27.0
+heating_setpoint_c = 19.0
+cooling_setpoint_c = 25.0
+
+[[partitions]]
+id = "living-sunroom-partition"
+zone_a = "living"
+zone_b = "sunroom"
+area_m2 = 6.0
+r_value_m2_k_w = 0.65
+
+[[doorways]]
+connection_id = "living-sunroom-door"
+zone_a = "living"
+zone_b = "sunroom"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 1.0
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.5
+
+[[occupancy]]
+zone_key = "study"
+share = 0.25
+
+[[occupancy]]
+zone_key = "sunroom"
+share = 0.25
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 7200
+output_chunk_size = 64
+master_seed = 17
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 7 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 58.0
+zone_volume_m3 = 156.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 18.0
+dew_point_c = 6.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write multi-zone outputs TOML");
+
+    let mut dwelling = hares_core::Dwelling::from_toml_config(&path).expect("multi-zone builds");
+    let result = dwelling.simulate().expect("multi-zone run completes");
+    let batches: Vec<RecordBatch> = result
+        .reports
+        .first()
+        .expect("frame report")
+        .batches()
+        .to_vec();
+    let batch = batches.first().expect("one recorded batch");
+    let column = |name: &str| -> &Float64Array {
+        let index = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.name() == name)
+            .unwrap_or_else(|| panic!("recorded schema carries '{name}'"));
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap_or_else(|| panic!("column '{name}' is Float64"))
+    };
+    let rows = batch.num_rows();
+    assert!(rows >= 2, "two-step run records two rows, got {rows}");
+    for row in 0..rows {
+        let living_t = column("Temperature - Living (C)").value(row);
+        let study_t = column("Temperature - Study (C)").value(row);
+        let sunroom_t = column("Temperature - Sunroom (C)").value(row);
+        let attic_t = column("Temperature - Attic (C)").value(row);
+        let summary_t = column("Temperature - Indoor (C)").value(row);
+        assert!(
+            living_t.is_finite()
+                && study_t.is_finite()
+                && sunroom_t.is_finite()
+                && attic_t.is_finite()
+        );
+        let expected_summary = (24.0 * living_t + 16.0 * study_t + 10.0 * attic_t) / 50.0;
+        assert!(
+            (summary_t - expected_summary).abs() < 1e-12,
+            "row {row}: aggregate indoor temperature {summary_t} must be the conditioned-area-weighted mean {expected_summary}"
+        );
+        let rh = column("Relative Humidity - Living (%)").value(row);
+        assert!((0.0..=100.0).contains(&rh), "row {row}: RH {rh}");
+        assert!(
+            column("Humidity Ratio - Living (kg/kg)").value(row) >= 0.0,
+            "row {row}: humidity ratio non-negative"
+        );
+        assert!(
+            (column("Scheduled Cooling Setpoint - Study (C)").value(row) - 24.0).abs() < 1e-12,
+            "row {row}: the unserved conditioned zone records its declared setpoint"
+        );
+        assert!(
+            column("Wall Heat Gain - Living (W)").value(row).is_finite(),
+            "row {row}: per-zone wall gain recorded"
+        );
+        assert!(
+            column("Interzone Sensible Heat Gain - Sunroom (W)")
+                .value(row)
+                .is_finite(),
+            "row {row}: per-zone interzone sensible heat recorded"
+        );
+        assert!(
+            column("Zone Air Heat Balance Residual - Living (W)")
+                .value(row)
+                .is_finite(),
+            "row {row}: per-zone residual recorded"
+        );
+        let volume_flow = column("Doorway living-sunroom-door Volume Flow (m3/s)").value(row);
+        let sensible = column("Doorway living-sunroom-door Sensible Heat Flow (W)").value(row);
+        let mass = column("Doorway living-sunroom-door Mass Flow (kg/s)").value(row);
+        let moisture = column("Doorway living-sunroom-door Moisture Flow (kg/s)").value(row);
+        assert!(
+            volume_flow.is_finite() && volume_flow > 0.0,
+            "row {row}: doorway volume flow {volume_flow}"
+        );
+        assert!(mass.is_finite() && mass >= 0.0);
+        assert!(sensible.is_finite());
+        assert!(moisture.is_finite());
+    }
 }

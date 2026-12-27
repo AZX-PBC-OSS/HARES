@@ -828,11 +828,182 @@ impl RecordingLayer {
                 writer.write(idx, temp_c);
             }
         }
+        if self.zones.is_multi_zone
+            && let Some(idx) = self.zones.indoor_temperature_column
+        {
+            let mut weighted = 0.0;
+            let mut total_area = 0.0;
+            for (i, &(_, temp_c)) in inputs.zone_temps.iter().enumerate() {
+                let area = self.zones.zone_floor_areas.get(i).copied().unwrap_or(0.0);
+                if area > 0.0 {
+                    weighted += temp_c * area;
+                    total_area += area;
+                }
+            }
+            if total_area > 0.0 {
+                writer.write(idx, weighted / total_area);
+            } else if let Some(&(_, temp_c)) = inputs.zone_temps.first() {
+                writer.write(idx, temp_c);
+            }
+        }
         // Fallback for old-style column name
         if let Some(idx) = dwelling_columns.indoor_temp_fallback
             && let Some(&(_, temp_c)) = inputs.zone_temps.first()
         {
             writer.write(idx, temp_c);
+        }
+        if self.zones.is_multi_zone {
+            let pressure_pa = inputs.env.weather.pressure_pa();
+            for zone in &inputs.env.zones {
+                if let Some(idx) = self.zones.humidity_column(zone.id) {
+                    writer.write(idx, zone.humidity_ratio);
+                }
+                if let Some(idx) = self.zones.relative_humidity_column(zone.id) {
+                    let rh = hares_physics::psychrometrics::relative_humidity(
+                        zone.temperature_c,
+                        zone.humidity_ratio,
+                        pressure_pa,
+                    );
+                    writer.write(idx, rh * 100.0);
+                }
+            }
+            // Per-zone setpoint chains: each zone reads its own serving
+            // equipment's thermostat state, not only the first HVAC unit.
+            for (zone_id, cols) in &self.zones.setpoint_columns {
+                let mut heating_state = None;
+                let mut cooling_state = None;
+                for eq in inputs.equipment {
+                    if eq.descriptor().zone != Some(*zone_id) {
+                        continue;
+                    }
+                    let Some(state) = eq.thermostat_setpoint_state() else {
+                        continue;
+                    };
+                    if heating_state.is_none()
+                        && (state.scheduled_heating_c.is_some()
+                            || state.runtime_heating_c.is_some())
+                    {
+                        heating_state = Some(state);
+                    }
+                    if cooling_state.is_none()
+                        && (state.scheduled_cooling_c.is_some()
+                            || state.runtime_cooling_c.is_some())
+                    {
+                        cooling_state = Some(state);
+                    }
+                }
+                if let Some(state) = heating_state {
+                    if let Some(idx) = cols.scheduled_heating {
+                        writer.write_opt(idx, state.scheduled_heating_c);
+                    }
+                    if let Some(idx) = cols.runtime_heating {
+                        writer.write_opt(idx, state.runtime_heating_c);
+                    }
+                } else if let Some(setpoint_c) = cols.fixed_heating_c {
+                    if let Some(idx) = cols.scheduled_heating {
+                        writer.write_opt(idx, Some(setpoint_c));
+                    }
+                    if let Some(idx) = cols.runtime_heating {
+                        writer.write_opt(idx, Some(setpoint_c));
+                    }
+                }
+                if let Some(state) = cooling_state {
+                    if let Some(idx) = cols.scheduled_cooling {
+                        writer.write_opt(idx, state.scheduled_cooling_c);
+                    }
+                    if let Some(idx) = cols.runtime_cooling {
+                        writer.write_opt(idx, state.runtime_cooling_c);
+                    }
+                } else if let Some(setpoint_c) = cols.fixed_cooling_c {
+                    if let Some(idx) = cols.scheduled_cooling {
+                        writer.write_opt(idx, Some(setpoint_c));
+                    }
+                    if let Some(idx) = cols.runtime_cooling {
+                        writer.write_opt(idx, Some(setpoint_c));
+                    }
+                }
+            }
+            // Per-zone envelope gain columns from the solver's per-zone
+            // records.
+            for (zone_id, cols) in &self.zones.envelope_columns {
+                let Some((_, gains)) = inputs
+                    .gains
+                    .by_zone
+                    .iter()
+                    .find(|(candidate, _)| candidate == zone_id)
+                else {
+                    continue;
+                };
+                if let Some(idx) = cols.window_solar {
+                    writer.write(idx, gains.window_solar_w);
+                }
+                if let Some(idx) = cols.wall_heat_gain {
+                    writer.write(idx, gains.wall_heat_gain_w);
+                }
+                if let Some(idx) = cols.floor_heat_gain {
+                    writer.write(idx, gains.floor_heat_gain_w);
+                }
+                if let Some(idx) = cols.roof_heat_gain {
+                    writer.write(idx, gains.roof_heat_gain_w);
+                }
+                if let Some(idx) = cols.window_heat_gain {
+                    writer.write(idx, gains.window_heat_gain_w);
+                }
+                if let Some(idx) = cols.internal_mass_heat_gain {
+                    writer.write(idx, gains.internal_mass_heat_gain_w);
+                }
+                if let Some(idx) = cols.interzone_partition_heat_gain {
+                    writer.write(idx, gains.interzone_partition_heat_gain_w);
+                }
+                if let Some(idx) = cols.interzone_sensible_heat_gain {
+                    writer.write(idx, gains.interzone_heat_gain_w);
+                }
+                if let Some(idx) = cols.internal_gain {
+                    writer.write(idx, gains.internal_gain_w);
+                }
+                if let Some(idx) = cols.ventilation {
+                    writer.write(idx, gains.ventilation_w);
+                }
+                if let Some(idx) = cols.natural_ventilation {
+                    writer.write(idx, gains.natural_ventilation_w);
+                }
+                if let Some(idx) = cols.zone_air_balance_residual {
+                    writer.write(idx, gains.zone_air_balance_residual_w);
+                }
+            }
+            // Per-connection doorway flows from the step's domain updates.
+            let thermal_update = inputs.env.domains.thermal.get();
+            let humidity_update = inputs.env.domains.humidity.get();
+            for doorway in &self.zones.doorway_columns {
+                let thermal = thermal_update.and_then(|update| {
+                    update
+                        .interzone_exchanges
+                        .iter()
+                        .find(|exchange| exchange.connection_id == doorway.connection_id)
+                });
+                if let Some(exchange) = thermal {
+                    if let Some(idx) = doorway.volume_flow {
+                        writer.write(idx, exchange.volume_flow_m3_s);
+                    }
+                    if let Some(idx) = doorway.mass_flow {
+                        writer.write(idx, exchange.mass_flow_kg_s);
+                    }
+                    if let Some(idx) = doorway.sensible_w {
+                        writer.write(idx, exchange.sensible_w);
+                    }
+                }
+                if let Some(idx) = doorway.moisture_flow {
+                    let moisture = humidity_update
+                        .and_then(|update| {
+                            update
+                                .interzone_exchanges
+                                .iter()
+                                .find(|exchange| exchange.connection_id == doorway.connection_id)
+                        })
+                        .and_then(|exchange| exchange.moisture_mass_flow_kg_s);
+                    writer.write_opt(idx, moisture);
+                }
+            }
         }
 
         if let Some(idx) = dwelling_columns.outdoor_dry_bulb {

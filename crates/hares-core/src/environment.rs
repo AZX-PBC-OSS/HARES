@@ -2672,20 +2672,16 @@ fn initial_zones(
     initial_rng: Option<ChaCha8Rng>,
     setpoint_deadband_c: Option<f64>,
 ) -> Result<Vec<ZoneState>, EnvironmentManagerError> {
-    let default_temp = determine_initial_indoor_temp_c(
-        building,
-        outdoor_temp_c,
-        start_time.hour() as usize,
-        matches!(
-            start_time.weekday(),
-            chrono::Weekday::Sat | chrono::Weekday::Sun
-        ),
-        initial_rng,
-        setpoint_deadband_c,
-    );
     if building.zones.is_empty() {
         return Err(EnvironmentManagerError::NoZones);
     }
+    let is_weekend = matches!(
+        start_time.weekday(),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    );
+    let start_hour = start_time.hour() as usize;
+    let multi_zone = building.is_multi_zone();
+    let mut initial_rng = initial_rng;
 
     let zones: Vec<ZoneState> = building
         .zones
@@ -2693,15 +2689,27 @@ fn initial_zones(
         .enumerate()
         .map(
             |(idx, zone)| -> Result<ZoneState, EnvironmentManagerError> {
-                // Conditioned indoor zones start near the active HVAC
-                // setpoint. Foundation zones start at ground temperature.
-                // Floating indoor, attic, and garage zones start at outdoor
-                // temperature.
+                // Conditioned indoor zones start near their own HVAC setpoint;
+                // the multi-zone path also pins other conditioned non-foundation
+                // kinds. Draws follow canonical zone order so one conditioned
+                // zone takes the identical first draw as the legacy path.
+                // Foundations start at ground temperature and unconditioned
+                // zones at outdoor temperature.
                 let temp = match (zone.kind, zone.conditioning) {
-                    (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Conditioned) => {
-                        default_temp
-                    }
                     (hares_types::SpaceKind::Foundation, _) => ground_temp_c,
+                    (kind, hares_types::Conditioning::Conditioned)
+                        if kind == hares_types::SpaceKind::Indoor || multi_zone =>
+                    {
+                        determine_initial_conditioned_temp_c(
+                            building,
+                            Some(zone),
+                            outdoor_temp_c,
+                            start_hour,
+                            is_weekend,
+                            &mut initial_rng,
+                            setpoint_deadband_c,
+                        )
+                    }
                     _ => outdoor_temp_c,
                 };
                 let volume_m3 = zone
@@ -2767,12 +2775,38 @@ fn initial_zones(
 /// - No setpoints available → outdoor temperature (free-float zone)
 ///
 /// `start_hour` must be in `[0, 23]` (e.g. from `chrono::DateTime::hour()`).
+#[cfg(test)]
 fn determine_initial_indoor_temp_c(
     building: &Building,
     outdoor_temp_c: f64,
     start_hour: usize,
     is_weekend: bool,
-    mut initial_rng: Option<ChaCha8Rng>,
+    initial_rng: Option<ChaCha8Rng>,
+    setpoint_deadband_c: Option<f64>,
+) -> f64 {
+    let mut rng = initial_rng;
+    determine_initial_conditioned_temp_c(
+        building,
+        None,
+        outdoor_temp_c,
+        start_hour,
+        is_weekend,
+        &mut rng,
+        setpoint_deadband_c,
+    )
+}
+
+/// Initializes one conditioned zone from its own declared setpoints when it
+/// carries them, falling back to the building's start-hour profile otherwise.
+/// The shared RNG draws once per conditioned zone in canonical zone order, so
+/// the single-conditioned-zone path consumes exactly the same first draw.
+fn determine_initial_conditioned_temp_c(
+    building: &Building,
+    zone: Option<&hares_input::hpxml::Zone>,
+    outdoor_temp_c: f64,
+    start_hour: usize,
+    is_weekend: bool,
+    initial_rng: &mut Option<ChaCha8Rng>,
     setpoint_deadband_c: Option<f64>,
 ) -> f64 {
     debug_assert!(start_hour <= 23, "start_hour out of range: {start_hour}");
@@ -2783,7 +2817,7 @@ fn determine_initial_indoor_temp_c(
     // comfort start, it is the off-state leaking into the initial condition.
     let comfort_setpoint =
         |sp: Option<f64>, disabled: f64| -> Option<f64> { sp.filter(|&value| value != disabled) };
-    let (heating_sp, cooling_sp) = if is_weekend {
+    let profile = if is_weekend {
         (
             comfort_setpoint(
                 building
@@ -2842,6 +2876,14 @@ fn determine_initial_indoor_temp_c(
             ),
         )
     };
+    let heating_sp = zone
+        .and_then(|zone| zone.heating_setpoint_c)
+        .map(|value| comfort_setpoint(Some(value), HEATING_DISABLED_SETPOINT_C))
+        .unwrap_or(profile.0);
+    let cooling_sp = zone
+        .and_then(|zone| zone.cooling_setpoint_c)
+        .map(|value| comfort_setpoint(Some(value), COOLING_DISABLED_SETPOINT_C))
+        .unwrap_or(profile.1);
 
     let deadband_c = setpoint_deadband_c.unwrap_or(DEFAULT_SETPOINT_DEADBAND_C);
 
@@ -2868,12 +2910,10 @@ fn determine_initial_indoor_temp_c(
                 } else {
                     c
                 }
+            } else if let Some(rng) = initial_rng.as_mut() {
+                select_with_noise(h, rng)
             } else {
-                if let Some(rng) = initial_rng.as_mut() {
-                    select_with_noise(h, rng)
-                } else {
-                    h
-                }
+                h
             }
         }
         (Some(h), None) => {

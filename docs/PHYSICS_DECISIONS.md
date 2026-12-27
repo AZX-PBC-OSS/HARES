@@ -6693,11 +6693,14 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-10 and `CHECKPOINT_VERSION` is 41 (`HARESFS\0 ENVELOPE_VERSION` stays 3); the
+11 and `CHECKPOINT_VERSION` is 42 (`HARESFS\0 ENVELOPE_VERSION` stays 3); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
-rejected at load with a version-mismatch error and no migration path. Full-year bitwise checkpoint save and restore continuity, zero
+rejected at load with a version-mismatch error and no migration path. The
+global versions advanced to 11 and 42 to persist sorted step-start doorway
+mixing records and per-zone metrics plan/accumulators, with the operator
+factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
 hot-loop allocation, and the fail-closed snapshot validation are pinned in
 `crates/hares-core/tests/checkpoint_resume.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,

@@ -1892,11 +1892,23 @@ pub(crate) fn build_default_solvers(
     // --- ThermalSolverConfig ---
     let mut wiring = StateSpaceWiring::default();
     let indoor = indoor_zone(building, env)?;
+    let multi_zone = building.is_multi_zone();
+    let conditioned_zone_ids: Vec<hares_types::ZoneId> = building
+        .zones
+        .iter()
+        .enumerate()
+        .filter(|(_, zone)| {
+            zone.is_conditioned()
+                && zone.kind != hares_types::SpaceKind::Foundation
+                && (zone.kind == hares_types::SpaceKind::Indoor || multi_zone)
+        })
+        .filter_map(|(idx, _)| env.zones.get(idx).map(|zone| zone.id))
+        .collect();
     let mut thermal_cfg = ThermalSolverConfig {
         interior_lwr_method,
         soil_diffusivity_m2_per_day: building.soil_diffusivity_m2_per_day,
         ground_domains,
-        multi_zone: building.is_multi_zone(),
+        multi_zone,
         ..ThermalSolverConfig::new(indoor.id)
     };
     thermal_cfg.doorways = build_doorway_configs(building, env, schedule_column_index)?;
@@ -3204,8 +3216,16 @@ pub(crate) fn build_default_solvers(
     }
 
     let initial_temp = indoor.temperature_c;
-    let thermal_solver = ThermalSolver::new(model, wiring, thermal_cfg, dt_s, env, initial_temp)
-        .map_err(|err| HaresError::Envelope(format!("thermal solver init failed: {err}")))?;
+    let thermal_solver = ThermalSolver::new_with_conditioned_zones(
+        model,
+        wiring,
+        thermal_cfg,
+        dt_s,
+        env,
+        initial_temp,
+        &conditioned_zone_ids,
+    )
+    .map_err(|err| HaresError::Envelope(format!("thermal solver init failed: {err}")))?;
 
     let humidity_solver = HumiditySolver::new(HumiditySolverConfig::default(), env);
     let electrical_solver = ElectricalSolver::new(ElectricalSolverConfig::default())

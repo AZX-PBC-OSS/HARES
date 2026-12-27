@@ -353,7 +353,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 41).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 42).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -551,7 +551,7 @@ temperature; non-annual weather history takes an
 explicitly labeled approximate harmonic fallback and emits one structured
 `WarningLog` entry naming the day count and fallback. Checkpoints and `SteppableFleet` snapshots
 persist soil temperatures and pending interface state under
-`CHECKPOINT_VERSION` 41 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 10; in JSON the
+`CHECKPOINT_VERSION` 42 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
 two ground-domain temperature vectors are packed little-endian `f64` bit
 patterns in padded standard base64, while postcard keeps the plain binary
 encoding, and checkpoints written by earlier builds are rejected with a
@@ -935,7 +935,7 @@ dwelling resumes the same trajectory as the continuous run.
 equipment roster and its controller metadata instead of restoring equipment
 blobs, resets the building shell state, and clears the transient
 non-addressable count. The six HVAC per-equipment checkpoint versions persist the controller and
-band fields; the current global `CHECKPOINT_VERSION` is `41`.
+band fields; the current global `CHECKPOINT_VERSION` is `42`.
 
 ```python
 dw.queue_end_use_control(

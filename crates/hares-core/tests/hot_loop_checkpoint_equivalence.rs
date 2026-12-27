@@ -377,7 +377,7 @@ fn two_baseboard_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
 fn baseboard_checkpoint_resume_is_bit_identical_and_pins_its_version() {
     const CHECKPOINT_STEP: usize = 2;
     const TAIL_STEPS: usize = 4;
-    const CHECKPOINT_VERSION_PIN: u32 = 41;
+    const CHECKPOINT_VERSION_PIN: u32 = 42;
     const BASEBOARD_CHECKPOINT_VERSION_PIN: u32 = 4;
 
     let (_continuous_dir, mut continuous) = two_baseboard_checkpoint_dwelling();
@@ -458,7 +458,7 @@ fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
 /// bits, with the checkpoint format and both equipment state versions pinned.
 #[test]
 fn mid_bracket_two_stage_ideal_checkpoint_restores_bit_identically() {
-    const CHECKPOINT_VERSION_PIN: u32 = 41;
+    const CHECKPOINT_VERSION_PIN: u32 = 42;
     const AC_CHECKPOINT_VERSION_PIN: u32 = 10;
     const HEATER_CHECKPOINT_VERSION_PIN: u32 = 11;
     const TAIL_STEPS: usize = 4;
@@ -651,7 +651,7 @@ fn overlapping_interlock_checkpoint_resume_is_bit_identical_and_resets_transient
 
 /// A 60 s assembled heat-pump dwelling checkpoints and resumes bitwise, keeps
 /// the legacy `ThermalSnapshot::non_hvac_zone_input_w` round-trip intact at
-/// schema 10, and rejects a corrupt snapshot without changing the next steps.
+/// schema 11, and rejects a corrupt snapshot without changing the next steps.
 #[test]
 fn sixty_second_checkpoint_round_trip_preserves_legacy_snapshot_and_bits() {
     const CHECKPOINT_STEP: usize = 2;
@@ -672,16 +672,16 @@ fn sixty_second_checkpoint_round_trip_preserves_legacy_snapshot_and_bits() {
     let _ = record(&mut continuous, CHECKPOINT_STEP);
     let _ = record(&mut interrupted, CHECKPOINT_STEP);
     let checkpoint = interrupted.save_checkpoint().expect("the checkpoint saves");
-    assert_eq!(checkpoint.format_version, 41);
+    assert_eq!(checkpoint.format_version, 42);
     assert_eq!(checkpoint.format_version, hares_core::CHECKPOINT_VERSION);
     assert_eq!(
         checkpoint.thermal.schema_version,
         hares_envelope::THERMAL_SNAPSHOT_SCHEMA_VERSION
     );
-    assert_eq!(checkpoint.thermal.schema_version, 10);
+    assert_eq!(checkpoint.thermal.schema_version, 11);
     assert!(
         !checkpoint.thermal.non_hvac_zone_input_w.is_empty(),
-        "the legacy ThermalSnapshot::non_hvac_zone_input_w must stay populated at schema 10"
+        "the legacy ThermalSnapshot::non_hvac_zone_input_w must stay populated at schema 11"
     );
     let legacy_snapshot = checkpoint.thermal.non_hvac_zone_input_w.clone();
     for (zone, watts) in &legacy_snapshot {

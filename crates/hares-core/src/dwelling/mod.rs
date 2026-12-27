@@ -8240,26 +8240,44 @@ impl Dwelling {
             let gains = self.thermal_solver.component_gains();
             let step = self.clock.current_step();
             let dt_h = dt_s / SECONDS_PER_HOUR;
-            let (heating_w, cooling_w) = {
-                #[cfg(any(test, debug_assertions))]
-                {
-                    if self.test_hvac_negative_energy_failure {
-                        // Test seam: inject deliberately negative delivered-energy
-                        // values so the invariant checks always produce
-                        // NegativeDeliveredEnergy.
-                        self.test_hvac_negative_energy_failure = false;
-                        (-1000.0, -500.0)
-                    } else {
-                        (gains.hvac_heating_w, gains.hvac_cooling_w)
+            let mut seam_injected = false;
+            #[cfg(any(test, debug_assertions))]
+            if self.test_hvac_negative_energy_failure {
+                self.test_hvac_negative_energy_failure = false;
+                seam_injected = true;
+            }
+            if self.thermal_solver.is_multi_zone() {
+                // Every conditioned zone is checked, using its own per-zone
+                // delivered-energy record. Unconditioned zones and floating
+                // rooms cannot deliver space-conditioning HVAC.
+                for (idx, zone) in self.latest_env.zones.iter().enumerate() {
+                    if !self.zone_is_conditioned.get(idx).copied().unwrap_or(false) {
+                        continue;
                     }
+                    let (heating_w, cooling_w) = if seam_injected && zone.id == indoor_zone {
+                        seam_injected = false;
+                        (-1000.0, -500.0)
+                    } else if let Some((_, zoned)) = gains
+                        .by_zone
+                        .iter()
+                        .find(|(candidate, _)| *candidate == zone.id)
+                    {
+                        (zoned.hvac_heating_w, zoned.hvac_cooling_w)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    checker.check_heating_accumulator(step, zone.id, heating_w, cooling_w, dt_h)?;
+                    checker.check_hvac_power_non_negative(step, zone.id, heating_w, cooling_w)?;
                 }
-                #[cfg(not(any(test, debug_assertions)))]
-                {
+            } else {
+                let (heating_w, cooling_w) = if seam_injected {
+                    (-1000.0, -500.0)
+                } else {
                     (gains.hvac_heating_w, gains.hvac_cooling_w)
-                }
-            };
-            checker.check_heating_accumulator(step, indoor_zone, heating_w, cooling_w, dt_h)?;
-            checker.check_hvac_power_non_negative(step, indoor_zone, heating_w, cooling_w)?;
+                };
+                checker.check_heating_accumulator(step, indoor_zone, heating_w, cooling_w, dt_h)?;
+                checker.check_hvac_power_non_negative(step, indoor_zone, heating_w, cooling_w)?;
+            }
         }
 
         // Moisture balance: mass conservation across the humidity solver.
@@ -15404,6 +15422,7 @@ occupancy = 1.0
         let input = hares_output::CatalogueInput {
             equipment: Vec::new(),
             zones: Vec::new(),
+            zone_metrics: Vec::new(),
             actors: actor_refs
                 .iter()
                 .map(|a| hares_output::CatalogueActor {
@@ -15414,6 +15433,8 @@ occupancy = 1.0
             buses: Vec::new(),
             island_components: Vec::new(),
             has_immediate_transfer: false,
+            multi_zone: false,
+            doorways: Vec::new(),
         };
         let catalogue = hares_output::build_catalogue(&input).expect("the actor catalogue builds");
         let extended = hares_output::build_schema(&catalogue, 0, false);

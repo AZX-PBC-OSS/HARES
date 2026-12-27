@@ -651,7 +651,7 @@ on the one-step target as well as prepared gains do. The late delta is added
 only to a prepared background; an integrated background already contains it.
 The snapshot serializes the prepare port input vector, the late-arrival
 delta, the non-port environmental zone-column injection, and the explicit
-input phase (unprepared, prepared, or integrated, schema 10) for bitwise
+input phase (unprepared, prepared, or integrated, schema 11) for bitwise
 restore; a standalone
 integrate without an immediately preceding prepare does not donate its gains
 as late arrivals to the next prepare's solve or reuse an older baseline. It
@@ -667,9 +667,11 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
 prepare port input vector, late-arrival delta, non-port environmental
-zone-column injection, and input phase all travel in `ThermalSnapshot`
-schema `10`, so a restored `Prepared` or `Integrated` snapshot solves
-bit-identically to the live run without a fresh prepare.
+zone-column injection, input phase, and the sorted step-start doorway
+mixing records all travel in `ThermalSnapshot` schema `11`, so a restored
+`Prepared` or `Integrated` snapshot solves bit-identically to the live run
+without a fresh prepare; the doorway operator factorization is rebuilt on
+restore rather than serialized.
 
 A failed prepare or integrate does not publish its staged input or coupling
 state. Both phases also roll back the checkpointed exterior and interior
@@ -725,6 +727,7 @@ Populated by tracking u-vector sums before/after each application phase:
 | `duct_loss_w`          | Active-direction DuctLoss diagnostic summed per zone, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling) |
 | `infiltration_by_zone` | Per-zone infiltration sensible at `T_z^{n+1}` |
 | `interior_lwr_by_zone` | Per-zone interior LWR from accumulation       |
+| `by_zone` | Sorted per-zone wall/floor/roof/window/internal-mass/interzone, infiltration, ventilation, interior-LWR, internal-gain, HVAC, and air-balance-residual records; the legacy fields mirrored by these records are single-zone indoor aliases or multi-zone sums |
 
 Accessible via `solver.component_gains()`.
 

@@ -139,6 +139,21 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
     fn map(m: &BTreeMap<String, f64>) -> BTreeMap<String, u64> {
         m.iter().map(|(k, v)| (k.clone(), bits(*v))).collect()
     }
+    fn envelope_bits(loads: &hares_output::metrics::EnvelopeComponentLoadsKwh) -> [u64; 11] {
+        [
+            bits(loads.window_solar_kwh),
+            bits(loads.window_conduction_kwh),
+            bits(loads.opaque_conduction_kwh),
+            bits(loads.internal_mass_kwh),
+            bits(loads.interior_lwr_kwh),
+            bits(loads.infiltration_kwh),
+            bits(loads.ventilation_kwh),
+            bits(loads.hvac_heating_kwh),
+            bits(loads.hvac_cooling_kwh),
+            bits(loads.internal_gains_kwh),
+            bits(loads.duct_loss_kwh),
+        ]
+    }
     let (x, y) = (&a.total_energy_kwh, &b.total_energy_kwh);
     assert_eq!(
         bits(x.net_energy_kwh),
@@ -217,38 +232,11 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
     match (&a.envelope_loads_kwh, &b.envelope_loads_kwh) {
         (None, None) => {}
         (Some(x), Some(y)) => {
-            let pairs = [
-                (x.window_solar_kwh, y.window_solar_kwh, "window_solar_kwh"),
-                (
-                    x.window_conduction_kwh,
-                    y.window_conduction_kwh,
-                    "window_conduction_kwh",
-                ),
-                (
-                    x.opaque_conduction_kwh,
-                    y.opaque_conduction_kwh,
-                    "opaque_conduction_kwh",
-                ),
-                (
-                    x.internal_mass_kwh,
-                    y.internal_mass_kwh,
-                    "internal_mass_kwh",
-                ),
-                (x.interior_lwr_kwh, y.interior_lwr_kwh, "interior_lwr_kwh"),
-                (x.infiltration_kwh, y.infiltration_kwh, "infiltration_kwh"),
-                (x.ventilation_kwh, y.ventilation_kwh, "ventilation_kwh"),
-                (x.hvac_heating_kwh, y.hvac_heating_kwh, "hvac_heating_kwh"),
-                (x.hvac_cooling_kwh, y.hvac_cooling_kwh, "hvac_cooling_kwh"),
-                (
-                    x.internal_gains_kwh,
-                    y.internal_gains_kwh,
-                    "internal_gains_kwh",
-                ),
-                (x.duct_loss_kwh, y.duct_loss_kwh, "duct_loss_kwh"),
-            ];
-            for (lx, ly, name) in pairs {
-                assert_eq!(bits(lx), bits(ly), "{context}: {name}");
-            }
+            assert_eq!(
+                envelope_bits(x),
+                envelope_bits(y),
+                "{context}: envelope loads"
+            );
         }
         _ => panic!("{context}: envelope loads present on one side only"),
     }
@@ -326,6 +314,62 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
         }
         _ => panic!("{context}: gas energy present on one side only"),
     }
+
+    assert_eq!(
+        a.zone_metrics.len(),
+        b.zone_metrics.len(),
+        "{context}: per-zone metric count"
+    );
+    for (zone_key, x) in &a.zone_metrics {
+        let y = b
+            .zone_metrics
+            .get(zone_key)
+            .unwrap_or_else(|| panic!("{context}: missing metrics for zone '{zone_key}'"));
+        assert_eq!(x.zone_key, y.zone_key, "{context}: zone key");
+        assert_eq!(x.display_name, y.display_name, "{context}: zone label");
+        assert_eq!(
+            bits(x.floor_area_m2),
+            bits(y.floor_area_m2),
+            "{context}: zone floor area"
+        );
+        assert_eq!(
+            x.is_conditioned, y.is_conditioned,
+            "{context}: zone conditioning"
+        );
+        assert_eq!(
+            x.served_by_hvac, y.served_by_hvac,
+            "{context}: zone HVAC service"
+        );
+        for (left, right) in [
+            (x.mean_temp_c, y.mean_temp_c),
+            (x.min_temp_c, y.min_temp_c),
+            (x.max_temp_c, y.max_temp_c),
+        ] {
+            assert_eq!(bits(left), bits(right), "{context}: zone temperature");
+        }
+        for (left, right) in [
+            (x.comfort_hours, y.comfort_hours),
+            (x.unmet_load_hours, y.unmet_load_hours),
+            (x.unmet_heating_hours, y.unmet_heating_hours),
+            (x.unmet_cooling_hours, y.unmet_cooling_hours),
+        ] {
+            assert_eq!(opt(left), opt(right), "{context}: zone hours");
+        }
+        match (&x.envelope_loads_kwh, &y.envelope_loads_kwh) {
+            (None, None) => {}
+            (Some(left), Some(right)) => assert_eq!(
+                envelope_bits(left),
+                envelope_bits(right),
+                "{context}: zone envelope loads"
+            ),
+            _ => panic!("{context}: zone envelope loads present on one side only"),
+        }
+    }
+    assert_eq!(
+        opt(a.worst_zone_unmet_load_hours),
+        opt(b.worst_zone_unmet_load_hours),
+        "{context}: worst zone unmet hours"
+    );
 }
 
 /// Reads a published parquet report back into its batches.
@@ -484,6 +528,164 @@ fn metrics_from_table_matches_in_run_metrics() {
         &RunMetrics::from(from_table),
         in_run,
         "the table feed scores the run's own metrics",
+    );
+}
+
+/// A multi-zone run's own table carries the same roster-frozen zone metadata
+/// and per-zone inputs as the live accumulator, so both feeds finalize the
+/// same per-zone and area-weighted metrics.
+#[test]
+fn metrics_from_multi_zone_table_matches_in_run_metrics() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("multi_zone_table.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.75
+
+[[occupancy]]
+zone_key = "study"
+share = 0.25
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 7200
+output_chunk_size = 64
+master_seed = 11
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 8 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 8.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write multi-zone TOML");
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("multi-zone dwelling builds");
+    let catalogue = dwelling.catalogue();
+    let result = dwelling.simulate().expect("multi-zone run completes");
+    let in_run = result.metrics.as_ref().expect("the run requested metrics");
+    assert_eq!(in_run.zone_metrics.len(), 3);
+    let batches = result.reports[0].batches().to_vec();
+
+    let from_table = metrics_from_table(&batches, &catalogue, Duration::seconds(3600), None)
+        .expect("the multi-zone run's own table scores");
+    assert_run_metrics_bitwise_equal(
+        &RunMetrics::from(from_table),
+        in_run,
+        "the table feed scores the multi-zone run's own metrics",
+    );
+
+    let batch = &batches[0];
+    let batch_schema = batch.schema();
+    let keep: Vec<usize> = (0..batch.num_columns())
+        .filter(|&index| {
+            let name = batch_schema.field(index).name();
+            !(name.starts_with("Scheduled Cooling Setpoint - ")
+                || name.starts_with("Runtime Cooling Setpoint - "))
+        })
+        .collect();
+    let heating_only = RecordBatch::try_new(
+        Arc::new(Schema::new(
+            keep.iter()
+                .map(|&index| batch_schema.field(index).clone())
+                .collect::<Vec<_>>(),
+        )),
+        keep.iter()
+            .map(|&index| batch.column(index).clone())
+            .collect::<Vec<ArrayRef>>(),
+    )
+    .expect("the heating-only projection builds");
+    let err = metrics_from_table(&[heating_only], &catalogue, Duration::seconds(3600), None)
+        .expect_err("a dual-axis zone cannot silently lose its cooling telemetry");
+    assert!(
+        matches!(err, MetricsError::MissingRequiredColumn(_)),
+        "the missing cooling axis is a typed refusal: {err}"
+    );
+
+    let variable_json = serde_json::to_string(catalogue.variables())
+        .expect("the multi-zone catalogue's variables serialize");
+    let defs: Vec<hares_output::VariableDef> =
+        serde_json::from_str(&variable_json).expect("the variable JSON parses");
+    let without_zone_metadata = hares_output::Catalogue::from_defs(defs)
+        .expect("the public variable-only JSON round trip rebuilds the catalogue");
+    let err = metrics_from_table(
+        &batches,
+        &without_zone_metadata,
+        Duration::seconds(3600),
+        None,
+    )
+    .expect_err("multi-zone tables cannot silently fall back to the legacy summary");
+    assert!(
+        matches!(err, MetricsError::MissingRequiredColumn(_)),
+        "missing zone metadata is a typed refusal: {err}"
     );
 }
 

@@ -556,3 +556,184 @@ fn a_runtime_setpoint_override_drives_the_metrics() {
         "the 30 C runtime override must record unmet hours, got {unmet}"
     );
 }
+
+/// A real multi-zone synthetic run reports per-zone metrics for every modelled
+/// zone: conditioned served and unserved zones carry comfort/unmet hours,
+/// floating unconditioned rooms carry `None`, and the dwelling summary is the
+/// conditioned-floor-area-weighted mean with the worst zone reported.
+#[test]
+fn multi_zone_run_reports_zone_metrics_and_area_weighted_summary() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("multi_zone_metrics.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+
+[[zones]]
+key = "attic"
+kind = "attic"
+conditioning = "conditioned"
+display_name = "Attic"
+floor_area_m2 = 10.0
+volume_m3 = 27.0
+heating_setpoint_c = 19.0
+cooling_setpoint_c = 25.0
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.75
+
+[[occupancy]]
+zone_key = "study"
+share = 0.25
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 10800
+output_chunk_size = 64
+master_seed = 11
+metrics = true
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 58.0
+zone_volume_m3 = 156.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 8.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write multi-zone metrics TOML");
+
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("multi-zone dwelling builds");
+    let result = dwelling.simulate().expect("multi-zone run completes");
+    let metrics = result.metrics.as_ref().expect("metrics requested");
+
+    assert_eq!(metrics.zone_metrics.len(), 4);
+    let living = metrics
+        .zone_metrics
+        .get("living")
+        .expect("living metrics entry");
+    assert_eq!(living.display_name, "Living");
+    assert_eq!(living.floor_area_m2, 24.0);
+    assert!(living.is_conditioned);
+    assert!(living.served_by_hvac);
+    assert!(living.comfort_hours.is_some());
+    assert!(living.unmet_load_hours.is_some());
+    assert!(living.min_temp_c <= living.mean_temp_c);
+    assert!(living.mean_temp_c <= living.max_temp_c);
+
+    let study = metrics
+        .zone_metrics
+        .get("study")
+        .expect("study metrics entry");
+    assert!(study.is_conditioned);
+    assert!(!study.served_by_hvac);
+    assert!(
+        study.comfort_hours.is_some() && study.unmet_load_hours.is_some(),
+        "an unserved conditioned zone with declared setpoints still scores its band"
+    );
+    assert_eq!(
+        study.comfort_hours.unwrap() + study.unmet_load_hours.unwrap(),
+        metrics.simulation_duration_hours
+    );
+
+    let sunroom = metrics
+        .zone_metrics
+        .get("sunroom")
+        .expect("sunroom metrics entry");
+    assert!(!sunroom.is_conditioned);
+    assert!(!sunroom.served_by_hvac);
+    assert_eq!(sunroom.comfort_hours, None);
+    assert_eq!(sunroom.unmet_load_hours, None);
+    assert_eq!(sunroom.unmet_heating_hours, None);
+    assert_eq!(sunroom.unmet_cooling_hours, None);
+
+    let attic = metrics
+        .zone_metrics
+        .get("attic")
+        .expect("attic metrics entry");
+    assert!(attic.is_conditioned);
+    assert!(!attic.served_by_hvac);
+    assert!(
+        attic.comfort_hours.is_some() && attic.unmet_load_hours.is_some(),
+        "a conditioned non-indoor zone with declared setpoints is eligible for band scoring"
+    );
+
+    let expected_comfort = (24.0 * living.comfort_hours.unwrap()
+        + 16.0 * study.comfort_hours.unwrap()
+        + 10.0 * attic.comfort_hours.unwrap())
+        / 50.0;
+    let expected_unmet = (24.0 * living.unmet_load_hours.unwrap()
+        + 16.0 * study.unmet_load_hours.unwrap()
+        + 10.0 * attic.unmet_load_hours.unwrap())
+        / 50.0;
+    assert!((metrics.comfort_hours.unwrap() - expected_comfort).abs() < 1e-12);
+    assert!((metrics.unmet_load_hours.unwrap() - expected_unmet).abs() < 1e-12);
+    assert_eq!(
+        metrics.worst_zone_unmet_load_hours,
+        Some(
+            living
+                .unmet_load_hours
+                .unwrap()
+                .max(study.unmet_load_hours.unwrap())
+                .max(attic.unmet_load_hours.unwrap())
+        )
+    );
+}

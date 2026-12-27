@@ -1064,7 +1064,16 @@ impl Dwelling {
         let fresh_metrics = if self.sim_config.metrics
             && (self.run_result.is_some() || self.clock.current_step() > 0)
         {
-            self.build_metrics_calculator(&self.roster.union_schema, &self.roster.catalogue)?
+            let equipment: Vec<&dyn hares_equipment::Equipment> = self
+                .equipment
+                .iter()
+                .map(|equipment| equipment.as_ref())
+                .collect();
+            self.build_metrics_calculator(
+                &equipment,
+                &self.roster.union_schema,
+                &self.roster.catalogue,
+            )?
         } else {
             None
         };

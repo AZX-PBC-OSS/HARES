@@ -77,7 +77,13 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 /// face map so a same-shaped domain reordering cannot be restored into the
 /// wrong HARES coupling. A restored run resumes the two-way soil coupling
 /// bit-for-bit.
-pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 10;
+///
+/// v11: the snapshot carries the step-start frozen doorway mixing records
+/// (connection identity, endpoints, conductance, dry-air mass flow,
+/// volumetric flow, and open fraction) sorted by connection id. The doorway
+/// factorization is rebuilt deterministically on restore, so a direct
+/// post-restore simultaneous ideal solve reproduces the continuous run.
+pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 11;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
 /// port baseline, and the late-arrival delta).
@@ -110,6 +116,30 @@ pub struct GroundDomainSnapshot {
     pub faces: Vec<FoundationFace>,
     /// Soil cell temperatures and pending interface temperatures.
     pub state: GroundDomainState,
+}
+
+/// One step-start frozen doorway mixing record carried by a [`ThermalSnapshot`].
+///
+/// Records are serialized sorted by `connection_id`. The connection endpoints
+/// and identifiers are validated against the solver's configured doorways
+/// before any state is restored, so a snapshot cannot attach a textbook
+/// conductance to a different pair of zones.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MixingSnapshotRecord {
+    /// Stable connection identifier.
+    pub connection_id: String,
+    /// Zone on the from side of the connection.
+    pub from_zone: ZoneId,
+    /// Zone on the to side of the connection.
+    pub to_zone: ZoneId,
+    /// Frozen sensible mixing conductance [W/K].
+    pub h_mix_w_k: f64,
+    /// Dry-air mass flow [kg_da/s].
+    pub mass_flow_kg_s: f64,
+    /// One-way volumetric exchange flow [m^3/s].
+    pub volume_flow_m3_s: f64,
+    /// Opening fraction at the frozen step start, in [0, 1].
+    pub open_fraction: f64,
 }
 
 /// Captured thermal state for checkpoint save/restore: every piece of
@@ -201,6 +231,12 @@ pub struct ThermalSnapshot {
     /// of failing on the new field first.
     #[serde(default)]
     pub ground_domains: Vec<GroundDomainSnapshot>,
+    /// Step-start frozen doorway mixing records sorted by `connection_id`.
+    /// Empty when the solver has no configured doorways. The default lets a
+    /// pre-v11 payload reach the schema-version check instead of failing on
+    /// the new field first.
+    #[serde(default)]
+    pub last_mixing: Vec<MixingSnapshotRecord>,
 }
 
 /// Upper bound on the reference temperatures a restored coupling may carry
@@ -322,7 +358,28 @@ impl ThermalSolver {
             natural_ventilation_open_fraction_override: self
                 .natural_ventilation_open_fraction_override,
             ground_domains: self.ground_system.snapshot_states(),
+            last_mixing: self.mixing_snapshot_records(),
         }
+    }
+
+    /// The step-start doorway mixing records in deterministic connection-id
+    /// order, the snapshot's persisted form.
+    fn mixing_snapshot_records(&self) -> Vec<MixingSnapshotRecord> {
+        let mut records: Vec<MixingSnapshotRecord> = self
+            .last_mixing
+            .iter()
+            .map(|record| MixingSnapshotRecord {
+                connection_id: record.connection_id.clone(),
+                from_zone: record.from_zone,
+                to_zone: record.to_zone,
+                h_mix_w_k: record.sensible_conductance_w_k,
+                mass_flow_kg_s: record.mass_flow_kg_s,
+                volume_flow_m3_s: record.volume_flow_m3_s,
+                open_fraction: record.open_fraction,
+            })
+            .collect();
+        records.sort_by(|a, b| a.connection_id.cmp(&b.connection_id));
+        records
     }
 
     /// Checks that `snap` describes a state this solver can hold: its
@@ -432,6 +489,7 @@ impl ThermalSolver {
                 }
             }
         }
+        self.validate_mixing_snapshot(snap)?;
         validate_recovery_efficiencies(
             snap.sensible_recovery_efficiency,
             snap.latent_recovery_efficiency,
@@ -502,6 +560,15 @@ impl ThermalSolver {
                         .as_ref()
                         .is_some_and(|diag| !diag.is_empty()),
                 ),
+                (
+                    "last_mixing",
+                    snap.last_mixing.iter().any(|record| {
+                        record.h_mix_w_k != 0.0
+                            || record.mass_flow_kg_s != 0.0
+                            || record.volume_flow_m3_s != 0.0
+                            || record.open_fraction != 0.0
+                    }),
+                ),
             ] {
                 if non_empty {
                     return Err(invalid(format!(
@@ -526,6 +593,203 @@ impl ThermalSolver {
                     )));
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Validates the snapshot's persisted doorway mixing records against
+    /// this solver's configured doorways before any state mutates: the set
+    /// must match one-to-one by connection id, records must be strictly
+    /// sorted by id, every endpoint must match the configured connection's
+    /// zones, and every flow, conductance, and fraction must be finite and in
+    /// its physical domain. Finally a clone of the solver proves the restored
+    /// doorway operator factorizes and remains solvable, so a corrupt
+    /// conductance cannot fail midway through a later step.
+    fn validate_mixing_snapshot(&self, snap: &ThermalSnapshot) -> Result<()> {
+        let configured = &self.doorway_connections;
+        if snap.last_mixing.len() != configured.len() {
+            return Err(invalid(format!(
+                "last_mixing carries {} records, but this solver configures {} doorway connection(s)",
+                snap.last_mixing.len(),
+                configured.len()
+            )));
+        }
+        let mut previous_id: Option<&str> = None;
+        for (i, record) in snap.last_mixing.iter().enumerate() {
+            let connection = configured
+                .iter()
+                .find(|connection| connection.connection_id == record.connection_id)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "last_mixing[{i}] names unknown doorway connection '{}'",
+                        record.connection_id
+                    ))
+                })?;
+            if let Some(previous) = previous_id
+                && previous >= record.connection_id.as_str()
+            {
+                return Err(invalid(format!(
+                    "last_mixing is not in strictly increasing connection-id order at index {i}: '{previous}' then '{}'",
+                    record.connection_id
+                )));
+            }
+            previous_id = Some(record.connection_id.as_str());
+            if record.from_zone == record.to_zone {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}') connects zone {} to itself",
+                    record.connection_id, record.from_zone.0
+                )));
+            }
+            if record.from_zone != connection.zone_a || record.to_zone != connection.zone_b {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}') connects zones {} -> {}, but the configured doorway connects {} -> {}",
+                    record.connection_id,
+                    record.from_zone.0,
+                    record.to_zone.0,
+                    connection.zone_a.0,
+                    connection.zone_b.0
+                )));
+            }
+            if !self
+                .wiring
+                .zone_state_indices
+                .contains_key(&record.from_zone)
+                || !self.wiring.zone_state_indices.contains_key(&record.to_zone)
+            {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}') names an endpoint zone this solver does not solve",
+                    record.connection_id
+                )));
+            }
+            if !record.h_mix_w_k.is_finite() || record.h_mix_w_k < 0.0 {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}'): h_mix_w_k must be finite and non-negative, got {}",
+                    record.connection_id, record.h_mix_w_k
+                )));
+            }
+            if !record.mass_flow_kg_s.is_finite() || record.mass_flow_kg_s < 0.0 {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}'): mass_flow_kg_s must be finite and non-negative, got {}",
+                    record.connection_id, record.mass_flow_kg_s
+                )));
+            }
+            if !record.volume_flow_m3_s.is_finite() || record.volume_flow_m3_s < 0.0 {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}'): volume_flow_m3_s must be finite and non-negative, got {}",
+                    record.connection_id, record.volume_flow_m3_s
+                )));
+            }
+            if !record.open_fraction.is_finite() || !(0.0..=1.0).contains(&record.open_fraction) {
+                return Err(invalid(format!(
+                    "last_mixing[{i}] ('{}'): open_fraction must be finite and in [0, 1], got {}",
+                    record.connection_id, record.open_fraction
+                )));
+            }
+        }
+        if configured.is_empty() {
+            return Ok(());
+        }
+        // Prove the restored doorway operator factorizes without touching the
+        // live solver state: restore the snapshot's numeric doorway fields on
+        // a throwaway clone and build the cached operator there.
+        let mut probe = self.clone();
+        probe.x.copy_from_slice(&snap.x);
+        probe.last_u.copy_from_slice(&snap.last_u);
+        probe.active_flow_model = snap.active_flow_model;
+        probe.last_coupling.clone_from(&snap.last_coupling);
+        probe.coupling_buf.clone_from(&snap.last_coupling);
+        probe.raw_coupling_buf.clear();
+        probe.coupling_is_inert = false;
+        probe.ensure_coupling_buffer_capacities();
+        match &snap.last_diag_coupling {
+            Some(diag) => {
+                probe.diag_coupling_buf.clone_from(diag);
+                probe.last_diag_coupling = Some(diag.clone());
+            }
+            None => {
+                probe.diag_coupling_buf.clear();
+                probe.last_diag_coupling = None;
+            }
+        }
+        probe.apply_mixing_snapshot(&snap.last_mixing)?;
+        probe.invalidate_woodbury_factorization();
+        probe.invalidate_doorway_operator();
+        probe
+            .ensure_doorway_operator()
+            .map_err(|err| invalid(format!("restored doorway operator is invalid: {err}")))?;
+        // Prove the restored mixing operator still leaves every zone's ideal
+        // capacity gain finite and solvable: a corrupt huge conductance must
+        // fail here rather than inside the first post-restore solve.
+        let n_states = probe.model.state_dim();
+        let zone_solves = probe.zone_solve_indices.clone();
+        for (zone, input_idx, output_idx) in zone_solves {
+            let (raw, uncoupled) = {
+                let active = probe.active_flow_model;
+                let model = match active {
+                    Some(idx) => &probe.config.ventilation.flow_models[idx].model,
+                    None => &probe.model,
+                };
+                let b_eff = model.b_eff();
+                let raw = nalgebra::DVector::from_fn(n_states, |row, _| b_eff[(row, input_idx)]);
+                let zero_damping = nalgebra::DVector::zeros(n_states);
+                let mut gain_scratch = nalgebra::DVector::zeros(n_states);
+                let uncoupled = model.identity_coupled_effective_gain(
+                    output_idx,
+                    input_idx,
+                    &zero_damping,
+                    &mut gain_scratch,
+                );
+                (raw, uncoupled)
+            };
+            let mut response = nalgebra::DVector::zeros(n_states);
+            probe
+                .combined_linear_response_into(&raw, &mut response)
+                .map_err(|err| invalid(format!("restored doorway mixing is unsolvable: {err}")))?;
+            let gain = response[output_idx];
+            if !gain.is_finite() {
+                return Err(invalid(format!(
+                    "restored doorway mixing damps zone {zone:?}'s ideal-capacity gain to a non-finite value"
+                )));
+            }
+            if uncoupled.abs() > ZERO_GAIN_EPSILON && gain.abs() <= ZERO_GAIN_EPSILON {
+                return Err(invalid(format!(
+                    "restored doorway mixing damps zone {zone:?}'s ideal-capacity gain to {gain}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Installs validated snapshot mixing records onto this solver in the
+    /// configured doorway order, seeding the transactional save buffer and
+    /// recomputing the committed sensible flows from the restored state.
+    fn apply_mixing_snapshot(&mut self, records: &[MixingSnapshotRecord]) -> Result<()> {
+        for (index, connection) in self.doorway_connections.iter().enumerate() {
+            let record = records
+                .iter()
+                .find(|record| record.connection_id == connection.connection_id)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "last_mixing is missing configured doorway '{}'",
+                        connection.connection_id
+                    ))
+                })?;
+            self.last_mixing[index] = crate::interzone_mixing::InterzoneMixingRecord {
+                connection_id: connection.connection_id.clone(),
+                from_zone: connection.zone_a,
+                to_zone: connection.zone_b,
+                open_fraction: record.open_fraction,
+                volume_flow_m3_s: record.volume_flow_m3_s,
+                mass_flow_kg_s: record.mass_flow_kg_s,
+                sensible_conductance_w_k: record.h_mix_w_k,
+            };
+        }
+        self.doorway_mixing_save_buf.clone_from(&self.last_mixing);
+        for index in 0..self.doorway_connections.len() {
+            let connection = &self.doorway_connections[index];
+            let h_mix = self.last_mixing[index].sensible_conductance_w_k;
+            self.doorway_sensible_w_buf[index] =
+                h_mix * (self.x[connection.state_a] - self.x[connection.state_b]);
         }
         Ok(())
     }
@@ -843,8 +1107,13 @@ impl ThermalSolver {
                 self.last_diag_coupling = None;
             }
         }
+        self.apply_mixing_snapshot(&snap.last_mixing)?;
         self.invalidate_woodbury_factorization();
         self.invalidate_doorway_operator();
+        if !self.doorway_connections.is_empty() {
+            self.ensure_doorway_operator()
+                .map_err(|err| invalid(err.to_string()))?;
+        }
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self

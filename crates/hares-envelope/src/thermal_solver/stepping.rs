@@ -3055,66 +3055,71 @@ impl ThermalSolver {
         // effective input vector and includes the zone column's within-step
         // absorption, so both free-floating and conditioned steps close to
         // machine precision.
-        if let Some((zone_state_idx, c_zone, zone_input_idx)) = self.indoor_zone_balance_indices
-            && !self.active_zone_exchange_row().row_w.is_empty()
-            && zone_state_idx < self.x.len()
-            && zone_state_idx < self.rhs_buf.len()
-            && zone_input_idx < u.len()
-        {
-            // After the swap, self.x is T_next and self.rhs_buf is T_prev.
-            let t_prev = self.rhs_buf[zone_state_idx];
-            let t_next = self.x[zone_state_idx];
-            let stored_w = c_zone * (t_next - t_prev) / self.dt_s;
-            // Exact RC exchange into zone air (all matrix paths) for the active
-            // model variant: the discrete operator's own row, so a scheduled
-            // forced-flow step closes against the matrices that moved it.
-            let exchange = self.active_zone_exchange_row();
-            let mut exchange_w: f64 = exchange
-                .row_w
-                .iter()
-                .zip(self.rhs_buf.iter())
-                .map(|(c, t)| c * t)
-                .sum();
-            for &(col, coeff) in &exchange.env_col_coeffs {
-                if col < u.len() {
-                    exchange_w += coeff * u[col];
-                }
-            }
-            let scale = c_zone / self.dt_s;
+        if !self.zone_energy_balance_specs.is_empty() {
             let n_states = self.model.state_dim();
-            let mut doorway_response = 0.0;
-            if self.doorway_operator_active {
-                for (edge, connection) in self.doorway_connections.iter().enumerate() {
-                    let h_mix = self.last_mixing[edge].sensible_conductance_w_k;
-                    let injection_w =
-                        h_mix * (self.x[connection.state_b] - self.x[connection.state_a]);
-                    doorway_response +=
-                        self.doorway_g_buf[edge * n_states + zone_state_idx] * injection_w;
-                }
-            }
-            if self.diag_coupling_buf.is_empty() {
-                // Full-column Woodbury closure. The step is
-                // `x_next = A_d x_prev + B_d (u + sum_k q_k e_{c_k})`, so the
-                // committed coupling corrections are absorbed into the
-                // effective input vector. Splitting the zone's own column out
-                // makes the direct zone-air injection explicit and leaves the
-                // remaining matrix and coupling terms in the exchange.
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
+            self.zone_balance_residual_buf.clear();
+            let active = self.active_flow_model;
+            let rows = match active {
+                Some(idx) => &self.zone_exchange_rows[idx + 1],
+                None => &self.zone_exchange_rows[0],
+            };
+            for &(zone, zone_state_idx, c_zone, zone_input_idx) in &self.zone_energy_balance_specs {
+                let Some(exchange) = rows.iter().find(|(z, _)| *z == zone).map(|(_, r)| r) else {
+                    continue;
                 };
-                let b_row = model.b_eff().row(zone_state_idx);
-                let committed_q = self.woodbury_scratch.committed_q();
-                let mut q_zone = 0.0;
-                let mut q_other_exchange = 0.0;
-                for (cc, &q_k) in self.coupling_buf.iter().zip(committed_q) {
-                    if cc.input_col == zone_input_idx {
-                        q_zone += q_k;
-                    } else if cc.input_col < b_row.len() {
-                        q_other_exchange += q_k * b_row[cc.input_col];
+                if exchange.row_w.is_empty()
+                    || zone_state_idx >= self.x.len()
+                    || zone_state_idx >= self.rhs_buf.len()
+                    || zone_input_idx >= u.len()
+                {
+                    continue;
+                }
+                // After the swap, self.x is T_next and self.rhs_buf is T_prev.
+                let t_prev = self.rhs_buf[zone_state_idx];
+                let t_next = self.x[zone_state_idx];
+                let stored_w = c_zone * (t_next - t_prev) / self.dt_s;
+                // Exact RC exchange into zone air (all matrix paths) for the
+                // active model variant: the discrete operator's own row, so a
+                // scheduled forced-flow step closes against the matrices that
+                // moved it.
+                let mut exchange_w: f64 = exchange
+                    .row_w
+                    .iter()
+                    .zip(self.rhs_buf.iter())
+                    .map(|(c, t)| c * t)
+                    .sum();
+                for &(col, coeff) in &exchange.env_col_coeffs {
+                    if col < u.len() {
+                        exchange_w += coeff * u[col];
                     }
                 }
-                self.component_gains.zone_air_balance_residual_w =
+                let scale = c_zone / self.dt_s;
+                let mut doorway_response = 0.0;
+                if self.doorway_operator_active {
+                    for (edge, connection) in self.doorway_connections.iter().enumerate() {
+                        let h_mix = self.last_mixing[edge].sensible_conductance_w_k;
+                        let injection_w =
+                            h_mix * (self.x[connection.state_b] - self.x[connection.state_a]);
+                        doorway_response +=
+                            self.doorway_g_buf[edge * n_states + zone_state_idx] * injection_w;
+                    }
+                }
+                let mut residual = if self.diag_coupling_buf.is_empty() {
+                    let model = match active {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    let b_row = model.b_eff().row(zone_state_idx);
+                    let committed_q = self.woodbury_scratch.committed_q();
+                    let mut q_zone = 0.0;
+                    let mut q_other_exchange = 0.0;
+                    for (cc, &q_k) in self.coupling_buf.iter().zip(committed_q) {
+                        if cc.input_col == zone_input_idx {
+                            q_zone += q_k;
+                        } else if cc.input_col < b_row.len() {
+                            q_other_exchange += q_k * b_row[cc.input_col];
+                        }
+                    }
                     woodbury_zone_air_balance_residual_w(
                         c_zone,
                         self.dt_s,
@@ -3125,36 +3130,43 @@ impl ThermalSolver {
                         u[zone_input_idx],
                         q_zone,
                         q_other_exchange,
-                    );
-            } else {
-                // Legacy PerStepTarp diagonal operator:
-                // `(I + D)·x_base = (N − D)·x_prev + B_eff·u + f`, so each
-                // entry `(idx, d, f)` at this node contributes
-                // `scale·(f − d·(t_prev + t_base))` to the fixed-operator
-                // storage. The doorway response is added separately below.
-                let t_base = t_next - doorway_response;
-                let coupled_w: f64 = self
-                    .legacy_coupling_buf
-                    .iter()
-                    .filter(|&&(idx, _, _)| idx == zone_state_idx)
-                    .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_base)))
-                    .sum();
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
+                    )
+                } else {
+                    let t_base = t_next - doorway_response;
+                    let coupled_w: f64 = self
+                        .legacy_coupling_buf
+                        .iter()
+                        .filter(|&&(idx, _, _)| idx == zone_state_idx)
+                        .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_base)))
+                        .sum();
+                    let model = match active {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    let b_zz = model.b_eff()[(zone_state_idx, zone_input_idx)];
+                    let direct_input_w =
+                        u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
+                    let terms_w = direct_input_w + exchange_w + coupled_w;
+                    stored_w - terms_w
                 };
-                let b_zz = model.b_eff()[(zone_state_idx, zone_input_idx)];
-                // The direct zone input has the same within-step RC absorption
-                // as in the Woodbury branch, alongside the diagonal terms.
-                let direct_input_w = u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
-                let terms_w = direct_input_w + exchange_w + coupled_w;
-                self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+                if self.doorway_operator_active {
+                    residual -= scale * doorway_response;
+                }
+                self.zone_balance_residual_buf.push((zone, residual));
             }
-            if self.doorway_operator_active {
-                // The fixed-operator accounting above excludes the committed
-                // doorway correction `G f`, reconstructed from the post-step
-                // zone states and the fixed operator's Green's vectors.
-                self.component_gains.zone_air_balance_residual_w -= scale * doorway_response;
+            for &(zone, residual) in &self.zone_balance_residual_buf {
+                if let Ok(index) = self
+                    .component_gains
+                    .by_zone
+                    .binary_search_by_key(&zone, |(z, _)| *z)
+                {
+                    self.component_gains.by_zone[index]
+                        .1
+                        .zone_air_balance_residual_w = residual;
+                }
+                if zone == self.config.indoor_zone_id {
+                    self.component_gains.zone_air_balance_residual_w = residual;
+                }
             }
         }
 
@@ -3374,6 +3386,8 @@ impl ThermalSolver {
         }
         self.u_buf = u;
         self.commit_doorway_sensible_flows();
+        self.apply_doorway_zone_gains();
+        self.recompute_multi_zone_aggregate_gains();
 
         let y_next = std::mem::replace(&mut self.y_buf, DVector::zeros(0));
         self.format_domain_update(&y_next, latent_by_zone, out);
@@ -3429,7 +3443,7 @@ impl ThermalSolver {
         }
         for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
             use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
-            let (q, category) = match diag {
+            let (q, category, zone_id) = match diag {
                 BoundaryDiagnosticInfo::RCNode {
                     inner_state_index,
                     zone_id,
@@ -3498,7 +3512,7 @@ impl ThermalSolver {
                         above_hotter,
                     );
                     let q_conv_w = h_nat * area_m2 * (t_surface - t_zone);
-                    (q_conv_w, *category)
+                    (q_conv_w, *category, *zone_id)
                 }
                 BoundaryDiagnosticInfo::SteadyState {
                     zone_id,
@@ -3550,24 +3564,113 @@ impl ThermalSolver {
                     (
                         ua_w_k * (t_driving - t_zone) + self.window_diagnostic_residual_w[i],
                         *category,
+                        *zone_id,
                     )
                 }
             };
+            let zone_entry = self
+                .component_gains
+                .by_zone
+                .binary_search_by_key(&zone_id, |(z, _)| *z)
+                .ok()
+                .map(|index| &mut self.component_gains.by_zone[index].1);
             match category {
-                super::config::BoundaryCategory::Wall => self.component_gains.wall_heat_gain_w += q,
+                super::config::BoundaryCategory::Wall => {
+                    self.component_gains.wall_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.wall_heat_gain_w += q;
+                    }
+                }
                 super::config::BoundaryCategory::Floor => {
-                    self.component_gains.floor_heat_gain_w += q
+                    self.component_gains.floor_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.floor_heat_gain_w += q;
+                    }
                 }
-                super::config::BoundaryCategory::Roof => self.component_gains.roof_heat_gain_w += q,
+                super::config::BoundaryCategory::Roof => {
+                    self.component_gains.roof_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.roof_heat_gain_w += q;
+                    }
+                }
                 super::config::BoundaryCategory::Window => {
-                    self.component_gains.window_heat_gain_w += q
+                    self.component_gains.window_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.window_heat_gain_w += q;
+                    }
                 }
-                super::config::BoundaryCategory::InternalMass
-                | super::config::BoundaryCategory::InterzonePartition => {
-                    self.component_gains.internal_mass_heat_gain_w += q
+                super::config::BoundaryCategory::InternalMass => {
+                    self.component_gains.internal_mass_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.internal_mass_heat_gain_w += q;
+                    }
+                }
+                super::config::BoundaryCategory::InterzonePartition => {
+                    self.component_gains.internal_mass_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.internal_mass_heat_gain_w += q;
+                        gains.interzone_partition_heat_gain_w += q;
+                    }
                 }
             }
         }
+    }
+
+    /// Publishes the legacy aggregate gains mirrored by
+    /// `component_gains.by_zone` as their multi-zone sums. Single-zone models
+    /// leave the legacy indoor aliases untouched bit-for-bit.
+    fn recompute_multi_zone_aggregate_gains(&mut self) {
+        if !self.config.multi_zone {
+            return;
+        }
+        let mut window_solar = 0.0;
+        let mut window_through_glass = 0.0;
+        let mut wall = 0.0;
+        let mut floor = 0.0;
+        let mut roof = 0.0;
+        let mut window = 0.0;
+        let mut internal_mass = 0.0;
+        let mut infiltration = 0.0;
+        let mut ventilation = 0.0;
+        let mut natural_ventilation = 0.0;
+        let mut interior_lwr = 0.0;
+        let mut internal_gain = 0.0;
+        let mut hvac_heating = 0.0;
+        let mut hvac_cooling = 0.0;
+        let mut residual = 0.0;
+        for (_, gains) in &self.component_gains.by_zone {
+            window_solar += gains.window_injected_w;
+            window_through_glass += gains.window_solar_w;
+            wall += gains.wall_heat_gain_w;
+            floor += gains.floor_heat_gain_w;
+            roof += gains.roof_heat_gain_w;
+            window += gains.window_heat_gain_w;
+            internal_mass += gains.internal_mass_heat_gain_w;
+            infiltration += gains.infiltration_w;
+            ventilation += gains.ventilation_w;
+            natural_ventilation += gains.natural_ventilation_w;
+            interior_lwr += gains.interior_lwr_w;
+            internal_gain += gains.internal_gain_w;
+            hvac_heating += gains.hvac_heating_w;
+            hvac_cooling += gains.hvac_cooling_w;
+            residual += gains.zone_air_balance_residual_w;
+        }
+        let gains = &mut self.component_gains;
+        gains.window_solar_w = window_solar;
+        gains.window_through_glass_w = window_through_glass;
+        gains.wall_heat_gain_w = wall;
+        gains.floor_heat_gain_w = floor;
+        gains.roof_heat_gain_w = roof;
+        gains.window_heat_gain_w = window;
+        gains.internal_mass_heat_gain_w = internal_mass;
+        gains.infiltration_w = infiltration;
+        gains.ventilation_w = ventilation;
+        gains.natural_ventilation_w = natural_ventilation;
+        gains.interior_lwr_w = interior_lwr;
+        gains.internal_gain_w = internal_gain;
+        gains.hvac_heating_w = hvac_heating;
+        gains.hvac_cooling_w = hvac_cooling;
+        gains.zone_air_balance_residual_w = residual;
     }
 
     #[inline(never)]

@@ -271,7 +271,14 @@ use serde::{Deserialize, Serialize};
 /// a restored run resumes the two-way soil-ground coupling bit-for-bit and a
 /// same-shaped domain reordering fails closed. Checkpoints written by v40 and
 /// older builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 41;
+///
+/// v42: the thermal snapshot (schema v11) carries the step-start frozen
+/// doorway mixing records, and the metrics plan/accumulator section carries
+/// per-zone inputs and per-zone accumulators, so multi-zone runs resume with
+/// identical doorway exchange, per-zone metrics, and first post-restore ideal
+/// capacities. Checkpoints written by v41 and older builds are rejected by
+/// the version gate.
+pub const CHECKPOINT_VERSION: u32 = 42;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1847,6 +1854,7 @@ mod tests {
             input_phase: hares_envelope::ThermalInputPhase::Unprepared,
             natural_ventilation_open_fraction_override: None,
             ground_domains: vec![],
+            last_mixing: vec![],
         }
     }
 
@@ -1913,6 +1921,7 @@ mod tests {
                 input_phase: hares_envelope::ThermalInputPhase::Integrated,
                 natural_ventilation_open_fraction_override: Some(0.4),
                 ground_domains: vec![],
+                last_mixing: vec![],
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
             fluid_states: vec![1.0, 2.0, 3.0],
@@ -1969,6 +1978,7 @@ mod tests {
                     hvac_heating_kw_slot: Some(2),
                     hvac_cooling_kw_slot: None,
                     battery_kw_slot: None,
+                    zone_inputs: Vec::new(),
                 },
                 accumulators: hares_output::MetricsAccumulatorsSnapshot {
                     total_electric_energy_j: 14.829_037_328_432_975,
@@ -2013,6 +2023,7 @@ mod tests {
                     setpoint_partial_row_count: 3,
                     saw_setpoint_value: true,
                     nan_step_count: 1,
+                    zone_accumulators: Vec::new(),
                 },
             }),
             reports: vec![ReportSection {
@@ -2109,9 +2120,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 41;
+    const PINNED_VERSION: u32 = 42;
     const PINNED_SCHEMA_SHA256: &str =
-        "3ef5893e4f0d722103d4d5b972f4b8fce0db68232ef401620d2b00a7f7f9e3cf";
+        "89e56c77c4c7d0535417e14e11d47a209d1b1c4027a203b8101d5a0e4ce93bbd";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

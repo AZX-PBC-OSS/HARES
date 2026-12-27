@@ -145,6 +145,8 @@ fn replay_metric_comparison_distinguishes_signed_zero() {
         nan_step_count: 0,
         metrics_reliability: Reliability::Reliable,
         gas_energy: None,
+        zone_metrics: std::collections::BTreeMap::new(),
+        worst_zone_unmet_load_hours: None,
     });
     let replayed = original.clone().map(|mut metrics| {
         metrics.simulation_duration_hours = -0.0;
