@@ -533,6 +533,221 @@ pub fn plan_material_layers(
     }))
 }
 
+/// Extend a material-layer boundary's exterior side by `r_add_m2_k_w`
+/// [m2*K/W] without changing its resolved material chain's resistance
+/// distribution, capacitance, or node topology.
+///
+/// The material stack is planned through [`plan_material_layers`] and resolved
+/// through the same sub-layer and band-limited ladder rules as RC assembly,
+/// then normalized into `precomputed_rc`: a leading massless layer carries
+/// the added exterior resistance, followed by layers that reproduce the
+/// resolved chain. The fitted ladder's arbitrary edge resistances are encoded
+/// with massless filler layers that the precomputed assembler merges before
+/// allocating any node, so no placeholder capacitor is created. The raw
+/// material layers are cleared and the framing factor is folded into the
+/// resolved chain.
+///
+/// A zero addition is a bit-for-bit no-op. Same-zone fins, non-finite or
+/// non-physical layers, layers whose effective area differs from the boundary
+/// area, and boundaries that already carry `precomputed_rc` are rejected
+/// without changing `input`.
+///
+/// # Errors
+///
+/// [`HaresError::Envelope`] when `r_add_m2_k_w` is negative or non-finite, or
+/// when the material boundary cannot be represented by the shared-area
+/// precomputed chain exactly.
+pub fn prepend_material_exterior_resistance(
+    input: &mut BoundaryInput,
+    r_add_m2_k_w: f64,
+) -> Result<(), HaresError> {
+    if !r_add_m2_k_w.is_finite() || r_add_m2_k_w < 0.0 {
+        return Err(HaresError::Envelope(format!(
+            "opaque r_add_m2_k_w must be finite and >= 0.0, got {r_add_m2_k_w}"
+        )));
+    }
+    if r_add_m2_k_w == 0.0 {
+        return Ok(());
+    }
+    if !input.precomputed_rc.is_empty() {
+        return Err(HaresError::Envelope(format!(
+            "opaque r_add_m2_k_w {r_add_m2_k_w}: expected a material-layer boundary with no \
+             precomputed layers"
+        )));
+    }
+    if matches!(
+        input.exterior,
+        ExteriorTarget::Zone(zone_idx) if zone_idx == input.interior_zone_idx
+    ) {
+        return Err(HaresError::Envelope(format!(
+            "opaque r_add_m2_k_w {r_add_m2_k_w}: a same-zone material chain has no \
+             exterior-facing resistance to extend"
+        )));
+    }
+    if !input.area_m2.is_finite() || input.area_m2 <= 0.0 {
+        return Err(HaresError::Envelope(format!(
+            "opaque r_add_m2_k_w {r_add_m2_k_w}: material boundary area {} is not finite \
+             and positive",
+            input.area_m2
+        )));
+    }
+    let plan = plan_material_layers(
+        &input.material_layers,
+        input.area_m2,
+        input.framing_factor,
+        false,
+    )?
+    .ok_or_else(|| {
+        HaresError::Envelope(format!(
+            "opaque r_add_m2_k_w {r_add_m2_k_w}: material boundary has no usable layers"
+        ))
+    })?;
+    for layer in &plan.layers {
+        if layer.area_m2 != input.area_m2 {
+            return Err(HaresError::Envelope(format!(
+                "opaque r_add_m2_k_w {r_add_m2_k_w}: material layer area {} m2 differs from \
+                 boundary area {} m2; a precomputed chain shares one area",
+                layer.area_m2, input.area_m2
+            )));
+        }
+        let resistance = layer.thickness_m / layer.conductivity_w_m_k;
+        let capacitance_j_m2_k =
+            layer.density_kg_m3 * layer.specific_heat_j_kg_k * layer.thickness_m;
+        if !layer.thickness_m.is_finite()
+            || layer.thickness_m <= 0.0
+            || !layer.conductivity_w_m_k.is_finite()
+            || layer.conductivity_w_m_k <= 0.0
+            || !layer.density_kg_m3.is_finite()
+            || layer.density_kg_m3 <= 0.0
+            || !layer.specific_heat_j_kg_k.is_finite()
+            || layer.specific_heat_j_kg_k <= 0.0
+            || !resistance.is_finite()
+            || resistance <= 0.0
+            || !capacitance_j_m2_k.is_finite()
+            || capacitance_j_m2_k <= 0.0
+        {
+            return Err(HaresError::Envelope(format!(
+                "opaque r_add_m2_k_w {r_add_m2_k_w}: material layer has non-physical \
+                 thickness {} m, conductivity {} W/(m*K), density {} kg/m3, or specific \
+                 heat {} J/(kg*K)",
+                layer.thickness_m,
+                layer.conductivity_w_m_k,
+                layer.density_kg_m3,
+                layer.specific_heat_j_kg_k
+            )));
+        }
+    }
+    let material_r: f64 = plan
+        .layers
+        .iter()
+        .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
+        .sum();
+    let total_r = material_r + r_add_m2_k_w;
+    if !total_r.is_finite() {
+        return Err(HaresError::Envelope(format!(
+            "opaque r_add_m2_k_w {r_add_m2_k_w} overflows the material resistance {material_r}"
+        )));
+    }
+    let mut ladder_cache = LadderMemo::new();
+    let (chains, _) = resolve_planned_layer_chains(&plan.layers, false, &mut ladder_cache)?;
+    let mut promoted = Vec::new();
+    promoted.push(PrecomputedRCLayer {
+        resistance_m2_k_w: r_add_m2_k_w,
+        capacitance_kj_m2_k: 0.0,
+    });
+    for chain in &chains {
+        encode_material_chain(chain, &mut promoted)?;
+    }
+    input.precomputed_rc = promoted;
+    input.material_layers.clear();
+    input.framing_factor = None;
+    Ok(())
+}
+
+/// Encode one resolved material chain into the precomputed layer sequence.
+///
+/// A directly resolved layer emits its equal sub-layers, which the precomputed
+/// builder's pad-and-average step turns back into the same node-centred chain.
+/// A fitted ladder has arbitrary edge resistances, so each node layer takes the
+/// smaller of its two adjacent edges and positive massless filler layers carry
+/// the remaining edge resistance before, between, and after the nodes. The
+/// precomputed builder merges those zero-capacity fillers before allocating
+/// nodes, reproducing every fitted node capacitance and edge resistance with no
+/// extra capacitor node.
+fn encode_material_chain(
+    chain: &ResolvedLayerChain,
+    out: &mut Vec<PrecomputedRCLayer>,
+) -> Result<(), HaresError> {
+    match chain.encoding {
+        LayerChainEncoding::ResolvedLayer {
+            resistance_m2_k_w,
+            capacitance_j_m2_k,
+            sub_layers,
+        } => {
+            let sub_resistance = resistance_m2_k_w / sub_layers as f64;
+            let sub_capacitance_kj = (capacitance_j_m2_k / sub_layers as f64) / 1000.0;
+            for _ in 0..sub_layers {
+                out.push(PrecomputedRCLayer {
+                    resistance_m2_k_w: sub_resistance,
+                    capacitance_kj_m2_k: sub_capacitance_kj,
+                });
+            }
+        }
+        LayerChainEncoding::BandLimited {
+            edges_areal,
+            caps_areal,
+        } => {
+            let mut node_r = [0.0; MAX_RESOLVED_SUBNODES];
+            for (i, r) in node_r.iter_mut().enumerate() {
+                let candidate = edges_areal[i].min(edges_areal[i + 1]);
+                if !candidate.is_finite() || candidate <= 0.0 {
+                    return Err(HaresError::Envelope(format!(
+                        "band-limited layer ladder has non-positive edge resistances {} and \
+                         {} m2*K/W",
+                        edges_areal[i],
+                        edges_areal[i + 1]
+                    )));
+                }
+                *r = candidate;
+            }
+            let push_filler = |out: &mut Vec<PrecomputedRCLayer>, r: f64| {
+                if r > 0.0 {
+                    out.push(PrecomputedRCLayer {
+                        resistance_m2_k_w: r,
+                        capacitance_kj_m2_k: 0.0,
+                    });
+                }
+            };
+            // Each node layer contributes half its resistance to each adjacent
+            // edge; fillers supply the exact remainder on each edge.
+            push_filler(out, (edges_areal[0] - node_r[0] / 2.0).max(0.0));
+            for i in 0..MAX_RESOLVED_SUBNODES {
+                let capacitance_kj = caps_areal[i] / 1000.0;
+                if !capacitance_kj.is_finite() || capacitance_kj < 0.0 {
+                    return Err(HaresError::Envelope(format!(
+                        "band-limited layer ladder has non-physical capacitance {} J/(m2*K)",
+                        caps_areal[i]
+                    )));
+                }
+                out.push(PrecomputedRCLayer {
+                    resistance_m2_k_w: node_r[i],
+                    capacitance_kj_m2_k: capacitance_kj,
+                });
+                if i + 1 < MAX_RESOLVED_SUBNODES {
+                    let filler = (edges_areal[i + 1] - (node_r[i] + node_r[i + 1]) / 2.0).max(0.0);
+                    push_filler(out, filler);
+                }
+            }
+            let last = MAX_RESOLVED_SUBNODES - 1;
+            push_filler(
+                out,
+                (edges_areal[LADDER_EDGE_COUNT - 1] - node_r[last] / 2.0).max(0.0),
+            );
+        }
+    }
+    Ok(())
+}
+
 // ── The band-limited ladder reduction ───────────────────────────────────────
 //
 // A material layer resolving more than [`MAX_RESOLVED_SUBNODES`] sub-layer
@@ -618,6 +833,24 @@ struct ResolvedLayerChain {
     /// The chain's closing (interior-side) edge per m²: the innermost
     /// node's half-layer resistance, the value `r_inner_half` reports.
     r_last_areal: f64,
+    /// How the chain was resolved, used to reproduce it exactly when a
+    /// material boundary is normalized into precomputed layers.
+    encoding: LayerChainEncoding,
+}
+
+/// The source form of one resolved material layer chain.
+enum LayerChainEncoding {
+    /// A directly resolved layer split into equal node-centred sub-layers.
+    ResolvedLayer {
+        resistance_m2_k_w: f64,
+        capacitance_j_m2_k: f64,
+        sub_layers: usize,
+    },
+    /// A layer condensed to the fitted five-node band-limited ladder.
+    BandLimited {
+        edges_areal: [f64; LADDER_EDGE_COUNT],
+        caps_areal: [f64; MAX_RESOLVED_SUBNODES],
+    },
 }
 
 /// The 2×2 complex heat-transfer matrix (the propagator convention:
@@ -755,6 +988,11 @@ fn sub_layer_chain(
             .collect(),
         r_first_areal: d / (2.0 * k_eff),
         r_last_areal: d / (2.0 * k_eff),
+        encoding: LayerChainEncoding::ResolvedLayer {
+            resistance_m2_k_w: thickness_m / k_eff,
+            capacitance_j_m2_k: density * specific_heat * thickness_m,
+            sub_layers: n,
+        },
     }
 }
 
@@ -2850,6 +3088,90 @@ fn merge_zero_capacitance_nodes(capacitances: &mut Vec<f64>, resistances: &mut V
     merged
 }
 
+/// Resolve planned material layers into their RC chains through the shared
+/// sub-layer and band-limited ladder rules. Returns the chains and the count of
+/// fitted ladders whose response residual exceeded the recorded bound.
+fn resolve_planned_layer_chains(
+    plan_layers: &[PlannedMaterialLayer],
+    same_zone: bool,
+    ladder_cache: &mut LadderMemo,
+) -> Result<(Vec<ResolvedLayerChain>, usize), HaresError> {
+    let mut same_zone_nodes = 0usize;
+    let mut fit_exceedances = 0usize;
+    let mut resolved: Vec<ResolvedLayerChain> = Vec::with_capacity(plan_layers.len());
+    for layer in plan_layers {
+        let thickness_m = layer.thickness_m;
+        let k_eff = layer.conductivity_w_m_k;
+        let density_kg_m3 = layer.density_kg_m3;
+        let specific_heat_j_kg_k = layer.specific_heat_j_kg_k;
+        let area = layer.area_m2;
+        // A same-zone fin has no ladder reduction, so its sub-layer count is
+        // charged against the boundary ceiling before that layer's chain is
+        // allocated; a two-faced layer keeps the shared rule untouched.
+        let n = if same_zone {
+            charge_same_zone_subnodes(
+                thickness_m / k_eff,
+                density_kg_m3 * specific_heat_j_kg_k * thickness_m,
+                &mut same_zone_nodes,
+            )?
+        } else {
+            split_layer_count(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k)
+        };
+        let resistance = thickness_m / k_eff;
+        let capacitance_j_m2_k = density_kg_m3 * specific_heat_j_kg_k * thickness_m;
+        if !same_zone && resolves_to_band_limited_ladder(resistance, capacitance_j_m2_k) {
+            // The same layer material reduces to the same ladder: the memo keys
+            // the layer's own quantities to the bits (the conservative
+            // exact-match key), so repeated faces (the synthetic dwellings', a
+            // repeated wall's) fit once per assembly. The splits are areal; the
+            // area scales them here.
+            let key = (
+                thickness_m.to_bits(),
+                k_eff.to_bits(),
+                density_kg_m3.to_bits(),
+                specific_heat_j_kg_k.to_bits(),
+            );
+            let (edges_areal, caps_areal, residual) = match ladder_cache.get(&key) {
+                Some((edges, caps, residual)) => (*edges, *caps, *residual),
+                None => {
+                    let fitted = fit_band_limited_ladder(
+                        thickness_m,
+                        k_eff,
+                        density_kg_m3,
+                        specific_heat_j_kg_k,
+                        DIURNAL_OMEGA,
+                    );
+                    ladder_cache.insert(key, fitted);
+                    fitted
+                }
+            };
+            if residual > REDUCTION_FIT_RESIDUAL_BOUND {
+                fit_exceedances += 1;
+            }
+            resolved.push(ResolvedLayerChain {
+                caps: caps_areal.iter().map(|c| c * area).collect(),
+                edges: edges_areal.iter().map(|r| r / area).collect(),
+                r_first_areal: edges_areal[0],
+                r_last_areal: edges_areal[LADDER_EDGE_COUNT - 1],
+                encoding: LayerChainEncoding::BandLimited {
+                    edges_areal,
+                    caps_areal,
+                },
+            });
+        } else {
+            resolved.push(sub_layer_chain(
+                thickness_m,
+                k_eff,
+                density_kg_m3,
+                specific_heat_j_kg_k,
+                n,
+                area,
+            ));
+        }
+    }
+    Ok((resolved, fit_exceedances))
+}
+
 /// Mutable graph-building state shared across boundary construction calls.
 struct RcGraphState {
     next_layer_id: u32,
@@ -2959,80 +3281,9 @@ impl RcGraphState {
             .map(|l| l.thickness_m / l.conductivity_w_m_k)
             .sum();
 
-        let mut same_zone_nodes = 0usize;
-        let mut resolved: Vec<ResolvedLayerChain> = Vec::with_capacity(plan_layers.len());
-        for layer in plan_layers {
-            let thickness_m = layer.thickness_m;
-            let k_eff = layer.conductivity_w_m_k;
-            let density_kg_m3 = layer.density_kg_m3;
-            let specific_heat_j_kg_k = layer.specific_heat_j_kg_k;
-            let area = layer.area_m2;
-            // A same-zone fin has no ladder reduction, so its sub-layer
-            // count is charged against the boundary ceiling before that
-            // layer's chain is allocated; a two-faced layer keeps the shared
-            // rule untouched.
-            let n = if params.same_zone {
-                charge_same_zone_subnodes(
-                    thickness_m / k_eff,
-                    density_kg_m3 * specific_heat_j_kg_k * thickness_m,
-                    &mut same_zone_nodes,
-                )?
-            } else {
-                split_layer_count(thickness_m, k_eff, density_kg_m3, specific_heat_j_kg_k)
-            };
-            if !params.same_zone
-                && resolves_to_band_limited_ladder(
-                    thickness_m / k_eff,
-                    density_kg_m3 * specific_heat_j_kg_k * thickness_m,
-                )
-            {
-                // The same layer material reduces to the same ladder: the
-                // memo keys the layer's own quantities to the bits (the
-                // conservative exact-match key), so repeated faces (the
-                // synthetic dwellings', a repeated wall's) fit once per
-                // assembly. The splits are areal; the area scales them
-                // here.
-                let key = (
-                    thickness_m.to_bits(),
-                    k_eff.to_bits(),
-                    density_kg_m3.to_bits(),
-                    specific_heat_j_kg_k.to_bits(),
-                );
-                let (edges_areal, caps_areal, residual) = match ladder_cache.get(&key) {
-                    Some((edges, caps, residual)) => (*edges, *caps, *residual),
-                    None => {
-                        let fitted = fit_band_limited_ladder(
-                            thickness_m,
-                            k_eff,
-                            density_kg_m3,
-                            specific_heat_j_kg_k,
-                            DIURNAL_OMEGA,
-                        );
-                        ladder_cache.insert(key, fitted);
-                        fitted
-                    }
-                };
-                if residual > REDUCTION_FIT_RESIDUAL_BOUND {
-                    self.reduction_fit_exceedance_count += 1;
-                }
-                // The fit works areal; the boundary's chain is absolute.
-                resolved.push(ResolvedLayerChain {
-                    caps: caps_areal.iter().map(|c| c * area).collect(),
-                    edges: edges_areal.iter().map(|r| r / area).collect(),
-                    r_first_areal: edges_areal[0],
-                    r_last_areal: edges_areal[LADDER_EDGE_COUNT - 1],
-                });
-            } else {
-                resolved.push(sub_layer_chain(
-                    thickness_m,
-                    k_eff,
-                    density_kg_m3,
-                    specific_heat_j_kg_k,
-                    n,
-                    area,
-                ));
-            }
-        }
+        let (resolved, fit_exceedances) =
+            resolve_planned_layer_chains(plan_layers, params.same_zone, ladder_cache)?;
+        self.reduction_fit_exceedance_count += fit_exceedances;
 
         // Flatten the layers' chains into the boundary's single chain,
         // merging the touching edges at every layer junction (each edge is
@@ -9393,6 +9644,132 @@ mod tests {
         /// resolved layer (the ISO witness's 900 floor, the BESTEST 900
         /// fixture's floor). 3.05 diurnal penetration depths.
         const SLAB_INSULATION: (f64, f64, f64, f64) = (1.007, 0.040, 12.0, 840.0);
+
+        #[test]
+        fn prepend_material_exterior_resistance_preserves_the_reduced_chain() {
+            let area = 10.0;
+            let caps = vec![100_000.0];
+            let layers = vec![
+                make_layer(0.50, 0.048, 16.02, 1046.75, area),
+                make_layer(0.0127, 0.16, 801.0, 837.4, area),
+            ];
+            assert!(resolves_to_band_limited_ladder(
+                0.50 / 0.048,
+                16.02 * 1046.75 * 0.50
+            ));
+            let mut baseline = make_boundary(area, 0, ExteriorTarget::Outdoor, layers, 0.0);
+            let (baseline_rc, baseline_diag) =
+                assemble_building_rc(&[baseline.clone()], 1, &caps, InteriorLwrMethod::ScriptF)
+                    .expect("baseline material boundary assembles");
+            let baseline_node = &baseline_diag.boundaries[0];
+            let baseline_outer = baseline_node
+                .r_outer_half_m2_k_w
+                .expect("baseline exterior edge");
+            let baseline_inner = baseline_node
+                .r_inner_half_m2_k_w
+                .expect("baseline interior edge");
+            let baseline_cap = baseline_node.capacitance_j_k;
+
+            let mut neutral = baseline.clone();
+            prepend_material_exterior_resistance(&mut neutral, 0.0)
+                .expect("zero addition is a no-op");
+            assert_eq!(
+                neutral.material_layers.len(),
+                baseline.material_layers.len()
+            );
+            assert!(neutral.precomputed_rc.is_empty());
+
+            prepend_material_exterior_resistance(&mut baseline, 1.25)
+                .expect("band-limited material boundary extends");
+            assert!(baseline.material_layers.is_empty());
+            assert_eq!(baseline.framing_factor, None);
+            let (extended_rc, extended_diag) =
+                assemble_building_rc(&[baseline], 1, &caps, InteriorLwrMethod::ScriptF)
+                    .expect("extended boundary assembles");
+            let extended_node = &extended_diag.boundaries[0];
+            let extended_outer = extended_node
+                .r_outer_half_m2_k_w
+                .expect("extended exterior edge");
+            let extended_inner = extended_node
+                .r_inner_half_m2_k_w
+                .expect("extended interior edge");
+            assert!(
+                (extended_outer - (baseline_outer + 1.25)).abs() < 1e-9,
+                "exterior edge {extended_outer} vs {}",
+                baseline_outer + 1.25
+            );
+            assert_eq!(extended_inner, baseline_inner);
+            assert!(
+                (extended_node.capacitance_j_k - baseline_cap).abs() < 1e-9,
+                "reported capacitance {} vs {baseline_cap}",
+                extended_node.capacitance_j_k
+            );
+            assert_eq!(
+                extended_rc.node_capacitances.len(),
+                baseline_rc.node_capacitances.len()
+            );
+            for (node, baseline_cap) in &baseline_rc.node_capacitances {
+                let extended_cap = extended_rc
+                    .node_capacitances
+                    .get(node)
+                    .expect("the existing material node remains");
+                assert!(
+                    (extended_cap - baseline_cap).abs() < 1e-9,
+                    "material node {node:?} capacitance {extended_cap} vs {baseline_cap}"
+                );
+                assert_eq!(
+                    extended_cap.to_bits(),
+                    baseline_cap.to_bits(),
+                    "material node {node:?} must keep its exact capacitance"
+                );
+            }
+
+            let outdoor = NodeId(OUTDOOR_NODE_ID);
+            let exterior_edge = baseline_rc
+                .resistances
+                .keys()
+                .find(|(a, b)| *a == outdoor || *b == outdoor)
+                .copied()
+                .expect("the material boundary has one exterior edge");
+            assert_eq!(extended_rc.resistances.len(), baseline_rc.resistances.len());
+            for (edge, baseline_r) in &baseline_rc.resistances {
+                let extended_r = extended_rc
+                    .resistances
+                    .get(edge)
+                    .expect("the existing RC edge remains");
+                let expected = if *edge == exterior_edge {
+                    baseline_r + 1.25 / area
+                } else {
+                    *baseline_r
+                };
+                assert!(
+                    (extended_r - expected).abs() < 1e-12,
+                    "RC edge {edge:?} resistance {extended_r} vs {expected}"
+                );
+            }
+        }
+
+        #[test]
+        fn prepend_material_exterior_resistance_rejects_non_physical_layers() {
+            let area = 10.0;
+            let mut bd = make_boundary(
+                area,
+                0,
+                ExteriorTarget::Outdoor,
+                vec![make_layer(0.1, 0.5, 0.0, 800.0, area)],
+                0.0,
+            );
+            let original_layer = bd.material_layers[0].clone();
+            let err = prepend_material_exterior_resistance(&mut bd, 1.25)
+                .expect_err("zero heat capacity layer cannot preserve the material chain");
+            assert!(err.to_string().contains("non-physical"));
+            assert!(bd.precomputed_rc.is_empty());
+            assert_eq!(bd.material_layers.len(), 1);
+            assert_eq!(
+                bd.material_layers[0].density_kg_m3.to_bits(),
+                original_layer.density_kg_m3.to_bits()
+            );
+        }
 
         #[test]
         fn reduced_ladder_holds_series_r_and_total_c_exactly() {
