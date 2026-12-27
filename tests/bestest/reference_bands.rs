@@ -213,10 +213,10 @@ pub fn core_reference_bands(case_id: &str) -> Vec<ReferenceBand> {
         // the fan's 1703.16 m3/h = 0.4731 m3/s, ON from 1800 to 0700 per
         // 5.2.2.1.5.1.1/5.2.2.1.5.2) carries both cases against their bands.
         // The fixtures declare `combination = "additive"` (Section 7.2.2.1.5:
-        // the fan flow adds to the infiltration rate). Case 650's cooling
-        // load sits inside its band; Case 950's (711.43 kWh) sits above the
-        // 707 ceiling and is pinned as a measured drift baseline. Widening
-        // or ignoring the bands is forbidden.
+        // the fan flow adds to the infiltration rate). On the conformant
+        // Section 7 fixtures both cooling loads sit inside their bands:
+        // Case 650 4875.75 kWh and Case 950 704.18 kWh. Widening or ignoring
+        // the bands is forbidden.
         "650" => vec![
             ReferenceBand {
                 case_id: "650",

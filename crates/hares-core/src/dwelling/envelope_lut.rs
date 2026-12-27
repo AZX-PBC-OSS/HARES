@@ -244,6 +244,33 @@ pub(crate) fn convert_building_boundaries_with_site(
                 }
             }
         };
+        if let Some(overrides) = &bd.exterior_override {
+            for (field, value) in [
+                (
+                    "exterior_override.solar_absorptance",
+                    overrides.solar_absorptance,
+                ),
+                ("exterior_override.emittance", overrides.emittance),
+            ] {
+                if let Some(value) = value
+                    && !(value.is_finite() && (0.0..=1.0).contains(&value))
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "boundary '{}': {field} must be finite and in [0, 1], got {value}",
+                        bd.id
+                    )));
+                }
+            }
+            if let Some(value) = overrides.wind_factor
+                && !(value.is_finite() && value >= 0.0)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "boundary '{}': exterior_override.wind_factor must be finite and \
+                     non-negative, got {value}",
+                    bd.id
+                )));
+            }
+        }
 
         // Film resistances first -- needed to strip from assembly R-value.
         // Only a plain tiltless slab needs the type-default horizontal interior
@@ -261,10 +288,19 @@ pub(crate) fn convert_building_boundaries_with_site(
         };
         let interior_label = zone_type_to_label(&bd.id, &interior_zone_type)?;
         let exterior_label = zone_type_to_label(&bd.id, &exterior_zone_type)?;
-        let (roughness, _) = boundary_outside_roughness(bd, exterior_label)?;
+        let (material_roughness, _) = boundary_outside_roughness(bd, exterior_label)?;
+        let roughness = bd
+            .exterior_override
+            .as_ref()
+            .and_then(|over| over.roughness)
+            .unwrap_or(material_roughness);
         let centroid_height_m =
             surface_geometry::exterior_surface_centroid_height_m(building, bd, &heights);
-        let local_wind_factor = surface_geometry::local_wind_factor(terrain, centroid_height_m);
+        let local_wind_factor = bd
+            .exterior_override
+            .as_ref()
+            .and_then(|over| over.wind_factor)
+            .unwrap_or_else(|| surface_geometry::local_wind_factor(terrain, centroid_height_m));
         let local_wind_speed_m_s = avg_wind_m_s * local_wind_factor;
         // Outdoor boundaries evaluate live DOE-2 exterior convection using
         // `interior_face_tilt(bd)` in `solver_builder::build_solver_boundaries`,
@@ -620,16 +656,22 @@ pub(crate) fn convert_building_boundaries_with_site(
         // the radiant barrier's 0.05 whenever the facing zone is the Attic, and
         // the glass value for fenestration. Only the radiant-barrier zone side
         // differs from the interior value, so it keys on the exterior endpoint.
-        let exterior_emissivity = if matches!(
-            bd.boundary_type,
-            BoundaryType::Window | BoundaryType::Skylight
-        ) {
-            EMISSIVITY_WINDOW
-        } else if bd.has_radiant_barrier && exterior_zone_type == ZoneType::Attic {
-            EMISSIVITY_RADIANT_BARRIER
-        } else {
-            bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
-        };
+        let exterior_emissivity = bd
+            .exterior_override
+            .as_ref()
+            .and_then(|over| over.emittance)
+            .unwrap_or_else(|| {
+                if matches!(
+                    bd.boundary_type,
+                    BoundaryType::Window | BoundaryType::Skylight
+                ) {
+                    EMISSIVITY_WINDOW
+                } else if bd.has_radiant_barrier && exterior_zone_type == ZoneType::Attic {
+                    EMISSIVITY_RADIANT_BARRIER
+                } else {
+                    bd.emittance.unwrap_or(EMISSIVITY_DEFAULT)
+                }
+            });
 
         // Guard: SteelFrame without geometry on LUT-miss path.
         // ASHRAE HoF 2021 Ch. 27 requires the zone method for metal
@@ -1851,6 +1893,7 @@ mod tests {
     /// `None`, resolved through the table's name map).
     fn lut_wall(id: &str, lut_name: Option<&str>) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: id.to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,
@@ -2502,6 +2545,68 @@ mod tests {
                 conversion.inputs[0].r_film_interior_m2_k_w
             );
         }
+    }
+
+    /// A raised-floor boundary's exterior overrides zero the static
+    /// baseline wind factor and carry the Table 5-6 Rough texture and the
+    /// separate exterior optics into the converted boundary input.
+    #[test]
+    fn raised_floor_exterior_override_zeroes_static_wind_and_sets_roughness() {
+        use hares_input::hpxml::BoundaryExteriorOverride;
+        use hares_physics::film_coefficients::{ZoneLabel, film_resistances};
+
+        let store = load_defaults_store();
+        let avg_wind = 4.0;
+        let avg_ambient = 10.0;
+        let avg_ground = 10.0;
+        let mut bd = lut_wall("raised-floor", None);
+        bd.boundary_type = BoundaryType::Floor;
+        bd.tilt_deg = Some(180.0);
+        bd.assembly_r_value_m2_k_w = Some(4.0);
+        bd.exterior_zone = Some(ZoneType::Outdoor);
+        bd.emittance = Some(0.9);
+        bd.exterior_override = Some(BoundaryExteriorOverride {
+            solar_absorptance: Some(0.0),
+            emittance: Some(0.5),
+            roughness: Some(SurfaceRoughness::Rough),
+            wind_factor: Some(0.0),
+        });
+        let building = minimal_building(vec![conditioned_zone()], vec![bd]);
+        let conversion = convert_building_boundaries(
+            &building,
+            1,
+            &store,
+            avg_wind,
+            avg_ambient,
+            avg_ground,
+            hares_input::LutFilterPolicy::RelaxAndWarn,
+        )
+        .expect("raised-floor boundary converts");
+        let cond = &conversion.exterior_conditions[0];
+        assert_eq!(
+            cond.local_wind_factor, 0.0,
+            "the exterior override zeroes the resolved local wind factor"
+        );
+        assert_eq!(cond.roughness, SurfaceRoughness::Rough);
+        assert_eq!(conversion.inputs[0].exterior_emissivity, 0.5);
+        assert_eq!(
+            conversion.inputs[0].interior_emissivity, 0.9,
+            "the exterior override must not leak into the interior floor optics"
+        );
+        let (_, expected_r_ext) = film_resistances(
+            180.0,
+            ZoneLabel::Conditioned,
+            ZoneLabel::Outdoor,
+            0.0,
+            avg_ground,
+            avg_ambient,
+            SurfaceRoughness::Rough,
+        );
+        assert_eq!(
+            conversion.inputs[0].r_film_exterior_m2_k_w.to_bits(),
+            expected_r_ext.to_bits(),
+            "the static exterior baseline film must evaluate at zero wind"
+        );
     }
 
     /// `BuildingHeights::resolve` falls back to programmatic fields only when

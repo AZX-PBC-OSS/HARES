@@ -66,6 +66,7 @@ fn minimal_building() -> hares_input::Building {
             cooling_setpoint_c: None,
         }],
         boundaries: vec![Boundary {
+            exterior_override: None,
             id: "wall".to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,

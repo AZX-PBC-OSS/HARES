@@ -135,18 +135,20 @@ cooling loads) and Table B8-5 (free-float temperatures). For example:
 The six lightweight fixtures (195, 395, 600, 600ff, 640, and 650) carry the
 25 mm timber floor layer at the ASHRAE 140 Table 5-2 / 7-1 and NREL
 BESTEST-GSR properties of 650 kg/m3 density and 1200 J/(kg K) specific
-heat: 19,500 J/(m2 K) areal capacitance, unchanged 0.178571 m2 K/W
-resistance, and two diurnal RC sub-layers instead of one, while the four
-heavyweight fixtures remain bitwise unchanged. The measured movement is
-Case 600 heating `4809.96` to `4532.73` kWh and cooling `6251.35` to
-`5882.85` kWh, Case 640 heating energy `3035.53` to `2790.49` kWh, Case
-650 cooling `5309.00` to `4732.57` kWh, Case 195 heating `4359.94` to
-`4353.11` kWh and cooling `706.59` to `699.77` kWh, Case 395 heating
-`4935.94` to `4918.63` kWh and cooling `15.76` to `10.44` kWh, and Case
-600FF peak `70.73` to `66.01` C and minimum `-13.63` to `-12.83` C. Cases
-600 and 650 cooling and the Case 600FF peak enter their Annex B8 bands, the
-Case 600FF minimum moves further inside its band, and Case 900FF peak
-`44.73` C and minimum `0.73` C stay inside theirs. No band was widened.
+heat: 19,500 J/(m2 K) areal capacitance and unchanged 0.178571 m2 K/W
+resistance. Their `1.003 m` underfloor insulation layer declares the
+Table 5-2 footnote b minimum `0/0` density and specific heat, so the
+lightweight floor resolves to three RC nodes (the timber's two diurnal
+sub-layers plus the zero-capacitance insulation node floored at
+`MIN_CAPACITANCE_J_K = 1,000 J/K`) and a 936,000 J/K timber full-stack
+capacitance; the heavyweight fixtures keep their concrete floor mass and the
+same `0/0` underfloor layer. All ten active fixtures
+declare the ASHRAE 140 Section 7 conformance contract: a raised floor
+exposed to outdoor air with zero underside solar and wind and `Rough`
+texture, a non-leap 2023 8760-step year, and the Table A1-1 site metadata
+(1650 m, 39.833 N, -104.6509 W). Current measured rows and the remaining
+out-of-band residuals are recorded in `docs/PHYSICS_DECISIONS.md`. No band
+was widened.
 
 These bands represent the range of results from validated simulation
 engines (the report's example-results programs: BSIMAC, CSE, DeST,
@@ -271,6 +273,22 @@ The Section 7 cases without annual fixtures (610, 620, 630, 660, 670,
 680, 685, 695, 910, 930, 940, 960, 980, 985, 995) are the named open
 surface: adding them is the path to a complete submission, and the
 refusal pins stay honest until then.
+
+### Section 7 conformance contract
+
+The ten active fixtures (`tests/bestest/conformance.rs` and
+`tests/bestest/material_check.rs`) pin the Section 7 contract at the
+assembled solver boundary: `clock.total_steps() == 8760` on the non-leap
+2023 typical year; raised-floor `Outdoor` boundary with zero underside solar,
+zero local wind factor in both the live and static exterior films, `Rough`
+exterior texture, and tilt-180 longwave exchange to ground at ambient air
+temperature; separate interior floor absorptance `0.6`; `0/0` underfloor
+insulation; and resolved site metadata `1650 m / 39.833 / -104.6509`. Case
+195 annual cooling sits inside its Annex B8 band and is a passing strict
+witness; Case 600 heating, Case 640 heating energy, Case 900 heating, and
+Case 900FF minimum remain outside their unchanged bands on measured drift
+baselines (`docs/PHYSICS_DECISIONS.md`). `ground_temp_c` combined with an
+EPW path now replaces the EPW ground series instead of being ignored.
 
 ### Running BESTEST
 

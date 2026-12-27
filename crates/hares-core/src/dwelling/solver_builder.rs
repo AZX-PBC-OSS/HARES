@@ -691,7 +691,7 @@ fn build_solver_boundaries(
     Ok((solver_boundaries, n_ext_surface_inputs, int_col_counter))
 }
 
-fn exterior_emissivity(boundary: &hares_input::hpxml::Boundary) -> f64 {
+fn surface_emissivity(boundary: &hares_input::hpxml::Boundary) -> f64 {
     if matches!(
         boundary.boundary_type,
         hares_input::hpxml::BoundaryType::Window | hares_input::hpxml::BoundaryType::Skylight
@@ -702,6 +702,14 @@ fn exterior_emissivity(boundary: &hares_input::hpxml::Boundary) -> f64 {
     }
 }
 
+fn exterior_emissivity(boundary: &hares_input::hpxml::Boundary) -> f64 {
+    boundary
+        .exterior_override
+        .as_ref()
+        .and_then(|over| over.emittance)
+        .unwrap_or_else(|| surface_emissivity(boundary))
+}
+
 fn attic_interior_emissivity(
     boundary: &hares_input::hpxml::Boundary,
     interior_zone_type: &hares_input::hpxml::ZoneType,
@@ -709,7 +717,7 @@ fn attic_interior_emissivity(
     if boundary.has_radiant_barrier && *interior_zone_type == hares_input::hpxml::ZoneType::Attic {
         EMISSIVITY_RADIANT_BARRIER
     } else {
-        exterior_emissivity(boundary)
+        surface_emissivity(boundary)
     }
 }
 
@@ -728,7 +736,10 @@ fn boundary_is_same_zone(boundary: &hares_input::hpxml::Boundary) -> bool {
 
 fn exterior_solar_absorptance(boundary: &hares_input::hpxml::Boundary) -> f64 {
     boundary
-        .solar_absorptance
+        .exterior_override
+        .as_ref()
+        .and_then(|over| over.solar_absorptance)
+        .or(boundary.solar_absorptance)
         .unwrap_or(SOLAR_ABSORPTANCE_DEFAULT)
 }
 
@@ -762,8 +773,13 @@ fn exterior_face_solar_absorptance(
     boundary: &hares_input::hpxml::Boundary,
     exterior_zone_type: &hares_input::hpxml::ZoneType,
 ) -> f64 {
-    face_solar_absorptance(boundary, exterior_zone_type)
+    boundary
+        .exterior_override
+        .as_ref()
+        .and_then(|over| over.solar_absorptance)
+        .unwrap_or_else(|| face_solar_absorptance(boundary, exterior_zone_type))
 }
+
 
 /// Whether a boundary whose interior face lies in `zone` participates in
 /// that zone's interior longwave and solar distribution.
@@ -1781,11 +1797,13 @@ pub(crate) fn build_default_solvers(
         .iter()
         .enumerate()
         .filter(|(idx, b)| {
-            let is_conditioned =
-                b.interior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Conditioned);
+            let is_indoor = resolve_interior_zone_idx(building, b, n_zones)
+                .ok()
+                .and_then(|zone_idx| building.zones.get(zone_idx))
+                .is_some_and(|zone| zone.kind == hares_types::SpaceKind::Indoor);
             let is_ground = boundary_inputs[*idx].exterior == ExteriorTarget::Ground;
             let is_slab = b.boundary_type == hares_input::hpxml::BoundaryType::Slab;
-            boundary_inputs[*idx].area_m2 > 0.0 && (is_conditioned || is_ground || is_slab)
+            boundary_inputs[*idx].area_m2 > 0.0 && (is_indoor || is_ground || is_slab)
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -3533,10 +3551,10 @@ fn garage_infiltration_method(
 mod tests {
     use super::{
         apply_raw_ventilation_params, attic_infiltration_method, attic_interior_emissivity,
-        exterior_emissivity, exterior_solar_absorptance, facade_side_ratio,
-        foundation_infiltration_method, garage_infiltration_method, include_interior_lwr,
-        interior_solar_absorptance, needs_wsf, opposite_face_normal, skin_rad_coupling,
-        unit_exterior_ach50,
+        exterior_emissivity, exterior_face_solar_absorptance, exterior_solar_absorptance,
+        facade_side_ratio, foundation_infiltration_method, garage_infiltration_method,
+        include_interior_lwr, interior_solar_absorptance, needs_wsf, opposite_face_normal,
+        skin_rad_coupling, unit_exterior_ach50,
     };
     use crate::resolved::SideRatioSource;
     use hares_envelope::INTERIOR_SOLAR_ABSORPTANCE_DEFAULT;
@@ -3760,6 +3778,7 @@ mod tests {
     /// A programmatic massless dirt crawlspace floor slab, buried 0.6 m.
     fn dirt_floor_boundary() -> Boundary {
         Boundary {
+            exterior_override: None,
             id: "crawlspace-floor".to_string(),
             boundary_type: BoundaryType::Slab,
             area_m2: 60.0,
@@ -4296,6 +4315,7 @@ mod tests {
             zone_of_type(ZoneType::Attic),
         ]);
         building.boundaries = vec![Boundary {
+            exterior_override: None,
             id: window_id.to_string(),
             boundary_type: BoundaryType::Window,
             area_m2: 4.0,
@@ -4519,6 +4539,7 @@ mod tests {
         let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
         building.site.site_type = Some(hares_input::hpxml::SiteType::Rural);
         building.boundaries = vec![Boundary {
+            exterior_override: None,
             id: "wall-1".to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,
@@ -5202,6 +5223,7 @@ mod tests {
         has_radiant_barrier: bool,
     ) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: "Roof1".to_string(),
             boundary_type: BoundaryType::Roof,
             area_m2: 100.0,
@@ -5264,6 +5286,7 @@ mod tests {
     #[test]
     fn conditioned_interior_solar_absorptance_defaults_to_ep_value() {
         let boundary = Boundary {
+            exterior_override: None,
             id: "Wall1".to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,
@@ -5304,6 +5327,7 @@ mod tests {
     #[test]
     fn explicit_solar_absorptance_flows_to_interior_side() {
         let boundary = Boundary {
+            exterior_override: None,
             id: "Wall1".to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,
@@ -5337,6 +5361,22 @@ mod tests {
             0.6,
             "BESTEST 0.6 must pass through to interior solar absorptance"
         );
+    }
+
+    #[test]
+    fn inter_zone_exterior_solar_override_leaves_the_interior_face_unchanged() {
+        let mut boundary = attic_roof_boundary(Some(0.6), None, false);
+        boundary.interior_zone = Some(ZoneType::Conditioned);
+        boundary.exterior_zone = Some(ZoneType::Attic);
+        boundary.exterior_override = Some(hares_input::hpxml::BoundaryExteriorOverride {
+            solar_absorptance: Some(0.0),
+            emittance: None,
+            roughness: None,
+            wind_factor: None,
+        });
+
+        assert_eq!(exterior_face_solar_absorptance(&boundary), 0.0);
+        assert_eq!(interior_solar_absorptance(&boundary), 0.6);
     }
 
     #[test]
@@ -5581,6 +5621,7 @@ mod tests {
     fn window_exterior_emissivity_defaults_to_glass_value() {
         use hares_envelope::EMISSIVITY_WINDOW;
         let window = Boundary {
+            exterior_override: None,
             id: "Win1".to_string(),
             boundary_type: BoundaryType::Window,
             area_m2: 12.0,
@@ -6341,6 +6382,7 @@ mod tests {
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Wall1".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 100.0,
@@ -6608,6 +6650,7 @@ mod tests {
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Wall1".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 100.0,
@@ -6848,6 +6891,7 @@ mod tests {
                         area_m2: f64,
                         interior: ZoneType,
                         exterior: ZoneType| Boundary {
+            exterior_override: None,
             id: id.to_string(),
             boundary_type,
             area_m2,
@@ -7186,6 +7230,7 @@ mod tests {
                         exterior: ZoneType,
                         has_radiant_barrier: bool| {
             Boundary {
+                exterior_override: None,
                 id: id.to_string(),
                 boundary_type,
                 area_m2,
@@ -7441,6 +7486,7 @@ mod tests {
             // space, exterior = vented attic, FloorOrCeiling = ceiling, no
             // tilt element, 1200 ft².
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Floor1".to_string(),
                 boundary_type: BoundaryType::Floor,
                 area_m2: 111.45,
@@ -7791,6 +7837,7 @@ occupancy = 1.0
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: skylight_id.to_string(),
                 boundary_type: BoundaryType::Skylight,
                 area_m2: 2.0,
@@ -8141,6 +8188,7 @@ occupancy = 1.0
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: window_id.to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,
@@ -8466,6 +8514,7 @@ occupancy = 1.0
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: window_id.to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,
@@ -8789,6 +8838,7 @@ occupancy = 1.0
                 cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: window_id.to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,

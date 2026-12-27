@@ -3977,8 +3977,10 @@ the references' differing scopes.
   fallback. Slabs keep their real
   concrete, carpet, and whole-slab insulation layers and below-grade walls
   keep their typed structure, insulation, and finish layers, with no ISO
-  `r_fictitious` or `z_eq`; programmatic `Floor` boundaries and BESTEST stay
-  on `GroundDriver::LegacyKusuda`, and the ISO 13370 functions remain
+  `r_fictitious` or `z_eq`; programmatic `Floor` boundaries stay on
+  `GroundDriver::LegacyKusuda` unless their exterior zone is explicitly
+  `Outdoor`, while the BESTEST raised floor is an `Outdoor` surface (Section 7
+  conformance, `docs/PHYSICS_DECISIONS.md`), and the ISO 13370 functions remain
   analytical oracles. Per-step coupling advances HARES against the
   start-of-step interface temperature, applies the exact equal-and-opposite
   exterior-face flux to the mapped soil face, and advances the domain by
@@ -4012,8 +4014,9 @@ the references' differing scopes.
   Full movements are in `docs/python.md` under "Numeric changes". The
   annual-mean deep-ground baseline and four-block seasonal lead-in repair the
   former spring/summer start cooling collapse; all 13 Rust parity fixtures and
-  BESTEST (0-ULP unchanged on explicit-material and programmatic `Floor`
-  boundaries) pass, with the recorded 2 percent two-sided parity anchors
+  BESTEST (later re-measured for the Section 7 raised-floor and typical-year
+  conformance corrections) pass, with the recorded 2 percent two-sided parity
+  anchors
   re-anchored to the measurements with the 2D Kiva ground domains. On the
   external 42-home `DSE = 1.0` EnergyPlus comparison recorded for the
   pre-repair full-year

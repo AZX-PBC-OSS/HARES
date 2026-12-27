@@ -8,6 +8,8 @@
 use serde::Deserialize;
 use std::path::Path;
 
+use super::cases::ACTIVE_CASES;
+
 #[derive(Debug, Deserialize)]
 struct FixtureConfig {
     boundaries: Option<Vec<BoundaryConfig>>,
@@ -19,6 +21,10 @@ struct BoundaryConfig {
     id: String,
     solar_absorptance: Option<f64>,
     emittance: Option<f64>,
+    exterior_solar_absorptance: Option<f64>,
+    exterior_emittance: Option<f64>,
+    exterior_roughness: Option<String>,
+    exterior_wind_factor: Option<f64>,
     material_layers: Vec<MaterialLayerConfig>,
 }
 
@@ -35,10 +41,6 @@ struct MaterialLayerConfig {
     density_kg_m3: f64,
     specific_heat_j_kg_k: f64,
 }
-
-const ACTIVE_CASES: [&str; 10] = [
-    "195", "395", "600", "600ff", "640", "650", "900", "900ff", "920", "950",
-];
 
 const LIGHTWEIGHT_CASES: [&str; 6] = ["195", "395", "600", "600ff", "640", "650"];
 
@@ -163,12 +165,20 @@ fn active_fixtures_assemble_with_gross_south_wall_and_rural_terrain() {
             "{case}: the assembled solver carries no exterior surfaces"
         );
         for surface in surfaces {
-            assert!(
-                surface.local_wind_factor > 0.60,
-                "{case}: surface {} has local_wind_factor {:.4}, below the rural terrain range",
-                surface.surface_id,
-                surface.local_wind_factor
-            );
+            if surface.tilt_deg == 180.0 {
+                assert_eq!(
+                    surface.local_wind_factor, 0.0,
+                    "{case}: raised-floor underside surface {} must be wind-sheltered",
+                    surface.surface_id
+                );
+            } else {
+                assert!(
+                    surface.local_wind_factor > 0.60,
+                    "{case}: surface {} has local_wind_factor {:.4}, below the rural terrain range",
+                    surface.surface_id,
+                    surface.local_wind_factor
+                );
+            }
         }
     }
 }
@@ -256,15 +266,17 @@ fn glazed_walls_assemble_rc_capacitance_at_net_opaque_area() {
 /// The six lightweight cases carry the corrected 25 mm timber floor layer
 /// (ASHRAE 140 Table 5-2 / 7-1 and NREL BESTEST-GSR: 650 kg/m3, 1200 J/(kg K)):
 /// 19,500 J/(m2 K) areal capacitance, unchanged 0.178571 m2 K/W resistance,
-/// and 936,000 J/K assembled at the 48 m2 floor area. The whole floor stack
-/// carries 1,421,291.52 J/K including the 1.003 m insulation layer.
+/// and 936,000 J/K assembled at the 48 m2 floor area. The 1.003 m underfloor
+/// insulation declares the Table 5-2 footnote b minimum 0/0 density and
+/// specific heat, so the whole floor stack carries the timber-only
+/// 936,000 J/K.
 #[test]
 fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
     const TIMBER_R_M2K_W: f64 = 0.025 / 0.140;
     const TIMBER_AREAL_CAPACITY_J_M2K: f64 = 19_500.0;
     const FLOOR_AREA_M2: f64 = 48.0;
     const ASSEMBLED_TIMBER_CAPACITY_J_K: f64 = TIMBER_AREAL_CAPACITY_J_M2K * FLOOR_AREA_M2;
-    const FULL_STACK_CAPACITY_J_K: f64 = FLOOR_AREA_M2 * (1.003 * 12.0 * 840.0 + 19_500.0);
+    const FULL_STACK_CAPACITY_J_K: f64 = FLOOR_AREA_M2 * 19_500.0;
 
     for case in LIGHTWEIGHT_CASES {
         let boundaries = load_fixture_boundaries(case);
@@ -272,6 +284,18 @@ fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
             .iter()
             .find(|b| b.id == "floor")
             .unwrap_or_else(|| panic!("{case}: fixture has no floor boundary"));
+        let insulation = floor
+            .material_layers
+            .first()
+            .unwrap_or_else(|| panic!("{case}: floor declares no material layers"));
+        assert_eq!(
+            insulation.density_kg_m3, 0.0,
+            "{case}: underfloor insulation declares the Table 5-2 footnote b minimum 0 kg/m3"
+        );
+        assert_eq!(
+            insulation.specific_heat_j_kg_k, 0.0,
+            "{case}: underfloor insulation declares the Table 5-2 footnote b minimum 0 J/(kg K)"
+        );
         let timber = floor
             .material_layers
             .last()
@@ -345,17 +369,75 @@ fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
     }
 }
 
+/// Every active fixture declares and assembles the ASHRAE 140 Table 5-2
+/// footnote b minimum `0/0` density and specific heat on its underfloor
+/// insulation layer, lightweight and heavyweight alike.
+#[test]
+fn active_fixtures_assemble_massless_underfloor_insulation() {
+    for case in ACTIVE_CASES {
+        let boundaries = load_fixture_boundaries(case);
+        let floor = boundaries
+            .iter()
+            .find(|b| b.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: fixture has no floor boundary"));
+        let insulation = floor
+            .material_layers
+            .first()
+            .unwrap_or_else(|| panic!("{case}: floor declares no material layers"));
+        assert!(
+            matches!(insulation.thickness_m, 1.003 | 1.007),
+            "{case}: underfloor insulation thickness {} m",
+            insulation.thickness_m
+        );
+        assert_eq!(
+            insulation.conductivity_w_m_k, 0.040,
+            "{case}: underfloor insulation conductivity"
+        );
+        assert_eq!(
+            insulation.density_kg_m3, 0.0,
+            "{case}: underfloor insulation density is the Table 5-2 footnote b minimum 0"
+        );
+        assert_eq!(
+            insulation.specific_heat_j_kg_k, 0.0,
+            "{case}: underfloor insulation specific heat is the Table 5-2 footnote b minimum 0"
+        );
+
+        let path = fixture_root().join(format!("{case}.toml"));
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case}: {err}"));
+        let resolved_floor = dwelling
+            .resolved_model()
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: assembled network has no floor boundary"));
+        let resolved_insulation = resolved_floor
+            .layers
+            .first()
+            .unwrap_or_else(|| panic!("{case}: resolved floor has no insulation layer"));
+        assert_eq!(
+            resolved_insulation.c_j_m2k, 0.0,
+            "{case}: the assembled underfloor insulation has zero capacitance"
+        );
+        assert_rel_close(
+            resolved_insulation.r_m2k_w,
+            insulation.thickness_m / insulation.conductivity_w_m_k,
+            1e-9,
+            &format!("{case}: assembled underfloor insulation resistance"),
+        );
+    }
+}
+
 /// ASHRAE 140's opaque radiative properties. The Case 600 family (Table
 /// 5-2 and 140-2023 Section 7's fabric tables) declares solar absorptance
 /// 0.6 and IR emittance 0.9 on every opaque boundary. The in-depth pair
 /// declares exterior solar absorptance 0.1 on the above-grade walls and
 /// roof (ASHRAE 140-2017 Table B1-3), with the pair's IR emittance: 0.1 on
 /// every face of Case 195 (5.2.3.2.1/5.2.3.4.1) and 0.9 on every face of
-/// Case 395. The floor's declared optics are its interior face's - a
-/// ground-facing floor never enters the exterior-surface list, so its
-/// ground side reads the ground driver, not the sky - so every floor
-/// absorbs at the adjudicated interior 0.6, with the standard's interior
-/// emittance 0.1 on Case 195's floor alone.
+/// Case 395. The floor's stored `solar_absorptance`/`emittance` pair is its
+/// interior-face optics (interior floor absorptance 0.6, emittance per case);
+/// its exterior face carries the separate raised-floor override with zero
+/// underside solar absorptance and the standard's emittance.
 fn expected_boundary_optics(case: &str, boundary: &BoundaryConfig) -> (f64, f64) {
     let is_floor = boundary.id == "floor";
     match (case, is_floor) {
@@ -400,6 +482,34 @@ fn active_fixtures_declare_standard_boundary_optics_and_glazing() {
                 boundary.id,
                 boundary.emittance
             );
+            if boundary.id == "floor" {
+                assert_eq!(
+                    boundary.exterior_solar_absorptance,
+                    Some(0.0),
+                    "{case}: the raised-floor underside absorbs no solar"
+                );
+                assert_eq!(
+                    boundary.exterior_emittance,
+                    Some(emittance),
+                    "{case}: the raised-floor exterior emittance is the standard's {emittance}"
+                );
+                assert_eq!(
+                    boundary.exterior_wind_factor,
+                    Some(0.0),
+                    "{case}: the raised-floor underside is wind-sheltered"
+                );
+            }
+            if matches!(
+                boundary.id.as_str(),
+                "south-wall" | "north-wall" | "east-wall" | "west-wall" | "roof" | "floor"
+            ) {
+                assert_eq!(
+                    boundary.exterior_roughness.as_deref(),
+                    Some("Rough"),
+                    "{case}: ASHRAE 140 Table 5-6 declares {} Rough",
+                    boundary.id
+                );
+            }
         }
 
         // The windowless in-depth controls declare no windows at all; the
@@ -434,15 +544,16 @@ fn active_fixtures_declare_standard_boundary_optics_and_glazing() {
 
 /// The corrected timber capacitance pushes the 25 mm layer across the diurnal
 /// RC split threshold: its 0.178571 m2 K/W and 19,500 J/(m2 K) resolve into
-/// two sub-layers instead of one. The 1.003 m insulation layer's ten
-/// sub-layers condense to the five-node band-limited ladder, so the
-/// lightweight floor carries seven capacitance-bearing RC nodes in total
-/// (six before the corrected timber).
+/// two sub-layers instead of one. The 1.003 m underfloor insulation declares
+/// the Table 5-2 footnote b 0/0 minimum, whose zero-capacitance node the
+/// assembly conservatively floors at `MIN_CAPACITANCE_J_K = 1,000 J/K`; the
+/// lightweight floor therefore carries three RC nodes: the timber's two
+/// diurnal sub-layers plus the floored insulation node.
 #[test]
 #[cfg(any(debug_assertions, feature = "observe_detailed"))]
-fn lightweight_floor_timber_resolves_to_two_diurnal_rc_nodes() {
-    const EXPECTED_FLOOR_RC_NODES: usize = 7;
-    const FULL_STACK_CAPACITY_J_K: f64 = 48.0 * (1.003 * 12.0 * 840.0 + 19_500.0);
+fn lightweight_floor_carries_the_timber_sublayers_and_floored_insulation_node() {
+    const EXPECTED_FLOOR_RC_NODES: usize = 3;
+    const FULL_STACK_CAPACITY_J_K: f64 = 48.0 * 19_500.0;
 
     for case in LIGHTWEIGHT_CASES {
         let path = fixture_root().join(format!("{case}.toml"));

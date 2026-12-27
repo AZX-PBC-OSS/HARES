@@ -2891,6 +2891,7 @@ pub(super) mod tests {
 
     fn furniture_boundary(id: &str, zone_type: ZoneType) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: id.to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 10.0,
@@ -5455,6 +5456,7 @@ pub(super) mod tests {
 
     fn slab_boundary(perimeter_m: Option<f64>, insulation_r: Option<f64>) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: "slab-1".to_string(),
             boundary_type: BoundaryType::Slab,
             area_m2: 100.0,
@@ -5495,6 +5497,7 @@ pub(super) mod tests {
     fn only_material_bearing_boundaries_read_their_material() {
         use hares_physics::film_coefficients::{SurfaceRoughness, ZoneLabel};
         let outdoor = |boundary_type: BoundaryType, finish: Option<&str>| Boundary {
+            exterior_override: None,
             id: "b-1".to_string(),
             boundary_type,
             exterior: hares_types::ZoneRef::Outdoor,
@@ -5758,6 +5761,7 @@ pub(super) mod tests {
     fn wall_boundary_unaffected_by_slab_iso13370() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "wall-1".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -5848,6 +5852,7 @@ pub(super) mod tests {
         let declared = hares_physics::units::r_value_ip_to_si(23.0);
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "mat-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -5978,6 +5983,7 @@ pub(super) mod tests {
         };
         let material_building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "material-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -6031,6 +6037,7 @@ pub(super) mod tests {
 
         let window_building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Win1".to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,
@@ -6174,6 +6181,7 @@ pub(super) mod tests {
         };
         let typed_building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "typed-fw".to_string(),
                 boundary_type: BoundaryType::FoundationWall,
                 area_m2: 20.0,
@@ -6224,6 +6232,7 @@ pub(super) mod tests {
     fn steel_frame_lut_miss_without_framing_factor_errors() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "steel-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -6322,6 +6331,7 @@ pub(super) mod tests {
         let building = hares_input::Building {
             boundaries: vec![
                 Boundary {
+                    exterior_override: None,
                     id: "wall-vinyl".to_string(),
                     boundary_type: BoundaryType::Wall,
                     area_m2: 20.0,
@@ -6351,6 +6361,7 @@ pub(super) mod tests {
                     subsurface_area_m2: 0.0,
                 },
                 Boundary {
+                    exterior_override: None,
                     id: "wall-fiber-cement".to_string(),
                     boundary_type: BoundaryType::Wall,
                     area_m2: 20.0,
@@ -6630,6 +6641,7 @@ pub(super) mod tests {
     fn window_u_factor_too_high_propagates_physics_error() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Win1".to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,
@@ -6728,6 +6740,7 @@ pub(super) mod tests {
     fn window_zero_u_factor_rejected_in_boundary_construction() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Win1".to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,
@@ -6822,6 +6835,7 @@ pub(super) mod tests {
     fn window_negative_u_factor_rejected_in_boundary_construction() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "Win1".to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,
@@ -6911,6 +6925,7 @@ pub(super) mod tests {
     fn skylight_u_factor_decomposition_uses_fenestration_path() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "SK1".to_string(),
                 boundary_type: BoundaryType::Skylight,
                 area_m2: 2.0,
@@ -7021,6 +7036,7 @@ pub(super) mod tests {
         for &(wind_m_s, _delta_t_k, label) in &n_film_resistances {
             let building = hares_input::Building {
                 boundaries: vec![Boundary {
+                    exterior_override: None,
                     id: window_id.to_string(),
                     boundary_type: BoundaryType::Window,
                     area_m2: 4.0,
@@ -7139,6 +7155,7 @@ pub(super) mod tests {
     fn no_r_value_sources_falls_back_to_default_r() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "no-r-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -7220,6 +7237,7 @@ pub(super) mod tests {
         };
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "invalid-layer-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -7296,6 +7314,7 @@ pub(super) mod tests {
              boundary_type: BoundaryType,
              exterior_zone: Option<ZoneType>,
              lut_boundary_name: Option<String>| Boundary {
+                exterior_override: None,
                 id: id.to_string(),
                 boundary_type,
                 area_m2: 20.0,
@@ -7427,6 +7446,7 @@ pub(super) mod tests {
         let assembly_r = 3.5; // m²·K/W
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "r35-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
@@ -7601,6 +7621,7 @@ pub(super) mod tests {
             Vec::new(),
         );
         let boundary = Boundary {
+            exterior_override: None,
             id: "none_ext".to_string(),
             exterior: hares_types::ZoneRef::modelled("missing_zone"),
             ..furniture_boundary("unused", ZoneType::Conditioned)
@@ -7639,6 +7660,7 @@ pub(super) mod tests {
             Vec::new(),
         );
         let boundary = Boundary {
+            exterior_override: None,
             id: "other_ext".to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 10.0,
@@ -9093,6 +9115,7 @@ pub(super) mod tests {
         material_layers: Vec<hares_input::hpxml::MaterialLayer>,
     ) -> Boundary {
         Boundary {
+            exterior_override: None,
             id: id.to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: 20.0,
@@ -9234,6 +9257,7 @@ pub(super) mod tests {
     fn same_zone_window_is_exempt_from_the_lut_fail_closure() {
         let building = hares_input::Building {
             boundaries: vec![Boundary {
+                exterior_override: None,
                 id: "interior-window".to_string(),
                 boundary_type: BoundaryType::Window,
                 area_m2: 4.0,

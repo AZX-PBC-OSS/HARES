@@ -388,6 +388,7 @@ pub fn apply_zone_manifest(
             lut_boundary_name: partition.construction.clone(),
             partition_finish: None,
             conductive_door_link: None,
+            exterior_override: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,

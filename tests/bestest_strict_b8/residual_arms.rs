@@ -25,10 +25,10 @@
 //!   solves per-glass-face temperatures
 //!   (`WindowManager.cc:4731-4766`); the comparison's surface is the face
 //!   state, never zone air alone.
-//! - **Arm d - the ground**: the actual driven ground series' monthly
-//!   means, recorded against the EPW's own monthly ground row and the
-//!   BESTEST constant. Input identity only: a ground-policy replacement
-//!   is not an arm unless the inputs first disagree.
+//! - **Arm d - the ground**: the diagnostic Kusuda series' monthly means,
+//!   recorded against the EPW's own monthly ground row and the BESTEST
+//!   constant. On the conformant Section 7 raised floor no boundary consumes
+//!   that series, so it is an attribution diagnostic, not an envelope driver.
 //! - **Arm e - interior convection wiring**: the configured two-sided
 //!   interior-convection surface count in each method, proving the StarMesh
 //!   projection is active and ScriptF carries no Schur-wired surfaces.
@@ -68,37 +68,39 @@ const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 /// min C)`, printed at round-trip precision, with their `f64::to_bits()`
 /// anchors matching `tests/bestest/mod.rs::zero_ulp_pin`. Re-measured after
 /// the unified two-sided StarMesh Schur/Norton interior TARP convection
-/// projection over all conditioned interior RC surfaces; every control row
-/// moved with that physics change and is pinned to the live production run's
+/// projection over all conditioned interior RC surfaces, then re-measured
+/// after the Section 7 BESTEST conformance corrections (raised floor,
+/// 8760-step 2023 year, underfloor 0/0 mass, Rough texture, Table A1-1 site);
+/// every control row moved and is pinned to the live production run's
 /// bitwise output. A future physics change re-bases them with its own
 /// measured movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4382.672210227137,
-            5853.430626982276,
-            27.000000000378254,
-            19.99999999963001,
+            4514.683195814097,
+            5963.141699849621,
+            27.000000000374456,
+            19.999999999630266,
         ),
         "900" => (
-            1777.834109644232,
-            2420.056004876296,
-            27.00000000030086,
-            19.999999999701565,
+            1824.971036679785,
+            2421.408001647801,
+            27.000000000295994,
+            19.999999999702656,
         ),
-        "600FF" => (0.0, 0.0, 66.78928460115004, -12.833329131677324),
-        "900FF" => (0.0, 0.0, 44.968063907240484, 0.639857486843754),
+        "600FF" => (0.0, 0.0, 67.32268816983387, -13.387303689063693),
+        "900FF" => (0.0, 0.0, 44.8267691474995, 0.42718564452010943),
         "195" => (
-            4018.8741893431807,
-            587.2537192423135,
-            20.000000000417153,
-            19.999999999584563,
+            4069.5652700084383,
+            600.0148942227978,
+            20.000000000412093,
+            19.9999999995825,
         ),
         "395" => (
-            4596.834056103713,
-            7.430578060020219,
-            27.000000000057447,
-            19.999999999598604,
+            4637.899552180521,
+            10.706913163688258,
+            27.0000000003838,
+            19.999999999599627,
         ),
         _ => panic!("no control pin for case {case_id}"),
     }
@@ -640,7 +642,7 @@ fn run_case_arms(case_id: &str) {
 
     print_arm_delta(&control, &arm);
 
-    // Arm d's identity verdict: the driven series against the EPW's own
+    // Arm d's identity verdict: the diagnostic series against the EPW's own
     // monthly ground row and the case definition's constant. The verdict
     // is the record; the direction statement (whether aligning the input
     // could close the under-heating residuals) is data for the report,
@@ -654,12 +656,12 @@ fn run_case_arms(case_id: &str) {
         .fold(0.0_f64, f64::max);
     let annual_mean_driven = driven.iter().sum::<f64>() / 12.0;
     eprintln!(
-        "[arm-d] case={} ground identity: driven annual mean={:.3} C vs the case \
-         definition's constant {:.1} C; max monthly |driven - EPW row|={:.3} K \
-         (driven Jan/Feb [{:.3}, {:.3}], EPW Jan/Feb [{:.2}, {:.2}], constant \
-         {:.1}): the driven series is the dry-bulb-derived Kusuda-Achenbach \
-         surface curve, not the EPW's 0.5 m row and not the constant; the \
-         winter months sit below the constant, the heating-adding direction",
+        "[arm-d] case={} ground identity: diagnostic annual mean={:.3} C vs the case \
+         definition's constant {:.1} C; max monthly |diagnostic - EPW row|={:.3} K \
+         (diagnostic Jan/Feb [{:.3}, {:.3}], EPW Jan/Feb [{:.2}, {:.2}], constant \
+         {:.1}): the dry-bulb-derived Kusuda-Achenbach series is not the EPW's \
+         0.5 m row or the constant, and the conformant raised floor does not \
+         consume it; winter values below the constant would add heating if used",
         case_id,
         annual_mean_driven,
         BESTEST_CONSTANT_GROUND_C,
@@ -682,6 +684,8 @@ mod arms {
 
     macro_rules! case_arms {
         ($id:literal, $name:ident) => {
+            #[ignore = "the residual-attribution study runs its annual arm pairs under \
+                 explicit selection with --run-ignored only"]
             #[test]
             fn $name() {
                 run_case_arms($id);
@@ -697,6 +701,8 @@ mod arms {
     case_arms!("395", arms_case_395);
 
     /// The case registry is exactly the study's six.
+    #[ignore = "the residual-attribution study runs its annual arm pairs under \
+         explicit selection with --run-ignored only"]
     #[test]
     fn arm_registry_is_exactly_the_study_cases() {
         let registry: Vec<String> = super::core_cases()

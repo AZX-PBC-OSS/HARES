@@ -761,8 +761,10 @@ walls are present the single domain uses the maximum of the uniform wall
 depth and all slab depths; explicit per-member-depth Kiva domains are
 deferred future work.
 
-Programmatic `Floor` boundaries and BESTEST keep the legacy Kusuda ground
-driver. `Dwelling.resolved_model()["boundaries"]` reports each Kiva-coupled
+Programmatic `Floor` boundaries keep the legacy Kusuda ground driver unless
+their exterior zone is explicitly `Outdoor`; the ten active BESTEST fixtures
+declare the raised-floor `Outdoor` boundary (ASHRAE 140 Section 7 conformance)
+and have no ground coupling. `Dwelling.resolved_model()["boundaries"]` reports each Kiva-coupled
 slab and below-grade wall's real layers with `r_source` `"Kiva 2D slab"` or
 `"Kiva 2D foundation wall"`, and a boundary without a Kiva driver keeps its
 ISO 13370 source label. Weather-history initialization runs once at assembly:
@@ -2960,9 +2962,11 @@ Maturin builds against the Python in the active virtualenv. Verify with
   zero, or negative values on both `Dwelling` and `DwellingBlueprint`.
   Slabs and below-grade walls keep their real concrete, carpet, whole-slab
   insulation, and typed wall layers with no ISO `r_fictitious` or `z_eq`;
-  programmatic `Floor` boundaries and BESTEST stay on the legacy Kusuda
-  driver with 0-ULP unchanged results, and the ISO 13370 functions remain
-  analytical oracles. Per-step coupling advances HARES against the
+  programmatic `Floor` boundaries and BESTEST stayed on the legacy Kusuda
+  driver with 0-ULP unchanged results at that change, and the ISO 13370
+  functions remain analytical oracles. The later Section 7 conformance
+  correction moved the active BESTEST fixtures to raised-floor `Outdoor`
+  boundaries and re-measured their pins. Per-step coupling advances HARES against the
   start-of-step soil interface temperature, applies the equal-and-opposite
   exterior-face flux to the mapped soil face, and advances the domain by
   exact `dt_s` only on a committed integrate, with bitwise rollback on

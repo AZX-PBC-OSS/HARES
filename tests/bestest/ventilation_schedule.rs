@@ -102,8 +102,8 @@ fn day_toml_for_case(
             &epw_abs.display().to_string(),
         )
         .replacen(
-            "start_time = \"2024-01-01T00:00:00-07:00\"",
-            "start_time = \"2024-01-02T07:00:00-07:00\"",
+            "start_time = \"2023-01-01T00:00:00-07:00\"",
+            "start_time = \"2023-01-02T07:00:00-07:00\"",
             1,
         )
         .replacen("time_res = 3600", &format!("time_res = {time_res_s}"), 1)

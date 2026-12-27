@@ -1158,6 +1158,34 @@ mod tests {
     }
 
     #[test]
+    fn tilt_180_exterior_longwave_exchanges_with_ground_at_air_temperature() {
+        // ASHRAE 140 raised floor: the downward-facing floor sees the
+        // surrounding ground at the ambient/outdoor air temperature and no
+        // sky. The 4-component model's F_sky(180) = 0 and beta(180) = 0
+        // collapse the flux to the ground-at-air-temperature term.
+        let t_air = 5.0_f64;
+        let t_surface = 15.0_f64;
+        let surface = ExteriorSurface {
+            area_m2: 48.0,
+            emissivity: 0.9,
+            sky_view_factor: sky_view_factor(180.0),
+            beta: beta_factor(180.0),
+        };
+        let expected = 0.9
+            * STEFAN_BOLTZMANN
+            * 48.0
+            * ((t_air + CELSIUS_TO_KELVIN).powi(4) - (t_surface + CELSIUS_TO_KELVIN).powi(4));
+        for t_sky in [-40.0_f64, 5.0, 30.0] {
+            let q = exterior_longwave_w(&surface, t_sky, t_air, t_surface);
+            assert!(
+                (q - expected).abs() < 1e-9,
+                "tilt-180 flux with sky {t_sky} C must equal the ground-at-air \
+                 term {expected:.9} W, got {q:.9} W"
+            );
+        }
+    }
+
+    #[test]
     fn sky_view_factor_decreases_monotonically_from_90_to_180() {
         // Past 90° (tilted past vertical, facing downward), SVF must decrease
         // monotonically toward zero.

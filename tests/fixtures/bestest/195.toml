@@ -17,7 +17,7 @@ site_type = "rural"
 # The warm-up: the [simulation] table's warmup field, the default
 # converging warm-up (the EnergyPlus criteria).
 [simulation]
-start_time = "2024-01-01T00:00:00-07:00"
+start_time = "2023-01-01T00:00:00-07:00"
 time_res = 3600
 duration = 31536000
 output_chunk_size = 10000
@@ -25,6 +25,11 @@ master_seed = 0
 # The comfort metrics' global thermostat deadband; the [setpoints] table
 # never read it (the field is the [simulation] table's).
 setpoint_deadband_c = 0.0
+[simulation.site_location]
+latitude_deg = 39.833
+longitude_deg = -104.6509
+elevation_m = 1650.0
+
 [geometry]
 number_of_bedrooms = 3.0
 floor_area_m2 = 48.0
@@ -54,6 +59,7 @@ ach = 0.0
 id = "south-wall"
 boundary_type = "Wall"
 outside_material = "wood siding"
+exterior_roughness = "Rough"
 # Gross south wall (8.0 m x 2.7 m); attached windows deduct their areas.
 area_m2 = 21.6
 azimuth_deg = 180.0
@@ -85,6 +91,7 @@ specific_heat_j_kg_k = 840.0
 id = "north-wall"
 boundary_type = "Wall"
 outside_material = "wood siding"
+exterior_roughness = "Rough"
 area_m2 = 21.6
 azimuth_deg = 0.0
 tilt_deg = 90.0
@@ -115,6 +122,7 @@ specific_heat_j_kg_k = 840.0
 id = "east-wall"
 boundary_type = "Wall"
 outside_material = "wood siding"
+exterior_roughness = "Rough"
 area_m2 = 16.2
 azimuth_deg = 90.0
 tilt_deg = 90.0
@@ -145,6 +153,7 @@ specific_heat_j_kg_k = 840.0
 id = "west-wall"
 boundary_type = "Wall"
 outside_material = "wood siding"
+exterior_roughness = "Rough"
 area_m2 = 16.2
 azimuth_deg = 270.0
 tilt_deg = 90.0
@@ -174,9 +183,11 @@ specific_heat_j_kg_k = 840.0
 [[boundaries]]
 id = "roof"
 boundary_type = "Roof"
-# ASHRAE 140 states no outside roughness; the roof deck is the walls' wood,
-# and HPXML's only wood roof material is wood shingles (register D-010).
+# ASHRAE 140 Table 5-6 declares the exterior roof surface Rough.
+# The HPXML outside material stays mapped by register D-010;
+# the boundary exterior_roughness override carries the standard texture.
 outside_material = "wood shingles or shakes"
+exterior_roughness = "Rough"
 area_m2 = 48.0
 tilt_deg = 0.0
 solar_absorptance = 0.1
@@ -207,20 +218,25 @@ id = "floor"
 boundary_type = "Floor"
 area_m2 = 48.0
 tilt_deg = 180.0
-# The ground-facing floor never enters the exterior-surface list, so these
-# optics are the interior face's: ASHRAE 140 5.2.3.2.1's interior IR
-# emittance 0.1 on all interior surfaces, and the adjudicated interior
-# floor absorptance 0.6 (numerically invariant here: no windows, no gains).
+# Raised floor: ASHRAE 140-2017 Addendum a 5.2.1.5 / 140-2023 7.2.1.5
+# exposes the underside to outdoor air with no ground coupling, zero
+# underside solar, and a wind-sheltered Rough exterior face. The stored
+# pair below is the interior face optics; the exterior face carries its
+# own override fields.
 solar_absorptance = 0.6
 emittance = 0.1
+exterior_solar_absorptance = 0.0
+exterior_emittance = 0.1
+exterior_roughness = "Rough"
+exterior_wind_factor = 0.0
 interior_zone = "Conditioned"
-exterior_zone = "Ground"
+exterior_zone = "Outdoor"
 
 [[boundaries.material_layers]]
 thickness_m = 1.003
 conductivity_w_m_k = 0.040
-density_kg_m3 = 12.0
-specific_heat_j_kg_k = 840.0
+density_kg_m3 = 0.0
+specific_heat_j_kg_k = 0.0
 
 [[boundaries.material_layers]]
 thickness_m = 0.025

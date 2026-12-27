@@ -18,6 +18,7 @@ use hares_types::{
 
 use hares_envelope::ScheduledVentilationCombination;
 use hares_physics::check_specific_heat_plausible;
+use hares_physics::film_coefficients::SurfaceRoughness;
 use hares_physics::infiltration::{NATURAL_TO_50PA_EXPONENT, ach_nat_to_ach50};
 use hares_physics::solar::OverhangGeometry;
 use hares_physics::units as conv;
@@ -183,6 +184,28 @@ pub enum ConductiveDoorLink {
     Scheduled,
 }
 
+/// Optional per-boundary overrides for the exterior face's radiative optics,
+/// convective roughness, and wind exposure. Roughness and wind apply to
+/// `Outdoor` exterior films; the optics also apply to inter-zone faces. Absent
+/// fields keep the boundary's shared `solar_absorptance`/`emittance` pair, the
+/// material-derived outside roughness, and the terrain/height-corrected wind
+/// factor.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BoundaryExteriorOverride {
+    /// Exterior-face solar absorptance [-], overriding `Boundary::solar_absorptance`
+    /// for the exterior face only.
+    pub solar_absorptance: Option<f64>,
+    /// Exterior-face longwave emittance [-], overriding `Boundary::emittance`
+    /// for the exterior face only.
+    pub emittance: Option<f64>,
+    /// `Outdoor` exterior-face convective roughness class, overriding the
+    /// outside material mapping.
+    pub roughness: Option<SurfaceRoughness>,
+    /// Local wind factor for the `Outdoor` exterior face [-], overriding the
+    /// terrain/height factor (zero means still air at the underside).
+    pub wind_factor: Option<f64>,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Boundary {
     pub id: String,
@@ -313,6 +336,10 @@ pub struct Boundary {
     /// sibling only, whose `area_m2 + subsurface_area_m2` recovers its exposed
     /// gross; the below-grade wall carries none.
     pub subsurface_area_m2: f64,
+    /// Optional exterior-face overrides (separate optics, convective
+    /// roughness, and wind exposure). `None` keeps the shared boundary optics
+    /// and the material/terrain defaults.
+    pub exterior_override: Option<BoundaryExteriorOverride>,
 }
 
 /// Explicit aperture height carried by a [`Window`], paired with its
@@ -2704,6 +2731,7 @@ fn parse_windows(
         });
 
         boundaries.push(Boundary {
+            exterior_override: None,
             id,
             boundary_type: BoundaryType::Window,
             area_m2,
@@ -3197,6 +3225,7 @@ fn parse_skylights(
         // horizontal surfaces receive more diffuse sky radiation and higher
         // peak solar gains.
         boundaries.push(Boundary {
+            exterior_override: None,
             id,
             boundary_type: BoundaryType::Skylight,
             area_m2,
@@ -3571,6 +3600,7 @@ fn parse_boundary(
         party_name.or_else(|| door_lut_name_for_endpoints(&boundary_type, &interior, &exterior));
 
     Ok(Boundary {
+        exterior_override: None,
         id,
         boundary_type,
         area_m2,

@@ -54,7 +54,7 @@ fn template_toml(fixture: &str) -> String {
 
 /// One sweep run's TOML: the fixture template with the window's start, length
 /// and timestep rewritten. The start times are the fixture's own year
-/// (2024): the winter fortnight opens on the year's coldest floor (January
+/// (2023): the winter fortnight opens on the year's coldest floor (January
 /// 6, mid-January's cold snap building), the summer fortnight opens two
 /// weeks before the free-float peak window the 600FF band's peak lands in.
 fn window_toml(
@@ -63,7 +63,7 @@ fn window_toml(
     duration_s: u64,
     time_res_s: u64,
 ) -> tempfile::NamedTempFile {
-    let template_start = "start_time = \"2024-01-01T00:00:00-07:00\"";
+    let template_start = "start_time = \"2023-01-01T00:00:00-07:00\"";
     assert!(
         template.contains(template_start),
         "the template's start_time line must be present to be rewritten"
@@ -244,7 +244,7 @@ fn the_winter_fortnight_converges_monotonically_over_the_sweep() {
     let mut min = [0.0_f64; 4];
     let mut mean = [0.0_f64; 4];
     for (i, dt) in [3600_u64, 900, 300, 60].iter().enumerate() {
-        let r = run_window(&template, "2024-01-06T00:00:00-07:00", *dt);
+        let r = run_window(&template, "2023-01-06T00:00:00-07:00", *dt);
         peak[i] = r.peak_temp_c;
         min[i] = r.min_temp_c;
         mean[i] = r.mean_temp_c;
@@ -263,7 +263,7 @@ fn the_summer_fortnight_converges_monotonically_over_the_sweep() {
     let mut min = [0.0_f64; 4];
     let mut mean = [0.0_f64; 4];
     for (i, dt) in [3600_u64, 900, 300, 60].iter().enumerate() {
-        let r = run_window(&template, "2024-07-01T00:00:00-07:00", *dt);
+        let r = run_window(&template, "2023-07-01T00:00:00-07:00", *dt);
         peak[i] = r.peak_temp_c;
         min[i] = r.min_temp_c;
         mean[i] = r.mean_temp_c;
@@ -434,8 +434,8 @@ fn sweep_conditioned_energy(
     assert_converges(&format!("case {fixture} {metric}"), &values, 1.0);
 }
 
-const WINTER_START: &str = "2024-01-06T00:00:00-07:00";
-const SUMMER_START: &str = "2024-07-01T00:00:00-07:00";
+const WINTER_START: &str = "2023-01-06T00:00:00-07:00";
+const SUMMER_START: &str = "2023-07-01T00:00:00-07:00";
 
 /// Reproduces the published annual 3600/900/300 s figures on demand. This is
 /// ignored by default so the routine regression suite keeps its fortnight
@@ -443,7 +443,7 @@ const SUMMER_START: &str = "2024-07-01T00:00:00-07:00";
 #[test]
 #[ignore = "annual 300 s provenance run; select explicitly to re-measure the published annual sweep"]
 fn annual_bestest_energy_and_peak_temperature_converge_over_the_sweep() {
-    const ANNUAL_START: &str = "2024-01-01T00:00:00-07:00";
+    const ANNUAL_START: &str = "2023-01-01T00:00:00-07:00";
     const ANNUAL_DURATION_S: u64 = 31_536_000;
     for fixture in ["600", "900"] {
         let template = template_toml(fixture);

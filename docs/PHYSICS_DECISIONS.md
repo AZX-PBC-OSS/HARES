@@ -6797,8 +6797,10 @@ classified non-annual instead of misaligning dates after the gap.
 The dwelling RC stack keeps each slab's real concrete, carpet, and
 whole-slab insulation layers and each below-grade wall's typed materials,
 insulation, and finish. ISO `r_fictitious` and `z_eq` are removed only for
-Kiva-coupled slabs and walls; programmatic `Floor` boundaries and BESTEST
-stay on `GroundDriver::LegacyKusuda`, so BESTEST is bitwise unchanged.
+Kiva-coupled slabs and walls; programmatic `Floor` boundaries stay on
+`GroundDriver::LegacyKusuda` unless their exterior zone is explicitly
+`Outdoor`. The BESTEST raised floor declares `exterior_zone = "Outdoor"`
+and is covered by the Section 7 conformance section below.
 `GroundDomain2D` is a deterministic `GroundDriver::KivaInterface` driver
 preserving the 99-driver bound and reserved-node collision guards. The
 prepared-port refresh helpers `ThermalSolver::refresh_prepared_port_inputs`
@@ -7010,9 +7012,108 @@ moves to 0.1540 kWh below 0.1921, and Case 600 February 1 RMSE moves to
 0.2425 kWh below 0.4194. The remaining out-of-band rows (600 heating, 640
 heating energy, 900 heating, 920 heating, 195 heating, 950 cooling, and
 Case 900 July 14 RMSE) stay on their measured drift baselines or records
-with no band widened. The OCHRE reference runner, synced to the same floor
-row, moves to 4402.01 kWh heating inside [3993, 4504] and 5475.98 kWh
-cooling inside [5432, 6162].
+with no band widened. At that pre-conformance point the OCHRE reference
+runner, synced to the same floor row, measured 4402.01 kWh heating inside
+[3993, 4504] and 5475.98 kWh cooling inside [5432, 6162]. The Section 7
+conformance correction below re-measures both rows.
+
+## The BESTEST Section 7 fixtures declare the conformant raised floor and typical-year inputs
+
+All ten active BESTEST fixtures (`tests/fixtures/bestest/{195,395,600,600ff,640,650,900,900ff,920,950}.toml`)
+now declare the ASHRAE 140-2017 Addendum a Section 5.2.1 and 140-2023
+Section 7.2.1.5 conformance contract, evaluated through the same production
+solver path at the suite's 3600 s step:
+
+- **Raised floor:** `exterior_zone = "Outdoor"` with no Kusuda or Kiva
+  ground coupling, zero underside solar absorptance, the case's exterior
+  emittance, `Rough` exterior texture, and a wind-sheltered underside
+  (`exterior_wind_factor = 0.0`). The floor's stored
+  `solar_absorptance`/`emittance` pair remains the interior-face optics
+  (interior floor absorptance `0.6`, interior emittance `0.1` on Case 195
+  and `0.9` on the others), so the underside no longer reads the interior
+  floor absorptance. The optional per-boundary `BoundaryExteriorOverride`
+  carries these exterior-face fields; its fields default to `None`, so every
+  non-BESTEST boundary keeps its shared optics, material-derived roughness,
+  and terrain/height wind factor unchanged. Dynamic zero-wind natural
+  exterior convection is used (Section 5.2.1.9.3a permitted route), not the
+  Table 5-7 constant alternative. The existing tilt-180 exterior longwave
+  formula exchanges with surrounding ground at the ambient/outdoor air
+  temperature (`sky_view_factor(180) = 0`, `beta(180) = 0`); a behavioural
+  pin in `crates/hares-envelope/src/longwave_radiation.rs` locks it.
+- **Typical-year horizon:** every active fixture starts at
+  `2023-01-01T00:00:00-07:00` with `duration = 31536000`, so the non-leap
+  year runs `clock.total_steps() == 8760` and includes Dec 31. The previous
+  leap-2024 start with the typical-year Feb 29 skip ran only 8736 steps and
+  omitted the EPW's coldest day.
+- **Underfloor insulation minimum mass:** the `1.003 m`/`1.007 m` underfloor
+  insulation layer declares the Table 5-2 footnote b (and high-mass Tables
+  5-28/5-32) minimum density/specific heat `0/0` on all ten fixtures. Its
+  zero-capacitance chain node is conservatively floored at
+  `MIN_CAPACITANCE_J_K = 1,000 J/K` by the assembly, so the lightweight floor
+  carries three RC nodes (the timber's two diurnal sub-layers plus the
+  floored insulation node; the timber layer carries 936,000 J/K at 48 m2)
+  and the heavyweight floor keeps its concrete mass.
+- **Exterior texture:** ASHRAE 140 Table 5-6 declares walls, roof, and raised
+  floor `Rough`. The fixtures carry `exterior_roughness = "Rough"` on the
+  owning boundary override rather than relabelling the HPXML
+  `outside_material` (`wood shingles or shakes` keeps its EnergyPlus
+  material roughness mapping in `film_coefficients.rs`), and all opaque
+  exterior surfaces assemble with DOE-2 roughness factor `1.67`.
+- **Site metadata:** the ten fixtures declare
+  `[simulation.site_location]` latitude `39.833`, longitude `-104.6509`, and
+  elevation `1650.0` from normative Table A1-1 (the Denver EPW header rounds
+  the coordinates to `39.83` and `-104.65`), instead of the stale synthetic
+  `1609 m / 39.76 / -104.86` hardcode. The
+  resolved site carries these values and a standard-time offset `-7.0`; the
+  1650 m pressure is 0.506% below the 1609 m value and moves the
+  fan/infiltration and zone-capacitance rows accordingly.
+- **`ground_temp_c` with `epw_path`:** a declared
+  `[weather] ground_temp_c` now replaces the parsed EPW ground series instead
+  of being silently ignored (`crates/hares-core/src/dwelling/synthetic.rs`).
+
+Measured on the conformant tree (full-year 8760 steps, 3600 s):
+
+| Case | Annual heating (kWh) | B8 band | Annual cooling (kWh) | B8 band | Peak/min (C) |
+| --- | ---: | --- | ---: | --- | --- |
+| 195 | 4069.565270 | [3951, 4217] in | 600.014894 | [592, 712] in | 20.00 / 20.00 |
+| 395 | 4637.899552 | [4565, 5145] in | 10.706913 | [4, 21] in | 27.00 / 20.00 |
+| 600 | 4514.683196 | [3993, 4504] +10.68 over | 5963.141700 | [5432, 6162] in | 27.00 / 20.00 |
+| 600FF | 0 | [0, 0] in | 0 | [0, 0] in | 67.32 / -13.39 |
+| 640 | 2814.554242 (energy) | [2403, 2682] +132.55 over | 5722.115843 | no B8 cooling band | 27.00 / 10.00 |
+| 650 | 0 | [0, 0] in | 4875.746403 | [4186, 4945] in | 35.65 / -18.20 |
+| 900 | 1824.971037 | [1379, 1814] +10.97 over | 2421.408002 | [2267, 2714] in | 27.00 / 20.00 |
+| 900FF | 0 | [0, 0] in | 0 | [0, 0] in | 44.83 / 0.43 |
+| 920 | 3500.492378 | [2956, 3607] in | 2792.322460 | [2549, 3128] in | 27.00 / 20.00 |
+| 950 | 0 | [0, 0] in | 704.184762 | [586, 707] in | 34.34 / -13.60 |
+
+Case 195 cooling is now inside its B8 band and is retired from the drift
+baseline as a passing strict witness. The remaining out-of-band rows are
+locked to measured drift baselines with the bands unchanged: Case 600
+heating, Case 640 heating energy, Case 900 heating, and Case 900FF minimum
+(0.427 C, below the 0.6 floor after exposing the raised floor, removing the
+underfloor insulation mass, and including Dec 31). No BESTEST band, drift
+tolerance, or zero-ULP policy is changed, and no physics constant or
+timestep is tuned. The OCHRE reference runner is synced to the raised floor
+and `0/0` floor stack: heating moves to 4282.77 kWh inside [3993, 4504] and
+cooling to 5260.79 kWh below [5432, 6162], declared as a reference-tool
+divergence rather than an acceptance claim.
+
+Pinning tests: `tests/bestest/mod.rs` (`zero_ulp_pin`, `drift_baseline`,
+the 8760-step residual loop, and the 900FF extremes), `tests/bestest/conformance.rs`
+(8760 steps, raised-floor boundary at the assembled solver, separate
+interior floor optics, Rough exterior texture, resolved site metadata),
+`tests/bestest/material_check.rs` (0/0 underfloor mass, RC node count, optics),
+`crates/hares-core/src/dwelling/envelope_lut.rs`
+(`raised_floor_exterior_override_zeroes_static_wind_and_sets_roughness`),
+`crates/hares-core/src/dwelling/synthetic.rs`
+(`synthetic_ground_temp_override_applies_with_epw_path`),
+`crates/hares-envelope/src/longwave_radiation.rs`
+(`tilt_180_exterior_longwave_exchanges_with_ground_at_air_temperature`),
+`tests/bestest_strict_b8.rs`, `tests/bestest_strict_b8/residual_arms.rs`,
+`tests/python/test_ochre_bestest_600.py`, and the OCHRE script identity
+checks. `CHECKPOINT_VERSION` (41), `THERMAL_SNAPSHOT_SCHEMA_VERSION` (10),
+and `ENVELOPE_VERSION` (3) are unchanged; production goldens are not
+recaptured here.
 
 ## Doorway buoyancy mixing couples simultaneously through the thermal, humidity, and ideal-HVAC solves
 

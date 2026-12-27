@@ -10,6 +10,7 @@ use hares_input::{
     ScheduleTimestampOrigin, SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
 };
 use hares_physics::check_specific_heat_plausible;
+use hares_physics::film_coefficients::SurfaceRoughness;
 use hares_physics::solar::{EOT_C0, EOT_C1, EOT_C2, EOT_C3, EOT_C4};
 use hares_types::HaresError;
 use serde::Deserialize;
@@ -413,6 +414,25 @@ pub(crate) struct SyntheticBoundaryConfig {
     /// material with a warning.
     #[serde(default)]
     pub(crate) outside_material: Option<String>,
+    /// Exterior-face solar absorptance [-], separate from the boundary's
+    /// shared (interior) `solar_absorptance`. None keeps the shared value.
+    #[serde(default)]
+    pub(crate) exterior_solar_absorptance: Option<f64>,
+    /// Exterior-face longwave emittance [-], separate from the boundary's
+    /// shared (interior) `emittance`. None keeps the shared value.
+    #[serde(default)]
+    pub(crate) exterior_emittance: Option<f64>,
+    /// `Outdoor` exterior-face convective roughness class (`VeryRough`,
+    /// `Rough`, `MediumRough`, `MediumSmooth`, `Smooth`, `VerySmooth`),
+    /// overriding the outside material mapping. None keeps the material-derived
+    /// class.
+    #[serde(default)]
+    pub(crate) exterior_roughness: Option<String>,
+    /// Local wind-factor override for the `Outdoor` exterior face [-]. Zero
+    /// models a wind-sheltered face such as a raised-floor underside. None
+    /// keeps the terrain- and height-corrected factor.
+    #[serde(default)]
+    pub(crate) exterior_wind_factor: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -619,6 +639,21 @@ fn parse_boundary_type(s: &str) -> hares_input::hpxml::BoundaryType {
         "RimJoist" => BoundaryType::RimJoist,
         "Slab" => BoundaryType::Slab,
         other => BoundaryType::Other(other.to_string()),
+    }
+}
+
+fn parse_surface_roughness(raw: &str, boundary_id: &str) -> Result<SurfaceRoughness> {
+    match raw {
+        "VeryRough" => Ok(SurfaceRoughness::VeryRough),
+        "Rough" => Ok(SurfaceRoughness::Rough),
+        "MediumRough" => Ok(SurfaceRoughness::MediumRough),
+        "MediumSmooth" => Ok(SurfaceRoughness::MediumSmooth),
+        "Smooth" => Ok(SurfaceRoughness::Smooth),
+        "VerySmooth" => Ok(SurfaceRoughness::VerySmooth),
+        other => Err(HaresError::Dwelling(format!(
+            "boundary '{boundary_id}': exterior_roughness '{other}' is not one of \
+             VeryRough, Rough, MediumRough, MediumSmooth, Smooth, VerySmooth"
+        ))),
     }
 }
 
@@ -929,6 +964,31 @@ pub(crate) fn build_synthetic_building(
                         "specific_heat_j_kg_k is zero for layer with positive thickness — zero thermal capacitance"
                     );
                 }
+            }
+            for (field, value) in [
+                ("exterior_solar_absorptance", bc.exterior_solar_absorptance),
+                ("exterior_emittance", bc.exterior_emittance),
+            ] {
+                if let Some(value) = value
+                    && !(value.is_finite() && (0.0..=1.0).contains(&value))
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "boundary '{}': {field} must be in [0, 1], got {value}",
+                        bc.id
+                    )));
+                }
+            }
+            if let Some(value) = bc.exterior_wind_factor
+                && !(value.is_finite() && value >= 0.0)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "boundary '{}': exterior_wind_factor must be finite and non-negative, \
+                     got {value}",
+                    bc.id
+                )));
+            }
+            if let Some(raw) = &bc.exterior_roughness {
+                parse_surface_roughness(raw, &bc.id)?;
             }
         }
     }
@@ -1437,7 +1497,7 @@ pub(crate) fn build_synthetic_building(
     let mut boundaries: Vec<Boundary> = if let Some(boundary_configs) = &config.boundaries {
         boundary_configs
             .iter()
-            .map(|bc| {
+            .map(|bc| -> Result<Boundary> {
                 let layers: Vec<MaterialLayer> = bc
                     .material_layers
                     .iter()
@@ -1461,7 +1521,26 @@ pub(crate) fn build_synthetic_building(
                     }
                 });
 
-                Boundary {
+                let exterior_override = if bc.exterior_solar_absorptance.is_none()
+                    && bc.exterior_emittance.is_none()
+                    && bc.exterior_roughness.is_none()
+                    && bc.exterior_wind_factor.is_none()
+                {
+                    None
+                } else {
+                    Some(hares_input::hpxml::BoundaryExteriorOverride {
+                        solar_absorptance: bc.exterior_solar_absorptance,
+                        emittance: bc.exterior_emittance,
+                        roughness: match &bc.exterior_roughness {
+                            Some(raw) => Some(parse_surface_roughness(raw, &bc.id)?),
+                            None => None,
+                        },
+                        wind_factor: bc.exterior_wind_factor,
+                    })
+                };
+
+                Ok(Boundary {
+                    exterior_override,
                     id: bc.id.clone(),
                     boundary_type: parse_boundary_type(&bc.boundary_type),
                     area_m2: bc.area_m2,
@@ -1489,9 +1568,9 @@ pub(crate) fn build_synthetic_building(
                     slab_spec: None,
                     foundation_wall_spec: None,
                     subsurface_area_m2: 0.0,
-                }
+                })
             })
-            .collect()
+            .collect::<Result<Vec<_>>>()?
     } else {
         // Auto-generate a closed six-face thermal envelope from geometry
         // when no [[boundaries]] are specified.  Each face uses the
@@ -1542,6 +1621,7 @@ pub(crate) fn build_synthetic_building(
         };
 
         let make_wall = |id: &str, azimuth: f64| Boundary {
+            exterior_override: None,
             id: id.to_string(),
             boundary_type: BoundaryType::Wall,
             area_m2: wall_area_m2,
@@ -1573,6 +1653,7 @@ pub(crate) fn build_synthetic_building(
 
         let make_horizontal =
             |id: &str, btype: BoundaryType, ext_zone: hares_types::ZoneRef, tilt: f64| Boundary {
+                exterior_override: None,
                 id: id.to_string(),
                 boundary_type: btype,
                 area_m2: config.geometry.floor_area_m2,
@@ -1676,6 +1757,7 @@ pub(crate) fn build_synthetic_building(
     // solar gains into the thermal solver.
     for win in &windows {
         boundaries.push(Boundary {
+            exterior_override: None,
             id: win.id.clone(),
             boundary_type: BoundaryType::Window,
             area_m2: win.area_m2,
@@ -1918,14 +2000,15 @@ pub(crate) fn build_synthetic_building(
         .map(|b| b.id.clone())
         .collect();
 
+    let site_location = &config.simulation.site_location;
     let mut building = Building {
         site: Site {
-            elevation_m: Some(1609.0),
+            elevation_m: site_location.elevation_m.or(Some(1609.0)),
             site_type: config.site_type,
             shielding_of_home: None,
-            latitude_deg: Some(39.76),
-            longitude_deg: Some(-104.86),
-            utc_offset_h: None,
+            latitude_deg: site_location.latitude_deg.or(Some(39.76)),
+            longitude_deg: site_location.longitude_deg.or(Some(-104.86)),
+            utc_offset_h: site_location.utc_offset_h,
             dst_observed: None,
             dst_window: None,
         },
@@ -2152,8 +2235,17 @@ pub(crate) fn build_synthetic_weather(
     if let Some(epw_rel) = &config.weather.epw_path {
         let base_dir = toml_path.parent().unwrap_or(Path::new("."));
         let epw_path = base_dir.join(epw_rel);
-        return hares_input::parse_epw(&epw_path)
-            .map_err(|err| hares_types::HaresError::Io(format!("EPW load failed: {err}")));
+        let mut weather = hares_input::parse_epw(&epw_path)
+            .map_err(|err| hares_types::HaresError::Io(format!("EPW load failed: {err}")))?;
+        if let Some(ground_temp_c) = config.weather.ground_temp_c {
+            if !ground_temp_c.is_finite() {
+                return Err(HaresError::Dwelling(format!(
+                    "weather.ground_temp_c must be finite, got {ground_temp_c}"
+                )));
+            }
+            weather.ground_temp_c = vec![ground_temp_c; weather.ground_temp_c.len()];
+        }
+        return Ok(weather);
     }
 
     let n = 8760usize;
@@ -4242,6 +4334,47 @@ ground_temp_c = 8.0
         }
     }
 
+    /// `weather.ground_temp_c` with an EPW weather path takes effect: the
+    /// parsed EPW ground series is replaced by the declared constant rather
+    /// than silently ignored.
+    #[test]
+    fn synthetic_ground_temp_override_applies_with_epw_path() {
+        let epw =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/examples/USA_CO_Denver.epw");
+        let toml = format!(
+            r#"
+building_id = 1
+[simulation]
+start_time = "2023-01-01T00:00:00-07:00"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+[weather]
+epw_path = "{}"
+ground_temp_c = 8.0
+"#,
+            epw.display()
+        );
+        let config: SyntheticTomlConfig = toml::from_str(&toml).expect("parse");
+        assert_eq!(config.weather.ground_temp_c, Some(8.0));
+        let weather = build_synthetic_weather(&config, Path::new(".")).expect("weather");
+        assert!(!weather.ground_temp_c.is_empty());
+        assert!(
+            weather
+                .ground_temp_c
+                .iter()
+                .all(|&temperature| temperature == 8.0),
+            "every EPW record must carry the declared ground temperature override"
+        );
+    }
+
     // -------------------------------------------------------------------------
     // T-0189: Diurnal temperature profile in synthetic weather
     // -------------------------------------------------------------------------
@@ -6299,6 +6432,26 @@ specific_heat_j_kg_k = 900.0
         assert!(
             err.contains("density_kg_m3"),
             "error message must reference density field, got: {err}"
+        );
+    }
+
+    /// A negative exterior wind factor is rejected at the synthetic input
+    /// boundary with the owning boundary and field named.
+    #[test]
+    fn negative_exterior_wind_factor_returned_as_error() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let fixture = std::fs::read_to_string(root.join("tests/fixtures/bestest/600.toml"))
+            .expect("Case 600 fixture reads");
+        let mut config: SyntheticTomlConfig = toml::from_str(&fixture).expect("fixture parses");
+        config.boundaries.as_mut().expect("boundaries")[0].exterior_wind_factor = Some(-0.1);
+
+        let err = build_synthetic_building(&config, None, None, None)
+            .expect_err("negative exterior wind factor must be rejected")
+            .to_string();
+        assert!(err.contains("south-wall"), "names the boundary: {err}");
+        assert!(
+            err.contains("exterior_wind_factor"),
+            "names the invalid field: {err}"
         );
     }
 

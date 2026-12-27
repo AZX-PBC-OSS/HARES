@@ -2922,15 +2922,30 @@ impl Dwelling {
             .map_err(|err| HaresError::Io(err.to_string()))?;
 
         let schedule_result = build_synthetic_schedule(&config)?;
+        let weather = build_synthetic_weather(&config, path)?;
         let zone_manifest = synthetic_zone_manifest(&config)?;
-        let hpxml_building = build_synthetic_building(
+        let mut hpxml_building = build_synthetic_building(
             &config,
             schedule_result.event_window_schedule_col,
             schedule_result.event_probability_schedule_col,
             schedule_result.ventilation_flow_schedule_col,
             zone_manifest.as_ref(),
         )?;
-        let weather = build_synthetic_weather(&config, path)?;
+        // A synthetic fixture with an EPW weather file takes each undeclared
+        // site coordinate and elevation from the file's header instead of the
+        // legacy synthetic hardcode. Explicit fields still take precedence.
+        if config.weather.epw_path.is_some() {
+            let site_override = &config.simulation.site_location;
+            if site_override.latitude_deg.is_none() {
+                hpxml_building.site.latitude_deg = Some(weather.meta.latitude);
+            }
+            if site_override.longitude_deg.is_none() {
+                hpxml_building.site.longitude_deg = Some(weather.meta.longitude);
+            }
+            if site_override.elevation_m.is_none() {
+                hpxml_building.site.elevation_m = Some(weather.meta.elevation_m);
+            }
+        }
         // The `[natural_ventilation]` table, resolved into the canonical
         // control config and stored under the reserved override key so the
         // synthetic path shares the HPXML assembly and read-back exactly. A

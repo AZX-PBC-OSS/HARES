@@ -1353,6 +1353,7 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
     use hares_input::hpxml::{Boundary, BoundaryType};
 
     Boundary {
+        exterior_override: None,
         id: "genuine-missing-r".to_string(),
         boundary_type: BoundaryType::Wall,
         area_m2: 20.0,
@@ -1726,6 +1727,7 @@ fn failed_boundary_resolution_does_not_emit_default_r_warning() {
 
     let mut party_lut_miss = base.clone();
     party_lut_miss.boundaries.push(Boundary {
+        exterior_override: None,
         id: "party-lut-miss".to_string(),
         exterior: hares_types::ZoneRef::modelled("conditioned"),
         ..genuine_missing_r_boundary()
@@ -1733,6 +1735,7 @@ fn failed_boundary_resolution_does_not_emit_default_r_warning() {
 
     let mut steel_frame = base.clone();
     steel_frame.boundaries.push(Boundary {
+        exterior_override: None,
         id: "steel-frame-miss".to_string(),
         construction_type: Some("SteelFrame".to_string()),
         ..genuine_missing_r_boundary()
@@ -1740,6 +1743,7 @@ fn failed_boundary_resolution_does_not_emit_default_r_warning() {
 
     let mut declared_below_films = base;
     declared_below_films.boundaries.push(Boundary {
+        exterior_override: None,
         id: "declared-below-films".to_string(),
         assembly_r_value_m2_k_w: Some(0.0),
         lut_boundary_name: Some("Interior Wall".to_string()),

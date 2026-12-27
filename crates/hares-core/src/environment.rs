@@ -4706,6 +4706,7 @@ mod tests {
             }],
             boundaries: vec![
                 Boundary {
+                    exterior_override: None,
                     id: "south-wall".to_string(),
                     boundary_type: BoundaryType::Wall,
                     area_m2: 20.0,
@@ -4735,6 +4736,7 @@ mod tests {
                     subsurface_area_m2: 0.0,
                 },
                 Boundary {
+                    exterior_override: None,
                     id: "north-wall".to_string(),
                     boundary_type: BoundaryType::Wall,
                     area_m2: 20.0,
@@ -8106,6 +8108,7 @@ mod tests {
             let mut b = building(Some(21.0));
             // Add an exterior wall with no azimuth.
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "wall-no-az".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 15.0,
@@ -8187,6 +8190,7 @@ mod tests {
         let building = {
             let mut b = building(Some(21.0));
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "roof-no-az".to_string(),
                 boundary_type: BoundaryType::Roof,
                 area_m2: 80.0,
@@ -8244,6 +8248,7 @@ mod tests {
         let building = {
             let mut b = building(Some(21.0));
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "interior-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 10.0,
@@ -8303,6 +8308,7 @@ mod tests {
             // Keep the existing south and north walls, add an omni wall.
             let mut b = building(Some(21.0));
             b.boundaries.push(Boundary {
+                exterior_override: None,
                 id: "omni-wall".to_string(),
                 boundary_type: BoundaryType::Wall,
                 area_m2: 20.0,
