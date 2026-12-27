@@ -1,10 +1,9 @@
 //! Material-consistency checks between TOML fixtures and analytical expectations.
 //!
-//! Each test parses a BESTEST fixture at runtime, computes the thermal capacitance
-//! (C_wall) of the south-wall assembly directly from the material layers, and
-//! asserts it against the expected value. This catches drift between the canonical
-//! TOML fixture and any analytical calculations derived from it — including the
-//! OCHRE-side BESTEST runner's material CSV in `scripts/ochre_bestest_600.py`.
+//! These tests parse BESTEST fixtures and assemble their networks, then check
+//! wall, floor, and roof resistance, capacitance, area, and RC subdivision
+//! against analytical expectations. The Case 600 wall witness also anchors the
+//! OCHRE-side runner's material CSV in `scripts/ochre_bestest_600.py`.
 
 use serde::Deserialize;
 use std::path::Path;
@@ -23,12 +22,40 @@ struct BoundaryConfig {
 #[derive(Debug, Deserialize)]
 struct MaterialLayerConfig {
     thickness_m: f64,
+    conductivity_w_m_k: f64,
     density_kg_m3: f64,
     specific_heat_j_kg_k: f64,
 }
 
+const ACTIVE_CASES: [&str; 10] = [
+    "195", "395", "600", "600ff", "640", "650", "900", "900ff", "920", "950",
+];
+
+const LIGHTWEIGHT_CASES: [&str; 6] = ["195", "395", "600", "600ff", "640", "650"];
+
 fn fixture_root() -> std::path::PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/bestest")
+}
+
+fn load_fixture_boundaries(case: &str) -> Vec<BoundaryConfig> {
+    let path = fixture_root().join(format!("{case}.toml"));
+    let text = std::fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("failed to read fixture {}: {err}", path.display()));
+    let config: FixtureConfig =
+        toml::from_str(&text).unwrap_or_else(|err| panic!("failed to parse {case}.toml: {err}"));
+    config
+        .boundaries
+        .expect("fixture must declare [[boundaries]]")
+}
+
+fn assert_rel_close(actual: f64, expected: f64, rel_tol: f64, context: &str) {
+    let rel_err = (actual - expected).abs() / expected.abs().max(1e-12);
+    assert!(
+        rel_err <= rel_tol,
+        "{context}: actual {actual:.9} deviates from expected {expected:.9} by {:.3}% (tolerance {:.3}%)",
+        rel_err * 100.0,
+        rel_tol * 100.0
+    );
 }
 
 /// BESTEST Case 600 south-wall thermal capacitance derived from the
@@ -100,9 +127,6 @@ fn south_wall_c_wall_matches_fixture() {
 /// terrain, so every assembled exterior surface carries a rural wind factor.
 #[test]
 fn active_fixtures_assemble_with_gross_south_wall_and_rural_terrain() {
-    const ACTIVE_CASES: [&str; 10] = [
-        "195", "395", "600", "600ff", "640", "650", "900", "900ff", "920", "950",
-    ];
     for case in ACTIVE_CASES {
         let path = fixture_root().join(format!("{case}.toml"));
         let dwelling = hares_core::Dwelling::from_toml_config(&path)
@@ -179,5 +203,243 @@ fn all_walls_share_identical_material_layers() {
                 );
             }
         }
+    }
+}
+
+/// Glazed walls must assemble their RC thermal capacitance from the net opaque
+/// area after subtracting attached window areas, not from the gross declared
+/// wall area. On Case 900FF, the south wall has 21.6 m2 gross area minus
+/// 12.0 m2 of south windows (9.6 m2 net), so its assembled concrete wall
+/// capacitance must be 9.6 / 21.6 of the unglazed 21.6 m2 north wall.
+#[test]
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
+fn glazed_walls_assemble_rc_capacitance_at_net_opaque_area() {
+    for (case_file, wall_idx, expected_net_area_m2, areal_cap_j_m2_k) in [
+        // Case 900FF south wall: 0.009*530*900 + 0.0615*10*1400 + 0.100*1400*1000 = 145154 J/(m2*K)
+        ("900ff.toml", 0usize, 9.6_f64, 145_154.0_f64),
+        // Case 600 south wall: 0.009*530*900 + 0.066*12*840 + 0.012*950*840 = 14534.28 J/(m2*K)
+        ("600.toml", 0usize, 9.6_f64, 14_534.28_f64),
+        // Case 920 east wall: 16.2 m2 gross minus 6.0 m2 east window = 10.2 m2 net
+        ("920.toml", 2usize, 10.2_f64, 145_154.0_f64),
+    ] {
+        let path = fixture_root().join(case_file);
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case_file}: {err}"));
+        let diag = &dwelling.envelope_diagnostics().boundaries[wall_idx];
+        assert!(
+            (diag.area_m2 - expected_net_area_m2).abs() < 1e-9,
+            "{case_file}: expected net wall area {expected_net_area_m2} m2, got {:.4} m2",
+            diag.area_m2
+        );
+        let expected_cap_j_k = expected_net_area_m2 * areal_cap_j_m2_k;
+        let rel_err = (diag.capacitance_j_k - expected_cap_j_k).abs() / expected_cap_j_k;
+        assert!(
+            rel_err < 1e-3,
+            "{case_file}: glazed wall RC capacitance {:.1} J/K does not match net area \
+             ({expected_net_area_m2} m2 * {areal_cap_j_m2_k:.2} J/(m2*K) = {expected_cap_j_k:.1} J/K, \
+             relative error {:.2}%)",
+            diag.capacitance_j_k,
+            rel_err * 100.0
+        );
+    }
+}
+
+/// The six lightweight cases carry the corrected 25 mm timber floor layer
+/// (ASHRAE 140 Table 5-2 / 7-1 and NREL BESTEST-GSR: 650 kg/m3, 1200 J/(kg K)):
+/// 19,500 J/(m2 K) areal capacitance, unchanged 0.178571 m2 K/W resistance,
+/// and 936,000 J/K assembled at the 48 m2 floor area. The whole floor stack
+/// carries 1,421,291.52 J/K including the 1.003 m insulation layer.
+#[test]
+fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
+    const TIMBER_R_M2K_W: f64 = 0.025 / 0.140;
+    const TIMBER_AREAL_CAPACITY_J_M2K: f64 = 19_500.0;
+    const FLOOR_AREA_M2: f64 = 48.0;
+    const ASSEMBLED_TIMBER_CAPACITY_J_K: f64 = TIMBER_AREAL_CAPACITY_J_M2K * FLOOR_AREA_M2;
+    const FULL_STACK_CAPACITY_J_K: f64 = FLOOR_AREA_M2 * (1.003 * 12.0 * 840.0 + 19_500.0);
+
+    for case in LIGHTWEIGHT_CASES {
+        let boundaries = load_fixture_boundaries(case);
+        let floor = boundaries
+            .iter()
+            .find(|b| b.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: fixture has no floor boundary"));
+        let timber = floor
+            .material_layers
+            .last()
+            .unwrap_or_else(|| panic!("{case}: floor declares no material layers"));
+        assert_eq!(timber.thickness_m, 0.025, "{case}: timber thickness");
+        assert_eq!(
+            timber.conductivity_w_m_k, 0.140,
+            "{case}: timber conductivity"
+        );
+        assert_eq!(timber.density_kg_m3, 650.0, "{case}: timber density");
+        assert_eq!(
+            timber.specific_heat_j_kg_k, 1200.0,
+            "{case}: timber specific heat"
+        );
+        assert_rel_close(
+            timber.thickness_m / timber.conductivity_w_m_k,
+            TIMBER_R_M2K_W,
+            1e-9,
+            &format!("{case}: timber resistance"),
+        );
+        assert_rel_close(
+            timber.thickness_m * timber.density_kg_m3 * timber.specific_heat_j_kg_k,
+            TIMBER_AREAL_CAPACITY_J_M2K,
+            1e-9,
+            &format!("{case}: timber areal capacitance"),
+        );
+
+        let path = fixture_root().join(format!("{case}.toml"));
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case}: {err}"));
+        let resolved = dwelling.resolved_model();
+        let floor_boundary = resolved
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: assembled network has no floor boundary"));
+        assert_eq!(floor_boundary.area_m2, FLOOR_AREA_M2, "{case}: floor area");
+        assert_eq!(
+            floor_boundary.layers.len(),
+            floor.material_layers.len(),
+            "{case}: resolved floor layer count"
+        );
+        let resolved_timber = floor_boundary
+            .layers
+            .last()
+            .unwrap_or_else(|| panic!("{case}: resolved floor has no layers"));
+        assert_rel_close(
+            resolved_timber.r_m2k_w,
+            TIMBER_R_M2K_W,
+            1e-9,
+            &format!("{case}: resolved timber resistance"),
+        );
+        assert_rel_close(
+            resolved_timber.c_j_m2k,
+            TIMBER_AREAL_CAPACITY_J_M2K,
+            1e-9,
+            &format!("{case}: resolved timber areal capacitance"),
+        );
+        assert_rel_close(
+            resolved_timber.c_j_m2k * floor_boundary.area_m2,
+            ASSEMBLED_TIMBER_CAPACITY_J_K,
+            1e-9,
+            &format!("{case}: assembled timber capacitance"),
+        );
+        assert_rel_close(
+            floor_boundary.c_j_k,
+            FULL_STACK_CAPACITY_J_K,
+            1e-9,
+            &format!("{case}: assembled floor full-stack capacitance"),
+        );
+    }
+}
+
+/// The corrected timber capacitance pushes the 25 mm layer across the diurnal
+/// RC split threshold: its 0.178571 m2 K/W and 19,500 J/(m2 K) resolve into
+/// two sub-layers instead of one. The 1.003 m insulation layer's ten
+/// sub-layers condense to the five-node band-limited ladder, so the
+/// lightweight floor carries seven capacitance-bearing RC nodes in total
+/// (six before the corrected timber).
+#[test]
+#[cfg(any(debug_assertions, feature = "observe_detailed"))]
+fn lightweight_floor_timber_resolves_to_two_diurnal_rc_nodes() {
+    const EXPECTED_FLOOR_RC_NODES: usize = 7;
+    const FULL_STACK_CAPACITY_J_K: f64 = 48.0 * (1.003 * 12.0 * 840.0 + 19_500.0);
+
+    for case in LIGHTWEIGHT_CASES {
+        let path = fixture_root().join(format!("{case}.toml"));
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case}: {err}"));
+        let resolved = dwelling.resolved_model();
+        let floor_idx = resolved
+            .boundaries
+            .iter()
+            .position(|boundary| boundary.id == "floor")
+            .unwrap_or_else(|| panic!("{case}: assembled network has no floor boundary"));
+        let diagnostics = dwelling.envelope_diagnostics();
+        let floor_diag = diagnostics
+            .boundaries
+            .iter()
+            .find(|diag| diag.boundary_idx == floor_idx)
+            .unwrap_or_else(|| panic!("{case}: no diagnostic for floor boundary {floor_idx}"));
+        assert_eq!(
+            floor_diag.n_rc_nodes, EXPECTED_FLOOR_RC_NODES,
+            "{case}: floor RC node count"
+        );
+        assert_rel_close(
+            floor_diag.capacitance_j_k,
+            FULL_STACK_CAPACITY_J_K,
+            1e-9,
+            &format!("{case}: floor diagnostic capacitance"),
+        );
+    }
+}
+
+/// All ten active fixtures share the standard roof stack (0.019 m wood,
+/// 0.1118 m insulation, 0.010 m board): R = 2.993214 m2 K/W, areal
+/// capacitance 18,169.944 J/(m2 K), and 872,157.312 J/K assembled at 48 m2.
+#[test]
+fn active_fixtures_assemble_the_standard_roof_resistance_and_capacitance() {
+    const ROOF_R_M2K_W: f64 = 0.019 / 0.140 + 0.1118 / 0.040 + 0.010 / 0.160;
+    const ROOF_AREAL_CAPACITY_J_M2K: f64 = 18_169.944;
+    const ROOF_AREA_M2: f64 = 48.0;
+    const ROOF_CAPACITY_J_K: f64 = ROOF_AREAL_CAPACITY_J_M2K * ROOF_AREA_M2;
+
+    for case in ACTIVE_CASES {
+        let boundaries = load_fixture_boundaries(case);
+        let roof = boundaries
+            .iter()
+            .find(|b| b.id == "roof")
+            .unwrap_or_else(|| panic!("{case}: fixture has no roof boundary"));
+        let fixture_r: f64 = roof
+            .material_layers
+            .iter()
+            .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
+            .sum();
+        let fixture_c: f64 = roof
+            .material_layers
+            .iter()
+            .map(|layer| layer.thickness_m * layer.density_kg_m3 * layer.specific_heat_j_kg_k)
+            .sum();
+        assert_rel_close(fixture_r, ROOF_R_M2K_W, 1e-9, &format!("{case}: roof R"));
+        assert_rel_close(
+            fixture_c,
+            ROOF_AREAL_CAPACITY_J_M2K,
+            1e-9,
+            &format!("{case}: roof areal capacitance"),
+        );
+
+        let path = fixture_root().join(format!("{case}.toml"));
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("failed to assemble {case}: {err}"));
+        let resolved = dwelling.resolved_model();
+        let roof_boundary = resolved
+            .boundaries
+            .iter()
+            .find(|boundary| boundary.id == "roof")
+            .unwrap_or_else(|| panic!("{case}: assembled network has no roof boundary"));
+        assert_eq!(roof_boundary.area_m2, ROOF_AREA_M2, "{case}: roof area");
+        let resolved_r: f64 = roof_boundary.layers.iter().map(|l| l.r_m2k_w).sum();
+        let resolved_c: f64 = roof_boundary.layers.iter().map(|l| l.c_j_m2k).sum();
+        assert_rel_close(
+            resolved_r,
+            ROOF_R_M2K_W,
+            1e-9,
+            &format!("{case}: resolved roof R"),
+        );
+        assert_rel_close(
+            resolved_c,
+            ROOF_AREAL_CAPACITY_J_M2K,
+            1e-9,
+            &format!("{case}: resolved roof areal capacitance"),
+        );
+        assert_rel_close(
+            roof_boundary.c_j_k,
+            ROOF_CAPACITY_J_K,
+            1e-9,
+            &format!("{case}: assembled roof capacitance"),
+        );
     }
 }

@@ -340,6 +340,7 @@ fn build_solver_with_face_and_tarp(
                 FoundationFace::Floor => BoundaryCategory::Floor,
                 FoundationFace::Wall => BoundaryCategory::Wall,
             },
+            surface_id: None,
         }],
         ground_interfaces: vec![GroundInterface {
             driver,
@@ -1270,6 +1271,7 @@ fn build_cross_source_kiva_solver(
             ua_w_k: 10.0,
             driving_temp: DrivingTemp::Ground(driver),
             category: BoundaryCategory::Floor,
+            surface_id: None,
         }],
         ..ThermalSolverConfig::new(ZONE)
     };

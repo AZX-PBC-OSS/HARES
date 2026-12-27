@@ -2121,9 +2121,11 @@ pub fn assemble_building_rc_with_schur_targets(
                         graph.add_resistance(o_node, exterior_node, r_film_ext_abs.max(1e-6));
                         floating_exterior_surface_nodes.push((bd_idx, o_node));
                     } else {
-                        // fallback_r is glass-only R (Ro,w subtracted per E+ Step 1);
-                        // r_film_ext = Ro,w is the standard winter exterior film.
-                        // Together they reconstruct 1/U − Ri,w.
+                        // fallback_r is glass-only R (Ro,w subtracted per E+ Step 1).
+                        // Outdoor fenestration carries its site-average combined
+                        // exterior film here; inter-zone fenestration keeps Ro,w.
+                        // Together with the interior film they reconstruct the
+                        // assembled zone-to-exterior resistance.
                         let r_glass_ext_abs =
                             (bd.fallback_r_m2_k_w + bd.r_film_exterior_m2_k_w) / a;
                         graph.add_resistance(window_node, exterior_node, r_glass_ext_abs.max(1e-6));

@@ -1237,6 +1237,9 @@ fn live_duct_sealing_reduces_dynamic_duct_losses_and_updates_ua_from_resistance(
     );
 }
 
+/// A two-zone synthetic host whose removable heating plant is ductless: the
+/// latent dynamic furnace added by the sealing tests is then the first ducted
+/// unit and starts with no retained duct-zone humidity port.
 fn heating_only_synthetic_host() -> (tempfile::TempDir, Dwelling) {
     let geometry = DuctGeometry::first();
     let plant = r#"<HVACPlant>
@@ -1245,7 +1248,6 @@ fn heating_only_synthetic_host() -> (tempfile::TempDir, Dwelling) {
       </PrimarySystems>
       <HeatingSystem>
         <SystemIdentifier id="HeatingSystem1"/>
-        <DistributionSystem idref="HVACDistribution1"/>
         <HeatingSystemType><ElectricResistance/></HeatingSystemType>
         <HeatingSystemFuel>electricity</HeatingSystemFuel>
         <HeatingCapacity>36000.0</HeatingCapacity>
@@ -1256,8 +1258,7 @@ fn heating_only_synthetic_host() -> (tempfile::TempDir, Dwelling) {
         <FractionHeatLoadServed>1.0</FractionHeatLoadServed>
       </HeatingSystem>
     </HVACPlant>"#;
-    let distribution = geometry.hvac_distribution_xml(Some(0.10), Some(0.05));
-    let hpxml = geometry.building_hpxml(&ducted_hpxml::hvac_body(plant, &distribution));
+    let hpxml = geometry.building_hpxml(&ducted_hpxml::hvac_body(plant, ""));
     let (dir, mut dwelling) = synthetic_document_dwelling(geometry.name, &hpxml, 0.0);
     dwelling
         .remove_equipment_by_end_use(&[EndUse::HVAC_HEATING, EndUse::HVAC_COOLING])

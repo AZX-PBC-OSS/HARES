@@ -834,23 +834,23 @@ mod tests {
             any_declared_r: bool,
             expected_ua_w_k: f64,
         }
-        // Every outdoor opaque boundary's static baseline evaluates the
-        // terrain- and height-corrected annual-average local wind with its
-        // construction roughness; verify the wiring boundary by boundary.
+        // Every outdoor boundary's static baseline evaluates the terrain- and
+        // height-corrected annual-average local wind with its construction
+        // roughness; outdoor fenestration combines that convective film with
+        // glass radiation at the site mean ambient. Verify boundary by boundary.
         for ((bd, conditions), input) in building
             .boundaries
             .iter()
             .zip(&exterior_conditions)
             .zip(&boundary_inputs)
         {
-            if bd.exterior_zone.as_ref() != Some(&ZoneType::Outdoor)
-                || matches!(
-                    bd.boundary_type,
-                    BoundaryType::Window | BoundaryType::Skylight
-                )
-            {
+            if bd.exterior_zone.as_ref() != Some(&ZoneType::Outdoor) {
                 continue;
             }
+            let is_fenestration = matches!(
+                bd.boundary_type,
+                BoundaryType::Window | BoundaryType::Skylight
+            );
             use hares_physics::film_coefficients::{ZoneLabel, film_resistances};
             let interior = match bd.interior_zone.as_ref() {
                 Some(ZoneType::Attic) => ZoneLabel::Attic,
@@ -874,6 +874,15 @@ mod tests {
                 10.0,
                 conditions.roughness,
             );
+            let expected_r_ext = if is_fenestration {
+                let h_rad = hares_physics::constants::linearised_h_rad(
+                    hares_envelope::EMISSIVITY_WINDOW,
+                    10.0 + hares_physics::constants::CELSIUS_TO_KELVIN,
+                );
+                1.0 / (1.0 / expected_r_ext + h_rad)
+            } else {
+                expected_r_ext
+            };
             assert_eq!(
                 input.r_film_exterior_m2_k_w.to_bits(),
                 expected_r_ext.to_bits(),
@@ -1136,6 +1145,31 @@ mod tests {
             .filter(|(name, _)| name.starts_with("Unknown(Window"))
             .map(|(_, agg)| agg.area_m2)
             .sum();
+        // Recompute two independent window UA expectations: the NFRC Step-1
+        // rated decomposition that the reference fixture records, and the
+        // site-baseline decomposition that the assembled network carries.
+        let mut nfrc_window_ua = 0.0;
+        let mut site_window_ua = 0.0;
+        for (bd, input) in building.boundaries.iter().zip(&boundary_inputs) {
+            if !matches!(
+                bd.boundary_type,
+                BoundaryType::Window | BoundaryType::Skylight
+            ) {
+                continue;
+            }
+            let u_factor = building
+                .fenestration(&bd.boundary_type, &bd.id)
+                .and_then(|window| window.u_factor_w_m2_k)
+                .expect("fenestration boundary has a parsed U-factor");
+            let (r_glass, r_int, r_ext_nfrc) =
+                hares_physics::solar::window_u_factor_decomposition(u_factor)
+                    .expect("valid window U-factor");
+            nfrc_window_ua += bd.area_m2 / (r_glass + r_int + r_ext_nfrc);
+            site_window_ua += bd.area_m2
+                / (input.fallback_r_m2_k_w
+                    + input.r_film_interior_m2_k_w
+                    + input.r_film_exterior_m2_k_w);
+        }
         let ref_window = ref_boundaries
             .iter()
             .find(|b| b["name"].as_str() == Some("Window"));
@@ -1188,16 +1222,28 @@ mod tests {
                     hares_window_area, o_win_area, area_pct
                 ));
             }
-            // Aggregate UA must match within 1% (same tolerance as named
-            // boundaries) -- this is the enforcement gate for the IP-U ->
-            // SI conversion and Simple Glazing Model decomposition.
-            let ua_pct = pct(hares_window_ua, o_win_ua);
-            if o_win_ua > 1.0 && ua_pct.abs() > 1.0 {
+            // The NFRC Step-1 rated decomposition must still match the
+            // reference within 1% (the IP-U -> SI conversion and Simple
+            // Glazing Model gate); the assembled network carries the site
+            // combined exterior film baseline instead.
+            let nfrc_ua_pct = pct(nfrc_window_ua, o_win_ua);
+            if o_win_ua > 1.0 && nfrc_ua_pct.abs() > 1.0 {
                 failures.push(format!(
-                    "Window UA: {:.2} vs {:.2} W/K ({:+.1}%)",
-                    hares_window_ua, o_win_ua, ua_pct
+                    "Window NFRC Step-1 UA: {:.2} vs {:.2} W/K ({:+.1}%)",
+                    nfrc_window_ua, o_win_ua, nfrc_ua_pct
                 ));
             }
+            let site_ua_pct = pct(hares_window_ua, site_window_ua);
+            if site_window_ua > 1.0 && site_ua_pct.abs() > 0.1 {
+                failures.push(format!(
+                    "Window assembled site-baseline UA: {:.2} vs {:.2} W/K ({:+.1}%)",
+                    hares_window_ua, site_window_ua, site_ua_pct
+                ));
+            }
+            eprintln!(
+                "    NFRC Step-1 UA={:.2} W/K ({:+.1}%), site baseline UA={:.2} W/K",
+                nfrc_window_ua, nfrc_ua_pct, site_window_ua
+            );
             matched_count += 1;
         }
 

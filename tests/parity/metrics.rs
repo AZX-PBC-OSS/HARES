@@ -66,7 +66,7 @@ const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 /// duct zone (D-065). The reference's HVAC energy and peak power therefore sit
 /// below HARES' over the 24 h window. The lock catches a drift of either side
 /// independently rather than pretending they agree.
-const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 53.547_893_401_970_04;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 48.055_833_927_804_58;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 49.498_259_690_609_18;
 const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_574_626_213_201;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.182_513_712_155_606_05;
@@ -199,21 +199,21 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // models put the same total capacitance in different places, OCHRE
         // uses its fixed ground-temperature schedule while HARES couples the
         // slab to the 2D Kiva soil domain, and the one-hour window ends
-        // mid-cycle: HARES delivers 4.795982 kWh against OCHRE's 6.383620 kWh
-        // (24.9 % less HVAC energy), and 5.116342 kWh against 6.703980 kWh
-        // total site (23.7 % less). The indoor temperatures remain inside the
+        // mid-cycle: HARES delivers 5.943733 kWh against OCHRE's 6.383620 kWh
+        // (6.89 % less HVAC energy), and 6.264092 kWh against 6.703980 kWh
+        // total site (6.56 % less). The indoor temperatures remain inside the
         // 0.6 C band. The two-sided recorded locks hold each side within 2 %
         // of its measured anchor instead of widening a one-sided band.
         ("cz6b_resistance_res_wh", ParityMetric::ShortWindowHvacEnergy) => {
             Some(ToleranceBand::RecordedDivergence {
-                recorded_actual: 4.795_982_477_248_857,
+                recorded_actual: 5.943_732_621_040_772,
                 recorded_reference: 6.383_620_372_011_027,
                 max_drift_percent: 2.0,
             })
         }
         ("cz6b_resistance_res_wh", ParityMetric::ShortWindowTotalSiteEnergy) => {
             Some(ToleranceBand::RecordedDivergence {
-                recorded_actual: 5.116_342_268_776_95,
+                recorded_actual: 6.264_092_412_568_871,
                 recorded_reference: 6.703_980_163_539_126,
                 max_drift_percent: 2.0,
             })

@@ -1347,7 +1347,6 @@ pub(crate) fn build_synthetic_building(
                         conductivity_w_m_k: ml.conductivity_w_m_k,
                         density_kg_m3: ml.density_kg_m3,
                         specific_heat_j_kg_k: ml.specific_heat_j_kg_k,
-                        area_m2: bc.area_m2,
                     })
                     .collect();
 
@@ -1435,12 +1434,11 @@ pub(crate) fn build_synthetic_building(
         const DEFAULT_LAYER_THICKNESS_M: f64 = 0.15;
         let safe_r_value = r_value.max(1e-6);
         let effective_concrete_k = DEFAULT_LAYER_THICKNESS_M / safe_r_value;
-        let make_concrete_layer = |area_m2| MaterialLayer {
+        let make_concrete_layer = || MaterialLayer {
             thickness_m: DEFAULT_LAYER_THICKNESS_M,
             conductivity_w_m_k: effective_concrete_k,
             density_kg_m3: hares_physics::constants::CONCRETE_DENSITY_KG_M3,
             specific_heat_j_kg_k: hares_physics::constants::CONCRETE_CP_J_KG_K,
-            area_m2,
         };
 
         let make_wall = |id: &str, azimuth: f64| Boundary {
@@ -1452,7 +1450,7 @@ pub(crate) fn build_synthetic_building(
             r_value_layers_m2_k_w: vec![r_value],
             interior_zone: Some(ZoneType::Conditioned),
             exterior_zone: Some(ZoneType::Outdoor),
-            material_layers: vec![make_concrete_layer(wall_area_m2)],
+            material_layers: vec![make_concrete_layer()],
             construction_type: None,
             finish_type: None,
             insulation_details: None,
@@ -1482,7 +1480,7 @@ pub(crate) fn build_synthetic_building(
                 r_value_layers_m2_k_w: vec![r_value],
                 interior_zone: Some(ZoneType::Conditioned),
                 exterior_zone: Some(ext_zone),
-                material_layers: vec![make_concrete_layer(config.geometry.floor_area_m2)],
+                material_layers: vec![make_concrete_layer()],
                 construction_type: None,
                 finish_type: None,
                 insulation_details: None,
@@ -5177,12 +5175,8 @@ equipment_name = "None"
                 "boundary '{}' material layer has zero thickness",
                 b.id
             );
-            // The layer area must be non-zero for capacitance contribution.
-            assert!(
-                layer.area_m2 > 0.0,
-                "boundary '{}' material layer has zero area",
-                b.id
-            );
+            // The boundary area must be non-zero for the layer's capacitance.
+            assert!(b.area_m2 > 0.0, "boundary '{}' has zero area", b.id);
         }
 
         // Assemble the RC network and verify capacitance nodes exist

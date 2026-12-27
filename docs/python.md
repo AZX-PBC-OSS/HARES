@@ -2129,6 +2129,44 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve
+  committed golden manifests were re-captured cleanly from the clean committed
+  tree at `89a644188` (`git_dirty=false`) under the default and `-F dst`
+  `compare-all` lanes (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst`,
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`). Representative movements from the Kiva-only base:
+  `consumer_shape_900s` heating `2031.70` to `1994.59` kWh, cooling `7690.84`
+  to `7619.38` kWh, comfort `8657.25` to `8658.00` h, unmet `102.75` to
+  `102.00` h, and duct loss `-1364.82` to `-1360.96` kWh;
+  `der_pv_battery_900s` cooling `9.3472` to `2.9322` kWh and comfort `162.5`
+  to `161.5` h; `der_pv_battery_ev_900s` cooling `70.3911` to `68.0570` kWh;
+  `economizer_shoulder_season` heating `249.763` to `246.440` kWh, cooling
+  `17.587` to `17.485` kWh, and duct loss `47.1626` to `46.5114` kWh;
+  `fleet_mixed_offset` aggregate heating `1075.55` to `1026.40` kWh;
+  `fleet_same_offset_300s` home 1 heating `49.3559` to `44.8347` kWh and
+  comfort `46.667` to `46.583` h; `full_year_900s_dst` heating `9298.29` to
+  `9122.58` kWh, cooling `1274.76` to `1218.35` kWh, comfort `8634.0` to
+  `8631.75` h, and unmet `126.0` to `128.25` h; `full_year_hourly` heating
+  `8141.90` to `7959.97` kWh, cooling `1661.78` to `1600.06` kWh, and comfort
+  `8577.0` to `8576.0` h; `leap_year_february_900s` heating `213.770` to
+  `210.339` kWh; `month_boundary_billing_3600s` heating `792.384` to `774.565`
+  kWh; `weather_wrap_900s` heating `324.848` to `317.667` kWh; and
+  `resstock_2025_fleet` moved its aggregate product digest with metrics and
+  health unchanged. The three OCHRE parity actual anchors that moved beyond the
+  two-sided 2 % drift lock were re-pinned to the measured values:
+  `cz6b_resistance_res_wh` HVAC `4.795982477248857` to
+  `5.943732621040772` kWh and total site `5.11634226877695` to
+  `6.264092412568871` kWh (against the unchanged `6.383620372011027` and
+  `6.703980163539126` kWh references), and `resstock_bldg0112631_24h` HVAC
+  `53.54789340197004` to `48.05583392780458` kWh (against the unchanged
+  `49.49825969060918` kWh reference); the other recorded anchors remain inside
+  the 2 % drift lock. `CHECKPOINT_VERSION` (`41`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`10`), `HARESFS\0 ENVELOPE_VERSION` (`3`),
+  the ASHRAE bands, tolerances, `THRESHOLD_RATIO` (`1.20`), and
+  `ACCEPTED_RATIOS` are unchanged.
 - 2026-12-25: `GroundDomainState` temperature vectors encode in human-readable
   JSON as one padded standard-base64 string of packed little-endian `f64` bit
   patterns, failing closed on non-finite values on both encode and decode,
@@ -2157,6 +2195,47 @@ Maturin builds against the Python in the active virtualenv. Verify with
   absolute (at `consumer_shape_900s`
   `metrics[0].envelope_loads_kwh.hvac_heating_kwh`), discrete health
   counters are unchanged, and no control threshold flips.
+- 2026-12-25: Live outdoor-window exterior skin solve and Woodbury coupling
+  cleanup. `evaluate_live_window_skin` now solves the series balance in the
+  signed cube-root coordinate `y = cbrt(T_s - T_ext)` with the bracketed
+  safeguarded-Newton kernel to a certified `<= 1e-13 K` temperature bracket
+  instead of the serial Picard loop that stopped at a `1e-12` step, hoists
+  construction-time window constants into a sidecar table with the sub-floor
+  film fallback warning emitted once at construction, keys the exact-input
+  window memo on the determining `(t_ext, wind_speed, wind_dir, t_zone)` bits
+  (sky temperature does not enter the skin solve), and caches its derived
+  conductance residual and `U_live / h_out_live` ratio. Per-model
+  zero-transfer input columns are precomputed once at construction and
+  validated inert candidates are omitted from the active Woodbury system, so
+  active scalar couplings skip the nested `m x m` factorization and step work
+  while inert-only fixtures keep the two-term balance gain layout. Both
+  mechanisms move outputs only at floating-point round-off scale: the tighter
+  certified skin solve and the `m = 2 -> m = 1` scalar-solve rounding difference.
+  All 12 committed golden manifests moved within that bound and were
+  re-captured cleanly from the committed tree (`git_dirty=false`); a second
+  clean recapture after inlining the evaluation body of the same certified
+  kernel moved eight of them by the same round-off scale. Across both
+  captures `frame_golden delta` showed zero schema, row-count, validity, or
+  discrete mode changes across the moved columns and metrics: relative column
+  movement stayed below `1e-11` on non-near-zero cells (largest measured
+  margins `8.7e-12` and `1.2e-12` on `consumer_shape_900s`, and `2.5e-13` and
+  `1.2e-13` on `full_year_900s_dst`), while the near-zero
+  `economizer_shoulder_season` `Zone Air Heat Balance Residual (W)` column
+  (191 cells, max `7.9e-12 W`) stayed within `8e-12 W` absolute (round-off
+  scale for that cancellation column; relative movement `1.813`). The 12 re-captured manifests are `consumer_shape_900s`,
+  `der_pv_battery_900s`, `der_pv_battery_ev_900s`,
+  `economizer_shoulder_season`, `fleet_mixed_offset`,
+  `fleet_same_offset_300s`, `full_year_900s_dst`, `full_year_hourly`,
+  `leap_year_february_900s`, `month_boundary_billing_3600s`,
+  `resstock_2025_fleet`, and `weather_wrap_900s`. The same change re-pinned six
+  BESTEST outputs by 1-3 ULP: Case 640 heating load and energy (1 ULP), Case
+  900 heating load and energy (2 ULP) and cooling load (1 ULP), and Case 900FF
+  minimum zone temperature (3 ULP); every other active pin, including 195 and
+  395, is unchanged (causal record: `tests/bestest/mod.rs::zero_ulp_pin`).
+  `CHECKPOINT_VERSION`, `THERMAL_SNAPSHOT_SCHEMA_VERSION`, `ENVELOPE_VERSION`,
+  the ASHRAE bands and tolerances, `THRESHOLD_RATIO`, and `ACCEPTED_RATIOS`
+  are unchanged.
+
 - 2026-12-24: Every real HVAC class now runs solver-driven load-to-setpoint
   control at every timestep, retiring the sub-300 s proportional-band duty and
   its netted internal-gain correction. The 60 s movements recorded below come
@@ -2335,6 +2414,80 @@ Maturin builds against the Python in the active virtualenv. Verify with
   longer hides a larger net loss elsewhere in the delivery, while the physical
   exchange remains in the duct-zone energy balance; no golden manifest moves
   because none reaches that state.
+
+- 2026-12-24: Net-area material layers and live outdoor fenestration
+  exterior balance. `hares_input::hpxml::MaterialLayer` no longer carries a
+  duplicated `area_m2`; the envelope conversion sources every `LayerInput`
+  area from its parent `Boundary.area_m2`, so window, skylight, and door
+  deductions and foundation-wall splits can no longer leave glazed walls
+  assembled at gross area. `window_u_factor_decomposition` shares a single
+  `window_exterior_film_r_nfrc` correlation, outdoor fenestration takes a
+  site-average combined exterior film baseline (DOE-2 convection at the
+  terrain- and height-corrected annual local wind plus linearised glass
+  radiation at the site mean ambient), and the runtime window branch solves
+  the live exterior glass skin with DOE-2 convection and exact linearised
+  longwave. The live conductance residual `(U_live - U_base) * A` enters the
+  full-column Woodbury coupling on the window zone column, the sky
+  correction scales by `U_live / h_out_live`, and window exterior conduction
+  diagnostics add the residual so `window_heat_gain_w` reports
+  `U_live * A * (T_out - T_zone)`. Design-day sizing keeps the site-average
+  baseline `u_base` because the sizing API takes no design-day wind speed;
+  DC-gain autosizing still skips windows. Window interior longwave splits
+  stay on the rated Step-1 U-factor decomposition rather than the assembled
+  site-film resistance. The six lightweight BESTEST fixtures' 25 mm timber
+  floor layer now carries the ASHRAE 140 Table 5-2 / 7-1 and NREL
+  BESTEST-GSR properties (650 kg/m3, 1200 J/(kg K)): 19,500 J/(m2 K) areal
+  capacitance, unchanged 0.178571 m2 K/W, and two diurnal RC sub-layers
+  instead of one, while the four heavyweight fixtures stay bitwise
+  unchanged. Re-measured BESTEST values: Case 600 heating `4532.73` and
+  cooling `5882.85` kWh, Case 640 heating energy `2790.49` kWh, Case 650
+  cooling `4732.57` kWh, Case 900 heating `1862.98` and cooling `2564.34`
+  kWh, Case 920 heating `3609.65` and cooling `2949.31` kWh, Case 950
+  cooling `821.39` kWh, Case 195 heating `4353.11` and cooling `699.77` kWh,
+  Case 395 heating `4918.63` and cooling `10.44` kWh, Case 600FF peak
+  `66.01` C and minimum `-12.83` C, Case 900FF peak `44.73` C and minimum
+  `0.73` C. Cases 600 and 650 cooling and the Case 600FF peak enter their
+  Annex B8 bands, the Case 600FF minimum moves further inside its band, and
+  Case 900FF `44.73` and `0.73` stay inside theirs, without any band change.
+  The cz4a
+  diagnostics pin (`crates/hares-core/tests/fixtures/diagnostics_cz4a.csv`)
+  is re-captured on the combined tree (first row `zone1_thermal_gain_w`
+  `11842.3` to `11816.6`, `zone2_temp_c` `-3.8932` to `-3.8903`,
+  `opaque_solar_lwr_w` `-10195.6` to `-10197.2` W). A ducted HPXML
+  `ElectricResistance` heating system now resolves as an `Electric Furnace`,
+  so the declared forced-air distribution and supply fan enter the heating
+  balance instead of being discarded as a ductless baseboard; this moves
+  `cz6b_resistance_res_wh` to residuals of `4.47` and `4.26` percent
+  against its established `23.1` and `21.9` percent bounds. The other
+  executed Rust OCHRE parity checks pass; `cz4a_ashp_hpwh_active` recorded
+  attic MAE moves `1.619794` to `1.644558` C, and
+  `resstock_bldg0112631_24h` recorded HVAC actual moves `58.4439` to
+  `53.6981` kWh while annual water-heater actual moves `13.3640` to
+  `13.1882` kWh.
+  All 12 golden manifests re-capture cleanly from the committed
+  tree (`git_dirty=false`, identical under default and `-F dst`
+  `compare-all`; `consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst`,
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`), with representative movements
+  `consumer_shape_900s` gross consumption `12364.3805` to `12335.5918` kWh
+  (comfort `8658.25` to `8656.25` h, unmet `101.75` to `103.75` h, cooling
+  COP `2.2986` to `2.2905`, duct loss `34.4743` to `36.2218` kWh),
+  `full_year_hourly` gross `9351.0068` to `9318.3641` kWh (cooling COP
+  `1.4753` to `1.4248`, comfort `8593.0` to `8600.0` h, duct loss
+  `1684.1366` to `1659.3037` kWh), `full_year_900s_dst` gross
+  `11312.4802` to `11211.2493` kWh (comfort `8655.25` to `8665.25` h,
+  unmet `104.75` to `94.75` h, duct loss `1518.0011` to `1498.0275` kWh),
+  `fleet_same_offset_300s` home 1 gross `38.3472` to `38.5715` kWh,
+  and `resstock_2025_fleet` moving seven aggregate product columns.
+  No ASHRAE band or tolerance and no global schema changed. The cz6b parity
+  bounds remain `23.1` and `21.9` percent, and both measured residuals sit
+  inside them. `CHECKPOINT_VERSION` stays `40`,
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` stays `9`, and the fleet envelope version
+  stays `3`.
+
 - 2026-12-22: Pre-thermal non-HVAC port refresh, dual-bound ideal HVAC
   control, and BESTEST gross south-wall and rural-terrain geometry. The
   dwelling pipeline refreshes the thermal solver's prepared non-HVAC port

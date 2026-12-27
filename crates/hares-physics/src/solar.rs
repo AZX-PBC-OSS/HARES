@@ -1539,6 +1539,23 @@ pub fn window_interior_film_r(u_factor_w_m2_k: f64) -> f64 {
     }
 }
 
+/// EnergyPlus Simple Window Model Step 1 exterior film resistance Ro,w.
+///
+/// `Ro,w = 1/(0.025342*U + 29.163853)` (standard winter exterior film).
+/// This is the single source of truth for the Step-1 rating film used by
+/// `window_u_factor_decomposition`, the solver's r_glass identity check, and
+/// the runtime window exterior-skin balance. Callers must pass a validated
+/// finite, positive U-factor; this low-level correlation does not perform
+/// domain validation.
+///
+/// # References
+/// - EnergyPlus Engineering Reference, Window Calculation Module, Step 1.
+///   <https://bigladdersoftware.com/epx/docs/9-5/engineering-reference/window-calculation-module.html>
+#[must_use]
+pub fn window_exterior_film_r_nfrc(u_factor_w_m2_k: f64) -> f64 {
+    1.0 / (0.025342 * u_factor_w_m2_k + 29.163853)
+}
+
 /// EnergyPlus Simple Window Model Step 1: decompose U-factor into glass and film R.
 ///
 /// Returns `(r_glass, r_film_interior, r_film_exterior)` in m²·K/W.
@@ -1580,7 +1597,7 @@ pub fn window_u_factor_decomposition(u_factor_w_m2_k: f64) -> Result<(f64, f64, 
     let r_int = window_interior_film_r(u_factor_w_m2_k);
     // Exterior film per EnergyPlus Ro,w correlation (standard winter conditions).
     // Ro,w ≈ 0.034 m²·K/W across the full U-factor range.
-    let r_ext = 1.0 / (0.025342 * u_factor_w_m2_k + 29.163853);
+    let r_ext = window_exterior_film_r_nfrc(u_factor_w_m2_k);
     let r_glass = 1.0 / u_factor_w_m2_k - r_int - r_ext;
     // Numerical backstop: the ceiling check above rejects the known
     // out-of-range values, but keep this so a future correlation edit cannot

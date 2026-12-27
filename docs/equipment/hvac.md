@@ -584,6 +584,13 @@ All typed HVAC equipment is covered by the class-defaults table in [power-factor
 - Fan power proportional to heating duty
 - **Reactive power**: Gas furnace blower fan PF 0.87 (FAN class in [power-factor.md](./power-factor.md)). Electric furnace is per-component: element PF 1.0 (Q≡0, resistive) + blower fan PF 0.87, Q equals the blower component alone
 
+### Input Mapping
+
+An HPXML `ElectricResistance` heating system with a `<DistributionSystem>`
+reference resolves as an `Electric Furnace`, so its declared forced-air
+ducts and supply fan are modeled; without a distribution system it remains
+the ductless `Electric Baseboard`.
+
 ### Port Interactions
 
 ```mermaid

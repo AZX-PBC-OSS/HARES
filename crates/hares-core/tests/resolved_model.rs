@@ -1621,7 +1621,6 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
         conductivity_w_m_k: 0.0,
         density_kg_m3: 545.0,
         specific_heat_j_kg_k: 1215.0,
-        area_m2: 20.0,
     });
     let boundary_idx = building.boundaries.len();
     building.boundaries.push(boundary);

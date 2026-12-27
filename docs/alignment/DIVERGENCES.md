@@ -561,23 +561,23 @@ the references' differing scopes.
   other equipment differ in detail from the constructions above.
 - **HARES behavior:** the constructions, film coefficients and
   infiltration rules of OS-HPXML v1.12.0 (the departures of record are
-  D-008 to D-010), the blower's power carried outside the heating end
-  use.
+  D-008 to D-010). An HPXML `ElectricResistance` heating system that
+  references a forced-air distribution system resolves as an
+  `Electric Furnace`, so its declared ducts and supply fan enter the
+  heating balance instead of being discarded as a ductless baseboard.
 - **Measured impact:** on `cz6b_resistance_res_wh` (a resistance furnace
   at the -26 °C design temperature, one hour from the pinned start both
   sides hold): both models cycle the element at its rating (HARES
   10.551 kW, the HPXML's 36000 W; OCHRE 10.944 kW, the element plus its
-  0.39 kW blower), but the duty differs, 24 on-minutes against 30: the
-  two networks put the same total capacitance in different places, so
-  the air node's swing and the cycling phase differ, and the window ends
-  mid-cycle. The delivered energy is 4.40 kWh against 5.65 kWh: 22.1 %
-  of HVAC energy and 20.9 % of total site; the difference is the duty
-  (1.06 kWh) plus the blower's accounting (0.20 kWh). The indoor
-  temperatures agree to 0.41 °C MAE, inside the corpus's 0.6 °C band.
+  0.39 kW blower), and the ducted ElectricResistance resolves through the
+  Electric Furnace path with its supply fan and duct distribution. HARES
+  delivers 5.943733 kWh of HVAC energy against OCHRE's 6.383620 kWh and
+  6.264092 kWh of total site energy against 6.703980 kWh: 6.89 % less HVAC
+  energy and 6.56 % less total site over the window, locked two-sided within
+  2 % of each side's measured anchor, and the indoor temperatures agree
+  within the corpus's 0.6 C band.
   The corpus's other heated fixture, `cz2a_gas_furnace_ac_res_wh`, sits
-  at 6.5 % on the same window shape; its unheated variants at 0.5 %. The
-  residual is the one-hour window's phase sensitivity to the two
-  models' zone dynamics, not a missing end use or a one-sided input.
+  at 6.5 % on the same window shape; its unheated variants at 0.5 %.
 - **Class:** (a). The reference models the envelope as a fitted RC network
   over the same multiplied capacitance, consistent with its controls-first
   scope; HARES keeps the deeper upstream physics (the constructions and
@@ -585,16 +585,18 @@ the references' differing scopes.
   is made toward OCHRE's numbers.
 - **Documented bound:** the fixture's bands in `tests/parity/metrics.rs`
   (`fixture_rule`) lock each side within 2 % of its measured anchor through a
-  two-sided `RecordedDivergence`: 4.795982477248857 kWh actual against
-  6.383620372011027 kWh reference for HVAC energy, and 5.11634226877695 kWh
+  two-sided `RecordedDivergence`: 5.943732621040772 kWh actual against
+  6.383620372011027 kWh reference for HVAC energy, and 6.264092412568871 kWh
   against 6.703980163539126 kWh for total site (measured divergences of about
-  24.9 % and 23.7 %).
+  6.89 % and 6.56 %).
 - **Pinning tests:** the corpus's drift lock
   (`parity::parity_outputs_against_reference_corpus`, which fails when
   the residual leaves the documented bound),
   `equipment_zone_resolution::the_equivalent_battery_holds_the_multiplied_zone_capacitance`
   and the structural envelope oracles pin the capacitance and the
-  constructions the bound stands on.
+  constructions the bound stands on, and
+  `hpxml::resolve_hvac::tests::ducted_electric_resistance_resolves_as_electric_furnace`
+  pins the ducted electric resistance mapping.
 
 ## D-013: A load's month multipliers scale its schedule
 
@@ -1230,21 +1232,40 @@ the references' differing scopes.
 - **HARES behavior:** `window_u_factor_decomposition`
   (`hares-physics/src/solar.rs`) recovers the EnergyPlus Window
   Calculation Module's Step-1 decomposition: the interior film from the
-  U-factor's embedded assumption, the exterior film from the standard
-  winter coefficient, and the glass as the remainder, so solar
-  parameters are computed against the true glass-only resistance.
+  U-factor's embedded assumption, the exterior film from the shared
+  `window_exterior_film_r_nfrc` correlation, and the glass as the
+  remainder, so solar parameters are computed against the true glass-only
+  resistance. Outdoor fenestration then replaces the static boundary
+  exterior film with the site-average combined film (DOE-2 convection at
+  the terrain- and height-corrected annual local wind plus linearised
+  glass radiation at the site mean ambient) for the RC baseline, while the
+  runtime solver tracks the live film (D-026); the rated Step-1 film stays
+  the rating decomposition and the inter-zone exterior face film. Design-day
+  sizing therefore uses the site-average baseline `u_base` instead of the
+  NFRC 5.5 m/s rated `U` because the sizing API takes no design-day wind
+  speed; DC-gain autosizing skips windows as before.
 - **Justification:** class (a). The EnergyPlus Window Calculation
   Module's Step 1 defines all three resistances; absorbing the exterior
   film into the glass overstates the glass resistance the absorbed
-  solar acts on.
+  solar acts on. EnergyPlus's runtime window balance uses site exterior
+  convection and radiation rather than the rating wind.
 - **Measured impact:** the assembled resistance is exact to 1e-10 across
   the pinned U-factor range, so the decomposition changes no input that
   carried the same U-factor; the solar parameters the glass-only
-  resistance feeds are the outputs the solar parity tests pin.
+  resistance feeds are the outputs the solar parity tests pin. On the
+  Case 900FF annual run the net-area wall fix and live window film move
+  the free-float extremes from 43.10/-0.12 C to 44.73/0.73 C, both inside
+  the Annex B8 bands; the design-day film shift is recorded in D-064.
 - **Pinning tests:** `crates/hares-physics/tests/solar_parity.rs`
   (`window_decomposition_low_e_double_pane` and the sibling
-  decomposition tests at U 5.5, 6.5 and 1.0, plus the error cases).
-  Each fails if the exterior film is absorbed into the glass again.
+  decomposition tests at U 5.5, 6.5 and 1.0, plus the error cases),
+  `crates/hares-core/src/dwelling/conversions.rs`
+  (`window_boundary_input_carries_eplus_r_glass_and_film_resistances`),
+  `crates/hares-core/src/dwelling/envelope_lut.rs`
+  (`site_type_and_storey_height_move_outdoor_film_baselines`), and
+  `tests/structural_envelope_oracle.rs` (site-baseline window UA).
+  Each fails if the exterior film is absorbed into the glass or frozen at
+  the NFRC rating value in the RC baseline.
 
 ## D-024: A leap-year EPW keeps its February 29
 
@@ -1304,27 +1325,52 @@ the references' differing scopes.
   windows carry no thermal node (`t_idx=None`) and are skipped in its
   exterior radiation solve (`_solve_exterior_radiation`), their LWR
   implicit in the U-factor.
-- **HARES behavior:** window exterior LWR is injected as
-  `(U / h_out) · q_lwr_per_m2 · area` with the effective sky-air
-  temperature form (`thermal_solver/longwave.rs`), reported as
-  `window_exterior_lwr_w`, below the 1.0 W/(m²·K) natural-convection
-  floor falling back to the ASHRAE conventional exterior coefficient
-  (34 W/(m²·K)) with a warning.
+- **HARES behavior:** outdoor window and skylight boundaries solve the
+  exterior glass skin against the zone-side resistance (interior film plus
+  glass) and the live combined exterior film (DOE-2 convection at the live
+  wind plus exact linearised glass longwave) with the shared allocation-free
+  bracketed safeguarded-Newton solve in `hares_physics::scalar_solver` in the
+  signed cube-root coordinate `y = cbrt(T_s - T_ext)`, using separate
+  residual-only bracket-endpoint and derivative-carrying interior hooks with
+  `(t_surface_c, h_out)` context, certifying a `<= 1e-13 K` temperature
+  bracket, and exact-input memoization on the determining environment and zone
+  bits
+  (caching the derived conductance residual and `U_live / h_out_live` ratio). Construction-time window constants are hoisted into a sidecar
+  table and the sub-floor exterior-film fallback warns once at construction.
+  The conductance residual
+  `(U_live - U_base) * A` enters the full-column Woodbury coupling on the
+  window's zone column against the site-average combined baseline film, and
+  the sky correction is `(U_live / h_out_live) * q_lwr_per_m2 * area` with
+  the effective sky-air temperature form (`thermal_solver/longwave.rs`),
+  reported as `window_exterior_lwr_w`. The static baseline below the
+  1.0 W/(m^2*K) natural-convection floor falls back to the ASHRAE
+  conventional exterior coefficient (34 W/(m^2*K)) with a warning, and the
+  same fallback baseline feeds `u_base` and the design-day sky scaling.
+  Window exterior conduction diagnostics carry the owning window's
+  `surface_id` and add only that surface's live residual, so
+  `window_heat_gain_w` reports `U_live * A * (T_out - T_zone)` without
+  attributing a sibling window's residual to the wrong boundary.
 - **Justification:** class (a). EnergyPlus computes the full exterior
-  long-wave balance for windows by iterating on the window's exterior
-  surface temperature inside the surface heat balance loop; the
+  convection and long-wave balance for windows by iterating on the window's
+  exterior surface temperature inside the surface heat balance loop; the
   T_eff form is the same exchange on the RC network's terms.
 - **Measured impact:** clear-night attic and window cooling the
-  free-float BESTEST cases see that OCHRE's windows cannot; the
-  case-600/900 bands hold either way and the committed goldens are the
-  re-captured values.
+  free-float BESTEST cases see that OCHRE's windows cannot; live wind now
+  moves the window film and the Case 600/900/900FF/920 rows move to the
+  measured values recorded in `docs/python.md` under "Numeric changes",
+  with the committed goldens re-captured and all 12 manifests moved.
 - **Pinning tests:** `thermal_solver/longwave.rs` tests
-  (`window_exterior_lwr_clear_night_is_cooling`,
-  `window_exterior_lwr_zero_when_sky_equals_air`,
-  `window_exterior_lwr_teff_scaling_reduces_raw_delta`,
-  `window_exterior_lwr_uses_actual_h_out_when_available`,
-  `window_exterior_lwr_horizontal_sees_more_sky_than_vertical`). Each
-  fails when windows are dropped from the exterior LWR solve again.
+  (`window_lwr_uses_computed_h_out_not_fallback`,
+  `window_lwr_falls_back_to_ashrae_below_guard`,
+  `window_lwr_guard_threshold_applied_at_h_out_one`,
+  `window_skin_memo_matches_uncached_after_checkpoint_restore`,
+  `window_conduction_diagnostic_sums_live_deltas_for_each_window`,
+  `window_conduction_diagnostic_excludes_undiagnosed_windows`,
+  `window_exterior_lwr_scales_by_sky_dome_factor_and_leaves_opaque_unchanged`)
+  and `crates/hares-envelope/tests/exterior_skin_balance.rs`
+  (`window_heat_loss_responds_to_live_exterior_wind_speed`). Each fails
+  when windows are dropped from or frozen out of the exterior balance
+  again.
 
 ## D-027: A scheduled space's moisture blends by humidity ratio
 
@@ -3630,9 +3676,13 @@ the references' differing scopes.
   `DeltaG * (T_air - T_node)` explicitly, and keep only positive radiative
   damping in the semi-implicit coupling. Per-step infiltration coupling spreads
   over the full zone-input `B_eff` column (`stepping.rs`), removing the `O(dt)`
-  bias on small-capacitance zones. Window Step-1 decomposition, the `T_sky`
+  bias on small-capacitance zones. Outdoor fenestration now shares the live
+  exterior balance with the site-average combined film baseline and the
+  Woodbury conductance residual (D-023, D-026); design-day sizing uses that
+  site-average baseline `u_base` instead of the NFRC 5.5 m/s rated `U`
+  because the sizing API takes no design-day wind speed. The `T_sky`
   estimation, exterior LWR emissivity 0.9, and the checkpoint, snapshot, and
-  fleet envelope versions (`36`, `5`, `3`) are unchanged. The ground models
+  fleet envelope versions (`40`, `9`, `3`) are unchanged. The ground models
   (`D-018`, `D-043`, `D-048`) and the declared assembly-R film convention
   (`D-059`) are unchanged.
 - **Justification:** class (a). EnergyPlus and OpenStudio-HPXML are the
@@ -3711,7 +3761,8 @@ the references' differing scopes.
   `live_forced_convection_switches_between_windward_and_leeward`,
   `grazing_wind_at_the_windward_boundary_uses_the_windward_branch`),
   `crates/hares-envelope/tests/exterior_skin_balance.rs` (the real-wall
-  balance, wind sensitivity, crossover, transient, and fail-closed tests),
+  balance, wind sensitivity, crossover, transient, window-live-film
+  diagnostics, and fail-closed tests),
   `crates/hares-core/src/dwelling/solver_builder.rs`
   (`exterior_surface_info_carries_terrain_wind_roughness_and_baseline_film`),
   `crates/hares-core/src/dwelling/envelope_lut.rs` (terrain/height baseline

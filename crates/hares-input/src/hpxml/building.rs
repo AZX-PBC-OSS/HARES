@@ -158,7 +158,6 @@ pub struct MaterialLayer {
     pub conductivity_w_m_k: f64,
     pub density_kg_m3: f64,
     pub specific_heat_j_kg_k: f64,
-    pub area_m2: f64,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -3117,7 +3116,7 @@ fn parse_boundary(
     let assembly_r_value_fallback =
         parse_value_with_units(node.first_descendant(&R_VALUE), ValueKind::RValue)?;
     let assembly_r_value_m2_k_w = assembly_r_value_primary.or(assembly_r_value_fallback);
-    let material_layers = parse_material_layers(node, area_m2)?;
+    let material_layers = parse_material_layers(node)?;
 
     let has_radiant_barrier = node
         .first_descendant(&RADIANT_BARRIER)
@@ -4107,7 +4106,7 @@ fn extract_insulation_details(_node: &XmlNode) -> Option<String> {
     None
 }
 
-fn parse_material_layers(node: &XmlNode, area_m2: f64) -> Result<Vec<MaterialLayer>, HpxmlError> {
+fn parse_material_layers(node: &XmlNode) -> Result<Vec<MaterialLayer>, HpxmlError> {
     let mut layers = Vec::new();
     let mut layer_nodes = Vec::new();
     node.descendants(&LAYER, &mut layer_nodes);
@@ -4140,7 +4139,6 @@ fn parse_material_layers(node: &XmlNode, area_m2: f64) -> Result<Vec<MaterialLay
             conductivity_w_m_k,
             density_kg_m3: density_kg_m3.unwrap_or(0.0),
             specific_heat_j_kg_k: specific_heat_j_kg_k.unwrap_or(0.0),
-            area_m2,
         });
 
         if let Some(cp) = specific_heat_j_kg_k

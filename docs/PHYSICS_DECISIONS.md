@@ -5736,7 +5736,9 @@ height, and the terrain- and height-corrected annual-average local wind
 windward/horizontal and leeward correlations with TARP natural convection and
 HARES's ASHRAE 2005 material roughness factor (D-010). Window Step-1
 `r_glass + Ri + Ro = 1 / U` decomposition, the `T_sky` estimation, and
-exterior longwave emissivity 0.9 are unchanged.
+exterior longwave emissivity 0.9 are unchanged; outdoor fenestration later
+joined the live exterior balance with a site-average combined film baseline
+and Woodbury conductance residual (D-023, D-026, D-064).
 
 Each timestep evaluates live exterior convection from the current wind and
 direction (MoWITT forced `3.26 * V^0.89` windward/horizontal and
@@ -5750,9 +5752,13 @@ applied to the forced excess.
 construction-derived convection inputs (local wind factor, roughness factor,
 signed-tilt natural-convection slopes, azimuth, and baseline conductance), the
 exact forced coefficient memoized on the wind bits, and an exact-bit
-per-surface evaluation memo covering both eliminated-skin and direct-node
-surfaces (cleared on checkpoint restore so work-accounting counters match a
-fresh process). The live coefficient and its analytic surface-temperature
+per-surface evaluation memo covering eliminated-skin, direct-node, and live
+window surfaces (cleared on checkpoint restore so work-accounting counters
+match a fresh process). Construction-time window constants (the zone-side
+resistance, baseline exterior film and conductance, and emissivity-sigma) live
+in a compact sidecar table parallel to `config.exterior_surfaces`, and the
+sub-floor exterior-film fallback warning is emitted once at construction while
+the per-step diagnostic flag records whether it was used. The live coefficient and its analytic surface-temperature
 derivative are built by `ExteriorConvectionPrepared`, which precomputes the
 signed natural-convection slopes and roughness factor once per surface. The
 skin bracket cube roots are memoized on the outdoor air-temperature bits.
@@ -5786,12 +5792,30 @@ is unchanged while a high-wind light outer node stays linearly stable. Failed
 before returning so checkpointed `lwr_t_prev_c` never advances on error. No
 A-matrix is rebuilt, and the hot loop allocates nothing.
 
+Outdoor window surfaces solve the series balance
+`T_s = T_ext + (T_zone - T_ext) / (1 + R * h_out(T_s))` in the signed
+cube-root coordinate `y = cbrt(T_s - T_ext)` with the shared allocation-free
+bracketed safeguarded-Newton kernel in `hares_physics::scalar_solver`, passing
+separate residual-only bracket-endpoint and derivative-carrying interior hooks
+with `(t_surface_c, h_out)` context, certifying a `<= 1e-13 K` temperature
+bracket and evaluating DOE-2 convection at the live local wind plus the exact
+linearised glass longwave without per-iteration cube roots. The exact-input
+window memo keys on `(t_ext, wind_speed, wind_dir, t_zone)` (sky temperature
+does not enter the skin solve) and caches its derived conductance residual
+and `U_live / h_out_live` ratio so memo hits repeat the same bits without
+recomputing the divisions and subtraction.
+
 Direct-node opaque surfaces (`rad_frac == 0`) evaluate the full `T^4` LWR
 diagnostic, linearised radiative coupling, and live DOE-2 convection at the
 current node temperature with pinned deterministic `libm::cbrt` (memoized on
 exact `(t_ext, t_sky, wind_speed, wind_dir, t_node)` bits) and inject
 `DeltaG * (T_air - T_node)` explicitly into the node input; the semi-implicit
-coupling carries only positive radiative damping. Diagnostics replace the old
+coupling carries only positive radiative damping. Per-model zero-transfer
+input columns are precomputed once at construction; `build_coupling` validates
+each raw candidate before omitting an inert zero-transfer column, keeps
+`coupling_buf`, `last_coupling`, and the committed Woodbury products aligned
+on the active columns only, and preserves the inert-only two-term balance gain
+layout. Diagnostics replace the old
 iteration-cap and lag counters with `skin_solver_iterations` (zero on exact
 memo hits), `skin_solver_memo_hits`, `skin_solver_full_bracket_fallbacks`,
 `max_skin_bracket_k`, and `max_skin_residual_k` across the solver, capture
@@ -6789,3 +6813,37 @@ fail-closed validation), `tests/python/test_kiva_soil_override.py` (Python
 override parity and rejection across both entry points), and
 `frame_golden compare-all` in the default and `-F dst` lanes. See
 `docs/alignment/DIVERGENCES.md` D-069, D-018, D-043, and D-048.
+
+## The BESTEST lightweight timber floor uses the standard material properties
+
+ASHRAE 140 Table 5-2 / 7-1 and NREL's BESTEST-GSR reference implementation
+give the lightweight cases' 25 mm timber floor layer a density of
+650 kg/m3 and a specific heat of 1200 J/(kg K). The six lightweight
+fixtures (195, 395, 600, 600ff, 640, and 650) previously carried the wall
+siding values 530 kg/m3 and 900 J/(kg K); the corrected layer raises its
+areal capacitance from 11,925 to 19,500 J/(m2 K), leaves its material
+resistance unchanged at 0.178571 m2 K/W, and crosses the diurnal RC split
+threshold from one sub-layer to two. The assembled timber layer carries
+936,000 J/K at the 48 m2 floor area, and the floor's capacitance-bearing
+RC node count rises from six to seven (the insulation layer's ten resolved
+sub-layers condense to the five-node band-limited ladder). The four
+heavyweight fixtures (900, 900ff, 920, and 950) are bitwise unchanged.
+
+Measured on the combined tree, Case 600 heating moves 4809.96 to 4532.73
+kWh and cooling 6251.35 to 5882.85 kWh, Case 640 heating energy 3035.53 to
+2790.49 kWh and cooling 6048.46 to 5627.47 kWh, Case 650 cooling 5309.00
+to 4732.57 kWh, Case 195 heating 4359.94 to 4353.11 kWh and cooling 706.59
+to 699.77 kWh, Case 395 heating 4935.94 to 4918.63 kWh and cooling 15.76
+to 10.44 kWh, and Case 600FF peak 70.73 to 66.01 C and minimum -13.63 to
+-12.83 C. Cases 600 and 650 cooling and the Case 600FF peak enter their
+Annex B8 bands without any band change, the Case 600FF minimum moves
+further inside its band, and Case 900FF keeps its 44.7285 C peak and
++0.7323 C minimum. Annex A3 Case 650 minus Case 600
+cooling moves to -1150.282 kWh inside [-1540, -950], Case 600 July 14 RMSE
+moves to 0.1540 kWh below 0.1921, and Case 600 February 1 RMSE moves to
+0.2425 kWh below 0.4194. The remaining out-of-band rows (600 heating, 640
+heating energy, 900 heating, 920 heating, 195 heating, 950 cooling, and
+Case 900 July 14 RMSE) stay on their measured drift baselines or records
+with no band widened. The OCHRE reference runner, synced to the same floor
+row, moves to 4402.01 kWh heating inside [3993, 4504] and 5475.98 kWh
+cooling inside [5432, 6162].

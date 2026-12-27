@@ -710,18 +710,17 @@ fn boiler_and_room_ac_record_their_own_setpoint_chains() {
     }
 }
 
-/// An electric baseboard (which publishes no setpoint-chain telemetry)
-/// records its own heating tiers, and the shared central AC its cooling
-/// tiers.
+/// A ducted electric resistance furnace records its own heating tiers, and
+/// the shared central AC its cooling tiers.
 #[test]
-fn baseboard_and_ac_record_their_own_setpoint_chains() {
+fn electric_furnace_and_ac_record_their_own_setpoint_chains() {
     let mut dwelling = parity_dwelling("cz6b_resistance_res_wh");
     dwelling.simulate().expect("the run completes");
     let batches: Vec<RecordBatch> = dwelling.flushed_batches().to_vec();
 
     let heating = column_cells(&batches, "Scheduled Heating Setpoint (C)");
     let cooling = column_cells(&batches, "Scheduled Cooling Setpoint (C)");
-    let baseboard = column_cells(&batches, "Electric Baseboard Setpoint (C)");
+    let furnace = column_cells(&batches, "Electric Furnace Setpoint (C)");
     let ac = column_cells(&batches, "Air Conditioner Setpoint (C)");
     assert_eq!(heating.len(), 48, "12 h at 900 s");
     for step in 0..heating.len() {
@@ -733,8 +732,8 @@ fn baseboard_and_ac_record_their_own_setpoint_chains() {
         );
         assert_eq!(
             heating[step].map(f64::to_bits),
-            baseboard[step].map(f64::to_bits),
-            "step {step}: the heating chain is the baseboard's own setpoint"
+            furnace[step].map(f64::to_bits),
+            "step {step}: the heating chain is the furnace's own setpoint"
         );
         assert_eq!(
             cooling[step].map(f64::to_bits),

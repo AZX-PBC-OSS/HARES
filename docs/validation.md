@@ -82,7 +82,7 @@ controlled scenarios and pin the structural wiring and analytical balances:
 | Test file | Scenario |
 |-----------|----------|
 | `tests/freefloat_oracle.rs` | No equipment: envelope response only |
-| `tests/conditioned_oracle.rs` | Conditioned envelope: ideal HVAC scheduled setpoint tracking, dynamic ASHP setpoint telemetry and seasonal activation, physical attic invariants, and OCHRE diagnostic output |
+| `tests/conditioned_oracle.rs` | Conditioned envelope: ideal HVAC scheduled setpoint tracking, dynamic ASHP setpoint telemetry and seasonal activation, physical attic invariants, OCHRE load ballpark checks, and diagnostic output |
 | `tests/envelope_oracle.rs` | Zone temperature evolution |
 | `tests/structural_envelope_oracle.rs` | Structural element validation and real HPXML roof wiring |
 | `crates/hares-envelope/tests/multi_zone_coupling.rs` | Multi-zone coupling, the independent EnergyPlus/ASHRAE attic steady-state balance, and its infiltration-coupling timestep invariance |
@@ -116,8 +116,8 @@ Case 650 and Case 950 both run against their bands. The fan schedule both
 cases share is the `[ventilation] flow_schedule_m3_s` fixture table, expanded
 to per-step schedule values and read by the thermal solver at every step;
 each distinct non-zero rate also gets a discretized model variant (the
-rate's conductance inside the discretization), the coupling the 950's
-high-mass night purge needed to close its band.
+rate's conductance inside the discretization), the coupling that reduced the
+950's high-mass night purge residual.
 
 ### Reference bands
 
@@ -128,6 +128,22 @@ cooling loads) and Table B8-5 (free-float temperatures). For example:
 - Case 600 heating: 3,993-4,504 kWh/year
 - Case 600 cooling: 5,432-6,162 kWh/year
 - Case 600FF peak zone temp: 62.4-68.4 °C
+
+The six lightweight fixtures (195, 395, 600, 600ff, 640, and 650) carry the
+25 mm timber floor layer at the ASHRAE 140 Table 5-2 / 7-1 and NREL
+BESTEST-GSR properties of 650 kg/m3 density and 1200 J/(kg K) specific
+heat: 19,500 J/(m2 K) areal capacitance, unchanged 0.178571 m2 K/W
+resistance, and two diurnal RC sub-layers instead of one, while the four
+heavyweight fixtures remain bitwise unchanged. The measured movement is
+Case 600 heating `4809.96` to `4532.73` kWh and cooling `6251.35` to
+`5882.85` kWh, Case 640 heating energy `3035.53` to `2790.49` kWh, Case
+650 cooling `5309.00` to `4732.57` kWh, Case 195 heating `4359.94` to
+`4353.11` kWh and cooling `706.59` to `699.77` kWh, Case 395 heating
+`4935.94` to `4918.63` kWh and cooling `15.76` to `10.44` kWh, and Case
+600FF peak `70.73` to `66.01` C and minimum `-13.63` to `-12.83` C. Cases
+600 and 650 cooling and the Case 600FF peak enter their Annex B8 bands, the
+Case 600FF minimum moves further inside its band, and Case 900FF peak
+`44.73` C and minimum `0.73` C stay inside theirs. No band was widened.
 
 These bands represent the range of results from validated simulation
 engines (the report's example-results programs: BSIMAC, CSE, DeST,
@@ -168,11 +184,10 @@ the weather file ASHRAE publishes for the Section 7 tests
 725650"; ASHRAE's own file list says TMY3, and the TMY3 file is what
 the engine runs.
 
-Reconciliation evidence: the engine's case 600 cooling drift baseline
-(5,506.8 kWh, a drift lock rather than a conformance claim) sits inside
-the current band (5,432-6,162) while outside the previously pinned
-140-2017 band (6,137-7,964). All nine previously pinned bands differed
-from the current edition's; none is shared.
+Reconciliation evidence: the engine's Case 600 cooling result
+(5,882.8 kWh) sits inside the current band (5,432-6,162) while outside
+the previously pinned 140-2017 band (6,137-7,964). All nine previously
+pinned bands differed from the current edition's; none is shared.
 
 ### The normative A3 acceptance mode
 
@@ -212,9 +227,10 @@ every range case with its value and verdict. The verdicts are records,
 never tuning targets: an A3 failure is a finding with numbers, and no
 B8 result substitutes for an A3 one or vice versa.
 
-The 2026-11-05 record (the corrected 60/40 gains-split case fixtures;
-HARES carries annual fixtures for 600, 640, 650, 900, 920, 950, so
-each group's submission is incomplete and both REFUSE conformance):
+The 2026-12-24 record (the corrected 60/40 gains-split case fixtures and
+the corrected lightweight timber floor; HARES carries annual fixtures for
+600, 640, 650, 900, 920, 950, so each group's submission is incomplete and
+both REFUSE conformance):
 
 | Group | Range cases | Evaluated | Within | Disposition |
 |-------|------------|-----------|--------|-------------|
@@ -223,30 +239,30 @@ each group's submission is incomplete and both REFUSE conformance):
 
 Every evaluated range case is WITHIN its range except one:
 
-- **Case 900, July 14 hourly loads: OUTSIDE.** Pearson 0.9630 (above
-  the 0.879 floor) but RMSE 0.1516 kWh against the limit 0.0967 kWh:
-  the shape tracks, the value scaling misses by 1.57x the limit. The
+- **Case 900, July 14 hourly loads: OUTSIDE.** Pearson 0.9776 (above
+  the 0.879 floor) but RMSE 0.1467 kWh against the limit 0.0967 kWh:
+  the shape tracks, the value scaling misses by 1.52x the limit. The
   finding stands as recorded.
 
 The within-range record, with the B8 example bands beside them:
 
 | Range case | HARES value | A3 range | B8 example band |
 |------------|-------------|----------|-----------------|
-| Case 600 heating | +4,033.912 kWh | [3,750, 4,980] | [3,993, 4,504] |
-| Case 600 cooling | +5,411.481 kWh | [5,000, 6,830] | [5,432, 6,162] (20.5 under the floor, drift-locked) |
-| Case 640 - Case 600 heating | -1,490.222 kWh | [-2,170, -1,220] | - |
-| Case 640 - Case 600 cooling | -176.067 kWh | [-560, 30] | - |
-| Case 650 - Case 600 cooling | -950.963 kWh | [-1,540, -950] | - |
-| Case 900 heating | +1,342.638 kWh | [1,040, 2,280] | [1,379, 1,814] (36.4 under the floor, drift-locked) |
-| Case 900 cooling | +2,414.284 kWh | [2,350, 2,600] | [2,267, 2,714] |
-| Case 920 - Case 900 heating | +1,875.396 kWh | [1,510, 1,920] | - |
-| Case 920 - Case 900 cooling | +281.819 kWh | [80, 480] | - |
-| Case 950 - Case 900 cooling | -1,784.887 kWh | [-2,000, -1,560] | - |
-| Case 600 February 1 | r 0.9885, RMSE 0.4037 kWh | r > 0.879, RMSE < 0.4194 | - |
-| Case 600 July 14 | r 0.9880, RMSE 0.1592 kWh | r > 0.879, RMSE < 0.1921 | - |
-| Case 640 February 1 | r 0.9890, RMSE 0.3259 kWh | r > 0.879, RMSE < 0.6559 | - |
-| Case 900 February 1 | r 0.9919, RMSE 0.1059 kWh | r > 0.879, RMSE < 0.3716 | - |
-| Case 900 July 14 | r 0.9630, RMSE 0.1516 kWh | r > 0.879, RMSE < 0.0967 | OUTSIDE |
+| Case 600 heating | +4,532.728 kWh | [3,750, 4,980] | [3,993, 4,504] (28.7 over the ceiling, drift-locked) |
+| Case 600 cooling | +5,882.847 kWh | [5,000, 6,830] | [5,432, 6,162] |
+| Case 640 - Case 600 heating | -1,742.234 kWh | [-2,170, -1,220] | - |
+| Case 640 - Case 600 cooling | -255.375 kWh | [-560, 30] | - |
+| Case 650 - Case 600 cooling | -1,150.282 kWh | [-1,540, -950] | - |
+| Case 900 heating | +1,862.976 kWh | [1,040, 2,280] | [1,379, 1,814] (49.0 over the ceiling, drift-locked) |
+| Case 900 cooling | +2,564.344 kWh | [2,350, 2,600] | [2,267, 2,714] |
+| Case 920 - Case 900 heating | +1,746.673 kWh | [1,510, 1,920] | - |
+| Case 920 - Case 900 cooling | +384.962 kWh | [80, 480] | - |
+| Case 950 - Case 900 cooling | -1,742.954 kWh | [-2,000, -1,560] | - |
+| Case 600 February 1 | r 0.9952, RMSE 0.2425 kWh | r > 0.879, RMSE < 0.4194 | - |
+| Case 600 July 14 | r 0.9899, RMSE 0.1540 kWh | r > 0.879, RMSE < 0.1921 | - |
+| Case 640 February 1 | r 0.9915, RMSE 0.2770 kWh | r > 0.879, RMSE < 0.6559 | - |
+| Case 900 February 1 | r 0.9909, RMSE 0.1518 kWh | r > 0.879, RMSE < 0.3716 | - |
+| Case 900 July 14 | r 0.9776, RMSE 0.1467 kWh | r > 0.879, RMSE < 0.0967 | OUTSIDE |
 
 The Section 7 cases without annual fixtures (610, 620, 630, 660, 670,
 680, 685, 695, 910, 930, 940, 960, 980, 985, 995) are the named open
@@ -255,11 +271,17 @@ refusal pins stay honest until then.
 
 ### Running BESTEST
 
-BESTEST cases are long-running (annual simulation at 5-minute timesteps)
-and marked `#[ignore]`:
+The active fixtures run hourly annual simulations. Run the complete BESTEST
+target:
 
 ```bash
-cargo test --release -- --ignored bestest
+cargo nextest run -p hares-core --test bestest --locked
+```
+
+The annual 3600/900/300 s convergence sweep is separately ignored:
+
+```bash
+cargo test --release -p hares-core --test bestest timestep_sweep::annual_bestest_energy_and_peak_temperature_converge_over_the_sweep -- --exact --ignored --nocapture
 ```
 
 ---

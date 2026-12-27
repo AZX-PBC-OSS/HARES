@@ -219,8 +219,8 @@ specific_heat_j_kg_k = 840.0
 [[boundaries.material_layers]]
 thickness_m = 0.025
 conductivity_w_m_k = 0.140
-density_kg_m3 = 530.0
-specific_heat_j_kg_k = 900.0
+density_kg_m3 = 650.0
+specific_heat_j_kg_k = 1200.0
 
 [schedule]
 occupancy = 0.0

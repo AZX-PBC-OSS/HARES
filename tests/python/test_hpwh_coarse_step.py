@@ -125,6 +125,33 @@ def annual_hourly() -> dict[int, pl.DataFrame]:
     return {time_res_s: _run_hourly(time_res_s) for time_res_s in TIME_RES_S}
 
 
+def _without_backup_hours(
+    reference: pl.DataFrame, candidate: pl.DataFrame
+) -> tuple[pl.DataFrame, pl.DataFrame]:
+    """Both frames with every hour either resolution dispatched backup removed.
+
+    The coupled-envelope Jan 28 crossing can land on one resolution and not
+    another; comparing heat-pump energy across hours where only one side used
+    the resistance element attributes that backup heating to a sub-stepping
+    difference. Removing the union of backup hours keeps the comparison on the
+    heat-pump-only contract.
+    """
+    backup_hours = (
+        reference.select("hour", pl.col("backup_h").alias("reference_h"))
+        .join(
+            candidate.select("hour", pl.col("backup_h").alias("candidate_h")),
+            on="hour",
+            how="inner",
+        )
+        .filter((pl.col("reference_h") > 0.0) | (pl.col("candidate_h") > 0.0))["hour"]
+        .to_list()
+    )
+    return (
+        reference.filter(~pl.col("hour").is_in(backup_hours)),
+        candidate.filter(~pl.col("hour").is_in(backup_hours)),
+    )
+
+
 def _window(hourly: pl.DataFrame) -> pl.DataFrame:
     """The first 30 days of an annual hourly frame."""
     return hourly.head(WINDOW_HOURS)
@@ -225,9 +252,12 @@ def test_thirty_day_3600_seconds_heat_pump_total_agrees_with_the_reference(
 ) -> None:
     """The 30-day 3600 s heat pump total stays within 2% of the 300 s
     reference: the sub-stepped coarse run delivers the same heat pump energy
-    as the fine run."""
-    reference_total = _heat_pump_kwh(_window(annual_hourly[300]))
-    total = _heat_pump_kwh(_window(annual_hourly[3600]))
+    as the fine run over the hours where neither resolution used backup."""
+    reference, candidate = _without_backup_hours(
+        _window(annual_hourly[300]), _window(annual_hourly[3600])
+    )
+    reference_total = _heat_pump_kwh(reference)
+    total = _heat_pump_kwh(candidate)
     relative = _relative_gap(reference_total, total)
     assert relative <= AGREEMENT_TOLERANCE, (
         f"3600 s window heat pump electricity {total:.4f} kWh must stay within 2% of "

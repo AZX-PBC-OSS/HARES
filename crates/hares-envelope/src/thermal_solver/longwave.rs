@@ -21,8 +21,10 @@ use hares_physics::film_coefficients::{
     doe2_exterior_convection_and_derivative, doe2_live_forced_h,
 };
 use hares_physics::scalar_solver::{
-    ScalarSample, safeguarded_newton_with_stats_early_certification,
+    ScalarSample, ScalarSolveError, ScalarSolveErrorWithContext,
+    safeguarded_newton_with_stats_early_certification,
 };
+use hares_physics::solar::window_exterior_film_r_nfrc;
 
 use super::ThermalSolver;
 
@@ -38,6 +40,16 @@ const SKIN_SOLVE_X_TOL_K: f64 = 1e-10;
 // attempts can consume the remainder before certification. Keep enough budget
 // for that cold path while leaving the hot local path unchanged.
 const SKIN_SOLVE_MAX_ITER: u32 = 128;
+/// Maximum consecutive live-window solve iterations without a bracket halving
+/// before forcing bisection, matching the shared safeguarded-Newton kernel.
+const WINDOW_SKIN_MAX_NON_HALVING_ITERS: u32 = 10;
+/// Magnitude bound under which live-window endpoint residuals cannot overflow:
+/// outside it the solver evaluates both bracket endpoints eagerly so the
+/// shared kernel's fail-closed non-finite endpoint behavior is preserved.
+const WINDOW_SKIN_LAZY_ENDPOINT_LIMIT: f64 = 1e30;
+/// Certified live-window skin temperature tolerance [K]. Strictly tighter than
+/// the retired Picard `1e-12` step truncation.
+const WINDOW_SKIN_TEMP_TOL_K: f64 = 1e-13;
 /// Minimum dimensionless explicit feedback gain `H * b` (`H` in W/K, `b` the
 /// active flow model's injection-column state response in K/W) at which the
 /// semi-implicit damping coupling is materialized in `build_coupling`. Gains
@@ -116,6 +128,61 @@ enum ExteriorSurfaceMemo {
         t_eff_c: f64,
         delta_q_conv_w: f64,
     },
+    Window {
+        air_temp_bits: u64,
+        wind_speed_bits: u64,
+        wind_dir_bits: u64,
+        t_zone_bits: u64,
+        t_surface_c: f64,
+        h_out_live_w_m2_k: f64,
+        delta_ua_w_k: f64,
+        u_live_over_h_out: f64,
+    },
+}
+
+/// Construction-time live-window constants for one outdoor window surface.
+/// Kept in a sidecar table parallel to `config.exterior_surfaces` so the
+/// per-step window branch does not recompute `1/U`, the NFRC exterior-film
+/// correlation, or the baseline conductance, while
+/// [`PreparedExteriorSurface`] stays within its 256-byte cache-line budget.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct PreparedWindowSurface {
+    pub(super) r_in_plus_glass: f64,
+    pub(super) h_out_base: f64,
+    pub(super) u_base: f64,
+    pub(super) emissivity_sigma: f64,
+    pub(super) h_out_fallback_triggered: bool,
+}
+
+impl PreparedWindowSurface {
+    /// Prepares the construction-time constants for a valid outdoor window
+    /// surface, emitting the sub-floor fallback warning once. Returns `None`
+    /// for non-window or degenerate surfaces.
+    pub(super) fn new(info: &super::config::ExteriorSurfaceInfo) -> Option<Self> {
+        if info.boundary_category != Some(super::config::BoundaryCategory::Window)
+            || info.u_factor_w_m2_k <= 0.0
+            || info.area_m2 <= 0.0
+        {
+            return None;
+        }
+        let u_factor = info.u_factor_w_m2_k;
+        let r_in_plus_glass = (1.0 / u_factor - window_exterior_film_r_nfrc(u_factor)).max(0.0);
+        let h_out_fallback_triggered = info.h_out_w_m2_k < 1.0;
+        let h_out_base = if info.h_out_w_m2_k >= 1.0 {
+            info.h_out_w_m2_k
+        } else {
+            warn_window_h_out_fallback(info.surface_id, info.h_out_w_m2_k);
+            H_OUT_ASHRAE_PEAK
+        };
+        let u_base = 1.0 / (r_in_plus_glass + 1.0 / h_out_base);
+        Some(Self {
+            r_in_plus_glass,
+            h_out_base,
+            u_base,
+            emissivity_sigma: info.emissivity * STEFAN_BOLTZMANN,
+            h_out_fallback_triggered,
+        })
+    }
 }
 
 /// Solver-owned, construction-time preparation of one exterior surface's
@@ -915,6 +982,634 @@ fn warn_window_h_out_fallback(surface_id: u32, h_out_w_m2_k: f64) {
     );
 }
 
+/// Cold error for a failed live window exterior-skin solve.
+#[cold]
+#[inline(never)]
+fn window_skin_solve_error(
+    surface_id: u32,
+    detail: &str,
+    t_ext: f64,
+    t_zone_c: f64,
+    wind_speed_m_s: f64,
+    wind_dir_deg: f64,
+    solved: (f64, f64),
+) -> HaresError {
+    let (t_surface_c, h_out_live_w_m2_k) = solved;
+    HaresError::Envelope(format!(
+        "window surface {surface_id} live exterior-skin solve failed to converge or \
+         produced non-finite values ({detail}; t_air={t_ext} C, t_zone={t_zone_c} C, \
+         wind_speed={wind_speed_m_s} m/s, \
+         wind_dir={wind_dir_deg} deg, t_surface={t_surface_c} C, \
+         h_out={h_out_live_w_m2_k} W/(m2 K))"
+    ))
+}
+
+/// Cold error for a broken parallel-table invariant between the window sidecar
+/// and the exterior surface list.
+#[cold]
+#[inline(never)]
+fn prepared_window_sidecar_length_error(expected: usize, actual: usize) -> HaresError {
+    HaresError::Envelope(format!(
+        "prepared_window_surfaces length {actual} does not match the configured \
+         exterior surface count {expected}"
+    ))
+}
+
+/// Evaluation state for one live-window exterior skin balance in the signed
+/// cube-root coordinate `y = cbrt(T_s - T_ext)`.
+#[derive(Debug, Clone, Copy)]
+struct LiveWindowSkinEval {
+    t_ext: f64,
+    t_air_k: f64,
+    t_air_k_sq: f64,
+    delta_t: f64,
+    r_in_plus_glass: f64,
+    emissivity_sigma: f64,
+    convection: ExteriorConvectionPrepared,
+}
+
+/// Residual and solved state at one live-window skin evaluation point.
+#[derive(Debug, Clone, Copy)]
+struct LiveWindowSkinPoint {
+    residual: f64,
+    t_surface_c: f64,
+    h_out: f64,
+}
+
+type LiveWindowSkinSolveResult =
+    Result<(f64, LiveWindowSkinPoint), ScalarSolveErrorWithContext<(f64, f64)>>;
+
+impl LiveWindowSkinEval {
+    /// Residual-only evaluation without derivative arithmetic. Its residual
+    /// and solved state are bit-identical to the derivative-carrying sample
+    /// at the same coordinate.
+    #[inline(always)]
+    fn point_at(&self, y: f64) -> LiveWindowSkinPoint {
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let t_surface_c = self.t_ext + y3;
+        let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+        let h_rad = self.emissivity_sigma
+            * (t_surface_k * t_surface_k + self.t_air_k_sq)
+            * (t_surface_k + self.t_air_k);
+        let h_out = (self.convection.h_at_delta_cuberoot(y) + h_rad).max(1.0);
+        let residual = y3 * (1.0 + self.r_in_plus_glass * h_out) - self.delta_t;
+        LiveWindowSkinPoint {
+            residual,
+            t_surface_c,
+            h_out,
+        }
+    }
+
+    /// Interior safeguarded-Newton evaluation with its analytic derivative.
+    #[inline(always)]
+    fn sample_at(&self, y: f64) -> (LiveWindowSkinPoint, f64) {
+        let y2 = y * y;
+        let y3 = y2 * y;
+        let t_surface_c = self.t_ext + y3;
+        let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+        let h_rad = self.emissivity_sigma
+            * (t_surface_k * t_surface_k + self.t_air_k_sq)
+            * (t_surface_k + self.t_air_k);
+        let convection_sample = self.convection.sample_at_delta_cuberoot(y);
+        let h_total = convection_sample.h_w_m2_k + h_rad;
+        let h_out = h_total.max(1.0);
+        let one_plus_rh = 1.0 + self.r_in_plus_glass * h_out;
+        let residual = y3 * one_plus_rh - self.delta_t;
+        let derivative = if h_total > 1.0 {
+            let d_t_surface_d_y = 3.0 * y2;
+            let d_h_rad_d_t = self.emissivity_sigma
+                * (3.0 * t_surface_k * t_surface_k
+                    + 2.0 * t_surface_k * self.t_air_k
+                    + self.t_air_k_sq);
+            d_t_surface_d_y * one_plus_rh
+                + y3 * self.r_in_plus_glass
+                    * (convection_sample.dh_d_delta_cuberoot_w_m2_k4_3
+                        + d_h_rad_d_t * d_t_surface_d_y)
+        } else {
+            3.0 * y2 * (1.0 + self.r_in_plus_glass)
+        };
+        (
+            LiveWindowSkinPoint {
+                residual,
+                t_surface_c,
+                h_out,
+            },
+            derivative,
+        )
+    }
+}
+
+#[inline(always)]
+fn live_window_bracket_midpoint(lo: f64, hi: f64) -> f64 {
+    let sum = lo + hi;
+    if sum.is_finite() {
+        0.5 * sum
+    } else {
+        lo.midpoint(hi)
+    }
+}
+
+/// Next representable float above a finite coordinate, matching `f64::next_up`
+/// without its NaN/infinity classification branches.
+#[inline(always)]
+fn next_up_finite(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if value == 0.0 {
+        return f64::from_bits(1);
+    }
+    if bits & (1_u64 << 63) == 0 {
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
+}
+
+/// Next representable float below a finite coordinate, matching
+/// `f64::next_down` without its NaN/infinity classification branches.
+#[inline(always)]
+fn next_down_finite(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if value == 0.0 {
+        return f64::from_bits((1_u64 << 63) | 1);
+    }
+    if bits & (1_u64 << 63) == 0 {
+        f64::from_bits(bits - 1)
+    } else {
+        f64::from_bits(bits + 1)
+    }
+}
+
+#[inline(always)]
+fn live_window_non_finite_error(
+    point: LiveWindowSkinPoint,
+) -> ScalarSolveErrorWithContext<(f64, f64)> {
+    ScalarSolveErrorWithContext {
+        error: ScalarSolveError::NonFiniteEvaluation,
+        last_context: Some((point.t_surface_c, point.h_out)),
+    }
+}
+
+/// Resolves a certified live-window bracket, evaluating any endpoint whose
+/// sample was deferred until the root or error context needed it.
+#[inline(always)]
+fn finish_live_window_skin_bracket(
+    eval: &LiveWindowSkinEval,
+    lo: f64,
+    lo_point: LiveWindowSkinPoint,
+    hi: f64,
+    hi_point: LiveWindowSkinPoint,
+) -> LiveWindowSkinSolveResult {
+    let lo_point = if lo_point.residual.is_nan() {
+        eval.point_at(lo)
+    } else {
+        lo_point
+    };
+    if !lo_point.residual.is_finite() {
+        return Err(live_window_non_finite_error(lo_point));
+    }
+    let hi_point = if hi_point.residual.is_nan() {
+        eval.point_at(hi)
+    } else {
+        hi_point
+    };
+    if !hi_point.residual.is_finite() {
+        return Err(live_window_non_finite_error(hi_point));
+    }
+    if (lo_point.residual < 0.0) == (hi_point.residual < 0.0) {
+        let last_context = if lo_point.residual.abs() <= hi_point.residual.abs() {
+            (lo_point.t_surface_c, lo_point.h_out)
+        } else {
+            (hi_point.t_surface_c, hi_point.h_out)
+        };
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::NoSignChange,
+            last_context: Some(last_context),
+        });
+    }
+    if lo_point.residual.abs() <= hi_point.residual.abs() {
+        Ok((lo, lo_point))
+    } else {
+        Ok((hi, hi_point))
+    }
+}
+
+/// Specialized live-window safeguarded-Newton solve with the shared kernel's
+/// early certification, slow/linear/stagnation bisection backoff, finite
+/// checks, and certification order. Bracket endpoints are evaluated lazily
+/// while the input bounds prove their signs finite; otherwise they are
+/// validated eagerly to preserve the shared kernel's fail-closed behavior.
+/// Callers must pass `y_lo` at the negative-residual endpoint: the production
+/// bracket places `0` and `cbrt(delta_t)` with strict opposite signs, and
+/// deferred endpoints are guaranteed nonzero, so the interior loop may update
+/// `lo`/`hi` directly from the residual sign.
+#[inline(always)]
+fn solve_live_window_skin(
+    eval: &LiveWindowSkinEval,
+    y_lo: f64,
+    y_hi: f64,
+    y_bound: f64,
+    x_tol_y: f64,
+    lazy_endpoints: bool,
+) -> LiveWindowSkinSolveResult {
+    if !y_lo.is_finite()
+        || !y_hi.is_finite()
+        || y_lo > y_hi
+        || !x_tol_y.is_finite()
+        || x_tol_y <= 0.0
+    {
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::InvalidBracket,
+            last_context: None,
+        });
+    }
+    let mut lo = y_lo;
+    let mut hi = y_hi;
+    let mut lo_point = if lazy_endpoints {
+        LiveWindowSkinPoint {
+            residual: f64::NAN,
+            t_surface_c: 0.0,
+            h_out: 0.0,
+        }
+    } else {
+        let ep_lo = eval.point_at(lo);
+        if !ep_lo.residual.is_finite() {
+            return Err(live_window_non_finite_error(ep_lo));
+        }
+        ep_lo
+    };
+    let mut hi_point = if lazy_endpoints {
+        LiveWindowSkinPoint {
+            residual: f64::NAN,
+            t_surface_c: 0.0,
+            h_out: 0.0,
+        }
+    } else {
+        let ep_hi = eval.point_at(hi);
+        if !ep_hi.residual.is_finite() {
+            return Err(live_window_non_finite_error(ep_hi));
+        }
+        ep_hi
+    };
+    if !lazy_endpoints {
+        if lo_point.residual == 0.0 {
+            return Ok((lo, lo_point));
+        }
+        if hi_point.residual == 0.0 {
+            return Ok((hi, hi_point));
+        }
+        if (lo_point.residual < 0.0) == (hi_point.residual < 0.0) {
+            let last_context = if lo_point.residual.abs() <= hi_point.residual.abs() {
+                (lo_point.t_surface_c, lo_point.h_out)
+            } else {
+                (hi_point.t_surface_c, hi_point.h_out)
+            };
+            return Err(ScalarSolveErrorWithContext {
+                error: ScalarSolveError::NoSignChange,
+                last_context: Some(last_context),
+            });
+        }
+    }
+
+    let initial = 0.5 * y_bound;
+    let mut x = if initial.is_finite() && initial > lo && initial < hi {
+        initial
+    } else {
+        live_window_bracket_midpoint(lo, hi)
+    };
+    if hi - lo <= x_tol_y || hi <= next_up_finite(lo) {
+        return finish_live_window_skin_bracket(eval, lo, lo_point, hi, hi_point);
+    }
+    let half_tol = 0.5 * x_tol_y;
+    let mut prev_half = f64::INFINITY;
+    let mut prev_prev_half = f64::INFINITY;
+    let mut slow_steps: u32 = 0;
+    let mut linear_steps: u32 = 0;
+    let mut last_was_cert_step = false;
+    let mut last_was_forced_bisect = false;
+    let mut stagnations: u32 = 0;
+    let mut bisect_remaining: u32 = 0;
+    let mut half_ref_width = 0.5 * (hi - lo);
+    let mut iters_since_halving: u32 = 0;
+
+    for _ in 0..SKIN_SOLVE_MAX_ITER {
+        let point: LiveWindowSkinPoint;
+        let derivative: f64;
+        if last_was_cert_step || bisect_remaining > 0 {
+            point = eval.point_at(x);
+            derivative = 0.0;
+        } else {
+            let (sample_point, sample_derivative) = eval.sample_at(x);
+            point = sample_point;
+            derivative = sample_derivative;
+        }
+        let residual = point.residual;
+        if !residual.is_finite() {
+            return Err(live_window_non_finite_error(point));
+        }
+        if residual == 0.0 {
+            return Ok((x, point));
+        }
+        let updated_lo = residual < 0.0;
+        if updated_lo {
+            lo = x;
+            lo_point = point;
+        } else {
+            hi = x;
+            hi_point = point;
+        }
+        let width = hi - lo;
+        if width <= x_tol_y || hi <= next_up_finite(lo) {
+            return finish_live_window_skin_bracket(eval, lo, lo_point, hi, hi_point);
+        }
+        if width <= half_ref_width {
+            half_ref_width = 0.5 * width;
+            iters_since_halving = 0;
+            if !last_was_forced_bisect && slow_steps == 0 && linear_steps == 0 {
+                stagnations = 0;
+            }
+        } else {
+            iters_since_halving += 1;
+        }
+        if bisect_remaining > 0 {
+            bisect_remaining -= 1;
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            prev_prev_half = f64::INFINITY;
+            prev_half = f64::INFINITY;
+            slow_steps = 0;
+            linear_steps = 0;
+            x = live_window_bracket_midpoint(lo, hi);
+            continue;
+        }
+        if last_was_cert_step {
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            stagnations = stagnations.saturating_add(1);
+            bisect_remaining = 1_u32 << (stagnations + 1).min(4);
+            prev_prev_half = f64::INFINITY;
+            prev_half = f64::INFINITY;
+            slow_steps = 0;
+            linear_steps = 0;
+            x = live_window_bracket_midpoint(lo, hi);
+            continue;
+        }
+        let step = if derivative.is_finite() && derivative != 0.0 {
+            residual / derivative
+        } else {
+            f64::NAN
+        };
+        let newton = x - step;
+        let abs_step = step.abs();
+        if abs_step > prev_prev_half {
+            slow_steps += 1;
+        } else {
+            slow_steps = 0;
+        }
+        if abs_step > half_tol && abs_step >= prev_half {
+            linear_steps += 1;
+        } else {
+            linear_steps = 0;
+        }
+        if abs_step <= half_tol
+            && step.is_finite()
+            && if updated_lo { step <= 0.0 } else { step >= 0.0 }
+        {
+            let cert_x = if updated_lo {
+                (lo + half_tol).max(next_up_finite(lo))
+            } else {
+                (hi - half_tol).min(next_down_finite(hi))
+            };
+            if cert_x > lo && cert_x < hi {
+                last_was_cert_step = true;
+                last_was_forced_bisect = false;
+                prev_prev_half = prev_half;
+                prev_half = 0.5 * abs_step;
+                x = cert_x;
+            } else {
+                last_was_cert_step = false;
+                last_was_forced_bisect = false;
+                prev_prev_half = f64::INFINITY;
+                prev_half = f64::INFINITY;
+                slow_steps = 0;
+                linear_steps = 0;
+                x = live_window_bracket_midpoint(lo, hi);
+            }
+            continue;
+        }
+        if !newton.is_finite() || newton <= lo || newton >= hi {
+            last_was_cert_step = false;
+            last_was_forced_bisect = false;
+            prev_prev_half = f64::INFINITY;
+            prev_half = f64::INFINITY;
+            slow_steps = 0;
+            linear_steps = 0;
+            x = live_window_bracket_midpoint(lo, hi);
+        } else {
+            let stalled =
+                slow_steps >= 3 || iters_since_halving >= WINDOW_SKIN_MAX_NON_HALVING_ITERS;
+            if stalled || linear_steps >= 3 {
+                last_was_cert_step = false;
+                last_was_forced_bisect = true;
+                stagnations = stagnations.saturating_add(1);
+                bisect_remaining = 1_u32 << (stagnations + 1).min(4);
+                prev_prev_half = f64::INFINITY;
+                prev_half = f64::INFINITY;
+                slow_steps = 0;
+                linear_steps = 0;
+                x = live_window_bracket_midpoint(lo, hi);
+            } else {
+                last_was_cert_step = false;
+                last_was_forced_bisect = false;
+                prev_prev_half = prev_half;
+                prev_half = 0.5 * abs_step;
+                x = newton;
+            }
+        }
+    }
+
+    let lo_point = if lo_point.residual.is_nan() {
+        eval.point_at(lo)
+    } else {
+        lo_point
+    };
+    let hi_point = if hi_point.residual.is_nan() {
+        eval.point_at(hi)
+    } else {
+        hi_point
+    };
+    let last_context = if lo_point.residual.abs() <= hi_point.residual.abs() {
+        (lo_point.t_surface_c, lo_point.h_out)
+    } else {
+        (hi_point.t_surface_c, hi_point.h_out)
+    };
+    Err(ScalarSolveErrorWithContext {
+        error: ScalarSolveError::IterationLimit,
+        last_context: Some(last_context),
+    })
+}
+
+/// Solves the live outdoor window exterior skin on a memo miss in the signed
+/// cube-root coordinate `y = cbrt(T_s - T_ext)`, where the series balance
+/// `y^3 * (1 + R * h_out(y)) - (T_z - T_ext) = 0` is strictly monotone and
+/// needs no per-iteration cube root. Converges to a certified `<= 1e-13 K`
+/// temperature bracket with DOE-2 convection at the live local wind and the
+/// exact linearised glass longwave conductance.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn evaluate_live_window_skin(
+    info: &super::config::ExteriorSurfaceInfo,
+    prep: &mut PreparedExteriorSurface,
+    window: &PreparedWindowSurface,
+    t_ext: f64,
+    wind_speed_m_s: f64,
+    wind_dir_deg: f64,
+    t_zone_c: f64,
+) -> Result<(f64, f64), HaresError> {
+    let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, wind_dir_deg);
+    let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
+    let emissivity_sigma = window.emissivity_sigma;
+    let r_in_plus_glass = window.r_in_plus_glass;
+    let t_air_k = t_ext + CELSIUS_TO_KELVIN;
+    let delta_t = t_zone_c - t_ext;
+    if !delta_t.is_finite() || !t_ext.is_finite() {
+        return Err(window_skin_solve_error(
+            info.surface_id,
+            "non-finite outdoor or zone temperature",
+            t_ext,
+            t_zone_c,
+            wind_speed_m_s,
+            wind_dir_deg,
+            (f64::NAN, f64::NAN),
+        ));
+    }
+    let t_air_k_sq = t_air_k * t_air_k;
+    if delta_t == 0.0 {
+        let h_conv = convection.h_at_delta_cuberoot(0.0);
+        let h_rad = emissivity_sigma * (t_air_k_sq + t_air_k_sq) * (t_air_k + t_air_k);
+        let h_out_live = (h_conv + h_rad).max(1.0);
+        if !h_out_live.is_finite() {
+            return Err(window_skin_solve_error(
+                info.surface_id,
+                "non-finite zero-difference film coefficient",
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                (t_ext, h_out_live),
+            ));
+        }
+        return Ok((t_ext, h_out_live));
+    }
+
+    if r_in_plus_glass == 0.0 {
+        // With no zone-side resistance the series balance fixes the skin at
+        // the zone temperature exactly; solving for `cbrt(T_zone - T_ext)`
+        // would only re-round the endpoint residual sign.
+        let t_surface_k = t_zone_c + CELSIUS_TO_KELVIN;
+        let h_conv = convection.h_at_delta_cuberoot(libm::cbrt(delta_t));
+        let h_rad =
+            emissivity_sigma * (t_surface_k * t_surface_k + t_air_k_sq) * (t_surface_k + t_air_k);
+        let h_out_live = (h_conv + h_rad).max(1.0);
+        if !h_out_live.is_finite() {
+            return Err(window_skin_solve_error(
+                info.surface_id,
+                "non-finite zero-resistance film coefficient",
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                (t_zone_c, h_out_live),
+            ));
+        }
+        return Ok((t_zone_c, h_out_live));
+    }
+
+    // `h_out >= 1` bounds the monotone root between `0` and
+    // `cbrt(T_zone - T_ext)`.
+    let y_bound = libm::cbrt(delta_t);
+    if !y_bound.is_finite() {
+        return Err(window_skin_solve_error(
+            info.surface_id,
+            "non-finite cube-root bracket",
+            t_ext,
+            t_zone_c,
+            wind_speed_m_s,
+            wind_dir_deg,
+            (f64::NAN, f64::NAN),
+        ));
+    }
+    let (y_lo, y_hi) = if delta_t > 0.0 {
+        (0.0, y_bound)
+    } else {
+        (y_bound, 0.0)
+    };
+    let bracket_width_y = y_hi - y_lo;
+    let max_slope = 3.0 * y_bound * y_bound;
+    let x_tol_y = if max_slope > 0.0 && max_slope.is_finite() {
+        (WINDOW_SKIN_TEMP_TOL_K / max_slope).min(bracket_width_y)
+    } else {
+        bracket_width_y
+    }
+    .max(f64::MIN_POSITIVE);
+    let eval = LiveWindowSkinEval {
+        t_ext,
+        t_air_k,
+        t_air_k_sq,
+        delta_t,
+        r_in_plus_glass,
+        emissivity_sigma,
+        convection,
+    };
+    // The bounded inputs and the `h_out >= 1` lower bound prove the bracket
+    // endpoints have finite opposite signs, so deferring their evaluation
+    // cannot skip the shared kernel's early zero, sign, or non-finite checks.
+    let endpoint_inputs_bounded = t_ext.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && t_zone_c.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && (0.0..=WINDOW_SKIN_LAZY_ENDPOINT_LIMIT).contains(&r_in_plus_glass)
+        && emissivity_sigma.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && forced_smooth_h.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && info.roughness_factor.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT;
+    let lazy_endpoints = endpoint_inputs_bounded && {
+        let y3_bound = y_bound * y_bound * y_bound;
+        let bound = y3_bound * (1.0 + r_in_plus_glass) - delta_t;
+        if delta_t > 0.0 {
+            bound > 0.0
+        } else {
+            bound < 0.0
+        }
+    };
+    // The canonical input-determined seed keeps checkpoint restore independent
+    // of memo state.
+    let solved = solve_live_window_skin(&eval, y_lo, y_hi, y_bound, x_tol_y, lazy_endpoints)
+        .map_err(|err| {
+            window_skin_solve_error(
+                info.surface_id,
+                &err.error.to_string(),
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                err.last_context.unwrap_or((f64::NAN, f64::NAN)),
+            )
+        })?;
+    let (root, point) = solved;
+    let (t_surface_c, h_out_live) = (point.t_surface_c, point.h_out);
+    if root.is_finite() && t_surface_c.is_finite() && h_out_live.is_finite() {
+        Ok((t_surface_c, h_out_live))
+    } else {
+        Err(window_skin_solve_error(
+            info.surface_id,
+            "non-finite solved skin state",
+            t_ext,
+            t_zone_c,
+            wind_speed_m_s,
+            wind_dir_deg,
+            (t_surface_c, h_out_live),
+        ))
+    }
+}
+
 /// Resolved eliminated-skin point used by the per-surface pass: the cached
 /// point on a hit, or the fresh solve on a miss, with the observe-gated
 /// diagnostics the caller folds into its per-step maxima.
@@ -1370,7 +2065,14 @@ impl ThermalSolver {
         self.opaque_exterior_lwr_w = 0.0;
         self.opaque_exterior_solar_w = 0.0;
         self.lwr_coupling_buf.clear();
+        self.window_live_delta_ua_buf.clear();
         self.skin_damping_buf.clear();
+        if self.prepared_window_surfaces.len() != self.config.exterior_surfaces.len() {
+            return Err(prepared_window_sidecar_length_error(
+                self.config.exterior_surfaces.len(),
+                self.prepared_window_surfaces.len(),
+            ));
+        }
         if self.config.exterior_surfaces.is_empty() {
             #[cfg(feature = "observe")]
             {
@@ -1425,24 +2127,34 @@ impl ThermalSolver {
             }
             let prep = &mut self.prepared_exterior_surfaces[i];
 
-            // ── Window branch: sky-temperature correction to U-factor ───────
+            if !wind_valid {
+                return Err(non_finite_wind_error(
+                    info.rad_frac,
+                    info.surface_id,
+                    wind_speed_m_s,
+                    wind_dir_deg,
+                ));
+            }
+
+            // -- Window branch: live exterior skin and sky-temperature correction --
             //
-            // The window U-factor already includes a combined exterior film
-            // coefficient (h_out = h_conv + h_rad) that assumes T_sky = T_air.
-            // When T_sky ≠ T_air, the additional heat loss (or gain) is:
+            // The boundary A-matrix carries the site-average combined exterior
+            // film r_film_ext. Per step the exterior glass temperature and live
+            // combined film are solved from the series balance between the
+            // zone-side resistance (interior film plus glass) and the outdoor
+            // convection plus linearised longwave film, and the conductance
+            // residual (U_live - U_base) * A enters the full-column Woodbury
+            // coupling on the window's zone column. The sky-temperature
+            // correction is scaled by the live U / h_out so the T^4 exchange
+            // stays consistent with the solved film:
             //
-            //   ΔQ = (U / h_out) · ε·σ·β·F_sky·(T_sky⁴ − T_air⁴) · A
-            //
-            // This avoids double-counting the radiative exchange already embedded
-            // in the U-factor's h_out, and is independent of the zone state (no
-            // nonlinear T⁴ feedback).
+            //   dQ = (U_live / h_out_live) * eps*sigma*beta*F_sky*(T_sky^4 - T_air^4) * A
             //
             // Walton (1983) tilted-sky model; EnergyPlus Eng. Ref. "External
             // Longwave Radiation"; ASHRAE HoF 2021 Ch. 15 Table 1 (h_out
             // fallback = 34 W/(m²·K)).
             if info.boundary_category == Some(super::config::BoundaryCategory::Window) {
-                let u_factor = info.u_factor_w_m2_k;
-                if u_factor <= 0.0 || info.area_m2 <= 0.0 {
+                let Some(window) = self.prepared_window_surfaces[i] else {
                     #[cfg(any(debug_assertions, feature = "observe_detailed"))]
                     self.ext_surface_diag_buf
                         .push(super::config::ExtSurfaceDiag {
@@ -1457,24 +2169,95 @@ impl ThermalSolver {
                             h_out_fallback_triggered: false,
                         });
                     continue;
+                };
+
+                #[cfg_attr(
+                    not(any(debug_assertions, feature = "observe_detailed")),
+                    expect(unused_variables, reason = "read only by the diagnostics capture")
+                )]
+                let h_out_fallback_triggered = window.h_out_fallback_triggered;
+
+                #[cfg_attr(
+                    not(any(debug_assertions, feature = "observe_detailed")),
+                    expect(unused_variables, reason = "read only by the diagnostics capture")
+                )]
+                let (t_surface_c, h_out_live, delta_ua, u_live_over_h_out) = if DESIGN_DAY {
+                    (
+                        t_ext,
+                        window.h_out_base,
+                        0.0,
+                        window.u_base / window.h_out_base,
+                    )
+                } else {
+                    let t_zone_c = self.x[info.state_index];
+                    let t_zone_bits = t_zone_c.to_bits();
+                    match prep.memo {
+                        ExteriorSurfaceMemo::Window {
+                            air_temp_bits: cached_air,
+                            wind_speed_bits: cached_ws,
+                            wind_dir_bits: cached_wd,
+                            t_zone_bits: cached_zone,
+                            t_surface_c,
+                            h_out_live_w_m2_k,
+                            delta_ua_w_k,
+                            u_live_over_h_out,
+                        } if ((cached_air ^ air_temp_bits)
+                            | (cached_ws ^ wind_speed_bits)
+                            | (cached_wd ^ wind_dir_bits)
+                            | (cached_zone ^ t_zone_bits))
+                            == 0 =>
+                        {
+                            (
+                                t_surface_c,
+                                h_out_live_w_m2_k,
+                                delta_ua_w_k,
+                                u_live_over_h_out,
+                            )
+                        }
+                        _ => {
+                            let (t_surface_c, h_out_live) = evaluate_live_window_skin(
+                                info,
+                                prep,
+                                &window,
+                                t_ext,
+                                wind_speed_m_s,
+                                wind_dir_deg,
+                                t_zone_c,
+                            )?;
+                            let u_live = 1.0 / (window.r_in_plus_glass + 1.0 / h_out_live);
+                            let delta_ua = (u_live - window.u_base) * info.area_m2;
+                            let u_live_over_h_out = u_live / h_out_live;
+                            prep.memo = ExteriorSurfaceMemo::Window {
+                                air_temp_bits,
+                                wind_speed_bits,
+                                wind_dir_bits,
+                                t_zone_bits,
+                                t_surface_c,
+                                h_out_live_w_m2_k: h_out_live,
+                                delta_ua_w_k: delta_ua,
+                                u_live_over_h_out,
+                            };
+                            (t_surface_c, h_out_live, delta_ua, u_live_over_h_out)
+                        }
+                    }
+                };
+
+                if !DESIGN_DAY && delta_ua.abs() >= 1e-15 {
+                    self.lwr_coupling_buf.push((
+                        info.state_index,
+                        info.input_index,
+                        delta_ua,
+                        t_ext,
+                    ));
+                    self.window_live_delta_ua_buf.push((
+                        info.surface_id,
+                        info.state_index,
+                        delta_ua,
+                    ));
                 }
 
                 let delta_q_w_m2 = prep.window_sky_coeff * (t_sky_eff_k4 - t_air_k4);
-
-                // Use actual h_out from boundary film resistance when at or above
-                // the natural convection floor of 1.0 W/(m²·K) (ASHRAE HoF 2021
-                // Ch. 4 §4.2). Below 1.0, fall back to the ASHRAE conventional
-                // combined exterior coefficient (34 W/(m²·K)) — the standard
-                // peak-load fallback for fenestration (ASHRAE HoF 2021 Ch. 15,
-                // Table 1).
-                let h_out = if info.h_out_w_m2_k >= 1.0 {
-                    info.h_out_w_m2_k
-                } else {
-                    warn_window_h_out_fallback(info.surface_id, info.h_out_w_m2_k);
-                    H_OUT_ASHRAE_PEAK
-                };
-
-                let delta_q_w = (u_factor / h_out) * delta_q_w_m2 * info.area_m2;
+                let delta_q_w = u_live_over_h_out * delta_q_w_m2 * info.area_m2;
 
                 if prep.window_zone_input_idx != u32::MAX {
                     let idx = prep.window_zone_input_idx as usize;
@@ -1492,22 +2275,13 @@ impl ThermalSolver {
                         category: info.boundary_category,
                         solar_absorbed_w: 0.0,
                         lwr_gain_w: delta_q_w,
-                        surface_temp_c: t_ext,
+                        surface_temp_c: t_surface_c,
                         injected_w: delta_q_w,
                         h_out_computed_w_m2_k: info.h_out_w_m2_k,
-                        h_out_effective_w_m2_k: h_out,
-                        h_out_fallback_triggered: h_out != info.h_out_w_m2_k,
+                        h_out_effective_w_m2_k: h_out_live,
+                        h_out_fallback_triggered,
                     });
                 continue;
-            }
-
-            if !wind_valid {
-                return Err(non_finite_wind_error(
-                    info.rad_frac,
-                    info.surface_id,
-                    wind_speed_m_s,
-                    wind_dir_deg,
-                ));
             }
 
             // ── Simple (non-iterative) branch: rad_frac == 0 ────────────────
@@ -1870,6 +2644,15 @@ impl ThermalSolver {
                     // instead of state vector node.
                     match dt {
                         super::config::DrivingTemp::Outdoor => env.weather.outdoor_temp_c,
+                        super::config::DrivingTemp::Zone(driving_zone) => env
+                            .zones
+                            .iter()
+                            .find(|zone| zone.id == driving_zone)
+                            .map(|zone| zone.temperature_c)
+                            .expect(
+                                "interior LWR driving zone must be present in env.zones; \
+                                 validated at ThermalSolver construction",
+                            ),
                         super::config::DrivingTemp::Ground(driver) => match driver {
                             crate::boundary_rc::GroundDriver::LegacyKusuda { depth_m } => {
                                 ground_cache.temp_at(depth_m)
@@ -2713,16 +3496,56 @@ mod tests {
         h_out_w_m2_k: f64,
         env: &EnvironmentState,
     ) -> crate::thermal_solver::ThermalSolver {
+        window_lwr_solver_at_dt(h_out_w_m2_k, env, 60.0)
+    }
+
+    fn window_lwr_solver_at_dt(
+        h_out_w_m2_k: f64,
+        env: &EnvironmentState,
+        dt_s: f64,
+    ) -> crate::thermal_solver::ThermalSolver {
+        windows_lwr_solver_at_dt(&[(h_out_w_m2_k, 12.0)], env, dt_s)
+    }
+
+    fn windows_lwr_solver_at_dt(
+        windows: &[(f64, f64)],
+        env: &EnvironmentState,
+        dt_s: f64,
+    ) -> crate::thermal_solver::ThermalSolver {
+        windows_lwr_solver_with_tilt_at_dt(windows, 90.0, env, dt_s)
+    }
+
+    fn windows_lwr_solver_with_tilt_at_dt(
+        windows: &[(f64, f64)],
+        tilt_deg: f64,
+        env: &EnvironmentState,
+        dt_s: f64,
+    ) -> crate::thermal_solver::ThermalSolver {
         use std::collections::HashMap;
 
         use crate::state_space::{OutputMapping, StateSpaceModel};
         use crate::thermal_solver::{
-            BoundaryCategory, ExteriorSurfaceInfo, StateSpaceWiring, ThermalSolverConfig,
+            BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, ExteriorSurfaceInfo,
+            StateSpaceWiring, ThermalSolverConfig,
         };
         use hares_types::ZoneId;
         use nalgebra::DMatrix;
 
-        let r = 2.0;
+        let u_factor = 3.0;
+        let r_in_plus_glass = 1.0 / u_factor - window_exterior_film_r_nfrc(u_factor);
+        let u_base = |h_out: f64| {
+            let h_out_base = if h_out >= 1.0 {
+                h_out
+            } else {
+                H_OUT_ASHRAE_PEAK
+            };
+            1.0 / (r_in_plus_glass + 1.0 / h_out_base)
+        };
+        let ua_base: f64 = windows
+            .iter()
+            .map(|&(h_out, area_m2)| u_base(h_out) * area_m2)
+            .sum();
+        let r = 1.0 / ua_base;
         let c = 50_000.0;
         let a_c = DMatrix::from_row_slice(1, 1, &[-1.0 / (r * c)]);
         let b_c = DMatrix::from_row_slice(1, 2, &[1.0 / (r * c), 1.0 / c]);
@@ -2731,7 +3554,7 @@ mod tests {
             node_to_output: vec![(0, 0, 1.0)],
             input_to_output: vec![],
         };
-        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping).unwrap();
 
         let wiring = StateSpaceWiring {
             zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
@@ -2740,17 +3563,16 @@ mod tests {
             outdoor_temp_input_indices: vec![0],
             ..Default::default()
         };
-
-        let window_config = ThermalSolverConfig {
-            indoor_zone_id: ZoneId(1),
-            window_zone_ids: HashMap::from([(100, ZoneId(1))]),
-            exterior_surfaces: vec![ExteriorSurfaceInfo {
-                surface_id: 100,
+        let exterior_surfaces: Vec<ExteriorSurfaceInfo> = windows
+            .iter()
+            .enumerate()
+            .map(|(index, &(h_out_w_m2_k, area_m2))| ExteriorSurfaceInfo {
+                surface_id: 100 + index as u32,
                 state_index: 0,
                 input_index: 1,
-                area_m2: 12.0,
+                area_m2,
                 emissivity: 0.84,
-                tilt_deg: 90.0,
+                tilt_deg,
                 azimuth_deg: 180.0,
                 rad_frac: 0.0,
                 rad_res_k_w: 0.0,
@@ -2759,14 +3581,34 @@ mod tests {
                 baseline_conductance_w_k: 0.0,
                 absorptance: 0.0,
                 boundary_category: Some(BoundaryCategory::Window),
-                u_factor_w_m2_k: 3.0,
+                u_factor_w_m2_k: u_factor,
                 h_out_w_m2_k,
                 sky_dome_factor: 1.0,
-            }],
+            })
+            .collect();
+        let window_zone_ids = exterior_surfaces
+            .iter()
+            .map(|info| (info.surface_id, ZoneId(1)))
+            .collect();
+        let boundary_diagnostics = exterior_surfaces
+            .iter()
+            .map(|info| BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId(1),
+                ua_w_k: u_base(info.h_out_w_m2_k) * info.area_m2,
+                driving_temp: DrivingTemp::Outdoor,
+                category: BoundaryCategory::Window,
+                surface_id: Some(info.surface_id),
+            })
+            .collect();
+        let window_config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_zone_ids,
+            exterior_surfaces,
+            boundary_diagnostics,
             ..ThermalSolverConfig::new(ZoneId(1))
         };
 
-        crate::thermal_solver::ThermalSolver::new(model, wiring, window_config, 60.0, env, 22.0)
+        crate::thermal_solver::ThermalSolver::new(model, wiring, window_config, dt_s, env, 22.0)
             .unwrap()
     }
 
@@ -2954,9 +3796,1019 @@ mod tests {
         }
     }
 
-    /// Regression: a computed h_out of 1.5 W/(m²·K) is above the guard threshold
-    /// of 1.0 W/(m²·K) and must be used directly rather than falling back to the
-    /// ASHRAE peak-load value of 34 W/(m²·K).
+    /// Solves the expected live window exterior skin independently for a
+    /// fixture: returns `(t_surface_c, h_out_live, u_live)`.
+    fn expected_live_window_skin(
+        info: &crate::thermal_solver::ExteriorSurfaceInfo,
+        t_air_c: f64,
+        t_zone_c: f64,
+        wind_speed_m_s: f64,
+        wind_dir_deg: f64,
+    ) -> (f64, f64, f64) {
+        let r_in_plus_glass = (1.0 / info.u_factor_w_m2_k
+            - window_exterior_film_r_nfrc(info.u_factor_w_m2_k))
+        .max(0.0);
+        let forced = doe2_live_forced_h(
+            info.tilt_deg,
+            info.azimuth_deg,
+            wind_dir_deg,
+            wind_speed_m_s,
+            info.local_wind_factor,
+        );
+        let cos_tilt = libm::cos(info.tilt_deg.to_radians());
+        let t_air_k = t_air_c + CELSIUS_TO_KELVIN;
+        let mut t_surface_c =
+            t_air_c + (t_zone_c - t_air_c) / (1.0 + r_in_plus_glass * info.h_out_w_m2_k.max(1.0));
+        let mut h_out_live = 1.0;
+        for _ in 0..128 {
+            let h_conv = doe2_exterior_convection_and_derivative(
+                info.tilt_deg,
+                cos_tilt,
+                forced,
+                info.roughness_factor,
+                t_surface_c,
+                t_air_c,
+            )
+            .h_w_m2_k;
+            let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
+            let h_rad = info.emissivity
+                * STEFAN_BOLTZMANN
+                * (t_surface_k * t_surface_k + t_air_k * t_air_k)
+                * (t_surface_k + t_air_k);
+            h_out_live = (h_conv + h_rad).max(1.0);
+            let next = t_air_c + (t_zone_c - t_air_c) / (1.0 + r_in_plus_glass * h_out_live);
+            if (next - t_surface_c).abs() < 1e-14 {
+                t_surface_c = next;
+                break;
+            }
+            t_surface_c = next;
+        }
+        let u_live = 1.0 / (r_in_plus_glass + 1.0 / h_out_live);
+        (t_surface_c, h_out_live, u_live)
+    }
+
+    fn expected_window_sky_w(
+        info: &crate::thermal_solver::ExteriorSurfaceInfo,
+        env: &EnvironmentState,
+        u_used: f64,
+        h_out_used: f64,
+    ) -> f64 {
+        let f_sky = sky_view_factor(info.tilt_deg);
+        let beta = beta_factor(info.tilt_deg);
+        let t_sky_k = env.weather.sky_temp_c + CELSIUS_TO_KELVIN;
+        let t_air_k = env.weather.outdoor_temp_c + CELSIUS_TO_KELVIN;
+        let delta_q_w_m2 = info.emissivity
+            * STEFAN_BOLTZMANN
+            * beta
+            * f_sky
+            * (fourth_power(t_sky_k) - fourth_power(t_air_k));
+        (u_used / h_out_used) * delta_q_w_m2 * info.area_m2
+    }
+
+    /// The live window skin solve must close the series balance to a
+    /// certified `<= 1e-13 K` across calm, low-wind, windy, heating, cooling,
+    /// clamped-floor, and extreme-delta regimes, including high-U glazing,
+    /// horizontal skylights, and the near-zero temperature-difference
+    /// singularity.
+    #[test]
+    fn live_window_skin_converges_across_supported_glazing_and_weather() {
+        for (u_factor, tilt_deg, t_ext, t_zone, wind_speed_m_s, emissivity, regime) in [
+            (1.0, 90.0, -40.0, 20.0, 0.0, 0.84, "extreme-delta calm"),
+            (2.0, 90.0, 5.0, 21.0, 0.3, 0.84, "low-wind heating"),
+            (3.0, 90.0, 34.0, 24.0, 3.0, 0.84, "moderate-wind cooling"),
+            (9.5, 90.0, -40.0, 20.0, 25.0, 0.84, "extreme high-U windy"),
+            (
+                9.5,
+                0.0,
+                45.0,
+                20.0,
+                25.0,
+                0.84,
+                "horizontal skylight windy",
+            ),
+            (3.0, 45.0, -15.0, 70.0, 8.0, 0.84, "extreme heating windy"),
+            (
+                3.0,
+                90.0,
+                20.0,
+                20.0 + 1e-9,
+                0.0,
+                0.05,
+                "clamped-floor heating",
+            ),
+            (
+                3.0,
+                0.0,
+                20.0,
+                20.0 - 1e-9,
+                0.0,
+                0.05,
+                "clamped-floor cooling",
+            ),
+            (3.0, 90.0, 20.0, 20.0, 0.0, 0.84, "isothermal calm"),
+            (
+                3.0,
+                90.0,
+                20.0,
+                20.0 + 1e-12,
+                0.0,
+                0.84,
+                "near-isothermal heating",
+            ),
+            (
+                3.0,
+                180.0,
+                20.0,
+                20.0 - 1e-12,
+                0.0,
+                0.84,
+                "near-isothermal cooling",
+            ),
+            (
+                1.0,
+                180.0,
+                -20.0,
+                -20.0 - 1e-6,
+                0.3,
+                0.05,
+                "floor-side low-wind cooling with low emissivity",
+            ),
+        ] {
+            let info = crate::thermal_solver::ExteriorSurfaceInfo {
+                surface_id: 100,
+                state_index: 0,
+                input_index: 1,
+                area_m2: 12.0,
+                emissivity,
+                tilt_deg,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.0,
+                baseline_conductance_w_k: 0.0,
+                absorptance: 0.0,
+                boundary_category: Some(super::super::config::BoundaryCategory::Window),
+                u_factor_w_m2_k: u_factor,
+                h_out_w_m2_k: 12.0,
+                sky_dome_factor: 1.0,
+            };
+            let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+            let window = PreparedWindowSurface::new(&info)
+                .expect("valid window surface prepares its constants");
+            let (t_surface, h_out) = evaluate_live_window_skin(
+                &info,
+                &mut prep,
+                &window,
+                t_ext,
+                wind_speed_m_s,
+                180.0,
+                t_zone,
+            )
+            .unwrap_or_else(|err| {
+                panic!(
+                    "{regime}: U={u_factor}, tilt={tilt_deg}, air={t_ext}, \
+                     zone={t_zone}, wind={wind_speed_m_s}: {err}"
+                )
+            });
+            assert!(
+                t_surface.is_finite() && h_out.is_finite() && h_out >= 1.0,
+                "{regime}: U={u_factor}, tilt={tilt_deg}: surface {t_surface} C and \
+                 h_out {h_out} must be finite with h_out >= 1"
+            );
+            let (expected_surface, expected_h_out, _) =
+                expected_live_window_skin(&info, t_ext, t_zone, wind_speed_m_s, 180.0);
+            assert!(
+                (t_surface - expected_surface).abs() <= 5e-13,
+                "{regime}: U={u_factor}, tilt={tilt_deg}: surface {t_surface} C differs from \
+                 the independent Picard solve {expected_surface} C by {:.3e} K",
+                (t_surface - expected_surface).abs()
+            );
+            // Recompute DOE-2 convection and linearised glass longwave at the
+            // returned surface temperature, then close the series balance with
+            // that independently derived film. On sub-pico-Kelvin delta rows
+            // `t_surface - t_air` loses mantissa bits, so bound the film by
+            // evaluating at the adjacent representable surface temperatures.
+            let forced = doe2_live_forced_h(
+                info.tilt_deg,
+                info.azimuth_deg,
+                180.0,
+                wind_speed_m_s,
+                info.local_wind_factor,
+            );
+            let cos_tilt = libm::cos(info.tilt_deg.to_radians());
+            let independent_film_at = |surface_c: f64| {
+                let h_conv = doe2_exterior_convection_and_derivative(
+                    info.tilt_deg,
+                    cos_tilt,
+                    forced,
+                    info.roughness_factor,
+                    surface_c,
+                    t_ext,
+                )
+                .h_w_m2_k;
+                let t_surface_k = surface_c + CELSIUS_TO_KELVIN;
+                let t_air_k = t_ext + CELSIUS_TO_KELVIN;
+                let h_rad = info.emissivity
+                    * STEFAN_BOLTZMANN
+                    * (t_surface_k * t_surface_k + t_air_k * t_air_k)
+                    * (t_surface_k + t_air_k);
+                (h_conv + h_rad).max(1.0)
+            };
+            let independent_h = independent_film_at(t_surface);
+            let film_down = independent_film_at(t_surface.next_down());
+            let film_up = independent_film_at(t_surface.next_up());
+            let film_lo = independent_h.min(film_down).min(film_up);
+            let film_hi = independent_h.max(film_down).max(film_up);
+            assert!(
+                h_out >= film_lo - 1e-9 && h_out <= film_hi + 1e-9,
+                "{regime}: returned h_out {h_out} is outside the independent \
+                 DOE-2 + longwave film interval [{film_lo}, {film_hi}] W/(m2 K) \
+                 (nominal {independent_h})"
+            );
+            assert!(
+                (h_out - expected_h_out).abs() <= 1e-9
+                    || (expected_h_out >= film_lo - 1e-9 && expected_h_out <= film_hi + 1e-9),
+                "{regime}: U={u_factor}, tilt={tilt_deg}: h_out {h_out} and the \
+                 independent Picard film {expected_h_out} W/(m2 K) disagree outside \
+                 the cancellation interval [{film_lo}, {film_hi}]"
+            );
+            let independent_surface =
+                t_ext + (t_zone - t_ext) / (1.0 + window.r_in_plus_glass * independent_h);
+            assert!(
+                (t_surface - independent_surface).abs() <= 5e-13,
+                "{regime}: returned surface {t_surface} C does not close the series \
+                 balance with the independent film (expected {independent_surface} C, \
+                 residual {:.3e} K)",
+                (t_surface - independent_surface).abs()
+            );
+        }
+    }
+
+    /// The specialized live-window solver must return bit-identical roots and
+    /// solved skin states to the shared safeguarded-Newton kernel for both its
+    /// deferred-endpoint and eager-endpoint paths across typical,
+    /// near-isothermal, and steep-radiative inputs.
+    #[test]
+    fn live_window_skin_specialized_solver_matches_shared_kernel_bits() {
+        use hares_physics::scalar_solver::{
+            ScalarEndpointSample, ScalarSampleWithContext,
+            safeguarded_newton_with_context_early_certification,
+        };
+
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        for (t_ext, t_zone, wind_speed_m_s) in [
+            (-15.0, 21.0, 3.5),
+            (33.0, 24.0, 3.5),
+            (20.0, 20.0 + 1e-12, 0.0),
+            (20.0, 20.0 - 1e-12, 0.0),
+            (20.0, 1.0e15, 3.0),
+            (5.0, 21.0, 0.3),
+        ] {
+            let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+            let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, 180.0);
+            let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
+            let delta_t = t_zone - t_ext;
+            let t_air_k = t_ext + CELSIUS_TO_KELVIN;
+            let eval = LiveWindowSkinEval {
+                t_ext,
+                t_air_k,
+                t_air_k_sq: t_air_k * t_air_k,
+                delta_t,
+                r_in_plus_glass: window.r_in_plus_glass,
+                emissivity_sigma: window.emissivity_sigma,
+                convection,
+            };
+            let y_bound = libm::cbrt(delta_t);
+            let (y_lo, y_hi) = if delta_t > 0.0 {
+                (0.0, y_bound)
+            } else {
+                (y_bound, 0.0)
+            };
+            let bracket_width_y = y_hi - y_lo;
+            let max_slope = 3.0 * y_bound * y_bound;
+            let x_tol_y = if max_slope > 0.0 && max_slope.is_finite() {
+                (WINDOW_SKIN_TEMP_TOL_K / max_slope).min(bracket_width_y)
+            } else {
+                bracket_width_y
+            }
+            .max(f64::MIN_POSITIVE);
+            let shared = safeguarded_newton_with_context_early_certification(
+                y_lo,
+                y_hi,
+                0.5 * y_bound,
+                x_tol_y,
+                SKIN_SOLVE_MAX_ITER,
+                |y| {
+                    let point = eval.point_at(y);
+                    ScalarEndpointSample {
+                        residual: point.residual,
+                        context: (point.t_surface_c, point.h_out),
+                    }
+                },
+                |y| {
+                    let (point, derivative) = eval.sample_at(y);
+                    ScalarSampleWithContext {
+                        residual: point.residual,
+                        derivative,
+                        context: (point.t_surface_c, point.h_out),
+                    }
+                },
+            )
+            .unwrap_or_else(|err| {
+                panic!("shared kernel must solve {t_ext}/{t_zone}/{wind_speed_m_s}: {err:?}")
+            });
+            let shared_context = shared.context;
+            for lazy_endpoints in [true, false] {
+                let (root, point) =
+                    solve_live_window_skin(&eval, y_lo, y_hi, y_bound, x_tol_y, lazy_endpoints)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "specialized solver failed for {t_ext}/{t_zone}/{wind_speed_m_s} \
+                                 lazy={lazy_endpoints}: {}",
+                                err.error
+                            )
+                        });
+                assert_eq!(
+                    root.to_bits(),
+                    shared.outcome.root.to_bits(),
+                    "root changed for {t_ext}/{t_zone}/{wind_speed_m_s} lazy={lazy_endpoints}"
+                );
+                assert_eq!(
+                    point.t_surface_c.to_bits(),
+                    shared_context.0.to_bits(),
+                    "surface temperature changed for {t_ext}/{t_zone}/{wind_speed_m_s} \
+                     lazy={lazy_endpoints}"
+                );
+                assert_eq!(
+                    point.h_out.to_bits(),
+                    shared_context.1.to_bits(),
+                    "skin film coefficient changed for {t_ext}/{t_zone}/{wind_speed_m_s} \
+                     lazy={lazy_endpoints}"
+                );
+            }
+        }
+    }
+
+    /// The finite-coordinate next-float helpers must match the standard
+    /// `next_up`/`next_down` bit patterns at zero, normal, subnormal, and
+    /// extreme magnitudes.
+    #[test]
+    fn live_window_skin_finite_next_float_matches_std() {
+        for value in [
+            f64::MIN,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.0,
+            f64::MAX,
+        ] {
+            assert_eq!(
+                next_up_finite(value).to_bits(),
+                value.next_up().to_bits(),
+                "next_up mismatch for {value:?}"
+            );
+            assert_eq!(
+                next_down_finite(value).to_bits(),
+                value.next_down().to_bits(),
+                "next_down mismatch for {value:?}"
+            );
+        }
+    }
+
+    /// When the upper bracket starts far in the steep `y^12` radiative tail,
+    /// pure Newton contracts linearly at ~11/12 per step and stalls across
+    /// dozens of iterations without halving the bracket. The shared
+    /// safeguarded-Newton contract detects slow/linear contraction and forces
+    /// bisection backoff so the solve still certifies within the 64-iteration
+    /// budget.
+    #[test]
+    fn live_window_skin_recovers_from_steep_radiative_linear_contraction_within_budget() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        let t_ext = 20.0;
+        let t_zone = 1.0e15;
+        let (t_surface, h_out) =
+            evaluate_live_window_skin(&info, &mut prep, &window, t_ext, 3.0, 180.0, t_zone).expect(
+                "valid monotone bracket with finite endpoints must certify within the \
+                     64-iteration budget via forced-bisection backoff",
+            );
+        assert!(t_surface.is_finite() && h_out.is_finite() && h_out >= 1.0);
+        let balance_lhs = (t_surface - t_ext) * (1.0 + window.r_in_plus_glass * h_out);
+        let rel_err = (balance_lhs - (t_zone - t_ext)).abs() / (t_zone - t_ext).abs();
+        assert!(
+            rel_err <= 1e-12,
+            "solved window skin must close the series balance (rel_err={rel_err:.3e})"
+        );
+    }
+
+    /// A non-finite bracket endpoint evaluation must fail closed through the
+    /// shared kernel with the failing sample's surface context instead of
+    /// iterating on a non-finite residual.
+    #[test]
+    fn live_window_skin_rejects_non_finite_bracket_endpoint() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        let err = evaluate_live_window_skin(&info, &mut prep, &window, 20.0, 3.0, 180.0, 1.0e300)
+            .expect_err("non-finite endpoint residual must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("window surface 100") && message.contains("non-finite residual"),
+            "non-finite endpoint failure must carry surface and residual context, got: {message}"
+        );
+    }
+
+    /// A non-finite input must report the unknown solved surface as NaN rather
+    /// than mislabeling the finite zone temperature in the `t_surface` slot.
+    #[test]
+    fn live_window_skin_non_finite_input_diagnostic_reports_unknown_surface() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        let err = evaluate_live_window_skin(&info, &mut prep, &window, f64::NAN, 3.0, 180.0, 21.0)
+            .expect_err("non-finite input temperature must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("non-finite outdoor or zone temperature")
+                && message.contains("t_zone=21 C")
+                && message.contains("t_surface=NaN C"),
+            "non-finite input failure must keep t_zone and mark t_surface unknown, got: {message}"
+        );
+    }
+
+    /// When the U-factor decomposition leaves no zone-side resistance, the
+    /// series balance fixes the skin at the zone temperature exactly instead
+    /// of solving for a cube-root endpoint that one-ULP rounding could push
+    /// off the bracket.
+    #[test]
+    fn live_window_skin_zero_zone_side_resistance_fixes_surface_at_zone_temperature() {
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 100.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        assert_eq!(window.r_in_plus_glass, 0.0);
+        let (t_surface, h_out) =
+            evaluate_live_window_skin(&info, &mut prep, &window, 5.0, 3.0, 180.0, 21.0)
+                .expect("zero-resistance window skin must return the exact zone temperature");
+        assert_eq!(t_surface.to_bits(), 21.0_f64.to_bits());
+        assert!(h_out.is_finite() && h_out >= 1.0);
+    }
+
+    /// The live window residual and sky forcing must compose into an exact
+    /// continuous steady state at every supported timestep, not merely emit a
+    /// plausible conductance delta. The expected point is computed from the
+    /// independent film balance before driving the real Woodbury step.
+    #[test]
+    fn live_window_coupling_is_exact_dc_fixed_point_across_timesteps() {
+        use crate::state_space::WoodburyScratch;
+
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        env.weather.wind_dir_deg = 210.0;
+        for dt_s in [60.0_f64, 900.0, 3600.0] {
+            let mut solver = window_lwr_solver_at_dt(2.0, &env, dt_s);
+            let info = solver.config.exterior_surfaces[0];
+            let t_out = env.weather.outdoor_temp_c;
+            let balance = |t_zone_c: f64| {
+                let (_, h_out_live, u_live) = expected_live_window_skin(
+                    &info,
+                    t_out,
+                    t_zone_c,
+                    env.weather.wind_speed_m_s,
+                    env.weather.wind_dir_deg,
+                );
+                let sky_w = expected_window_sky_w(&info, &env, u_live, h_out_live);
+                t_zone_c - t_out - sky_w / (u_live * info.area_m2)
+            };
+            let mut lo = -50.0_f64;
+            let mut hi = 50.0_f64;
+            assert!(balance(lo) * balance(hi) < 0.0);
+            for _ in 0..200 {
+                let mid = 0.5 * (lo + hi);
+                if balance(lo) * balance(mid) <= 0.0 {
+                    hi = mid;
+                } else {
+                    lo = mid;
+                }
+            }
+            let t_exact = 0.5 * (lo + hi);
+            solver.x[0] = t_exact;
+
+            let mut u = DVector::from_vec(vec![t_out, 0.0]);
+            solver
+                .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+                .unwrap();
+            solver.build_coupling().unwrap();
+            let mut scratch = WoodburyScratch::new(1, solver.coupling_buf.len());
+            let mut next = DVector::zeros(1);
+            solver
+                .model
+                .step_with_column_coupling_into(
+                    &solver.x,
+                    &u,
+                    &solver.coupling_buf,
+                    &mut scratch,
+                    &mut next,
+                )
+                .unwrap();
+
+            assert!(
+                (next[0] - t_exact).abs() < 1e-10,
+                "dt={dt_s}s: live window step moved the exact steady state {t_exact:.12} C \
+                 to {:.12} C (error {:.3e} K)",
+                next[0],
+                (next[0] - t_exact).abs()
+            );
+        }
+    }
+
+    /// Horizontal fenestration follows the same live balance through the
+    /// DOE-2 horizontal/forced-convection branch, rather than merely changing
+    /// its sky view factor.
+    #[test]
+    fn skylight_heat_loss_responds_to_live_exterior_wind_speed() {
+        let run = |wind_speed_m_s: f64| {
+            let mut env = window_lwr_env();
+            env.weather.sky_temp_c = env.weather.outdoor_temp_c;
+            env.weather.wind_speed_m_s = wind_speed_m_s;
+            env.weather.wind_dir_deg = 180.0;
+            let mut solver = windows_lwr_solver_with_tilt_at_dt(&[(2.0, 12.0)], 0.0, &env, 60.0);
+            solver
+                .resolve_new(
+                    &hares_types::PortSlots::default(),
+                    &env,
+                    std::time::Duration::from_secs(60),
+                )
+                .unwrap()
+                .zone_temperatures_c[0]
+                .1
+        };
+        let calm = run(0.5);
+        let windy = run(10.0);
+        assert!(
+            calm > windy,
+            "a calm skylight must retain more heat than a windy one: calm {calm} C, windy {windy} C"
+        );
+    }
+
+    /// Each outdoor window contributes its own baseline and live residual to
+    /// the zone's conduction diagnostic. Sharing a zone column must not drop
+    /// or duplicate either window's correction.
+    #[test]
+    fn window_conduction_diagnostic_sums_live_deltas_for_each_window() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        env.weather.wind_dir_deg = 210.0;
+        let mut solver = windows_lwr_solver_at_dt(&[(1.5, 4.0), (2.0, 8.0)], &env, 60.0);
+        let update = solver
+            .resolve_new(
+                &hares_types::PortSlots::default(),
+                &env,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let t_zone = update.zone_temperatures_c[0].1;
+        let t_out = env.weather.outdoor_temp_c;
+        let mut expected_w = 0.0;
+        for info in &solver.config.exterior_surfaces {
+            let (_, _, u_live) = expected_live_window_skin(
+                info,
+                t_out,
+                env.zones[0].temperature_c,
+                env.weather.wind_speed_m_s,
+                env.weather.wind_dir_deg,
+            );
+            expected_w += u_live * info.area_m2 * (t_out - t_zone);
+            let r_in_plus_glass =
+                1.0 / info.u_factor_w_m2_k - window_exterior_film_r_nfrc(info.u_factor_w_m2_k);
+            let h_out_base = if info.h_out_w_m2_k >= 1.0 {
+                info.h_out_w_m2_k
+            } else {
+                H_OUT_ASHRAE_PEAK
+            };
+            let u_base = 1.0 / (r_in_plus_glass + 1.0 / h_out_base);
+            let delta_ua = (u_live - u_base) * info.area_m2;
+            assert!(
+                solver
+                    .window_live_delta_ua_buf
+                    .iter()
+                    .any(|(_, _, delta)| (delta - delta_ua).abs() < 1e-9),
+                "window {} is missing its own live conductance residual {delta_ua}",
+                info.surface_id
+            );
+        }
+        assert!(
+            (solver.component_gains().window_heat_gain_w - expected_w).abs() < 1e-6,
+            "two windows must report their summed live conduction {expected_w:.6} W, got {:.6} W",
+            solver.component_gains().window_heat_gain_w
+        );
+    }
+
+    /// A configured boundary diagnostic owns only its own window's live
+    /// residual. Another window on the same zone may still participate in the
+    /// solve without being folded into the diagnosed boundary's flux.
+    #[test]
+    fn window_conduction_diagnostic_excludes_undiagnosed_windows() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        env.weather.wind_dir_deg = 210.0;
+        let template = windows_lwr_solver_at_dt(&[(1.5, 4.0), (2.0, 8.0)], &env, 60.0);
+        let mut config = template.config.clone();
+        config.boundary_diagnostics.truncate(1);
+        let mut solver = crate::thermal_solver::ThermalSolver::new(
+            template.model.clone(),
+            template.wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        )
+        .unwrap();
+        let update = solver
+            .resolve_new(
+                &hares_types::PortSlots::default(),
+                &env,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let t_zone = update.zone_temperatures_c[0].1;
+        let info = &solver.config.exterior_surfaces[0];
+        let (_, _, u_live) = expected_live_window_skin(
+            info,
+            env.weather.outdoor_temp_c,
+            env.zones[0].temperature_c,
+            env.weather.wind_speed_m_s,
+            env.weather.wind_dir_deg,
+        );
+        let expected_w = u_live * info.area_m2 * (env.weather.outdoor_temp_c - t_zone);
+        assert!(
+            (solver.component_gains().window_heat_gain_w - expected_w).abs() < 1e-6,
+            "only the diagnosed window should contribute {expected_w:.6} W, got {:.6} W",
+            solver.component_gains().window_heat_gain_w
+        );
+    }
+
+    /// A diagnostic in a live-window zone must name its owning surface.
+    /// Accepting `None` here would silently report only the static baseline.
+    #[test]
+    fn window_diagnostic_requires_surface_identity_for_live_window() {
+        let env = window_lwr_env();
+        let template = windows_lwr_solver_at_dt(&[(1.5, 4.0), (2.0, 8.0)], &env, 60.0);
+        let mut config = template.config.clone();
+        config.boundary_diagnostics.truncate(1);
+        let crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState { surface_id, .. } =
+            &mut config.boundary_diagnostics[0]
+        else {
+            unreachable!("the fixture creates steady-state diagnostics")
+        };
+        *surface_id = None;
+
+        let result = crate::thermal_solver::ThermalSolver::new(
+            template.model.clone(),
+            template.wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        );
+        let Err(err) = result else {
+            panic!("a live-window diagnostic without surface identity must be rejected");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("zone 1") && message.contains("surface_id"),
+            "the rejection must identify the missing surface identity, got: {message}"
+        );
+    }
+
+    /// Build two independently solved zones, each with one live outdoor
+    /// window and its surface-owned conduction diagnostic.
+    fn two_zone_windows_lwr_solver(
+        mut env: EnvironmentState,
+    ) -> (EnvironmentState, crate::thermal_solver::ThermalSolver) {
+        use std::collections::HashMap;
+
+        use crate::state_space::{OutputMapping, StateSpaceModel};
+        use crate::thermal_solver::{
+            BoundaryCategory, BoundaryDiagnosticInfo, DrivingTemp, ExteriorSurfaceInfo,
+            StateSpaceWiring, ThermalSolverConfig,
+        };
+        use hares_types::ZoneId;
+        use nalgebra::DMatrix;
+
+        env.zones.push(hares_types::ZoneState {
+            id: ZoneId(2),
+            temperature_c: 8.0,
+            humidity_ratio: 0.004,
+            volume_m3: 200.0,
+        });
+        let u_factor = 3.0;
+        let r_in_plus_glass = 1.0 / u_factor - window_exterior_film_r_nfrc(u_factor);
+        let u_base = |h_out: f64| 1.0 / (r_in_plus_glass + 1.0 / h_out);
+        let c = 50_000.0;
+        let areas = [4.0, 8.0];
+        let h_outs = [1.5, 2.0];
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                -u_base(h_outs[0]) * areas[0] / c,
+                0.0,
+                0.0,
+                -u_base(h_outs[1]) * areas[1] / c,
+            ],
+        );
+        let b_c = DMatrix::from_row_slice(
+            2,
+            3,
+            &[
+                u_base(h_outs[0]) * areas[0] / c,
+                1.0 / c,
+                0.0,
+                u_base(h_outs[1]) * areas[1] / c,
+                0.0,
+                1.0 / c,
+            ],
+        );
+        let model = StateSpaceModel::from_continuous(
+            &a_c,
+            &b_c,
+            60.0,
+            &OutputMapping {
+                output_count: 2,
+                node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+                input_to_output: vec![],
+            },
+        )
+        .unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+        let exterior_surfaces = (0..2)
+            .map(|index| ExteriorSurfaceInfo {
+                surface_id: 100 + index as u32,
+                state_index: index,
+                input_index: index + 1,
+                area_m2: areas[index],
+                emissivity: 0.84,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 0.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Window),
+                u_factor_w_m2_k: u_factor,
+                h_out_w_m2_k: h_outs[index],
+                sky_dome_factor: 1.0,
+            })
+            .collect::<Vec<_>>();
+        let boundary_diagnostics = exterior_surfaces
+            .iter()
+            .map(|info| BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZoneId((info.state_index + 1) as u16),
+                ua_w_k: u_base(info.h_out_w_m2_k) * info.area_m2,
+                driving_temp: DrivingTemp::Outdoor,
+                category: BoundaryCategory::Window,
+                surface_id: Some(info.surface_id),
+            })
+            .collect();
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            window_zone_ids: HashMap::from([(100, ZoneId(1)), (101, ZoneId(2))]),
+            exterior_surfaces,
+            boundary_diagnostics,
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let solver =
+            crate::thermal_solver::ThermalSolver::new(model, wiring, config, 60.0, &env, 22.0)
+                .unwrap();
+        (env, solver)
+    }
+
+    /// The builder represents a non-exterior inter-zone window by a
+    /// steady-state diagnostic without a live exterior surface. Once every
+    /// outdoor window owns its diagnostic, that extra static diagnostic must
+    /// neither block construction nor absorb either window's live residual.
+    #[test]
+    fn interzone_window_diagnostic_preserves_owned_live_window_deltas() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        env.weather.wind_dir_deg = 210.0;
+        let (env, template) = two_zone_windows_lwr_solver(env);
+        let mut config = template.config.clone();
+        let mut interzone = config.boundary_diagnostics[0].clone();
+        let crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState {
+            ua_w_k,
+            driving_temp,
+            surface_id,
+            ..
+        } = &mut interzone
+        else {
+            unreachable!("the fixture creates steady-state diagnostics")
+        };
+        let interzone_ua_w_k = 3.0;
+        *ua_w_k = interzone_ua_w_k;
+        *driving_temp = crate::thermal_solver::DrivingTemp::Zone(hares_types::ZoneId(2));
+        *surface_id = None;
+        config.boundary_diagnostics.push(interzone);
+
+        let mut solver = crate::thermal_solver::ThermalSolver::new(
+            template.model.clone(),
+            template.wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        )
+        .expect("an unowned inter-zone diagnostic coexists with owned outdoor diagnostics");
+        let pre_step_zone_c = [solver.x[0], solver.x[1]];
+        let update = solver
+            .resolve_new(
+                &hares_types::PortSlots::default(),
+                &env,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let zone_temp = |zone_id| {
+            update
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, temp)| *temp)
+                .expect("the zone has a solved temperature")
+        };
+        let t_zone_1 = zone_temp(hares_types::ZoneId(1));
+        let t_zone_2 = zone_temp(hares_types::ZoneId(2));
+        let t_out = env.weather.outdoor_temp_c;
+        let mut expected_w = interzone_ua_w_k * (t_zone_2 - t_zone_1);
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            let surface_diagnostics = &solver.component_gains().ext_surface_diag;
+            assert_eq!(surface_diagnostics.len(), 2);
+        }
+        for info in &solver.config.exterior_surfaces {
+            let (_, _, u_live) = expected_live_window_skin(
+                info,
+                t_out,
+                pre_step_zone_c[info.state_index],
+                env.weather.wind_speed_m_s,
+                env.weather.wind_dir_deg,
+            );
+            let t_zone = zone_temp(hares_types::ZoneId((info.state_index + 1) as u16));
+            expected_w += u_live * info.area_m2 * (t_out - t_zone);
+        }
+        assert!(
+            (solver.component_gains().window_heat_gain_w - expected_w).abs() < 1e-6,
+            "owned live windows plus the static inter-zone diagnostic should report \
+             {expected_w:.6} W, got {:.6} W",
+            solver.component_gains().window_heat_gain_w
+        );
+    }
+
+    /// A surface-owned diagnostic must also belong to that surface's zone.
+    /// Otherwise the live residual for one window is evaluated against a
+    /// different zone's air temperature and silently corrupts both reports.
+    #[test]
+    fn window_diagnostic_rejects_surface_zone_mismatch() {
+        let (env, template) = two_zone_windows_lwr_solver(window_lwr_env());
+        let mut config = template.config.clone();
+        let crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState { zone_id, .. } =
+            &mut config.boundary_diagnostics[0]
+        else {
+            unreachable!("the fixture creates steady-state diagnostics")
+        };
+        *zone_id = hares_types::ZoneId(2);
+
+        let result = crate::thermal_solver::ThermalSolver::new(
+            template.model.clone(),
+            template.wiring.clone(),
+            config,
+            60.0,
+            &env,
+            22.0,
+        );
+        let Err(err) = result else {
+            panic!("a diagnostic for window 100 must not use zone 2's temperature");
+        };
+        let message = err.to_string();
+        assert!(
+            message.contains("window surface 100") && message.contains("zone 2"),
+            "the rejection must identify the surface/zone mismatch, got: {message}"
+        );
+    }
+
+    /// The live runtime window branch solves the live exterior skin film and
+    /// conductance, scales the sky correction by live `U / h_out`, and routes
+    /// the conductance residual `(U_live - U_base) * A` through the Woodbury
+    /// coupling against the baseline film from `info.h_out_w_m2_k`.
     #[test]
     fn window_lwr_uses_computed_h_out_not_fallback() {
         let env = window_lwr_env();
@@ -2974,41 +4826,88 @@ mod tests {
             .unwrap();
 
         let info = solver_1_5.config.exterior_surfaces[0];
-        let f_sky = sky_view_factor(info.tilt_deg);
-        let beta = beta_factor(info.tilt_deg);
-        let t_sky_k = env.weather.sky_temp_c + CELSIUS_TO_KELVIN;
-        let t_air_k = env.weather.outdoor_temp_c + CELSIUS_TO_KELVIN;
-        let delta_q_w_m2 =
-            info.emissivity * STEFAN_BOLTZMANN * beta * f_sky * (t_sky_k.powi(4) - t_air_k.powi(4));
-
-        let expected_1_5 = (info.u_factor_w_m2_k / info.h_out_w_m2_k) * delta_q_w_m2 * info.area_m2;
-        let expected_ashrae =
-            (info.u_factor_w_m2_k / H_OUT_ASHRAE_PEAK) * delta_q_w_m2 * info.area_m2;
-
-        let actual_1_5 = u_1_5[1];
-        assert_eq!(
-            actual_1_5.to_bits(),
-            expected_1_5.to_bits(),
-            "the prepared window sky coefficient must preserve the direct arithmetic bit for bit"
+        let t_zone_c = solver_1_5.x[0];
+        let (_t_surface, h_out_live, u_live) = expected_live_window_skin(
+            &info,
+            env.weather.outdoor_temp_c,
+            t_zone_c,
+            env.weather.wind_speed_m_s,
+            env.weather.wind_dir_deg,
         );
-
-        let actual_0 = u_0[1];
-        assert_eq!(
-            actual_0.to_bits(),
-            expected_ashrae.to_bits(),
-            "the fallback branch must also preserve the direct arithmetic bit for bit"
-        );
-
-        let ratio = actual_1_5 / actual_0;
         assert!(
-            (ratio - H_OUT_ASHRAE_PEAK / 1.5).abs() < 1e-3,
-            "ratio u(1.5)/u(0.0) should be {:.3}, got {ratio}",
-            H_OUT_ASHRAE_PEAK / 1.5
+            (h_out_live - 1.5).abs() > 0.5 && (h_out_live - H_OUT_ASHRAE_PEAK).abs() > 1.0,
+            "the solved live h_out {h_out_live:.4} must come from the exterior skin balance"
         );
+
+        let expected_sky = expected_window_sky_w(&info, &env, u_live, h_out_live);
+        assert!(
+            (u_1_5[1] - expected_sky).abs() < 1e-6,
+            "live window sky correction should be {expected_sky:.6} W, got {:.6} W",
+            u_1_5[1]
+        );
+        assert!(
+            (u_0[1] - u_1_5[1]).abs() < 1e-9,
+            "the live sky correction is independent of the static baseline film"
+        );
+
+        let r_in_plus_glass =
+            1.0 / info.u_factor_w_m2_k - window_exterior_film_r_nfrc(info.u_factor_w_m2_k);
+        let u_base_1_5 = 1.0 / (r_in_plus_glass + 1.0 / 1.5);
+        let u_base_floored = 1.0 / (r_in_plus_glass + 1.0 / H_OUT_ASHRAE_PEAK);
+        let expected_delta_1_5 = (u_live - u_base_1_5) * info.area_m2;
+        let expected_delta_0 = (u_live - u_base_floored) * info.area_m2;
+        assert_eq!(solver_1_5.lwr_coupling_buf.len(), 1);
+        assert_eq!(solver_0.lwr_coupling_buf.len(), 1);
+        let (state_idx, input_idx, delta_1_5, driving_1_5) = solver_1_5.lwr_coupling_buf[0];
+        assert_eq!((state_idx, input_idx), (info.state_index, info.input_index));
+        assert_eq!(driving_1_5.to_bits(), env.weather.outdoor_temp_c.to_bits());
+        assert!(
+            (delta_1_5 - expected_delta_1_5).abs() < 1e-9,
+            "computed-baseline Woodbury delta should be {expected_delta_1_5:.6} W/K, got {delta_1_5:.6}"
+        );
+        let delta_0 = solver_0.lwr_coupling_buf[0].2;
+        assert!(
+            (delta_0 - expected_delta_0).abs() < 1e-9,
+            "fallback-baseline Woodbury delta should be {expected_delta_0:.6} W/K, got {delta_0:.6}"
+        );
+        assert_eq!(
+            solver_1_5.window_live_delta_ua_buf,
+            vec![(info.surface_id, state_idx, delta_1_5)]
+        );
+        assert_eq!(
+            solver_0.window_live_delta_ua_buf,
+            vec![(info.surface_id, state_idx, delta_0)]
+        );
+
+        // Wind raises the live exterior film and conductance and strengthens
+        // the sky correction relative to the calm baseline.
+        let mut windy_env = env.clone();
+        windy_env.weather.wind_speed_m_s = 5.0;
+        let mut windy = window_lwr_solver(1.5, &windy_env);
+        let mut u_windy = DVector::zeros(windy.model.input_dim());
+        windy
+            .apply_exterior_longwave_inputs_iterative(&mut u_windy, &windy_env)
+            .unwrap();
+        let (_, h_out_windy, u_windy_live) = expected_live_window_skin(
+            &info,
+            windy_env.weather.outdoor_temp_c,
+            windy.x[0],
+            windy_env.weather.wind_speed_m_s,
+            windy_env.weather.wind_dir_deg,
+        );
+        assert!(h_out_windy > h_out_live);
+        assert!(u_windy_live > u_live);
+        let expected_windy_sky =
+            expected_window_sky_w(&info, &windy_env, u_windy_live, h_out_windy);
+        assert!((u_windy[1] - expected_windy_sky).abs() < 1e-6);
+        assert!(u_windy[1].abs() < u_1_5[1].abs());
+        assert!(windy.lwr_coupling_buf[0].2 > delta_1_5);
     }
 
-    /// Guard-condition regression: h_out_w_m2_k = 0.0 must still use the
-    /// ASHRAE fallback after the threshold is corrected to `>= 1.0`.
+    /// Guard-condition regression: a sub-floor baseline h_out (`0.0`) falls
+    /// back to the ASHRAE peak coefficient through `h_out_base`, so its
+    /// baseline conductance `u_base` and the Woodbury residual `(U_live -
+    /// U_base) * A` use 34 W/(m^2*K) rather than dividing by zero.
     #[test]
     fn window_lwr_falls_back_to_ashrae_below_guard() {
         let env = window_lwr_env();
@@ -3018,19 +4917,31 @@ mod tests {
             .apply_exterior_longwave_inputs_iterative(&mut u, &env)
             .unwrap();
 
-        let f_sky = sky_view_factor(90.0);
-        let beta = beta_factor(90.0);
-        let t_sky_k = -30.0 + CELSIUS_TO_KELVIN;
-        let t_air_k = -15.0 + CELSIUS_TO_KELVIN;
-        let delta_q_w_m2 =
-            0.84 * STEFAN_BOLTZMANN * beta * f_sky * (t_sky_k.powi(4) - t_air_k.powi(4));
-        let expected = (3.0 / H_OUT_ASHRAE_PEAK) * delta_q_w_m2 * 12.0;
-
-        let actual = u[1];
+        let info = solver.config.exterior_surfaces[0];
+        let (_t_surface, h_out_live, u_live) = expected_live_window_skin(
+            &info,
+            env.weather.outdoor_temp_c,
+            solver.x[0],
+            env.weather.wind_speed_m_s,
+            env.weather.wind_dir_deg,
+        );
+        let expected_sky = expected_window_sky_w(&info, &env, u_live, h_out_live);
         assert!(
-            (actual - expected).abs() < 1e-6,
-            "h_out=0.0: window LWR correction should use ASHRAE fallback ({H_OUT_ASHRAE_PEAK} W/(m²·K)), \
-             expected {expected:.6} W, got {actual:.6} W"
+            (u[1] - expected_sky).abs() < 1e-6,
+            "h_out=0.0: live sky correction should use U_live/h_out_live, \
+             expected {expected_sky:.6} W, got {:.6} W",
+            u[1]
+        );
+
+        let r_in_plus_glass =
+            1.0 / info.u_factor_w_m2_k - window_exterior_film_r_nfrc(info.u_factor_w_m2_k);
+        let u_base_floored = 1.0 / (r_in_plus_glass + 1.0 / H_OUT_ASHRAE_PEAK);
+        let expected_delta = (u_live - u_base_floored) * info.area_m2;
+        let delta = solver.lwr_coupling_buf[0].2;
+        assert!(
+            (delta - expected_delta).abs() < 1e-9,
+            "h_out=0.0: Woodbury delta must use the ASHRAE fallback baseline {expected_delta:.6}, \
+             got {delta:.6}"
         );
     }
 
@@ -3206,6 +5117,35 @@ mod tests {
         assert!((u2[info.input_index] - u[info.input_index]).abs() < 1e-6);
     }
 
+    /// The sub-floor `h_out` fallback is a construction-time property of the
+    /// surface, so its warning is emitted once at solver construction rather
+    /// than on every transient step.
+    #[test]
+    fn window_h_out_fallback_warns_once_at_construction_not_each_step() {
+        let env = window_lwr_env();
+        let capture = WarningCapture::new("natural convection floor");
+        let guard = capture.install();
+        let mut solver = window_lwr_solver(0.0, &env);
+        assert_eq!(
+            capture.count(),
+            1,
+            "construction must emit the sub-floor fallback warning once"
+        );
+        let mut u = DVector::zeros(solver.model.input_dim());
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        solver
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        assert_eq!(
+            capture.count(),
+            1,
+            "per-step window evaluation must not re-emit the construction-time warning"
+        );
+        drop(guard);
+    }
+
     /// The observe diagnostics report the iteration count and the certified
     /// bracket width and residual of the safeguarded-Newton solve.
     #[cfg(feature = "observe")]
@@ -3236,52 +5176,80 @@ mod tests {
     }
 
     /// Guard threshold boundary: h_out = 1.0 W/(m²·K) (exactly at the guard)
-    /// must use the computed coefficient; h_out = 0.99 (just below) must
-    /// trigger the ASHRAE fallback.
+    /// must use the computed coefficient as the static baseline; h_out = 0.99
+    /// (just below) must trigger the ASHRAE fallback. Under design-day sizing
+    /// the baseline `U_base / h_out_base` scaling shows the threshold directly;
+    /// at runtime the same baseline changes the Woodbury conductance residual.
     #[test]
     fn window_lwr_guard_threshold_applied_at_h_out_one() {
         let env = window_lwr_env();
 
         let mut solver_1_0 = window_lwr_solver(1.0, &env);
         let mut solver_0_99 = window_lwr_solver(0.99, &env);
-        let mut u_1_0 = DVector::zeros(solver_1_0.model.input_dim());
-        let mut u_0_99 = DVector::zeros(solver_0_99.model.input_dim());
-
+        let mut u_design_1_0 = DVector::zeros(solver_1_0.model.input_dim());
+        let mut u_design_0_99 = DVector::zeros(solver_0_99.model.input_dim());
         solver_1_0
-            .apply_exterior_longwave_inputs_iterative(&mut u_1_0, &env)
+            .apply_exterior_longwave_forcing(
+                &mut u_design_1_0,
+                env.weather.outdoor_temp_c,
+                env.weather.sky_temp_c,
+                &[],
+            )
             .unwrap();
         solver_0_99
-            .apply_exterior_longwave_inputs_iterative(&mut u_0_99, &env)
+            .apply_exterior_longwave_forcing(
+                &mut u_design_0_99,
+                env.weather.outdoor_temp_c,
+                env.weather.sky_temp_c,
+                &[],
+            )
             .unwrap();
 
-        let f_sky = sky_view_factor(90.0);
-        let beta = beta_factor(90.0);
-        let t_sky_k = -30.0 + CELSIUS_TO_KELVIN;
-        let t_air_k = -15.0 + CELSIUS_TO_KELVIN;
-        let delta_q_w_m2 =
-            0.84 * STEFAN_BOLTZMANN * beta * f_sky * (t_sky_k.powi(4) - t_air_k.powi(4));
-
-        let expected_1_0 = (3.0 / 1.0) * delta_q_w_m2 * 12.0;
-        let actual_1_0 = u_1_0[1];
+        let info = solver_1_0.config.exterior_surfaces[0];
+        let r_in_plus_glass =
+            1.0 / info.u_factor_w_m2_k - window_exterior_film_r_nfrc(info.u_factor_w_m2_k);
+        let u_base_1_0 = 1.0 / (r_in_plus_glass + 1.0);
+        let u_base_floored = 1.0 / (r_in_plus_glass + 1.0 / H_OUT_ASHRAE_PEAK);
+        let expected_1_0 = expected_window_sky_w(&info, &env, u_base_1_0, 1.0);
+        let expected_fallback =
+            expected_window_sky_w(&info, &env, u_base_floored, H_OUT_ASHRAE_PEAK);
         assert!(
-            (actual_1_0 - expected_1_0).abs() < 1e-6,
-            "h_out=1.0 (at guard): must use computed coefficient. \
-             expected {expected_1_0:.6} W, got {actual_1_0:.6} W"
+            (u_design_1_0[1] - expected_1_0).abs() < 1e-6,
+            "h_out=1.0 (at guard): design-day baseline should be {expected_1_0:.6} W, \
+             got {:.6} W",
+            u_design_1_0[1]
+        );
+        assert!(
+            (u_design_0_99[1] - expected_fallback).abs() < 1e-6,
+            "h_out=0.99 (below guard): design-day fallback should be {expected_fallback:.6} W, \
+             got {:.6} W",
+            u_design_0_99[1]
         );
 
-        let expected_fallback = (3.0 / H_OUT_ASHRAE_PEAK) * delta_q_w_m2 * 12.0;
-        let actual_0_99 = u_0_99[1];
-        assert!(
-            (actual_0_99 - expected_fallback).abs() < 1e-6,
-            "h_out=0.99 (below guard): must use ASHRAE fallback. \
-             expected {expected_fallback:.6} W, got {actual_0_99:.6} W"
+        let mut u_live_1_0 = DVector::zeros(solver_1_0.model.input_dim());
+        let mut u_live_0_99 = DVector::zeros(solver_0_99.model.input_dim());
+        solver_1_0
+            .apply_exterior_longwave_inputs_iterative(&mut u_live_1_0, &env)
+            .unwrap();
+        solver_0_99
+            .apply_exterior_longwave_inputs_iterative(&mut u_live_0_99, &env)
+            .unwrap();
+        let (_t_surface, _h_out_live, u_live) = expected_live_window_skin(
+            &info,
+            env.weather.outdoor_temp_c,
+            solver_1_0.x[0],
+            env.weather.wind_speed_m_s,
+            env.weather.wind_dir_deg,
         );
-
-        let ratio = actual_1_0 / actual_0_99;
+        let delta_1_0 = solver_1_0.lwr_coupling_buf[0].2;
+        let delta_0_99 = solver_0_99.lwr_coupling_buf[0].2;
+        let expected_delta_1_0 = (u_live - u_base_1_0) * info.area_m2;
+        let expected_delta_0_99 = (u_live - u_base_floored) * info.area_m2;
+        assert!((delta_1_0 - expected_delta_1_0).abs() < 1e-9);
+        assert!((delta_0_99 - expected_delta_0_99).abs() < 1e-9);
         assert!(
-            (ratio - H_OUT_ASHRAE_PEAK).abs() < 0.01,
-            "ratio u(1.0)/u(0.99) should be ~{:.0}, got {ratio}",
-            H_OUT_ASHRAE_PEAK
+            (u_live_1_0[1] - u_live_0_99[1]).abs() < 1e-9,
+            "the live sky correction is independent of the baseline guard branch"
         );
     }
 
@@ -3576,6 +5544,28 @@ mod tests {
             error.to_string().contains("exterior skin 200"),
             "the retry must report the failing surface, got: {error}"
         );
+    }
+
+    /// The live window balance must reject malformed wind at the weather
+    /// boundary rather than feeding it into the DOE-2 branch and fixed point.
+    #[test]
+    fn non_finite_wind_fails_closed_for_window_skin() {
+        for (wind_speed_m_s, wind_dir_deg, field) in
+            [(f64::NAN, 180.0, "wind_speed"), (4.0, f64::NAN, "wind_dir")]
+        {
+            let mut env = window_lwr_env();
+            env.weather.wind_speed_m_s = wind_speed_m_s;
+            env.weather.wind_dir_deg = wind_dir_deg;
+            let mut solver = window_lwr_solver(2.0, &env);
+            let err = solver
+                .prepare_inputs(&hares_types::PortSlots::default(), &env)
+                .expect_err("non-finite window wind must fail closed");
+            let message = err.to_string();
+            assert!(
+                message.contains("surface 100") && message.contains(field),
+                "the window wind failure must name the surface and {field}, got: {message}"
+            );
+        }
     }
 
     /// A NaN wind direction must not silently select the leeward branch on
@@ -3888,6 +5878,7 @@ mod tests {
                 ua_w_k: 20.0,
                 driving_temp: DrivingTemp::Outdoor,
                 category: BoundaryCategory::Wall,
+                surface_id: None,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -4004,6 +5995,7 @@ mod tests {
                     2.0,
                 )),
                 category: BoundaryCategory::Wall,
+                surface_id: None,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -4070,6 +6062,7 @@ mod tests {
                     8.0,
                 )),
                 category: BoundaryCategory::Wall,
+                surface_id: None,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -4177,6 +6170,7 @@ mod tests {
                 ua_w_k: 20.0,
                 driving_temp: DrivingTemp::Outdoor,
                 category: BoundaryCategory::Wall,
+                surface_id: None,
             }],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
@@ -4676,6 +6670,177 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The live window exterior-skin memo must be observationally identical to
+    /// a fresh evaluation: after a checkpoint restore clears the memo, the
+    /// same environment must reproduce every output bitwise.
+    #[test]
+    fn window_skin_memo_matches_uncached_after_checkpoint_restore() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        env.weather.wind_dir_deg = 210.0;
+        let mut cached = window_lwr_solver(2.0, &env);
+        let mut u_first = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut u_first, &env)
+            .unwrap();
+        let snapshot = cached.snapshot_state();
+        let mut restored = window_lwr_solver(2.0, &env);
+        restored.restore_state(&snapshot).unwrap();
+
+        let mut u_cached = DVector::zeros(cached.model.input_dim());
+        let mut u_restored = DVector::zeros(restored.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut u_cached, &env)
+            .unwrap();
+        restored
+            .apply_exterior_longwave_inputs_iterative(&mut u_restored, &env)
+            .unwrap();
+
+        for (cached_v, restored_v) in u_cached.iter().zip(u_restored.iter()) {
+            assert_eq!(cached_v.to_bits(), restored_v.to_bits());
+        }
+        assert_eq!(
+            cached.lwr_coupling_buf.len(),
+            restored.lwr_coupling_buf.len()
+        );
+        for (cached_entry, restored_entry) in cached
+            .lwr_coupling_buf
+            .iter()
+            .zip(&restored.lwr_coupling_buf)
+        {
+            assert_eq!(cached_entry.0, restored_entry.0);
+            assert_eq!(cached_entry.1, restored_entry.1);
+            assert_eq!(cached_entry.2.to_bits(), restored_entry.2.to_bits());
+            assert_eq!(cached_entry.3.to_bits(), restored_entry.3.to_bits());
+        }
+        assert_eq!(
+            cached.window_live_delta_ua_buf.len(),
+            restored.window_live_delta_ua_buf.len()
+        );
+        for (cached_entry, restored_entry) in cached
+            .window_live_delta_ua_buf
+            .iter()
+            .zip(&restored.window_live_delta_ua_buf)
+        {
+            assert_eq!(cached_entry.0, restored_entry.0);
+            assert_eq!(cached_entry.1, restored_entry.1);
+            assert_eq!(cached_entry.2.to_bits(), restored_entry.2.to_bits());
+        }
+
+        let ports = hares_types::PortSlots::default();
+        for step in 0..4 {
+            let expected = cached
+                .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+                .unwrap();
+            let actual = restored
+                .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+                .unwrap();
+            assert_eq!(actual, expected, "restored window step {step} differs");
+            assert_eq!(
+                actual
+                    .zone_temperatures_c
+                    .iter()
+                    .map(|(_, value)| value.to_bits())
+                    .collect::<Vec<_>>(),
+                expected
+                    .zone_temperatures_c
+                    .iter()
+                    .map(|(_, value)| value.to_bits())
+                    .collect::<Vec<_>>(),
+                "restored window zone bits differ at step {step}"
+            );
+            assert_eq!(
+                restored.component_gains().window_heat_gain_w.to_bits(),
+                cached.component_gains().window_heat_gain_w.to_bits(),
+                "restored window diagnostic differs at step {step}"
+            );
+            assert_eq!(
+                restored.snapshot_state(),
+                cached.snapshot_state(),
+                "restored window state differs at step {step}"
+            );
+        }
+    }
+
+    /// Sky temperature changes the window's longwave forcing but not its skin
+    /// balance. Reusing the skin memo across a sky-only change must therefore
+    /// produce the same forcing and coupling bits as a fresh evaluation.
+    #[test]
+    fn window_skin_memo_matches_fresh_evaluation_after_sky_only_change() {
+        let initial_env = window_lwr_env();
+        let mut changed_sky_env = initial_env.clone();
+        changed_sky_env.weather.sky_temp_c = 5.0;
+        let mut cached = window_lwr_solver(2.0, &initial_env);
+        let mut initial_u = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut initial_u, &initial_env)
+            .unwrap();
+        let mut cached_u = DVector::zeros(cached.model.input_dim());
+        cached
+            .apply_exterior_longwave_inputs_iterative(&mut cached_u, &changed_sky_env)
+            .unwrap();
+
+        let mut fresh = window_lwr_solver(2.0, &changed_sky_env);
+        let mut fresh_u = DVector::zeros(fresh.model.input_dim());
+        fresh
+            .apply_exterior_longwave_inputs_iterative(&mut fresh_u, &changed_sky_env)
+            .unwrap();
+        for (cached, fresh) in cached_u.iter().zip(fresh_u.iter()) {
+            assert_eq!(
+                cached.to_bits(),
+                fresh.to_bits(),
+                "memoized sky forcing must match a fresh evaluation"
+            );
+        }
+        assert_eq!(cached.lwr_coupling_buf.len(), fresh.lwr_coupling_buf.len());
+        for (cached, fresh) in cached.lwr_coupling_buf.iter().zip(&fresh.lwr_coupling_buf) {
+            assert_eq!(cached.0, fresh.0);
+            assert_eq!(cached.1, fresh.1);
+            assert_eq!(cached.2.to_bits(), fresh.2.to_bits());
+            assert_eq!(cached.3.to_bits(), fresh.3.to_bits());
+        }
+        assert_ne!(
+            cached_u, initial_u,
+            "the changed sky must actually alter the window forcing"
+        );
+    }
+
+    /// Restoring onto a fresh target must preserve the construction-time
+    /// exterior-buffer capacity: cloning an empty Vec drops its capacity, so
+    /// the first live-window evaluation must not allocate on the step path.
+    #[test]
+    fn restored_window_evaluation_reuses_exterior_buffer_capacity() {
+        let mut env = window_lwr_env();
+        env.weather.wind_speed_m_s = 4.0;
+        let mut written = window_lwr_solver(2.0, &env);
+        written
+            .resolve_new(
+                &hares_types::PortSlots::default(),
+                &env,
+                std::time::Duration::from_secs(60),
+            )
+            .unwrap();
+        let snapshot = written.snapshot_state();
+        let fresh_target = window_lwr_solver(2.0, &env);
+        let mut restored = fresh_target.clone();
+        restored.restore_state(&snapshot).unwrap();
+        let mut u = DVector::zeros(restored.model.input_dim());
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test binary installs the counting allocator");
+        restored
+            .apply_exterior_longwave_inputs_iterative(&mut u, &env)
+            .unwrap();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test binary installs the counting allocator");
+        assert_eq!(
+            after,
+            before,
+            "the first restored window evaluation allocated {} times",
+            after - before
+        );
     }
 
     /// Direct-node (`rad_frac == 0`) live convection memoization must return

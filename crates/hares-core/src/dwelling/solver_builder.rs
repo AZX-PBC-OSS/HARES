@@ -473,9 +473,8 @@ fn build_solver_boundaries(
                     base_shgc * win.interior_shading_fraction * win.exterior_shading_summer;
                 let shgc_winter =
                     base_shgc * win.winter_shading_fraction * win.exterior_shading_winter;
-                // Read by the r_glass identity check in debug builds and by
-                // the film-model divergence telemetry in observe builds.
-                #[cfg(any(debug_assertions, feature = "observe"))]
+                // Read by the film-model divergence telemetry in observe builds.
+                #[cfg(feature = "observe")]
                 let r_total = 1.0 / u_factor.max(0.01);
                 // r_glass from the E+ Step 1 polynomial, computed once in
                 // building_to_boundary_inputs (conversions.rs) and stored as
@@ -489,14 +488,11 @@ fn build_solver_boundaries(
                 #[cfg(debug_assertions)]
                 {
                     // Invariant: the stored r_glass must equal the r_glass
-                    // recomputed from the stored film resistances.  For
-                    // fenestration boundaries, the film values in the boundary
-                    // input are the EnergyPlus Step 1 polynomial values
-                    // (set by the override in conversions.rs:301–320) only when
-                    // u_factor > 0.0.  This check catches the regression where
-                    // a future refactor accidentally routes TARP
-                    // `film_resistances()` output into fenestration boundary
-                    // film fields instead of the E+ polynomial values.
+                    // recomputed from the Step-1 interior film and the shared
+                    // NFRC Step-1 exterior film. The boundary input's
+                    // exterior film carries the site-average combined film for
+                    // outdoor fenestration, so the identity reads the Step-1
+                    // film directly from its single source of truth.
                     //
                     // Gated on u_factor > 0.0: when the U-factor is
                     // non-positive, conversions.rs fell through to the TARP
@@ -513,7 +509,10 @@ fn build_solver_boundaries(
                     // diagnostic block below, which calls film_resistances()
                     // (TARP) directly for comparison telemetry.
                     if u_factor > 0.0 {
-                        let r_glass_recomputed = (r_total - r_film_int - r_film_ext).max(0.0);
+                        let r_glass_recomputed = (1.0 / u_factor
+                            - r_film_int
+                            - hares_physics::solar::window_exterior_film_r_nfrc(u_factor))
+                        .max(0.0);
                         if (r_glass - r_glass_recomputed).abs() > 0.01 {
                             panic!(
                                 "r_glass divergence for {} '{}': \
@@ -1890,8 +1889,19 @@ pub(crate) fn build_default_solvers(
                     //   res_int = Ri,w(U)
                     //   radiation_frac = res_int / (1/U)
                     const WINDOW_EMISSIVITY: f64 = 0.9;
+                    // The interior LWR split belongs to the rated Step-1
+                    // U-factor decomposition, not the assembled resistance:
+                    // the latter now includes the site exterior film baseline
+                    // while the interior film and the glazing stack it divides
+                    // against remain the rated U-factor's.
                     let diag = diag_by_idx.get(&sb.surface_idx);
-                    let r_total = diag.map(|d| d.r_total_m2_k_w).unwrap_or(0.5);
+                    let r_total = sb
+                        .window_solar
+                        .as_ref()
+                        .filter(|ws| ws.u_factor_w_m2_k > 0.0)
+                        .map(|ws| 1.0 / ws.u_factor_w_m2_k)
+                        .or_else(|| diag.map(|d| d.r_total_m2_k_w))
+                        .unwrap_or(0.5);
                     let u_window = if r_total > 1e-9 { 1.0 / r_total } else { 2.0 };
                     let res_int = hares_physics::solar::window_interior_film_r(u_window);
                     let rad_frac = (res_int / r_total).clamp(0.0, 1.0);
@@ -2045,8 +2055,19 @@ pub(crate) fn build_default_solvers(
                     || is_unconditioned_ground
                 {
                     let driving_temp = match d.exterior_target {
+                        ExteriorTarget::Outdoor => DrivingTemp::Outdoor,
+                        ExteriorTarget::Zone(ext_idx) => {
+                            let driving_zone = env.zones.get(ext_idx).ok_or_else(|| {
+                                HaresError::Dwelling(format!(
+                                    "boundary '{}' exterior zone index {ext_idx} is outside \
+                                     the {}-zone environment",
+                                    building.boundaries[sb.surface_idx].id,
+                                    env.zones.len()
+                                ))
+                            })?;
+                            DrivingTemp::Zone(driving_zone.id)
+                        }
                         ExteriorTarget::Ground => DrivingTemp::Ground(d.ground_driver),
-                        _ => DrivingTemp::Outdoor,
                     };
                     thermal_cfg
                         .boundary_diagnostics
@@ -2055,6 +2076,8 @@ pub(crate) fn build_default_solvers(
                             ua_w_k: d.ua_w_per_k,
                             driving_temp,
                             category: cat,
+                            surface_id: (sb.is_exterior && cat == BoundaryCategory::Window)
+                                .then_some(sb.surface_id),
                         });
                 }
             }
@@ -3615,6 +3638,132 @@ mod tests {
         );
     }
 
+    /// A window between two zones reports conduction against the adjacent
+    /// zone's solved air temperature, not against outdoor weather.
+    #[test]
+    fn interzone_window_diagnostic_uses_adjacent_zone_temperature() {
+        use hares_envelope::thermal_solver::BoundaryDiagnosticInfo;
+
+        let window_id = "living-attic-window";
+        let mut building = building_with_zones(vec![
+            zone_of_type(ZoneType::Conditioned),
+            zone_of_type(ZoneType::Attic),
+        ]);
+        building.boundaries = vec![Boundary {
+            id: window_id.to_string(),
+            boundary_type: BoundaryType::Window,
+            area_m2: 4.0,
+            azimuth_deg: Some(180.0),
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior_zone: Some(ZoneType::Conditioned),
+            exterior_zone: Some(ZoneType::Attic),
+            material_layers: Vec::new(),
+            framing_factor: None,
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            tilt_deg: Some(90.0),
+            lut_boundary_name: None,
+            partition_finish: None,
+            floor_or_ceiling: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        }];
+        building.windows = vec![Window {
+            id: window_id.to_string(),
+            area_m2: 4.0,
+            azimuth_deg: Some(180.0),
+            u_factor_w_m2_k: Some(3.0),
+            shgc: Some(0.6),
+            interior_shading_fraction: 1.0,
+            winter_shading_fraction: 1.0,
+            fraction_operable: 0.0,
+            exterior_shading_summer: 1.0,
+            exterior_shading_winter: 1.0,
+            attached_to_wall_id: None,
+            height: None,
+            overhang: None,
+        }];
+        let env = env_with_zone_temps(&[21.0, 5.0]);
+        let weather_avgs = super::WeatherAverages {
+            avg_wind_m_s: 2.0,
+            avg_ambient_c: 10.0,
+            avg_ground_c: 10.0,
+            wsf: None,
+        };
+        let mut warnings = crate::dwelling::WarningLog::new();
+        let bundle = super::build_default_solvers(
+            &env,
+            &hourly_sim_config(),
+            super::SolverInputs {
+                building: &building,
+                defaults: &hares_input::DefaultsStore::empty(),
+                weather_avgs: &weather_avgs,
+                daily_weather_history: &super::DailyWeatherHistory::default(),
+                equipment_specs: &[],
+                overrides: None,
+                natural_ventilation: None,
+                site_elevation_m: 0.0,
+                envelope_scales: &hares_input::EnvelopeScales::default(),
+                interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
+            },
+            &mut warnings,
+        )
+        .expect("the inter-zone window assembles");
+        let ua_w_k = bundle
+            .thermal
+            .config()
+            .boundary_diagnostics
+            .iter()
+            .find_map(|diagnostic| match diagnostic {
+                BoundaryDiagnosticInfo::SteadyState { ua_w_k, .. } => Some(*ua_w_k),
+                _ => None,
+            })
+            .expect("the inter-zone window has a steady-state diagnostic");
+
+        use hares_types::{DomainSolver, DomainUpdate, PortSlots, ThermalAccumulator};
+        let mut thermal = bundle.thermal;
+        let ports = PortSlots {
+            thermal: env
+                .zones
+                .iter()
+                .map(|zone| ThermalAccumulator::new(zone.id))
+                .collect(),
+            ..Default::default()
+        };
+        let mut update = DomainUpdate::empty(hares_types::THERMAL);
+        thermal
+            .resolve(
+                &ports,
+                &env,
+                std::time::Duration::from_secs(60),
+                &mut update,
+            )
+            .expect("the inter-zone window steps");
+        let zone_temp = |zone_id| {
+            update
+                .zone_temperatures_c
+                .iter()
+                .find(|(id, _)| *id == zone_id)
+                .map(|(_, temp)| *temp)
+                .expect("the zone has a solved temperature")
+        };
+        let expected_w = ua_w_k * (zone_temp(ZoneId(2)) - zone_temp(ZoneId(1)));
+        assert!(
+            (thermal.component_gains().window_heat_gain_w - expected_w).abs() < 1e-9,
+            "window flux must use attic minus conditioned air: got {} W, expected {expected_w} W",
+            thermal.component_gains().window_heat_gain_w
+        );
+    }
+
     /// A programmatic concrete slab in the conditioned zone: one concrete
     /// capacitor coupled to the Kiva soil domain, with an interior RC node so
     /// the StarMesh floating-surface map resolves.
@@ -3734,7 +3883,6 @@ mod tests {
                 conductivity_w_m_k: 0.04,
                 density_kg_m3: 30.0,
                 specific_heat_j_kg_k: 1000.0,
-                area_m2: 20.0,
             }],
             construction_type: None,
             finish_type: Some("wood siding".to_string()),
@@ -3966,7 +4114,6 @@ mod tests {
                 conductivity_w_m_k: hares_physics::ground::ISO13370_CONCRETE_CONDUCTIVITY_W_M_K,
                 density_kg_m3: hares_physics::constants::CONCRETE_DENSITY_KG_M3,
                 specific_heat_j_kg_k: hares_physics::constants::CONCRETE_CP_J_KG_K,
-                area_m2: floor.area_m2,
             }];
             building.boundaries = vec![concrete_slab_boundary(), floor];
             building
@@ -6281,12 +6428,11 @@ mod tests {
         use hares_envelope::EMISSIVITY_RADIANT_BARRIER;
         use hares_input::hpxml::MaterialLayer;
 
-        let material = |area_m2: f64| MaterialLayer {
+        let material = || MaterialLayer {
             thickness_m: 0.1,
             conductivity_w_m_k: 0.04,
             density_kg_m3: 30.0,
             specific_heat_j_kg_k: 1000.0,
-            area_m2,
         };
         let boundary = |id: &str,
                         boundary_type: BoundaryType,
@@ -6303,7 +6449,7 @@ mod tests {
                 r_value_layers_m2_k_w: Vec::new(),
                 interior_zone: Some(interior),
                 exterior_zone: Some(exterior),
-                material_layers: vec![material(area_m2)],
+                material_layers: vec![material()],
                 construction_type: None,
                 finish_type: None,
                 insulation_details: None,
@@ -7607,7 +7753,8 @@ occupancy = 1.0
         let (expected_r_glass, expected_r_int, expected_r_ext) =
             hares_physics::solar::window_u_factor_decomposition(u_factor).expect("valid U-factor");
 
-        // The boundary input must carry the E+ polynomial values, not TARP.
+        // The boundary input carries the Step-1 glass and interior film and the
+        // site combined exterior film.
         let bi = &boundary_inputs[0];
         assert!(
             (bi.fallback_r_m2_k_w - expected_r_glass).abs() < 1e-5,
@@ -7619,8 +7766,8 @@ occupancy = 1.0
             "r_film_int must be E+ polynomial value"
         );
         assert!(
-            (bi.r_film_exterior_m2_k_w - expected_r_ext).abs() < 1e-5,
-            "r_film_ext must be E+ polynomial value"
+            (bi.r_film_exterior_m2_k_w - expected_r_ext).abs() > 1e-4,
+            "r_film_ext must follow the site combined film, not the NFRC rating"
         );
 
         // Minimal RC context — fenestration boundaries do not need layer info.
@@ -7724,6 +7871,16 @@ occupancy = 1.0
         assert_eq!(boundaries.len(), 1);
         let sb = &boundaries[0];
         let ws = sb.window_solar.as_ref().expect("window_solar must be Some");
+
+        assert!(
+            (sb.r_film_exterior_m2_k_w - expected_r_ext).abs() > 1e-4,
+            "outdoor window exterior film must differ from the NFRC Step-1 rating value"
+        );
+        assert_eq!(
+            sb.r_film_exterior_m2_k_w.to_bits(),
+            bi.r_film_exterior_m2_k_w.to_bits(),
+            "the solver carries the converted site combined window exterior film"
+        );
 
         // Verify that the solver builder used the boundary's stored r_glass
         // by comparing transmittance against calculate_window_parameters
@@ -7902,8 +8059,6 @@ occupancy = 1.0
             hares_physics::solar::window_u_factor_decomposition(u_factor).expect("valid U-factor");
 
         let bi = &boundary_inputs[0];
-        // Boundary input still has E+ values (fenestration override in
-        // conversions.rs is wind-independent).
         assert!(
             (bi.fallback_r_m2_k_w - expected_r_glass).abs() < 1e-5,
             "fallback_r must be E+ r_glass even at high wind"
@@ -7913,17 +8068,15 @@ occupancy = 1.0
             "r_film_int must be E+ polynomial value even at high wind"
         );
         assert!(
-            (bi.r_film_exterior_m2_k_w - expected_r_ext).abs() < 1e-5,
-            "r_film_ext must be E+ polynomial value (~0.034, not TARP ~0.01–0.02) even at high wind"
+            (bi.r_film_exterior_m2_k_w - expected_r_ext).abs() > 1e-4,
+            "r_film_ext must follow the high-wind site combined film, not the NFRC rating"
         );
-
-        // TARP film resistance at 15 m/s wind is much lower than E+.
-        // Verify that the boundary input is NOT using TARP values.
+        let low_wind =
+            crate::dwelling::building_to_boundary_inputs(&building, 1, &store, 2.0, 10.0, 10.0)
+                .expect("low-wind conversion succeeds");
         assert!(
-            bi.r_film_exterior_m2_k_w > 0.03,
-            "at high wind, r_film_ext ({:.6}) should still be E+ polynomial (~0.034), \
-             not TARP wind-dependent value",
-            bi.r_film_exterior_m2_k_w
+            bi.r_film_exterior_m2_k_w < low_wind[0].r_film_exterior_m2_k_w,
+            "high wind must lower the window combined exterior film"
         );
 
         let layer_info: HashMap<usize, hares_envelope::SurfaceLayerInfo> = HashMap::new();
@@ -8029,6 +8182,15 @@ occupancy = 1.0
         assert_eq!(boundaries.len(), 1);
         let sb = &boundaries[0];
         let ws = sb.window_solar.as_ref().expect("window_solar must be Some");
+        assert!(
+            (sb.r_film_exterior_m2_k_w - expected_r_ext).abs() > 1e-4,
+            "at high wind the outdoor window film must differ from the NFRC rating"
+        );
+        assert_eq!(
+            sb.r_film_exterior_m2_k_w.to_bits(),
+            bi.r_film_exterior_m2_k_w.to_bits(),
+            "the solver carries the converted high-wind window exterior film"
+        );
 
         // Verify that the solver builder used the boundary's stored r_glass
         // even at high wind conditions.
