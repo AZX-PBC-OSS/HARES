@@ -1541,7 +1541,7 @@ pub fn window_interior_film_r(u_factor_w_m2_k: f64) -> f64 {
 
 /// EnergyPlus Simple Window Model Step 1 exterior film resistance Ro,w.
 ///
-/// `Ro,w = 1/(0.025342·U + 29.163853)` (standard winter exterior film).
+/// `Ro,w = 1/(0.025342*U + 29.163853)` (standard winter exterior film).
 /// This is the single source of truth for the Step-1 rating film used by
 /// `window_u_factor_decomposition`, the solver's r_glass identity check, and
 /// the runtime window exterior-skin balance. Callers must pass a validated

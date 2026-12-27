@@ -138,7 +138,7 @@ weather alignment, its damped ground. **The runner is not an acceptance
 oracle for the Annex B8 bands.** It is retained as a reference tool
 only; both band assertions in `tests/python/test_ochre_bestest_600.py`
 are direct, with the measured heating load held to its record margin and
-the cooling check retaining its ±15% band-minimum allowance; the bands
+the cooling check retaining its +/-15% band-minimum allowance; the bands
 [3993, 4504] and [5432, 6162] kWh are untouched; and no
 HARES-side conclusion is drawn from this OCHRE-only evidence.
 
@@ -165,7 +165,7 @@ The existing slow tests continue to repeat the output-schema,
 thermostat, and integration-length checks, and the annual loads alone
 determine acceptance: the heating band is asserted directly and held to
 its measured record, and the cooling band carries its direct band check
-plus the ±15% allowance.
+plus the +/-15% allowance.
 
 ## Reproducing the arms
 

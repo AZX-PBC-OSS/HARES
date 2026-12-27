@@ -5906,7 +5906,7 @@ mod tests {
             model.step_with_column_coupling_from_nx_into(&n_x, &u, &mut out, &mut scratch)
         };
 
-        // b_u overflow: B·u is finite-input but overflows before x_raw.
+        // b_u overflow: B*u is finite-input but overflows before x_raw.
         let err = run(
             &model_1(0.5, 1.0e308),
             &one_coupling(0, 0, 0.0, 0.0),

@@ -1756,7 +1756,7 @@ impl ThermalSolver {
                 ));
             }
 
-            // ── Window branch: live exterior skin and sky-temperature correction ──
+            // -- Window branch: live exterior skin and sky-temperature correction --
             //
             // The boundary A-matrix carries the site-average combined exterior
             // film r_film_ext. Per step the exterior glass temperature and live
@@ -1768,7 +1768,7 @@ impl ThermalSolver {
             // correction is scaled by the live U / h_out so the T^4 exchange
             // stays consistent with the solved film:
             //
-            //   ΔQ = (U_live / h_out_live) · ε·σ·β·F_sky·(T_sky⁴ − T_air⁴) · A
+            //   dQ = (U_live / h_out_live) * eps*sigma*beta*F_sky*(T_sky^4 - T_air^4) * A
             //
             // Walton (1983) tilted-sky model; EnergyPlus Eng. Ref. "External
             // Longwave Radiation"; ASHRAE HoF 2021 Ch. 15 Table 1 (h_out
@@ -4372,7 +4372,7 @@ mod tests {
     /// Guard-condition regression: a sub-floor baseline h_out (`0.0`) falls
     /// back to the ASHRAE peak coefficient through `h_out_base`, so its
     /// baseline conductance `u_base` and the Woodbury residual `(U_live -
-    /// U_base) * A` use 34 W/(m²·K) rather than dividing by zero.
+    /// U_base) * A` use 34 W/(m^2*K) rather than dividing by zero.
     #[test]
     fn window_lwr_falls_back_to_ashrae_below_guard() {
         let env = window_lwr_env();

@@ -55,7 +55,7 @@ pub enum BoundaryDiagnosticInfo {
     },
     /// Boundary without RC node (window, fallback-R, or massless ground
     /// surface) -- uses steady-state UA against its own zone's air.
-    /// `Q = UA × (T_driving - T_zone)` where T_driving is outdoor, ground,
+    /// `Q = UA * (T_driving - T_zone)` where T_driving is outdoor, ground,
     /// or the adjacent zone's air.
     /// Outdoor windows also add their per-step live exterior-film conductance
     /// residual, so their reported flux follows the solved live U-factor.
@@ -944,7 +944,7 @@ pub struct ExteriorSurfaceInfo {
     /// The rated Step-1 decomposition supplies the zone-side resistance for the
     /// live exterior-skin balance and its sky-longwave correction.
     pub u_factor_w_m2_k: f64,
-    /// Site-average combined exterior film coefficient h_out [W/(m²·K)] for
+    /// Site-average combined exterior film coefficient h_out [W/(m^2*K)] for
     /// fenestration, computed from boundary input r_film_exterior at build time.
     /// This is the baseline whose conductance residual the live exterior-skin
     /// balance applies. 0.0 for opaque surfaces. ASHRAE HoF 2021 Ch. 15, Table 1.

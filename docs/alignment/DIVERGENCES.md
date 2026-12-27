@@ -1254,7 +1254,7 @@ the references' differing scopes.
   carried the same U-factor; the solar parameters the glass-only
   resistance feeds are the outputs the solar parity tests pin. On the
   Case 900FF annual run the net-area wall fix and live window film move
-  the free-float extremes from 43.10/-0.12 °C to 44.73/0.73 °C, both inside
+  the free-float extremes from 43.10/-0.12 C to 44.73/0.73 C, both inside
   the Annex B8 bands; the design-day film shift is recorded in D-064.
 - **Pinning tests:** `crates/hares-physics/tests/solar_parity.rs`
   (`window_decomposition_low_e_double_pane` and the sibling
@@ -1340,11 +1340,11 @@ the references' differing scopes.
   The conductance residual
   `(U_live - U_base) * A` enters the full-column Woodbury coupling on the
   window's zone column against the site-average combined baseline film, and
-  the sky correction is `(U_live / h_out_live) · q_lwr_per_m2 · area` with
+  the sky correction is `(U_live / h_out_live) * q_lwr_per_m2 * area` with
   the effective sky-air temperature form (`thermal_solver/longwave.rs`),
   reported as `window_exterior_lwr_w`. The static baseline below the
-  1.0 W/(m²·K) natural-convection floor falls back to the ASHRAE
-  conventional exterior coefficient (34 W/(m²·K)) with a warning, and the
+  1.0 W/(m^2*K) natural-convection floor falls back to the ASHRAE
+  conventional exterior coefficient (34 W/(m^2*K)) with a warning, and the
   same fallback baseline feeds `u_base` and the design-day sky scaling.
   Window exterior conduction diagnostics carry the owning window's
   `surface_id` and add only that surface's live residual, so
