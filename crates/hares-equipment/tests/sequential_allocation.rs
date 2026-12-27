@@ -287,6 +287,77 @@ fn zero_fraction_is_reported_and_suppresses_the_call() {
     );
 }
 
+/// Every built-in class declares its configured control law through the
+/// `hvac_load_to_setpoint` contract at a fine timestep: the real HVAC classes
+/// always run load-to-setpoint, the generic `Ideal HVAC` follows its
+/// configured mode, and sequential allocation forces it on and restores the
+/// configured baseline after disable or checkpoint restore.
+#[test]
+fn every_hvac_class_reports_its_load_to_setpoint_contract() {
+    let registry = EquipmentRegistry::new();
+    for &(class, zone_temp_c, outdoor_temp_c) in HVAC_CLASSES {
+        let cfg = config_with_rank(class, None);
+        let env = env_for_class(zone_temp_c, outdoor_temp_c);
+        let mut eq = registry
+            .create(class, cfg.clone())
+            .unwrap_or_else(|err| panic!("{class} builds: {err}"));
+        eq.init(&cfg, &env)
+            .unwrap_or_else(|err| panic!("{class} init: {err}"));
+        let expected = if class == "Ideal HVAC" {
+            Some(false)
+        } else {
+            Some(true)
+        };
+        assert_eq!(
+            eq.hvac_load_to_setpoint(60),
+            expected,
+            "{class} must report its configured control law at 60 s"
+        );
+    }
+
+    for (mode, expected) in [
+        (IdealCapacityModeConfig::Auto, Some(false)),
+        (IdealCapacityModeConfig::On, Some(true)),
+        (IdealCapacityModeConfig::Off, Some(false)),
+    ] {
+        let cfg = ideal_hvac_config("ideal_contract", mode);
+        let env = env_for_class(18.0, 8.0);
+        let mut eq = registry
+            .create("Ideal HVAC", cfg.clone())
+            .expect("Ideal HVAC builds");
+        eq.init(&cfg, &env).expect("Ideal HVAC init");
+        assert_eq!(
+            eq.hvac_load_to_setpoint(60),
+            expected,
+            "Ideal HVAC {mode:?} at 60 s"
+        );
+    }
+
+    let cfg = ideal_hvac_config("ideal_sequential", IdealCapacityModeConfig::Auto);
+    let env = env_for_class(18.0, 8.0);
+    let mut eq = registry
+        .create("Ideal HVAC", cfg.clone())
+        .expect("Ideal HVAC builds");
+    eq.init(&cfg, &env).expect("Ideal HVAC init");
+    assert_eq!(eq.hvac_load_to_setpoint(60), Some(false));
+    eq.set_sequential_allocation_mode(true);
+    assert_eq!(eq.hvac_load_to_setpoint(60), Some(true));
+    eq.set_sequential_allocation_mode(false);
+    assert_eq!(
+        eq.hvac_load_to_setpoint(60),
+        Some(false),
+        "disabling sequential allocation restores the configured mode"
+    );
+    eq.set_sequential_allocation_mode(true);
+    let saved = eq.save_state().expect("checkpoint saves");
+    eq.load_state(&saved).expect("checkpoint restores");
+    assert_eq!(
+        eq.hvac_load_to_setpoint(60),
+        Some(false),
+        "a checkpoint restore clears the transient sequential-allocation override"
+    );
+}
+
 /// The ideal-HVAC sample config's `Auto` mode does not engage at a fine step
 /// on its own, so the sequential-mode assertion above is meaningful.
 #[test]

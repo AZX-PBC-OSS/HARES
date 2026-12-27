@@ -4313,8 +4313,9 @@ impl Dwelling {
 
     /// Finalises the run: the billing close, the post-hoc diagnostic
     /// checks, the recorders' flush, close and publish (the final partial
-    /// batch included), the run's metrics, health, warning record and
-    /// provenance, in one path: the path `simulate()` takes at the end of
+    /// batch included), the run's metrics, health, warning record, versioned
+    /// capability flags and model validity, and provenance, in one path: the
+    /// path `simulate()` takes at the end of
     /// the horizon and a stepped run takes at its own end. Idempotent: a
     /// call after the first returns the first call's result, and nothing
     /// finalises twice. A run that has stepped nothing cannot finish.
@@ -4415,6 +4416,8 @@ impl Dwelling {
         };
         let provenance = self.build_provenance();
         let health = self.health.clone();
+        let (capability_flags, model_validity) =
+            crate::model_metadata::derive_model_metadata(&self.resolved, &self.equipment);
 
         let result = Arc::new(RunResult {
             reports,
@@ -4422,6 +4425,8 @@ impl Dwelling {
             health,
             warnings,
             warnings_dropped,
+            capability_flags,
+            model_validity,
             provenance,
         });
         self.run_result = Some(Arc::clone(&result));

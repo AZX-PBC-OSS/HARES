@@ -2,7 +2,8 @@
 //! `Dwelling::finish()`, the single finalisation path `simulate()` and a
 //! stepped run share. The caller reads the result it returns: the reports'
 //! delivered outputs, the run's metrics, its health totals, its warning
-//! record and its provenance.
+//! record, its versioned capability flags and model validity, and its
+//! provenance.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,7 @@ use hares_types::{HaresError, Warning, ZoneId};
 
 use crate::dwelling::DwellingSettings;
 use crate::health::RunHealth;
+use crate::model_metadata::{CapabilityFlags, ModelValidity};
 
 /// The metrics of a finished run: the full metric set, gas included
 /// (`FullSimulationMetrics` flattened; the calculator's own type stays in
@@ -321,6 +323,13 @@ pub struct RunResult {
     pub warnings: Vec<Warning>,
     /// Warnings dropped past the record's capacity.
     pub warnings_dropped: u64,
+    /// The model corrections active in this run, derived from the run's
+    /// resolved model and equipment roster at finalisation.
+    pub capability_flags: CapabilityFlags,
+    /// The run's model validity: each engine model correction's
+    /// applicability to this run's configuration and the overall scope of
+    /// the corrected model the run covers.
+    pub model_validity: ModelValidity,
     /// What produced the run.
     pub provenance: Provenance,
 }

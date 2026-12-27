@@ -18,7 +18,10 @@ use arrow::record_batch::RecordBatch;
 use hares_control::DispatchRequest;
 use hares_control::PriorityTier;
 use hares_core::dwelling::{DwellingBlueprint, DwellingBlueprintBuilder};
-use hares_core::{Actor, Dwelling, DwellingConfig, RunResult};
+use hares_core::{
+    Actor, Dwelling, DwellingConfig, MODEL_METADATA_VERSION, ModelCorrection, ModelCorrectionState,
+    ModelValidityScope, RValueSource, RunResult,
+};
 use hares_equipment::config::ConfigValue;
 use hares_equipment::{Equipment, EquipmentConfig};
 use hares_types::{EnvironmentState, HaresError, Telemetry, TelemetryField, Warning};
@@ -150,6 +153,14 @@ fn stepped_run_finish_equals_simulate() {
     assert_eq!(
         simulated.warnings_dropped, finished.warnings_dropped,
         "dropped counts equal"
+    );
+    assert_eq!(
+        simulated.capability_flags, finished.capability_flags,
+        "capability flags equal"
+    );
+    assert_eq!(
+        simulated.model_validity, finished.model_validity,
+        "model validity equal"
     );
 }
 
@@ -1219,4 +1230,620 @@ fn rejected_load_carries_its_init_warning_without_leaking_it() {
         leaked.is_empty(),
         "a rejected candidate's warning must not leak into the dwelling log, got {leaked:?}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Model metadata: capability_flags and model_validity follow the run's
+// resolved model configuration.
+// ---------------------------------------------------------------------------
+
+/// A thin wood layer: one diurnal RC sub-layer, so neither the split rule
+/// nor the ladder reduction engages.
+const THIN_LAYER: (f64, f64, f64, f64) = (0.01, 0.140, 530.0, 900.0);
+/// A 0.1 m concrete layer: three sub-layers, so the split engages below the
+/// five-node ladder cap.
+const MEDIUM_CONCRETE_LAYER: (f64, f64, f64, f64) = (0.1, 1.13, 1400.0, 1000.0);
+/// A 0.3 m concrete layer: seven sub-layers, past the five-node cap.
+const THICK_CONCRETE_LAYER: (f64, f64, f64, f64) = (0.3, 1.13, 1400.0, 1000.0);
+/// A 0.6 m concrete layer: the same-zone zero-flux cut keeps half, leaving a
+/// 0.3 m kept fin whose split count still exceeds the five-node cap.
+const SAME_ZONE_THICK_CONCRETE_LAYER: (f64, f64, f64, f64) = (0.6, 1.13, 1400.0, 1000.0);
+
+/// One synthetic boundary table with no material layers.
+fn bare_boundary(id: &str, boundary_type: &str, area_m2: f64, exterior_zone: &str) -> String {
+    format!(
+        r#"[[boundaries]]
+id = "{id}"
+boundary_type = "{boundary_type}"
+area_m2 = {area_m2}
+exterior_zone = "{exterior_zone}"
+"#
+    )
+}
+
+/// One synthetic boundary table with a single material layer.
+fn layered_boundary(
+    id: &str,
+    boundary_type: &str,
+    area_m2: f64,
+    exterior_zone: &str,
+    layer: (f64, f64, f64, f64),
+) -> String {
+    let (thickness_m, conductivity_w_m_k, density_kg_m3, specific_heat_j_kg_k) = layer;
+    format!(
+        r#"[[boundaries]]
+id = "{id}"
+boundary_type = "{boundary_type}"
+area_m2 = {area_m2}
+exterior_zone = "{exterior_zone}"
+
+[[boundaries.material_layers]]
+thickness_m = {thickness_m}
+conductivity_w_m_k = {conductivity_w_m_k}
+density_kg_m3 = {density_kg_m3}
+specific_heat_j_kg_k = {specific_heat_j_kg_k}
+"#
+    )
+}
+
+/// A one-step synthetic run with `warmup = "disabled"`, the given step
+/// length, equipment name and explicit boundary tables.
+fn synthetic_model_run(time_res: u64, equipment_name: &str, boundaries: &[String]) -> RunResult {
+    let boundaries = boundaries.join("\n");
+    let toml = format!(
+        r#"building_id = 1
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = {time_res}
+duration = {time_res}
+output_chunk_size = 100
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "{equipment_name}"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 10.0
+dew_point_c = 5.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+occupants_present = false
+
+{boundaries}
+"#
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("model_metadata.toml");
+    std::fs::write(&path, toml).expect("write the synthetic TOML");
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("the synthetic dwelling builds");
+    let result = dwelling.simulate().expect("the synthetic run simulates");
+    (*result).clone()
+}
+
+/// The ochre base fixture over the Denver weather and BEopt schedule, the
+/// repo's defaults tree and a one-step simulation config.
+fn base_xml_config(sim_toml: &str) -> DwellingConfig {
+    DwellingConfig {
+        hpxml: InputSource::Path(repo_root().join("tests/fixtures/hpxml/ochre_samples/base.xml")),
+        schedule: Some(InputSource::Path(
+            repo_root().join("data/examples/BEopt_example_schedule.csv"),
+        )),
+        weather: WeatherInput::Path(
+            repo_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+        ),
+        defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(
+            hares_input::SimulationConfig::from_toml(sim_toml).expect("sim config parses"),
+            None,
+            1,
+            None,
+        ),
+    }
+}
+
+fn correction_state(result: &RunResult, correction: ModelCorrection) -> ModelCorrectionState {
+    result
+        .model_validity
+        .corrections
+        .iter()
+        .find(|entry| entry.correction == correction)
+        .unwrap_or_else(|| panic!("the model validity reports {correction:?}"))
+        .state
+}
+
+#[test]
+fn all_applicable_model_corrections_active_yield_full_validity_scope() {
+    let boundaries = [
+        layered_boundary("wall", "Wall", 24.0, "Outdoor", THICK_CONCRETE_LAYER),
+        bare_boundary("slab", "Slab", 48.0, "Ground"),
+    ];
+    let result = synthetic_model_run(900, "IdealHvac", &boundaries);
+
+    assert_eq!(result.capability_flags.version, MODEL_METADATA_VERSION);
+    assert_eq!(result.model_validity.version, MODEL_METADATA_VERSION);
+    assert!(
+        result.capability_flags.ground_coupling_iso13370_slab,
+        "the slab resolves through the corrected ground coupling"
+    );
+    assert!(
+        !result
+            .capability_flags
+            .ground_coupling_iso13370_foundation_wall,
+        "the dwelling has no foundation wall"
+    );
+    assert!(
+        result.capability_flags.envelope_rc_split,
+        "the 0.3 m concrete wall splits into multiple diurnal sub-layers"
+    );
+    assert!(
+        result.capability_flags.envelope_band_limited_ladder,
+        "the 0.3 m concrete wall resolves past the five-node cap"
+    );
+    assert!(
+        result.capability_flags.hvac_load_to_setpoint,
+        "Ideal HVAC auto at 900 s runs load-to-setpoint"
+    );
+    assert_eq!(result.model_validity.scope, ModelValidityScope::Full);
+    assert_eq!(
+        result
+            .model_validity
+            .corrections
+            .iter()
+            .map(|entry| entry.correction)
+            .collect::<Vec<_>>(),
+        ModelCorrection::ALL.to_vec(),
+        "every correction is reported in canonical order"
+    );
+    for entry in &result.model_validity.corrections {
+        let expected = if entry.correction == ModelCorrection::GroundCouplingIso13370FoundationWall
+        {
+            ModelCorrectionState::NotApplicable
+        } else {
+            ModelCorrectionState::Active
+        };
+        assert_eq!(
+            entry.state, expected,
+            "{:?} has the expected state",
+            entry.correction
+        );
+    }
+}
+
+#[test]
+fn no_applicable_model_corrections_yield_not_applicable_validity_scope() {
+    let result = synthetic_model_run(
+        900,
+        "None",
+        &[
+            bare_boundary("wall", "Wall", 24.0, "Outdoor"),
+            bare_boundary("roof", "Roof", 48.0, "Outdoor"),
+            bare_boundary("floor", "Floor", 48.0, "Outdoor"),
+        ],
+    );
+
+    assert_eq!(
+        result.capability_flags,
+        hares_core::CapabilityFlags {
+            version: MODEL_METADATA_VERSION,
+            ground_coupling_iso13370_slab: false,
+            ground_coupling_iso13370_foundation_wall: false,
+            envelope_rc_split: false,
+            envelope_band_limited_ladder: false,
+            hvac_load_to_setpoint: false,
+        }
+    );
+    assert_eq!(
+        result.model_validity.scope,
+        ModelValidityScope::NotApplicable
+    );
+    assert!(
+        result
+            .model_validity
+            .corrections
+            .iter()
+            .all(|entry| entry.state == ModelCorrectionState::NotApplicable),
+        "a massless wall and no HVAC leave every correction without an applicable surface"
+    );
+}
+
+#[test]
+fn ground_coupling_flags_follow_the_resolved_boundary_paths() {
+    let without_ground = synthetic_model_run(
+        900,
+        "None",
+        &[
+            layered_boundary("wall", "Wall", 24.0, "Outdoor", THIN_LAYER),
+            layered_boundary("floor", "Floor", 48.0, "Ground", THIN_LAYER),
+        ],
+    );
+    assert!(
+        !without_ground
+            .capability_flags
+            .ground_coupling_iso13370_slab
+    );
+    assert!(
+        !without_ground
+            .capability_flags
+            .ground_coupling_iso13370_foundation_wall
+    );
+    assert_eq!(
+        correction_state(&without_ground, ModelCorrection::GroundCouplingIso13370Slab),
+        ModelCorrectionState::NotApplicable
+    );
+    assert_eq!(
+        correction_state(
+            &without_ground,
+            ModelCorrection::GroundCouplingIso13370FoundationWall
+        ),
+        ModelCorrectionState::NotApplicable
+    );
+
+    let with_slab = synthetic_model_run(
+        900,
+        "None",
+        &[
+            layered_boundary("wall", "Wall", 24.0, "Outdoor", THIN_LAYER),
+            bare_boundary("slab", "Slab", 48.0, "Ground"),
+        ],
+    );
+    assert!(with_slab.capability_flags.ground_coupling_iso13370_slab);
+    assert!(
+        !with_slab
+            .capability_flags
+            .ground_coupling_iso13370_foundation_wall
+    );
+    assert_eq!(
+        correction_state(&with_slab, ModelCorrection::GroundCouplingIso13370Slab),
+        ModelCorrectionState::Active
+    );
+    assert_eq!(
+        correction_state(
+            &with_slab,
+            ModelCorrection::GroundCouplingIso13370FoundationWall
+        ),
+        ModelCorrectionState::NotApplicable
+    );
+
+    let above_grade_wall = synthetic_model_run(
+        900,
+        "None",
+        &[
+            layered_boundary("wall", "FoundationWall", 12.0, "Outdoor", THIN_LAYER),
+            layered_boundary("floor", "Floor", 48.0, "Ground", THIN_LAYER),
+        ],
+    );
+    assert!(
+        !above_grade_wall
+            .capability_flags
+            .ground_coupling_iso13370_slab
+    );
+    assert!(
+        !above_grade_wall
+            .capability_flags
+            .ground_coupling_iso13370_foundation_wall
+    );
+    assert_eq!(
+        correction_state(
+            &above_grade_wall,
+            ModelCorrection::GroundCouplingIso13370FoundationWall
+        ),
+        ModelCorrectionState::Inactive,
+        "an above-grade foundation wall has the surface but not a corrected ground path"
+    );
+
+    // The ochre base fixture's slab and below-grade foundation wall resolve
+    // through the 2D Kiva ground domains.
+    let toml = "start_time = \"2024-01-01T00:00:00-07:00\"\nduration = 900\ntime_res = 900\noutput_chunk_size = 40\nwarmup = \"disabled\"\n";
+    let mut base = Dwelling::from_config(base_xml_config(toml)).expect("base dwelling builds");
+    assert!(
+        base.resolved_model()
+            .boundaries
+            .iter()
+            .any(|boundary| boundary.r_source == RValueSource::KivaSlab),
+        "the base fixture's slab resolves through the 2D Kiva ground domain"
+    );
+    assert!(
+        base.resolved_model()
+            .boundaries
+            .iter()
+            .any(|boundary| boundary.r_source == RValueSource::KivaFoundationWall),
+        "the base fixture's foundation wall resolves through the 2D Kiva ground domain"
+    );
+    let base_result = base.simulate().expect("the one-step base run simulates");
+    assert!(
+        base_result.capability_flags.ground_coupling_iso13370_slab,
+        "the base fixture has a slab taking the corrected ground path"
+    );
+    assert!(
+        base_result
+            .capability_flags
+            .ground_coupling_iso13370_foundation_wall,
+        "the base fixture's below-grade foundation wall takes the corrected ground path"
+    );
+    assert_eq!(
+        correction_state(
+            &base_result,
+            ModelCorrection::GroundCouplingIso13370FoundationWall
+        ),
+        ModelCorrectionState::Active
+    );
+}
+
+#[test]
+fn envelope_flags_follow_the_resolved_layer_resolution() {
+    let wall_and_floor = |layer| {
+        [
+            layered_boundary("wall", "Wall", 24.0, "Outdoor", layer),
+            layered_boundary("floor", "Floor", 48.0, "Ground", THIN_LAYER),
+        ]
+    };
+
+    let thin = synthetic_model_run(900, "None", &wall_and_floor(THIN_LAYER));
+    assert!(!thin.capability_flags.envelope_rc_split);
+    assert!(!thin.capability_flags.envelope_band_limited_ladder);
+    assert_eq!(
+        correction_state(&thin, ModelCorrection::EnvelopeRcSplit),
+        ModelCorrectionState::Inactive,
+        "thin capacitive layers exist but none splits"
+    );
+    assert_eq!(
+        correction_state(&thin, ModelCorrection::EnvelopeBandLimitedLadder),
+        ModelCorrectionState::Inactive,
+        "two-faced capacitive layers exist but none reaches the cap"
+    );
+    assert_eq!(thin.model_validity.scope, ModelValidityScope::Partial);
+
+    let medium = synthetic_model_run(900, "None", &wall_and_floor(MEDIUM_CONCRETE_LAYER));
+    assert!(medium.capability_flags.envelope_rc_split);
+    assert!(!medium.capability_flags.envelope_band_limited_ladder);
+    assert_eq!(
+        correction_state(&medium, ModelCorrection::EnvelopeRcSplit),
+        ModelCorrectionState::Active
+    );
+    assert_eq!(
+        correction_state(&medium, ModelCorrection::EnvelopeBandLimitedLadder),
+        ModelCorrectionState::Inactive
+    );
+
+    let thick = synthetic_model_run(900, "None", &wall_and_floor(THICK_CONCRETE_LAYER));
+    assert!(thick.capability_flags.envelope_rc_split);
+    assert!(thick.capability_flags.envelope_band_limited_ladder);
+    assert_eq!(
+        correction_state(&thick, ModelCorrection::EnvelopeRcSplit),
+        ModelCorrectionState::Active
+    );
+    assert_eq!(
+        correction_state(&thick, ModelCorrection::EnvelopeBandLimitedLadder),
+        ModelCorrectionState::Active
+    );
+    assert_eq!(
+        thick.model_validity.scope,
+        ModelValidityScope::Full,
+        "both applicable envelope corrections are active"
+    );
+}
+
+#[test]
+fn same_zone_material_layer_splits_without_claiming_the_two_faced_ladder() {
+    let boundaries = [
+        layered_boundary(
+            "party",
+            "Wall",
+            24.0,
+            "Conditioned",
+            SAME_ZONE_THICK_CONCRETE_LAYER,
+        ),
+        bare_boundary("roof", "Roof", 48.0, "Outdoor"),
+        bare_boundary("floor", "Floor", 48.0, "Outdoor"),
+    ];
+    let result = synthetic_model_run(900, "None", &boundaries);
+
+    assert!(
+        result.capability_flags.envelope_rc_split,
+        "the kept 0.3 m same-zone concrete fin splits into multiple diurnal sub-layers"
+    );
+    assert!(
+        !result.capability_flags.envelope_band_limited_ladder,
+        "a same-zone fin never condenses to the two-faced band-limited ladder"
+    );
+    assert_eq!(
+        correction_state(&result, ModelCorrection::EnvelopeRcSplit),
+        ModelCorrectionState::Active
+    );
+    assert_eq!(
+        correction_state(&result, ModelCorrection::EnvelopeBandLimitedLadder),
+        ModelCorrectionState::NotApplicable,
+        "no two-faced capacitive surface exists in the run"
+    );
+}
+
+#[test]
+fn envelope_flags_do_not_claim_reduction_for_two_faced_lut_layers() {
+    let toml = "start_time = \"2024-01-01T00:00:00-07:00\"\nduration = 900\ntime_res = 900\noutput_chunk_size = 40\nwarmup = \"disabled\"\n";
+    let xml = std::fs::read_to_string(
+        repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml"),
+    )
+    .expect("the cz4a HPXML reads")
+    .replace(
+        "<AreaFraction>1.0</AreaFraction>",
+        "<AreaFraction>0.0</AreaFraction>",
+    )
+    .replace(
+        "<AreaFraction dataSource='software'>0.4</AreaFraction>",
+        "<AreaFraction dataSource='software'>0.0</AreaFraction>",
+    );
+    let mut config = dwelling_config(toml);
+    config.hpxml = InputSource::Text(xml.into());
+    config.settings.overrides =
+        Some(serde_json::json!({"envelope": {"opaque_r_scale": 10.0, "thermal_mass_scale": 1.0}}));
+    let mut dwelling = Dwelling::from_config(config).expect("cz4a dwelling builds");
+    assert!(
+        dwelling
+            .resolved_model()
+            .boundaries
+            .iter()
+            .all(|boundary| !boundary.same_zone),
+        "the fixture isolates two-faced boundaries"
+    );
+    assert!(
+        dwelling.resolved_model().boundaries.iter().any(|boundary| {
+            !boundary.same_zone
+                && boundary.rc_path == hares_envelope::boundary_rc::RCPath::Precomputed
+                && boundary.layers.iter().any(|layer| {
+                    hares_envelope::boundary_rc::resolves_to_band_limited_ladder(
+                        layer.r_m2k_w,
+                        layer.c_j_m2k,
+                    )
+                })
+        }),
+        "the scaled fixture has a two-faced LUT layer past the material-path reduction threshold"
+    );
+
+    let result = dwelling
+        .simulate()
+        .expect("the one-step base run simulates");
+
+    assert!(
+        !result.capability_flags.envelope_rc_split,
+        "the two-faced precomputed LUT path retains its supplied layer discretization"
+    );
+    assert!(
+        !result.capability_flags.envelope_band_limited_ladder,
+        "the two-faced precomputed LUT path keeps its layers unsplit and never builds a ladder"
+    );
+}
+
+#[test]
+fn hvac_load_to_setpoint_flag_follows_the_equipment_configuration() {
+    let thick_wall_and_floor = [
+        layered_boundary("wall", "Wall", 24.0, "Outdoor", THICK_CONCRETE_LAYER),
+        layered_boundary("floor", "Floor", 48.0, "Ground", THIN_LAYER),
+    ];
+
+    let no_hvac = synthetic_model_run(900, "None", &thick_wall_and_floor);
+    assert!(!no_hvac.capability_flags.hvac_load_to_setpoint);
+    assert_eq!(
+        correction_state(&no_hvac, ModelCorrection::HvacLoadToSetpoint),
+        ModelCorrectionState::NotApplicable
+    );
+
+    let ideal_fine = synthetic_model_run(60, "IdealHvac", &thick_wall_and_floor);
+    assert!(
+        !ideal_fine.capability_flags.hvac_load_to_setpoint,
+        "Ideal HVAC auto at 60 s on a fixed-speed unit takes the non-ideal path"
+    );
+    assert_eq!(
+        correction_state(&ideal_fine, ModelCorrection::HvacLoadToSetpoint),
+        ModelCorrectionState::Inactive
+    );
+
+    let ideal_coarse = synthetic_model_run(900, "IdealHvac", &thick_wall_and_floor);
+    assert!(
+        ideal_coarse.capability_flags.hvac_load_to_setpoint,
+        "Ideal HVAC auto at 900 s runs load-to-setpoint"
+    );
+    assert_eq!(
+        correction_state(&ideal_coarse, ModelCorrection::HvacLoadToSetpoint),
+        ModelCorrectionState::Active
+    );
+
+    // The cz4a fixture's real air-source heat pump runs the corrected law
+    // below the retired 300 s threshold as well as at 900 s.
+    let toml = "start_time = \"2024-02-27T00:00:00-07:00\"\nduration = 300\ntime_res = 60\noutput_chunk_size = 40\nwarmup = \"disabled\"\n";
+    let mut dwelling = Dwelling::from_config(dwelling_config(toml)).expect("dwelling builds");
+    let result = dwelling.simulate().expect("the 60 s run simulates");
+    assert!(
+        result.capability_flags.hvac_load_to_setpoint,
+        "a real HVAC class runs load-to-setpoint at a 60 s step"
+    );
+    assert_eq!(
+        correction_state(&result, ModelCorrection::HvacLoadToSetpoint),
+        ModelCorrectionState::Active
+    );
+}
+
+#[test]
+fn model_metadata_serialises_versioned_names_in_canonical_order() {
+    let boundaries = [
+        layered_boundary("wall", "Wall", 24.0, "Outdoor", THICK_CONCRETE_LAYER),
+        bare_boundary("slab", "Slab", 48.0, "Ground"),
+    ];
+    let result = synthetic_model_run(900, "IdealHvac", &boundaries);
+    let flags = serde_json::to_value(&result.capability_flags).expect("flags serialize");
+    assert_eq!(flags["version"], 1);
+    assert_eq!(flags["ground_coupling_iso13370_slab"], true);
+    assert_eq!(flags["ground_coupling_iso13370_foundation_wall"], false);
+    assert_eq!(flags["envelope_rc_split"], true);
+    assert_eq!(flags["envelope_band_limited_ladder"], true);
+    assert_eq!(flags["hvac_load_to_setpoint"], true);
+    let validity = serde_json::to_value(&result.model_validity).expect("validity serializes");
+    assert_eq!(validity["version"], 1);
+    assert_eq!(validity["scope"], "full");
+    let corrections = validity["corrections"]
+        .as_array()
+        .expect("the corrections array");
+    assert_eq!(corrections.len(), ModelCorrection::ALL.len());
+    for (entry, correction) in corrections.iter().zip(ModelCorrection::ALL) {
+        assert_eq!(entry["correction"], correction.as_str());
+        let expected_state = if correction == ModelCorrection::GroundCouplingIso13370FoundationWall
+        {
+            "not_applicable"
+        } else {
+            "active"
+        };
+        assert_eq!(entry["state"], expected_state);
+        assert_eq!(
+            serde_json::to_value(correction).expect("correction serializes"),
+            serde_json::json!(correction.as_str()),
+            "the serde spelling and the Python read-back string agree"
+        );
+    }
+    for state in [
+        ModelCorrectionState::Active,
+        ModelCorrectionState::Inactive,
+        ModelCorrectionState::NotApplicable,
+    ] {
+        assert_eq!(
+            serde_json::to_value(state).expect("state serializes"),
+            serde_json::json!(state.as_str())
+        );
+    }
+    for scope in [
+        ModelValidityScope::Full,
+        ModelValidityScope::Partial,
+        ModelValidityScope::NotApplicable,
+    ] {
+        assert_eq!(
+            serde_json::to_value(scope).expect("scope serializes"),
+            serde_json::json!(scope.as_str())
+        );
+    }
+    // Existing RunResult fields remain populated beside the metadata.
+    assert_eq!(
+        result.provenance.build.version,
+        hares_core::BuildInfo::get().version
+    );
+    assert_eq!(result.warnings_dropped, 0);
+    assert!(result.metrics.is_none(), "metrics were not requested");
 }

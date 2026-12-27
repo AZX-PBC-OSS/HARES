@@ -28,6 +28,7 @@ pub mod environment;
 pub mod health;
 pub mod input_schema;
 pub mod invariants;
+pub mod model_metadata;
 pub mod observation;
 #[cfg(feature = "observe")]
 pub mod observer;
@@ -84,6 +85,10 @@ pub use health::{
     ClosureRow, EnergyClosureReport, RunHealth, WarmupOutcome, WarmupResiduals, ZoneClosureRow,
 };
 pub use input_schema::input_schema;
+pub use model_metadata::{
+    CapabilityFlags, MODEL_METADATA_VERSION, ModelCorrection, ModelCorrectionState,
+    ModelCorrectionValidity, ModelValidity, ModelValidityScope,
+};
 pub use observation::{FieldBinding, MissingFieldPolicy, ObservationPlan};
 pub use rand_chacha::ChaCha8Rng;
 pub use replay::{RecordedBuild, Replay};

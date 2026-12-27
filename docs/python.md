@@ -1721,8 +1721,8 @@ print(outcome.outcome, outcome.days_run, outcome.converged)
 
 One run carries one result: `Dwelling.simulate()` and
 `Dwelling.finish()` return the run's `RunResult`: the reports' delivered
-outputs, the metrics, the health totals, the warning record and the
-provenance.
+outputs, the metrics, the health totals, the warning record, the versioned
+capability flags and model validity, and the provenance.
 
 ```python
 from hares import Destination, Dwelling, ReportSpec, Selection, SimulationConfig
@@ -1751,6 +1751,67 @@ print(result.health.clamped_actions)
 for warning in result.warnings:
     print(warning.source, warning.message)
 print(result.provenance.bldg_id, result.provenance.site_utc_offset_s)
+print(result.capability_flags.hvac_load_to_setpoint)
+print(result.model_validity.scope)
+```
+
+### Run model metadata: `capability_flags` and `model_validity`
+
+Every `RunResult` carries two versioned, machine-readable records derived at
+finalisation from the run's live resolved model and equipment roster (never
+from build constants), so downstream analytics can tell which physics and
+control corrections are active in a run without reading release notes. The
+metadata contract version is `1` (`hares_core::MODEL_METADATA_VERSION` in
+Rust; the `version` property of both records in Python), self-contained and
+independent of the checkpoint, thermal-snapshot, envelope and crate versions.
+
+`result.capability_flags` is a `CapabilityFlags` with one boolean per model
+correction, its `version`, and these names on both sides of the API:
+
+| Flag | Active when | Selecting configuration |
+|---|---|---|
+| `ground_coupling_iso13370_slab` | A slab boundary resolves through a corrected ground-coupling model: the 2D Kiva ground domain (`RValueSource::KivaSlab`) on the live HPXML path or the retained ISO 13370 reduced annual-harmonic zone-to-ground model (`RValueSource::SlabIso13370`). | The building has at least one `Slab` boundary resolving through either corrected ground path. |
+| `ground_coupling_iso13370_foundation_wall` | A below-grade foundation wall resolves through a corrected ground-coupling model: the 2D Kiva ground domain (`RValueSource::KivaFoundationWall`) on the live HPXML path or the retained ISO 13370 steady-state and whole-basement periodic ground model (`RValueSource::FoundationWallIso13370`). | A `FoundationWall` boundary resolving through either corrected ground path. |
+| `envelope_rc_split` | A resolved boundary layer splits into more than one diurnal RC sub-layer (`split_rc_layer_count > 1`). The rule applies to every two-faced material layer and every kept same-zone fin layer, whether material or precomputed; two-faced precomputed LUT layers retain their supplied discretization. | A resolved layer on one of those paths whose areal resistance and capacitance exceed one diurnal sub-layer. |
+| `envelope_band_limited_ladder` | A two-faced material boundary layer resolves past the five-sub-node cap and condenses to the fitted five-node band-limited ladder (`resolves_to_band_limited_ladder`); same-zone fins and two-faced precomputed LUT layers never reduce. | A non-same-zone capacitive material layer whose diurnal sub-layer count exceeds five. |
+| `hvac_load_to_setpoint` | At least one space-conditioning HVAC unit runs the solver-driven load-to-setpoint part-load control law. | The equipment roster: every real HVAC class at every resolution, sequential-allocation members, the generic `Ideal HVAC` unit when its active `ideal_capacity_mode` is `on` or `auto` at a step of at least 300 s or with four or more speeds, the generic `Other` placeholder only through its thermostat opt-in, and Rust custom heating/cooling equipment declaring the law through `Equipment::hvac_load_to_setpoint` (the trait default reports `false` for heating/cooling end uses without sampling per-step solver targets). |
+
+The two ground-coupling flag names retain their historical ISO 13370 spelling;
+on the live HPXML path slabs and below-grade foundation walls resolve through
+the 2D Kiva ground domains (`KivaSlab` and `KivaFoundationWall`), while the
+legacy ISO 13370 sources remain for retained analytical and programmatic
+boundaries.
+
+`result.model_validity` is a `ModelValidity` with its `version`, a `scope`
+and `corrections`: one `ModelCorrectionValidity` per correction in
+deterministic canonical order (`ground_coupling_iso13370_slab`,
+`ground_coupling_iso13370_foundation_wall`, `envelope_rc_split`,
+`envelope_band_limited_ladder`, `hvac_load_to_setpoint`). Each entry carries
+the correction name and its `state`:
+
+- `active`: the run's configuration takes the corrected model path.
+- `inactive`: the correction's model surface is present in the run, but the
+  configuration does not exercise the corrected path (for example a thin
+  capacitive layer that resolves one sub-layer, an above-grade foundation
+  wall without a corrected ground path, or an `Ideal HVAC` unit in `off` mode).
+- `not_applicable`: the run has no model surface the correction covers (no
+  slab, no foundation wall, no capacitive layer, or no space-conditioning
+  HVAC unit).
+
+`scope` is `full` when every applicable correction is `active`, `partial`
+when at least one applicable correction is `inactive`, and `not_applicable`
+when no correction applies to the run. The Rust records derive
+`serde::Serialize` with the same field names and `snake_case` enum strings as
+the Python read-back.
+
+```python
+flags = result.capability_flags
+validity = result.model_validity
+print(flags.version, validity.version)
+print(flags.ground_coupling_iso13370_slab, flags.hvac_load_to_setpoint)
+print(validity.scope)
+for entry in validity.corrections:
+    print(entry.correction, entry.state)
 ```
 
 The lifecycle: `initialize()` is required once before the first `step()`
@@ -1759,7 +1820,8 @@ or `simulate()`, both of which raise `RuntimeError` without it, and
 steps to its end either through `simulate()` or one `step()` at a time,
 then `finish()` finalises it: the billing close, the recorders' flush and
 publish (the final partial batch included), the metrics, the health, the
-warning record and the provenance, in one path. `finish()` is idempotent
+warning record, the versioned capability flags and model validity, and the
+provenance, in one path. `finish()` is idempotent
 (every call after the first returns the first call's result) and a
 `step()` past the finished run is a `RuntimeError`. A run that ended at an
 error stays ended: a failed batch callback (at a step's flush or at the

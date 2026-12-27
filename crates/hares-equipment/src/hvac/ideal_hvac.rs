@@ -399,7 +399,13 @@ impl IdealHvac {
         self.thermostat_fsm.effective_setpoints()
     }
 
-    fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+    /// Whether the unit's active ideal-capacity mode runs the solver-driven
+    /// load-to-setpoint part-load law at a step of `time_res_s` seconds: the
+    /// configured mode (`on`, `off`, or `auto`'s five-minute or
+    /// variable-speed rule), with the sequential-allocation override forcing
+    /// it on. `use_ideal_capacity` and the run's capability metadata both
+    /// read this one decision.
+    pub(super) fn load_to_setpoint_at(&self, time_res_s: i64) -> bool {
         if self.force_ideal_capacity {
             return true;
         }
@@ -407,10 +413,13 @@ impl IdealHvac {
             IdealCapacityMode::On => true,
             IdealCapacityMode::Off => false,
             IdealCapacityMode::Auto => {
-                let time_res_s = env.time_res.num_seconds();
                 time_res_s >= IDEAL_CAPACITY_TIME_RES_THRESHOLD_S || self.is_variable_speed
             }
         }
+    }
+
+    fn use_ideal_capacity(&self, env: &EnvironmentState) -> bool {
+        self.load_to_setpoint_at(env.time_res.num_seconds())
     }
 
     fn set_mode(&mut self, mode: ThermostatMode, when: DateTime<FixedOffset>) {
@@ -1014,6 +1023,10 @@ impl IdealHvac {
 impl Equipment for IdealHvac {
     fn hvac_load_fraction(&self) -> Option<f64> {
         Some(self.space_fraction)
+    }
+
+    fn hvac_load_to_setpoint(&self, time_res_s: i64) -> Option<bool> {
+        Some(self.load_to_setpoint_at(time_res_s))
     }
 
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {

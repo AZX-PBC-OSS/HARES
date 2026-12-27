@@ -995,6 +995,19 @@ fn home_status_follows_health_and_warnings() {
         health,
         warnings,
         warnings_dropped: 0,
+        capability_flags: hares_core::CapabilityFlags {
+            version: hares_core::MODEL_METADATA_VERSION,
+            ground_coupling_iso13370_slab: false,
+            ground_coupling_iso13370_foundation_wall: false,
+            envelope_rc_split: false,
+            envelope_band_limited_ladder: false,
+            hvac_load_to_setpoint: false,
+        },
+        model_validity: hares_core::ModelValidity {
+            version: hares_core::MODEL_METADATA_VERSION,
+            scope: hares_core::ModelValidityScope::NotApplicable,
+            corrections: Vec::new(),
+        },
         provenance: Provenance {
             build: hares_core::BuildInfo::get(),
             catalogue_digest: [0; 32],

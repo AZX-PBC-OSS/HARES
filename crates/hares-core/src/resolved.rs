@@ -11,7 +11,8 @@
 use chrono::NaiveDateTime;
 use hares_envelope::NaturalVentilationConfig;
 use hares_envelope::boundary_rc::{
-    BoundaryDiagnostic, BoundaryInput, ExteriorTarget, cut_same_zone_fin, plan_material_layers,
+    BoundaryDiagnostic, BoundaryInput, ExteriorTarget, RCPath, cut_same_zone_fin,
+    plan_material_layers,
 };
 use hares_equipment::Equipment;
 use hares_input::hpxml::BoundaryType;
@@ -324,6 +325,11 @@ pub struct ResolvedBoundary {
     /// construction R, the explicit material layers, the fallback, or the
     /// Kiva 2D slab or below-grade foundation wall construction stack.
     pub r_source: RValueSource,
+    /// The RC construction path the assembled network used. Material layers
+    /// take the diurnal split, plus the band-limited reduction for two-faced
+    /// boundaries; two-faced precomputed LUT layers retain their supplied
+    /// discretization.
+    pub rc_path: RCPath,
     pub layers: Vec<ResolvedLayer>,
     /// The selected envelope LUT row's full provenance: the row identity,
     /// how it was chosen, and what each supplied filter did. `None` when
@@ -653,6 +659,7 @@ pub(crate) fn resolved_envelope(
             c_j_k: diagnostic.capacitance_j_k,
             same_zone,
             r_source,
+            rc_path: diagnostic.path,
             layers,
             lut,
         });

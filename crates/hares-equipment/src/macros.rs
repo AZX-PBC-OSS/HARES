@@ -223,6 +223,10 @@ macro_rules! delegate_equipment_body {
             self.$inner.hvac_load_fraction()
         }
 
+        fn hvac_load_to_setpoint(&self, time_res_s: i64) -> Option<bool> {
+            self.$inner.hvac_load_to_setpoint(time_res_s)
+        }
+
         fn hvac_sequence_rank(&self) -> Option<u32> {
             self.$inner.hvac_sequence_rank()
         }

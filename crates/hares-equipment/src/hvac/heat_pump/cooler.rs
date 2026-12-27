@@ -231,6 +231,10 @@ impl Equipment for HpCooler {
         self.inner.hvac_load_fraction()
     }
 
+    fn hvac_load_to_setpoint(&self, time_res_s: i64) -> Option<bool> {
+        self.inner.hvac_load_to_setpoint(time_res_s)
+    }
+
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
         self.inner.validate_signal(signal)
     }
@@ -743,6 +747,10 @@ impl Equipment for GshpCooler {
 
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn hvac_load_to_setpoint(&self, time_res_s: i64) -> Option<bool> {
+        self.inner.hvac_load_to_setpoint(time_res_s)
     }
 
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {
@@ -1394,6 +1402,10 @@ impl Equipment for WshpCooler {
 
     fn hvac_load_fraction(&self) -> Option<f64> {
         self.inner.hvac_load_fraction()
+    }
+
+    fn hvac_load_to_setpoint(&self, time_res_s: i64) -> Option<bool> {
+        self.inner.hvac_load_to_setpoint(time_res_s)
     }
 
     fn validate_signal(&self, signal: &ControlSignal) -> crate::Result<()> {

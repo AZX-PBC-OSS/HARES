@@ -1640,7 +1640,11 @@ impl HvacEquipment {
             })
     }
 
-    pub fn use_ideal_capacity(&self, _env: &EnvironmentState) -> bool {
+    /// Whether this unit runs the solver-driven load-to-setpoint part-load
+    /// control law: every real HVAC class does at every resolution, the
+    /// sequential-allocation mode forces it, and the generic `Other`
+    /// placeholder keeps the thermostat's own opt-in.
+    pub fn uses_load_to_setpoint_control(&self) -> bool {
         if self.force_ideal_capacity {
             return true;
         }
@@ -1666,6 +1670,10 @@ impl HvacEquipment {
             HvacEquipmentType::Other => false,
         };
         self.thermostat_fsm.thermostat.use_ideal_capacity || auto_ideal
+    }
+
+    pub fn use_ideal_capacity(&self, _env: &EnvironmentState) -> bool {
+        self.uses_load_to_setpoint_control()
     }
 
     /// Compute the clamped same-type index for a biquadratic curve lookup.

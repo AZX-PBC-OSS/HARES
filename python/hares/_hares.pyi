@@ -4819,6 +4819,95 @@ class ReportResult:
     def frequency(self) -> Frequency: ...
     def __repr__(self) -> str: ...
 
+class CapabilityFlags:
+    """The model corrections active in one run, each flag derived from the
+    run's resolved model configuration (never a build constant).
+
+    ``version`` is the metadata contract version (currently ``1``).
+    ``ground_coupling_iso13370_slab`` is true when a slab boundary resolved
+    through a corrected ground-coupling model (the 2D Kiva ground domain on
+    the live HPXML path or the retained ISO 13370 reduced annual-harmonic
+    path); ``ground_coupling_iso13370_foundation_wall`` when a below-grade
+    foundation wall resolved through a corrected ground-coupling model (the
+    2D Kiva ground domain or the retained ISO 13370 steady-state and
+    whole-basement periodic path). ``envelope_rc_split`` is true when at least
+    one resolved boundary layer splits into multiple diurnal RC sub-layers;
+    ``envelope_band_limited_ladder`` when at least one two-faced material
+    boundary layer exceeds the five-sub-node cap and condenses to the fitted
+    band-limited ladder. ``hvac_load_to_setpoint`` is true when at least one
+    space-conditioning HVAC unit runs the solver-driven load-to-setpoint
+    part-load control law (every real HVAC class at every resolution; the
+    generic ``Ideal HVAC`` unit when its active ``ideal_capacity_mode`` is
+    ``on``, or ``auto`` at a step of at least 300 s or with four or more
+    speeds; the generic ``Other`` placeholder only on its thermostat opt-in;
+    Rust custom heating/cooling equipment declaring the law through
+    ``Equipment::hvac_load_to_setpoint``, whose default reports ``false`` for
+    heating/cooling end uses without sampling per-step solver targets).
+    """
+    @property
+    def version(self) -> int: ...
+    @property
+    def ground_coupling_iso13370_slab(self) -> bool: ...
+    @property
+    def ground_coupling_iso13370_foundation_wall(self) -> bool: ...
+    @property
+    def envelope_rc_split(self) -> bool: ...
+    @property
+    def envelope_band_limited_ladder(self) -> bool: ...
+    @property
+    def hvac_load_to_setpoint(self) -> bool: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+
+class ModelCorrectionValidity:
+    """One model correction's applicability to a run.
+
+    ``correction`` is the correction's stable name
+    (``"ground_coupling_iso13370_slab"``,
+    ``"ground_coupling_iso13370_foundation_wall"``, ``"envelope_rc_split"``,
+    ``"envelope_band_limited_ladder"`` or ``"hvac_load_to_setpoint"``);
+    ``state`` is ``"active"`` when the run's configuration takes the corrected
+    model path, ``"inactive"`` when the correction's model surface is present
+    but the configuration does not exercise the corrected path, and
+    ``"not_applicable"`` when the run has no model surface the correction
+    covers.
+    """
+    @property
+    def correction(
+        self,
+    ) -> Literal[
+        "ground_coupling_iso13370_slab",
+        "ground_coupling_iso13370_foundation_wall",
+        "envelope_rc_split",
+        "envelope_band_limited_ladder",
+        "hvac_load_to_setpoint",
+    ]: ...
+    @property
+    def state(self) -> Literal["active", "inactive", "not_applicable"]: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+
+class ModelValidity:
+    """The run's model validity: each engine model correction's applicability
+    to the run's configuration and the overall scope of the corrected model
+    the run covers.
+
+    ``version`` is the metadata contract version (currently ``1``).
+    ``scope`` is ``"full"`` when every applicable correction is active,
+    ``"partial"`` when at least one applicable correction is inactive, and
+    ``"not_applicable"`` when no correction applies to the run.
+    ``corrections`` carries one ``ModelCorrectionValidity`` per correction in
+    deterministic canonical order.
+    """
+    @property
+    def version(self) -> int: ...
+    @property
+    def scope(self) -> Literal["full", "partial", "not_applicable"]: ...
+    @property
+    def corrections(self) -> list[ModelCorrectionValidity]: ...
+    def __repr__(self) -> str: ...
+    def __eq__(self, other: object) -> bool: ...
+
 class RunResult:
     """One simulation run's result, from ``simulate()`` or ``finish()``."""
     @property
@@ -4833,6 +4922,10 @@ class RunResult:
     def warnings(self) -> list[Warning]: ...
     @property
     def warnings_dropped(self) -> int: ...
+    @property
+    def capability_flags(self) -> CapabilityFlags: ...
+    @property
+    def model_validity(self) -> ModelValidity: ...
     @property
     def provenance(self) -> Provenance: ...
     def export_replay(self, dir: str) -> None:
