@@ -4,21 +4,24 @@
 //! unique input: a handle parsed once is reused by reference, and the
 //! blueprint build reads the shared handles, never the files again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
+use crate::cache::{BoundedSingleFlightCache, CacheConfig};
 use crate::defaults::{DefaultsStore, ZipLoad, normalize_equipment_key};
-use crate::forcing::{ForcingKey, ForcingTable};
+use crate::forcing::{ForcingKey, ForcingTable, LazyForcingBlocks};
 use crate::hpxml::Building;
 use crate::input::{InputRecord, InputRecordSource};
 use crate::schedule::ScheduleTimeSeries;
 use crate::schedule_resolve::{DEFAULT_SCHEDULES_CSV, DefaultProfiles};
-use crate::weather::{WeatherDstDates, WeatherFormat, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{
+    ResampledWeather, WeatherDstDates, WeatherFormat, WeatherMeta, WeatherTimeSeries,
+};
 use hares_physics::zip::{ZipOverride, validate_zip_load};
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
@@ -337,24 +340,35 @@ impl ParsedHpxml {
 }
 
 /// One weather file, parsed once and shared by reference; each target
-/// step's resampled series is cached on the handle, so blueprints on a
-/// retained grid share one copy, and so is the surface-independent
-/// forcing: a [`ForcingTable`] is built on demand per time grid and cached
-/// on the handle, with bounded strong retention. The handle is the
-/// weather content's identity, so the tables live and die with it: a
-/// dropped handle drops its tables, and a re-parse of a changed file is a
-/// new handle with its own. The forcing cache is bounded and single-flight:
-/// concurrent callers of one grid build it once, and only the most
-/// recently used tables are retained strongly.
+/// step's resampled grid is cached on the handle (lazy hourly blocks for
+/// sub-hour steps, materialized for same-step reads and small downsamples),
+/// so blueprints on a retained grid share one copy, and so is the
+/// surface-independent forcing: an eager [`ForcingTable`] within the 32 MiB
+/// estimate limit or a bounded lazy block grid above it is built on demand
+/// per time grid and cached on the handle with bounded strong retention. The
+/// explicit eager [`ParsedWeather::resampled`] hatch has its own bounded,
+/// byte-capped 64 MiB cache. The handle is the weather content's identity,
+/// so the grids and tables live and die with it: a dropped handle drops its
+/// caches, and a re-parse of a changed file is a new handle with its own.
+/// Every cache is bounded and single-flight: concurrent callers of one grid
+/// build it once, and only the most recently used values are retained
+/// strongly.
 #[derive(Debug)]
 pub struct ParsedWeather {
     series: Arc<WeatherTimeSeries>,
-    /// The resolved series per time grid, first-hour rule, start and
+    /// The resolved grids per time grid, first-hour rule, start and
     /// weather-year rule: the key holds all four (they choose the
     /// records the run's steps read), so blueprints on one grid share
     /// one copy. The four most recently used grids stay resident.
-    resampled: Mutex<VecDeque<(ResampleKey, Arc<WeatherTimeSeries>)>>,
+    resampled_grids: BoundedSingleFlightCache<ResampleKey, ResampledWeather>,
+    /// The explicit eager escape hatch's materialized series, bounded by
+    /// capacity and a 64 MiB strong-retention budget. A grid over budget
+    /// fails before insertion.
+    resampled_eager: BoundedSingleFlightCache<ResampleKey, Arc<WeatherTimeSeries>>,
     forcing: ForcingCache,
+    /// The lazy forcing grids for horizons whose eager table estimate exceeds
+    /// the 32 MiB limit, shared across dwellings on the same grid.
+    forcing_blocks: BoundedSingleFlightCache<ForcingKey, LazyForcingBlocks>,
     /// Full-year monthly mean dry-bulb temperatures (°C), computed on first
     /// demand and shared lock-free across every dwelling built from this
     /// handle.
@@ -380,6 +394,32 @@ type ResampleKey = (
 /// Period starts are caller-controlled keys, so retention must not grow
 /// with the number of periods evaluated over the handle's lifetime.
 const RESAMPLED_STRONG_CAPACITY: usize = 4;
+
+fn resampled_grid_cache() -> BoundedSingleFlightCache<ResampleKey, ResampledWeather> {
+    BoundedSingleFlightCache::new(
+        CacheConfig {
+            max_entries: RESAMPLED_STRONG_CAPACITY,
+            max_bytes: None,
+            prune_interval: 64,
+        },
+        |_| 0,
+    )
+}
+
+fn eager_series_weight(series: &Arc<WeatherTimeSeries>) -> usize {
+    series.estimated_memory_bytes().unwrap_or(usize::MAX)
+}
+
+fn resampled_eager_cache() -> BoundedSingleFlightCache<ResampleKey, Arc<WeatherTimeSeries>> {
+    BoundedSingleFlightCache::new(
+        CacheConfig {
+            max_entries: RESAMPLED_STRONG_CAPACITY,
+            max_bytes: Some(crate::weather::WEATHER_EAGER_LIMIT_BYTES),
+            prune_interval: 64,
+        },
+        eager_series_weight,
+    )
+}
 
 impl ParsedWeather {
     /// Parse the weather file from a path or from memory.
@@ -438,8 +478,10 @@ impl ParsedWeather {
         };
         Ok(Self {
             series: Arc::new(series),
-            resampled: Mutex::new(VecDeque::new()),
+            resampled_grids: resampled_grid_cache(),
+            resampled_eager: resampled_eager_cache(),
             forcing: ForcingCache::default(),
+            forcing_blocks: forcing_blocks_cache(),
             monthly_avg_dry_bulb_c: OnceLock::new(),
             source: source.clone(),
             provenance,
@@ -452,8 +494,10 @@ impl ParsedWeather {
     pub fn from_series(series: WeatherTimeSeries) -> Self {
         Self {
             series: Arc::new(series),
-            resampled: Mutex::new(VecDeque::new()),
+            resampled_grids: resampled_grid_cache(),
+            resampled_eager: resampled_eager_cache(),
             forcing: ForcingCache::default(),
+            forcing_blocks: forcing_blocks_cache(),
             monthly_avg_dry_bulb_c: OnceLock::new(),
             source: WeatherInput::Path(PathBuf::new()),
             provenance: None,
@@ -492,15 +536,41 @@ impl ParsedWeather {
             .get_or_init(|| self.series.monthly_avg_dry_bulb_c())
     }
 
-    /// The series resolved to the run's step, cached on the handle:
-    /// blueprints on the same time grid, first-hour rule, start and
-    /// weather-year rule share one copy while its grid is among the four
-    /// most recently used. The rule, the start and the weather year join
-    /// the key because they choose the records the run's steps read.
+    /// The resolved grid for one time grid, shared across every blueprint and
+    /// dwelling built from this handle. Hourly-to-sub-hour layouts stay lazy;
+    /// same-step and downsample layouts materialize.
     ///
     /// # Errors
     ///
     /// [`HaresError`] when the resample fails.
+    pub fn resampled_grid(
+        &self,
+        step_secs: u32,
+        first_hour: crate::weather::FirstHour,
+        start: chrono::NaiveDateTime,
+        weather_year: crate::weather::WeatherYear,
+    ) -> Result<Arc<ResampledWeather>, HaresError> {
+        let key = (step_secs, first_hour, start, weather_year);
+        self.resampled_grids.get_or_build(&key, || {
+            ResampledWeather::resample(
+                Arc::clone(&self.series),
+                step_secs,
+                first_hour,
+                start,
+                weather_year,
+            )
+            .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))
+        })
+    }
+
+    /// The series resolved to the run's step, cached on the handle: this is
+    /// the explicit eager escape hatch and enforces the 64 MiB eager limit.
+    /// Blueprints should request [`Self::resampled_grid`] so hourly-to-sub-hour
+    /// layouts stay lazy.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the resample fails or exceeds the eager limit.
     pub fn resampled(
         &self,
         step_secs: u32,
@@ -509,39 +579,12 @@ impl ParsedWeather {
         weather_year: crate::weather::WeatherYear,
     ) -> Result<Arc<WeatherTimeSeries>, HaresError> {
         let key = (step_secs, first_hour, start, weather_year);
-        let mut cached = self.resampled.lock().expect("resample cache");
-        if let Some(index) = cached.iter().position(|(cached_key, _)| cached_key == &key) {
-            let (_, series) = cached.remove(index).expect("the located cache entry");
-            cached.push_back((key, Arc::clone(&series)));
-            return Ok(series);
-        }
-        drop(cached);
-
-        let series = if self.series.meta.source_step_secs == step_secs {
-            // A request at the file's own step is the file's series: run the
-            // same fail-closed validation the full resample runs, then share
-            // the allocation instead of deep-cloning the series. The cache
-            // avoids rebuilding actual-year addressing on repeated requests.
-            self.series
-                .resample_precheck(step_secs, weather_year)
-                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?;
-            Arc::clone(&self.series)
-        } else {
-            Arc::new(
-                self.series
-                    .resample(step_secs, first_hour, start, weather_year)
-                    .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
-            )
-        };
-        let mut cached = self.resampled.lock().expect("resample cache");
-        // A concurrent caller may have published the same key while this
-        // resample ran. Keep one LRU entry per key in either case.
-        cached.retain(|(cached_key, _)| cached_key != &key);
-        cached.push_back((key, Arc::clone(&series)));
-        while cached.len() > RESAMPLED_STRONG_CAPACITY {
-            cached.pop_front();
-        }
-        Ok(series)
+        let holder = self.resampled_eager.get_or_build(&key, || {
+            let grid = self.resampled_grid(step_secs, first_hour, start, weather_year)?;
+            grid.materialize()
+                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))
+        })?;
+        Ok(Arc::clone(holder.as_ref()))
     }
 
     /// Where the file came from: the identity the shared-parse cache keys
@@ -573,6 +616,36 @@ impl ParsedWeather {
     ) -> Result<Arc<ForcingTable>, HaresError> {
         self.forcing.get_or_build(key, build)
     }
+
+    /// The bounded lazy forcing grid for one `key`, built once per key and
+    /// shared across every dwelling built from this handle on that grid.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the grid cannot be constructed.
+    pub fn forcing_blocks(
+        &self,
+        key: &ForcingKey,
+        build: impl FnOnce() -> Result<LazyForcingBlocks, HaresError>,
+    ) -> Result<Arc<LazyForcingBlocks>, HaresError> {
+        self.forcing_blocks.get_or_build(key, build)
+    }
+}
+
+/// The lazy forcing grid cache: bounded by capacity and the shared 32 MiB
+/// strong-retention budget. A lazy grid's weight is its four block slots of
+/// at most 900 forcing rows.
+fn forcing_blocks_cache() -> BoundedSingleFlightCache<ForcingKey, LazyForcingBlocks> {
+    BoundedSingleFlightCache::new(
+        CacheConfig {
+            max_entries: 4,
+            max_bytes: Some(crate::forcing::FORCING_EAGER_LIMIT_BYTES),
+            prune_interval: 64,
+        },
+        |blocks: &LazyForcingBlocks| {
+            blocks.max_retained_rows() * std::mem::size_of::<crate::forcing::ForcingRow>()
+        },
+    )
 }
 
 /// How many forcing tables one [`ForcingCache`] retains strongly: the
@@ -587,143 +660,43 @@ const FORCING_STRONG_CAPACITY: usize = 4;
 /// in-flight build.
 const FORCING_WEAK_PRUNE_INTERVAL: usize = 64;
 
-/// A key's forcing-cache entry: an in-flight build other callers wait on,
-/// or a weak handle to the published table. The table is held strongly in
-/// [`ForcingCacheState::recent`], so a ready entry whose weak has died is
-/// a table no owner kept: the next caller rebuilds it.
-#[derive(Debug, Clone)]
-enum ForcingEntry {
-    InFlight(Arc<InFlight>),
-    Ready(Weak<ForcingTable>),
-}
-
 /// The bounded single-flight cache of forcing tables on one
 /// [`ParsedWeather`] handle: one build per key however many concurrent
-/// callers request it, and at most [`FORCING_STRONG_CAPACITY`] tables
-/// retained strongly. The entries map keys to a weak reference (a ready
-/// table) or an in-flight signal, and `recent` holds the strong
-/// references, most recently used last, so a table no dwelling holds and
-/// that has fallen out of `recent` is freed even though its key stays in
-/// the map until the next sweep.
-#[derive(Debug, Default)]
+/// callers request it, and at most [`FORCING_STRONG_CAPACITY`] tables or
+/// 32 MiB of table payload retained strongly. A table no dwelling holds
+/// and that has fallen out of the retained set is freed even before its
+/// dead weak entry is pruned.
+#[derive(Debug)]
 struct ForcingCache {
-    state: Mutex<ForcingCacheState>,
+    cache: BoundedSingleFlightCache<ForcingKey, ForcingTable>,
 }
 
-#[derive(Debug, Default)]
-struct ForcingCacheState {
-    entries: HashMap<ForcingKey, ForcingEntry>,
-    recent: VecDeque<(ForcingKey, Arc<ForcingTable>)>,
-    inserts_since_prune: usize,
+impl Default for ForcingCache {
+    fn default() -> Self {
+        Self {
+            cache: BoundedSingleFlightCache::new(
+                CacheConfig {
+                    max_entries: FORCING_STRONG_CAPACITY,
+                    max_bytes: Some(crate::forcing::FORCING_EAGER_LIMIT_BYTES),
+                    prune_interval: FORCING_WEAK_PRUNE_INTERVAL,
+                },
+                |table| table.size_bytes(),
+            ),
+        }
+    }
 }
 
 impl ForcingCache {
-    /// The table for `key`, built by `build` exactly once while no caller
-    /// can race a second build of the same key. `build` runs outside the
-    /// cache lock. A build that returns `Err` caches nothing and wakes the
-    /// waiters to retry; a build that panics removes its slot and wakes
-    /// the waiters before the panic resumes, so no waiter hangs.
     fn get_or_build(
         &self,
         key: &ForcingKey,
         build: impl FnOnce() -> Result<ForcingTable, HaresError>,
     ) -> Result<Arc<ForcingTable>, HaresError> {
-        loop {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.entries.get(key).cloned() {
-                Some(ForcingEntry::Ready(weak)) => match weak.upgrade() {
-                    Some(table) => {
-                        state.promote(key.clone(), Arc::clone(&table));
-                        return Ok(table);
-                    }
-                    // The table died while its key stayed cached: claim the
-                    // build for this key.
-                    None => {
-                        state.entries.remove(key);
-                    }
-                },
-                Some(ForcingEntry::InFlight(in_flight)) => {
-                    drop(state);
-                    in_flight.wait();
-                    continue;
-                }
-                None => {}
-            }
-            let in_flight = Arc::new(InFlight::new());
-            state
-                .entries
-                .insert(key.clone(), ForcingEntry::InFlight(Arc::clone(&in_flight)));
-            drop(state);
-            return self.lead(key, in_flight, build);
-        }
-    }
-
-    /// Performs the leader's build and publishes its outcome: the table is
-    /// stored weakly for the waiters and strongly in `recent`, a failure
-    /// removes the slot so a retry rebuilds, and a panic removes the slot
-    /// before the panic resumes.
-    fn lead(
-        &self,
-        key: &ForcingKey,
-        in_flight: Arc<InFlight>,
-        build: impl FnOnce() -> Result<ForcingTable, HaresError>,
-    ) -> Result<Arc<ForcingTable>, HaresError> {
-        let outcome = panic::catch_unwind(AssertUnwindSafe(build));
-        match outcome {
-            Ok(Ok(table)) => {
-                crate::forcing::FORCING_COMPUTATIONS.fetch_add(1, Ordering::Relaxed);
-                let table = Arc::new(table);
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state
-                    .entries
-                    .insert(key.clone(), ForcingEntry::Ready(Arc::downgrade(&table)));
-                state.promote(key.clone(), Arc::clone(&table));
-                state.inserts_since_prune += 1;
-                if state.inserts_since_prune >= FORCING_WEAK_PRUNE_INTERVAL {
-                    state.inserts_since_prune = 0;
-                    state.prune_dead_ready();
-                }
-                drop(state);
-                in_flight.finish();
-                Ok(table)
-            }
-            Ok(Err(err)) => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.entries.remove(key);
-                drop(state);
-                in_flight.finish();
-                Err(err)
-            }
-            Err(payload) => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.entries.remove(key);
-                drop(state);
-                in_flight.finish();
-                panic::resume_unwind(payload);
-            }
-        }
-    }
-}
-
-impl ForcingCacheState {
-    /// Moves `key` to the most-recently-used position and drops the oldest
-    /// strong reference when the retained set is full. `recent` holds at
-    /// most one entry per key.
-    fn promote(&mut self, key: ForcingKey, table: Arc<ForcingTable>) {
-        self.recent.retain(|(existing, _)| existing != &key);
-        self.recent.push_back((key, table));
-        while self.recent.len() > FORCING_STRONG_CAPACITY {
-            self.recent.pop_front();
-        }
-    }
-
-    /// Removes ready entries whose table no owner kept. In-flight builds
-    /// are never removed: a waiter still needs the slot's signal.
-    fn prune_dead_ready(&mut self) {
-        self.entries.retain(|_, entry| match entry {
-            ForcingEntry::InFlight(_) => true,
-            ForcingEntry::Ready(weak) => weak.strong_count() > 0,
-        });
+        self.cache.get_or_build(key, || {
+            let table = build()?;
+            crate::forcing::FORCING_COMPUTATIONS.fetch_add(1, Ordering::Relaxed);
+            Ok(table)
+        })
     }
 }
 
@@ -2799,6 +2772,44 @@ mod tests {
             "dropping the weather handle releases every cached series"
         );
     }
+    /// The explicit eager escape hatch fails closed above 64 MiB without
+    /// retaining the over-budget grid, while the internal lazy grid for the
+    /// same key still resolves and shares.
+    #[test]
+    fn eager_resample_over_budget_fails_closed_and_leaves_the_lazy_grid() {
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        ))
+        .expect("the weather parses");
+        let start = NaiveDateTime::parse_from_str("2023-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("the start parses");
+        let first_hour = crate::weather::FirstHour::Hour24;
+        let typical = crate::weather::WeatherYear::Typical;
+
+        for _ in 0..2 {
+            let err = weather
+                .resampled(1, first_hour, start, typical)
+                .expect_err("a full-year 1 s eager grid exceeds 64 MiB");
+            assert!(
+                err.to_string().contains("64 MiB"),
+                "the error names the eager limit: {err}"
+            );
+        }
+        let grid = weather
+            .resampled_grid(1, first_hour, start, typical)
+            .expect("the internal grid stays lazy");
+        assert!(grid.is_hourly_blocks());
+        assert_eq!(grid.len(), weather.series().len() * 3600);
+        assert!(
+            grid.estimated_materialized_bytes()
+                .is_some_and(|bytes| bytes > crate::weather::WEATHER_EAGER_LIMIT_BYTES),
+            "the same grid's eager estimate exceeds the limit"
+        );
+        let again = weather
+            .resampled_grid(1, first_hour, start, typical)
+            .expect("the grid cache hits");
+        assert!(Arc::ptr_eq(&grid, &again));
+    }
 
     /// A request at the file's own step shares the source series by
     /// pointer instead of deep-cloning it, and an invalid request fails
@@ -3008,8 +3019,8 @@ mod tests {
         assert_eq!(after, before, "the regeneration parses no input");
         assert_eq!(
             first_steps - second.schedule.schedule().len(),
-            12,
-            "the schedule covers the new span (3 h fewer at 900 s)"
+            3,
+            "the schedule covers the new span (3 h fewer in compact hourly rows)"
         );
         assert!(!Arc::ptr_eq(&first.schedule, &second.schedule));
         assert!(Arc::ptr_eq(&first.hpxml, &second.hpxml));
@@ -3067,311 +3078,77 @@ mod tests {
         }
     }
 
-    fn tagged_forcing_table(marker: f64) -> ForcingTable {
-        ForcingTable::from_rows(vec![crate::forcing::ForcingRow {
-            humidity_ratio: marker,
-            wet_bulb_c: marker,
-            enthalpy_j_kg: marker,
+    /// The forcing cache's strong retention is bounded by the 32 MiB total
+    /// byte budget: two 17 MiB tables leave the newest retained, and a single
+    /// over-budget table is returned without being pinned.
+    #[test]
+    fn forcing_cache_bounds_strong_retention_by_total_bytes() {
+        let _counter_guard = crate::forcing::FORCING_TEST_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        ))
+        .expect("the weather parses");
+        let row = crate::forcing::ForcingRow {
+            humidity_ratio: 0.0,
+            wet_bulb_c: 0.0,
+            enthalpy_j_kg: 0.0,
             day_of_year: 1,
             weather_row_idx: 0,
-            solar_altitude_deg: marker,
-            solar_azimuth_deg: marker,
-            mains_temp_c: marker,
+            solar_altitude_deg: 0.0,
+            solar_azimuth_deg: 0.0,
+            mains_temp_c: 0.0,
             #[cfg(feature = "observe")]
             raw_day_of_year: 1,
             #[cfg(feature = "observe")]
             utc_day_of_year: 1,
-        }])
-    }
-
-    /// A leader's build error wakes waiters that joined its in-flight slot,
-    /// caches nothing, and lets the woken waiter rebuild successfully.
-    #[test]
-    fn forcing_cache_builder_error_wakes_waiters_and_allows_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let cache = Arc::new(ForcingCache::default());
-        let key = forcing_key_marker(1);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (follower_tx, follower_rx) = mpsc::channel();
-
-        let leader_cache = Arc::clone(&cache);
-        let leader_attempts = Arc::clone(&attempts);
-        let leader_key = key.clone();
-        let leader = thread::spawn(move || {
-            leader_cache.get_or_build(&leader_key, || {
-                leader_attempts.fetch_add(1, Ordering::SeqCst);
-                in_build_tx.send(()).expect("announce the build");
-                release_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("release the leader");
-                Err(HaresError::Io("injected build failure".to_string()))
-            })
-        });
-
-        in_build_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the leader is in its build");
-        let in_flight = {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.entries.get(&key) {
-                Some(ForcingEntry::InFlight(in_flight)) => Arc::clone(in_flight),
-                _ => panic!("the leader's build is in flight"),
-            }
         };
-        let owners_before = Arc::strong_count(&in_flight);
+        let row_bytes = std::mem::size_of::<crate::forcing::ForcingRow>();
+        let half_budget_rows = (17 * 1024 * 1024) / row_bytes;
+        let over_budget_rows = (34 * 1024 * 1024) / row_bytes;
+        let before = crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed);
 
-        let follower_cache = Arc::clone(&cache);
-        let follower_attempts = Arc::clone(&attempts);
-        let follower_key = key.clone();
-        let follower = thread::spawn(move || {
-            let result = follower_cache.get_or_build(&follower_key, || {
-                follower_attempts.fetch_add(1, Ordering::SeqCst);
-                Ok(tagged_forcing_table(7.0))
-            });
-            follower_tx
-                .send(result)
-                .expect("report the follower result");
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let follower_joined = loop {
-            if Arc::strong_count(&in_flight) > owners_before {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::yield_now();
-        };
-
-        release_tx.send(()).expect("release the leader");
-
-        let leader_result = leader.join().expect("the leader joins");
-        let message = leader_result
-            .expect_err("the leader's build error propagates to its caller")
-            .to_string();
-        assert!(
-            message.contains("injected build failure"),
-            "the error keeps its cause: {message}"
-        );
-        let follower_table = follower_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the follower wakes after the leader error")
-            .expect("the retry succeeds after the failed build");
-        follower.join().expect("the follower joins");
-
-        assert!(
-            follower_joined,
-            "the follower must join the in-flight slot before the leader is released"
-        );
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "the failed build caches nothing: the retry runs a second attempt"
-        );
-        assert_eq!(
-            follower_table.row(0).humidity_ratio.to_bits(),
-            7.0f64.to_bits()
-        );
-    }
-
-    /// A leader's build panic wakes waiters that joined its in-flight slot,
-    /// removes the slot before resuming the panic, and lets the woken waiter
-    /// rebuild successfully instead of hanging.
-    #[test]
-    fn forcing_cache_builder_panic_wakes_waiters_and_allows_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let cache = Arc::new(ForcingCache::default());
-        let key = forcing_key_marker(2);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (follower_tx, follower_rx) = mpsc::channel();
-
-        let leader_cache = Arc::clone(&cache);
-        let leader_attempts = Arc::clone(&attempts);
-        let leader_key = key.clone();
-        let leader = thread::spawn(move || {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                leader_cache.get_or_build(&leader_key, || {
-                    leader_attempts.fetch_add(1, Ordering::SeqCst);
-                    in_build_tx.send(()).expect("announce the build");
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("release the leader");
-                    panic!("injected build panic");
+        for marker in [101u32, 102] {
+            let key = forcing_key_marker(marker);
+            let table = weather
+                .forcing_table(&key, || {
+                    Ok(ForcingTable::from_rows(vec![row; half_budget_rows]))
                 })
-            }))
-        });
-
-        in_build_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the leader is in its build");
-        let in_flight = {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.entries.get(&key) {
-                Some(ForcingEntry::InFlight(in_flight)) => Arc::clone(in_flight),
-                _ => panic!("the leader's build is in flight"),
-            }
-        };
-        let owners_before = Arc::strong_count(&in_flight);
-
-        let follower_cache = Arc::clone(&cache);
-        let follower_attempts = Arc::clone(&attempts);
-        let follower_key = key.clone();
-        let follower = thread::spawn(move || {
-            let result = follower_cache.get_or_build(&follower_key, || {
-                follower_attempts.fetch_add(1, Ordering::SeqCst);
-                Ok(tagged_forcing_table(11.0))
-            });
-            follower_tx
-                .send(result)
-                .expect("report the follower result");
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let follower_joined = loop {
-            if Arc::strong_count(&in_flight) > owners_before {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::yield_now();
-        };
-
-        release_tx.send(()).expect("release the leader");
-
-        assert!(
-            leader.join().expect("the leader thread joins").is_err(),
-            "the build panic propagates to its caller"
-        );
-        let follower_table = follower_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the follower wakes after the leader panic")
-            .expect("the retry succeeds after the panicked build");
-        follower.join().expect("the follower joins");
-
-        assert!(
-            follower_joined,
-            "the follower must join the in-flight slot before the leader is released"
-        );
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "the panic cached nothing: the retry runs a second attempt"
-        );
-        assert_eq!(
-            follower_table.row(0).humidity_ratio.to_bits(),
-            11.0f64.to_bits()
-        );
-    }
-
-    /// The amortised prune sweeps dead weak entries at the prune interval
-    /// while preserving strongly retained recent tables, externally held
-    /// tables, and in-flight slots.
-    #[test]
-    fn forcing_cache_prune_reclaims_dead_entries_and_keeps_live_and_in_flight() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let cache = Arc::new(ForcingCache::default());
-        let held_key = forcing_key_marker(0);
-        let held = cache
-            .get_or_build(&held_key, || Ok(tagged_forcing_table(1.0)))
-            .expect("the held table");
-
-        let in_flight_key = forcing_key_marker(1);
-        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let in_flight_cache = Arc::clone(&cache);
-        let in_flight_thread_key = in_flight_key.clone();
-        let in_flight_thread = thread::spawn(move || {
-            in_flight_cache.get_or_build(&in_flight_thread_key, || {
-                in_build_tx.send(()).expect("announce the in-flight build");
-                release_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("release the in-flight build");
-                Ok(tagged_forcing_table(2.0))
-            })
-        });
-
-        in_build_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the in-flight entry is installed");
-
-        // Publish FORCING_WEAK_PRUNE_INTERVAL - 2 transient keys (total
-        // publications = FORCING_WEAK_PRUNE_INTERVAL - 1), so prune has not
-        // fired yet.
-        for offset in 0..(FORCING_WEAK_PRUNE_INTERVAL - 2) {
-            let key = forcing_key_marker(2 + offset as u32);
-            drop(
-                cache
-                    .get_or_build(&key, || Ok(tagged_forcing_table(3.0)))
-                    .expect("a transient table"),
-            );
-        }
-
-        {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(
-                state.entries.len(),
-                FORCING_WEAK_PRUNE_INTERVAL,
-                "before the prune interval, held + in-flight + transient entries all remain"
-            );
-        }
-
-        // The next publication hits FORCING_WEAK_PRUNE_INTERVAL and triggers
-        // prune_dead_ready.
-        let trigger_key = forcing_key_marker(FORCING_WEAK_PRUNE_INTERVAL as u32);
-        drop(
-            cache
-                .get_or_build(&trigger_key, || Ok(tagged_forcing_table(4.0)))
-                .expect("the prune-triggering table"),
-        );
-
-        {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(
-                state.entries.len(),
-                FORCING_STRONG_CAPACITY + 2,
-                "prune reclaims dead weak entries and retains recent + held + in-flight"
-            );
+                .expect("the 17 MiB table builds");
             assert!(
-                matches!(
-                    state.entries.get(&in_flight_key),
-                    Some(ForcingEntry::InFlight(_))
-                ),
-                "prune must never remove an in-flight slot"
+                table.size_bytes() <= crate::forcing::FORCING_EAGER_LIMIT_BYTES,
+                "one 17 MiB table fits the per-table limit"
             );
+            drop(table);
         }
-
-        let again = cache
-            .get_or_build(&held_key, || Ok(tagged_forcing_table(9.0)))
-            .expect("the held table survives the prune");
-        assert!(
-            Arc::ptr_eq(&held, &again),
-            "the externally held table is still served after the prune"
+        assert_eq!(
+            crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before,
+            1,
+            "the total byte budget retains only the newest 17 MiB table"
         );
 
-        release_tx.send(()).expect("release the in-flight build");
+        let over_key = forcing_key_marker(103);
+        let over_table = weather
+            .forcing_table(&over_key, || {
+                Ok(ForcingTable::from_rows(vec![row; over_budget_rows]))
+            })
+            .expect("the over-budget table is returned to its caller");
         assert!(
-            in_flight_thread
-                .join()
-                .expect("the in-flight thread joins")
-                .is_ok(),
-            "the in-flight build finishes cleanly"
+            over_table.size_bytes() > crate::forcing::FORCING_EAGER_LIMIT_BYTES,
+            "the fixture table is over 32 MiB"
+        );
+        drop(over_table);
+        assert_eq!(
+            crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before,
+            1,
+            "an over-budget table is never retained strongly"
+        );
+        drop(weather);
+        assert_eq!(
+            crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before,
+            0,
+            "dropping the handle releases every retained table"
         );
     }
 

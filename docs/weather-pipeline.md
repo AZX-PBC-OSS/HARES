@@ -9,7 +9,9 @@ per-timestep environmental state to equipment and solvers.
 
 ```
 hares-input/src/
+├── cache.rs            Bounded single-flight cache shared by weather and forcing grids
 ├── epw.rs              EPW file parser, sky temp, ground temp models
+├── forcing.rs          Surface-independent forcing table and lazy block builder
 ├── psm3.rs             NREL PSM3/NSRDB CSV parser (5/15/30/60-min native solar)
 └── weather.rs          WeatherTimeSeries, WeatherFormat dispatch, resampling
 
@@ -145,8 +147,15 @@ let temp = series.get(WeatherField::DryBulbC, timestep_idx);
 ```
 
 After EPW parse, fields are hourly (8760/8784 entries). PSM3 data retains its
-native resolution. Both use the same column-major structure. Resampling (see
-below) converts to the simulation timestep before the run begins.
+native resolution. Both use the same column-major structure. At construction
+the environment resolves the source into a `ResampledWeather` grid: same-step
+reads and downsampled runs materialize their rows, while hourly files at
+sub-hour steps use the lazy hourly layout, which computes the canonical
+interpolated row on demand and caches up to four 900-row blocks shared across
+dwellings. The explicit eager `ParsedWeather::resampled` and
+`ResampledWeather::materialize` paths fail closed when their estimated
+materialized payload exceeds 64 MiB; `resample_weather` applies the same
+64 MiB bound to its output batch before allocating.
 
 ---
 
@@ -154,8 +163,11 @@ below) converts to the simulation timestep before the run begins.
 
 `WeatherTimeSeries::resample(target_step_secs, first_hour, start, weather_year)`
 converts source data to the simulation timestep. No-op when source and
-target resolution match. The rules follow EnergyPlus's own weather
-handling (`WeatherManager.cc`), not a curve fit:
+target resolution match. `ResampledWeather` applies the same canonical rules
+without materializing every sub-hour row up front, using lazy hourly blocks
+bounded at four 900-row slots per grid; the explicit eager path enforces the
+64 MiB payload limit. The rules follow EnergyPlus's own weather handling
+(`WeatherManager.cc`), not a curve fit:
 
 | Case                                   | Algorithm                                                                                                                               |
 |----------------------------------------|-----------------------------------------------------------------------------------------------------------------------------------------|
@@ -213,7 +225,12 @@ in five sequential steps.
 
 ### Step 1: Weather Lookup + Psychrometrics
 
-Direct index into `WeatherTimeSeries` for all stored fields. Derived quantities
+Read the step's canonical row from `ResampledWeather` (materialized or lazy
+hourly blocks). Surface-independent forcing (humidity ratio, wet bulb,
+enthalpy, day of year, solar position, mains temperature) comes from an eager
+table when its estimated size is within 32 MiB, otherwise from bounded lazy
+forcing blocks of 900 rows; both are shared per weather handle and time grid,
+and `resample_weather` evaluates through the same path. Derived quantities are
 computed from dry-bulb, dew-point, and pressure:
 
 **Humidity ratio** (from dew-point):
@@ -281,7 +298,10 @@ step lands on Feb 29 and an explicit table's Feb 29 rows are unread.
 
 - **`SyntheticAnnual`** (index-only CSV or generated default): 365-day calendar
   addressing from the step's date and time, with February 29 sharing March 1's
-  address and the cycle wrapping at the year end.
+  address and the cycle wrapping at the year end. Generated schedules store
+  compact hourly source rows for valid sub-hour intervals;
+  `schedule_upsample_factor` holds each source row across its run steps before
+  the column read, preserving the same per-step values.
 - **`ExplicitOffsetAware`**: elapsed UTC seconds from the table's first
   timestamp, divided by the sim step to the row.
 - **`ExplicitLocalNaive`**: elapsed local standard-time seconds from the
@@ -343,7 +363,9 @@ The +6°F offset accounts for ground buffering above outdoor average.
 |------|---------|
 | `hares-input/src/epw.rs` | EPW parser, Clark-Allen sky temp, DOE-2 ground temp |
 | `hares-input/src/psm3.rs` | PSM3/NSRDB parser, sub-hourly native solar |
-| `hares-input/src/weather.rs` | WeatherTimeSeries, WeatherFormat dispatch, resampling |
+| `hares-input/src/weather.rs` | WeatherTimeSeries, WeatherFormat dispatch, resampling, lazy hourly blocks |
+| `hares-input/src/forcing.rs` | Surface-independent forcing table and lazy block builder |
+| `hares-input/src/cache.rs` | Bounded single-flight cache shared by weather and forcing grids |
 | `hares-core/src/environment.rs` | EnvironmentManager, offset alignment, DST schedule indexing |
 | `hares-physics/src/solar.rs` | Solar position (Spencer), Perez tilted irradiance |
 | `hares-physics/src/psychrometrics.rs` | Humidity ratio, wet-bulb, enthalpy |

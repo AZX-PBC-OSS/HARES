@@ -374,11 +374,11 @@ fn hourly_blueprint_reuses_the_parsed_weather_and_shares_derived_columns() {
     let blueprint = DwellingBlueprint::from_config(cz4a_config_at_step(start_at(), 3600, 3600))
         .expect("the blueprint builds");
 
+    let resampled = blueprint.resampled_weather();
     assert!(
-        Arc::ptr_eq(
-            &blueprint.inputs().weather.series(),
-            &blueprint.resampled_weather()
-        ),
+        resampled
+            .materialized_series()
+            .is_some_and(|series| Arc::ptr_eq(&blueprint.inputs().weather.series(), series)),
         "a same-step resample reuses the parsed weather series' allocation"
     );
 

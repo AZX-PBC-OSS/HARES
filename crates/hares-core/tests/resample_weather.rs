@@ -399,3 +399,58 @@ fn resample_weather_rejects_unphysical_site_coordinates_and_utc_offset() {
         );
     }
 }
+
+/// The explicit eager `resample_weather` escape hatch fails closed before
+/// allocating an over-64-MiB weather grid.
+#[test]
+fn resample_weather_rejects_an_eager_grid_over_64_mib() {
+    let site = resolved_site();
+    let mut cfg = config(1);
+    cfg.duration = Duration::days(365);
+    let error = resample_weather(
+        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &site,
+        &cfg,
+    )
+    .expect_err("a full-year 1 s eager grid exceeds 64 MiB");
+    assert!(
+        error.to_string().contains("64 MiB"),
+        "the error names the eager limit: {error}"
+    );
+}
+
+/// The eager guard bounds the returned output batch, not the full
+/// source-year grid: a two-day 1 s request over an hourly weather file
+/// fits the 64 MiB output limit and succeeds.
+#[test]
+fn resample_weather_accepts_a_small_one_second_output_batch() {
+    let site = resolved_site();
+    let mut cfg = config(1);
+    cfg.duration = Duration::hours(48);
+    let batch = resample_weather(
+        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &site,
+        &cfg,
+    )
+    .expect("a two-day 1 s output batch is under 64 MiB");
+    assert_eq!(batch.num_rows(), 48 * 3600);
+}
+
+/// A typical-year horizon long enough to exceed the 64 MiB output payload
+/// is rejected even when the source-year grid is small.
+#[test]
+fn resample_weather_rejects_an_eager_output_batch_over_64_mib() {
+    let site = resolved_site();
+    let mut cfg = config(900);
+    cfg.duration = Duration::days(22 * 365);
+    let error = resample_weather(
+        &hares_input::WeatherInput::Path(fixture_dir().join("weather.epw")),
+        &site,
+        &cfg,
+    )
+    .expect_err("the 22-year 900 s output batch exceeds 64 MiB");
+    assert!(
+        error.to_string().contains("64 MiB"),
+        "the error names the eager limit: {error}"
+    );
+}

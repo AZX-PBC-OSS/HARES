@@ -610,7 +610,7 @@ graph TD
     AGG --> OUT["PyFleetResult<br/>aggregate + covered_weight + homes"]
 ```
 
-Individual dwellings are fully independent (no shared mutable state), enabling linear scaling with Rayon thread pools.
+Each dwelling's simulation state is independent and no dwelling mutates another's state, enabling parallel scaling with Rayon thread pools. Parsed inputs and bounded weather/forcing caches may be shared across dwellings through synchronized single-flight caches, which deduplicate parsing and block materialization without introducing order-dependent simulation state.
 
 ---
 
@@ -755,8 +755,9 @@ impl PortSlots {
 Time-series data is stored column-major with O(1) per-field access:
 
 ```rust
-// Weather: one Vec<f64> per field, indexed by timestep
-let outdoor_temp = self.weather.dry_bulb_c[weather_idx];
+// Weather: source rows are one Vec<f64> per field; the environment reads the
+// canonical resampled row (materialized or computed from a lazy hourly block)
+let weather_row = resampled_weather.row_at(weather_idx);
 
 // Schedule: one Vec<f64> per column, indexed by timestep
 let schedule_values = self.schedule.columns
@@ -765,8 +766,8 @@ let schedule_values = self.schedule.columns
     .collect::<Vec<_>>();          // single small allocation (~20 columns)
 ```
 
-- Weather fields (dry-bulb, humidity, irradiance, wind) are separate contiguous arrays for cache locality
-- Schedule values produce one small `Vec` per timestep (unavoidable for `EnvironmentState` construction)
+- Weather fields (dry-bulb, humidity, irradiance, wind) are separate contiguous arrays for cache locality; sub-hourly runs cache at most four 900-row lazy weather blocks and four 900-row lazy forcing blocks per grid
+- Schedule values produce one small `Vec` per timestep (unavoidable for `EnvironmentState` construction); generated sub-hour schedules store compact hourly rows and expand through zero-order hold
 - Annual weather wraps via `(step + offset) % len` for multi-year simulations
 
 ### Solar Irradiance: Lazy per-Surface Computation
@@ -848,7 +849,7 @@ heap allocations and never rebuilds the A-matrix.
 | Thermal solver `last_u` | 1x DVector | 0 (clone_from reuses capacity) |
 | Thermal solver `latent_buf` | 1x HashMap | 0 (take + clear) |
 | Port accumulators | 1x per zone/loop | 0 (zero in-place) |
-| Weather lookup | column Vecs at parse time | 0 (direct index) |
+| Weather/forcing lookup | source columns at parse time; bounded lazy block caches | 0 (direct read or cached block row) |
 | Schedule payload | column Vecs at parse time | 1x small Vec (~20 elements) |
 | Solar irradiance | surface list at init | 1x Vec (n_surfaces, typically 4-8) |
 | Config index maps | HashMaps at init | 0 (read-only) |
@@ -865,4 +866,4 @@ heap allocations and never rebuilds the A-matrix.
 6. **Zero hot-path allocation** -- Pre-allocated buffer swap, fixed-size stack arrays, column-major indexed lookup, lazy per-surface computation
 7. **Deterministic & checkpointable** -- ChaCha8 RNG seeding, postcard-serializable equipment state, full checkpoint/restore support
 8. **Extensible solvers** -- Custom `DomainSolver` implementations can be registered at runtime without modifying core
-9. **Fleet parallelism** -- Dwellings are fully independent; Rayon enables linear scaling across cores
+9. **Fleet parallelism** -- Dwelling simulation state is independent; Rayon enables parallel scaling across cores. Parsed inputs and bounded weather/forcing caches may be shared across dwellings and are synchronized

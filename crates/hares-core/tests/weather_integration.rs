@@ -1341,3 +1341,152 @@ fn window_missing_azimuth_returns_error() {
         }
     }
 }
+
+/// Compare every weather scalar and irradiance slot on bits between a lazy
+/// hourly-block manager and a manager whose series was eagerly resampled at
+/// the same step, across an IANA spring-forward transition and every
+/// resolution through 1 s.
+#[test]
+fn lazy_and_eager_environment_updates_match_bitwise_across_resolutions_and_dst() {
+    let start = DateTime::parse_from_rfc3339("2024-03-10T01:30:00-07:00")
+        .expect("valid DST transition start");
+    for step_secs in [900i64, 300, 60, 1] {
+        let source = synthetic_weather();
+        let eager_series = source
+            .resample(
+                step_secs as u32,
+                hares_input::FirstHour::Hour24,
+                start.naive_local(),
+                hares_input::WeatherYear::Typical,
+            )
+            .expect("the eager resample succeeds");
+        let mut schedule = minimal_schedule();
+        schedule.columns[0] =
+            ScheduleColumn::from_values((0..24).map(|hour| (hour as f64) / 24.0).collect());
+        let building = minimal_building();
+        let mut lazy = EnvironmentManager::new(
+            source,
+            schedule.clone(),
+            &building,
+            StdDuration::from_secs(step_secs as u64),
+            start,
+            Some("America/Denver"),
+        )
+        .expect("the lazy manager builds");
+        let mut eager = EnvironmentManager::new(
+            eager_series,
+            schedule,
+            &building,
+            StdDuration::from_secs(step_secs as u64),
+            start,
+            Some("America/Denver"),
+        )
+        .expect("the eager manager builds");
+        let mut clock = SimClock::new(start, Duration::seconds(step_secs), Duration::hours(2));
+        let steps = 2 * 3600 / step_secs;
+        let mut saw_dst = false;
+        for step in 0..steps {
+            let lazy_env = lazy.update(&clock, &[]).expect("lazy update");
+            let eager_env = eager.update(&clock, &[]).expect("eager update");
+            saw_dst |= lazy_env.dst_offset_secs != 0;
+            assert_eq!(
+                lazy_env.dst_offset_secs, eager_env.dst_offset_secs,
+                "step {step}: dst offset"
+            );
+            assert_weather_bits_equal(&lazy_env.weather, &eager_env.weather, step_secs, step);
+            let lazy_payload = lazy_env
+                .domains
+                .schedule
+                .get()
+                .expect("the schedule payload")
+                .custom_payload
+                .clone()
+                .expect("schedule payload exists");
+            let eager_payload = eager_env
+                .domains
+                .schedule
+                .get()
+                .expect("the schedule payload")
+                .custom_payload
+                .clone()
+                .expect("schedule payload exists");
+            assert_eq!(
+                lazy_payload, eager_payload,
+                "step {step}: schedule payload at {step_secs} s"
+            );
+            clock.next();
+        }
+        assert!(
+            saw_dst,
+            "the run crossed the IANA spring-forward transition"
+        );
+    }
+}
+
+fn assert_weather_bits_equal(
+    lazy: &hares_types::WeatherState,
+    eager: &hares_types::WeatherState,
+    step_secs: i64,
+    step: i64,
+) {
+    macro_rules! same_bits {
+        ($field:ident) => {
+            assert_eq!(
+                lazy.$field.to_bits(),
+                eager.$field.to_bits(),
+                "step {step} at {step_secs} s: {}",
+                stringify!($field)
+            );
+        };
+    }
+    same_bits!(outdoor_temp_c);
+    same_bits!(outdoor_humidity_ratio);
+    same_bits!(outdoor_wet_bulb_c);
+    same_bits!(outdoor_enthalpy_j_kg);
+    same_bits!(wind_speed_m_s);
+    same_bits!(wind_dir_deg);
+    same_bits!(ground_temp_c);
+    same_bits!(sky_temp_c);
+    same_bits!(pressure_kpa);
+    same_bits!(ghi_w_m2);
+    same_bits!(dni_w_m2);
+    same_bits!(dhi_w_m2);
+    same_bits!(solar_altitude_deg);
+    same_bits!(solar_azimuth_deg);
+    same_bits!(mains_temp_c);
+    same_bits!(rainfall_m);
+    same_bits!(ground_albedo);
+    same_bits!(ground_t_mean_c);
+    same_bits!(ground_t_amplitude_c);
+    same_bits!(ground_phase_day);
+    same_bits!(day_of_year);
+    assert_eq!(lazy.solar_irradiance.len(), eager.solar_irradiance.len());
+    for (index, (lazy_surface, eager_surface)) in lazy
+        .solar_irradiance
+        .iter()
+        .zip(&eager.solar_irradiance)
+        .enumerate()
+    {
+        assert_eq!(lazy_surface.surface_id, eager_surface.surface_id);
+        assert_eq!(
+            lazy_surface.direct_w_m2.to_bits(),
+            eager_surface.direct_w_m2.to_bits(),
+            "step {step} at {step_secs} s surface {index} direct"
+        );
+        assert_eq!(
+            lazy_surface.diffuse_w_m2.to_bits(),
+            eager_surface.diffuse_w_m2.to_bits(),
+            "step {step} at {step_secs} s surface {index} diffuse"
+        );
+        assert_eq!(
+            lazy_surface.reflected_w_m2.to_bits(),
+            eager_surface.reflected_w_m2.to_bits(),
+            "step {step} at {step_secs} s surface {index} reflected"
+        );
+        assert_eq!(
+            lazy_surface.angle_of_incidence_rad.to_bits(),
+            eager_surface.angle_of_incidence_rad.to_bits(),
+            "step {step} at {step_secs} s surface {index} aoi"
+        );
+    }
+}

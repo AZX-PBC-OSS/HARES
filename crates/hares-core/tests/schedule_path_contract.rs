@@ -52,10 +52,15 @@ fn project_root() -> PathBuf {
 /// fixed-date daylight saving rule's `+1 h` shift of the final step stays
 /// inside the table instead of wrapping to January. The tail rows are
 /// beyond the run's end and no standard-time read addresses them, so
-/// every column the run reads is bitwise unchanged.
+/// every column the run reads is bitwise unchanged. The sixth move is the
+/// compact default schedule generation: a valid sub-hour interval now
+/// generates the hourly source rows at 3600 s and the environment's upsample
+/// factor supplies the zero-order hold, so the table carries 24 hourly rows
+/// per day instead of 96 fifteen-minute copies; every step reads the same
+/// profile value bitwise.
 /// The generation path must stay bitwise-equal to it.
 const GENERATED_SCHEDULE_DIGEST: &str =
-    "2cf1b702db89f47cb18d1e31e7d28d93c46854a2db7815100d20268e9334e21d";
+    "6346f24574faa8ee13494098cca0da6970467184d4587998e84c41d7a756fdd9";
 
 fn generated_schedule_config(schedule_path: Option<PathBuf>) -> DwellingConfig {
     let start_time = denver_offset::denver_offset()

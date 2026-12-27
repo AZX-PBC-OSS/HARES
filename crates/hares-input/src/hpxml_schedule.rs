@@ -55,10 +55,13 @@ const DST_TAIL_SECS: u64 = 3_600;
 ///
 /// The rows are addressed by calendar date, the CSV path's convention: the
 /// environment maps a step's calendar time onto a row through the 365-day
-/// ordinal (`hares_types::schedule_day_ordinal`), with row 0 at Jan 1. The
-/// table therefore starts at Jan 1 of the start's year (the year's own
-/// weekday pattern, Feb 29 skipped) and runs to the run's end: the start's
-/// ordinal plus `duration`. A run starting mid-year reads the profile
+/// ordinal (`hares_types::schedule_day_ordinal`), with row 0 at Jan 1. A
+/// valid sub-hour interval dividing the hour generates the compact hourly
+/// source rows at 3600 s; the environment's upsample factor supplies the
+/// zero-order hold so every sub-step reads its hour's value. The table
+/// therefore starts at Jan 1 of the start's year (the year's own weekday
+/// pattern, Feb 29 skipped) and runs to the run's end: the start's ordinal
+/// plus `duration`. A run starting mid-year reads the profile
 /// generated for its own calendar dates, never a rotated copy anchored at
 /// the run start. One extra hour past the run's end covers the `+1 h` a
 /// fixed-date daylight saving rule shifts the run's final civil step onto,
@@ -97,18 +100,27 @@ pub fn generate_default_schedule_with_tail(
     profiles: &DefaultProfiles,
     tail: Duration,
 ) -> Result<ScheduleTimeSeries, HaresError> {
-    let step_secs = u64::try_from(interval.num_seconds()).map_err(|_| {
+    let requested_step_secs = u64::try_from(interval.num_seconds()).map_err(|_| {
         HaresError::Io(format!(
             "the generated schedule's interval must be a positive number of seconds, \
              got {}s",
             interval.num_seconds()
         ))
     })?;
-    if step_secs == 0 {
+    if requested_step_secs == 0 {
         return Err(HaresError::Io(
             "the generated schedule's interval must be at least one second".to_string(),
         ));
     }
+    // A sub-hour step whose interval divides the hour is a zero-order hold of
+    // the hourly profile: generating the table at 3600 s keeps the source rows
+    // compact and the environment's upsample factor supplies every sub-step
+    // bitwise. The value a sub-step reads is the hour's own value.
+    let step_secs = if requested_step_secs < 3600 && 3600u64.is_multiple_of(requested_step_secs) {
+        3600
+    } else {
+        requested_step_secs
+    };
     // The run's first step's position on the 365-day calendar the rows are
     // addressed by: the start date's ordinal times the day length plus the
     // start's time of day.
@@ -211,7 +223,7 @@ pub fn generate_default_schedule_with_tail(
         column_names,
         columns,
         column_index,
-        source_step_secs: interval.num_seconds() as u32,
+        source_step_secs: u32::try_from(step_secs).unwrap_or(u32::MAX),
         column_aggregations,
         timestamp_origin: ScheduleTimestampOrigin::SyntheticAnnual,
         column_lifecycle: Default::default(),
@@ -277,18 +289,18 @@ mod tests {
 
         // Jan 1 00:00 through the run's last step plus the one-hour DST
         // tail: the start's ordinal is 181 days past Jan 1 plus 7 days of
-        // duration and 1 h of tail, 96 steps a day.
-        assert_eq!(schedule.timestamps.len(), (181 + 7) * 96 + 4);
+        // duration and 1 h of tail, compact hourly rows.
+        assert_eq!(schedule.timestamps.len(), (181 + 7) * 24 + 1);
         assert_eq!(schedule.timestamps[0], at(2023, 1, 1, 0));
-        assert_eq!(schedule.timestamps[181 * 96], start);
+        assert_eq!(schedule.timestamps[181 * 24], start);
         assert_eq!(
             schedule.timestamps[schedule.timestamps.len() - 1],
             utc()
-                .with_ymd_and_hms(2023, 7, 8, 0, 45, 0)
+                .with_ymd_and_hms(2023, 7, 8, 0, 0, 0)
                 .single()
                 .expect("time")
         );
-        assert_eq!(schedule.source_step_secs, 900);
+        assert_eq!(schedule.source_step_secs, 3600);
         assert_eq!(
             schedule.timestamp_origin,
             ScheduleTimestampOrigin::SyntheticAnnual
@@ -340,13 +352,13 @@ mod tests {
         // doy0(Dec 31) is 364 days past Jan 1, plus 2 days of duration. The
         // run already reaches past the 365-day calendar's end, so the DST
         // tail adds nothing.
-        assert_eq!(schedule.timestamps.len(), (364 + 2) * 96);
-        assert_eq!(schedule.timestamps[364 * 96], at(2023, 12, 31, 0));
-        assert_eq!(schedule.timestamps[365 * 96], at(2024, 1, 1, 0));
+        assert_eq!(schedule.timestamps.len(), (364 + 2) * 24);
+        assert_eq!(schedule.timestamps[364 * 24], at(2023, 12, 31, 0));
+        assert_eq!(schedule.timestamps[365 * 24], at(2024, 1, 1, 0));
         assert_eq!(
             schedule.timestamps[schedule.timestamps.len() - 1],
             utc()
-                .with_ymd_and_hms(2024, 1, 1, 23, 45, 0)
+                .with_ymd_and_hms(2024, 1, 1, 23, 0, 0)
                 .single()
                 .expect("time")
         );
@@ -394,5 +406,36 @@ mod tests {
             schedule.timestamps[schedule.timestamps.len() - 1],
             at(2023, 12, 31, 23)
         );
+    }
+
+    /// A valid sub-hour step whose interval divides the hour generates the
+    /// compact hourly table: the source step is 3600 s and the environment's
+    /// upsample factor supplies the zero-order hold, preserving every value
+    /// the per-step generation produced.
+    #[test]
+    fn generated_schedule_is_compact_hourly_for_a_sub_hour_step() {
+        let start = at(2023, 6, 1, 0);
+        let profiles = shipped_profiles();
+        let hourly = generate_default_schedule(
+            start,
+            Duration::hours(24),
+            Duration::seconds(3600),
+            &profiles,
+        )
+        .expect("the hourly schedule generates");
+        let quarter_hour = generate_default_schedule(
+            start,
+            Duration::hours(24),
+            Duration::seconds(900),
+            &profiles,
+        )
+        .expect("the sub-hour schedule generates");
+        assert_eq!(quarter_hour.source_step_secs, 3600);
+        assert_eq!(quarter_hour.timestamps, hourly.timestamps);
+        assert_eq!(quarter_hour.columns, hourly.columns);
+        for ts in quarter_hour.timestamps.iter() {
+            assert_eq!(ts.minute(), 0);
+            assert_eq!(ts.second(), 0);
+        }
     }
 }

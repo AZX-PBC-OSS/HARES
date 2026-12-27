@@ -2,6 +2,7 @@
 //! simulation configuration. The reading face of the split I/O layer; the
 //! writing face lives in `hares-output`.
 
+pub mod cache;
 pub mod config;
 pub mod defaults;
 pub mod draw_profile;
@@ -83,7 +84,9 @@ pub use natural_ventilation::{
 };
 // Re-export canonical physical constants from hares-physics (preserving public API names).
 pub use forcing::{
-    FORCING_COMPUTATIONS, FORCING_TABLES_LIVE, ForcingKey, ForcingRow, ForcingTable,
+    FORCING_COMPUTATIONS, FORCING_EAGER_LIMIT_BYTES, FORCING_TABLES_LIVE, ForcingGridSpec,
+    ForcingKey, ForcingRow, ForcingTable, LazyForcingBlocks, build_forcing_table,
+    estimated_forcing_table_bytes,
 };
 pub use hares_physics::constants::CELSIUS_TO_KELVIN as KELVIN_OFFSET_C;
 pub use hares_physics::constants::STEFAN_BOLTZMANN;
@@ -138,9 +141,10 @@ pub use unavailable_periods::{
     check_schedule_flag_columns, row_zeroed_by, rows_zeroed_by_kind, unavailable_period_flags,
 };
 pub use weather::{
-    DataPeriod, FirstHour, PressureSource, RecordLabel, RecordStamp, StampConvention,
-    WeatherAddressing, WeatherDstDates, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
-    ceiling_fan_months_from_monthly_dry_bulb,
+    DataPeriod, FirstHour, LazyHourlyWeather, PressureSource, RecordLabel, RecordLayout,
+    RecordStamp, ResampledWeather, StampConvention, WEATHER_EAGER_LIMIT_BYTES, WeatherAddressing,
+    WeatherDstDates, WeatherField, WeatherMeta, WeatherRow, WeatherTimeSeries, WeatherYear,
+    ceiling_fan_months_from_monthly_dry_bulb, mains_climate_from_dry_bulb,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,
