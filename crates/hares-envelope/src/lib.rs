@@ -19,6 +19,7 @@ pub mod interzone_mixing;
 pub mod longwave_radiation;
 pub mod rc_network;
 pub mod state_space;
+pub mod thermal_remap;
 pub mod thermal_solver;
 
 pub use boundary_rc::{
