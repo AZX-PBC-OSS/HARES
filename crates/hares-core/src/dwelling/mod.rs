@@ -4840,7 +4840,7 @@ impl Dwelling {
     /// validate the tick's fields and exact UTC timestamp before any state
     /// changes. An invalid or missing tick fails closed without latching
     /// `terminal_error`, so a later call with a valid tick succeeds. Every
-    /// supplied tick records `ReplayBlocker::ExternalInput`; an
+    /// accepted tick records `ReplayBlocker::ExternalInput`; an
     /// external-weather dwelling carries that blocker from assembly.
     ///
     /// # Errors

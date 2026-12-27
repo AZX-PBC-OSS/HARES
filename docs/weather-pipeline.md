@@ -9,11 +9,13 @@ per-timestep environmental state to equipment and solvers.
 
 ```
 hares-input/src/
-|-- cache.rs            Bounded single-flight cache shared by weather and forcing grids
-├── epw.rs              EPW file parser, sky temp, ground temp models
+|-- cache.rs            Single-flight caches shared by weather, forcing, and parsed-input layers
+|-- epw.rs              EPW file parser, sky temp, ground temp models
 |-- forcing.rs          Surface-independent forcing table and lazy block builder
-├── psm3.rs             NREL PSM3/NSRDB CSV parser (5/15/30/60-min native solar)
-└── weather.rs          WeatherTimeSeries, WeatherFormat dispatch, resampling
+|-- psm3.rs             NREL PSM3/NSRDB CSV parser (5/15/30/60-min native solar)
+|-- tmy3.rs             NREL TMY3 CSV parser
+|-- external_weather.rs WeatherTick, annual climate summary, external config
+|-- weather.rs          WeatherTimeSeries, WeatherFormat dispatch, resampling
 
 hares-core/src/
 └── environment.rs      EnvironmentManager: offset alignment, per-timestep state, DST
@@ -33,27 +35,46 @@ hares-types/src/
 
 HARES supports multiple weather file formats via a unified dispatch layer.
 
-### Unified Dispatch
+### Inputs and Unified Dispatch
 
-**Entry point**: `hares-input::weather::parse_weather(path)`, auto-detecting format
-and dispatches to the appropriate parser.
+**Entry points**: `WeatherInput` names where a run's weather comes from,
+and `hares-input::ParsedWeather::parse(&WeatherInput)` (with the lower-level
+`parse_weather(path)` for file documents) dispatches it to the matching parser:
 
-Detection logic (`detect_weather_format()`):
-- `.epw` extension → EPW parser
-- `.csv` extension → header sniffing:
-  - Line 1 starts with `Source` + ≥10 fields, line 3 has temporal + solar columns → **PSM3**
-  - Header contains `Dry Bulb Temperature` + `Global Horizontal Radiation` → **ResStock CSV**
-- Other extensions → descriptive error
+- `WeatherInput::Path(PathBuf)` reads a weather document and detects its
+  format.
+- `WeatherInput::Text { content, format }` and
+  `WeatherInput::Bytes { content, format }` parse an in-memory document with
+  the caller's explicit format.
+- `WeatherInput::External(ExternalWeatherConfig)` is the file-free external
+  form: there is no weather document to detect, and its values are supplied
+  per step as `WeatherTick` values.
+
+For a path, detection (`detect_weather_format`) is:
+- `.epw` extension -> EPW parser
+- `.csv` extension -> header sniffing:
+  - Line 1 starts with `Source` and has 10 or more fields, and line 3 carries
+    `Year`, `Month`, `Day`, `Hour`, `Minute` and at least one of `GHI`/`DNI`/`DHI`
+    -> **PSM3**
+  - Line 1 contains ResStock's `Dry Bulb Temperature` and
+    `Global Horizontal Radiation` columns -> **ResStock CSV**
+  - Line 2 carries TMY3's `Date (MM/DD/YYYY)`, `Time (HH:MM)` and solar columns
+    -> **TMY3**
+- Other extensions -> descriptive error naming the supported formats.
 
 ```rust
 pub enum WeatherFormat {
     Epw,          // EnergyPlus Weather
     Psm3,         // NREL NSRDB PSM3 (SAM format)
     ResStockCsv,  // ResStock simplified CSV (AMY 2018, etc.)
+    Tmy3,         // NREL TMY3 CSV
+    External,     // File-free external weather (no document parser)
 }
 ```
 
-Dwelling construction uses the unified entry point: `parse_weather(&config.weather_path)`.
+Dwelling construction consumes the `WeatherInput` on its config (or a
+`ParsedWeather` handle), so a run can use a detected file, an in-memory
+document, or an external configuration without a file.
 
 ---
 
@@ -192,29 +213,37 @@ from a record before the run's first day.
 
 ## Timestep Alignment
 
-### EPW Midpoint Shift
+### Calendar-Date Weather Addressing
 
-EPW data uses hour-ending convention. A 30-minute (1800 s) midpoint shift is
-applied to align weather values with the center of each period, matching
-pvlib/OCHRE convention. This ensures solar position is computed at the period
-midpoint rather than the end.
+Weather records are addressed by the step's local standard-time calendar date
+and time slot (`WeatherAddressing::record_at`), not by a running index and
+with no fixed midpoint subtraction in addressing. The site's standard UTC
+offset fixes local standard time; a civil daylight-saving display offset never
+shifts weather lookup. Solar midpoint interpolation of hourly irradiance is a
+resampling rule (see Sub-Hourly Resampling), not an addressing shift.
 
-### Offset Computation
+The addressing rule is chosen by `WeatherYear`:
 
-For mid-year simulation starts, the annual offset into the weather series is:
+- **Typical** (the default): the step's month, day, and time slot address the
+  file's records whatever the stamps' years. A 366-day file is indexed by the
+  leap calendar's day ordinal; a 365-day file uses the shared 365-day ordinal,
+  so dates after February 29 map one slot back and a missing February 29 is not
+  read. Day indexes wrap at the file's January 1 when a run crosses the year
+  end, and the time slot is the step's seconds into the day divided by the
+  file's record interval, wrapping at the file's record count.
+- **Actual**: the run must lie inside the file's own dated records. The step's
+  date and time slot are looked up in the file's dated index; a step outside
+  the first record's interval start through the last record's interval end
+  fails closed. A run that includes a February 29 the file has no records for
+  is fatal.
 
-```
-seconds_into_year = ordinal0 × 86400 + h × 3600 + m × 60 + s   (ordinal0: 0 = Jan 1)
-shifted = (seconds_into_year + year_secs − 1800) % year_secs
-offset = shifted / step_secs
-```
+There is no `(current_step + offset) % weather.len()` rolling index and no
+1800-second EPW midpoint offset in addressing. Weather indexing stays on the
+fixed standard offset, independent of DST.
 
-Weather wraps annually via modular indexing:
-`idx = (current_step + weather_start_offset) % weather.len()`
-
-Synthetic annual schedule offset uses the same pattern without the midpoint
-shift. Explicitly timestamped schedules instead use elapsed seconds from their
-first timestamp; see [Schedule Sources](schedule-sources.md#timestamp-addressing).
+Synthetic annual schedules address by calendar date and time as well;
+explicitly timestamped schedules use elapsed seconds from their first
+timestamp (see [Schedule Sources](schedule-sources.md#timestamp-addressing)).
 
 ---
 
@@ -359,6 +388,100 @@ The +6°F offset accounts for ground buffering above outdoor average.
 
 ## External Weather Ticks and Checkpoints
 
+`WeatherInput::External(ExternalWeatherConfig)` builds a dwelling without a
+weather file. The configuration carries an explicit `SiteLocation` (latitude,
+longitude, elevation, and standard-time UTC offset), an
+`AnnualClimateSummary`, and an optional assembly-only `initial_weather`
+`WeatherTick`.
+
+The `AnnualClimateSummary` supplies the climate constants that a file's annual
+series otherwise derives: the annual mean dry-bulb temperature, the half-swing
+monthly-mean amplitude, a required annual mean wind speed (there is no
+invented default), the conditional ASHRAE 62.2 weather and shielding factor
+required when the building's ventilation needs it, an optional ground phase
+day, and an optional sky temperature model. `initial_weather` seeds the zones
+and the assembly environment state, is validated against the run's start
+epoch, and is never reused as step 0's runtime tick; when omitted, the
+documented baseline is the annual mean temperature, 50 percent relative
+humidity, annual mean wind, zero solar irradiance, and the site's ISA
+pressure. External weather supports `warmup = "disabled"` only, and caller
+driven warm-up, `Fleet::simulate`, and `resample_weather` refuse an external
+weather input fail-closed before mutation.
+
+### `WeatherTick`
+
+One canonical tick has seven required observations (`timestamp_unix_s`,
+`outdoor_drybulb_c`, `outdoor_rh_frac`, `ghi_w_m2`, `dni_w_m2`, `dhi_w_m2`,
+and `wind_speed_m_s`) and four optional authoritative fields
+(`pressure_kpa`, `dew_point_c`, `sky_temp_c`, and `opaque_sky_cover`).
+Validation reuses the weather parsers' physical bounds and fails closed on a
+non-finite or out-of-range value, and on a `dew_point_c` above dry bulb by
+more than the 1e-9 C rounding allowance that preserves accepted ResStock rows.
+The tolerance does not snap or round the supplied value.
+
+When `dew_point_c` is supplied it is the single authoritative moisture input:
+the humidity ratio derives from it through `humidity_ratio_from_tdp`, it is
+preserved verbatim, and it feeds derived sky temperature when `sky_temp_c` is
+omitted. `outdoor_rh_frac` remains required and is reported as observed, but
+it is never reconciled against the supplied dew point. When `dew_point_c` is
+omitted, humidity ratio and dew point derive from `outdoor_rh_frac` through
+the exact ASHRAE HOF 2021 saturation curve and its ice branch. Omitted
+`pressure_kpa` derives from the site's ISA pressure, omitted `sky_temp_c`
+derives through the configured sky model and opaque sky cover, and POA
+irradiance projects through the allocation-free Perez step sky.
+
+A tick's `timestamp_unix_s` is compared with zero skew against the dwelling's
+exact current UTC epoch (`Dwelling::current_timestamp_unix_s`, independent of
+any civil DST display offset). A tick is consumed by the one step it is passed
+to: there is no sticky or pending setter. An external-weather dwelling
+requires a fresh valid tick matching the current epoch on every step. On a
+file-backed dwelling a supplied tick overrides exactly one step, the next
+step reads the file again, and every applied tick records
+`ReplayBlocker::ExternalInput`. Missing, physically invalid, stale, or future
+ticks fail closed before any state mutation without latching
+`terminal_error`, so a later valid tick is accepted.
+
+Exact file-row parity requires the row's dew point plus the effective pressure
+and sky temperature where applicable: build the tick with the row's
+`dew_point_c` (authoritative, with no RH reconciliation), its effective
+`pressure_kpa`, its `sky_temp_c` (or the sky model and opaque sky cover that
+derive it), and the tick-driven irradiance and wind observations. Non-tick
+channels remain external defaults or climate models: ground temperature, water
+mains temperature, infiltration climate, and the configured sky model come
+from `AnnualClimateSummary`, not from a weather file.
+
+### `WeatherBatch` and fleet preflight
+
+A `WeatherBatch` carries one scalar UTC epoch shared by every premise plus
+1-D `float64` `F64Buffer` channels in `WeatherTick` field order (six required
+and four optional defaulting to omitted/derived). Every channel must be a
+native aligned C-contiguous `float64` buffer of the same shape `[N]`; supplied
+channels must not overlap each other or, in `step_into_buffers`, any output,
+voltage, or action buffer. Physical bounds are validated at construction and
+again when a step copies the current channel values into a reusable Rust
+`Vec<WeatherTick>` scratch buffer with the GIL held; no raw buffer pointer is
+dereferenced after the GIL is released. Each `WeatherBatch` is bound to its
+one scalar UTC epoch: build a fresh batch carrying the next step's epoch for
+each successive step (the same backing arrays may be reused or mutated to
+fill it), while reusing the same batch object with mutated arrays is valid
+only for a same-epoch retry or restore. The scratch capacity survives across
+steps.
+
+`SteppableFleet` supplies a one-shot weather argument as a broadcast
+`WeatherTick`, per-premise `WeatherTick` values, or a `WeatherBatch`. Its
+whole-fleet preflight validates per-premise length, every supplied tick's
+physical and derived bounds, the presence of a tick for every active
+external-weather dwelling, and exact UTC epoch equality for every active
+premise before resizing results or mutating any dwelling, voltage, action,
+equipment, RNG, or clock. One invalid premise rejects the whole call with zero
+partial mutation and without latching `terminal_error`, so a retry with valid
+ticks succeeds. Mixed-offset fleets require per-premise ticks (each matched
+against its own premise's UTC epoch), and a broadcast tick fails closed
+atomically when active premises are at different UTC instants. Already failed
+dwellings are skipped without blocking ticks for active premises.
+
+### Checkpoint continuity
+
 A file-free dwelling built with `WeatherInput::External` and a file-backed
 dwelling stepped with a one-shot `WeatherTick` record the raw tick that drove
 the most recent completed step in `DwellingCheckpoint::last_external_weather`,
@@ -368,7 +491,20 @@ re-evaluates that historical tick at the preceding step to rebuild
 recorded tick is never reused as the next step's runtime input: an
 external-weather dwelling still requires a fresh tick matching the current UTC
 epoch on every step. `restore_building_state` resets to the step-0 baseline
-and clears the recorded tick.
+and clears the recorded tick. `CHECKPOINT_VERSION` is 42 for this field, and
+`SteppableFleet` snapshots preserve the same continuity across restore.
+
+### Sub-minute weather at `dt = 1 s`
+
+Hourly weather at sub-hour steps uses shared lazy hourly blocks bounded at
+four 900-row slots per grid, and surface-independent forcing uses bounded lazy
+forcing blocks once its eager table estimate exceeds 32 MiB. Explicit eager
+materialization remains available behind the checked 64 MiB weather and
+32 MiB forcing limits. Generated default schedules stay compact at 3600 s and
+upsample by holding each source row across its run steps, and IANA daylight
+saving tails use a bounded single-flight cache. These paths keep `dt = 1 s`
+runs within bounded memory without changing the canonical interpolation,
+solar, psychrometric, or schedule values at any resolution.
 
 ---
 
@@ -378,9 +514,11 @@ and clears the recorded tick.
 |------|---------|
 | `hares-input/src/epw.rs` | EPW parser, Clark-Allen sky temp, DOE-2 ground temp |
 | `hares-input/src/psm3.rs` | PSM3/NSRDB parser, sub-hourly native solar |
+| `hares-input/src/tmy3.rs` | TMY3 CSV parser |
+| `hares-input/src/external_weather.rs` | `WeatherTick`, annual climate summary, external config |
 | `hares-input/src/weather.rs` | WeatherTimeSeries, WeatherFormat dispatch, resampling, lazy hourly blocks |
 | `hares-input/src/forcing.rs` | Surface-independent forcing table and lazy block builder |
-| `hares-input/src/cache.rs` | Bounded single-flight cache shared by weather and forcing grids |
+| `hares-input/src/cache.rs` | Single-flight caches shared by weather, forcing, and parsed-input layers |
 | `hares-core/src/environment.rs` | EnvironmentManager, offset alignment, DST schedule indexing |
 | `hares-physics/src/solar.rs` | Solar position (Spencer), Perez tilted irradiance |
 | `hares-physics/src/psychrometrics.rs` | Humidity ratio, wet-bulb, enthalpy |

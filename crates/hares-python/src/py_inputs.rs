@@ -65,10 +65,10 @@ impl PyParsedHpxml {
     }
 }
 
-/// One parsed weather file, shared by reference; each step resolution's
-/// resampled series is computed once and shared.
+/// One parsed weather input, shared by reference; a file-backed handle
+/// computes each step resolution's resampled series once and shares it.
 #[pyclass(frozen, name = "ParsedWeather")]
-#[doc = "One parsed weather file: parse once, build many dwellings."]
+#[doc = "One parsed weather input: parse once, build many dwellings."]
 pub struct PyParsedWeather {
     pub(crate) inner: Arc<ParsedWeather>,
 }
@@ -107,6 +107,35 @@ impl PyParsedWeather {
         Ok(Self {
             inner: Arc::new(inner),
         })
+    }
+
+    /// Build an external-weather handle from a validated
+    /// `ExternalWeatherConfig`: the handle carries no weather file and is
+    /// stepped with `WeatherTick` values.
+    #[classmethod]
+    pub fn from_external(
+        _cls: &Bound<'_, PyType>,
+        py: Python<'_>,
+        config: &Bound<'_, PyAny>,
+    ) -> PyResult<Self> {
+        let config = config
+            .extract::<PyRef<'_, crate::py_external_weather::PyExternalWeatherConfig>>()
+            .map_err(|_| PyValueError::new_err("config must be an ExternalWeatherConfig"))?
+            .0
+            .clone();
+        let input = WeatherInput::External(config);
+        let inner =
+            construct_detached(py, move || ParsedWeather::parse(&input)).map_err(to_py_err)?;
+        Ok(Self {
+            inner: Arc::new(inner),
+        })
+    }
+
+    /// Whether this handle is the file-free external weather form (it has no
+    /// weather series to resample).
+    #[getter]
+    fn is_external(&self) -> bool {
+        self.inner.is_external()
     }
 
     /// The file header's elevation, metres (the site resolution's
@@ -495,14 +524,24 @@ pub(crate) fn schedule_arg(obj: &Bound<'_, PyAny>) -> PyResult<Option<ScheduleAr
     Ok(Some(ScheduleArg::Source(InputSource::Path(path.into()))))
 }
 
-/// The `weather` argument: a path string or a `ParsedWeather`.
+/// The `weather` argument: a path string, a `ParsedWeather`, or an
+/// `ExternalWeatherConfig`.
 pub(crate) fn weather_arg(obj: &Bound<'_, PyAny>) -> PyResult<WeatherArg> {
     if let Ok(handle) = obj.extract::<PyRef<'_, PyParsedWeather>>() {
         return Ok(WeatherArg::Parsed(Arc::clone(&handle.inner)));
     }
-    let path: String = obj
-        .extract()
-        .map_err(|_| PyValueError::new_err("weather must be a path or a ParsedWeather"))?;
+    if let Ok(config) =
+        obj.extract::<PyRef<'_, crate::py_external_weather::PyExternalWeatherConfig>>()
+    {
+        return Ok(WeatherArg::Source(Box::new(WeatherInput::External(
+            config.0.clone(),
+        ))));
+    }
+    let path: String = obj.extract().map_err(|_| {
+        PyValueError::new_err(
+            "weather must be a path, a ParsedWeather, or an ExternalWeatherConfig",
+        )
+    })?;
     Ok(WeatherArg::Source(Box::new(WeatherInput::Path(
         path.into(),
     ))))

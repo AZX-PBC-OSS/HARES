@@ -772,6 +772,12 @@ pub struct PySteppableFleet {
     /// at construction and every slot is fully overwritten before any read on
     /// the success path, so no mutation point can leak a stale result.
     scratch: Mutex<BatchStepScratch>,
+    /// The fleet's reusable weather-tick scratch for `WeatherBatch` steps:
+    /// each step copies the validated buffer channels here with the GIL
+    /// held, then the detached step borrows this buffer, so no raw buffer
+    /// pointer outlives the copy and steady-state batch stepping allocates
+    /// no per-step tick storage.
+    weather_ticks: Mutex<Vec<hares_input::WeatherTick>>,
     poisoned: AtomicBool,
     build_errors: Vec<hares_fleet::DwellingBuildError>,
 }
@@ -799,6 +805,7 @@ impl PySteppableFleet {
         Self {
             fleet: Mutex::new(fleet),
             scratch: Mutex::new(hares_fleet::BatchStepScratch::default()),
+            weather_ticks: Mutex::new(Vec::new()),
             poisoned: AtomicBool::new(false),
             build_errors,
         }
@@ -845,6 +852,22 @@ impl PySteppableFleet {
             )
         })?;
         Ok((fleet, scratch))
+    }
+
+    fn take_weather_ticks(&self) -> Vec<hares_input::WeatherTick> {
+        let mut guard = self
+            .weather_ticks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut *guard)
+    }
+
+    fn put_weather_ticks(&self, ticks: Vec<hares_input::WeatherTick>) {
+        let mut guard = self
+            .weather_ticks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = ticks;
     }
 
     /// Maps a detached stepping outcome to Python: a poisoned lock marks the
@@ -1004,8 +1027,9 @@ impl PySteppableFleet {
     /// Build one steppable fleet from a batch of HPXML documents.
     ///
     /// `hpxml_paths` holds one path (or `ParsedHpxml` handle) per home.
-    /// `weather_paths` is one path or `ParsedWeather` broadcast over every
-    /// home, or one entry per home. `schedule_paths` is absent (a schedule
+    /// `weather_paths` is one path, `ParsedWeather`, or
+    /// `ExternalWeatherConfig` broadcast over every home, or one entry per
+    /// home. `schedule_paths` is absent (a schedule
     /// generated from the default profiles), one path or `ParsedSchedule`
     /// broadcast over every home, or one entry per home; a sequence entry
     /// may be `None` for a generated schedule on that home. `defaults`
@@ -1081,21 +1105,46 @@ impl PySteppableFleet {
         Ok(Self::from_constructed(fleet, build_errors))
     }
 
-    pub fn step(&self, py: Python<'_>) -> PyResult<Py<PyList>> {
+    /// Steps the fleet once. `weather` is an optional one-shot weather
+    /// argument: a `WeatherTick` broadcast to every active premise, a
+    /// sequence of per-premise `WeatherTick` values, a `WeatherBatch` whose
+    /// `float64` channels are copied into a reusable scratch buffer with the
+    /// GIL held, or `None` (file-backed weather; an active external-weather
+    /// dwelling refuses the step). Every supplied tick is validated before
+    /// any premise mutates: one invalid tick rejects the whole call with
+    /// zero partial state mutation and no latched `terminal_error`.
+    #[pyo3(signature = (weather=None))]
+    pub fn step(&self, py: Python<'_>, weather: Option<&Bound<'_, PyAny>>) -> PyResult<Py<PyList>> {
         if self.poisoned.load(Ordering::Acquire) {
             return Err(PyRuntimeError::new_err(
                 "steppable fleet is in a fatal error state (internal state corruption); \
                  create a new SteppableFleet instance",
             ));
         }
-        let entries = self.finish_step_call(py.detach(
+        let weather_arg = crate::py_external_weather::fleet_weather_arg(weather)?;
+        let n_dwellings = self.acquire()?.len();
+        let mut weather_scratch = self.take_weather_ticks();
+        let materialized = match weather_arg.materialize(py, n_dwellings, &mut weather_scratch) {
+            Ok(materialized) => materialized,
+            Err(err) => {
+                self.put_weather_ticks(weather_scratch);
+                return Err(err);
+            }
+        };
+        let result = py.detach(
             || -> std::result::Result<Vec<PyFleetStepEntry>, SteppableCallError> {
                 let (mut fleet, mut scratch) =
                     self.lock_step_state().map_err(SteppableCallError::Mutex)?;
                 // One stepping path serves both Python entry points: the
                 // shared scratch carries the reused step results.
                 fleet
-                    .step_batch_into(&mut [], None, None, &mut scratch)
+                    .step_batch_into_with_weather(
+                        materialized.weather.as_fleet_weather(),
+                        &mut [],
+                        None,
+                        None,
+                        &mut scratch,
+                    )
                     .map_err(SteppableCallError::Fleet)?;
                 let results = scratch.step_results();
                 // The building ids come from an infallible iterator over
@@ -1151,7 +1200,10 @@ impl PySteppableFleet {
                     .collect();
                 Ok(entries)
             },
-        ))?;
+        );
+        materialized.return_scratch(&mut weather_scratch);
+        self.put_weather_ticks(weather_scratch);
+        let entries = self.finish_step_call(result)?;
 
         // The dicts are built from the owned copies the detached step
         // took under the fleet's locks: one step's data, whatever other
@@ -1275,7 +1327,7 @@ impl PySteppableFleet {
     /// The returned list carries one `FleetStepError` dict per failed
     /// dwelling or failed observation and is empty on a healthy step, with no
     /// per-home Python allocations on the healthy path.
-    #[pyo3(signature = (outputs, *, actions=None, action_plan=None, voltages_pu=None))]
+    #[pyo3(signature = (outputs, *, actions=None, action_plan=None, voltages_pu=None, weather=None))]
     pub fn step_into_buffers(
         &self,
         py: Python<'_>,
@@ -1283,6 +1335,7 @@ impl PySteppableFleet {
         actions: Option<&Bound<'_, PyAny>>,
         action_plan: Option<PyRef<'_, PyActionPlan>>,
         voltages_pu: Option<&Bound<'_, PyAny>>,
+        weather: Option<&Bound<'_, PyAny>>,
     ) -> PyResult<Py<PyList>> {
         let action_plan: Option<Arc<hares_core::ActionPlan>> = match (actions, &action_plan) {
             (Some(_), None) => {
@@ -1299,6 +1352,7 @@ impl PySteppableFleet {
             (None, None) => None,
         };
 
+        let weather_arg = crate::py_external_weather::fleet_weather_arg(weather)?;
         let (n_dwellings, fleet_id) = {
             let fleet = self.acquire()?;
             (fleet.len(), fleet.fleet_id())
@@ -1413,6 +1467,43 @@ impl PySteppableFleet {
             ));
         }
 
+        if let crate::py_external_weather::FleetWeatherArg::Batch(batch) = &weather_arg {
+            let batch_ref = batch.bind(py).borrow();
+            for (index, output) in output_buffers.iter().enumerate() {
+                if let Some(channel) = batch_ref.overlapping_channel(output) {
+                    return Err(PyValueError::new_err(format!(
+                        "the WeatherBatch {channel} channel must not overlap the output buffer \
+                         at index {index}: the batch reads the weather while writing the \
+                         observations"
+                    )));
+                }
+            }
+            if let Some(voltages) = &voltage_buffer
+                && let Some(channel) = batch_ref.overlapping_channel(voltages)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "the WeatherBatch {channel} channel must not overlap the voltages_pu \
+                     buffer: the batch reads the weather while applying the voltages"
+                )));
+            }
+            if let Some(actions) = &action_buffer
+                && let Some(channel) = batch_ref.overlapping_channel(actions)
+            {
+                return Err(PyValueError::new_err(format!(
+                    "the WeatherBatch {channel} channel must not overlap the actions buffer: \
+                     the batch reads the weather while applying the actions"
+                )));
+            }
+        }
+        let mut weather_scratch = self.take_weather_ticks();
+        let materialized = match weather_arg.materialize(py, n_dwellings, &mut weather_scratch) {
+            Ok(materialized) => materialized,
+            Err(err) => {
+                self.put_weather_ticks(weather_scratch);
+                return Err(err);
+            }
+        };
+
         let mut output_slices: Vec<&mut [f64]> = Vec::with_capacity(output_buffers.len());
         for buffer in &mut output_buffers {
             output_slices.push(buffer.as_mut_slice("an output buffer must be writable")?);
@@ -1420,28 +1511,42 @@ impl PySteppableFleet {
         let voltage_slice = voltage_buffer.as_ref().map(F64Buffer::as_slice);
         let action_slice = action_buffer.as_ref().map(F64Buffer::as_slice);
 
-        let result = py.detach(
-            move || -> std::result::Result<Vec<FleetBatchFailure>, SteppableCallError> {
-                let (mut fleet, mut scratch) =
-                    self.lock_step_state().map_err(SteppableCallError::Mutex)?;
-                let mut batch_outputs: Vec<BatchOutput<'_>> = plan_handles
-                    .iter()
-                    .zip(output_slices)
-                    .map(|(plan, out)| BatchOutput {
-                        plan: plan.as_ref(),
-                        out,
-                    })
-                    .collect();
-                let action_rows = match (&action_plan, action_slice) {
-                    (Some(plan), Some(rows)) => Some((plan.as_ref(), rows)),
-                    _ => None,
-                };
-                fleet
-                    .step_batch_into(&mut batch_outputs, voltage_slice, action_rows, &mut scratch)
-                    .map_err(SteppableCallError::Fleet)?;
-                Ok(scratch.failures().to_vec())
+        let (result, materialized) = py.detach(
+            move || -> (
+                std::result::Result<Vec<FleetBatchFailure>, SteppableCallError>,
+                crate::py_external_weather::MaterializedFleetWeather,
+            ) {
+                let outcome = (|| -> std::result::Result<Vec<FleetBatchFailure>, SteppableCallError> {
+                    let (mut fleet, mut scratch) =
+                        self.lock_step_state().map_err(SteppableCallError::Mutex)?;
+                    let mut batch_outputs: Vec<BatchOutput<'_>> = plan_handles
+                        .iter()
+                        .zip(output_slices)
+                        .map(|(plan, out)| BatchOutput {
+                            plan: plan.as_ref(),
+                            out,
+                        })
+                        .collect();
+                    let action_rows = match (&action_plan, action_slice) {
+                        (Some(plan), Some(rows)) => Some((plan.as_ref(), rows)),
+                        _ => None,
+                    };
+                    fleet
+                        .step_batch_into_with_weather(
+                            materialized.weather.as_fleet_weather(),
+                            &mut batch_outputs,
+                            voltage_slice,
+                            action_rows,
+                            &mut scratch,
+                        )
+                        .map_err(SteppableCallError::Fleet)?;
+                    Ok(scratch.failures().to_vec())
+                })();
+                (outcome, materialized)
             },
         );
+        materialized.return_scratch(&mut weather_scratch);
+        self.put_weather_ticks(weather_scratch);
         drop(output_buffers);
         drop(voltage_buffer);
         drop(action_buffer);
@@ -1647,6 +1752,38 @@ impl PySteppableFleet {
     pub fn current_step(&self) -> PyResult<u64> {
         let fleet = self.acquire()?;
         Ok(fleet.current_step())
+    }
+
+    /// The exact UTC epoch second of one dwelling's current step start (or
+    /// the common instant of every active premise when `dwelling_index` is
+    /// omitted), independent of any civil daylight-saving display offset:
+    /// the timestamp a `WeatherTick` must carry for the next step.
+    #[pyo3(signature = (dwelling_index=None))]
+    pub fn current_timestamp_unix_s(
+        &self,
+        dwelling_index: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<i64> {
+        let fleet = self.acquire()?;
+        match dwelling_index {
+            Some(index) if !index.is_none() => {
+                let index = extract_dwelling_index(index)?;
+                fleet
+                    .current_timestamp_unix_s(index)
+                    .map_err(steppable_error_to_py_err)
+            }
+            _ => fleet
+                .aligned_current_timestamp_unix_s()
+                .map_err(steppable_error_to_py_err),
+        }
+    }
+
+    /// The common exact UTC epoch second of the fleet's active dwellings:
+    /// the instant a broadcast `WeatherTick` must carry.
+    pub fn aligned_current_timestamp_unix_s(&self) -> PyResult<i64> {
+        let fleet = self.acquire()?;
+        fleet
+            .aligned_current_timestamp_unix_s()
+            .map_err(steppable_error_to_py_err)
     }
 
     fn __len__(&self) -> PyResult<usize> {
@@ -1977,6 +2114,7 @@ mod tests {
         PySteppableFleet {
             fleet: Mutex::new(fleet),
             scratch: Mutex::new(hares_fleet::BatchStepScratch::default()),
+            weather_ticks: Mutex::new(Vec::new()),
             poisoned: AtomicBool::new(false),
             build_errors: Vec::new(),
         }
@@ -2056,7 +2194,7 @@ mod tests {
             let step_fleet = steppable_same_offset_fleet();
             poison_scratch(&step_fleet);
             let step = step_fleet
-                .step(py)
+                .step(py, None)
                 .expect_err("a poisoned scratch refuses to step");
             assert_runtime_error(py, &step, "step");
             assert!(step_fleet.poisoned.load(Ordering::SeqCst));
@@ -2077,7 +2215,7 @@ mod tests {
             let outputs = PyList::new(py, [pair]).expect("output list");
             poison_scratch(&batch_fleet);
             let err = batch_fleet
-                .step_into_buffers(py, outputs.as_any(), None, None, None)
+                .step_into_buffers(py, outputs.as_any(), None, None, None, None)
                 .expect_err("a poisoned scratch refuses to step into buffers");
             assert_runtime_error(py, &err, "step_into_buffers");
             assert!(batch_fleet.poisoned.load(Ordering::SeqCst));

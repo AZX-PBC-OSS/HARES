@@ -27,6 +27,7 @@ mod py_custom_equipment;
 mod py_dwelling;
 mod py_enums;
 mod py_equipment;
+mod py_external_weather;
 mod py_fleet;
 mod py_fleet_batch;
 mod py_gym;
@@ -262,6 +263,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyEfficiencyMetrics>()?;
     m.add_class::<PyGasEnergyMetrics>()?;
     m.add_class::<PyWeatherTimeSeries>()?;
+    py_external_weather::register(m)?;
     m.add_class::<PyRoofPlane>()?;
     m.add_class::<PyRoofShape>()?;
     m.add_class::<PyUsableRoofArea>()?;

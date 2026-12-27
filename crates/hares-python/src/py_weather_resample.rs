@@ -13,7 +13,9 @@ use hares_input::{WeatherFormat, WeatherInput};
 use crate::py_inputs::PyParsedWeather;
 
 /// The `weather` argument: a path, content with its format (a
-/// `(text, format)` pair), or a `ParsedWeather` handle.
+/// `(text, format)` pair), a `ParsedWeather` handle, or an
+/// `ExternalWeatherConfig` (which the engine refuses because external
+/// weather is stepped per tick, not resampled).
 fn weather_arg(obj: &Bound<'_, PyAny>) -> PyResult<WeatherInput> {
     if let Ok(handle) = obj.extract::<PyRef<'_, PyParsedWeather>>() {
         let input = handle.inner.record();
@@ -32,6 +34,13 @@ fn weather_arg(obj: &Bound<'_, PyAny>) -> PyResult<WeatherInput> {
             WeatherInput::External(config) => WeatherInput::External(config.clone()),
         });
     }
+    if let Ok(config) =
+        obj.extract::<PyRef<'_, crate::py_external_weather::PyExternalWeatherConfig>>()
+    {
+        // External weather is refused fail-closed by the engine's
+        // `resample_weather`: it is stepped per tick, not resampled.
+        return Ok(WeatherInput::External(config.0.clone()));
+    }
     if let Ok((text, format)) = obj.extract::<(String, String)>() {
         let format = weather_format(&format)?;
         return Ok(WeatherInput::Text {
@@ -43,7 +52,8 @@ fn weather_arg(obj: &Bound<'_, PyAny>) -> PyResult<WeatherInput> {
         return Ok(WeatherInput::Path(path.into()));
     }
     Err(PyTypeError::new_err(
-        "weather must be a path, a (text, format) pair, or a ParsedWeather",
+        "weather must be a path, a (text, format) pair, a ParsedWeather, or an \
+         ExternalWeatherConfig",
     ))
 }
 
@@ -104,7 +114,9 @@ fn site_arg(obj: &Bound<'_, PyAny>) -> PyResult<hares_input::SiteLocation> {
 /// the channels match the run's internal series bitwise.
 ///
 /// Args:
-///     weather: a path, a `(text, format)` pair, or a `ParsedWeather`.
+///     weather: a path, a `(text, format)` pair, a `ParsedWeather`, or an
+///         `ExternalWeatherConfig`. External weather is refused fail-closed:
+///         it is stepped per tick, not resampled.
 ///     site: the resolved site dict (`latitude_deg`, `longitude_deg`,
 ///         `elevation_m`, `utc_offset_h`).
 ///     config: the run's `SimulationConfig`.

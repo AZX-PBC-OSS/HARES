@@ -460,6 +460,126 @@ first = result.reports[0].table()["Time"][0]  # a naive datetime: the local wall
 assert first == datetime(2023, 1, 1, 0, 0), "the first Time is start_time's wall clock"
 ```
 
+## External weather ticks
+
+A dwelling or fleet can run without a weather file from an
+`ExternalWeatherConfig`: an explicit `SiteLocation`, an
+`AnnualClimateSummary`, and an optional assembly-only `initial_weather`
+`WeatherTick`. The same config is accepted directly wherever a weather input
+is accepted (`Dwelling.from_hpxml`, `DwellingBlueprint.from_hpxml`,
+`DwellingConfig`, `SteppableFleet.from_hpxml_batch`) or wrapped as a
+`ParsedWeather` with `ParsedWeather.from_external(config)`.
+
+```python
+from hares import (
+    AnnualClimateSummary,
+    ExternalWeatherConfig,
+    SiteLocation,
+    SimulationConfig,
+    WeatherTick,
+    Dwelling,
+)
+
+site = SiteLocation(
+    latitude_deg=39.83,
+    longitude_deg=-104.65,
+    elevation_m=1650.0,
+    utc_offset_h=-7.0,
+)
+climate = AnnualClimateSummary(
+    annual_mean_temp_c=10.0,
+    annual_temp_amplitude_c=12.0,
+    annual_mean_wind_speed_m_s=3.0,
+    ashrae_622_wsf=0.35,  # required only when the building's ventilation needs it
+    sky_model="clark_allen",
+)
+external = ExternalWeatherConfig(site, climate)
+dw = Dwelling.from_hpxml(
+    "building.xml",
+    None,
+    external,
+    config=SimulationConfig(
+        start_time="2023-01-01T00:00:00-07:00",
+        duration=3600,
+        time_res=900,
+        warmup=None,  # external weather supports disabled warm-up only
+    ),
+)
+dw.initialize()
+tick = WeatherTick(
+    dw.current_timestamp_unix_s(),
+    outdoor_drybulb_c=5.0,
+    outdoor_rh_frac=0.6,
+    ghi_w_m2=0.0,
+    dni_w_m2=0.0,
+    dhi_w_m2=0.0,
+    wind_speed_m_s=2.0,
+    pressure_kpa=101.325,
+    dew_point_c=-5.0,  # authoritative moisture input; RH is not reconciled
+    sky_temp_c=-30.0,
+    opaque_sky_cover=0.0,
+)
+dw.step(weather=tick)
+```
+
+`WeatherTick` takes the seven required observations by position or keyword and
+the four optional authoritative fields as keywords. A supplied `dew_point_c`
+is the single authoritative moisture input: humidity ratio derives from it
+through the exact ASHRAE saturation curve, it is preserved verbatim, and
+`outdoor_rh_frac` remains observed without reconciliation. When omitted,
+humidity derives from `outdoor_rh_frac`; omitted `pressure_kpa` derives from
+the site's ISA pressure and omitted `sky_temp_c` derives from the sky model
+and opaque sky cover. Every field is validated fail-closed against the
+weather parsers' physical bounds (including `dew_point_c` in `[-100.0,
+55.000000001]` C and within 1e-9 C of dry bulb), and `bool` is
+rejected with `TypeError` for `int` timestamps. `AnnualClimateSummary` takes
+the annual mean temperature, half-swing amplitude, and required annual mean
+wind speed, plus optional `ashrae_622_wsf`, `ground_phase_day`, and
+`sky_model` (`"clark_allen"`, `"berdahl_martin"`, `"brunt"`, or `"idso"`).
+`ExternalWeatherConfig` accepts a `SiteLocation`, a fully populated
+`SiteLocationOverride`, or a dict with the four resolved site keys.
+
+The run's clock helpers expose the exact UTC epoch second a tick must carry:
+`Dwelling.current_timestamp_unix_s()`, `SteppableFleet.current_timestamp_unix_s(
+dwelling_index=None)` (the aligned common instant when the index is omitted),
+and `SteppableFleet.aligned_current_timestamp_unix_s()`. The epoch is
+independent of any civil daylight-saving display offset. External-weather
+dwellings require a fresh tick on every step; a file-backed dwelling treats a
+supplied tick as a one-shot override and reverts to the file on the next step.
+Missing, invalid, stale, or future ticks fail closed before any state mutation
+and leave the next call retryable. Exact file-row parity requires the row's
+dew point (authoritative, with no RH reconciliation) plus the effective
+pressure and sky temperature where applicable; non-tick channels (ground,
+water mains, infiltration climate, and the sky model) remain the external
+climate models.
+
+`Dwelling.step(weather=...)` accepts a `WeatherTick`, a `WeatherBatch` holding
+exactly one tick, or `None`. `SteppableFleet.step(weather=...)` accepts a
+broadcast `WeatherTick`, a sequence of per-premise `WeatherTick` values, a
+`WeatherBatch`, or `None`; `SteppableFleet.step_into_buffers(...,
+weather=...)` accepts the same forms and validates the batch's channels
+against every output, `voltages_pu`, and `actions` buffer before anything
+mutates. Fleet weather is validated for the whole fleet before any premise
+mutates: one invalid tick rejects the call with zero partial state mutation
+and no latched `terminal_error`, and a retry with valid ticks succeeds.
+
+A `WeatherBatch` is the zero-overhead fleet form: one scalar UTC epoch plus
+1-D `float64` buffer channels in `WeatherTick` field order (six required and
+optional `pressure_kpa`, `dew_point_c`, `sky_temp_c`, `opaque_sky_cover`).
+Every channel must be native aligned C-contiguous `float64` of the same shape
+`[N]`; channels must not overlap each other or any output/voltage/action
+buffer in `step_into_buffers`. Values are validated at construction and again
+when a step copies them into the dwelling's or fleet's reusable Rust scratch
+buffer with the GIL held; no raw buffer pointer is read with the GIL released.
+A batch is bound to its one scalar UTC epoch (`timestamp_unix_s` is
+immutable): for each successive step build a fresh `WeatherBatch` carrying the
+next step's epoch, reusing or mutating the same backing arrays to fill it.
+Reusing the same batch object with mutated arrays is valid only for a
+same-epoch retry or restore.
+
+Fail-closed entry points: `Fleet.simulate`, `resample_weather`, and
+non-disabled warm-up refuse an external-weather input before any mutation.
+
 ## Equipment zones
 
 Every HVAC unit, water heater and ventilation unit resolves to a zone at
@@ -2027,7 +2147,12 @@ prior-segment `restore_building_state` keeps live equipment state and resets
 the clock to step 0 and is not a resume contract; on a started or finished
 target it reinstalls the target's current declared ventilation roster (rated
 flows and declared shared physics, including live equipment changes), not the
-prior run's last-step dynamic flows.
+prior run's last-step dynamic flows. A checkpoint written after
+a tick-driven or external-weather step records the committed historical tick
+(`last_external_weather`, with authoritative optional fields such as
+`dew_point_c`, under `CHECKPOINT_VERSION` 42) so restore rebuilds
+`latest_env` bitwise; it is never reused as the next step's runtime input, and
+an external-weather dwelling still requires a fresh tick for the next step.
 
 ## SteppableFleet
 
@@ -2068,8 +2193,9 @@ start_time=None, duration=None, dt_seconds=None, config=None,
 enable_zip_voltage=True, n_threads=0, schedule_paths=None, defaults=None,
 bldg_ids=None, overrides=None)` builds one fleet from a batch of HPXML
 documents instead of hand-built `DwellingConfig`s. `hpxml_paths` holds one
-path or `ParsedHpxml` handle per home; `weather_paths` is one path or
-`ParsedWeather` broadcast over every home, or one entry per home;
+path or `ParsedHpxml` handle per home; `weather_paths` is one path,
+`ParsedWeather` handle, or `ExternalWeatherConfig` broadcast over every home,
+or one entry per home;
 `schedule_paths` is absent (a generated schedule), one path or
 `ParsedSchedule` broadcast over every home, or one entry per home (where an
 entry may be `None` for a generated schedule on that home);
@@ -2111,8 +2237,13 @@ and `restore_state`.
 `set_grid_voltages(voltages_pu)` applies one grid voltage per home from a
 C-contiguous float64 buffer of shape `[n_dwellings]` (a read-only buffer
 is accepted); every value is validated before any dwelling changes, so a
-refused vector leaves the fleet untouched. `step_into_buffers(outputs, *,
-actions=None, action_plan=None, voltages_pu=None)` steps the fleet once
+refused vector leaves the fleet untouched. `step(weather=None)` and
+`step_into_buffers(outputs, *, actions=None, action_plan=None,
+voltages_pu=None, weather=None)` accept the one-shot weather argument
+documented above (a broadcast `WeatherTick`, per-premise ticks, or a
+`WeatherBatch`); whole-fleet preflight validates every supplied tick and every
+active external premise's exact UTC epoch before any premise or buffer
+mutates. `step_into_buffers` steps the fleet once
 and fills every `(FleetObservationPlan, buffer)` output pair from the same
 post-step state: each output buffer is a writable C-contiguous aligned
 float64 buffer of shape `[n_dwellings, plan.n_fields]` or flat

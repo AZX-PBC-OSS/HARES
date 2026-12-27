@@ -24,11 +24,12 @@ pub(crate) struct F64Buffer(PyUntypedBuffer);
 impl F64Buffer {
     pub(crate) fn get(
         obj: &Bound<'_, PyAny>,
-        format_err: &'static str,
-        align_err: &'static str,
-        contig_err: &'static str,
+        format_err: &str,
+        align_err: &str,
+        contig_err: &str,
     ) -> PyResult<Self> {
-        let buffer = PyUntypedBuffer::get(obj).map_err(|_| PyValueError::new_err(format_err))?;
+        let buffer =
+            PyUntypedBuffer::get(obj).map_err(|_| PyValueError::new_err(format_err.to_string()))?;
         // A typed slice reinterprets the export's bytes, so the format must
         // name both float64 and this target's byte order. Spell out the
         // single-value PEP 3118 formats rather than inheriting the buffer
@@ -40,16 +41,16 @@ impl F64Buffer {
             _ => false,
         };
         if buffer.item_size() != std::mem::size_of::<f64>() || !native_float64 {
-            return Err(PyValueError::new_err(format_err));
+            return Err(PyValueError::new_err(format_err.to_string()));
         }
         if !buffer.is_c_contiguous() {
-            return Err(PyValueError::new_err(contig_err));
+            return Err(PyValueError::new_err(contig_err.to_string()));
         }
         if buffer.item_count() > 0
             && (buffer.buf_ptr().is_null()
                 || buffer.buf_ptr().align_offset(std::mem::align_of::<f64>()) != 0)
         {
-            return Err(PyValueError::new_err(align_err));
+            return Err(PyValueError::new_err(align_err.to_string()));
         }
         Ok(Self(buffer))
     }

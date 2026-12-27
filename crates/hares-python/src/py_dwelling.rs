@@ -1073,6 +1073,11 @@ pub struct PyDwelling {
     /// before every read (the `step_into` contract), so no mutation
     /// point can leak a stale result.
     step_scratch: hares_core::StepResult,
+    /// Reused weather-tick scratch for `step(weather=WeatherBatch)`: each
+    /// batch step copies its checked channel values here while the GIL is
+    /// held, then reads the single tick under the GIL too, so no raw buffer
+    /// pointer is seen with the GIL released.
+    weather_ticks: Vec<hares_input::WeatherTick>,
     gas_tariff: Option<crate::py_tariff::PyGasTariff>,
     /// The attached batch callbacks' cause slot: one slot the dwelling
     /// owns, shared by every attached callback's adapter. The adapter
@@ -1216,6 +1221,7 @@ impl PyDwelling {
             equipment_registry: EquipmentRegistry::new(),
             action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
+            weather_ticks: Vec::new(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors: Arc::new(std::sync::Mutex::new(None)),
@@ -1435,7 +1441,18 @@ impl PyDwelling {
         })
     }
 
-    pub fn step(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    /// Executes exactly one timestep. When `weather` is supplied (a
+    /// `WeatherTick`, or a `WeatherBatch` holding exactly one tick), the tick
+    /// drives this step on a file-backed dwelling and is required on an
+    /// external-weather dwelling; a missing tick on an external-weather
+    /// dwelling, a mistimed tick, or a physically invalid tick fails closed
+    /// before any state changes and leaves the next call retryable.
+    #[pyo3(signature = (weather=None))]
+    pub fn step(
+        &mut self,
+        py: Python<'_>,
+        weather: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
         let _guard = PanicHookGuard::new();
         self.set_last_step_error_msg(None);
         #[cfg(debug_assertions)]
@@ -1452,6 +1469,8 @@ impl PyDwelling {
             self.set_last_step_error_msg(Some(msg.to_string()));
             return Err(PyRuntimeError::new_err(msg));
         }
+        let weather_tick =
+            crate::py_external_weather::dwelling_weather_arg(weather, &mut self.weather_ticks)?;
         // The loop scratch is taken out for the step and returned after
         // it, so the GIL-free section touches no Python state. The step
         // writes the reused result in place; on any error the dict is
@@ -1465,7 +1484,7 @@ impl PyDwelling {
                 std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let mut dwelling = self.acquire_hares()?;
                     let zone_labels = dwelling.zone_labels();
-                    dwelling.step_into(&mut scratch)?;
+                    dwelling.step_into_with_weather(weather_tick, &mut scratch)?;
                     Ok(zone_labels)
                 }))
             });
@@ -1502,6 +1521,14 @@ impl PyDwelling {
         }
 
         step_result_to_py_dict(py, &self.step_scratch, &zone_labels)
+    }
+
+    /// The dwelling's current step-start UTC epoch second, independent of
+    /// any civil daylight-saving display offset: the exact timestamp a
+    /// `WeatherTick` must carry for the next step.
+    pub fn current_timestamp_unix_s(&self) -> PyResult<i64> {
+        let dwelling = self.acquire()?;
+        Ok(dwelling.current_timestamp_unix_s())
     }
 
     /// Queue a control signal for every equipment with the given end use
@@ -3537,6 +3564,7 @@ impl PyDwelling {
             equipment_registry: EquipmentRegistry::new(),
             action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
+            weather_ticks: Vec::new(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors,
@@ -6016,7 +6044,9 @@ mod profiling_summary_tests {
 
             dwelling.initialize().expect("initialize must succeed");
             for _ in 0..96 {
-                dwelling.step(py).expect("cz2a fixture step must succeed");
+                dwelling
+                    .step(py, None)
+                    .expect("cz2a fixture step must succeed");
             }
 
             let summary = dwelling
@@ -6143,7 +6173,9 @@ mod profiling_summary_tests {
 
             dwelling.initialize().expect("initialize must succeed");
             for _ in 0..96 {
-                dwelling.step(py).expect("cz2a fixture step must succeed");
+                dwelling
+                    .step(py, None)
+                    .expect("cz2a fixture step must succeed");
             }
 
             let finish_key = |dwelling: &PyDwelling| {
@@ -7210,7 +7242,7 @@ mod blueprint_readback_tests {
                 );
             }
 
-            dwelling.step(py).expect("the step runs");
+            dwelling.step(py, None).expect("the step runs");
             dwelling
                 .observe_into(&plan, row.as_any())
                 .expect("the observation reads");

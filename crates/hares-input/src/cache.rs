@@ -1,8 +1,11 @@
-//! Bounded single-flight caches shared by the weather and forcing layers.
+//! Single-flight caches shared by the weather, forcing, and parsed-input
+//! layers.
 //!
-//! The cache keeps one in-flight build per key, runs the build outside the
-//! cache lock, and retains at most a bounded number (and optionally a bounded
-//! byte size) of published values strongly. A failed or panicking build
+//! The cache keeps one in-flight build per key and runs the build outside the
+//! cache lock. A bounded mode retains at most a configured number (and
+//! optionally a configured byte size) of published values strongly while
+//! leaving weak entries for values callers still hold; a strong mode retains
+//! every published value until it is evicted. A failed or panicking build
 //! caches nothing and wakes every waiter so a retry can proceed.
 
 use std::collections::{HashMap, VecDeque};
@@ -21,14 +24,24 @@ pub struct CacheConfig {
     pub prune_interval: usize,
 }
 
+/// Which published values a cache retains strongly.
+enum Retention {
+    /// Retain every published value until `evict_ready` drops it.
+    Strong,
+    /// Retain a bounded least-recently-used window strongly and leave weak
+    /// entries for values callers still hold.
+    Bounded(CacheConfig),
+}
+
 /// A published value or the in-flight build that will publish it.
-enum CacheEntry<V> {
+enum Slot<V> {
     InFlight(Arc<InFlight>),
-    Ready(Weak<V>),
+    ReadyStrong(Arc<V>),
+    ReadyWeak(Weak<V>),
 }
 
 struct CacheState<K, V> {
-    entries: HashMap<K, CacheEntry<V>>,
+    entries: HashMap<K, Slot<V>>,
     recent: VecDeque<(K, Arc<V>, usize)>,
     recent_bytes: usize,
     inserts_since_prune: usize,
@@ -75,35 +88,53 @@ impl InFlight {
     }
 }
 
-impl<K, V> std::fmt::Debug for BoundedSingleFlightCache<K, V> {
+impl<K, V> std::fmt::Debug for SingleFlightCache<K, V> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("BoundedSingleFlightCache")
-            .finish_non_exhaustive()
+        f.debug_struct("SingleFlightCache").finish_non_exhaustive()
     }
+}
+
+/// A single-flight cache: one build per key at a time. Concurrent callers of
+/// the same key wait for the in-flight build and share its value; distinct
+/// keys build concurrently because the build runs outside the cache lock.
+///
+/// Construct with [`Self::new`] for bounded weak/LRU retention; the
+/// crate-internal strong-retention mode is used by the parsed-input caches.
+/// A build that fails or panics caches nothing and wakes waiters to retry.
+pub struct SingleFlightCache<K, V> {
+    state: Mutex<CacheState<K, V>>,
+    retention: Retention,
+    weight: fn(&V) -> usize,
 }
 
 /// A bounded single-flight cache: one build per key at a time, with at most
 /// `max_entries` and `max_bytes` of published values retained strongly. A
 /// build that fails or panics caches nothing and wakes waiters to retry.
-pub struct BoundedSingleFlightCache<K, V> {
-    state: Mutex<CacheState<K, V>>,
-    config: CacheConfig,
-    weight: fn(&V) -> usize,
-}
+pub type BoundedSingleFlightCache<K, V> = SingleFlightCache<K, V>;
 
-impl<K, V> BoundedSingleFlightCache<K, V> {
-    /// Create a cache with the given retention policy and byte-weight
+impl<K, V> SingleFlightCache<K, V> {
+    /// Create a cache with the given bounded retention policy and byte-weight
     /// function.
     pub fn new(config: CacheConfig, weight: fn(&V) -> usize) -> Self {
         Self {
             state: Mutex::new(CacheState::default()),
-            config,
+            retention: Retention::Bounded(config),
             weight,
+        }
+    }
+
+    /// Create an unbounded cache that retains every published value strongly
+    /// until [`Self::evict_ready`] drops it.
+    pub(crate) fn strong() -> Self {
+        Self {
+            state: Mutex::new(CacheState::default()),
+            retention: Retention::Strong,
+            weight: |_| 0,
         }
     }
 }
 
-impl<K, V> BoundedSingleFlightCache<K, V>
+impl<K, V> SingleFlightCache<K, V>
 where
     K: Eq + Hash + Clone,
 {
@@ -118,17 +149,20 @@ where
         loop {
             let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
             match state.entries.get(key) {
-                Some(CacheEntry::Ready(weak)) => match weak.upgrade() {
+                Some(Slot::ReadyStrong(value)) => return Ok(Arc::clone(value)),
+                Some(Slot::ReadyWeak(weak)) => match weak.upgrade() {
                     Some(value) => {
-                        let weight = (self.weight)(&value);
-                        Self::promote(&mut state, &self.config, key.clone(), &value, weight);
+                        if let Retention::Bounded(config) = &self.retention {
+                            let weight = (self.weight)(&value);
+                            Self::promote(&mut state, config, key.clone(), &value, weight);
+                        }
                         return Ok(value);
                     }
                     None => {
                         state.entries.remove(key);
                     }
                 },
-                Some(CacheEntry::InFlight(in_flight)) => {
+                Some(Slot::InFlight(in_flight)) => {
                     let in_flight = Arc::clone(in_flight);
                     drop(state);
                     in_flight.wait();
@@ -139,10 +173,23 @@ where
             let in_flight = Arc::new(InFlight::new());
             state
                 .entries
-                .insert(key.clone(), CacheEntry::InFlight(Arc::clone(&in_flight)));
+                .insert(key.clone(), Slot::InFlight(Arc::clone(&in_flight)));
             drop(state);
             return self.lead(key, in_flight, build);
         }
+    }
+
+    /// Drops every ready value while keeping in-flight slots intact so
+    /// concurrent callers arriving before publication still join the
+    /// in-flight build.
+    pub(crate) fn evict_ready(&self) {
+        let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        state
+            .entries
+            .retain(|_, slot| matches!(slot, Slot::InFlight(_)));
+        state.recent.clear();
+        state.recent_bytes = 0;
+        state.inserts_since_prune = 0;
     }
 
     fn lead<E>(
@@ -155,19 +202,29 @@ where
         match outcome {
             Ok(Ok(value)) => {
                 let value = Arc::new(value);
-                let weight = (self.weight)(&value);
                 let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state
-                    .entries
-                    .insert(key.clone(), CacheEntry::Ready(Arc::downgrade(&value)));
-                Self::promote(&mut state, &self.config, key.clone(), &value, weight);
-                state.inserts_since_prune += 1;
-                if state.inserts_since_prune >= self.config.prune_interval {
-                    state.inserts_since_prune = 0;
-                    state.entries.retain(|_, entry| match entry {
-                        CacheEntry::InFlight(_) => true,
-                        CacheEntry::Ready(weak) => weak.strong_count() > 0,
-                    });
+                match &self.retention {
+                    Retention::Strong => {
+                        state
+                            .entries
+                            .insert(key.clone(), Slot::ReadyStrong(Arc::clone(&value)));
+                    }
+                    Retention::Bounded(config) => {
+                        let weight = (self.weight)(&value);
+                        state
+                            .entries
+                            .insert(key.clone(), Slot::ReadyWeak(Arc::downgrade(&value)));
+                        Self::promote(&mut state, config, key.clone(), &value, weight);
+                        state.inserts_since_prune += 1;
+                        if state.inserts_since_prune >= config.prune_interval {
+                            state.inserts_since_prune = 0;
+                            state.entries.retain(|_, slot| match slot {
+                                Slot::InFlight(_) => true,
+                                Slot::ReadyStrong(_) => true,
+                                Slot::ReadyWeak(weak) => weak.strong_count() > 0,
+                            });
+                        }
+                    }
                 }
                 drop(state);
                 in_flight.finish();
@@ -308,7 +365,7 @@ mod tests {
         let in_flight = {
             let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
             match state.entries.get(&1) {
-                Some(CacheEntry::InFlight(in_flight)) => Arc::clone(in_flight),
+                Some(Slot::InFlight(in_flight)) => Arc::clone(in_flight),
                 _ => panic!("the leader's build is in flight"),
             }
         };
@@ -375,7 +432,7 @@ mod tests {
         let in_flight = {
             let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
             match state.entries.get(&1) {
-                Some(CacheEntry::InFlight(in_flight)) => Arc::clone(in_flight),
+                Some(Slot::InFlight(in_flight)) => Arc::clone(in_flight),
                 _ => panic!("the leader's build is in flight"),
             }
         };
@@ -505,7 +562,7 @@ mod tests {
                 "prune reclaims dead weak entries and retains recent + held + in-flight"
             );
             assert!(
-                matches!(state.entries.get(&1), Some(CacheEntry::InFlight(_))),
+                matches!(state.entries.get(&1), Some(Slot::InFlight(_))),
                 "prune must never remove an in-flight slot"
             );
             assert!(
@@ -531,5 +588,147 @@ mod tests {
                 .is_ok(),
             "the in-flight build finishes cleanly"
         );
+    }
+
+    #[test]
+    fn distinct_keys_build_concurrently() {
+        let cache: Arc<SingleFlightCache<u32, u32>> = Arc::new(SingleFlightCache::strong());
+        let (started_tx, started_rx) = mpsc::channel::<u32>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+
+        let handles: Vec<_> = [1u32, 2]
+            .into_iter()
+            .map(|key| {
+                let cache = Arc::clone(&cache);
+                let started_tx = started_tx.clone();
+                let release_rx = Arc::clone(&release_rx);
+                thread::spawn(move || {
+                    cache
+                        .get_or_build(&key, || {
+                            started_tx.send(key).expect("announce the build");
+                            let release = release_rx.lock().expect("release lock");
+                            release
+                                .recv_timeout(Duration::from_secs(5))
+                                .expect("both distinct keys build at once");
+                            Ok::<u32, ()>(key)
+                        })
+                        .expect("the build succeeds")
+                })
+            })
+            .collect();
+
+        let first = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the first build starts");
+        let second = started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the second build starts while the first is in flight");
+        assert_ne!(first, second, "two distinct keys build");
+        release_tx.send(()).expect("release");
+        release_tx.send(()).expect("release");
+        for handle in handles {
+            handle.join().expect("join");
+        }
+    }
+
+    #[test]
+    fn strong_cache_shares_values_until_evict_ready() {
+        let cache: SingleFlightCache<u32, u32> = SingleFlightCache::strong();
+        let builds = AtomicUsize::new(0);
+        let first = cache
+            .get_or_build(&1, || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, ()>(1)
+            })
+            .expect("the first build");
+        let second = cache
+            .get_or_build(&1, || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, ()>(2)
+            })
+            .expect("the cached value");
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(builds.load(Ordering::SeqCst), 1);
+
+        cache.evict_ready();
+        let rebuilt = cache
+            .get_or_build(&1, || {
+                builds.fetch_add(1, Ordering::SeqCst);
+                Ok::<u32, ()>(3)
+            })
+            .expect("the rebuilt value");
+        assert_eq!(*rebuilt, 3);
+        assert_eq!(builds.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn evict_ready_keeps_an_in_flight_build() {
+        let cache: Arc<SingleFlightCache<u32, u32>> = Arc::new(SingleFlightCache::strong());
+        let reads = Arc::new(AtomicUsize::new(0));
+        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let (duplicate_tx, duplicate_rx) = mpsc::channel::<()>();
+        let leader_cache = Arc::clone(&cache);
+        let leader_reads = Arc::clone(&reads);
+        let leader = thread::spawn(move || {
+            leader_cache
+                .get_or_build(&1, || {
+                    leader_reads.fetch_add(1, Ordering::SeqCst);
+                    in_build_tx.send(()).expect("announce the build");
+                    release_rx
+                        .recv_timeout(Duration::from_secs(5))
+                        .expect("the follower joins the in-flight build");
+                    Ok::<u32, ()>(7)
+                })
+                .expect("the leader's build")
+        });
+
+        in_build_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the leader is in its build");
+        let in_flight = {
+            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.entries.get(&1) {
+                Some(Slot::InFlight(in_flight)) => Arc::clone(in_flight),
+                _ => panic!("the leader's build is in flight"),
+            }
+        };
+        cache.evict_ready();
+        let owners_before_follower = Arc::strong_count(&in_flight);
+
+        let follower_cache = Arc::clone(&cache);
+        let follower_reads = Arc::clone(&reads);
+        let follower = thread::spawn(move || {
+            follower_cache
+                .get_or_build(&1, || {
+                    follower_reads.fetch_add(1, Ordering::SeqCst);
+                    duplicate_tx.send(()).expect("announce a duplicate build");
+                    Ok::<u32, ()>(8)
+                })
+                .expect("the follower's build")
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let follower_joined = loop {
+            if Arc::strong_count(&in_flight) > owners_before_follower {
+                break true;
+            }
+            if duplicate_rx.try_recv().is_ok() || Instant::now() >= deadline {
+                break false;
+            }
+            thread::yield_now();
+        };
+        release_tx.send(()).expect("release the leader");
+        let leader_value = leader.join().expect("the leader joins");
+        let follower_value = follower.join().expect("the follower joins");
+
+        assert!(
+            follower_joined,
+            "the follower joins the build retained across eviction"
+        );
+        assert!(Arc::ptr_eq(&leader_value, &follower_value));
+        assert_eq!(*leader_value, 7);
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 }

@@ -4627,7 +4627,7 @@ class DwellingConfig:
         self,
         hpxml: str | ParsedHpxml,
         schedule: str | ParsedSchedule | None,
-        weather: str | ParsedWeather,
+        weather: str | ParsedWeather | ExternalWeatherConfig,
         config: SimulationConfig,
         *,
         bldg_id: int = ...,
@@ -5192,6 +5192,164 @@ class EquipmentProvenance:
 # Weather
 # ---------------------------------------------------------------------------
 
+class SiteLocation:
+    """The explicit site location an external-weather site evaluates at."""
+
+    def __init__(
+        self,
+        latitude_deg: float,
+        longitude_deg: float,
+        elevation_m: float,
+        utc_offset_h: float,
+    ) -> None: ...
+    @property
+    def latitude_deg(self) -> float: ...
+    @property
+    def longitude_deg(self) -> float: ...
+    @property
+    def elevation_m(self) -> float: ...
+    @property
+    def utc_offset_h(self) -> float: ...
+    def __repr__(self) -> str: ...
+
+class WeatherTick:
+    """One physically validated weather tick at an exact UTC epoch second.
+
+    ``dew_point_c`` is the authoritative moisture input when supplied: the
+    humidity ratio derives from it, it is preserved verbatim, and
+    ``outdoor_rh_frac`` remains observed without reconciliation. Omitted
+    optional fields derive from the site and required observations.
+    """
+
+    def __init__(
+        self,
+        timestamp_unix_s: int,
+        outdoor_drybulb_c: float,
+        outdoor_rh_frac: float,
+        ghi_w_m2: float,
+        dni_w_m2: float,
+        dhi_w_m2: float,
+        wind_speed_m_s: float,
+        *,
+        pressure_kpa: float | None = None,
+        dew_point_c: float | None = None,
+        sky_temp_c: float | None = None,
+        opaque_sky_cover: float | None = None,
+    ) -> None: ...
+    @property
+    def timestamp_unix_s(self) -> int: ...
+    @property
+    def outdoor_drybulb_c(self) -> float: ...
+    @property
+    def outdoor_rh_frac(self) -> float: ...
+    @property
+    def ghi_w_m2(self) -> float: ...
+    @property
+    def dni_w_m2(self) -> float: ...
+    @property
+    def dhi_w_m2(self) -> float: ...
+    @property
+    def wind_speed_m_s(self) -> float: ...
+    @property
+    def pressure_kpa(self) -> float | None: ...
+    @property
+    def dew_point_c(self) -> float | None: ...
+    @property
+    def sky_temp_c(self) -> float | None: ...
+    @property
+    def opaque_sky_cover(self) -> float | None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
+class WeatherBatch:
+    """A fleet-wide batch of weather ticks over C-contiguous float64
+    buffers: one scalar UTC epoch shared by every premise plus the required
+    and optional channels in ``WeatherTick`` field order.
+
+    Every channel must be a 1-D aligned C-contiguous native ``float64``
+    buffer of the same shape ``[N]``; supplied channels must not overlap
+    each other or, in ``step_into_buffers``, any output, voltage, or action
+    buffer. Channel values are validated at construction and again when a
+    step copies them into the reusable scratch buffer with the GIL held.
+    A batch is bound to its one scalar UTC epoch (``timestamp_unix_s`` is
+    immutable): build a fresh batch carrying the next step's epoch for each
+    successive step, reusing or mutating the same backing arrays to fill it;
+    reusing the same batch object with mutated arrays is valid only for a
+    same-epoch retry or restore.
+    """
+
+    def __init__(
+        self,
+        timestamp_unix_s: int,
+        outdoor_drybulb_c: Buffer,
+        outdoor_rh_frac: Buffer,
+        ghi_w_m2: Buffer,
+        dni_w_m2: Buffer,
+        dhi_w_m2: Buffer,
+        wind_speed_m_s: Buffer,
+        *,
+        pressure_kpa: Buffer | None = None,
+        dew_point_c: Buffer | None = None,
+        sky_temp_c: Buffer | None = None,
+        opaque_sky_cover: Buffer | None = None,
+    ) -> None: ...
+    @property
+    def timestamp_unix_s(self) -> int: ...
+    def __len__(self) -> int: ...
+    def __repr__(self) -> str: ...
+
+class AnnualClimateSummary:
+    """The annual climate constants a file-free site supplies for the
+    ground, mains, infiltration, and sky-temperature derivations."""
+
+    def __init__(
+        self,
+        annual_mean_temp_c: float,
+        annual_temp_amplitude_c: float,
+        annual_mean_wind_speed_m_s: float,
+        *,
+        ashrae_622_wsf: float | None = None,
+        ground_phase_day: float | None = None,
+        sky_model: Literal[
+            "clark_allen", "berdahl_martin", "brunt", "idso"
+        ]
+        | None = None,
+    ) -> None: ...
+    @property
+    def annual_mean_temp_c(self) -> float: ...
+    @property
+    def annual_temp_amplitude_c(self) -> float: ...
+    @property
+    def annual_mean_wind_speed_m_s(self) -> float: ...
+    @property
+    def ashrae_622_wsf(self) -> float | None: ...
+    @property
+    def ground_phase_day(self) -> float | None: ...
+    @property
+    def sky_model(self) -> str | None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
+class ExternalWeatherConfig:
+    """File-free external weather: the explicit site, its annual climate
+    summary, and an optional assembly-only initial weather tick validated
+    against the run's start epoch."""
+
+    def __init__(
+        self,
+        site_location: SiteLocation | SiteLocationOverride | dict[str, float],
+        climate: AnnualClimateSummary,
+        *,
+        initial_weather: WeatherTick | None = None,
+    ) -> None: ...
+    @property
+    def site_location(self) -> SiteLocation: ...
+    @property
+    def climate(self) -> AnnualClimateSummary: ...
+    @property
+    def initial_weather(self) -> WeatherTick | None: ...
+    def __repr__(self) -> str: ...
+
 class WeatherTimeSeries:
     def to_polars(self) -> pl.DataFrame: ...
     def __len__(self) -> int: ...
@@ -5331,7 +5489,12 @@ class SteppableFleet:
     def from_hpxml_batch(
         cls,
         hpxml_paths: Sequence[str | ParsedHpxml],
-        weather_paths: str | ParsedWeather | Sequence[str | ParsedWeather],
+        weather_paths: (
+            str
+            | ParsedWeather
+            | ExternalWeatherConfig
+            | Sequence[str | ParsedWeather | ExternalWeatherConfig]
+        ),
         *,
         start_time: str | None = None,
         duration: int | timedelta | None = None,
@@ -5349,8 +5512,9 @@ class SteppableFleet:
         """Build one steppable fleet from a batch of HPXML documents.
 
         ``hpxml_paths`` holds one path or ``ParsedHpxml`` handle per home.
-        ``weather_paths`` is one path or ``ParsedWeather`` broadcast over
-        every home, or one entry per home. ``schedule_paths`` is absent (a
+        ``weather_paths`` is one path, ``ParsedWeather``, or
+        ``ExternalWeatherConfig`` broadcast over every home, or one entry per
+        home. ``schedule_paths`` is absent (a
         schedule generated from the default profiles), one path or
         ``ParsedSchedule`` broadcast over every home, or one entry per home
         where an entry may be ``None`` for a generated schedule on that
@@ -5386,7 +5550,17 @@ class SteppableFleet:
         carries, or a field the resolver rejects, raises ``ValueError``
         naming it; an actor telemetry channel must resolve on every dwelling.
         """
-    def step(self) -> list[FleetStepEntry]: ...
+    def step(
+        self,
+        weather: WeatherTick | Sequence[WeatherTick] | WeatherBatch | None = None,
+    ) -> list[FleetStepEntry]:
+        """Step the fleet once. ``weather`` is a one-shot tick broadcast to
+        every active premise, a sequence of per-premise ticks, a
+        ``WeatherBatch`` whose C-contiguous ``float64`` channels are copied
+        with the GIL held, or ``None`` for file-backed weather. Every
+        supplied tick is validated for the whole fleet before any premise
+        mutates: one invalid tick rejects the call with zero partial state
+        mutation and no latched ``terminal_error``."""
     @property
     def build_errors(self) -> list[SteppableBuildError]: ...
     def set_grid_voltage(self, dwelling_index: int, voltage_pu: float) -> None: ...
@@ -5404,6 +5578,7 @@ class SteppableFleet:
         actions: Buffer | None = None,
         action_plan: ActionPlan | None = None,
         voltages_pu: Buffer | None = None,
+        weather: WeatherTick | Sequence[WeatherTick] | WeatherBatch | None = None,
     ) -> list[FleetStepError]:
         """Step the fleet once and write each dwelling's observation row into
         every ``(FleetObservationPlan, buffer)`` output, reading the optional
@@ -5413,12 +5588,22 @@ class SteppableFleet:
         Every supplied buffer is validated before anything changes: native
         float64, C-contiguity, alignment when non-empty, writable outputs,
         exact 1-D/2-D shapes, matching ``actions``/``action_plan`` pairing,
-        and pairwise non-overlap across all input and output buffers. Action
-        rows targeting missing equipment, deadband-band violations, and
-        fleets whose health policy sets ``max_clamped_actions`` are also
-        rejected atomically with ``ValueError`` before any dwelling mutates.
-        The caller contract: no other Python thread may access any supplied
-        buffer or an alias until the call returns.
+        and pairwise non-overlap across all input and output buffers (a
+        ``WeatherBatch`` channel must also not overlap any output,
+        ``voltages_pu``, or ``actions`` buffer). Action rows targeting
+        missing equipment, deadband-band violations, and fleets whose health
+        policy sets ``max_clamped_actions`` are also rejected atomically with
+        ``ValueError`` before any dwelling mutates. The caller contract: no
+        other Python thread may access any supplied buffer or an alias until
+        the call returns.
+
+        ``weather`` is the optional one-shot weather argument: a broadcast
+        ``WeatherTick``, per-premise ticks, a ``WeatherBatch`` whose current
+        channel values are copied into a reusable Rust scratch buffer with
+        the GIL held, or ``None``. Every active external-weather premise
+        requires a tick and every supplied tick must match its premise's
+        exact UTC epoch; one invalid tick rejects the whole call atomically
+        with no latched ``terminal_error``.
 
         Returns one ``FleetStepError`` per failed dwelling or observation
         (failed rows are filled with NaN) and ``[]`` on a healthy step.
@@ -5478,6 +5663,15 @@ class SteppableFleet:
     def time_res_s(self) -> float: ...
     def total_steps(self) -> int: ...
     def current_step(self) -> int: ...
+    def current_timestamp_unix_s(
+        self, dwelling_index: int | None = None
+    ) -> int:
+        """One dwelling's current step-start UTC epoch second, or the common
+        instant of every active premise when ``dwelling_index`` is omitted
+        (the timestamp a broadcast ``WeatherTick`` must carry)."""
+    def aligned_current_timestamp_unix_s(self) -> int:
+        """The common exact UTC epoch second of the fleet's active
+        dwellings: the instant a broadcast ``WeatherTick`` must carry."""
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
 
@@ -5552,6 +5746,10 @@ class ParsedWeather:
     def from_path(cls, path: str) -> ParsedWeather: ...
     @classmethod
     def from_text(cls, text: str, format: str) -> ParsedWeather: ...
+    @classmethod
+    def from_external(cls, config: ExternalWeatherConfig) -> ParsedWeather: ...
+    @property
+    def is_external(self) -> bool: ...
     @property
     def elevation_m(self) -> float: ...
     @property
@@ -5612,7 +5810,7 @@ class DwellingBlueprint:
         cls,
         hpxml: str | ParsedHpxml,
         schedule: str | ParsedSchedule | None,
-        weather: str | ParsedWeather,
+        weather: str | ParsedWeather | ExternalWeatherConfig,
         config: SimulationConfig,
         *,
         bldg_id: int = ...,
@@ -5695,7 +5893,7 @@ class Dwelling:
         cls,
         hpxml: str | ParsedHpxml,
         schedule: str | ParsedSchedule | None,
-        weather: str | ParsedWeather,
+        weather: str | ParsedWeather | ExternalWeatherConfig,
         config: SimulationConfig,
         *,
         bldg_id: int = ...,
@@ -5777,7 +5975,16 @@ class Dwelling:
     def simulate(self) -> RunResult: ...
     def finish(self) -> RunResult: ...
     def health(self) -> RunHealth: ...
-    def step(self) -> StepResult: ...
+    def step(self, weather: WeatherTick | WeatherBatch | None = None) -> StepResult:
+        """Execute one timestep. ``weather`` is a one-shot ``WeatherTick``
+        (or a ``WeatherBatch`` holding exactly one tick), required on an
+        external-weather dwelling and an exact one-step override on a
+        file-backed one. An invalid, mistimed, or missing external tick
+        fails closed before any state changes and leaves the next call
+        retryable."""
+    def current_timestamp_unix_s(self) -> int:
+        """The current step-start UTC epoch second, independent of any
+        civil daylight-saving display offset."""
     def apply_control(
         self, name: str, signal: ControlSignal, priority: Priority | None = ...
     ) -> None: ...
@@ -6470,12 +6677,14 @@ def input_schema() -> dict[str, Any]: ...
 # horizon, the Time column and the weather channels the run's own state
 # carries, in the catalogue's names. The evaluation is the environment
 # update's own, so the channels match the run's internal series bitwise.
-# `weather` is a path, a (text, format) pair, or a ParsedWeather; `site`
+# `weather` is a path, a (text, format) pair, a ParsedWeather, or an
+# ExternalWeatherConfig. External weather is refused fail-closed because it
+# is stepped per tick, not resampled. `site`
 # is the resolved site dict (latitude_deg, longitude_deg, elevation_m,
 # utc_offset_h; a missing coordinate is a KeyError naming it); `config`
 # is the run's SimulationConfig. Returns a polars DataFrame.
 def resample_weather(
-    weather: str | tuple[str, str] | ParsedWeather,
+    weather: str | tuple[str, str] | ParsedWeather | ExternalWeatherConfig,
     site: dict[str, float],
     config: SimulationConfig,
 ) -> pl.DataFrame: ...

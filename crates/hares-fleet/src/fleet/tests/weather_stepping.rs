@@ -1360,3 +1360,184 @@ fn fleet_simulate_rejects_external_weather_before_running() {
         }
     }
 }
+
+/// A full-fleet snapshot taken during external-weather stepping restores the
+/// whole fleet counterfactually: the same subsequent ticks reproduce the
+/// uninterrupted branch bitwise, a divergent tick branch differs, and the
+/// next restore returns to the captured state.
+#[test]
+fn external_weather_snapshot_restore_rolls_back_counterfactually() {
+    let _exclusive = exclusive();
+    let root = tempdir().expect("temp dir");
+    let dir = root.path().join("external-snapshot");
+    std::fs::create_dir_all(&dir).expect("test dir");
+    let configs: Vec<DwellingConfig> = (0..2)
+        .map(|index| {
+            let mut config = external_home_config(&dir, index + 1, -7.0);
+            for report in &mut config.settings.sim_config.reports {
+                report.destination = Destination::Memory;
+            }
+            config
+        })
+        .collect();
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(configs, 0).expect("the external fleet builds");
+    assert!(build_errors.is_empty(), "every external home builds");
+
+    for step in 0..2 {
+        let ts = fleet
+            .aligned_current_timestamp_unix_s()
+            .expect("the external fleet is aligned");
+        let ticks = [
+            tick_at(ts, 8.0 + step as f64),
+            tick_at(ts, 12.0 + step as f64),
+        ];
+        let results = fleet
+            .step_with_weather(FleetWeather::PerPremise(&ticks))
+            .expect("the pre-snapshot external step succeeds");
+        assert!(results.iter().all(Result::is_ok));
+    }
+    assert_eq!(fleet.current_step(), 2);
+
+    let snapshot = fleet.snapshot_state(None).expect("the fleet snapshots");
+    let ts = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("the external fleet is aligned");
+    let ticks = [tick_at(ts, 6.5), tick_at(ts, 14.5)];
+    let forward = fleet
+        .step_with_weather(FleetWeather::PerPremise(&ticks))
+        .expect("the forward external step succeeds");
+
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("the external snapshot restores");
+    assert_eq!(fleet.current_step(), 2);
+    assert_eq!(
+        fleet
+            .aligned_current_timestamp_unix_s()
+            .expect("the restored external fleet is aligned"),
+        ts
+    );
+    let replay = fleet
+        .step_with_weather(FleetWeather::PerPremise(&ticks))
+        .expect("the replayed external step succeeds");
+    for index in 0..2 {
+        assert_step_bitwise_equal(
+            forward[index].as_ref().expect("the forward step succeeds"),
+            replay[index].as_ref().expect("the replay step succeeds"),
+            &format!("restored external premise {index}"),
+        );
+    }
+
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("the external snapshot restores again");
+    let divergent_ticks = [tick_at(ts, 27.0), tick_at(ts, 27.0)];
+    let divergent = fleet
+        .step_with_weather(FleetWeather::PerPremise(&divergent_ticks))
+        .expect("the divergent external step succeeds");
+    assert_ne!(
+        forward[0].as_ref().expect("the forward step succeeds"),
+        divergent[0].as_ref().expect("the divergent step succeeds"),
+        "the divergent tick branch must change the trajectory"
+    );
+
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("the external snapshot restores a third time");
+    let retried = fleet
+        .step_with_weather(FleetWeather::PerPremise(&ticks))
+        .expect("the retried external step succeeds");
+    for index in 0..2 {
+        assert_step_bitwise_equal(
+            forward[index].as_ref().expect("the forward step succeeds"),
+            retried[index].as_ref().expect("the retried step succeeds"),
+            &format!("retried external premise {index}"),
+        );
+    }
+}
+
+/// A file-backed fleet snapshot taken after a one-step tick override restores
+/// the fleet counterfactually; the next no-weather step reads the file again,
+/// and restoring the same snapshot reproduces the file-driven branch bitwise.
+#[test]
+fn file_backed_tick_override_snapshot_restore_rolls_back_counterfactually() {
+    let _exclusive = exclusive();
+    let root = tempdir().expect("temp dir");
+    let dir = root.path().join("file-override-snapshot");
+    std::fs::create_dir_all(&dir).expect("test dir");
+    let mut configs = build_valid_configs(&dir, 2);
+    for config in &mut configs {
+        for report in &mut config.settings.sim_config.reports {
+            report.destination = Destination::Memory;
+        }
+    }
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(configs, 0).expect("the file-backed fleet builds");
+    assert!(build_errors.is_empty(), "every fixture home builds");
+
+    let ts = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("the file fleet is aligned");
+    let override_tick = tick_at(ts, 25.0);
+    let overridden = fleet
+        .step_with_weather(FleetWeather::PerPremise(&[override_tick, override_tick]))
+        .expect("the override step succeeds");
+    assert!(overridden.iter().all(Result::is_ok));
+    let snapshot = fleet.snapshot_state(None).expect("the fleet snapshots");
+    assert_eq!(fleet.current_step(), 1);
+
+    let next_ts = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("the file fleet is aligned");
+    let forward = fleet
+        .step_with_weather(FleetWeather::None)
+        .expect("the file-driven step succeeds");
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("the file snapshot restores");
+    assert_eq!(fleet.current_step(), 1);
+    assert_eq!(
+        fleet
+            .aligned_current_timestamp_unix_s()
+            .expect("the restored file fleet is aligned"),
+        next_ts
+    );
+    let replay = fleet
+        .step_with_weather(FleetWeather::None)
+        .expect("the replayed file-driven step succeeds");
+    for index in 0..2 {
+        assert_step_bitwise_equal(
+            forward[index].as_ref().expect("the forward step succeeds"),
+            replay[index].as_ref().expect("the replay step succeeds"),
+            &format!("restored file premise {index}"),
+        );
+    }
+
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("the file snapshot restores again");
+    let divergent_tick = tick_at(next_ts, -10.0);
+    let divergent = fleet
+        .step_with_weather(FleetWeather::PerPremise(&[divergent_tick, divergent_tick]))
+        .expect("the divergent override step succeeds");
+    assert_ne!(
+        forward[0].as_ref().expect("the forward step succeeds"),
+        divergent[0].as_ref().expect("the divergent step succeeds"),
+        "the divergent override must change the trajectory"
+    );
+
+    fleet
+        .restore_state(&snapshot, None)
+        .expect("the file snapshot restores a third time");
+    let retried = fleet
+        .step_with_weather(FleetWeather::None)
+        .expect("the retried file-driven step succeeds");
+    for index in 0..2 {
+        assert_step_bitwise_equal(
+            forward[index].as_ref().expect("the forward step succeeds"),
+            retried[index].as_ref().expect("the retried step succeeds"),
+            &format!("retried file premise {index}"),
+        );
+    }
+}

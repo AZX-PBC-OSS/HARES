@@ -1454,7 +1454,7 @@ mod tests {
             let single_dict = single
                 .bind(py)
                 .borrow_mut()
-                .step(py)
+                .step(py, None)
                 .expect("the single step runs");
 
             let rows = batch_step_py(
