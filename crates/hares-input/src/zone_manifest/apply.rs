@@ -68,6 +68,7 @@ pub fn apply_zone_manifest(
     let declared_indoor_area: f64 = manifest
         .zones
         .iter()
+        .filter(|zone| zone.kind == SpaceKind::Indoor)
         .filter_map(|zone| zone.floor_area_m2)
         .sum();
     if existing_indoor_area > 0.0 && declared_indoor_area > 0.0 {

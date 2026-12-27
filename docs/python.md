@@ -397,7 +397,10 @@ row's `Time`. Per-zone temperatures ride the step dict under
 single-zone homes keep `Indoor`, `Attic`, and `Zone_N`, and multi-zone
 homes use each zone's unique display name or canonical key; `Dwelling.step`,
 the batch step, and `SteppableFleet.step` share the same dwelling-owned
-label cache. A schedule row maps to a step by the step's local time of
+label cache. This shared label contract is the versioned replacement for the
+former `zone_id.0 == 0` special case that emitted `Temperature - Zone_1 (C)`
+for the first zone; the release notes record the key migration for callers.
+A schedule row maps to a step by the step's local time of
 year divided by the step length, over a 365-day year: dates after
 February 28 in a leap year take their non-leap ordinal. The local time
 is the step's civil time under the run's resolved daylight-saving rule:
@@ -459,12 +462,15 @@ assert first == datetime(2023, 1, 1, 0, 0), "the first Time is start_time's wall
 
 ## Equipment zones
 
-Every HVAC unit, water heater and ventilation unit runs in a zone it can
-name; a unit that names none fails when the dwelling is built.
+Every HVAC unit, water heater and ventilation unit resolves to a zone at
+assembly; an unresolved zone fails when the dwelling is built.
 
 - HVAC equipment (furnaces, boilers, baseboards, air conditioners, heat
   pumps, ideal HVAC), dehumidifiers and ventilation serve the zone given by
-  `zone_id`, or the dwelling's conditioned zone when `zone_id` is omitted.
+  `zone_id` or an HPXML/manifest zone binding. A single-zone dwelling falls
+  back to its conditioned zone when the binding is omitted; every such unit
+  in a multi-zone dwelling requires an explicit binding and fails closed
+  without one.
 - Water heaters need a `zone_id` (or, from HPXML, a `Location`). The
   Python water heater classes take it as a required keyword argument, so a
   heater built without one raises `TypeError` at construction. HPXML
@@ -2257,6 +2263,35 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-26: Multi-zone conditioned spaces and floating unconditioned indoor
+  rooms. HPXML v4.2 `<Zones>/<Spaces>` and the canonical `ZoneManifest` sidecar
+  declare multiple modelled zones with explicit multi-layer inter-zone
+  partitions, Brown and Solvason doorway buoyancy mixing, Kiva 2D ground
+  domains planned per connected foundation group, per-zone simultaneous
+  design-day autosizing, per-zone outputs, and per-zone `ZoneMetrics` with
+  `worst_zone_unmet_load_hours`. The thermal step composes doorway mixing
+  exactly with the full-column Woodbury operator (and the experimental
+  `PerStepTarp` diagonal path), the humidity solver consumes the same dry-air
+  mass flow in a simultaneous SPD M-matrix solve, and the joint `K x K`
+  ideal-HVAC solve reuses the step factorization. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+  advances from `10` to `11` to persist sorted step-start doorway mixing
+  records and `CHECKPOINT_VERSION` from `41` to `42` to persist the per-zone
+  metrics plan and accumulators, with the pinned schema digest re-pinned and
+  the fuzz checkpoint seeds refreshed; `HARESFS\0 ENVELOPE_VERSION` stays `3`
+  and no additional per-equipment checkpoint version changes for multi-zone
+  state. Python step dictionaries drop the dead `zone_id.0 == 0` branch in both
+  the dwelling and fleet paths and share one `ZoneLabelCache` with the output
+  roster, so the first zone's key moves from `Temperature - Zone_1 (C)` to
+  `Temperature - Indoor (C)` and a legacy attic zone's key moves from
+  `Temperature - Zone_2 (C)` to `Temperature - Attic (C)`; multi-zone step
+  keys use each zone's unique display name or canonical key. `Dwelling.zones`,
+  `RunMetrics.zone_metrics`, `RunMetrics.worst_zone_unmet_load_hours`, and
+  `FleetResult.zone_metrics` expose the same canonical identity, and
+  `zone_manifest` is accepted on `DwellingConfig`, `Dwelling.from_hpxml`, and
+  `DwellingBlueprint.from_hpxml`. Single-zone inputs keep the existing
+  bit-identical single-zone solver and Rust output columns; Python step
+  dictionaries adopt the canonical single-zone keys described above.
+
 - 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve
   committed golden manifests were re-captured cleanly from the clean committed
   tree at `89a644188` (`git_dirty=false`) under the default and `-F dst`
@@ -2950,7 +2985,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   (`36`, `5`, `3`) are unchanged.
 
   All 12 committed golden manifests moved relative to `dd5cd4c8a` and were
-  re-captured cleanly from a detached worktree at `59c7892db` (`git_dirty:
+  re-captured cleanly from a clean committed checkout at `59c7892db` (`git_dirty:
   false`, identical under default and `-F dst` `compare-all`):
   `consumer_shape_900s` (gross `12153.7531` to `12291.6335 kWh`, net
   `2215.4388` to `2353.3192 kWh`, cooling COP `2.3863` to `2.4299`, comfort

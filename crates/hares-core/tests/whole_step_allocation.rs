@@ -108,6 +108,9 @@ mod hvac_assembled;
 #[path = "../../../tests/support/ducted_hpxml.rs"]
 mod ducted_hpxml;
 
+#[path = "../../../tests/support/multizone_fixture.rs"]
+mod multizone_fixture;
+
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
@@ -1853,5 +1856,60 @@ fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
     assert!(
         state.cell_temperatures_c.iter().all(|t| t.is_finite()),
         "the coupled soil state stays finite"
+    );
+}
+
+/// The assembled multi-zone open-doorway dwelling's steady-state allocation
+/// witness: two conditioned zones and one floating unconditioned indoor room
+/// with a closed multi-layer partition, an open doorway, a Kiva 2D ground
+/// domain, simultaneous per-zone ideal HVAC, metrics, and a memory report.
+/// After first-step initialization, the full step path (thermal solver,
+/// humidity solver, joint ideal-HVAC solve, recording, and metrics) allocates
+/// nothing.
+#[test]
+fn the_multizone_open_doorway_step_allocates_nothing_in_steady_state() {
+    let mut dwelling =
+        multizone_fixture::multizone_dwelling(32, true, vec![multizone_fixture::frame_report(6)]);
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 1, "multizone warm-in");
+
+    let mut active_doorway_steps = 0usize;
+    for step in 0..31 {
+        let before = thread_allocations().expect("the counting allocator is installed");
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("multizone asserted step {step} must succeed: {err:?}"));
+        let after = thread_allocations().expect("the counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "multi-zone steady-state step {step} allocated {} times after first-step \
+             initialization; thermal, humidity, simultaneous ideal HVAC, recording, and \
+             metrics must stay allocation-free",
+            after - before,
+        );
+        let doorway_active = dwelling
+            .latest_env()
+            .domains
+            .thermal
+            .get()
+            .is_some_and(|update| {
+                update
+                    .interzone_exchanges
+                    .iter()
+                    .any(|exchange| exchange.mass_flow_kg_s > 0.0)
+            });
+        active_doorway_steps += usize::from(doorway_active);
+        assert!(
+            step_result.hvac_heating_w > 1e-6 && step_result.hvac_cooling_w > 1e-6,
+            "step {step} must exercise simultaneous heating and cooling delivery: \
+             heating={} W, cooling={} W",
+            step_result.hvac_heating_w,
+            step_result.hvac_cooling_w,
+        );
+    }
+    assert_eq!(
+        active_doorway_steps, 31,
+        "the asserted window must carry live open-doorway mixing on every step"
     );
 }

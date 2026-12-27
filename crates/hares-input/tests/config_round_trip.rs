@@ -1500,6 +1500,59 @@ zone_key = "study"
 }
 
 #[test]
+fn zone_manifest_area_validation_excludes_non_indoor_zone_areas() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut building = hares_input::parse_hpxml(
+        &root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"),
+    )
+    .expect("the HPXML fixture parses");
+    let manifest = hares_input::parse_zone_manifest_str(
+        r#"
+schema_version = 1
+apportion_by_floor_area = true
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 55.0
+volume_m3 = 148.5
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 38.322432
+volume_m3 = 103.470568
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+floor_area_m2 = 18.161216
+volume_m3 = 49.035283
+
+[[zones]]
+key = "storage_attic"
+kind = "attic"
+conditioning = "unconditioned"
+floor_area_m2 = 50.0
+volume_m3 = 130.0
+"#,
+        "manifest with an additional attic",
+    )
+    .expect("the manifest parses");
+
+    hares_input::apply_zone_manifest(&mut building, &manifest)
+        .expect("non-indoor floor area must not enter the indoor-area comparison");
+    assert!(
+        building
+            .zone_by_key(&hares_types::ZoneKey::from("storage_attic"))
+            .is_some()
+    );
+}
+
+#[test]
 fn zone_manifest_rejects_unknown_fields_and_unsupported_versions() {
     use hares_input::parse_zone_manifest_str;
 

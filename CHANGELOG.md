@@ -13,6 +13,34 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Added: multi-zone conditioned spaces and floating unconditioned indoor
+  rooms. HPXML v4.2 `<Zones>/<Spaces>` declarations and the shared canonical
+  `ZoneManifest` sidecar (`schema_version = 1`) declare multiple modelled
+  zones, multi-layer inter-zone partitions, Brown and Solvason doorway
+  buoyancy mixing with the sharp-edged `C_D = 0.60` coefficient, per-zone
+  simultaneous design-day HVAC autosizing, and explicit per-zone HVAC,
+  occupancy, load, and ventilation bindings that fail closed when ambiguous or
+  missing. Inter-zone partitions keep their full reduced multi-layer RC stack
+  with dual-face convection, longwave, solar, TARP, and diagnostic wiring and
+  never take the same-zone adiabatic party-surface cut; floating unconditioned
+  indoor rooms participate in interior exchange without claiming a conditioned
+  role. Doorway mixing composes exactly with the full-column Woodbury thermal
+  operator and the simultaneous moisture M-matrix solve, and the joint
+  `K x K` ideal-HVAC solve reuses the step factorization for every
+  conditioned zone target. Per-zone outputs and `ZoneMetrics` (with
+  `worst_zone_unmet_load_hours`, area-weighted summaries, and floating-zone
+  exclusion) describe each zone by canonical key; Kiva 2D ground domains are
+  planned per connected foundation group under multi-zone routing while
+  programmatic `Floor` boundaries and BESTEST keep the legacy driver.
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` moves from `10` to `11` and
+  `CHECKPOINT_VERSION` from `41` to `42` to persist sorted doorway mixing
+  records and the per-zone metrics plan and accumulators, with the pinned
+  schema digest re-pinned and fuzz checkpoint seeds refreshed;
+  `HARESFS\0 ENVELOPE_VERSION` stays `3` and no additional per-equipment
+  checkpoint version changes for multi-zone state. Single-zone inputs execute
+  the untouched single-zone solver path bit for bit; their Python step keys
+  follow the label migration recorded below.
+
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default
   `"physical_hpxml"`). It overrides only the soil volumetric heat capacity to

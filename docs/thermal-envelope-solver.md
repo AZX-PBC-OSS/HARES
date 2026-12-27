@@ -74,6 +74,15 @@ Zone air ──[R_film_int]── Layer 1 ──[R_12]── Layer 2 ──[R_23
 - **Same-zone boundaries** (party walls): Cut the stack at the EnergyPlus
   `Adiabatic` zero-flux plane and resolve each kept layer into the ISO 13786
   diurnal sub-layer count (the shared cut and subdivision rule)
+- **Inter-zone partitions**: A boundary between two distinct modelled indoor
+  zones resolves as `BoundaryCategory::InterzonePartition` and keeps its full
+  reduced multi-layer RC chain. Both faces receive their own orientation-aware
+  still-air film, surface registration, interior longwave and solar
+  distribution wiring, TARP metadata, and per-zone diagnostics. Only
+  `ZoneRef::Adiabatic` and same-key modelled boundaries take the adiabatic
+  zero-flux cut above; different-key partitions never do. A linked conductive
+  door scales its effective area by `1 - open_fraction` for a constant
+  opening fraction and fails closed when its fraction is scheduled.
 - **Fallback**: No layers → material resistance plus runtime films:
   `R = (fallback_r + r_film_int + r_film_ext) / area`; `fallback_r` is
   material-only
@@ -107,14 +116,14 @@ The continuous-time RC system `dx/dt = A_c·x + B_c·u` is discretized using the
 ZOH (zero-order hold) method:
 
 ```
-A_d = exp(A_c·dt)                   — matrix exponential (13th-order Padé)
-B_d = A_c⁻¹·(A_d − I)·B_c           — solved via LU factorization
+A_d = exp(A_c·dt)                   : matrix exponential (13th-order Padé)
+B_d = A_c⁻¹·(A_d − I)·B_c           : solved via LU factorization
 ```
 
 ZOH is the same approach used by OCHRE and is unconditionally stable: every
 stable continuous-time pole maps to a discrete-time pole inside the unit
 circle. Unlike Crank-Nicolson, ZOH is first-order accurate but introduces
-zero numerical oscillation — no overshoot from fast modes.
+zero numerical oscillation, with no overshoot from fast modes.
 
 ### Pre-Computed Matrices
 
@@ -127,7 +136,7 @@ x[k+1] = A_d·x[k] + B_d·u[k]
 
 with:
 
-- **M** = I (identity matrix — no implicit solve needed for the base step)
+- **M** = I (identity matrix, so no implicit solve is needed for the base step)
 - **N** = A_d (ZOH discrete state matrix)
 - **B_eff** = B_d (ZOH discrete input matrix)
 
@@ -200,7 +209,7 @@ Used for initialization (computing initial state from outdoor conditions).
 ### Matrix Exponential (Utility)
 
 `matrix_exp()` uses 13th-order Padé scaling-and-squaring (θ₁₃ ≈ 5.37192).
-Returns `Result` — does not panic. Used by both ZOH discretization and the
+Returns `Result` and does not panic. Used by both ZOH discretization and the
 Van Loan fallback.
 
 ### Planned Improvement: Crank-Nicolson
@@ -248,7 +257,7 @@ keep the untouched scalar paths bit-for-bit.
 `stepping.rs`. The resolve is split into two stages: input vector construction
 (`build_input_vector()` in `mod.rs`) and ZOH stepping with full-column
 Woodbury coupling (`resolve_internal()` in `stepping.rs`). All buffers are
-pre-allocated — zero per-step heap allocation.
+pre-allocated: zero per-step heap allocation.
 
 A fixture declaring a scheduled ventilation flow
 (`[ventilation] flow_schedule_m3_s`) additionally gets one discretized model
@@ -309,7 +318,10 @@ A `GroundDriver::LegacyKusuda` boundary evaluates the Kusuda-Achenbach
 temperature at its registered depth from the weather's annual ground harmonic
 and the configured soil diffusivity. A Kiva-coupled foundation face reads the
 conductance-weighted start-of-step interface temperature between its coupled
-HARES state rows and the mapped 2D soil face cell; a massless StarMesh face
+HARES state rows and the mapped 2D soil face cell; one deterministic Kiva
+domain is planned per connected foundation group under multi-zone routing, so
+distinct modelled zones keep separate domains while programmatic `Floor`
+boundaries and BESTEST keep the legacy Kusuda path. A massless StarMesh face
 uses its floating-surface Schur reconstruction to include the radiation star's
 exchange, with sibling solar and radiant source terms included after the
 complete source vector is assembled. The equal-and-opposite exterior-face
@@ -321,13 +333,13 @@ exact step `dt_s` only on a committed integrate.
 For each window surface in `env.weather.solar_irradiance`:
 
 1. Select EnergyPlus glazing curve from U-factor and SHGC via
-   `GlazingCurve::from_u_shgc()` (6 variants: A, Bdcd, D, E, F, J — curves
+   `GlazingCurve::from_u_shgc()` (6 variants: A, Bdcd, D, E, F, J; curves
    B/C/D are collapsed)
 2. Compute angle-of-incidence modifier:
-   - Beam: `iam_beam = window_iam(θ, curve)` — degree-4 polynomial (Horner's
+   - Beam: `iam_beam = window_iam(θ, curve)`: degree-4 polynomial (Horner's
      method), normalized by normal-incidence transmittance. Returns 0 for
      θ ≥ π/2.
-   - Diffuse: `iam_diffuse = curve.diffuse_iam()` — hemispherical average
+   - Diffuse: `iam_diffuse = curve.diffuse_iam()`: hemispherical average
 3. POA irradiance: `poa = direct·iam_beam + diffuse·iam_diffuse`
    (the diffuse share includes ground-reflected for windows: the
    ground-reflected irradiance rides the diffuse term through the same
@@ -467,7 +479,7 @@ u vector.
 |-------|---------|-------|
 | ASHRAE wind-stack | Q = √[(c_s·\|ΔT\|^n)² + (c_w·(shelter·v)^(2n))²] | n ∈ [0.5, 0.7]; default 0.65 |
 | ELA | Q = ela · √(stack·\|ΔT\| + wind·v²) | Per ASHRAE 62.2; API takes ela in m² (SI) |
-| ACH | Q = ach · volume / 3600 | Simplest; 0.3–0.7 typical |
+| ACH | Q = ach · volume / 3600 | Simplest; 0.3-0.7 typical |
 
 **Natural ventilation** (operable windows, EnergyPlus AirflowNetwork):
 - Per-facade, per-storey apertures built from the parsed window and wall
@@ -499,7 +511,7 @@ held across the hour's steps. The constants (`ventilation_flow_m3_s`,
 `zone_flow_m3_s`) remain the default when no column is declared.
 
 **Load calculation** (dry-air basis):
-- Density: `ρ = moist_air_density_kg_m3(P, T_out, w_out)` — inverts ASHRAE HOF
+- Density: `ρ = moist_air_density_kg_m3(P, T_out, w_out)`: inverts ASHRAE HOF
   2021 Ch.1 Eq.28 specific volume `v = R_da·T·(1+W/ε)/p`, yielding kg_da/m³
   (dry air mass per unit volume, not total moist air mass)
 - Mass flow: `ṁ = ρ · q` [kg_da/s]

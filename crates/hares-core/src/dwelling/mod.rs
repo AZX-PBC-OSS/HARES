@@ -4229,6 +4229,7 @@ fn assemble_from_blueprint_with_seed(
     let initial_thermal_state = solvers.thermal.state_vector().to_vec();
     let initial_mains_temp_c = initial_env.weather.mains_temp_c;
 
+    let zone_count = initial_env.zones.len();
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
         dwelling_id: next_dwelling_id(),
@@ -4350,8 +4351,8 @@ fn assemble_from_blueprint_with_seed(
         step_close_windows_for_hvac: false,
         step_hvac_delivery_call: false,
         hvac_interlock_snapshot: Vec::new(),
-        prev_zone_temps: HashMap::new(),
-        prior_zone_temps: HashMap::new(),
+        prev_zone_temps: HashMap::with_capacity(zone_count),
+        prior_zone_temps: HashMap::with_capacity(zone_count),
         prev_price_signal: PriceSignal::default(),
         prev_equipment_modes: HashMap::new(),
         invariant_checker: InvariantChecker::new(),

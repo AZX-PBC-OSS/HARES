@@ -45,20 +45,25 @@ use chrono::TimeZone;
 use criterion::{Criterion, criterion_group, criterion_main};
 use hares_envelope::VentilationFlowModel;
 use hares_envelope::thermal_solver::{
-    BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, MechanicalVentilationParams, StateSpaceWiring, ThermalSolver,
-    ThermalSolverConfig, WindowSolarProperties,
+    BoundaryCategory, DoorwayConfig, DoorwayOpenFraction, ExteriorSurfaceInfo,
+    IdealCapacityRequest, InfiltrationMethod, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig,
+    MechanicalVentilationParams, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    WindowSolarProperties,
 };
 use hares_envelope::{OutputMapping, StateSpaceModel};
 use hares_physics::solar::GlazingCurve;
+use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
     DomainSolver, DomainUpdate, EnvironmentState, GridState, PortSlots, SurfaceIrradiance,
-    WeatherState, ZoneId, ZoneState,
+    ThermalAccumulator, WeatherState, ZoneId, ZoneState,
 };
 use nalgebra::DMatrix;
 
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
 
 const ZONE: ZoneId = ZoneId(1);
 
@@ -790,6 +795,214 @@ fn scheduled_variant_benchmark(c: &mut Criterion) {
     group.finish();
 }
 
+/// One multi-zone benchmark environment: `n` zones with alternating
+/// temperatures so doorway buoyancy mixing is active, at the production
+/// 900 s timestep and standard pressure.
+fn multizone_env(n: usize, dt_s: f64) -> EnvironmentState {
+    let mut env = env_with_irradiance(Vec::new());
+    env.zones = (0..n)
+        .map(|i| ZoneState {
+            id: ZoneId(i as u16 + 1),
+            temperature_c: if i % 2 == 0 { 24.0 } else { 18.0 },
+            humidity_ratio: 0.008,
+            volume_m3: 200.0,
+        })
+        .collect();
+    env.time_res = chrono::Duration::milliseconds((dt_s * 1000.0) as i64);
+    env
+}
+
+/// The multi-zone benchmark fixture's continuous matrices: one air state per
+/// zone, one outdoor input plus one sensible input column per zone, equal
+/// exterior UA per zone, and a conductive partition chain between adjacent
+/// zones.
+fn multizone_matrices(n: usize) -> (nalgebra::DMatrix<f64>, nalgebra::DMatrix<f64>) {
+    let c_zone = 547_000.0;
+    let ua_ext = 43.0;
+    let ua_partition = 32.0;
+    let mut a_c = nalgebra::DMatrix::zeros(n, n);
+    let mut b_c = nalgebra::DMatrix::zeros(n, n + 1);
+    for i in 0..n {
+        let mut diag = ua_ext;
+        if i > 0 {
+            diag += ua_partition;
+            a_c[(i, i - 1)] = ua_partition / c_zone;
+        }
+        if i + 1 < n {
+            diag += ua_partition;
+            a_c[(i, i + 1)] = ua_partition / c_zone;
+        }
+        a_c[(i, i)] = -diag / c_zone;
+        b_c[(i, 0)] = ua_ext / c_zone;
+        b_c[(i, i + 1)] = 1.0 / c_zone;
+    }
+    (a_c, b_c)
+}
+
+fn multizone_doorways(n: usize) -> Vec<DoorwayConfig> {
+    (0..n.saturating_sub(1))
+        .map(|i| {
+            DoorwayConfig::new(
+                format!("bench-door-{i}-{}", i + 1),
+                ZoneId(i as u16 + 1),
+                ZoneId(i as u16 + 2),
+                1.2,
+                2.4,
+                DoorwayOpenFraction::Constant(1.0),
+            )
+        })
+        .collect()
+}
+
+fn multizone_ports(n: usize) -> PortSlots {
+    PortSlots {
+        thermal: (0..n)
+            .map(|i| ThermalAccumulator::new(ZoneId(i as u16 + 1)))
+            .collect(),
+        ..Default::default()
+    }
+}
+
+/// Build one `n`-zone coupled solver with doorway mixing, infiltration on
+/// every zone, and conductive inter-zone partitions. The initialization
+/// benchmark constructs the whole fixture (continuous matrices, ZOH
+/// discretization, wiring, solver, and initial state restore).
+fn make_multizone_solver(n: usize, env: &EnvironmentState, dt_s: f64) -> ThermalSolver {
+    let (a_c, b_c) = multizone_matrices(n);
+    let mapping = OutputMapping {
+        output_count: n,
+        node_to_output: (0..n).map(|i| (i, i, 1.0)).collect(),
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping)
+        .expect("multizone benchmark model is stable");
+    let c_zone = 547_000.0;
+    let wiring = StateSpaceWiring {
+        zone_state_indices: (0..n).map(|i| (ZoneId(i as u16 + 1), i)).collect(),
+        zone_output_indices: (0..n).map(|i| (ZoneId(i as u16 + 1), i)).collect(),
+        zone_sensible_input_indices: (0..n).map(|i| (ZoneId(i as u16 + 1), i + 1)).collect(),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: (0..n).map(|i| (ZoneId(i as u16 + 1), c_zone)).collect(),
+        ..Default::default()
+    };
+    let config = ThermalSolverConfig {
+        multi_zone: true,
+        infiltration: (0..n)
+            .map(|i| (ZoneId(i as u16 + 1), InfiltrationMethod::Ach { ach: 0.5 }))
+            .collect(),
+        doorways: multizone_doorways(n),
+        ..ThermalSolverConfig::new(ZoneId(1))
+    };
+    let mut solver =
+        ThermalSolver::new(model, wiring, config, dt_s, env, env.zones[0].temperature_c)
+            .expect("multizone solver constructs");
+    let mut snapshot = solver.snapshot_state();
+    for (i, zone) in env.zones.iter().enumerate() {
+        snapshot.x[i] = zone.temperature_c;
+    }
+    solver
+        .restore_state(&snapshot)
+        .expect("multizone initial temperatures restore");
+    solver
+}
+
+fn multizone_step(
+    solver: &mut ThermalSolver,
+    ports: &PortSlots,
+    env: &EnvironmentState,
+    requests: &[IdealCapacityRequest],
+    capacities: &mut Vec<(ZoneId, f64)>,
+    out: &mut DomainUpdate,
+) {
+    solver
+        .prepare_inputs(black_box(ports), black_box(env))
+        .expect("multizone prepare");
+    solver
+        .solve_ideal_capacities_for_targets(requests, capacities)
+        .expect("multizone simultaneous ideal solve");
+    solver
+        .integrate(black_box(ports), black_box(env), black_box(out))
+        .expect("multizone integrate");
+    black_box(&*capacities);
+}
+
+/// Multi-zone release benchmarks over `1`, `2`, `4`, and `8` zones: both
+/// full initialization and the steady-state coupled step (prepare, joint
+/// `K x K` ideal-HVAC solve, integrate) with open-doorway mixing and
+/// infiltration. Stable benchmark IDs carry the fixture's state count `N` and
+/// input count `U`; an explicit summary line names those dimensions and the
+/// measured steady-state allocation count beside Criterion's init and step times.
+fn multizone_benchmark(c: &mut Criterion) {
+    let mut group = c.benchmark_group("multizone");
+    group.sample_size(50);
+    let dt_s = 900.0;
+    for n in [1usize, 2, 4, 8] {
+        let env = multizone_env(n, dt_s);
+        let ports = multizone_ports(n);
+        let requests: Vec<IdealCapacityRequest> = (0..n)
+            .map(|i| IdealCapacityRequest {
+                zone: ZoneId(i as u16 + 1),
+                target_c: if i % 2 == 0 { 22.0 } else { 20.0 },
+                cooling_band_c: None,
+            })
+            .collect();
+        let state_count = n;
+        let input_count = n + 1;
+
+        let init_id = format!("init/zones_{n}_N{state_count}_U{input_count}");
+        group.bench_function(init_id, |b| {
+            b.iter(|| {
+                let solver = make_multizone_solver(n, &env, dt_s);
+                black_box(solver);
+            });
+        });
+
+        let mut solver = make_multizone_solver(n, &env, dt_s);
+        let mut capacities = Vec::with_capacity(n);
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        for _ in 0..4 {
+            multizone_step(
+                &mut solver,
+                &ports,
+                &env,
+                &requests,
+                &mut capacities,
+                &mut out,
+            );
+        }
+        let before = thread_allocations().expect("the bench installs the counting allocator");
+        for _ in 0..16 {
+            multizone_step(
+                &mut solver,
+                &ports,
+                &env,
+                &requests,
+                &mut capacities,
+                &mut out,
+            );
+        }
+        let after = thread_allocations().expect("the bench installs the counting allocator");
+        let allocations = after - before;
+        eprintln!(
+            "multizone zones={n} N={state_count} U={input_count} steady_state_allocations={allocations}"
+        );
+        let step_id = format!("step/zones_{n}_N{state_count}_U{input_count}");
+        group.bench_function(step_id, |b| {
+            b.iter(|| {
+                multizone_step(
+                    &mut solver,
+                    &ports,
+                    &env,
+                    &requests,
+                    &mut capacities,
+                    &mut out,
+                );
+            });
+        });
+    }
+    group.finish();
+}
+
 criterion_group! {
     name = benches;
     config = Criterion::default()
@@ -799,5 +1012,6 @@ criterion_group! {
     prepare_solve_integrate_benchmark,
     window_distribution_benchmark,
     scheduled_variant_benchmark,
+    multizone_benchmark,
 }
 criterion_main!(benches);
