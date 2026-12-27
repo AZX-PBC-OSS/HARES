@@ -117,6 +117,7 @@ fn dwelling_config(run: &Run) -> DwellingConfig {
             run.bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -682,6 +683,7 @@ fn garage_dwelling_config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

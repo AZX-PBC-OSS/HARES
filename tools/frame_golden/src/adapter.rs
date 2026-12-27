@@ -171,6 +171,7 @@ fn home_config(
         weather: WeatherInput::Path(repo_path(req.repo_root, &home.weather)),
         defaults: DefaultsSource::directory(defaults_dir.to_path_buf()),
         settings: DwellingSettings::new(sim, Some(home.overrides.clone()), home.bldg_id, None),
+        zone_manifest: None,
     }
 }
 

@@ -407,6 +407,7 @@ mod tests {
             weather: WeatherInput::Path(home.join("weather.epw")),
             defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
             settings: DwellingSettings::new(sim.clone(), None, 1, None),
+            zone_manifest: None,
         };
         let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
         let catalogue = dwelling.catalogue();

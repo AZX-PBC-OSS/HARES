@@ -79,6 +79,7 @@ fn cz4a_config_at_step(
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -348,6 +349,7 @@ fn blueprints_from_different_hpxml_share_weather() {
             weather: WeatherInput::Path(weather_path.clone()),
             defaults: DefaultsSource::directory(defaults_dir.clone()),
             settings: settings_for(bldg_id),
+            zone_manifest: None,
         })
         .expect("the own-inputs blueprint builds");
 
@@ -543,6 +545,7 @@ fn content_source_run_equals_path_source_run() {
             .collect(),
         },
         settings: settings.clone(),
+        zone_manifest: None,
     })
     .expect("the content config builds");
 
@@ -552,6 +555,7 @@ fn content_source_run_equals_path_source_run() {
         weather: WeatherInput::Path(weather_path.clone()),
         defaults: DefaultsSource::directory(copied.path().to_path_buf()),
         settings,
+        zone_manifest: None,
     })
     .expect("the path config builds");
 
@@ -607,6 +611,7 @@ fn site_offset_reads_content_sources() {
         },
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: path_config.settings.clone(),
+        zone_manifest: None,
     };
     let from_paths =
         hares_core::dwelling::site_offset(&path_config).expect("the path offset resolves");

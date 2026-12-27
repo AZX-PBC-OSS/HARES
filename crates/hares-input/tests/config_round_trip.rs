@@ -1403,3 +1403,240 @@ fn all_equipment_types_init_without_error() {
     smoke_case(&registry, "Gas Generator", sample_generator_config(), &env);
     smoke_case(&registry, "HRV", sample_ventilation_config(), &env);
 }
+
+// ---------------------------------------------------------------------------
+// Canonical multi-zone manifest schema
+// ---------------------------------------------------------------------------
+
+fn manifest_base() -> String {
+    r#"
+schema_version = 1
+apportion_by_floor_area = true
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 60.0
+volume_m3 = 150.0
+
+[[zones]]
+key = "study"
+conditioning = "conditioned"
+floor_area_m2 = 40.0
+volume_m3 = 100.0
+"#
+    .to_string()
+}
+
+#[test]
+fn zone_manifest_parses_toml_and_json_and_apportions_occupancy_by_floor_area() {
+    use hares_input::{ZoneManifest, parse_zone_manifest_str};
+
+    let toml = format!(
+        "{}{}",
+        manifest_base(),
+        r#"
+[[partitions]]
+id = "partition-living-study"
+zone_a = "living"
+zone_b = "study"
+area_m2 = 12.0
+r_value_m2_k_w = 0.5
+azimuth_deg = 90.0
+
+[[doorways]]
+connection_id = "living-study-door"
+zone_a = "living"
+zone_b = "study"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 1.0
+
+[[hvac_bindings]]
+equipment = "Heat1"
+zone_key = "living"
+heating_setpoint_c = 21.0
+
+[[zone_loads]]
+load = "Plug Loads"
+zone_key = "study"
+"#
+    );
+    let manifest: ZoneManifest =
+        parse_zone_manifest_str(&toml, "test manifest").expect("the manifest parses");
+    assert_eq!(manifest.schema_version, 1);
+    assert!(manifest.apportion_by_floor_area);
+    assert_eq!(manifest.zones.len(), 2);
+    assert_eq!(manifest.partitions.len(), 1);
+    assert_eq!(manifest.doorways[0].discharge_coeff, 0.60);
+    assert_eq!(manifest.hvac_bindings[0].equipment, "Heat1");
+    assert_eq!(manifest.zone_loads[0].load, "Plug Loads");
+    let occupancy = manifest.resolved_occupancy().expect("occupancy apportions");
+    assert_eq!(occupancy.len(), 2);
+    let sum: f64 = occupancy.iter().map(|row| row.share).sum();
+    assert!((sum - 1.0).abs() <= 1e-12, "shares sum to one: {sum}");
+    assert!((occupancy[0].share - 0.6).abs() < 1e-12);
+    assert!((occupancy[1].share - 0.4).abs() < 1e-12);
+
+    let json = r#"{
+        "schema_version": 1,
+        "zones": [
+            {"key": "living", "conditioning": "conditioned", "floor_area_m2": 60.0, "volume_m3": 150.0},
+            {"key": "study", "conditioning": "unconditioned", "floor_area_m2": 40.0, "volume_m3": 100.0}
+        ],
+        "occupancy": [
+            {"zone_key": "living", "schedule_column": "occupants", "share": 0.75},
+            {"zone_key": "study", "share": 0.25}
+        ]
+    }"#;
+    let manifest: ZoneManifest =
+        parse_zone_manifest_str(json, "test manifest json").expect("JSON manifest parses");
+    assert_eq!(manifest.occupancy.len(), 2);
+    assert_eq!(
+        manifest.occupancy[0].schedule_column.as_deref(),
+        Some("occupants")
+    );
+}
+
+#[test]
+fn zone_manifest_rejects_unknown_fields_and_unsupported_versions() {
+    use hares_input::parse_zone_manifest_str;
+
+    let unknown_top = format!("{}\nunknown_key = 1\n", manifest_base());
+    let err = parse_zone_manifest_str(&unknown_top, "manifest")
+        .expect_err("unknown top-level field must fail");
+    assert!(err.to_string().contains("unknown"));
+
+    let unknown_zone = manifest_base().replace(
+        "floor_area_m2 = 60.0",
+        "floor_area_m2 = 60.0\nunknown_zone_field = 2",
+    );
+    let err = parse_zone_manifest_str(&unknown_zone, "manifest")
+        .expect_err("unknown nested field must fail");
+    assert!(err.to_string().contains("unknown"));
+
+    let wrong_version = manifest_base().replace("schema_version = 1", "schema_version = 2");
+    let err = parse_zone_manifest_str(&wrong_version, "manifest")
+        .expect_err("unsupported schema_version must fail");
+    assert!(err.to_string().contains("schema_version"));
+}
+
+#[test]
+fn zone_manifest_rejects_malformed_doorways_partitions_occupancy_and_weights() {
+    use hares_input::parse_zone_manifest_str;
+
+    let with_doorway = |body: &str| format!("{}\n[[doorways]]\n{body}\n", manifest_base());
+    let cases: Vec<(String, &str)> = vec![
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"living\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 1.0",
+            ),
+            "itself",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"missing\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 1.0",
+            ),
+            "unknown zone",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.0\nheight_m = 2.1\nopen_fraction = 1.0",
+            ),
+            "width_m",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 1.5",
+            ),
+            "open_fraction",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\ndischarge_coeff = 1.5\nopen_fraction = 1.0",
+            ),
+            "discharge_coeff",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 0.5\nschedule_column = \"door_open\"",
+            ),
+            "not both",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\nschedule_column = \"door_open\"\ndoor_id = \"Door1\"",
+            ),
+            "conductive door",
+        ),
+        (
+            with_doorway(
+                "connection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 1.0\nsizing_open_fraction = 1.5",
+            ),
+            "sizing_open_fraction",
+        ),
+        (
+            format!(
+                "{}\n[[doorways]]\nconnection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 1.0\n[[doorways]]\nconnection_id = \"d\"\nzone_a = \"living\"\nzone_b = \"study\"\nwidth_m = 0.9\nheight_m = 2.1\nopen_fraction = 1.0\n",
+                manifest_base()
+            ),
+            "duplicate doorway",
+        ),
+        (
+            format!(
+                "{}\n[[partitions]]\nzone_a = \"living\"\nzone_b = \"study\"\narea_m2 = 0.0\nr_value_m2_k_w = 0.5\n",
+                manifest_base()
+            ),
+            "area_m2",
+        ),
+        (
+            format!(
+                "{}\n[[partitions]]\nzone_a = \"living\"\nzone_b = \"study\"\narea_m2 = 10.0\n",
+                manifest_base()
+            ),
+            "r_value_m2_k_w or material_layers",
+        ),
+        (
+            format!(
+                "{}\n[[occupancy]]\nzone_key = \"living\"\nshare = 0.7\n[[occupancy]]\nzone_key = \"study\"\nshare = 0.7\n",
+                manifest_base()
+            ),
+            "sum to 1.0",
+        ),
+        (
+            manifest_base()
+                .replace(
+                    "volume_m3 = 150.0",
+                    "volume_m3 = 150.0\ninfiltration_weight = 0.6",
+                )
+                .replace(
+                    "volume_m3 = 100.0",
+                    "volume_m3 = 100.0\ninfiltration_weight = 0.6",
+                ),
+            "sum to 1.0",
+        ),
+        (
+            manifest_base().replace(
+                "volume_m3 = 150.0",
+                "volume_m3 = 150.0\ninfiltration_weight = 0.4",
+            ),
+            "for every indoor zone",
+        ),
+        (
+            format!(
+                "{}\n[[zone_loads]]\nload = \"Plug Loads\"\nzone_key = \"living\"\n[[zone_loads]]\nload = \"Plug Loads\"\nzone_key = \"study\"\n",
+                manifest_base()
+            ),
+            "duplicate zone_loads",
+        ),
+    ];
+    for (manifest, needle) in cases {
+        let err = parse_zone_manifest_str(&manifest, "manifest")
+            .expect_err(&format!("manifest must fail with '{needle}'"));
+        assert!(
+            err.to_string().contains(needle),
+            "expected '{needle}' in manifest error: {err}"
+        );
+    }
+}

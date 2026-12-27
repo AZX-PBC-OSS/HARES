@@ -1,0 +1,104 @@
+<HPXML xmlns="http://hpxmlonline.com/2019/10" schemaVersion="4.2">
+  <Building>
+    <BuildingDetails>
+      <BuildingSummary>
+        <Site>
+          <SiteType>suburban</SiteType>
+        </Site>
+        <BuildingConstruction>
+          <NumberofBedrooms>3</NumberofBedrooms>
+          <ConditionedFloorArea units="m2">40</ConditionedFloorArea>
+          <ConditionedBuildingVolume units="m3">100</ConditionedBuildingVolume>
+          <NumberofConditionedFloorsAboveGrade>1</NumberofConditionedFloorsAboveGrade>
+        </BuildingConstruction>
+      </BuildingSummary>
+      <Zones>
+        <Zone>
+          <SystemIdentifier id="living"/>
+          <ZoneName>Living</ZoneName>
+          <ZoneType>conditioned</ZoneType>
+          <Spaces>
+            <Space>
+              <SystemIdentifier id="SpaceLiving"/>
+              <SpaceName>Living</SpaceName>
+              <FloorArea units="m2">40</FloorArea>
+              <CeilingHeight units="m">2.5</CeilingHeight>
+            </Space>
+          </Spaces>
+        </Zone>
+        <Zone>
+          <SystemIdentifier id="sunroom"/>
+          <ZoneName>Sunroom</ZoneName>
+          <ZoneType>unconditioned</ZoneType>
+          <Spaces>
+            <Space>
+              <SystemIdentifier id="SpaceSunroom"/>
+              <SpaceName>Sunroom</SpaceName>
+              <FloorArea units="m2">20</FloorArea>
+              <Volume units="m3">50</Volume>
+            </Space>
+          </Spaces>
+        </Zone>
+      </Zones>
+      <Enclosure>
+        <Walls>
+          <Wall>
+            <SystemIdentifier id="WallLiving"/>
+            <AttachedToSpace idref="SpaceLiving"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">40</Area>
+            <Azimuth>0</Azimuth>
+          </Wall>
+          <Wall>
+            <SystemIdentifier id="WallSunroom"/>
+            <AttachedToSpace idref="SpaceSunroom"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">20</Area>
+            <Azimuth>90</Azimuth>
+          </Wall>
+        </Walls>
+        <Roofs>
+          <Roof>
+            <SystemIdentifier id="RoofLiving"/>
+            <AttachedToSpace idref="SpaceLiving"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">40</Area>
+            <Azimuth>0</Azimuth>
+            <Pitch>4</Pitch>
+          </Roof>
+        </Roofs>
+        <Floors>
+          <Floor>
+            <SystemIdentifier id="FloorLiving"/>
+            <AttachedToSpace idref="SpaceLiving"/>
+            <ExteriorAdjacentTo>ground</ExteriorAdjacentTo>
+            <Area units="m2">40</Area>
+          </Floor>
+        </Floors>
+      </Enclosure>
+      <Systems>
+        <HVAC>
+          <HeatingSystem>
+            <SystemIdentifier id="Heat1"/>
+            <AttachedToZone idref="living"/>
+            <HeatingSystemType>
+              <Furnace/>
+            </HeatingSystemType>
+            <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+            <HeatingCapacity units="Btu/hr">30000</HeatingCapacity>
+            <AnnualHeatingEfficiency>
+              <Units>AFUE</Units>
+              <Value>0.92</Value>
+            </AnnualHeatingEfficiency>
+          </HeatingSystem>
+          <HVACControl>
+            <SystemIdentifier id="Control1"/>
+            <AttachedToZone idref="living"/>
+            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>
+            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>
+          </HVACControl>
+        </HVAC>
+      </Systems>
+    </BuildingDetails>
+  </Building>
+</HPXML>

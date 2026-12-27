@@ -125,6 +125,7 @@ fn tankless_config(overrides: Option<serde_json::Value>) -> DwellingConfig {
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), overrides, 1, None),
+        zone_manifest: None,
     }
 }
 

@@ -5,7 +5,6 @@
 use serde_json::{Map, Value, json};
 
 use hares_equipment::hvac::SpeedControlMode;
-use hares_equipment::hvac::ThermalSetpoints;
 use hares_equipment::hvac::cooling_config::{
     CentralAirConditionerConfig, DehumidifierConfig, DehumidifierType, RoomAcConfig,
 };
@@ -26,7 +25,9 @@ use hares_equipment::hvac::heating_config::{
     validate_combustion_fuel,
 };
 use hares_equipment::{ConfigPayload, EquipmentConfig, SetpointReconciliation};
-use hares_types::{FuelType, HaresError, HvacControllerMetadata, ScheduleSourceConfig, Warning};
+use hares_types::{
+    FuelType, HaresError, HvacControllerMetadata, ScheduleSourceConfig, Warning, ZoneKey,
+};
 
 use super::HpxmlError;
 use super::building::{
@@ -40,10 +41,14 @@ use super::hvac_sequence::{
     validate_aggregate_load_fraction,
 };
 use super::hvac_values::{EfficiencyChannel, HvacEfficiency, HvacSystem, HvacSystemKind};
-use super::validation::ValidationError;
 use super::xml_helpers::{
     child_f64, child_f64_in_system, child_text, descendants_named, element_id, param_fuel,
     parse_named_type,
+};
+use super::zone_controls::{
+    apply_building_setpoint_profiles, check_primary_designation_invariant,
+    collect_zone_hvac_controls, parse_hvac_setpoint_params, primary_designation_idref,
+    resolve_equipment_zone,
 };
 use hares_physics::constants::{
     BOILER_AUXILIARY_HOURS_PER_YEAR, BTU_PER_HR_PER_W, CFM_TO_M3_S,
@@ -62,7 +67,6 @@ use crate::hvac_rating::{
     RatingConversion, RatingMatch, ResolvedMultispeed, SpeedMatch, canonicalize_cspf_ductless_vsd,
     canonicalize_rating, percent_to_fraction,
 };
-use crate::schedule_resolve::validate_setpoint_profile;
 
 fn zone_id_from_params(params: &Map<String, Value>) -> Option<u16> {
     // The rebuild entry has already validated this value through the shared
@@ -2134,19 +2138,6 @@ fn schedule_source_from_params(
     }
 }
 
-fn setpoint_source_value(source: ScheduleSourceConfig) -> Value {
-    serde_json::to_value(source).expect("ScheduleSourceConfig serialization must succeed")
-}
-
-fn daily_profile_source(weekday: [f64; 24], weekend: [f64; 24]) -> Value {
-    setpoint_source_value(ScheduleSourceConfig::DailyProfile {
-        weekday,
-        weekend,
-        month_multipliers: [1.0; 12],
-        max_value: 1.0,
-    })
-}
-
 fn static_setpoint_from_source(source: &Option<ScheduleSourceConfig>) -> Option<f64> {
     match source {
         Some(ScheduleSourceConfig::Constant(v)) => Some(*v),
@@ -3989,161 +3980,6 @@ fn zone_type_to_ashrae152_str(zone: &Zone, building: &Building) -> super::Result
     }
 }
 
-/// Id (1-indexed) of the building's one conditioned zone, for `equipment`
-/// that conditions it (HVAC here, the dehumidifier in `resolve_loads`). A
-/// building with none cannot host the equipment: a typed error naming it.
-pub(super) fn conditioned_zone_id(
-    building: &Building,
-    equipment: &str,
-) -> std::result::Result<u16, HpxmlError> {
-    let idx = building
-        .conditioned_zone_index()?
-        .ok_or_else(|| HpxmlError::NoConditionedZone {
-            equipment: equipment.to_string(),
-        })?;
-    Ok((idx as u16) + 1)
-}
-
-/// Read one axis's primary designation, rejecting repeated declarations rather
-/// than silently giving the first declaration precedence.
-fn primary_designation_idref(
-    hvac: &XmlNode,
-    element: &'static HpxmlElement,
-) -> std::result::Result<Option<String>, HpxmlError> {
-    let Some(plant) = hvac.child(&HVAC_PLANT) else {
-        return Ok(None);
-    };
-    let mut designations = plant
-        .children_named(&PRIMARY_SYSTEMS)
-        .flat_map(|primary_systems| primary_systems.children_named(element));
-    let idref = designations
-        .next()
-        .and_then(|node| node.attrs.get("idref").cloned());
-    if designations.next().is_some() {
-        return Err(HpxmlError::SchemaValidation(ValidationError::new(
-            element.name,
-            format!(
-                "multiple {} designations found; exactly one system must be designated as primary",
-                element.name
-            ),
-        )));
-    }
-    Ok(idref)
-}
-
-/// Check that the primary designation for heating/cooling is valid.
-///
-/// When more than one system provides heating (or cooling), HPXML requires
-/// exactly one `<PrimaryHeatingSystem>` (or `<PrimaryCoolingSystem>`) to
-/// designate which system is primary. This function validates the designation
-/// and marks the matching `EquipmentSpec` with `primary_role`.
-///
-/// Returns a typed error when:
-/// - Zero primary designations found but multiple systems are present
-/// - The designated `idref` does not match exactly one parsed `SystemIdentifier/@id`
-fn check_primary_designation_invariant(
-    mode: &str,
-    parsed_ids: &[String],
-    primary_idref: Option<&str>,
-    specs: &mut [EquipmentSpec],
-    start_idx: usize,
-) -> std::result::Result<(), HpxmlError> {
-    let count = parsed_ids.len();
-    let system_label = if mode == "heating" {
-        "Heating"
-    } else {
-        "Cooling"
-    };
-
-    // One system needs no primary designation. When a designation is present,
-    // however, it must still name that one system on this axis: the exemption
-    // is from requiring the element, not from validating a supplied idref.
-    if count <= 1 && primary_idref.is_none() {
-        return Ok(());
-    }
-
-    let Some(idref) = primary_idref else {
-        return Err(HpxmlError::SchemaValidation(ValidationError::new(
-            format!("Primary{system_label}System"),
-            format!(
-                "HPXML has {count} systems providing {mode} but no \
-                 Primary{system_label}System designation; exactly one system \
-                 must be designated as primary"
-            ),
-        )));
-    };
-
-    let match_count = parsed_ids
-        .iter()
-        .filter(|parsed_id| parsed_id.as_str() == idref)
-        .count();
-    // The designation must name exactly one system on this axis: zero matches
-    // (an idref pointing at the other axis's system) fails closed here rather
-    // than matching that system's spec across the shared slice and accepting
-    // the document with no primary marked.
-    if match_count != 1 {
-        let detail = if match_count == 0 {
-            "no system matches that ID".to_string()
-        } else {
-            format!("{match_count} {mode} systems share that ID")
-        };
-        return Err(HpxmlError::SchemaValidation(ValidationError::new(
-            format!("Primary{system_label}System"),
-            format!(
-                "designated '{idref}' but {detail}; exactly one system must match the \
-                 primary designation (parsed: {parsed_ids:?})"
-            ),
-        )));
-    }
-
-    let primary_roles: Vec<(usize, &mut EquipmentSpec)> = specs[start_idx..]
-        .iter_mut()
-        .enumerate()
-        .filter(|(_, s)| s.system_id.as_deref().is_some_and(|id| id == idref))
-        .collect();
-
-    if primary_roles.is_empty() {
-        return Err(HpxmlError::SchemaValidation(ValidationError::new(
-            format!("Primary{system_label}System"),
-            format!(
-                "designated '{idref}' but no parsed system matches that ID \
-                 (parsed: {parsed_ids:?})"
-            ),
-        )));
-    }
-
-    for (_, spec) in primary_roles {
-        // Only mark heating-type specs for heating primary and cooling-type specs
-        // for cooling primary. Heat pump elements create both a heater and a cooler
-        // spec sharing the same system_id, so when PrimaryHeatingSystem and
-        // PrimaryCoolingSystem both point to the same HeatPump id, the heater gets
-        // "heating" and the cooler gets "cooling" — no cross-contamination.
-        let is_cooling_eq = spec.name.ends_with(" Cooler")
-            || matches!(spec.name.as_str(), "Air Conditioner" | "Room AC");
-        let is_heating_eq = spec.name.ends_with(" Heater")
-            || matches!(
-                spec.name.as_str(),
-                "Gas Furnace"
-                    | "Electric Furnace"
-                    | "Gas Boiler"
-                    | "Electric Boiler"
-                    | "Electric Baseboard"
-                    | "Ideal HVAC"
-            );
-
-        match mode {
-            "heating" if is_heating_eq => {
-                spec.primary_role = Some("heating".to_string());
-            }
-            "cooling" if is_cooling_eq => {
-                spec.primary_role = Some("cooling".to_string());
-            }
-            _ => {}
-        }
-    }
-    Ok(())
-}
-
 /// Apply the HPXML defrost policy to an air-source heat pump heater's
 /// parameters. An absent or standard model inserts the EnergyPlus timed
 /// reverse-cycle defaults only where the caller has not already specified them;
@@ -4203,16 +4039,23 @@ pub(super) fn resolve_hvac(
     // metadata ride the same parameter channel: each typed-config builder
     // attaches both sidecars, and autosize rebuilds re-read them from
     // spec.parameters.
-    let mut control_params = parse_hvac_setpoint_params(details)?;
-    control_params.push((
-        "hvac_controller".to_string(),
-        json!(super::xml_helpers::parse_connected_device(details)?),
-    ));
+    let zone_controls = collect_zone_hvac_controls(building, details)?;
+    let control_params = if zone_controls.is_none() {
+        let mut params = parse_hvac_setpoint_params(details)?;
+        params.push((
+            "hvac_controller".to_string(),
+            json!(super::xml_helpers::parse_connected_device(details)?),
+        ));
+        params
+    } else {
+        Vec::new()
+    };
     let duct_params = compute_duct_dse_params_with_warnings(building, site, warnings)?;
 
-    // Track parsed system IDs for primary-system invariant checks.
-    let mut heating_sys_ids: Vec<String> = Vec::new();
-    let mut cooling_sys_ids: Vec<String> = Vec::new();
+    // Track parsed system IDs and their served zones for primary-system
+    // invariant checks scoped per zone.
+    let mut heating_sys_ids: Vec<(String, Option<ZoneKey>)> = Vec::new();
+    let mut cooling_sys_ids: Vec<(String, Option<ZoneKey>)> = Vec::new();
 
     let starting_spec_count = specs.len();
 
@@ -4229,9 +4072,10 @@ pub(super) fn resolve_hvac(
         &backup_heating_ids,
     );
 
-    // The non-backup load fractions per axis, for the aggregate check below.
-    let mut heating_fractions: Vec<(String, f64)> = Vec::new();
-    let mut cooling_fractions: Vec<(String, f64)> = Vec::new();
+    // The non-backup load fractions per axis, with the served zone for the
+    // per-zone aggregate check below.
+    let mut heating_fractions: Vec<(String, f64, Option<u16>)> = Vec::new();
+    let mut cooling_fractions: Vec<(String, f64, Option<u16>)> = Vec::new();
 
     for (heating_idx, heating) in heating_nodes.iter().enumerate() {
         let system = super::hvac_values::extract_system(heating, HvacSystemKind::HeatingSystem)?;
@@ -4257,19 +4101,21 @@ pub(super) fn resolve_hvac(
         if name == "Electric Baseboard" && is_ducted_electric_resistance(heating) {
             name = "Electric Furnace".to_string();
         }
+        let (heating_zone_id, heating_zone_key) =
+            resolve_equipment_zone(building, heating, &name, true)?;
         // A separate heat-pump backup heating system serves the heat pump's
         // backup, not the zone directly, so it does not count toward the
         // zone's aggregate load fraction.
         if !is_heat_pump_backup(heating, &backup_heating_ids) {
             let fraction_system_id = system.id.clone().unwrap_or_else(|| name.clone());
             let fraction = system.fraction_heat_load_served.unwrap_or(1.0);
-            heating_fractions.push((fraction_system_id.clone(), fraction));
+            heating_fractions.push((fraction_system_id.clone(), fraction, heating_zone_id));
             // Ideal HVAC is one both-axis unit driven by the heating
             // system's single declared fraction. Its cooling claim belongs
             // in the cooling aggregate too, or an over-served composition
             // would escape this boundary and fail only at roster freeze.
             if name == "Ideal HVAC" {
-                cooling_fractions.push((fraction_system_id, fraction));
+                cooling_fractions.push((fraction_system_id, fraction, heating_zone_id));
             }
         }
         let mut params = Map::new();
@@ -4351,10 +4197,20 @@ pub(super) fn resolve_hvac(
             }
         }
         insert_autosizing_params(&mut params, heating, true, false, false)?;
-        for (k, v) in &control_params {
+        let loop_control_params: &[(String, Value)] = match &zone_controls {
+            Some(profiles) => heating_zone_key
+                .as_ref()
+                .and_then(|key| profiles.get(key))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &control_params,
+        };
+        for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        apply_building_setpoint_profiles(building, &mut params, true, name == "Ideal HVAC")?;
+        if zone_controls.is_none() {
+            apply_building_setpoint_profiles(building, &mut params, true, name == "Ideal HVAC")?;
+        }
         if name == "Ideal HVAC"
             && let Some(deadband) = building.hvac_deadband_c
         {
@@ -4366,10 +4222,9 @@ pub(super) fn resolve_hvac(
         if matches!(name.as_str(), "ASHP Heater" | "MSHP Heater") {
             insert_startup_degradation(&mut params, &name, true);
         }
-        params.insert(
-            "zone_id".to_string(),
-            json!(conditioned_zone_id(building, &name)?),
-        );
+        if let Some(zone_id) = heating_zone_id {
+            params.insert("zone_id".to_string(), json!(zone_id));
+        }
         // The canonical name only fixes the class; the fuel is a distinct
         // axis that non-electric combustion systems (oil, propane, wood,
         // coal, wood pellets) carry onto the typed config, so the builders
@@ -4452,6 +4307,7 @@ pub(super) fn resolve_hvac(
         let mut spec = build_spec(name, fuel, params, defaults);
         spec.typed_config = typed_config;
         spec.system_id = element_id(heating);
+        spec.zone_key = heating_zone_key.clone();
         spec.distribution_system_idref = distribution_idref(heating).map(str::to_string);
         spec.hvac_sequence_rank = Some(sequence_ranks.heating[heating_idx]);
         spec.hvac_cooling_sequence_rank = sequence_ranks.heating_cooling[heating_idx];
@@ -4460,7 +4316,7 @@ pub(super) fn resolve_hvac(
         // sequential-allocation planner excludes it from the aggregate.
         spec.hvac_is_backup = is_heat_pump_backup(heating, &backup_heating_ids);
         if let Some(ref id) = spec.system_id {
-            heating_sys_ids.push(id.clone());
+            heating_sys_ids.push((id.clone(), heating_zone_key.clone()));
         }
         specs.push(spec);
     }
@@ -4501,9 +4357,12 @@ pub(super) fn resolve_hvac(
                 });
             }
         };
+        let (cooling_zone_id, cooling_zone_key) =
+            resolve_equipment_zone(building, cooling, &name, true)?;
         cooling_fractions.push((
             system.id.clone().unwrap_or_else(|| name.clone()),
             system.fraction_cool_load_served.unwrap_or(1.0),
+            cooling_zone_id,
         ));
         let mut params = Map::new();
         insert_capacity_param(&mut params, system.cooling_capacity_w, "cooling_capacity_w");
@@ -4628,18 +4487,27 @@ pub(super) fn resolve_hvac(
             );
         }
         insert_autosizing_params(&mut params, cooling, false, true, false)?;
-        for (k, v) in &control_params {
+        let loop_control_params: &[(String, Value)] = match &zone_controls {
+            Some(profiles) => cooling_zone_key
+                .as_ref()
+                .and_then(|key| profiles.get(key))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &control_params,
+        };
+        for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        apply_building_setpoint_profiles(building, &mut params, false, true)?;
+        if zone_controls.is_none() {
+            apply_building_setpoint_profiles(building, &mut params, false, true)?;
+        }
         // Room AC and MSHP Cooler are ductless — skip duct params.
         if name != "Room AC" && name != "MSHP Cooler" {
             duct_params.insert_into_map(&mut params);
         }
-        params.insert(
-            "zone_id".to_string(),
-            json!(conditioned_zone_id(building, &name)?),
-        );
+        if let Some(zone_id) = cooling_zone_id {
+            params.insert("zone_id".to_string(), json!(zone_id));
+        }
         let typed_config = match name.as_str() {
             "Air Conditioner" => match try_build_central_ac_config(&name, &params, &duct_params) {
                 Ok(config) => Some(config),
@@ -4681,9 +4549,10 @@ pub(super) fn resolve_hvac(
         spec.typed_config = typed_config;
         let sys_id = element_id(cooling);
         if let Some(ref id) = sys_id {
-            cooling_sys_ids.push(id.clone());
+            cooling_sys_ids.push((id.clone(), cooling_zone_key.clone()));
         }
         spec.system_id = sys_id;
+        spec.zone_key = cooling_zone_key;
         spec.distribution_system_idref = distribution_idref(cooling).map(str::to_string);
         spec.hvac_sequence_rank = Some(sequence_ranks.cooling[cooling_idx]);
         specs.push(spec);
@@ -4719,6 +4588,8 @@ pub(super) fn resolve_hvac(
         };
 
         let hp_sys_id = element_id(heat_pump);
+        let (hp_zone_id, hp_zone_key) =
+            resolve_equipment_zone(building, heat_pump, cooler_name, true)?;
         let heating_active = system.fraction_heat_load_served.unwrap_or(1.0) > 0.0;
         let cooling_active = system.fraction_cool_load_served.unwrap_or(1.0) > 0.0;
         let paired = heating_active && cooling_active;
@@ -4915,10 +4786,12 @@ pub(super) fn resolve_hvac(
         heating_fractions.push((
             fraction_system_id.clone(),
             system.fraction_heat_load_served.unwrap_or(1.0),
+            hp_zone_id,
         ));
         cooling_fractions.push((
             fraction_system_id,
             system.fraction_cool_load_served.unwrap_or(1.0),
+            hp_zone_id,
         ));
         let mut hp_crankcase_w: Option<f64> = None;
         if let Some(ext) = heat_pump.child(&EXTENSION) {
@@ -4973,17 +4846,26 @@ pub(super) fn resolve_hvac(
             hp_crankcase_w = Some(v);
         }
         insert_autosizing_params(&mut params, heat_pump, true, true, true)?;
-        for (k, v) in &control_params {
+        let loop_control_params: &[(String, Value)] = match &zone_controls {
+            Some(profiles) => hp_zone_key
+                .as_ref()
+                .and_then(|key| profiles.get(key))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]),
+            None => &control_params,
+        };
+        for (k, v) in loop_control_params {
             params.insert(k.clone(), v.clone());
         }
-        apply_building_setpoint_profiles(building, &mut params, true, true)?;
+        if zone_controls.is_none() {
+            apply_building_setpoint_profiles(building, &mut params, true, true)?;
+        }
         if heat_pump_type != "mini-split" {
             duct_params.insert_into_map(&mut params);
         }
-        params.insert(
-            "zone_id".to_string(),
-            json!(conditioned_zone_id(building, cooler_name)?),
-        );
+        if let Some(zone_id) = hp_zone_id {
+            params.insert("zone_id".to_string(), json!(zone_id));
+        }
 
         let is_mini_split = heat_pump_type == "mini-split";
         let is_air_source = matches!(heat_pump_type.as_str(), "air-to-air" | "mini-split");
@@ -5093,11 +4975,12 @@ pub(super) fn resolve_hvac(
             defaults,
         );
         heater_spec.typed_config = heater_typed;
+        heater_spec.zone_key = hp_zone_key.clone();
         heater_spec.system_id = hp_sys_id.clone();
         heater_spec.distribution_system_idref = distribution_idref(heat_pump).map(str::to_string);
         heater_spec.hvac_sequence_rank = Some(sequence_ranks.heat_pump_heating[heat_pump_idx]);
         if let Some(ref id) = hp_sys_id {
-            heating_sys_ids.push(id.clone());
+            heating_sys_ids.push((id.clone(), hp_zone_key.clone()));
         }
         specs.push(heater_spec);
 
@@ -5108,8 +4991,9 @@ pub(super) fn resolve_hvac(
             defaults,
         );
         cooler_spec.typed_config = cooler_typed;
+        cooler_spec.zone_key = hp_zone_key.clone();
         if let Some(ref id) = hp_sys_id {
-            cooling_sys_ids.push(id.clone());
+            cooling_sys_ids.push((id.clone(), hp_zone_key));
         }
         cooler_spec.system_id = hp_sys_id;
         cooler_spec.distribution_system_idref = distribution_idref(heat_pump).map(str::to_string);
@@ -5119,39 +5003,93 @@ pub(super) fn resolve_hvac(
 
     // Aggregate load fractions per axis: a zone's non-backup systems may not
     // serve more than 1.01 of the load on either axis.
-    if !heating_fractions.is_empty() || !cooling_fractions.is_empty() {
-        let zone_id = conditioned_zone_id(building, "HVAC")?;
-        validate_aggregate_load_fraction(
-            zone_id,
-            "heating",
-            "FractionHeatLoadServed",
-            &heating_fractions,
-        )?;
-        validate_aggregate_load_fraction(
-            zone_id,
-            "cooling",
-            "FractionCoolLoadServed",
-            &cooling_fractions,
-        )?;
+    for (axis, field, fractions) in [
+        ("heating", "FractionHeatLoadServed", &heating_fractions),
+        ("cooling", "FractionCoolLoadServed", &cooling_fractions),
+    ] {
+        let mut by_zone: std::collections::BTreeMap<Option<u16>, Vec<(String, f64)>> =
+            std::collections::BTreeMap::new();
+        for (id, fraction, zone_id) in fractions {
+            by_zone
+                .entry(*zone_id)
+                .or_default()
+                .push((id.clone(), *fraction));
+        }
+        for (zone_id, group) in by_zone {
+            // A system deferred to a manifest binding has no resolved zone
+            // here; assembly validates the binding fail-closed and the
+            // per-zone aggregate check runs only on resolved bindings.
+            let Some(zone_id) = zone_id else {
+                continue;
+            };
+            validate_aggregate_load_fraction(zone_id, axis, field, &group)?;
+        }
     }
 
-    // --- Invariant: primary heating system designation -----------------------
-    check_primary_designation_invariant(
-        "heating",
-        &heating_sys_ids,
-        primary_heating_idref.as_deref(),
-        specs,
-        starting_spec_count,
-    )?;
-
-    // --- Invariant: primary cooling system designation -----------------------
-    check_primary_designation_invariant(
-        "cooling",
-        &cooling_sys_ids,
-        primary_cooling_idref.as_deref(),
-        specs,
-        cooling_start,
-    )?;
+    // --- Invariant: primary heating and cooling system designations ----------
+    // Each designation is scoped to the served zone: a zone with more than
+    // one system on an axis needs a primary naming one of its own systems; a
+    // single-system zone needs none.
+    let all_heating_ids: Vec<String> = heating_sys_ids.iter().map(|(id, _)| id.clone()).collect();
+    if primary_heating_idref.is_some() {
+        check_primary_designation_invariant(
+            "heating",
+            &all_heating_ids,
+            primary_heating_idref.as_deref(),
+            specs,
+            starting_spec_count,
+        )?;
+    }
+    let all_cooling_ids: Vec<String> = cooling_sys_ids.iter().map(|(id, _)| id.clone()).collect();
+    if primary_cooling_idref.is_some() {
+        check_primary_designation_invariant(
+            "cooling",
+            &all_cooling_ids,
+            primary_cooling_idref.as_deref(),
+            specs,
+            cooling_start,
+        )?;
+    }
+    let mut heating_groups: std::collections::BTreeMap<Option<ZoneKey>, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (id, zone) in &heating_sys_ids {
+        heating_groups
+            .entry(zone.clone())
+            .or_default()
+            .push(id.clone());
+    }
+    for (zone, ids) in &heating_groups {
+        if zone.is_none() {
+            continue;
+        }
+        let zone_primary = primary_heating_idref
+            .as_deref()
+            .filter(|idref| ids.iter().any(|id| id == idref));
+        check_primary_designation_invariant(
+            "heating",
+            ids,
+            zone_primary,
+            specs,
+            starting_spec_count,
+        )?;
+    }
+    let mut cooling_groups: std::collections::BTreeMap<Option<ZoneKey>, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (id, zone) in &cooling_sys_ids {
+        cooling_groups
+            .entry(zone.clone())
+            .or_default()
+            .push(id.clone());
+    }
+    for (zone, ids) in &cooling_groups {
+        if zone.is_none() {
+            continue;
+        }
+        let zone_primary = primary_cooling_idref
+            .as_deref()
+            .filter(|idref| ids.iter().any(|id| id == idref));
+        check_primary_designation_invariant("cooling", ids, zone_primary, specs, cooling_start)?;
+    }
 
     #[cfg(feature = "observe")]
     {
@@ -7155,211 +7093,6 @@ fn select_variants_for_speed_count(
     matches
 }
 
-/// Parse HVACControl setpoints and return them as JSON key-value pairs
-/// ready for injection into HVAC equipment config.
-///
-/// Delegates to the shared `xml_helpers::parse_setpoint_from_control` for
-/// the actual XML parsing logic.
-fn parse_hvac_setpoint_params(
-    details: &XmlNode,
-) -> std::result::Result<Vec<(String, Value)>, HpxmlError> {
-    let mut out = Vec::new();
-
-    let Some(control) = super::xml_helpers::find_hvac_control(details) else {
-        return Ok(out);
-    };
-
-    let mut heating: Option<([f64; 24], [f64; 24])> = None;
-    let mut cooling: Option<([f64; 24], [f64; 24])> = None;
-    for (hvac_type, slot) in [("Heating", &mut heating), ("Cooling", &mut cooling)] {
-        let weekday = super::xml_helpers::parse_setpoint_from_control(control, hvac_type, true)?;
-        let weekend = super::xml_helpers::parse_setpoint_from_control(control, hvac_type, false)?;
-        if let Some(wd) = weekday {
-            let mut weekday_arr = [0.0; 24];
-            weekday_arr.copy_from_slice(&wd[..24]);
-            let weekend_vec = weekend.unwrap_or_else(|| wd.clone());
-            let mut weekend_arr = [0.0; 24];
-            weekend_arr.copy_from_slice(&weekend_vec[..24]);
-            *slot = Some((weekday_arr, weekend_arr));
-        }
-    }
-
-    // Validate the declared values before reconciliation: an invalid pair
-    // must not become acceptable merely because its midpoint is in band.
-    // Every system kind (the Ideal HVAC included) takes these params, so an
-    // out-of-band profile fails here, naming the side, the HVACControl
-    // elements and the value, instead of reaching a thermostat that no name
-    // list happens to cover.
-    if let Some((wd, we)) = heating.as_ref() {
-        validate_setpoint_profile("heating", &wd[..])?;
-        validate_setpoint_profile("heating", &we[..])?;
-    }
-    if let Some((wd, we)) = cooling.as_ref() {
-        validate_setpoint_profile("cooling", &wd[..])?;
-        validate_setpoint_profile("cooling", &we[..])?;
-    }
-
-    if let (Some((h_wd, h_we)), Some((c_wd, c_we))) = (heating.as_mut(), cooling.as_mut()) {
-        let mut reconciliations = Vec::<SetpointReconciliation>::new();
-        if let Some(r) = reconcile_setpoint_pair(h_wd, c_wd, "weekday") {
-            reconciliations.push(r);
-        }
-        if let Some(r) = reconcile_setpoint_pair(h_we, c_we, "weekend") {
-            reconciliations.push(r);
-        }
-        if !reconciliations.is_empty() {
-            let v = serde_json::to_value(&reconciliations)
-                .expect("SetpointReconciliation must serialize");
-            out.push(("setpoints_reconciled".to_string(), v));
-        }
-    }
-
-    if let Some((wd, we)) = heating {
-        out.push((
-            "heating_setpoint_source".to_string(),
-            daily_profile_source(wd, we),
-        ));
-    }
-    if let Some((wd, we)) = cooling {
-        out.push((
-            "cooling_setpoint_source".to_string(),
-            daily_profile_source(wd, we),
-        ));
-    }
-
-    Ok(out)
-}
-
-/// Reconcile strictly inverted heating/cooling setpoint pairs to their
-/// midpoint, matching OpenStudio-HPXML's rule (`hvac.rb`): a pair is
-/// inverted when `cooling < heating` for the hour, and only then do both
-/// axes move to `0.5 * (heating + cooling)`. Equal and non-inverted pairs
-/// pass through verbatim, so a valid narrow pair (such as 75 F / 78 F) is
-/// never widened, and the consuming thermostat's own deadband handles any
-/// remaining overlap.
-fn reconcile_setpoint_pair(
-    heating: &mut [f64; 24],
-    cooling: &mut [f64; 24],
-    day_label: &str,
-) -> Option<SetpointReconciliation> {
-    let original_heating = *heating;
-    let original_cooling = *cooling;
-
-    let mut inverted_hours = 0_u32;
-    let mut worst_inversion_c = 0.0_f64;
-    for h in 0..24 {
-        let pair = ThermalSetpoints {
-            heating_c: heating[h],
-            cooling_c: cooling[h],
-        };
-        if let Some(midpoint) = pair.reconcile_inverted_to_midpoint() {
-            inverted_hours += 1;
-            worst_inversion_c = worst_inversion_c.max(heating[h] - cooling[h]);
-            heating[h] = midpoint.heating_c;
-            cooling[h] = midpoint.cooling_c;
-        }
-    }
-    if inverted_hours > 0 {
-        tracing::warn!(
-            day = day_label,
-            inverted_hours,
-            worst_inversion_c,
-            "heating/cooling setpoints inverted (cooling below heating); \
-             reconciled to the OpenStudio-HPXML midpoint"
-        );
-        Some(SetpointReconciliation {
-            day: day_label.to_string(),
-            original_heating_c: original_heating,
-            original_cooling_c: original_cooling,
-            adjusted_heating_c: *heating,
-            adjusted_cooling_c: *cooling,
-        })
-    } else {
-        None
-    }
-}
-
-fn apply_building_setpoint_profiles(
-    building: &Building,
-    params: &mut Map<String, Value>,
-    include_heating: bool,
-    include_cooling: bool,
-) -> std::result::Result<(), HpxmlError> {
-    let mut heating = building.heating_weekday_setpoints_c.as_ref().map(|wd| {
-        let mut weekday = [0.0; 24];
-        weekday.copy_from_slice(&wd[..24]);
-        let weekend = building
-            .heating_weekend_setpoints_c
-            .as_ref()
-            .map(|vals| {
-                let mut arr = [0.0; 24];
-                arr.copy_from_slice(&vals[..24]);
-                arr
-            })
-            .unwrap_or(weekday);
-        (weekday, weekend)
-    });
-    let mut cooling = building.cooling_weekday_setpoints_c.as_ref().map(|wd| {
-        let mut weekday = [0.0; 24];
-        weekday.copy_from_slice(&wd[..24]);
-        let weekend = building
-            .cooling_weekend_setpoints_c
-            .as_ref()
-            .map(|vals| {
-                let mut arr = [0.0; 24];
-                arr.copy_from_slice(&vals[..24]);
-                arr
-            })
-            .unwrap_or(weekday);
-        (weekday, weekend)
-    });
-
-    // Each included side validates its declared values before
-    // reconciliation, so an invalid pair cannot midpoint itself into the
-    // plausible band. This is the distribution point every
-    // setpoint-consuming spec takes (the Ideal HVAC included, whose heating
-    // and cooling sources both ride it), so an out-of-band profile fails
-    // the construction naming the side, the HVACControl elements and the
-    // value, whatever spec the next new system type resolves into.
-    if include_heating && let Some((weekday, weekend)) = heating.as_ref() {
-        validate_setpoint_profile("heating", weekday)?;
-        validate_setpoint_profile("heating", weekend)?;
-    }
-    if include_cooling && let Some((weekday, weekend)) = cooling.as_ref() {
-        validate_setpoint_profile("cooling", weekday)?;
-        validate_setpoint_profile("cooling", weekend)?;
-    }
-
-    if let (Some((h_wd, h_we)), Some((c_wd, c_we))) = (heating.as_mut(), cooling.as_mut()) {
-        let mut reconciliations = Vec::<SetpointReconciliation>::new();
-        if let Some(r) = reconcile_setpoint_pair(h_wd, c_wd, "weekday") {
-            reconciliations.push(r);
-        }
-        if let Some(r) = reconcile_setpoint_pair(h_we, c_we, "weekend") {
-            reconciliations.push(r);
-        }
-        if !reconciliations.is_empty() {
-            let v = serde_json::to_value(&reconciliations)
-                .expect("SetpointReconciliation must serialize");
-            params.insert("setpoints_reconciled".to_string(), v);
-        }
-    }
-
-    if include_heating && let Some((weekday, weekend)) = heating {
-        params.insert(
-            "heating_setpoint_source".to_string(),
-            daily_profile_source(weekday, weekend),
-        );
-    }
-    if include_cooling && let Some((weekday, weekend)) = cooling {
-        params.insert(
-            "cooling_setpoint_source".to_string(),
-            daily_profile_source(weekday, weekend),
-        );
-    }
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     /// A multi-speed system whose efficiency is absent warns through the
@@ -9160,6 +8893,9 @@ mod tests {
     }
 
     use super::super::building::{DuctSystem, DuctType, Site, XmlNode, Zone};
+    use super::super::zone_controls::{
+        conditioned_zone_id, daily_profile_source, setpoint_source_value,
+    };
     use super::*;
     use crate::hpxml::ZoneType;
     use crate::hpxml::parse_xml_document;
@@ -9243,6 +8979,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -9289,6 +9028,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -9915,6 +9659,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -9934,6 +9683,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -9953,6 +9707,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 

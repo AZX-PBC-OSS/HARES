@@ -115,6 +115,16 @@ impl fmt::Display for ZoneRef {
     }
 }
 
+/// One explicit runtime occupancy assignment: the zone that receives the
+/// share of the dwelling's scheduled occupants and the schedule column the
+/// fraction comes from.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct OccupancyAssignment {
+    pub zone_id: ZoneId,
+    pub schedule_column: usize,
+    pub share: f64,
+}
+
 /// Fail-closed failure modes of [`crate::ZoneMap`] role resolution and
 /// insertion.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

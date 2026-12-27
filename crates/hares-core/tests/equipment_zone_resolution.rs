@@ -81,6 +81,7 @@ fn bldg0000007_config() -> DwellingConfig {
             100,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

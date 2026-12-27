@@ -1875,7 +1875,12 @@ fn inject_setpoints_for_spec(
     cooling_col: Option<usize>,
     warnings: &mut Vec<Warning>,
 ) -> Result<(), HaresError> {
-    if HEATING_EQUIPMENT.contains(&spec.name.as_str()) {
+    if HEATING_EQUIPMENT.contains(&spec.name.as_str())
+        && !matches!(
+            spec.heating_setpoint_source,
+            Some(SetpointSource::OverrideConstant { .. })
+        )
+    {
         match heating_col {
             // Schedule CSV provides a per-timestep heating column.
             Some(col_idx) => {
@@ -1929,7 +1934,12 @@ fn inject_setpoints_for_spec(
             },
         }
     }
-    if COOLING_EQUIPMENT.contains(&spec.name.as_str()) {
+    if COOLING_EQUIPMENT.contains(&spec.name.as_str())
+        && !matches!(
+            spec.cooling_setpoint_source,
+            Some(SetpointSource::OverrideConstant { .. })
+        )
+    {
         match cooling_col {
             // Schedule CSV provides a per-timestep cooling column.
             Some(col_idx) => {
@@ -4052,6 +4062,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4085,6 +4096,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4120,6 +4132,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -5258,6 +5271,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -5599,6 +5613,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -5648,6 +5663,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -6171,6 +6187,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         let mut schedule = make_schedule_with_water_heater_columns(
@@ -6219,6 +6236,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         let result = super::water_heater_avg_daily_draw_l(&spec);
@@ -6318,6 +6336,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         let result = determine_max_w(&spec, mean_fraction);
@@ -7781,6 +7800,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -7988,6 +8008,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -8090,6 +8111,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -8227,6 +8249,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -8692,6 +8715,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
 
         inject_schedule_into_specs(

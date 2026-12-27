@@ -61,6 +61,7 @@ fn cz4a_config(
         weather: WeatherInput::Path(fixture.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(start_time, duration, step_s), None, 1, None),
+        zone_manifest: None,
     }
 }
 
@@ -240,6 +241,7 @@ fn vacant_home_draws_no_appliance_hot_water() {
             527060,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("vacant dwelling builds");
     let steps = 365 * 24;

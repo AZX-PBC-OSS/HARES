@@ -1178,6 +1178,7 @@ mod tests {
                 home.bldg_id,
                 None,
             ),
+            zone_manifest: None,
         };
         let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
         let result = SimulationEngine::new()

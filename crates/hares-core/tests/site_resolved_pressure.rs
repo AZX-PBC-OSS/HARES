@@ -78,6 +78,7 @@ fn resstock_dwelling(elevation_m: Option<f64>) -> Dwelling {
         weather: WeatherInput::Path(resstock_weather()),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(config, None, 176_227, None),
+        zone_manifest: None,
     })
     .expect("the dwelling builds")
 }
@@ -267,6 +268,7 @@ fn explicit_epw_pressure_survives_a_site_elevation_override() {
             weather: WeatherInput::Path(fixture.join("weather.epw")),
             defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(config, None, 1, None),
+            zone_manifest: None,
         }
     };
 

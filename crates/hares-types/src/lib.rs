@@ -85,7 +85,9 @@ pub use thermostat_band::{
     ThermostatBandClass, thermal_setpoint_band_c, validate_thermal_setpoint_deadband,
     validate_thermostat_band_c,
 };
-pub use zone::{Conditioning, InterzoneExchange, SpaceKind, ZoneKey, ZoneMapError, ZoneRef};
+pub use zone::{
+    Conditioning, InterzoneExchange, OccupancyAssignment, SpaceKind, ZoneKey, ZoneMapError, ZoneRef,
+};
 pub use zone_map::{ZoneMap, ZoneRecord, ZoneRole};
 
 #[cfg(test)]

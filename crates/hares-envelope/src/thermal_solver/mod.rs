@@ -86,7 +86,9 @@ use crate::state_space::{
 
 use ground::{GroundSystem, build_ground_domains, resolve_ground_driver_temperature};
 use infiltration::{
-    InfiltrationCoupling, apply_infiltration_and_ventilation, selected_scheduled_flow_m3_s,
+    InfiltrationCoupling, apply_infiltration_and_ventilation,
+    apply_infiltration_and_ventilation_with_zone_flows, selected_scheduled_flow_m3_s,
+    selected_zone_scheduled_flows_m3_s,
 };
 use initialization::initialize_steady_state;
 use input_cache::{
@@ -565,6 +567,9 @@ pub struct ThermalSolver {
     interior_surface_prev_temps_save_buf: Vec<Vec<f64>>,
     /// Pre-allocated buffer for infiltration couplings returned by build_input_vector.
     infiltration_buf: Vec<InfiltrationCoupling>,
+    /// Reused per-zone scheduled ventilation flows, shared by the cache
+    /// identity and the solve so a step neither reallocates nor rereads them.
+    zone_scheduled_flows_buf: Vec<(ZoneId, f64)>,
     /// Bitwise-keyed cache of the infiltration/ventilation solve: its
     /// per-zone latent loads and validated air density, reused across builds
     /// when every runtime-mutable input is unchanged. It owns a copy of the
@@ -1685,6 +1690,40 @@ impl ThermalSolver {
         Ok(())
     }
 
+    /// Sets the mechanical ventilation forced flow (m3/s) for one non-primary
+    /// zone, the per-zone companion to [`Self::set_ventilation_flow`]. The
+    /// next step's infiltration coupling reads this zone's entry instead of
+    /// the zero fallback, while the primary zone keeps the scalar path.
+    ///
+    /// # Errors
+    ///
+    /// A flow that is not finite and non-negative, a zone that is not wired
+    /// into the solver, or a positive flow whose zone-sensible column is not a
+    /// direct injection into that zone's air node.
+    pub fn set_ventilation_flow_for_zone(&mut self, zone: ZoneId, flow_m3_s: f64) -> Result<()> {
+        if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
+            return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
+        }
+        if flow_m3_s > 0.0 {
+            let (Some(&state_idx), Some(&input_idx)) = (
+                self.wiring.zone_state_indices.get(&zone),
+                self.wiring.zone_sensible_input_indices.get(&zone),
+            ) else {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "ventilation flow names zone {zone:?}, which is not wired into the thermal solver"
+                )));
+            };
+            validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                format!("zone {zone:?}")
+            })?;
+        }
+        self.config
+            .ventilation
+            .zone_flow_m3_s
+            .insert(zone, flow_m3_s);
+        Ok(())
+    }
+
     /// The runtime operable-window opening-fraction override, or `None` when
     /// the configured policy governs.
     #[must_use]
@@ -2045,6 +2084,7 @@ impl ThermalSolver {
         config
             .validate(model.state_dim(), model.input_dim())
             .map_err(ThermalSolverError::Configuration)?;
+        let n_zone_scheduled_flows = config.ventilation.zone_flow_schedule_cols.len();
 
         // Site soil diffusivity is threaded into every Kusuda-Achenbach
         // evaluation (the ground-temperature cache, the steady-state
@@ -3350,6 +3390,7 @@ impl ThermalSolver {
             interior_surface_temps,
             interior_surface_prev_temps,
             infiltration_buf: Vec::with_capacity(env.zones.len()),
+            zone_scheduled_flows_buf: Vec::with_capacity(n_zone_scheduled_flows),
             airflow_cache: AirflowCache::default(),
             natural_ventilation_model,
             natural_ventilation_open_fraction_override: None,
@@ -4507,23 +4548,31 @@ impl ThermalSolver {
         latent_by_zone: &mut ZoneLatentLoads,
     ) -> std::result::Result<(f64, bool), HaresError> {
         let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
+        let zone_scheduled_flows = selected_zone_scheduled_flows_m3_s(
+            &self.config,
+            env,
+            &mut self.zone_scheduled_flows_buf,
+        );
         let nv_override = self.natural_ventilation_open_fraction_override;
         let nv_schedule_fraction = natural_ventilation_control::selected_nv_schedule_fraction(
             &self.config,
             env,
             nv_override,
         );
-        if let (Ok(flow), Ok(nv_fraction)) = (&scheduled_flow, &nv_schedule_fraction)
-            && self.airflow_cache.matches(
-                &self.config,
-                env,
-                hvac_active,
-                *flow,
-                close_windows,
-                *nv_fraction,
-                nv_override,
-            )
-        {
+        if let (Ok(flow), Ok(()), Ok(nv_fraction)) = (
+            &scheduled_flow,
+            &zone_scheduled_flows,
+            &nv_schedule_fraction,
+        ) && self.airflow_cache.matches_with_zone_flows(
+            &self.config,
+            env,
+            hvac_active,
+            *flow,
+            &self.zone_scheduled_flows_buf,
+            close_windows,
+            *nv_fraction,
+            nv_override,
+        ) {
             self.infiltration_buf.clear();
             self.infiltration_buf
                 .extend_from_slice(self.airflow_cache.couplings());
@@ -4531,26 +4580,44 @@ impl ThermalSolver {
             latent_by_zone.extend(self.airflow_cache.latent_by_zone().iter().copied());
             return Ok((self.airflow_cache.rho(), true));
         }
-        let rho = apply_infiltration_and_ventilation(
-            &self.config,
-            env,
-            self.natural_ventilation_model.as_ref(),
-            hvac_active,
-            close_windows,
-            nv_override,
-            latent_by_zone,
-            &mut self.infiltration_buf,
-        )?;
+        let rho = if zone_scheduled_flows.is_ok() {
+            apply_infiltration_and_ventilation_with_zone_flows(
+                &self.config,
+                env,
+                self.natural_ventilation_model.as_ref(),
+                hvac_active,
+                close_windows,
+                nv_override,
+                Some(&self.zone_scheduled_flows_buf),
+                latent_by_zone,
+                &mut self.infiltration_buf,
+            )?
+        } else {
+            // Preserve the established density-before-schedule error order.
+            apply_infiltration_and_ventilation(
+                &self.config,
+                env,
+                self.natural_ventilation_model.as_ref(),
+                hvac_active,
+                close_windows,
+                nv_override,
+                latent_by_zone,
+                &mut self.infiltration_buf,
+            )?
+        };
         #[cfg(test)]
         {
             self.airflow_computations += 1;
         }
-        if let (Ok(flow), Ok(nv_fraction)) = (scheduled_flow, nv_schedule_fraction) {
-            self.airflow_cache.store(
+        if let (Ok(flow), Ok(()), Ok(nv_fraction)) =
+            (scheduled_flow, zone_scheduled_flows, nv_schedule_fraction)
+        {
+            self.airflow_cache.store_with_zone_flows(
                 &self.config,
                 env,
                 hvac_active,
                 flow,
+                &self.zone_scheduled_flows_buf,
                 close_windows,
                 nv_fraction,
                 nv_override,
@@ -17782,6 +17849,48 @@ mod tests {
         );
     }
 
+    /// Per-zone scheduled ventilation reuses its flow storage across both the
+    /// cache identity read and a forced airflow recomputation.
+    #[test]
+    fn per_zone_scheduled_ventilation_reuses_flow_storage() {
+        let mut env = env_cache_env();
+        let mut schedule = DomainUpdate::empty(hares_types::SCHEDULE_DOMAIN_ID);
+        schedule.custom_payload = Some(vec![0.05]);
+        env.domains.schedule.set_from(&schedule);
+        let mut solver = env_cache_solver(&env);
+        solver
+            .config
+            .ventilation
+            .zone_flow_schedule_cols
+            .push((ZoneId(1), 0));
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        for _ in 0..3 {
+            solver.airflow_cache.invalidate();
+            solver.prepare_inputs(&ports, &env).unwrap();
+            solver.integrate(&ports, &env, &mut out).unwrap();
+        }
+
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test binary installs the counting allocator");
+        for _ in 0..20 {
+            solver.airflow_cache.invalidate();
+            solver.prepare_inputs(&ports, &env).unwrap();
+            solver.integrate(&ports, &env, &mut out).unwrap();
+        }
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the unit-test binary installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "scheduled per-zone airflow allocated {} times in steady state",
+            after - before
+        );
+    }
+
     /// The airflow cache misses when the HVAC interlock flips the window state
     /// and hits on an unchanged prepare-to-integrate step, so a closure flip
     /// never serves the open-window airflow and an unchanged step never
@@ -17934,6 +18043,21 @@ mod tests {
         assert!(
             err.to_string().contains("air density"),
             "the density screen must fire before the schedule read error, got: {err}"
+        );
+
+        let mut zone_solver = flow_variant_solver(&env, &[0.5]);
+        zone_solver.config.ventilation.flow_schedule_col = None;
+        zone_solver
+            .config
+            .ventilation
+            .zone_flow_schedule_cols
+            .push((ZoneId(1), 0));
+        let err = zone_solver
+            .prepare_inputs(&ports, &env)
+            .expect_err("a missing per-zone schedule payload must error");
+        assert!(
+            err.to_string().contains("air density"),
+            "the density screen must precede the per-zone schedule error, got: {err}"
         );
     }
 

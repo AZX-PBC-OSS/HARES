@@ -32,6 +32,7 @@ fn dwelling_config_from(sim_toml: &str, fixture: &str) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

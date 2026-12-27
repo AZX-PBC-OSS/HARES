@@ -2086,6 +2086,7 @@ destination = "memory"
                 idx as i64 + 1,
                 None,
             ),
+            zone_manifest: None,
         })
         .collect();
     let (fleet, errors) = SteppableFleet::from_configs(configs, 1).expect("the DER fleet builds");

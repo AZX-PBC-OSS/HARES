@@ -81,5 +81,6 @@ pub fn beopt_config(csv_path: PathBuf) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }

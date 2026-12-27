@@ -96,6 +96,7 @@ fn config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -389,6 +390,7 @@ fn parity_furnace_dwelling() -> Dwelling {
         weather: WeatherInput::Path(root.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the fixture dwelling builds")
 }

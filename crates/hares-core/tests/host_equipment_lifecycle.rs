@@ -449,6 +449,7 @@ fn fixture_builder_from_hpxml(
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the blueprint builder builds")
 }
@@ -908,6 +909,7 @@ fn resistance_wh_spec(
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 

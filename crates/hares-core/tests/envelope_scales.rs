@@ -92,6 +92,7 @@ fn base_xml_config(duration_s: i64, scales: Option<(f64, f64)>) -> DwellingConfi
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -400,6 +401,7 @@ fn config_for(
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 

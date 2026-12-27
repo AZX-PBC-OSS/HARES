@@ -61,6 +61,7 @@ fn spec(name: &str, fuel: FuelType, instance_name: Option<String>) -> EquipmentS
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 

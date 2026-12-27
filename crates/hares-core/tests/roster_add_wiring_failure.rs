@@ -67,6 +67,7 @@ fn config() -> DwellingConfig {
             100,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

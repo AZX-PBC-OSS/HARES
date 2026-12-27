@@ -77,6 +77,7 @@ fn cz5a_config(master_seed: u64, bldg_id: i64) -> DwellingConfig {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -131,6 +132,7 @@ fn coordinate_lookup_config(bldg_id: i64) -> DwellingConfig {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
     // The start's offset is the site's resolved offset, the way the fleet's
     // own construction aligns a home's clock with its resolved site.

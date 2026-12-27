@@ -5292,3 +5292,253 @@ fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// HPXML v4.2 declared zones and spaces
+// ---------------------------------------------------------------------------
+
+fn zones_spaces_v42_xml() -> String {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/hpxml/zones_spaces_v42.xml");
+    std::fs::read_to_string(path).expect("zones/spaces fixture reads")
+}
+
+#[test]
+fn declared_hpxml_zones_and_spaces_assemble_multi_zone_geometry() {
+    use hares_types::{Conditioning, ZoneKey, ZoneRef};
+
+    let building =
+        hares_input::hpxml::parse_hpxml_str(&zones_spaces_v42_xml()).expect("declared zones parse");
+    assert!(building.is_multi_zone());
+    assert_eq!(building.zones.len(), 2);
+    let living = building
+        .zone_by_key(&ZoneKey::from("living"))
+        .expect("living zone");
+    assert_eq!(living.kind, SpaceKind::Indoor);
+    assert_eq!(living.conditioning, Conditioning::Conditioned);
+    assert_eq!(living.display_name.as_deref(), Some("Living"));
+    assert_eq!(living.floor_area_m2, Some(40.0));
+    assert_eq!(living.volume_m3, Some(100.0));
+    let sunroom = building
+        .zone_by_key(&ZoneKey::from("sunroom"))
+        .expect("sunroom zone");
+    assert_eq!(sunroom.conditioning, Conditioning::Unconditioned);
+    assert_eq!(sunroom.floor_area_m2, Some(20.0));
+    assert_eq!(sunroom.volume_m3, Some(50.0));
+
+    let wall = building
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "WallLiving")
+        .expect("living wall");
+    assert_eq!(wall.interior, ZoneRef::modelled("living"));
+    assert_eq!(wall.exterior, ZoneRef::Outdoor);
+    let sunroom_wall = building
+        .boundaries
+        .iter()
+        .find(|boundary| boundary.id == "WallSunroom")
+        .expect("sunroom wall");
+    assert_eq!(sunroom_wall.interior, ZoneRef::modelled("sunroom"));
+
+    let mut warnings = Vec::new();
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut warnings,
+    )
+    .expect("the fixture equipment resolves");
+    let heating = specs
+        .iter()
+        .find(|spec| spec.system_id.as_deref() == Some("Heat1"))
+        .expect("heating system spec");
+    assert_eq!(
+        heating.zone_key.as_ref().map(|key| key.as_str()),
+        Some("living")
+    );
+    assert_eq!(
+        heating.parameters.get("zone_id").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+}
+
+#[test]
+fn declared_hpxml_zones_fail_closed_on_malformed_declarations() {
+    let base = zones_spaces_v42_xml();
+    let parse_err = |xml: &str, needle: &str| {
+        let err =
+            hares_input::hpxml::parse_hpxml_str(xml).expect_err("malformed declaration must fail");
+        let text = err.to_string();
+        assert!(text.contains(needle), "expected '{needle}' in: {text}");
+    };
+
+    parse_err(
+        &base.replace("<ZoneType>conditioned</ZoneType>", ""),
+        "ZoneType",
+    );
+    parse_err(
+        &base.replace(
+            r#"<AttachedToSpace idref="SpaceLiving"/>"#,
+            r#"<AttachedToSpace idref="MissingSpace"/>"#,
+        ),
+        "MissingSpace",
+    );
+    parse_err(
+        &base.replace(r#"id="sunroom""#, r#"id="living""#),
+        "duplicated",
+    );
+    parse_err(
+        &base.replace(
+            r#"<ConditionedFloorArea units="m2">40</ConditionedFloorArea>"#,
+            r#"<ConditionedFloorArea units="m2">60</ConditionedFloorArea>"#,
+        ),
+        "ConditionedFloorArea",
+    );
+    parse_err(
+        &base.replace(
+            "<ZoneType>conditioned</ZoneType>",
+            "<ZoneType>unconditioned</ZoneType>",
+        ),
+        "ConditionedFloorArea",
+    );
+    parse_err(
+        &base.replace(r#"<Volume units="m3">50</Volume>"#, ""),
+        "Volume",
+    );
+    let duplicate_space_names = base
+        .replace(
+            "<SpaceName>Living</SpaceName>",
+            "<SpaceName>Shared</SpaceName>",
+        )
+        .replace(
+            "<SpaceName>Sunroom</SpaceName>",
+            "<SpaceName>Shared</SpaceName>",
+        )
+        .replace(
+            r#"<AttachedToSpace idref="SpaceLiving"/>"#,
+            "<InteriorAdjacentTo>Shared</InteriorAdjacentTo>",
+        );
+    parse_err(&duplicate_space_names, "multiple declared zones");
+}
+
+#[test]
+fn declared_hpxml_zones_reject_an_unbound_custom_hvac_control() {
+    let xml = zones_spaces_v42_xml();
+    // Remove only the control's binding, leaving the heating system bound.
+    let marker = "<HVACControl>";
+    let control_start = xml.find(marker).expect("control element");
+    let control_end = control_start
+        + xml[control_start..]
+            .find("</HVACControl>")
+            .expect("control close");
+    let mut without_control_binding = xml[..control_start].to_string();
+    without_control_binding.push_str(
+        &xml[control_start..control_end].replace(r#"<AttachedToZone idref="living"/>"#, ""),
+    );
+    without_control_binding.push_str(&xml[control_end..]);
+    let building =
+        hares_input::hpxml::parse_hpxml_str(&without_control_binding).expect("parse succeeds");
+    let err = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect_err("an unbound multi-zone control must fail closed");
+    let text = err.to_string();
+    assert!(
+        text.contains("AttachedToZone") || text.contains("HVACControl"),
+        "the error names the unbound control rule: {text}"
+    );
+}
+
+#[test]
+fn declared_zones_route_each_hvac_unit_and_control_to_its_own_zone() {
+    let base = zones_spaces_v42_xml()
+        .replace(
+            "<ZoneType>unconditioned</ZoneType>",
+            "<ZoneType>conditioned</ZoneType>",
+        )
+        .replace(
+            r#"<ConditionedFloorArea units="m2">40</ConditionedFloorArea>"#,
+            r#"<ConditionedFloorArea units="m2">60</ConditionedFloorArea>"#,
+        );
+    let second_system = r#"
+          <HeatingSystem>
+            <SystemIdentifier id="Heat2"/>
+            <AttachedToZone idref="sunroom"/>
+            <HeatingSystemType><Furnace/></HeatingSystemType>
+            <HeatingSystemFuel>natural gas</HeatingSystemFuel>
+            <HeatingCapacity units="Btu/hr">20000</HeatingCapacity>
+            <AnnualHeatingEfficiency><Units>AFUE</Units><Value>0.90</Value></AnnualHeatingEfficiency>
+          </HeatingSystem>
+"#;
+    let second_control = r#"
+          <HVACControl>
+            <SystemIdentifier id="Control2"/>
+            <AttachedToZone idref="sunroom"/>
+            <SetpointTempHeatingSeason>75</SetpointTempHeatingSeason>
+          </HVACControl>
+"#;
+    let xml = base.replacen(
+        "</HVAC>",
+        &format!("{second_system}{second_control}</HVAC>"),
+        1,
+    );
+    let building = hares_input::hpxml::parse_hpxml_str(&xml).expect("multi-system parse");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("both systems resolve");
+    let heating1 = specs
+        .iter()
+        .find(|spec| spec.system_id.as_deref() == Some("Heat1"))
+        .expect("Heat1 spec");
+    let heating2 = specs
+        .iter()
+        .find(|spec| spec.system_id.as_deref() == Some("Heat2"))
+        .expect("Heat2 spec");
+    assert_eq!(
+        heating1.zone_key.as_ref().map(|key| key.as_str()),
+        Some("living")
+    );
+    assert_eq!(
+        heating2.zone_key.as_ref().map(|key| key.as_str()),
+        Some("sunroom")
+    );
+    assert_eq!(heating1.parameters["zone_id"], 1);
+    assert_eq!(heating2.parameters["zone_id"], 2);
+    let source_setpoint = |spec: &hares_input::EquipmentSpec| -> f64 {
+        let source = spec
+            .parameters
+            .get("heating_setpoint_source")
+            .expect("per-zone control supplies heating_setpoint_source")
+            .clone();
+        let source: hares_types::ScheduleSourceConfig =
+            serde_json::from_value(source).expect("source parses");
+        match source {
+            hares_types::ScheduleSourceConfig::DailyProfile { weekday, .. } => weekday[0],
+            hares_types::ScheduleSourceConfig::Constant(value) => value,
+            other => panic!("unexpected setpoint source: {other:?}"),
+        }
+    };
+    let living_setpoint = source_setpoint(heating1);
+    let sunroom_setpoint = source_setpoint(heating2);
+    assert!(
+        (living_setpoint - 20.0).abs() < 0.1,
+        "living control setpoint 68F is 20C, got {living_setpoint}"
+    );
+    assert!(
+        (sunroom_setpoint - 23.888_888_9).abs() < 0.01,
+        "sunroom control setpoint 75F is 23.89C, got {sunroom_setpoint}"
+    );
+}

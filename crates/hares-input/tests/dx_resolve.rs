@@ -52,6 +52,7 @@ fn dx_spec(name: &str, parameters: Map<String, Value>) -> EquipmentSpec {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 

@@ -1306,8 +1306,11 @@ impl EnvironmentManager {
         // per-sub-step flag the materialised rows carried.
         let unavailable_flags = unavailable_period_flags(building, &schedule);
         let conditioned_zone = building
-            .conditioned_zone_index()?
-            .map(|idx| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
+            .zones
+            .iter()
+            .enumerate()
+            .find(|(_, zone)| zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned())
+            .map(|(idx, _)| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
         let surfaces = build_surface_geometry(building)?;
         let envelope_surface_count = surfaces.len();
         let roof_surface_ids = building
@@ -4253,6 +4256,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![
                 Boundary {
@@ -4355,6 +4363,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -4401,6 +4412,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         });
         b
     }
@@ -4423,6 +4439,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
             Zone {
                 key: hares_types::ZoneKey::from("foundation"),
@@ -4439,6 +4460,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
             Zone {
                 key: hares_types::ZoneKey::from("garage"),
@@ -4455,6 +4481,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
         ];
         b
@@ -4641,16 +4672,16 @@ mod tests {
         );
     }
 
-    /// HARES models one conditioned zone per dwelling unit (as OS-HPXML
-    /// does); a building declaring two is rejected rather than resolving
-    /// the conditioned zone to whichever comes first.
+    /// A multi-zone building declares several conditioned indoor zones and
+    /// constructs an environment with one zone state per modelled zone.
     #[test]
-    fn manager_rejects_more_than_one_conditioned_zone() {
+    fn manager_accepts_more_than_one_conditioned_zone() {
         let mut b = building(Some(21.0));
-        let second = b.zones[0].clone();
+        let mut second = b.zones[0].clone();
+        second.key = hares_types::ZoneKey::from("second");
         b.zones.push(second);
         let start = utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
-        let err = EnvironmentManager::new(
+        let mut manager = EnvironmentManager::new(
             weather_series(),
             schedule_series(),
             &b,
@@ -4658,11 +4689,10 @@ mod tests {
             start,
             None,
         )
-        .expect_err("two conditioned zones must fail construction");
-        assert!(
-            err.to_string().contains("conditioned"),
-            "the error must say why, got: {err}"
-        );
+        .expect("two conditioned zones construct a multi-zone environment");
+        let clock = SimClock::new(start, Duration::seconds(3600), Duration::hours(1));
+        let env = manager.update(&clock, &[]).expect("initial update");
+        assert_eq!(env.zones.len(), 2);
     }
 
     /// A building with no zones has nothing to simulate: construction fails

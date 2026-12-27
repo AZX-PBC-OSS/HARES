@@ -48,6 +48,7 @@ fn pv_battery_config(overrides: serde_json::Value) -> DwellingConfig {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+        zone_manifest: None,
     }
 }
 
@@ -86,6 +87,7 @@ fn pv_capacity_w_is_unit_invariant() {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(json!({})), 1, None),
+        zone_manifest: None,
     };
     let model = resolved_of(config);
     // The parent's stored values: 4.0 kW and 1.5 kW (the resolver's W/1000),
@@ -171,6 +173,7 @@ fn crankcase_heater_w_is_unit_invariant() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let model = resolved_of(config);
     // The resolved model reports the furnace/AC's parameters; the
@@ -236,6 +239,7 @@ fn plug_load_ev_capacity_j_is_unit_invariant() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let model = resolved_of(config);
     let ev = model

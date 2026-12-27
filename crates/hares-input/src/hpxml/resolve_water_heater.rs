@@ -661,6 +661,12 @@ pub(super) fn resolve_water_heaters(
             }
         }
 
+        spec.zone_key = zone_id.and_then(|id| {
+            building
+                .zones
+                .get(usize::from(id.saturating_sub(1)))
+                .map(|zone| zone.key.clone())
+        });
         specs.push(spec);
     }
     // Invariant: when multiple WaterHeatingSystem elements are present, each
@@ -897,6 +903,7 @@ where
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     })
 }
 
@@ -1700,6 +1707,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![],
             windows: vec![],
@@ -1743,6 +1755,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -4565,6 +4580,11 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
                     key: hares_types::ZoneKey::from("garage"),
@@ -4581,6 +4601,11 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
                     key: hares_types::ZoneKey::from("attic"),
@@ -4597,6 +4622,11 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
             ],
             boundaries: vec![],
@@ -4646,6 +4676,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         // Conditioned zone is at index 0 → zone_id 1

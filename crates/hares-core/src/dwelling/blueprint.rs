@@ -85,6 +85,8 @@ pub struct DwellingBlueprint {
     /// experiment-only.
     #[cfg(feature = "experimental-scriptf")]
     pub(super) experimental_interior_lwr_method: hares_envelope::InteriorLwrMethod,
+    /// The optional canonical multi-zone manifest applied to the building.
+    pub(super) zone_manifest: Option<Arc<hares_input::ZoneManifest>>,
     /// The input records of the files the config's parse read: the HPXML,
     /// the schedule when it is a file, the weather with its resolved
     /// format, and the defaults digest. `None` for the synthetic TOML
@@ -159,6 +161,507 @@ fn resolve_electrical_service(
     }
 }
 
+/// Indices of the equipment specs a manifest binding names: by HPXML
+/// `SystemIdentifier` first (a heat pump's heater and cooler share one), else
+/// by effective instance name or class name.
+fn matching_equipment_indices(specs: &[EquipmentSpec], equipment: &str) -> Vec<usize> {
+    let by_system: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| spec.system_id.as_deref() == Some(equipment))
+        .map(|(idx, _)| idx)
+        .collect();
+    if !by_system.is_empty() {
+        return by_system;
+    }
+    let exact: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| spec.effective_instance_name() == equipment || spec.name == equipment)
+        .map(|(idx, _)| idx)
+        .collect();
+    if !exact.is_empty() {
+        return exact;
+    }
+    let normalize = |name: &str| -> String {
+        name.chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .map(|ch| ch.to_ascii_lowercase())
+            .collect()
+    };
+    let wanted = normalize(equipment);
+    let wanted = if wanted == "plugloads" {
+        "mels".to_string()
+    } else {
+        wanted
+    };
+    specs
+        .iter()
+        .enumerate()
+        .filter(|(_, spec)| {
+            normalize(spec.effective_instance_name()) == wanted || normalize(&spec.name) == wanted
+        })
+        .map(|(idx, _)| idx)
+        .collect()
+}
+
+/// Bind equipment named by a manifest's `hvac_bindings` and `zone_loads`
+/// sections, materializing explicit per-zone bindings on the specs.
+fn apply_manifest_equipment_bindings(
+    manifest: Option<&hares_input::ZoneManifest>,
+    building: &hares_input::Building,
+    specs: &mut Vec<EquipmentSpec>,
+) -> Result<(), HaresError> {
+    let Some(manifest) = manifest else {
+        return Ok(());
+    };
+    let zone_index =
+        |key: &hares_types::ZoneKey| -> Result<(u16, hares_types::ZoneKey), HaresError> {
+            let idx = building.zone_index_by_key(key).ok_or_else(|| {
+                HaresError::Dwelling(format!("zone manifest references unknown zone '{}'", key))
+            })?;
+            let id = u16::try_from(idx + 1).map_err(|_| {
+                HaresError::Dwelling(format!("zone '{}' id exceeds the u16 zone range", key))
+            })?;
+            Ok((id, building.zones[idx].key.clone()))
+        };
+
+    let mut bound_specs = std::collections::BTreeSet::new();
+    let mut hvac_bound_specs = std::collections::BTreeSet::new();
+    for binding in &manifest.hvac_bindings {
+        let (zone_id, zone_key) = zone_index(&binding.zone_key)?;
+        let indices = matching_equipment_indices(specs, &binding.equipment);
+        if indices.is_empty() {
+            return Err(HaresError::Dwelling(format!(
+                "hvac_bindings entry '{}' matches no resolved equipment (known: {})",
+                binding.equipment,
+                specs
+                    .iter()
+                    .map(|spec| spec.effective_instance_name())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )));
+        }
+        let shared_system_id = indices.len() > 1
+            && indices
+                .iter()
+                .all(|&idx| specs[idx].system_id.as_deref() == Some(binding.equipment.as_str()));
+        if indices.len() > 1 && !shared_system_id {
+            return Err(HaresError::Dwelling(format!(
+                "hvac_bindings entry '{}' is ambiguous: it matches multiple resolved equipment instances; name one SystemIdentifier or instance name",
+                binding.equipment
+            )));
+        }
+        for idx in indices {
+            if !bound_specs.insert(idx) {
+                return Err(HaresError::Dwelling(format!(
+                    "hvac_bindings entry '{}' duplicates a binding for resolved equipment '{}'",
+                    binding.equipment,
+                    specs[idx].effective_instance_name()
+                )));
+            }
+            bind_spec_zone(&mut specs[idx], zone_id, &zone_key)?;
+            hvac_bound_specs.insert(idx);
+            hares_input::hpxml::apply_zone_hvac_control_profile(building, &mut specs[idx])
+                .map_err(|err| HaresError::Io(err.to_string()))?;
+            if hares_input::hpxml::is_hvac_setpoint_equipment(&specs[idx].name) {
+                let zone = manifest.zone(&binding.zone_key);
+                let heating = binding
+                    .heating_setpoint_c
+                    .or_else(|| zone.and_then(hares_input::ZoneManifest::zone_heating_setpoint_c));
+                let cooling = binding
+                    .cooling_setpoint_c
+                    .or_else(|| zone.and_then(hares_input::ZoneManifest::zone_cooling_setpoint_c));
+                apply_hvac_setpoint_overrides(&mut specs[idx], heating, cooling)?;
+            } else if binding.heating_setpoint_c.is_some() || binding.cooling_setpoint_c.is_some() {
+                return Err(HaresError::Dwelling(format!(
+                    "hvac_bindings entry '{}' declares setpoints for non-HVAC equipment '{}'",
+                    binding.equipment,
+                    specs[idx].effective_instance_name()
+                )));
+            }
+        }
+    }
+    for binding in &manifest.zone_loads {
+        let (zone_id, zone_key) = zone_index(&binding.zone_key)?;
+        let indices = matching_equipment_indices(specs, &binding.load);
+        if indices.is_empty() {
+            return Err(HaresError::Dwelling(format!(
+                "zone_loads entry '{}' matches no resolved equipment",
+                binding.load
+            )));
+        }
+        if indices.len() > 1 {
+            return Err(HaresError::Dwelling(format!(
+                "zone_loads entry '{}' is ambiguous: it matches multiple resolved equipment instances; name one SystemIdentifier or instance name",
+                binding.load
+            )));
+        }
+        for idx in indices {
+            if !bound_specs.insert(idx) {
+                return Err(HaresError::Dwelling(format!(
+                    "zone_loads entry '{}' duplicates a binding for resolved equipment '{}'",
+                    binding.load,
+                    specs[idx].effective_instance_name()
+                )));
+            }
+            bind_spec_zone(&mut specs[idx], zone_id, &zone_key)?;
+        }
+    }
+    // Apply manifest zone setpoint defaults to HVAC specs resolved without an
+    // explicit manifest binding. Explicit binding setpoints already override
+    // the zone defaults and must not be overwritten here.
+    for (idx, spec) in specs.iter_mut().enumerate() {
+        if hvac_bound_specs.contains(&idx)
+            || !hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
+        {
+            continue;
+        }
+        let Some(zone_key) = spec.zone_key.clone() else {
+            continue;
+        };
+        let Some(zone) = manifest.zone(&zone_key) else {
+            continue;
+        };
+        let heating = hares_input::ZoneManifest::zone_heating_setpoint_c(zone);
+        let cooling = hares_input::ZoneManifest::zone_cooling_setpoint_c(zone);
+        if heating.is_some() || cooling.is_some() {
+            apply_hvac_setpoint_overrides(spec, heating, cooling)?;
+        }
+    }
+    if manifest.apportion_by_floor_area && building.is_multi_zone() {
+        apportion_unbound_zone_loads(manifest, building, specs)?;
+    }
+    Ok(())
+}
+
+/// Materialize explicit per-zone zone-heat load bindings by splitting each
+/// unbound whole-building load across the manifest's indoor zones in
+/// proportion to floor area. Each resulting equipment instance serves exactly
+/// one zone and carries its scaled annual energy or power.
+fn apportion_unbound_zone_loads(
+    manifest: &hares_input::ZoneManifest,
+    building: &hares_input::Building,
+    specs: &mut Vec<EquipmentSpec>,
+) -> Result<(), HaresError> {
+    let zones: Vec<(hares_types::ZoneKey, u16, f64)> = manifest
+        .zones
+        .iter()
+        .filter(|zone| zone.kind == hares_types::SpaceKind::Indoor)
+        .map(|zone| {
+            let area = zone.floor_area_m2.ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "apportion_by_floor_area requires floor_area_m2 on zone '{}'",
+                    zone.key
+                ))
+            })?;
+            let idx = building.zone_index_by_key(&zone.key).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "apportion_by_floor_area references unknown zone '{}'",
+                    zone.key
+                ))
+            })?;
+            let id = u16::try_from(idx + 1)
+                .map_err(|_| HaresError::Dwelling(format!("zone '{}' id overflow", zone.key)))?;
+            Ok((zone.key.clone(), id, area))
+        })
+        .collect::<Result<Vec<_>, HaresError>>()?;
+    if zones.is_empty() {
+        return Ok(());
+    }
+    let total_area: f64 = zones.iter().map(|(_, _, area)| *area).sum();
+    if !total_area.is_finite() || total_area <= 0.0 {
+        return Err(HaresError::Dwelling(
+            "apportion_by_floor_area requires positive indoor floor area".to_string(),
+        ));
+    }
+    let shares: Vec<f64> = zones.iter().map(|(_, _, area)| area / total_area).collect();
+
+    let mut additions: Vec<EquipmentSpec> = Vec::new();
+    for spec in specs.iter_mut() {
+        if spec.zone_key.is_some()
+            || has_effective_zone_id(spec)
+            || spec.typed_config.is_some()
+            || matches!(spec.name.as_str(), "Occupancy" | "Ventilation Fan")
+            || !spec_allows_zone_apportionment(spec)
+        {
+            continue;
+        }
+        // Scale the original for the first zone and clone it for the rest.
+        let base = spec.clone();
+        scale_spec_energy(spec, shares[0]);
+        bind_spec_zone(spec, zones[0].1, &zones[0].0)?;
+        for ((zone_key, zone_id, _), &share) in zones.iter().zip(shares.iter()).skip(1) {
+            if share <= 0.0 {
+                continue;
+            }
+            let mut clone = base.clone();
+            scale_spec_energy(&mut clone, share);
+            clone.system_id = None;
+            clone.instance_name =
+                Some(format!("{} [{}]", base.effective_instance_name(), zone_key));
+            bind_spec_zone(&mut clone, *zone_id, zone_key)?;
+            additions.push(clone);
+        }
+    }
+    specs.extend(additions);
+    // A single-instance zone-sited appliance (water heater, dehumidifier,
+    // ventilation fan) cannot be split across zones; bind it explicitly to
+    // the manifest's conditioned host zone so manifest ordering cannot move
+    // it into a floating room.
+    for spec in specs.iter_mut() {
+        if spec.zone_key.is_some() || has_effective_zone_id(spec) {
+            continue;
+        }
+        let name = spec.name.to_ascii_lowercase();
+        if spec.typed_config.is_some()
+            && (name.contains("water heater")
+                || name.contains("dehumidifier")
+                || name.contains("ventilation"))
+        {
+            let host_key = manifest.conditioned_host_key().ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "apportion_by_floor_area: equipment '{}' needs an explicit zone binding because the manifest declares no conditioned host zone",
+                    spec.effective_instance_name()
+                ))
+            })?;
+            let host = zones
+                .iter()
+                .find(|(key, _, _)| key == host_key)
+                .ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "apportion_by_floor_area: conditioned host zone '{}' has no indoor floor area",
+                        host_key
+                    ))
+                })?;
+            bind_spec_zone(spec, host.1, &host.0)?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether a spec is a zone-heat load that the opt-in area expansion may
+/// split across zones: a raw load carrying a schedulable annual energy or
+/// power field, excluding thermal equipment and outside-unit classes.
+fn spec_allows_zone_apportionment(spec: &EquipmentSpec) -> bool {
+    let name = spec.name.to_ascii_lowercase();
+    if name.contains("heating")
+        || name.contains("cooling")
+        || name.contains("hvac")
+        || name.contains("water heater")
+        || name.contains("boiler")
+        || name.contains("furnace")
+        || name.contains("baseboard")
+        || name.contains("dehumidifier")
+        || name.contains("ventilation")
+        || name.starts_with("pv")
+        || name.contains("battery")
+        || name.contains("generator")
+        || name.contains("electric vehicle")
+    {
+        return false;
+    }
+    spec.parameters.keys().any(|key| {
+        matches!(
+            key.as_str(),
+            "annual_electric_j" | "annual_gas_j" | "max_electric_power_w"
+        )
+    })
+}
+
+/// Whether a spec already carries a usable numeric zone binding.
+fn has_effective_zone_id(spec: &EquipmentSpec) -> bool {
+    spec.parameters
+        .get("zone_id")
+        .and_then(serde_json::Value::as_f64)
+        .is_some_and(|value| value.is_finite() && value >= 1.0)
+}
+
+/// Scale a load instance's annual energy and explicit power fields by one
+/// floor-area share.
+fn scale_spec_energy(spec: &mut EquipmentSpec, share: f64) {
+    for key in [
+        "annual_electric_j",
+        "annual_gas_j",
+        "max_electric_power_w",
+        "max_gas_power_w",
+    ] {
+        if let Some(value) = spec.parameters.get(key).and_then(serde_json::Value::as_f64) {
+            spec.parameters
+                .insert(key.to_string(), serde_json::json!(value * share));
+        }
+    }
+}
+
+/// Set one spec's explicit zone binding on the parameter bag and typed
+/// payload, failing closed when the binding cannot land.
+fn bind_spec_zone(
+    spec: &mut EquipmentSpec,
+    zone_id: u16,
+    zone_key: &hares_types::ZoneKey,
+) -> Result<(), HaresError> {
+    spec.zone_key = Some(zone_key.clone());
+    spec.parameters
+        .insert("zone_id".to_string(), serde_json::json!(zone_id));
+    if let Some(typed) = &mut spec.typed_config
+        && let hares_equipment::ConfigPayload::Typed {
+            type_name,
+            data: serde_json::Value::Object(map),
+            ..
+        } = &mut typed.payload
+    {
+        let mut candidate = map.clone();
+        candidate.insert("zone_id".to_string(), serde_json::json!(zone_id));
+        match hares_equipment::validate_typed_payload(
+            type_name,
+            &serde_json::Value::Object(candidate.clone()),
+        ) {
+            Ok(()) => *map = candidate,
+            Err(message) if message.contains("unknown field `zone_id`") => {
+                // The typed schema has no zone_id field; the raw parameter
+                // bag carries the binding for such classes.
+            }
+            Err(message) => {
+                return Err(HaresError::Equipment(format!(
+                    "equipment '{}': its typed config rejected the zone binding: {message}",
+                    spec.effective_instance_name()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Override an HVAC spec's constant heating/cooling setpoints, clearing any
+/// resolved profile source so the constant is the authoritative setting.
+fn apply_hvac_setpoint_overrides(
+    spec: &mut EquipmentSpec,
+    heating_setpoint_c: Option<f64>,
+    cooling_setpoint_c: Option<f64>,
+) -> Result<(), HaresError> {
+    if heating_setpoint_c.is_none() && cooling_setpoint_c.is_none() {
+        return Ok(());
+    }
+    if let Some(value) = heating_setpoint_c {
+        spec.parameters
+            .insert("heating_setpoint_c".to_string(), serde_json::json!(value));
+        spec.parameters.insert(
+            "heating_setpoint_source".to_string(),
+            serde_json::Value::Null,
+        );
+        spec.heating_setpoint_source =
+            Some(hares_input::SetpointSource::OverrideConstant { setpoint_c: value });
+    }
+    if let Some(value) = cooling_setpoint_c {
+        spec.parameters
+            .insert("cooling_setpoint_c".to_string(), serde_json::json!(value));
+        spec.parameters.insert(
+            "cooling_setpoint_source".to_string(),
+            serde_json::Value::Null,
+        );
+        spec.cooling_setpoint_source =
+            Some(hares_input::SetpointSource::OverrideConstant { setpoint_c: value });
+    }
+    if let Some(typed) = &spec.typed_config {
+        let hares_equipment::ConfigPayload::Typed { type_name, .. } = &typed.payload else {
+            return Ok(());
+        };
+        let hares_equipment::ConfigPayload::Typed {
+            data: serde_json::Value::Object(existing),
+            ..
+        } = &typed.payload
+        else {
+            return Ok(());
+        };
+        let mut setpoint = existing
+            .get("setpoint")
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let Some(obj) = setpoint.as_object_mut() else {
+            return Ok(());
+        };
+        if let Some(value) = heating_setpoint_c {
+            obj.insert("heating_setpoint_c".to_string(), serde_json::json!(value));
+            obj.insert(
+                "heating_setpoint_source".to_string(),
+                serde_json::Value::Null,
+            );
+        }
+        if let Some(value) = cooling_setpoint_c {
+            obj.insert("cooling_setpoint_c".to_string(), serde_json::json!(value));
+            obj.insert(
+                "cooling_setpoint_source".to_string(),
+                serde_json::Value::Null,
+            );
+        }
+        // Only HVAC typed payloads carry a setpoint table; confirm the
+        // schema reads it before landing so a non-HVAC zone load ignores it.
+        let Ok(reads) =
+            hares_equipment::typed_payload_reads(type_name, existing, "setpoint", &setpoint)
+        else {
+            return Ok(());
+        };
+        if reads {
+            spec.typed_overrides
+                .insert("setpoint".to_string(), setpoint);
+            super::conversions::apply_spec_bag_to_typed_config(spec)?;
+        }
+    }
+    Ok(())
+}
+
+/// Fail closed when a multi-zone building carries an HVAC or dehumidifier
+/// unit with no explicit zone binding.
+fn validate_multi_zone_equipment_bindings(
+    building: &hares_input::Building,
+    specs: &[EquipmentSpec],
+) -> Result<(), HaresError> {
+    if !building.is_multi_zone() {
+        return Ok(());
+    }
+    for spec in specs {
+        let is_conditioning_equipment = hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
+            || matches!(spec.name.as_str(), "Dehumidifier" | "Ventilation Fan");
+        if is_conditioning_equipment && let Some(zone_key) = &spec.zone_key {
+            let zone = building.zone_by_key(zone_key).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "equipment '{}' references unknown zone '{}'",
+                    spec.effective_instance_name(),
+                    zone_key
+                ))
+            })?;
+            if zone.kind != hares_types::SpaceKind::Indoor {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}' targets non-indoor zone '{}'; HVAC, dehumidifier, and ventilation bindings require an indoor zone",
+                    spec.effective_instance_name(),
+                    zone_key
+                )));
+            }
+            if spec.name != "Ventilation Fan"
+                && zone.conditioning != hares_types::Conditioning::Conditioned
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}' targets unconditioned zone '{}'; HVAC and dehumidifier bindings require a conditioned zone",
+                    spec.effective_instance_name(),
+                    zone_key
+                )));
+            }
+        }
+        let has_zone_id = spec
+            .parameters
+            .get("zone_id")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|v| v.is_finite() && v >= 1.0);
+        if is_conditioning_equipment && spec.zone_key.is_none() && !has_zone_id {
+            return Err(HaresError::Dwelling(format!(
+                "equipment '{}' has no explicit zone binding in a multi-zone building; bind it with HPXML AttachedToZone or a manifest hvac_bindings entry",
+                spec.effective_instance_name()
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl DwellingBlueprint {
     /// Build the blueprint from a config by parsing every input once: the
     /// one construction path through
@@ -178,6 +681,12 @@ impl DwellingBlueprint {
     #[must_use]
     pub fn inputs(&self) -> &ParsedInputs {
         &self.inputs
+    }
+
+    /// The multi-zone manifest overlaid on this blueprint's building, if any.
+    #[must_use]
+    pub fn zone_manifest(&self) -> Option<&Arc<hares_input::ZoneManifest>> {
+        self.zone_manifest.as_ref()
     }
 
     /// The input records of the files the config's parse read: the HPXML,
@@ -347,6 +856,7 @@ impl DwellingBlueprint {
             electrical_service: self.electrical_service,
             site_location: self.site_location,
             equipment_specs: self.equipment_specs.clone(),
+            zone_manifest: self.zone_manifest.clone(),
             custom_equipment_factories: self.custom_equipment_factories.clone(),
             equipment_warnings: self.equipment_warnings.clone(),
             local_start: self.local_start,
@@ -380,6 +890,8 @@ pub struct DwellingBlueprintBuilder {
     pub(super) electrical_service: ElectricalService,
     pub(super) site_location: SiteLocation,
     pub(super) equipment_specs: Vec<EquipmentSpec>,
+    /// The canonical multi-zone manifest supplied with the parsed inputs.
+    pub(super) zone_manifest: Option<Arc<hares_input::ZoneManifest>>,
     /// The host-equipment factories registered so far, in registration
     /// order; each is invoked once per assembly for a fresh, uninitialized
     /// equipment.
@@ -423,6 +935,54 @@ fn diversify_generated_schedule(
     )
 }
 
+/// Normalize an equivalent one-zone manifest, applied building, and resolved
+/// equipment zone keys together once equipment resolution is complete.
+///
+/// The manifest zone key stays addressable while HPXML `<AttachedToZone>`
+/// references and manifest equipment bindings resolve, then the building,
+/// manifest references, and resolved spec keys move to the legacy
+/// conditioned-zone identity in one step.
+fn normalize_resolved_one_zone_composition(
+    inputs: &mut ParsedInputs,
+    specs: &mut [EquipmentSpec],
+) -> Result<(), HaresError> {
+    let Some(manifest) = inputs.zone_manifest.as_deref() else {
+        return Ok(());
+    };
+    let mut normalized_manifest = (*manifest).clone();
+    let Some(manifest_old_key) = normalized_manifest.normalize_single_zone_identity() else {
+        return Ok(());
+    };
+    let mut normalized_building = (*inputs.hpxml.building()).clone();
+    let Some(building_old_key) = normalized_building.normalize_single_zone_identity() else {
+        return Err(HaresError::Dwelling(format!(
+            "zone manifest one-zone declaration '{}' cannot normalize because the applied building is not equivalent to a single conditioned indoor zone",
+            manifest_old_key
+        )));
+    };
+    if building_old_key != manifest_old_key {
+        return Err(HaresError::Dwelling(format!(
+            "zone manifest one-zone declaration '{}' does not match the applied building zone '{}'",
+            manifest_old_key, building_old_key
+        )));
+    }
+    let normalized_key = normalized_manifest
+        .zones
+        .first()
+        .map(|zone| zone.key.clone())
+        .ok_or_else(|| {
+            HaresError::Dwelling("normalized one-zone manifest has no declared zone".to_string())
+        })?;
+    for spec in specs {
+        if spec.zone_key.as_ref() == Some(&building_old_key) {
+            spec.zone_key = Some(normalized_key.clone());
+        }
+    }
+    inputs.hpxml = Arc::new(inputs.hpxml.with_building(normalized_building));
+    inputs.zone_manifest = Some(Arc::new(normalized_manifest));
+    Ok(())
+}
+
 impl DwellingBlueprintBuilder {
     /// The parsed building this builder mutates equipment for.
     #[must_use]
@@ -446,7 +1006,7 @@ impl DwellingBlueprintBuilder {
             .sim_config
             .validate()
             .map_err(|err| HaresError::Io(err.to_string()))?;
-        let inputs = diversify_generated_schedule(inputs, &settings)?;
+        let mut inputs = diversify_generated_schedule(inputs, &settings)?;
         let building = inputs.hpxml.building();
         let site_location = resolve_site_location(
             &building.site,
@@ -548,7 +1108,7 @@ impl DwellingBlueprintBuilder {
             }
         }
 
-        let equipment_specs = resolve_equipment(
+        let mut equipment_specs = resolve_equipment(
             &building,
             effective_zone.as_deref(),
             Some(&site_location),
@@ -557,6 +1117,19 @@ impl DwellingBlueprintBuilder {
             &mut equipment_warnings,
         )
         .map_err(|e| HaresError::Io(e.to_string()))?;
+        normalize_resolved_one_zone_composition(&mut inputs, &mut equipment_specs)?;
+        let building = inputs.hpxml.building();
+        apply_manifest_equipment_bindings(
+            inputs.zone_manifest.as_deref(),
+            &building,
+            &mut equipment_specs,
+        )?;
+        validate_multi_zone_equipment_bindings(&building, &equipment_specs)?;
+        if inputs.zone_manifest.is_some() {
+            hares_input::hpxml::validate_zone_hvac_bindings(&building, &mut equipment_specs)
+                .map_err(|err| HaresError::Io(err.to_string()))?;
+        }
+        let zone_manifest = inputs.zone_manifest.clone();
 
         Ok(Self {
             input_records: inputs.records().cloned(),
@@ -566,6 +1139,7 @@ impl DwellingBlueprintBuilder {
             electrical_service,
             site_location,
             equipment_specs,
+            zone_manifest,
             custom_equipment_factories: Vec::new(),
             equipment_warnings,
             local_start,
@@ -600,16 +1174,31 @@ impl DwellingBlueprintBuilder {
             schedule,
             weather,
             defaults,
+            zone_manifest,
             settings,
         } = config;
         let generation = settings.schedule_generation()?;
-        let inputs = ParsedInputs::parse(
+        let manifest = match zone_manifest {
+            Some(source) => Some(Arc::new(hares_input::parse_zone_manifest(
+                &source,
+                "the zone manifest",
+            )?)),
+            None => None,
+        };
+        let mut inputs = ParsedInputs::parse(
             &hpxml,
             schedule.as_ref(),
             &weather,
             &defaults,
             Some(generation),
         )?;
+        if let Some(manifest) = manifest {
+            let manifest = (*manifest).clone();
+            let mut building = (*inputs.hpxml.building()).clone();
+            hares_input::apply_zone_manifest(&mut building, &manifest)?;
+            inputs.hpxml = Arc::new(inputs.hpxml.with_building(building));
+            inputs.zone_manifest = Some(Arc::new(manifest));
+        }
         Self::new(inputs, settings)
     }
 
@@ -779,6 +1368,7 @@ impl DwellingBlueprintBuilder {
             electrical_service,
             site_location,
             equipment_specs,
+            zone_manifest,
             custom_equipment_factories,
             equipment_warnings,
             local_start,
@@ -854,6 +1444,7 @@ impl DwellingBlueprintBuilder {
             design_conditions,
             site_location,
             equipment_specs,
+            zone_manifest,
             custom_equipment_factories,
             equipment_warnings,
             local_start,
@@ -1129,6 +1720,7 @@ mod tests {
             weather: WeatherInput::Path(home.join("weather.epw")),
             defaults: DefaultsSource::directory(fixture_root().join("python/hares/defaults")),
             settings: DwellingSettings::new(sim_config, None, 1, None),
+            zone_manifest: None,
         })
         .expect("the blueprint builds")
     }
@@ -1231,6 +1823,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 

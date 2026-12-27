@@ -72,6 +72,7 @@ fn cz4a_config(start_time: DateTime<chrono::FixedOffset>) -> hares_core::Dwellin
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 

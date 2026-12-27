@@ -220,6 +220,7 @@ fn build_minimal_dwelling(hpxml_xml: &str) -> Dwelling {
             42,
             None,
         ),
+        zone_manifest: None,
     };
 
     Dwelling::from_config(config)
@@ -284,6 +285,7 @@ warmup = "disabled"
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(sim_config, overrides, 42, None),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the cz4a HPWH fixture builds after compressor autosizing")
 }
@@ -650,6 +652,7 @@ fn january_config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

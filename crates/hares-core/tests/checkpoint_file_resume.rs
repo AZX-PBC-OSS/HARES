@@ -60,6 +60,7 @@ fn dwelling(case: &Case) -> Dwelling {
             1,
             None,
         ),
+        zone_manifest: None,
     })
     .unwrap_or_else(|err| panic!("assemble {}: {err}", case.fixture))
 }

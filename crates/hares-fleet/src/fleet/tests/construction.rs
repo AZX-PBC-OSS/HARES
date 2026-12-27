@@ -473,6 +473,7 @@ fn from_buildings_carries_no_construction_report() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let fleet = Fleet::from_buildings(vec![config])
         .expect("the configs carry no reserved report or shared destination");
@@ -824,6 +825,7 @@ fn fleet_homes_with_same_file_destination_are_rejected() {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
     let err = Fleet::from_buildings(vec![report_for(1), report_for(2)])
         .expect_err("two homes may not write one path");

@@ -308,6 +308,13 @@ pub struct MechanicalVentilationParams {
     /// default when no column is declared. `None` (the default) is the
     /// constant-driven configuration.
     pub flow_schedule_col: Option<usize>,
+    /// Per-zone scheduled mechanical ventilation columns: each entry maps a
+    /// zone to the schedule column carrying its forced flow in m3/s. The
+    /// legacy `flow_schedule_col` continues to govern the primary indoor
+    /// zone bit-for-bit; this list extends scheduled coupling to additional
+    /// zones of a multi-zone building through the same diagonal semi-implicit
+    /// coupling.
+    pub zone_flow_schedule_cols: Vec<(ZoneId, usize)>,
     /// Whether the ventilation system is balanced (ERV, HRV, or balanced fan).
     /// Recovery efficiencies are only applied for balanced systems.
     /// Unbalanced fans use quadrature combination with infiltration.
@@ -2755,6 +2762,7 @@ mod tests {
         let params = MechanicalVentilationParams {
             zone_flow_m3_s: HashMap::from([(ZoneId(1), 0.035)]),
             flow_schedule_col: None,
+            zone_flow_schedule_cols: Vec::new(),
             flow_models: Vec::new(),
             balanced: true,
             mechanical_direction:

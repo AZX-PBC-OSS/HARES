@@ -171,6 +171,7 @@ fn window_config(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
         settings: DwellingSettings::new(sim_config, overrides, bldg_id, None),
+        zone_manifest: None,
     }
 }
 
@@ -842,6 +843,7 @@ fn coordinated_hybrid_dwelling(steps: usize) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("../../python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the coordinated hybrid dwelling builds")
 }
@@ -1029,6 +1031,7 @@ fn sequential_multi_system_dwelling(steps: usize) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("../../python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the multi-system dwelling builds")
 }
@@ -1819,6 +1822,7 @@ fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the conditioned-basement dwelling builds");
     let domains = &dwelling.thermal_solver().config().ground_domains;

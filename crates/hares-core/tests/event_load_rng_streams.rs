@@ -72,6 +72,7 @@ fn dwelling_config(hpxml: &Path) -> DwellingConfig {
             100,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn probe_spec(class: &str) -> hares_input::EquipmentSpec {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 

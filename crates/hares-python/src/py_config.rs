@@ -1500,6 +1500,7 @@ impl PyDwellingConfig {
                 args.bldg_id,
                 None,
             ),
+            zone_manifest: None,
         }))
     }
 

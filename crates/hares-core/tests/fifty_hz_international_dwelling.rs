@@ -164,6 +164,7 @@ fn assembled_config(dir: &Path, voltage_pu: f64, overrides: serde_json::Value) -
         ),
         defaults: zip_overridden_defaults(),
         settings: DwellingSettings::new(sim_config(voltage_pu), Some(overrides), 1, None),
+        zone_manifest: None,
     }
 }
 

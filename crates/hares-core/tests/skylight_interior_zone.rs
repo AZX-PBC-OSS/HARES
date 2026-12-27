@@ -216,6 +216,7 @@ fn dwelling_config(hpxml_xml: &str) -> (DwellingConfig, tempfile::TempDir) {
             7,
             None,
         ),
+        zone_manifest: None,
     };
     (config, dir)
 }

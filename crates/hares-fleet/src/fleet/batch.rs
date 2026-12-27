@@ -330,6 +330,7 @@ impl Fleet {
                             ),
                         ),
                     ),
+                    zone_manifest: None,
                 },
                 sample_weight: building.sample_weight,
             });

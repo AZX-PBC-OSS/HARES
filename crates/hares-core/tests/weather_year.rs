@@ -413,6 +413,7 @@ fn start_on_skipped_feb29_is_a_validate_error() {
             project_root().join("python/hares/defaults"),
         ),
         settings: DwellingSettings::new(cfg, None, 1, None),
+        zone_manifest: None,
     });
     let err = match result {
         Err(err) => err,

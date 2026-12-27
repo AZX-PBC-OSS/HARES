@@ -319,6 +319,15 @@ impl ParsedHpxml {
         Arc::clone(&self.building)
     }
 
+    /// A handle over the same source with a replaced parsed building.
+    #[must_use]
+    pub fn with_building(&self, building: Building) -> Self {
+        Self {
+            building: Arc::new(building),
+            source: self.source.clone(),
+        }
+    }
+
     /// Where the document came from: the identity the shared-parse cache
     /// keys on, and the provenance record's seed.
     #[must_use]
@@ -1709,6 +1718,9 @@ pub struct ParsedInputs {
     /// when the HPXML declared its own zone or the handles were built from
     /// already-parsed parts.
     pub climate_zone_warning: Option<hares_types::Warning>,
+    /// Optional canonical multi-zone manifest overlay applied to the
+    /// building. `None` keeps the legacy single-zone path untouched.
+    pub zone_manifest: Option<Arc<crate::zone_manifest::ZoneManifest>>,
     /// The input records of the files the parse read, computed once per
     /// parse and shared with every consumer: the HPXML, the schedule when
     /// it is a file, the weather with its resolved format, and the
@@ -1775,6 +1787,7 @@ impl ParsedInputs {
             defaults,
             effective_climate_zone,
             climate_zone_warning,
+            zone_manifest: None,
             records: None,
         })
     }
@@ -1954,6 +1967,7 @@ impl ParsedInputs {
             defaults,
             effective_climate_zone,
             climate_zone_warning: None,
+            zone_manifest: None,
             records: None,
         }
     }

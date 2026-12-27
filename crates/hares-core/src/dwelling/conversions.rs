@@ -1157,6 +1157,7 @@ pub(crate) fn merged_equipment_config(
         zip_params,
         typed_config: spec.typed_config.clone(),
         system_id: spec.system_id.clone(),
+        zone_key: spec.zone_key.clone(),
         distribution_system_idref: spec.distribution_system_idref.clone(),
         related_hvac_idref: spec.related_hvac_idref.clone(),
         primary_role: spec.primary_role.clone(),
@@ -2723,6 +2724,11 @@ pub(super) mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -2791,6 +2797,9 @@ pub(super) mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -2905,6 +2914,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -2998,6 +3008,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         // The lower layer's bypass survives a merge that does not touch it.
@@ -3308,6 +3319,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -3880,6 +3892,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -3963,6 +3976,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         apply_spec_bag_to_typed_config(&mut spec).expect("the raw-text fuel must land normalized");
@@ -4055,6 +4069,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         let err = apply_spec_bag_to_typed_config(&mut spec)
@@ -4132,6 +4147,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4360,6 +4376,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4395,6 +4412,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4453,6 +4471,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4547,6 +4566,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4944,6 +4964,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -5483,6 +5504,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -5533,6 +5559,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -5579,6 +5610,11 @@ pub(super) mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         };
 
         let building_unins = hares_input::Building {
@@ -5668,6 +5704,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -5753,6 +5794,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -5860,6 +5906,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -5922,6 +5973,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -5994,6 +6050,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6041,6 +6102,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6104,6 +6170,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6227,6 +6298,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6263,6 +6339,11 @@ pub(super) mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         };
         let zone_b = Zone {
             key: hares_types::ZoneKey::from("zone_b"),
@@ -6510,6 +6591,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6603,6 +6689,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6692,6 +6783,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6776,6 +6872,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -6881,6 +6982,11 @@ pub(super) mod tests {
                         ventilation_sla: None,
                         height_m: None,
                         hpxml_location: None,
+                        infiltration_weight: None,
+                        ventilation_flow_m3_s: None,
+                        ventilation_schedule_column: None,
+                        heating_setpoint_c: None,
+                        cooling_setpoint_c: None,
                     }],
                     vec![],
                 )
@@ -6979,6 +7085,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -7055,6 +7166,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -7170,6 +7286,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -7252,6 +7373,11 @@ pub(super) mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 }],
                 Vec::new(),
             )
@@ -7406,6 +7532,11 @@ pub(super) mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             Vec::new(),
         );
@@ -7483,6 +7614,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -8133,6 +8265,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -8429,6 +8562,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -8494,6 +8628,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -8542,6 +8677,7 @@ pub(super) mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let typed_payload = match class {
             "PV" => json!({"capacity_w": 5000.0, "tilt_deg": 30.0, "azimuth_deg": 180.0}),

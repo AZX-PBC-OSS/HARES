@@ -52,6 +52,7 @@ fn dwelling_config_with_weather(weather: WeatherInput) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -106,6 +107,7 @@ fn fan_spec(ventilation: serde_json::Value) -> EquipmentSpec {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 
@@ -497,6 +499,7 @@ fn hpxml_dwelling(
             1,
             None,
         ),
+        zone_manifest: None,
     })
     .expect("the dwelling builds from the patched HPXML")
 }

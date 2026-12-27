@@ -931,6 +931,7 @@ fn hpwh_fixture_dwelling(time_res: chrono::Duration, duration: chrono::Duration)
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the HPWH fixture dwelling builds")
 }

@@ -126,6 +126,7 @@ fn fourteen_day_config(overrides: Option<serde_json::Value>) -> DwellingConfig {
         weather: WeatherInput::Path(fixture.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, overrides, 1, None),
+        zone_manifest: None,
     }
 }
 

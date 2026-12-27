@@ -82,6 +82,7 @@ fn base_xml_config() -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

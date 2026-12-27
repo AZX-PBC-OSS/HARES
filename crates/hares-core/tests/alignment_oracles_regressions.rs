@@ -729,6 +729,7 @@ fn build_dwelling_config(fixture: &ParityFixture) -> DwellingConfig {
             config.bldg_id.unwrap_or(1),
             None,
         ),
+        zone_manifest: None,
     }
 }
 

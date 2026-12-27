@@ -257,6 +257,7 @@ fn build_valid_configs(dir: &Path, count: usize) -> Vec<DwellingConfig> {
                 idx as i64 + 1,
                 None,
             ),
+            zone_manifest: None,
         })
         .collect()
 }
@@ -276,6 +277,7 @@ fn build_missing_configs(count: usize) -> Vec<DwellingConfig> {
                 idx as i64 + 1,
                 None,
             ),
+            zone_manifest: None,
         })
         .collect()
 }
@@ -312,6 +314,7 @@ fn roster_home(
         weather: WeatherInput::Path(dir.join("weather.epw")),
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings,
+        zone_manifest: None,
     }
 }
 
@@ -504,6 +507,7 @@ fn golden_fleet_config(bldg_id: i64, weather: &str) -> DwellingConfig {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

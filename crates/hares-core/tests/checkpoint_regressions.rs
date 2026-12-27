@@ -629,6 +629,7 @@ fn resume_dwelling_config(
         weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings,
+        zone_manifest: None,
     }
 }
 
@@ -1463,6 +1464,7 @@ fn the_boiler_fluid_publish_marker_survives_a_checkpoint_restore() {
             2,
             None,
         ),
+        zone_manifest: None,
     };
 
     // Run past the fluid domain's first publish: the solver publishes at the
@@ -1587,6 +1589,7 @@ fn hybrid_checkpoint_dwelling() -> Dwelling {
             100,
             None,
         ),
+        zone_manifest: None,
     })
     .expect("build the hybrid dwelling")
 }

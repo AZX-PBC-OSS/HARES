@@ -134,6 +134,7 @@ fn dwelling_generated(hpxml: PathBuf) -> Dwelling {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the dwelling builds")
 }
@@ -226,6 +227,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the dwelling builds")
 }
@@ -661,6 +663,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the dwelling builds")
 }

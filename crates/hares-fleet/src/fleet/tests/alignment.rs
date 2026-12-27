@@ -67,6 +67,7 @@ fn cross_offset_homes_align_on_the_start_instant() {
                 bldg_id,
                 None,
             ),
+            zone_manifest: None,
         }
     };
     // The Denver weather resolves UTC-7, and the second home's site
@@ -208,6 +209,7 @@ fn mixed_offset_config(
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -680,6 +682,7 @@ fn single_offset_config(bldg_id: i64, home: &str, weather: &str) -> DwellingConf
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -879,6 +882,7 @@ fn heterogeneous_time_grid_is_an_error() {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
     let offset = FixedOffset::west_opt(7 * 3600).expect("valid offset");
     let fleet = Fleet::from_buildings(vec![

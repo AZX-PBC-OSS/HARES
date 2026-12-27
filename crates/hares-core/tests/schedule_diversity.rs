@@ -80,6 +80,7 @@ fn config(bldg_id: i64, master_seed: u64, scenario_seed: Option<u64>) -> Dwellin
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

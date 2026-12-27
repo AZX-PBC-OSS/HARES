@@ -3558,6 +3558,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let schema = crate::build_schema_for_specs(&specs, 1, &[]);
         let result = plan_for(&schema, &test_config(None));

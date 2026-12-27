@@ -51,6 +51,7 @@ warmup = "disabled"
             weather: WeatherInput::Path(weather.to_path_buf()),
             defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
             settings: DwellingSettings::new(sim, None, 7, None),
+            zone_manifest: None,
         }
     }
 

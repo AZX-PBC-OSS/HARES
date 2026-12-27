@@ -1882,6 +1882,7 @@ mod tests {
                     home.bldg_id,
                     None,
                 ),
+                zone_manifest: None,
             })
             .collect();
         let weights: Vec<f64> = manifest

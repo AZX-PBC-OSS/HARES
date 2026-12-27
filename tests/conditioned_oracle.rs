@@ -143,6 +143,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -588,7 +589,11 @@ mod tests {
 
             // Also dump interior LWR by zone.
             for (zid, lwr) in &solver.envelope_gains.interior_lwr_by_zone {
-                eprintln!("    Zone {:?} interior LWR total: {:.1} W", zid, lwr);
+                eprintln!(
+                    "    Zone {:?
+} interior LWR total: {:.1} W",
+                    zid, lwr
+                );
             }
         }
 

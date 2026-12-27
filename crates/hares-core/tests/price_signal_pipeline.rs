@@ -42,6 +42,7 @@ fn dwelling() -> Dwelling {
             1,
             None,
         ),
+        zone_manifest: None,
     })
     .expect("construction")
 }

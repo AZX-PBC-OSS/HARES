@@ -1720,6 +1720,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -1789,6 +1792,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -1854,6 +1858,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -1927,6 +1932,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -1994,6 +2000,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -2067,6 +2074,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -2139,6 +2147,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -2242,6 +2251,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         // The declared twin: an up-front resolve with a stated capacity.
@@ -2388,6 +2398,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -3176,6 +3187,11 @@ mod tests {
             vented: true,
             ventilation_ach: None,
             ventilation_sla: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         });
         let duct_params =
             compute_duct_dse_params(&building, None).expect("the attic duct measurements resolve");
@@ -3425,6 +3441,11 @@ mod tests {
                 vented: false,
                 ventilation_ach: None,
                 ventilation_sla: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }
         };
         let mut building = minimal_building();
@@ -3527,6 +3548,7 @@ mod tests {
                 hvac_sequence_rank: None,
                 hvac_cooling_sequence_rank: None,
                 hvac_is_backup: false,
+                zone_key: None,
             }
         };
         let mut specs = vec![
@@ -3629,6 +3651,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let mut hpxml_params = Map::new();
         hpxml_params.insert("autosize_heating".to_string(), json!(true));
@@ -3653,6 +3676,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         });
 
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
@@ -3755,6 +3779,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -3833,6 +3858,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -3901,6 +3927,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -3955,6 +3982,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -4033,6 +4061,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4577,6 +4606,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -4645,6 +4675,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -4717,6 +4748,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -5743,6 +5775,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }];
 
         let ctx = AutosizeContext {
@@ -5856,6 +5893,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -6230,6 +6268,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -6952,6 +6991,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 

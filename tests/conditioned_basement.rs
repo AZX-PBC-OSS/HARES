@@ -91,6 +91,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 

@@ -633,6 +633,11 @@ pub(crate) fn find_hvac_control(details: &XmlNode) -> Option<&XmlNode> {
         .or_else(|| details.first_descendant(&HVAC_CONTROL))
 }
 
+/// Every `HVACControl` node in document order.
+pub(crate) fn all_hvac_controls(details: &XmlNode) -> Vec<&XmlNode> {
+    descendants_named(details, &HVAC_CONTROL)
+}
+
 /// Parse the `<ConnectedDevice>` declaration an `HVACControl` node carries
 /// into controller metadata, fail-closed.
 ///
@@ -651,10 +656,17 @@ pub(crate) fn find_hvac_control(details: &XmlNode) -> Option<&XmlNode> {
 pub(crate) fn parse_connected_device(
     details: &XmlNode,
 ) -> Result<HvacControllerMetadata, super::HpxmlError> {
-    const CONNECTED_DEVICE_PATH: &str = "Systems/HVAC/HVACControl/ConnectedDevice";
     let Some(control) = find_hvac_control(details) else {
         return Ok(HvacControllerMetadata::default());
     };
+    parse_connected_device_from_control(control)
+}
+
+/// [`parse_connected_device`] for one explicit `HVACControl` node.
+pub(crate) fn parse_connected_device_from_control(
+    control: &XmlNode,
+) -> Result<HvacControllerMetadata, super::HpxmlError> {
+    const CONNECTED_DEVICE_PATH: &str = "Systems/HVAC/HVACControl/ConnectedDevice";
     let Some(device) = control.child(&CONNECTED_DEVICE) else {
         return Ok(HvacControllerMetadata::default());
     };

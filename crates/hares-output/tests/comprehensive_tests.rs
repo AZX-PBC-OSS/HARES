@@ -68,6 +68,7 @@ fn make_spec(name: &str, fuel: FuelType) -> hares_input::EquipmentSpec {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 

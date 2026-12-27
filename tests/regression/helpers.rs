@@ -141,6 +141,7 @@ pub fn build_beopt_dwelling_config(
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -207,6 +208,7 @@ pub fn build_resstock_dwelling_config(
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -373,5 +375,6 @@ pub fn build_dwelling_config(
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }

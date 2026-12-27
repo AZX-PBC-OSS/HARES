@@ -195,6 +195,11 @@ fn minimal_building() -> hares_input::Building {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries: vec![
             Boundary {
@@ -297,6 +302,9 @@ fn minimal_building() -> hares_input::Building {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     }
 }
 
@@ -697,6 +705,11 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: "wall".to_string(),
@@ -768,6 +781,9 @@ fn leap_year_dec31_reads_correct_weather_row() {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     };
 
@@ -925,6 +941,11 @@ fn wall_missing_azimuth_constructs_with_warning() {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         // azimuth_deg is None — exterior wall with unknown orientation.
         // Valid HPXML: wall azimuth is optional.
@@ -998,6 +1019,9 @@ fn wall_missing_azimuth_constructs_with_warning() {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
 
     let start = ts(0);
@@ -1058,6 +1082,11 @@ fn roof_missing_azimuth_constructs_successfully() {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         // Roof with no azimuth: valid HPXML for hip/flat roofs.
         boundaries: vec![Boundary {
@@ -1130,6 +1159,9 @@ fn roof_missing_azimuth_constructs_successfully() {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
 
     let start = ts(0);
@@ -1187,6 +1219,11 @@ fn window_missing_azimuth_returns_error() {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries: vec![Boundary {
             id: "window-no-azimuth".to_string(),
@@ -1258,6 +1295,9 @@ fn window_missing_azimuth_returns_error() {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
 
     let start = ts(0);

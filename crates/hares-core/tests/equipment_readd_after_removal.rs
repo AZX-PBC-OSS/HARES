@@ -84,6 +84,7 @@ fn build_dwelling() -> Dwelling {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("dwelling builds from fixture")
 }

@@ -1,0 +1,462 @@
+//! Applying a validated `ZoneManifest` over a parsed building.
+
+use super::*;
+use hares_types::{Conditioning, HaresError, SpaceKind, ZoneKey};
+
+use crate::hpxml::building::{
+    Boundary, BoundaryType, Building, ConductiveDoorLink, Doorway, DoorwayOpening, MaterialLayer,
+    Zone, zone_sort_key,
+};
+
+fn is_generated_partition_mass_boundary(boundary: &Boundary) -> bool {
+    boundary.id.ends_with("interior_wall")
+        && boundary.lut_boundary_name.as_deref() == Some("Interior Wall")
+}
+
+fn is_generated_furniture_boundary(boundary: &Boundary) -> bool {
+    boundary.id.ends_with("_furniture")
+        && matches!(
+            boundary.lut_boundary_name.as_deref(),
+            Some("Indoor Furniture" | "Foundation Furniture" | "Garage Furniture")
+        )
+}
+
+/// Apply a validated manifest over a parsed [`Building`].
+///
+/// A manifest with `zones` replaces the building's indoor zones (retaining
+/// any legacy non-indoor attic, garage, or foundation zones), attaches the
+/// previous indoor envelope to the host zone, materializes explicit
+/// partitions and doorways, and records the occupancy assignments. The
+/// overlay preserves the manifest's declared zone identities; equivalent
+/// one-zone normalization happens at the dwelling composition boundary after
+/// equipment resolution, when the building, manifest references, and resolved
+/// equipment zone keys are normalized together. An empty manifest leaves the
+/// building untouched and returns `Ok(())`.
+pub fn apply_zone_manifest(
+    building: &mut Building,
+    manifest: &ZoneManifest,
+) -> Result<(), HaresError> {
+    manifest.validate()?;
+    if manifest.zones.is_empty() {
+        return Ok(());
+    }
+    if manifest.apportion_by_floor_area && building.is_multi_zone() {
+        return Err(HaresError::Dwelling(
+            "apportion_by_floor_area is only supported when splitting a single-zone HPXML source; the input building is already multi-zone"
+                .to_string(),
+        ));
+    }
+    let old_indoor: Vec<Zone> = building
+        .zones
+        .iter()
+        .filter(|zone| zone.kind == SpaceKind::Indoor)
+        .cloned()
+        .collect();
+    let old_indoor_keys: Vec<ZoneKey> = old_indoor.iter().map(|zone| zone.key.clone()).collect();
+    let host_key = manifest
+        .conditioned_host_key()
+        .or_else(|| manifest.zones.first().map(|zone| &zone.key))
+        .cloned()
+        .expect("zones is non-empty");
+
+    // Conditioned floor area check against the existing conditioned zone
+    // when the overlay partitions an existing building.
+    let existing_indoor_area: f64 = old_indoor
+        .iter()
+        .filter_map(|zone| zone.floor_area_m2)
+        .sum();
+    let declared_indoor_area: f64 = manifest
+        .zones
+        .iter()
+        .filter_map(|zone| zone.floor_area_m2)
+        .sum();
+    if existing_indoor_area > 0.0 && declared_indoor_area > 0.0 {
+        let relative = (declared_indoor_area - existing_indoor_area).abs() / existing_indoor_area;
+        if relative > CONDITIONED_AREA_TOLERANCE {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest indoor floor area {declared_indoor_area} differs from the building indoor floor area {existing_indoor_area} by more than 1 percent"
+            )));
+        }
+    }
+
+    let single_indoor = manifest.zones.len() == 1 && old_indoor.len() == 1;
+    let existing_single = old_indoor.first();
+    let mut new_zones = Vec::with_capacity(manifest.zones.len());
+    for mz in &manifest.zones {
+        let inherit = if single_indoor { existing_single } else { None };
+        let floor_area = mz
+            .floor_area_m2
+            .or_else(|| inherit.and_then(|zone| zone.floor_area_m2))
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "zone manifest zone '{}' must declare floor_area_m2",
+                    mz.key
+                ))
+            })?;
+        let height = mz
+            .height_m
+            .or_else(|| inherit.and_then(|zone| zone.height_m))
+            .or_else(|| {
+                (mz.conditioning == Conditioning::Conditioned).then_some(building.ceiling_height_m)
+            })
+            .or_else(|| {
+                mz.volume_m3
+                    .or_else(|| inherit.and_then(|zone| zone.volume_m3))
+                    .map(|volume| volume / floor_area)
+            });
+        let volume = mz
+            .volume_m3
+            .or_else(|| inherit.and_then(|zone| zone.volume_m3))
+            .or_else(|| height.map(|height| floor_area * height))
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "zone manifest zone '{}' is unconditioned and declares no volume_m3 or height_m; a floating unconditioned zone needs explicit geometry",
+                    mz.key
+                ))
+            })?;
+        let height = height.unwrap_or(volume / floor_area);
+        new_zones.push(Zone {
+            key: mz.key.clone(),
+            kind: mz.kind,
+            conditioning: mz.conditioning,
+            display_name: mz.display_name.clone(),
+            residual_partition_mass_area_m2: mz
+                .residual_partition_mass_area_m2
+                .or_else(|| inherit.and_then(|zone| zone.residual_partition_mass_area_m2)),
+            infiltration_weight: mz.infiltration_weight,
+            ventilation_flow_m3_s: mz.ventilation_flow_m3_s,
+            ventilation_schedule_column: mz.ventilation_schedule_column.clone(),
+            heating_setpoint_c: ZoneManifest::zone_heating_setpoint_c(mz),
+            cooling_setpoint_c: ZoneManifest::zone_cooling_setpoint_c(mz),
+            floor_area_m2: Some(floor_area),
+            volume_m3: Some(volume),
+            height_m: Some(height),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            hpxml_location: None,
+        });
+    }
+
+    // Carry the previous host zone's ducts onto the new host zone when the
+    // previous indoor zone is replaced.
+    let mut host_ducts = Vec::new();
+    if let Some(old_host) = old_indoor
+        .iter()
+        .find(|zone| zone.key == host_key)
+        .or_else(|| {
+            old_indoor
+                .iter()
+                .find(|zone| zone.conditioning == Conditioning::Conditioned)
+        })
+        .or_else(|| old_indoor.first())
+    {
+        host_ducts = old_host.duct_systems.clone();
+    }
+    if let Some(host) = new_zones.iter_mut().find(|zone| zone.key == host_key) {
+        host.duct_systems = host_ducts;
+    }
+
+    // Retain non-indoor zones and append the manifest's indoor zones.
+    building.zones.retain(|zone| zone.kind != SpaceKind::Indoor);
+    building.zones.extend(new_zones);
+    building.zones.sort_by(|a, b| {
+        zone_sort_key(a)
+            .cmp(&zone_sort_key(b))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+
+    // Remap existing indoor endpoints to the new host zone unless the
+    // manifest declares the same key.
+    let declared_keys: std::collections::BTreeSet<ZoneKey> =
+        manifest.zones.iter().map(|zone| zone.key.clone()).collect();
+    let remap = |endpoint: &mut hares_types::ZoneRef| {
+        if let hares_types::ZoneRef::Modelled(key) = endpoint
+            && !declared_keys.contains(key)
+            && old_indoor_keys.contains(key)
+        {
+            *key = host_key.clone();
+        }
+    };
+    for boundary in &mut building.boundaries {
+        remap(&mut boundary.interior);
+        remap(&mut boundary.exterior);
+    }
+    // Recompute attached wall ids on the new zones from the remapped boundaries.
+    for zone in &mut building.zones {
+        zone.attached_wall_ids.clear();
+    }
+    for boundary in &building.boundaries {
+        if !matches!(
+            boundary.boundary_type,
+            BoundaryType::Wall | BoundaryType::FoundationWall
+        ) {
+            continue;
+        }
+        for endpoint in [&boundary.interior, &boundary.exterior] {
+            if let Some(key) = endpoint.as_modelled_key()
+                && let Some(zone) = building.zones.iter_mut().find(|zone| zone.key == *key)
+                && !zone.attached_wall_ids.iter().any(|id| id == &boundary.id)
+            {
+                zone.attached_wall_ids.push(boundary.id.clone());
+            }
+        }
+    }
+
+    // Remove the auto-generated partition-mass and furniture boundaries so
+    // they can be regenerated against the manifest's zones, explicit
+    // partitions, and residual partition-mass areas.
+    let had_generated_partition = building
+        .boundaries
+        .iter()
+        .any(is_generated_partition_mass_boundary);
+    let had_generated_furniture = building
+        .boundaries
+        .iter()
+        .any(is_generated_furniture_boundary);
+    building
+        .boundaries
+        .retain(|boundary| !is_generated_partition_mass_boundary(boundary));
+    building
+        .boundaries
+        .retain(|boundary| !is_generated_furniture_boundary(boundary));
+
+    // Explicit inter-zone partitions become two-sided Wall boundaries.
+    let mut existing_ids: std::collections::BTreeSet<String> =
+        building.boundaries.iter().map(|b| b.id.clone()).collect();
+    for (index, partition) in manifest.partitions.iter().enumerate() {
+        let id = match &partition.id {
+            Some(id) if !id.trim().is_empty() => id.clone(),
+            _ => format!(
+                "partition-{}-{}-{}",
+                partition.zone_a, partition.zone_b, index
+            ),
+        };
+        if !existing_ids.insert(id.clone()) {
+            return Err(HaresError::Dwelling(format!(
+                "manifest partition id '{id}' duplicates an existing boundary id"
+            )));
+        }
+        let material_layers: Vec<MaterialLayer> = partition
+            .material_layers
+            .iter()
+            .map(|layer| MaterialLayer {
+                thickness_m: layer.thickness_m,
+                conductivity_w_m_k: layer.conductivity_w_m_k,
+                density_kg_m3: layer.density_kg_m3,
+                specific_heat_j_kg_k: layer.specific_heat_j_kg_k,
+                area_m2: partition.area_m2,
+            })
+            .collect();
+        let construction_only = material_layers.is_empty()
+            && partition.r_value_m2_k_w.is_none()
+            && partition.construction.is_some();
+        let derived_r = if material_layers.is_empty() {
+            partition.r_value_m2_k_w.unwrap_or(0.0)
+        } else {
+            material_layers
+                .iter()
+                .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
+                .sum()
+        };
+        let r_value = partition.r_value_m2_k_w.unwrap_or(derived_r);
+        let r_value_layers = if partition.material_layers.is_empty() {
+            vec![r_value]
+        } else {
+            material_layers
+                .iter()
+                .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
+                .collect()
+        };
+        building.boundaries.push(Boundary {
+            id,
+            boundary_type: BoundaryType::Wall,
+            area_m2: partition.area_m2,
+            azimuth_deg: partition.azimuth_deg,
+            assembly_r_value_m2_k_w: if construction_only {
+                None
+            } else {
+                Some(r_value)
+            },
+            r_value_layers_m2_k_w: if construction_only {
+                Vec::new()
+            } else {
+                r_value_layers
+            },
+            interior: hares_types::ZoneRef::Modelled(partition.zone_a.clone()),
+            exterior: hares_types::ZoneRef::Modelled(partition.zone_b.clone()),
+            material_layers,
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: partition.solar_absorptance,
+            emittance: partition.emittance,
+            tilt_deg: Some(90.0),
+            framing_factor: None,
+            lut_boundary_name: partition.construction.clone(),
+            partition_finish: None,
+            conductive_door_link: None,
+            floor_or_ceiling: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        });
+    }
+
+    // Regenerate partition wall mass for the manifest zones and explicit
+    // partitions whenever the source building carried generated partition
+    // mass or the manifest declares explicit residual zone areas.
+    let manifest_has_residual = manifest
+        .zones
+        .iter()
+        .any(|zone| zone.residual_partition_mass_area_m2.is_some());
+    let hpxml_enclosure = building
+        .details_xml
+        .path(&[&crate::hpxml::elements::ENCLOSURE])
+        .is_some();
+    if had_generated_partition
+        || manifest_has_residual
+        || (hpxml_enclosure && !manifest.partitions.is_empty())
+    {
+        let conditioned_area: f64 = building
+            .zones
+            .iter()
+            .filter(|zone| {
+                zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+            })
+            .filter_map(|zone| zone.floor_area_m2)
+            .sum();
+        let budget = if conditioned_area > 0.0 {
+            let partition = crate::hpxml::partition_wall_mass::parse_partition_wall_mass(
+                &building.details_xml,
+                existing_indoor_area.max(conditioned_area),
+            )
+            .map_err(|err| HaresError::Dwelling(format!("partition wall mass: {err}")))?;
+            if let Some(warning) = partition.warning {
+                building.parse_warnings.push(warning);
+            }
+            (partition.area_m2 > 0.0).then_some(crate::hpxml::thermal_mass::PartitionMassBudget {
+                area_m2: partition.area_m2,
+                finish: partition.partition_finish,
+            })
+        } else {
+            None
+        };
+        let generated = crate::hpxml::thermal_mass::generate_partition_wall_mass_boundaries(
+            &building.zones,
+            &building.boundaries,
+            budget,
+        )
+        .map_err(|err| HaresError::Dwelling(format!("partition wall mass: {err}")))?;
+        building.boundaries.extend(generated);
+    }
+    if had_generated_furniture {
+        let furniture_fraction = building
+            .details_xml
+            .path(&[
+                &crate::hpxml::elements::ENCLOSURE,
+                &crate::hpxml::elements::EXTENSION,
+                &crate::hpxml::elements::FURNITURE_MASS,
+                &crate::hpxml::elements::AREA_FRACTION,
+            ])
+            .map(crate::hpxml::building::XmlNode::text_as_f64)
+            .transpose()
+            .map_err(|err| HaresError::Dwelling(format!("furniture mass: {err}")))?;
+        let generated = crate::hpxml::thermal_mass::generate_furniture_boundaries(
+            &building.zones,
+            furniture_fraction,
+        );
+        building.boundaries.extend(generated);
+    }
+
+    // Explicit doorways record the runtime buoyancy connections and link
+    // constant-open doorways to their conductive Door boundary.
+    building.doorways.clear();
+    let mut linked_doors = std::collections::BTreeSet::new();
+    for doorway in &manifest.doorways {
+        if let Some(fraction) = doorway.open_fraction
+            && let Some(door_id) = doorway.door_id.as_deref()
+        {
+            if !linked_doors.insert(door_id.to_string()) {
+                return Err(HaresError::Dwelling(format!(
+                    "doorway '{}': door_id '{}' is already linked by another doorway",
+                    doorway.connection_id, door_id
+                )));
+            }
+            let door = building
+                .boundaries
+                .iter_mut()
+                .find(|boundary| boundary.id == door_id)
+                .ok_or_else(|| {
+                    HaresError::Dwelling(format!(
+                        "doorway '{}': door_id '{}' matches no boundary",
+                        doorway.connection_id, door_id
+                    ))
+                })?;
+            if door.boundary_type != BoundaryType::Door {
+                return Err(HaresError::Dwelling(format!(
+                    "doorway '{}': door_id '{}' names a {:?} boundary, not a Door",
+                    doorway.connection_id, door_id, door.boundary_type
+                )));
+            }
+            let connects_declared_zones = match (&door.interior, &door.exterior) {
+                (
+                    hares_types::ZoneRef::Modelled(interior),
+                    hares_types::ZoneRef::Modelled(exterior),
+                ) => {
+                    (*interior == doorway.zone_a && *exterior == doorway.zone_b)
+                        || (*interior == doorway.zone_b && *exterior == doorway.zone_a)
+                }
+                _ => false,
+            };
+            if !connects_declared_zones {
+                return Err(HaresError::Dwelling(format!(
+                    "doorway '{}': door_id '{}' connects zones '{}' and '{}' (modelled endpoints {:?} and {:?}), not the doorway's declared zones '{}' and '{}'",
+                    doorway.connection_id,
+                    door_id,
+                    doorway.zone_a,
+                    doorway.zone_b,
+                    door.interior,
+                    door.exterior,
+                    doorway.zone_a,
+                    doorway.zone_b,
+                )));
+            }
+            door.conductive_door_link = Some(ConductiveDoorLink::Constant {
+                open_fraction: fraction,
+            });
+        }
+        let opening = match doorway.open_fraction {
+            Some(fraction) => DoorwayOpening::Constant(fraction),
+            None => {
+                if let Some(column) = doorway.schedule_column.as_ref() {
+                    DoorwayOpening::ScheduleColumn(column.clone())
+                } else if let Some(schedule) = doorway.schedule.clone() {
+                    DoorwayOpening::ScheduleConfig(Box::new(schedule))
+                } else {
+                    unreachable!("validated doorway declares an open fraction or schedule")
+                }
+            }
+        };
+        building.doorways.push(Doorway {
+            connection_id: doorway.connection_id.clone(),
+            zone_a: doorway.zone_a.clone(),
+            zone_b: doorway.zone_b.clone(),
+            width_m: doorway.width_m,
+            height_m: doorway.height_m,
+            discharge_coefficient: doorway.discharge_coeff,
+            opening,
+            permanent_opening: doorway.permanent_opening,
+            sizing_open_fraction: doorway.sizing_open_fraction,
+        });
+    }
+    building.occupancy_bindings = manifest.resolved_occupancy()?;
+    building.has_zone_manifest = true;
+    Ok(())
+}

@@ -849,6 +849,7 @@ fn reconcile_fixture(fixture: &ParityFixture) -> Result<(), Vec<String>> {
             config.bldg_id.unwrap_or(1),
             None,
         ),
+        zone_manifest: None,
     };
 
     let roster = prepare_fixture(&dwelling_config)
@@ -1749,6 +1750,7 @@ fn fixture_dwelling_config(
             config.bldg_id.unwrap_or(1),
             None,
         ),
+        zone_manifest: None,
     })
 }
 

@@ -322,6 +322,7 @@ pub fn cz6b_der_config(
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, overrides, 1, None),
+        zone_manifest: None,
     }
 }
 
@@ -540,6 +541,7 @@ pub fn sample_equipment_spec(class: &str, instance: &str, typed_overrides: Value
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     };
     match config.payload {
         ConfigPayload::Raw { data } => {

@@ -111,6 +111,7 @@ fn cz4a_config_with_hpxml(
         weather: hares_input::WeatherInput::Path(cz4a().join("weather.epw")),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: cz4a_settings(start_time, days),
+        zone_manifest: None,
     }
 }
 
@@ -158,6 +159,7 @@ fn cz4a_pv_config(
         weather: hares_input::WeatherInput::Path(cz4a_pv().join("weather.epw")),
         defaults: hares_input::DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: cz4a_settings(start_time, days),
+        zone_manifest: None,
     }
 }
 

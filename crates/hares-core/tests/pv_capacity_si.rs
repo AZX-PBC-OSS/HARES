@@ -40,6 +40,7 @@ fn pv_battery_config(overrides: serde_json::Value) -> DwellingConfig {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+        zone_manifest: None,
     }
 }
 
@@ -79,6 +80,7 @@ fn hpxml_pv_capacity_enters_in_watts() {
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(json!({})), 1, None),
+        zone_manifest: None,
     };
     let blueprint = hares_core::DwellingBlueprint::from_config(config).expect("the input parses");
     let model = blueprint.validate().expect("the assembly resolves");

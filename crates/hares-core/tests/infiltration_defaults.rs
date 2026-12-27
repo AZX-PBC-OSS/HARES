@@ -57,6 +57,7 @@ master_seed = 0
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config)
 }
@@ -90,6 +91,7 @@ master_seed = 0
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config)
 }

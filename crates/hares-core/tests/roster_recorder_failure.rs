@@ -80,6 +80,7 @@ fn config_with_chunk(csv_path: &Path, config_chunk_size: usize) -> DwellingConfi
             100,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

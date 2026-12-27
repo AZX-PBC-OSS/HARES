@@ -349,6 +349,7 @@ fn fleet_minutes_15_reduces_one_minute_steps() {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
 
     // Each home's own Timestep memory report, for the hand-computed
@@ -520,6 +521,7 @@ fn selection_missing_from_some_homes_does_not_fail_them() {
             2,
             None,
         ),
+        zone_manifest: None,
     };
     // A battery variable's name, from the battery home's own catalogue.
     let catalogue = Dwelling::from_config(battery_home.clone())
@@ -542,6 +544,7 @@ fn selection_missing_from_some_homes_does_not_fail_them() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
 
     let fleet = Fleet::from_buildings(vec![plain_home, battery_home])
@@ -780,6 +783,7 @@ fn fl2_fleet(unread_schedule: &Path, metrics: bool) -> Fleet {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
     Fleet::from_buildings(vec![
         home(
@@ -845,6 +849,7 @@ fn standalone_hourly_power_means(bldg_id: i64, schedule: &Path) -> Vec<f64> {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
     config.settings.sim_config.reports = vec![hares_input::ReportSpec {
         name: "frame".to_string(),
@@ -1183,6 +1188,7 @@ fn battery_fleet(order_battery_first: bool, metrics: bool) -> (Fleet, String) {
                 bldg_id,
                 None,
             ),
+            zone_manifest: None,
         };
     let plain = home(1, fixtures.join("base.xml"), None);
     let battery = home(
@@ -1421,6 +1427,7 @@ fn battery_home_and_plain_home_aggregate_together() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let battery_config = DwellingConfig {
         hpxml: InputSource::Path(fixtures.join("base-battery.xml")),
@@ -1650,6 +1657,7 @@ fn zero_ok_weight_raises() {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     };
     let fleet = Fleet::from_buildings(vec![home(1), home(2)])
         .expect("the homes carry no reserved report or shared destination");
@@ -1750,6 +1758,7 @@ fn fleet_same_offset_config(bldg_id: i64, weather: &str) -> DwellingConfig {
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

@@ -83,6 +83,7 @@ fn make_spec(name: &str, annual_kwh: f64) -> EquipmentSpec {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 
@@ -934,6 +935,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         },
         EquipmentSpec {
             distribution_system_idref: None,
@@ -969,6 +971,7 @@ fn hvac_without_setpoints_takes_the_os_hpxml_defaults() {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         },
     ];
 

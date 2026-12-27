@@ -48,6 +48,7 @@ fn parity_metrics_dwelling_with_overrides(
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the dwelling builds")
 }
@@ -205,6 +206,7 @@ master_seed = 0
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the dwelling builds")
 }
@@ -279,6 +281,7 @@ master_seed = 0
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let metrics = run_metrics(Dwelling::from_config(config).expect("the dwelling builds"));
 

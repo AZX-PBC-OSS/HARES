@@ -73,6 +73,7 @@ fn config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

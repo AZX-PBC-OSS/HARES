@@ -29,6 +29,7 @@ fn cz4a_config(sim: SimulationConfig) -> DwellingConfig {
         weather: WeatherInput::Path(fixture.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 1, None),
+        zone_manifest: None,
     }
 }
 

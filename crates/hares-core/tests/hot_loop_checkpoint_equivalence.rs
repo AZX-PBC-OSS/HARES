@@ -87,6 +87,7 @@ fn dwelling() -> Dwelling {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the cz6b_pv_battery_ev dwelling assembles")
 }

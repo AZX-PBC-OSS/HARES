@@ -3510,6 +3510,94 @@ pub static WITHIN_INFILTRATION_VOLUME: HpxmlElement = HpxmlElement {
     description: "the <WithinInfiltrationVolume> element the parser reads under its parent",
 };
 
+/// the `<AttachedToSpace>` element the parser reads under its parent
+pub static ATTACHED_TO_SPACE: HpxmlElement = HpxmlElement {
+    name: "AttachedToSpace",
+    context: "BuildingDetails/Enclosure/*/AttachedToSpace | BuildingDetails/Enclosure/*/*/AttachedToSpace",
+    unit: None,
+    description: "the space that owns an enclosure surface, referenced by the space's SystemIdentifier",
+};
+
+/// the `<AttachedToZone>` element the parser reads under its parent
+pub static ATTACHED_TO_ZONE: HpxmlElement = HpxmlElement {
+    name: "AttachedToZone",
+    context: "BuildingDetails/Systems/HVAC/*/AttachedToZone | BuildingDetails/Systems/HVAC/HVACControl/AttachedToZone",
+    unit: None,
+    description: "the zone that owns an HVAC system or control, referenced by the zone's SystemIdentifier",
+};
+
+/// the `<CeilingHeight>` element the parser reads under its parent
+pub static CEILING_HEIGHT: HpxmlElement = HpxmlElement {
+    name: "CeilingHeight",
+    context: "BuildingDetails/Zones/Zone/Spaces/Space/CeilingHeight",
+    unit: None,
+    description: "the ceiling height of a declared space",
+};
+
+/// the `<Space>` element the parser reads under its parent
+pub static SPACE: HpxmlElement = HpxmlElement {
+    name: "Space",
+    context: "BuildingDetails/Zones/Zone/Spaces/Space",
+    unit: None,
+    description: "one space inside a declared thermal zone",
+};
+
+/// the `<SpaceName>` element the parser reads under its parent
+pub static SPACE_NAME: HpxmlElement = HpxmlElement {
+    name: "SpaceName",
+    context: "BuildingDetails/Zones/Zone/Spaces/Space/SpaceName",
+    unit: None,
+    description: "the human-readable name of a declared space",
+};
+
+/// the `<Spaces>` element the parser reads under its parent
+pub static SPACES: HpxmlElement = HpxmlElement {
+    name: "Spaces",
+    context: "BuildingDetails/Zones/Zone/Spaces",
+    unit: None,
+    description: "the spaces that aggregate into one declared thermal zone",
+};
+
+/// the `<Volume>` element the parser reads under its parent
+pub static VOLUME: HpxmlElement = HpxmlElement {
+    name: "Volume",
+    context: "BuildingDetails/Zones/Zone/Spaces/Space/Volume",
+    unit: None,
+    description: "the explicit air volume of a declared space",
+};
+
+/// the `<Zone>` element the parser reads under its parent
+pub static ZONE: HpxmlElement = HpxmlElement {
+    name: "Zone",
+    context: "BuildingDetails/Zones/Zone",
+    unit: None,
+    description: "one declared thermal zone",
+};
+
+/// the `<ZoneName>` element the parser reads under its parent
+pub static ZONE_NAME: HpxmlElement = HpxmlElement {
+    name: "ZoneName",
+    context: "BuildingDetails/Zones/Zone/ZoneName",
+    unit: None,
+    description: "the human-readable name of a declared thermal zone",
+};
+
+/// the `<Zones>` element the parser reads under its parent
+pub static ZONES: HpxmlElement = HpxmlElement {
+    name: "Zones",
+    context: "BuildingDetails/Zones",
+    unit: None,
+    description: "the declared thermal zones of an HPXML v4.2 building",
+};
+
+/// the `<ZoneType>` element the parser reads under its parent
+pub static HPXML_ZONE_TYPE: HpxmlElement = HpxmlElement {
+    name: "ZoneType",
+    context: "BuildingDetails/Zones/Zone/ZoneType",
+    unit: None,
+    description: "whether a declared zone is conditioned or unconditioned",
+};
+
 /// Every element the parser reads. The accessors take these by
 /// reference, so the list is the parser's own vocabulary, never a
 /// parallel list.
@@ -3544,12 +3632,14 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &ARRAY_TILT,
     &ASSEMBLY_EFFECTIVE_R_VALUE,
     &ATTACHED_TO_FLOOR,
+    &ATTACHED_TO_SPACE,
     &ATTACHED_TO_HOT_WATER_DISTRIBUTION,
     &ATTACHED_TO_INVERTER,
     &ATTACHED_TO_POOL,
     &ATTACHED_TO_ROOF,
     &ATTACHED_TO_WALL,
     &ATTACHED_TO_WATER_HEATING_SYSTEM,
+    &ATTACHED_TO_ZONE,
     &ATTIC,
     &ATTICS,
     &ATTIC_TYPE,
@@ -3584,6 +3674,7 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &CARPET_R_VALUE,
     &CATHEDRAL_CEILING,
     &CEILING_FAN,
+    &CEILING_HEIGHT,
     &CHARGE_DEFECT_RATIO,
     &CHARGING_LEVEL,
     &CHARGING_POWER,
@@ -3947,8 +4038,16 @@ pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
     &WEEKEND_SETPOINT_TEMPS_HEATING_SEASON,
     &WINDOW,
     &WINDOWS,
+    &VOLUME,
     &WINTER_SHADING_COEFFICIENT,
     &WITHIN_INFILTRATION_VOLUME,
+    &SPACE,
+    &SPACE_NAME,
+    &SPACES,
+    &ZONE,
+    &ZONE_NAME,
+    &ZONES,
+    &HPXML_ZONE_TYPE,
 ];
 
 /// Every element whose presence fails the parse. The parser's

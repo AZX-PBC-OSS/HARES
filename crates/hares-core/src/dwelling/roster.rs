@@ -2611,11 +2611,20 @@ impl Dwelling {
         self.environment
             .validate_pv_roof_coverage(&pv_roof_attachments)?;
 
-        let declarations: Vec<PortDeclaration> = equipment
+        let mut declarations: Vec<PortDeclaration> = equipment
             .iter()
             .flat_map(|eq| eq.ports())
             .copied()
             .collect();
+        if self.thermal_solver.config().multi_zone {
+            // Every modelled zone owns thermal and humidity accumulator slots
+            // so occupancy shares and zone gains can target a floating room
+            // with no equipment of its own.
+            for zone in &self.latest_env.zones {
+                declarations.push(PortDeclaration::thermal(zone.id));
+                declarations.push(PortDeclaration::humidity(zone.id));
+            }
+        }
         let port_plan = if self.clock.current_step == 0 {
             let fluid_loop_types = hares_envelope::fluid_solver::plan_loop_types(
                 &hares_types::ports::fluid_loop_declarations(&declarations),

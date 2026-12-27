@@ -93,6 +93,7 @@ fn dwelling() -> Dwelling {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("cz4a dwelling builds");
     // The monthly cycle closes on the start's day anniversary, so a
@@ -119,6 +120,7 @@ fn furnace_and_ac_dwelling() -> Dwelling {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("cz2a dwelling builds")
 }
@@ -898,6 +900,7 @@ fn ducted_hvac_dwelling() -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the ducted base dwelling builds");
     dwelling
@@ -1167,6 +1170,7 @@ fn kiva_full_year_dwelling(kind: &str) -> Dwelling {
         weather: WeatherInput::Path(weather),
         defaults,
         settings: DwellingSettings::new(full_year_kiva_sim_config(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("the full-year Kiva dwelling builds");
     let domains = &dwelling.thermal_solver().config().ground_domains;

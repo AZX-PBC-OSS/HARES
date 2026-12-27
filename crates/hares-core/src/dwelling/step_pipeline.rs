@@ -2456,19 +2456,33 @@ impl StepPipeline {
                 );
             }
             if let Some(flow_m3_s) = eq.effective_ventilation_flow_m3_s() {
-                d.thermal_solver
-                    .set_ventilation_flow(flow_m3_s)
-                    .map_err(|err| {
-                        HaresError::Envelope(format!(
-                            "ventilation flow from '{}' rejected: {err}",
-                            eq.descriptor().name
-                        ))
-                    })?;
+                let primary_zone = d.thermal_solver.config().indoor_zone_id;
+                let target_zone = eq.descriptor().zone;
+                if let Some(zone) = target_zone.filter(|zone| *zone != primary_zone) {
+                    d.thermal_solver
+                        .set_ventilation_flow_for_zone(zone, flow_m3_s)
+                        .map_err(|err| {
+                            HaresError::Envelope(format!(
+                                "ventilation flow from '{}' rejected: {err}",
+                                eq.descriptor().name
+                            ))
+                        })?;
+                } else {
+                    d.thermal_solver
+                        .set_ventilation_flow(flow_m3_s)
+                        .map_err(|err| {
+                            HaresError::Envelope(format!(
+                                "ventilation flow from '{}' rejected: {err}",
+                                eq.descriptor().name
+                            ))
+                        })?;
+                }
                 #[cfg(feature = "observe")]
                 tracing::debug!(
                     equipment = %eq.descriptor().name,
                     mode = ?eq.core_output().state.operating_mode,
                     flow_m3_s,
+                    target_zone = ?target_zone,
                     "ventilation flow propagated to thermal solver config"
                 );
             }

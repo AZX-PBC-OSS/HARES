@@ -202,6 +202,7 @@ fn run_success_produces_metrics_and_output_path() {
         weather: WeatherInput::Path(scratch.weather()),
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(simulation_config(csv_path.clone()), None, 123, None),
+        zone_manifest: None,
     };
 
     let engine = SimulationEngine::new();
@@ -246,6 +247,7 @@ fn run_returns_err_for_missing_hpxml_path() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
 
     let engine = SimulationEngine::new();
@@ -270,6 +272,7 @@ fn run_returns_err_for_missing_weather_path() {
             2,
             None,
         ),
+        zone_manifest: None,
     };
     let weather_err = engine
         .run(weather_missing)
@@ -296,6 +299,7 @@ fn run_with_streaming_output_computes_metrics() {
             123,
             None,
         ),
+        zone_manifest: None,
     };
 
     let engine = SimulationEngine::new();
@@ -369,6 +373,7 @@ fn streaming_metrics_equal_batch_metrics_at_envelope_verbosity() {
             123,
             None,
         ),
+        zone_manifest: None,
     };
 
     let engine = SimulationEngine::new();
@@ -420,6 +425,7 @@ fn run_with_zero_duration_is_a_validate_error() {
         weather: WeatherInput::Path(scratch.weather()),
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(sim_config, None, 123, None),
+        zone_manifest: None,
     };
 
     let engine = SimulationEngine::new();
@@ -462,6 +468,7 @@ fn run_without_metrics_request_returns_none_metrics() {
             123,
             None,
         ),
+        zone_manifest: None,
     };
 
     let engine = SimulationEngine::new();

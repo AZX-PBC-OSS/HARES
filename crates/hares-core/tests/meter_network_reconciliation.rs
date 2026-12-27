@@ -545,6 +545,7 @@ fn run_fleet_member(hpxml_name: &str, override_text: &str) -> FleetRun {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling =
         Dwelling::from_config(config).unwrap_or_else(|err| panic!("assemble {hpxml_name}: {err}"));

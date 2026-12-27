@@ -59,6 +59,11 @@ fn minimal_building() -> hares_input::Building {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries: vec![Boundary {
             id: "wall".to_string(),
@@ -130,6 +135,9 @@ fn minimal_building() -> hares_input::Building {
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
         unavailable_periods: Vec::new(),
+        doorways: Vec::new(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     }
 }
 
@@ -892,6 +900,7 @@ fn cz4a_config_paths(
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     }
 }
 

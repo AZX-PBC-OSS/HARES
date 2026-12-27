@@ -414,6 +414,7 @@ fn dwelling_config(
             42,
             None,
         ),
+        zone_manifest: None,
     };
     Ok((dir, config))
 }

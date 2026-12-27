@@ -89,6 +89,7 @@ destination = "memory"
             176_227,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -620,6 +621,7 @@ destination = "memory"
         },
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     };
     let original = run(config);
 
@@ -1307,6 +1309,20 @@ fn replay_load_fails_on_defaults_digest_mismatch() {
     );
 }
 
+/// A dwelling built with a `ZoneManifest` sidecar refuses replay export:
+/// the replay format does not carry the sidecar, so exporting would silently
+/// rebuild the unpartitioned legacy building.
+#[test]
+fn replay_export_rejects_a_zone_manifest_dwelling() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let mut config = consumer_shape_config(inputs.path(), 3600, false);
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        "schema_version = 1\n",
+    )));
+    let result = run(config);
+    reject_returns(&result, &[ReplayBlocker::ZoneManifest]);
+}
+
 /// `replay_export_rejects_mutated_run`, covering every pre-existing
 /// `ReplayBlocker` on the same inputs: a blueprint with one
 /// `remove_equipment`, a dwelling with one `remove_equipment` after
@@ -1592,6 +1608,7 @@ destination = "memory"
         weather: WeatherInput::Path(inputs.path().join("weather.epw")),
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 7, None),
+        zone_manifest: None,
     };
     let mut original_dwelling = Dwelling::from_config(config).expect("the dwelling builds");
     let original_seed = original_dwelling.rng.get_seed();

@@ -69,6 +69,7 @@ fn ach50_infiltration_without_floors_above_grade_is_an_error() {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let err = match Dwelling::from_config(config) {
         Err(err) => err,

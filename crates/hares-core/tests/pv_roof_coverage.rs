@@ -75,6 +75,7 @@ fn base_pv_dwelling_full(
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+        zone_manifest: None,
     })
 }
 
@@ -1002,6 +1003,7 @@ fn base_battery_dwelling(overrides: serde_json::Value) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the base-battery dwelling builds")
 }

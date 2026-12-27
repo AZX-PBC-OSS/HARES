@@ -133,6 +133,7 @@ fn config(
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

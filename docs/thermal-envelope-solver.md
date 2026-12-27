@@ -492,11 +492,11 @@ u vector.
 schedule input when the configuration declares
 `MechanicalVentilationParams::flow_schedule_col` (the synthetic
 fixture's `[ventilation] flow_schedule_m3_s` table, expanded to per-step
-schedule values): the schedule column's value for the step's schedule
-row IS the indoor zone's forced ventilation flow that step, so an
-hour-declared fan is the hour's value held across the hour's steps. The
-constants (`ventilation_flow_m3_s`, `zone_flow_m3_s`) remain the
-default when no column is declared.
+schedule values) or per-zone entries in `zone_flow_schedule_cols`: a
+scheduled column's value for the step's schedule row IS the zone's forced
+ventilation flow that step, so an hour-declared fan is the hour's value
+held across the hour's steps. The constants (`ventilation_flow_m3_s`,
+`zone_flow_m3_s`) remain the default when no column is declared.
 
 **Load calculation** (dry-air basis):
 - Density: `ρ = moist_air_density_kg_m3(P, T_out, w_out)` — inverts ASHRAE HOF
@@ -609,13 +609,15 @@ runtime-mutable inputs: pressure, outdoor temperature and humidity ratio,
 wind speed and direction, the `UnavailablePeriod` availability, the
 scheduled forced flow, the duct-leakage-normalized fan state, the
 `close_windows_for_hvac` bit, the evaluated stateless natural-ventilation
-schedule fraction, the runtime open-fraction override, the recovery
-efficiencies, the constant ventilation flow, and the per-zone
-temperature/humidity/volume snapshot. While an override is active its
-fraction replaces the schedule in the key, so schedule transitions hit but
-override transitions miss. An unchanged prepare-to-integrate step reuses the
-prepare solve; any interlock or relevant schedule flip misses the cache and
-re-solves.
+schedule fraction, the per-zone scheduled and constant ventilation flows,
+the runtime open-fraction override, the recovery efficiencies, the constant
+ventilation flow, and the per-zone temperature/humidity/volume snapshot.
+While an override is active its fraction replaces the schedule in the key,
+so schedule transitions hit but override transitions miss. An unchanged
+prepare-to-integrate step reuses the prepare solve; any interlock or relevant
+schedule flip misses the cache and re-solves. Global and per-zone scheduled
+flows must be finite and non-negative; an invalid schedule value fails the
+airflow solve rather than creating a negative conductance.
 
 ### Ideal HVAC Capacity
 

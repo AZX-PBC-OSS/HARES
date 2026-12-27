@@ -93,6 +93,7 @@ fn dwelling_config(hpxml: &Path, sim: hares_core::SimulationConfig) -> DwellingC
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 100, None),
+        zone_manifest: None,
     }
 }
 
@@ -350,6 +351,7 @@ fn malformed_equipment_id_rejection_names_the_received_value() {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     };
     spec.parameters
         .insert("equipment_id".to_string(), serde_json::json!(-1));
@@ -422,6 +424,7 @@ fn equipment_named_total_at_build_time_never_silences_the_aggregate_total() {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         })
         .expect("add spec");
     let mut dwelling = blueprint

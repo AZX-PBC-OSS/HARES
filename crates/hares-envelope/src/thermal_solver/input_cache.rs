@@ -186,6 +186,13 @@ struct AirflowIdentity {
     /// read error is a miss rather than a `None` that could alias the
     /// constants' path.
     scheduled_flow_m3_s: Option<f64>,
+    /// The per-zone scheduled mechanical ventilation flows: keyed so a
+    /// non-primary zone's schedule transition misses the cache.
+    zone_scheduled_flows_m3_s: Vec<(ZoneId, f64)>,
+    /// The per-zone constant mechanical ventilation flows (`config.ventilation.
+    /// zone_flow_m3_s`), sorted by zone: keyed so a runtime per-zone fan flow
+    /// update misses the cache instead of serving the previous airflow solve.
+    zone_flows_m3_s: Vec<(ZoneId, f64)>,
     /// The duct-leakage-normalized fan state: `hvac_active` AND at least one
     /// duct actually leaking. The solve only reads `hvac_active` behind the
     /// same gate (`infiltration.rs`'s ASHRAE 152 duct correction), so keying
@@ -236,6 +243,7 @@ impl AirflowIdentity {
         env: &EnvironmentState,
         hvac_active: bool,
         scheduled_flow_m3_s: Option<f64>,
+        zone_scheduled_flows_m3_s: &[(ZoneId, f64)],
         close_windows_for_hvac: bool,
         nv_schedule_fraction: Option<f64>,
         nv_open_fraction_override: Option<f64>,
@@ -250,6 +258,22 @@ impl AirflowIdentity {
             && f64_cache_eq(self.wind_dir_deg, env.weather.wind_dir_deg)
             && self.natural_ventilation_available == env.unavailable_periods.natural_ventilation
             && option_f64_cache_eq(self.scheduled_flow_m3_s, scheduled_flow_m3_s)
+            && self.zone_scheduled_flows_m3_s.len() == zone_scheduled_flows_m3_s.len()
+            && self
+                .zone_scheduled_flows_m3_s
+                .iter()
+                .zip(zone_scheduled_flows_m3_s)
+                .all(|((a_zone, a_flow), (b_zone, b_flow))| {
+                    a_zone == b_zone && f64_cache_eq(*a_flow, *b_flow)
+                })
+            && self.zone_flows_m3_s.len() == config.ventilation.zone_flow_m3_s.len()
+            && self.zone_flows_m3_s.iter().all(|(zone, flow)| {
+                config
+                    .ventilation
+                    .zone_flow_m3_s
+                    .get(zone)
+                    .is_some_and(|current| f64_cache_eq(*current, *flow))
+            })
             && self.hvac_active == Self::hvac_bit(config, hvac_active)
             && self.close_windows_for_hvac == close_windows_for_hvac
             && option_f64_cache_eq(self.nv_schedule_fraction, nv_schedule_fraction)
@@ -284,6 +308,7 @@ impl AirflowIdentity {
         env: &EnvironmentState,
         hvac_active: bool,
         scheduled_flow_m3_s: Option<f64>,
+        zone_scheduled_flows_m3_s: &[(ZoneId, f64)],
         close_windows_for_hvac: bool,
         nv_schedule_fraction: Option<f64>,
         nv_open_fraction_override: Option<f64>,
@@ -295,6 +320,18 @@ impl AirflowIdentity {
         self.wind_dir_deg = env.weather.wind_dir_deg;
         self.natural_ventilation_available = env.unavailable_periods.natural_ventilation;
         self.scheduled_flow_m3_s = scheduled_flow_m3_s;
+        self.zone_scheduled_flows_m3_s.clear();
+        self.zone_scheduled_flows_m3_s
+            .extend_from_slice(zone_scheduled_flows_m3_s);
+        self.zone_flows_m3_s.clear();
+        self.zone_flows_m3_s.extend(
+            config
+                .ventilation
+                .zone_flow_m3_s
+                .iter()
+                .map(|(&zone, &flow)| (zone, flow)),
+        );
+        self.zone_flows_m3_s.sort_unstable_by_key(|(zone, _)| *zone);
         self.hvac_active = Self::hvac_bit(config, hvac_active);
         self.close_windows_for_hvac = close_windows_for_hvac;
         self.nv_schedule_fraction = nv_schedule_fraction;
@@ -363,10 +400,8 @@ impl AirflowCache {
         self.valid = false;
     }
 
-    /// True when every runtime-mutable input is bitwise unchanged since the
-    /// cached solve. `scheduled_flow_m3_s` is `None` for the constants' path;
-    /// the caller only consults the cache when the schedule read succeeded,
-    /// so a read error never reaches here as a `None`.
+    /// Legacy cache identity check without per-zone scheduled flows.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the arguments are the cache identity's complete runtime key"
@@ -381,23 +416,20 @@ impl AirflowCache {
         nv_schedule_fraction: Option<f64>,
         nv_open_fraction_override: Option<f64>,
     ) -> bool {
-        self.valid
-            && self.identity.matches(
-                config,
-                env,
-                hvac_active,
-                scheduled_flow_m3_s,
-                close_windows_for_hvac,
-                nv_schedule_fraction,
-                nv_open_fraction_override,
-            )
+        self.matches_with_zone_flows(
+            config,
+            env,
+            hvac_active,
+            scheduled_flow_m3_s,
+            &[],
+            close_windows_for_hvac,
+            nv_schedule_fraction,
+            nv_open_fraction_override,
+        )
     }
 
-    /// Captures a fresh solve's inputs and outputs. Every buffer is reused in
-    /// place: no allocation after the first store.
-    // The argument list is exactly the cache's complete key (config, env,
-    // hvac state, selected flow) plus its result (rho, couplings, latent); a
-    // grouping struct would only relocate the same fields.
+    /// Legacy cache store without per-zone scheduled flows.
+    #[cfg(test)]
     #[expect(
         clippy::too_many_arguments,
         reason = "the arguments are the cache's complete key plus its result"
@@ -415,11 +447,82 @@ impl AirflowCache {
         couplings: &[InfiltrationCoupling],
         latent_by_zone: &[(ZoneId, f64)],
     ) {
+        self.store_with_zone_flows(
+            config,
+            env,
+            hvac_active,
+            scheduled_flow_m3_s,
+            &[],
+            close_windows_for_hvac,
+            nv_schedule_fraction,
+            nv_open_fraction_override,
+            rho,
+            couplings,
+            latent_by_zone,
+        );
+    }
+
+    /// True when every runtime-mutable input is bitwise unchanged since the
+    /// cached solve. `scheduled_flow_m3_s` is `None` for the constants' path;
+    /// the caller only consults the cache when the schedule read succeeded,
+    /// so a read error never reaches here as a `None`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are the cache identity's complete runtime key"
+    )]
+    pub(crate) fn matches_with_zone_flows(
+        &self,
+        config: &ThermalSolverConfig,
+        env: &EnvironmentState,
+        hvac_active: bool,
+        scheduled_flow_m3_s: Option<f64>,
+        zone_scheduled_flows_m3_s: &[(ZoneId, f64)],
+        close_windows_for_hvac: bool,
+        nv_schedule_fraction: Option<f64>,
+        nv_open_fraction_override: Option<f64>,
+    ) -> bool {
+        self.valid
+            && self.identity.matches(
+                config,
+                env,
+                hvac_active,
+                scheduled_flow_m3_s,
+                zone_scheduled_flows_m3_s,
+                close_windows_for_hvac,
+                nv_schedule_fraction,
+                nv_open_fraction_override,
+            )
+    }
+
+    /// Captures a fresh solve's inputs and outputs. Every buffer is reused in
+    /// place: no allocation after the first store.
+    // The argument list is exactly the cache's complete key (config, env,
+    // hvac state, selected flow) plus its result (rho, couplings, latent); a
+    // grouping struct would only relocate the same fields.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the arguments are the cache's complete key plus its result"
+    )]
+    pub(crate) fn store_with_zone_flows(
+        &mut self,
+        config: &ThermalSolverConfig,
+        env: &EnvironmentState,
+        hvac_active: bool,
+        scheduled_flow_m3_s: Option<f64>,
+        zone_scheduled_flows_m3_s: &[(ZoneId, f64)],
+        close_windows_for_hvac: bool,
+        nv_schedule_fraction: Option<f64>,
+        nv_open_fraction_override: Option<f64>,
+        rho: f64,
+        couplings: &[InfiltrationCoupling],
+        latent_by_zone: &[(ZoneId, f64)],
+    ) {
         self.identity.capture(
             config,
             env,
             hvac_active,
             scheduled_flow_m3_s,
+            zone_scheduled_flows_m3_s,
             close_windows_for_hvac,
             nv_schedule_fraction,
             nv_open_fraction_override,
@@ -868,6 +971,11 @@ mod tests {
                 changed.ventilation_flow_m3_s = 0.06;
                 changed
             }),
+            ("per-zone ventilation flow", {
+                let mut changed = config.clone();
+                changed.ventilation.zone_flow_m3_s.insert(ZoneId(2), 0.045);
+                changed
+            }),
         ];
         for (field, changed) in config_changes {
             assert!(
@@ -1061,6 +1169,50 @@ mod tests {
             !cache.matches(&config, &env, false, Some(-0.0), false, None, None),
             "signed-zero scheduled flows must not alias"
         );
+    }
+
+    #[test]
+    fn airflow_identity_tracks_per_zone_scheduled_flows() {
+        let env = env(1.0);
+        let config = airflow_config();
+        let mut cache = AirflowCache::default();
+        let flows = [(ZoneId(2), 0.1)];
+        cache.store_with_zone_flows(
+            &config,
+            &env,
+            false,
+            None,
+            &flows,
+            false,
+            None,
+            None,
+            1.2,
+            &[],
+            &[],
+        );
+        assert!(
+            cache.matches_with_zone_flows(&config, &env, false, None, &flows, false, None, None,)
+        );
+        assert!(!cache.matches_with_zone_flows(
+            &config,
+            &env,
+            false,
+            None,
+            &[(ZoneId(2), 0.2)],
+            false,
+            None,
+            None,
+        ));
+        assert!(!cache.matches_with_zone_flows(
+            &config,
+            &env,
+            false,
+            None,
+            &[(ZoneId(3), 0.1)],
+            false,
+            None,
+            None,
+        ));
     }
 
     #[test]

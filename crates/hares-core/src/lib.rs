@@ -77,8 +77,8 @@ pub use hares_input::SimulationConfig;
 pub use hares_input::{InputRecord, InputRecordSource, InputRecords};
 pub use hares_types::{
     DuctDistributionMode, DuctSealingUpdate, HvacControllerConnectivity, HvacControllerMetadata,
-    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability,
-    ResolvedDuctDistribution, ResolvedHvacController,
+    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, OccupancyAssignment,
+    RemoteDrAddressability, ResolvedDuctDistribution, ResolvedHvacController,
 };
 #[cfg(feature = "profiling")]
 pub use health::{ActorTiming, ActorTimings};

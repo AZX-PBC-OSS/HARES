@@ -125,6 +125,7 @@ fn build(home: &Home) -> Dwelling {
             3,
             None,
         ),
+        zone_manifest: None,
     };
     let dwelling = Dwelling::from_config(config);
     std::fs::remove_file(&hpxml_path).expect("remove home.xml");

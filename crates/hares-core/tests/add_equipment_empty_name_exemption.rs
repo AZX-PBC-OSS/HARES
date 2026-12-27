@@ -77,6 +77,7 @@ fn dwelling_config(hpxml: &std::path::Path) -> DwellingConfig {
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 100, None),
+        zone_manifest: None,
     }
 }
 

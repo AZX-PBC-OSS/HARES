@@ -100,6 +100,16 @@ pub(crate) struct InfiltrationCoupling {
     pub nv_hvac_interlocked: bool,
 }
 
+/// Reject a negative scheduled ventilation rate before it becomes a coupling.
+fn check_scheduled_ventilation_flow(flow: f64, col: usize) -> Result<f64, HaresError> {
+    if flow < 0.0 {
+        return Err(HaresError::Equipment(format!(
+            "mechanical ventilation schedule column {col} produced {flow} m3/s; flow must be non-negative"
+        )));
+    }
+    Ok(flow)
+}
+
 /// The forced ventilation flow the solve reads this step: the config's
 /// schedule column value when one is declared, `None` when the constants
 /// govern. An error (a missing schedule payload, a corrupt value) is returned
@@ -111,10 +121,26 @@ pub(crate) fn selected_scheduled_flow_m3_s(
 ) -> Result<Option<f64>, HaresError> {
     match config.ventilation.flow_schedule_col {
         Some(col) => {
-            ScheduleSource::schedule_column_value(env, col, BoundaryPolicy::Wrap).map(Some)
+            let flow = ScheduleSource::schedule_column_value(env, col, BoundaryPolicy::Wrap)?;
+            check_scheduled_ventilation_flow(flow, col).map(Some)
         }
         None => Ok(None),
     }
+}
+
+/// Evaluate every per-zone scheduled mechanical ventilation column into the
+/// caller's reused storage.
+pub(crate) fn selected_zone_scheduled_flows_m3_s(
+    config: &ThermalSolverConfig,
+    env: &EnvironmentState,
+    flows: &mut Vec<(ZoneId, f64)>,
+) -> Result<(), HaresError> {
+    flows.clear();
+    for &(zone, col) in &config.ventilation.zone_flow_schedule_cols {
+        let flow = ScheduleSource::schedule_column_value(env, col, BoundaryPolicy::Wrap)?;
+        flows.push((zone, check_scheduled_ventilation_flow(flow, col)?));
+    }
+    Ok(())
 }
 
 /// Computes infiltration and ventilation coupling terms and accumulates latent loads
@@ -146,6 +172,35 @@ pub(crate) fn apply_infiltration_and_ventilation(
     latent_out: &mut Vec<(ZoneId, f64)>,
     couplings: &mut Vec<InfiltrationCoupling>,
 ) -> Result<f64, HaresError> {
+    apply_infiltration_and_ventilation_with_zone_flows(
+        config,
+        env,
+        natural_ventilation_model,
+        hvac_active,
+        close_windows,
+        nv_open_fraction_override,
+        None,
+        latent_out,
+        couplings,
+    )
+}
+
+/// Airflow solve with the per-zone schedule already evaluated by the caller.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments are the airflow solve's complete input plus its output buffers"
+)]
+pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
+    config: &ThermalSolverConfig,
+    env: &EnvironmentState,
+    natural_ventilation_model: Option<&NaturalVentilationModel>,
+    hvac_active: bool,
+    close_windows: bool,
+    nv_open_fraction_override: Option<f64>,
+    zone_scheduled_flows: Option<&[(ZoneId, f64)]>,
+    latent_out: &mut Vec<(ZoneId, f64)>,
+    couplings: &mut Vec<InfiltrationCoupling>,
+) -> Result<f64, HaresError> {
     couplings.clear();
     let p_pa = env.weather.pressure_pa();
     let t_out = env.weather.outdoor_temp_c;
@@ -160,6 +215,16 @@ pub(crate) fn apply_infiltration_and_ventilation(
     // indoor zone's forced ventilation flow (m³/s). `None` when the config
     // declares no column: the constants govern.
     let scheduled_flow_m3_s = selected_scheduled_flow_m3_s(config, env)?;
+    let mut zone_scheduled_flows_storage;
+    let zone_scheduled_flows = match zone_scheduled_flows {
+        Some(flows) => flows,
+        None => {
+            zone_scheduled_flows_storage =
+                Vec::with_capacity(config.ventilation.zone_flow_schedule_cols.len());
+            selected_zone_scheduled_flows_m3_s(config, env, &mut zone_scheduled_flows_storage)?;
+            &zone_scheduled_flows_storage
+        }
+    };
 
     for zone in &env.zones {
         // Look up per-zone infiltration; default to zero ACH if not configured.
@@ -324,7 +389,12 @@ pub(crate) fn apply_infiltration_and_ventilation(
         // hour's steps); the constants govern every zone the schedule does not
         // cover and every configuration that declares no column.
         let forced_flow_m3_s = if zone.id == config.indoor_zone_id {
-            match scheduled_flow_m3_s {
+            match scheduled_flow_m3_s.or_else(|| {
+                zone_scheduled_flows
+                    .iter()
+                    .find(|(id, _)| *id == zone.id)
+                    .map(|(_, flow)| *flow)
+            }) {
                 Some(flow) => flow,
                 None => config
                     .ventilation
@@ -333,6 +403,9 @@ pub(crate) fn apply_infiltration_and_ventilation(
                     .copied()
                     .unwrap_or(config.ventilation_flow_m3_s),
             }
+        } else if let Some(&(_, flow)) = zone_scheduled_flows.iter().find(|(id, _)| *id == zone.id)
+        {
+            flow
         } else {
             config
                 .ventilation
@@ -970,6 +1043,46 @@ mod tests {
             err.to_string().contains("schedule payload"),
             "the error must name the missing schedule payload: {err}"
         );
+    }
+
+    #[test]
+    fn scheduled_ventilation_rejects_negative_flow_rates() {
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            infiltration: vec![
+                (ZoneId(1), InfiltrationMethod::Ach { ach: 0.0 }),
+                (ZoneId(2), InfiltrationMethod::Ach { ach: 0.0 }),
+            ],
+            ventilation: crate::thermal_solver::config::MechanicalVentilationParams {
+                flow_schedule_col: Some(0),
+                zone_flow_schedule_cols: vec![(ZoneId(2), 1)],
+                ..Default::default()
+            },
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut env = make_two_zone_env(5.0, 3.0, 21.0, 20.0, 300.0, 200.0);
+        let mut latent = Vec::new();
+        let mut couplings = Vec::new();
+        for (payload, bad_column) in [([-0.01, 0.02], 0), ([0.01, -0.02], 1)] {
+            *env.domains.schedule.payload_mut() = payload.to_vec();
+            let err = apply_infiltration_and_ventilation(
+                &config,
+                &env,
+                None,
+                false,
+                false,
+                None,
+                &mut latent,
+                &mut couplings,
+            )
+            .expect_err("a negative scheduled ventilation rate must fail closed");
+            assert!(
+                err.to_string().contains("non-negative")
+                    && err.to_string().contains(&format!("column {bad_column}")),
+                "the error names the invalid schedule column: {err}"
+            );
+            assert!(couplings.is_empty());
+        }
     }
 
     /// No schedule column declared: the constants govern, the payload (if

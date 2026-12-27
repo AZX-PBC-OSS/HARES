@@ -62,6 +62,7 @@ fn config_with_defaults(defaults: PathBuf) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -196,6 +197,7 @@ fn dwelling_config(defaults: PathBuf) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

@@ -4,14 +4,15 @@ use std::collections::{BTreeMap, HashMap};
 
 use hares_envelope::{
     BoundaryCategory, BoundaryDiagnostic, BoundaryDiagnosticInfo, BoundaryInput, BuildingRC,
-    DrivingTemp, EMISSIVITY_DEFAULT, EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW,
-    ElectricalSolver, ElectricalSolverConfig, EnvelopeDiagnostics, ExteriorSurfaceInfo,
-    ExteriorTarget, FilmCoefficientModel, FloatingSurfaceSchurMap, FloorBuoyancySurface,
-    GroundDriver, GroundInterface, GroundInterfaceReconstruction, HumiditySolver,
-    HumiditySolverConfig, INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionInjection,
-    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, NaturalVentilationConfig,
-    NaturalVentilationPolicy, NodeId, SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER,
-    StateSpaceWiring, SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
+    DoorwayConfig, DoorwayOpenFraction, DrivingTemp, EMISSIVITY_DEFAULT,
+    EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW, ElectricalSolver, ElectricalSolverConfig,
+    EnvelopeDiagnostics, ExteriorSurfaceInfo, ExteriorTarget, FilmCoefficientModel,
+    FloatingSurfaceSchurMap, FloorBuoyancySurface, GroundDriver, GroundInterface,
+    GroundInterfaceReconstruction, HumiditySolver, HumiditySolverConfig,
+    INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionInjection, InteriorSolarSurfaceInfo,
+    InteriorSolarZoneConfig, NaturalVentilationConfig, NaturalVentilationPolicy, NodeId,
+    SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring,
+    SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
     WindowSolarProperties, assemble_building_rc_with_schur_targets, derive_zone_capacitances,
     skin_rad_coupling,
 };
@@ -22,7 +23,7 @@ use hares_physics::film_coefficients::{SurfaceRoughness, film_resistances};
 use hares_physics::infiltration::{ShieldingClass, TerrainClass};
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::OverhangGeometry;
-use hares_types::{EnvironmentState, HaresError, ZoneId};
+use hares_types::{BoundaryPolicy, EnvironmentState, HaresError, ScheduleSource, ZoneId};
 
 use serde_json::Value;
 
@@ -1309,6 +1310,9 @@ pub(crate) struct SolverInputs<'a> {
     pub natural_ventilation: Option<&'a hares_input::NaturalVentilationControlConfig>,
     pub site_elevation_m: f64,
     pub envelope_scales: &'a hares_input::EnvelopeScales,
+    /// The schedule's column-name lookup, used to resolve manifest doorway and
+    /// mechanical-ventilation schedule columns fail-closed.
+    pub schedule_column_index: &'a HashMap<String, usize>,
     /// The interior-LWR method the assembly bakes in. The production
     /// construction passes the solver-builder's StarMesh constant; the
     /// residual-attribution study's experimental construction (the
@@ -1316,6 +1320,241 @@ pub(crate) struct SolverInputs<'a> {
     /// explicitly. No config field, schema surface or TOML key selects
     /// the method, so the production default cannot switch silently.
     pub interior_lwr_method: hares_envelope::InteriorLwrMethod,
+}
+
+/// Resolve the schedule column a manifest named, fail-closed.
+fn schedule_column_index(
+    index: &HashMap<String, usize>,
+    column: &str,
+    owner: &str,
+) -> Result<usize> {
+    if let Some(&idx) = index.get(column) {
+        return Ok(idx);
+    }
+    if let Some((_, idx)) = index
+        .iter()
+        .find(|(name, _)| name.eq_ignore_ascii_case(column))
+    {
+        return Ok(*idx);
+    }
+    Err(HaresError::Dwelling(format!(
+        "{owner}: schedule column '{column}' is not present in the schedule"
+    )))
+}
+
+/// Build the thermal solver's doorway connections from the building manifest.
+fn build_doorway_configs(
+    building: &Building,
+    env: &EnvironmentState,
+    columns: &HashMap<String, usize>,
+) -> Result<Vec<DoorwayConfig>> {
+    let mut doorways = Vec::with_capacity(building.doorways.len());
+    for doorway in &building.doorways {
+        let idx_a = building.zone_index_by_key(&doorway.zone_a).ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "doorway '{}': zone_a '{}' matches no modelled zone",
+                doorway.connection_id, doorway.zone_a
+            ))
+        })?;
+        let idx_b = building.zone_index_by_key(&doorway.zone_b).ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "doorway '{}': zone_b '{}' matches no modelled zone",
+                doorway.connection_id, doorway.zone_b
+            ))
+        })?;
+        let zone_a = ZoneId(u16::try_from(idx_a + 1).map_err(|_| {
+            HaresError::Dwelling(format!(
+                "doorway '{}': zone_a id overflow",
+                doorway.connection_id
+            ))
+        })?);
+        let zone_b = ZoneId(u16::try_from(idx_b + 1).map_err(|_| {
+            HaresError::Dwelling(format!(
+                "doorway '{}': zone_b id overflow",
+                doorway.connection_id
+            ))
+        })?);
+        if !env.zones.iter().any(|zone| zone.id == zone_a)
+            || !env.zones.iter().any(|zone| zone.id == zone_b)
+        {
+            return Err(HaresError::Dwelling(format!(
+                "doorway '{}': its zones are missing from the environment state",
+                doorway.connection_id
+            )));
+        }
+        let open_fraction = match &doorway.opening {
+            hares_input::hpxml::DoorwayOpening::Constant(fraction) => {
+                DoorwayOpenFraction::Constant(*fraction)
+            }
+            hares_input::hpxml::DoorwayOpening::ScheduleColumn(name) => {
+                let col = schedule_column_index(
+                    columns,
+                    name,
+                    &format!("doorway '{}'", doorway.connection_id),
+                )?;
+                DoorwayOpenFraction::Schedule(Box::new(ScheduleSource::ColumnRef {
+                    col_idx: col,
+                    boundary: BoundaryPolicy::Wrap,
+                }))
+            }
+            hares_input::hpxml::DoorwayOpening::ScheduleConfig(config) => {
+                let runtime = config
+                    .as_ref()
+                    .clone()
+                    .into_runtime("doorway", &doorway.connection_id);
+                DoorwayOpenFraction::Schedule(Box::new(runtime))
+            }
+        };
+        if !open_fraction.is_stateless() {
+            return Err(HaresError::Dwelling(format!(
+                "doorway '{}': its opening-fraction schedule must be stateless",
+                doorway.connection_id
+            )));
+        }
+        doorways.push(DoorwayConfig {
+            connection_id: doorway.connection_id.clone(),
+            zone_a,
+            zone_b,
+            width_m: doorway.width_m,
+            height_m: doorway.height_m,
+            discharge_coefficient: doorway.discharge_coefficient,
+            open_fraction,
+        });
+    }
+    Ok(doorways)
+}
+
+/// Apply per-zone constant and scheduled mechanical ventilation from the
+/// manifest zones to the solver configuration.
+fn apply_zone_ventilation_config(
+    building: &Building,
+    env: &EnvironmentState,
+    primary_zone: ZoneId,
+    columns: &HashMap<String, usize>,
+    thermal_cfg: &mut ThermalSolverConfig,
+) -> Result<()> {
+    for (idx, zone) in building.zones.iter().enumerate() {
+        if zone.kind != hares_types::SpaceKind::Indoor {
+            continue;
+        }
+        let zone_id = env.zones.get(idx).map(|state| state.id).ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "zone '{}' has no matching environment zone for ventilation",
+                zone.key
+            ))
+        })?;
+        if let Some(flow) = zone.ventilation_flow_m3_s
+            && flow > 0.0
+        {
+            thermal_cfg.ventilation.zone_flow_m3_s.insert(zone_id, flow);
+        }
+        if let Some(name) = &zone.ventilation_schedule_column {
+            let col = schedule_column_index(
+                columns,
+                name,
+                &format!("zone '{}' mechanical ventilation", zone.key),
+            )?;
+            if zone_id == primary_zone
+                && let Some(global_col) = building.ventilation_flow_schedule_col
+            {
+                if col == global_col {
+                    // The primary zone's declaration names the synthetic
+                    // global column itself: the legacy global schedule path
+                    // already represents it bit-for-bit.
+                    continue;
+                }
+                return Err(HaresError::Dwelling(format!(
+                    "zone '{}' declares ventilation_schedule_column '{name}' but the building already declares a different global ventilation flow schedule column",
+                    zone.key
+                )));
+            }
+            thermal_cfg
+                .ventilation
+                .zone_flow_schedule_cols
+                .push((zone_id, col));
+        }
+    }
+    Ok(())
+}
+
+/// Outdoor-facing envelope-area infiltration weights for each indoor zone of
+/// a multi-zone building. Explicit manifest weights win; otherwise the weight
+/// is the zone's share of the outdoor-facing boundary area. Positive leakage
+/// with no exterior exposure basis fails closed.
+fn compute_indoor_infiltration_weights(
+    building: &Building,
+    positive_leakage: bool,
+) -> Result<HashMap<usize, f64>> {
+    let indoor: Vec<(usize, &hares_input::hpxml::Zone)> = building
+        .zones
+        .iter()
+        .enumerate()
+        .filter(|(_, zone)| zone.kind == hares_types::SpaceKind::Indoor)
+        .collect();
+    if indoor.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let explicit: Vec<Option<f64>> = indoor
+        .iter()
+        .map(|(_, zone)| zone.infiltration_weight)
+        .collect();
+    let any_explicit = explicit.iter().any(Option::is_some);
+    if any_explicit {
+        if explicit.iter().any(Option::is_none) {
+            return Err(HaresError::Dwelling(
+                "infiltration_weight must be declared for every indoor zone or none".to_string(),
+            ));
+        }
+        let mut weights = HashMap::new();
+        let mut sum = 0.0;
+        for ((idx, zone), weight) in indoor.iter().zip(explicit) {
+            let weight = weight.expect("all weights present");
+            if !weight.is_finite() || weight < 0.0 {
+                return Err(HaresError::Dwelling(format!(
+                    "zone '{}': infiltration_weight must be finite and non-negative, got {weight}",
+                    zone.key
+                )));
+            }
+            sum += weight;
+            weights.insert(*idx, weight);
+        }
+        if (sum - 1.0).abs() > 1e-6 {
+            return Err(HaresError::Dwelling(format!(
+                "infiltration_weight values must sum to 1.0 within 1e-6, got {sum}"
+            )));
+        }
+        return Ok(weights);
+    }
+    let mut exposure: HashMap<usize, f64> = indoor.iter().map(|(idx, _)| (*idx, 0.0)).collect();
+    for boundary in &building.boundaries {
+        match (&boundary.interior, &boundary.exterior) {
+            (hares_types::ZoneRef::Modelled(key), hares_types::ZoneRef::Outdoor) => {
+                if let Some((idx, _)) = indoor.iter().find(|(_, zone)| zone.key == *key) {
+                    *exposure.entry(*idx).or_default() += boundary.area_m2;
+                }
+            }
+            (hares_types::ZoneRef::Outdoor, hares_types::ZoneRef::Modelled(key)) => {
+                if let Some((idx, _)) = indoor.iter().find(|(_, zone)| zone.key == *key) {
+                    *exposure.entry(*idx).or_default() += boundary.area_m2;
+                }
+            }
+            _ => {}
+        }
+    }
+    let total: f64 = exposure.values().sum();
+    if total <= 0.0 {
+        if positive_leakage {
+            return Err(HaresError::Dwelling(
+                "the building declares positive whole-building air leakage but no indoor zone has outdoor-facing envelope area to weight it by"
+                    .to_string(),
+            ));
+        }
+        return Ok(exposure.into_keys().map(|idx| (idx, 0.0)).collect());
+    }
+    Ok(exposure
+        .into_iter()
+        .map(|(idx, area)| (idx, area / total))
+        .collect())
 }
 
 pub(crate) fn build_default_solvers(
@@ -1337,6 +1576,7 @@ pub(crate) fn build_default_solvers(
         natural_ventilation,
         site_elevation_m,
         envelope_scales,
+        schedule_column_index,
         interior_lwr_method,
     } = inputs;
     let n_zones = env.zones.len().max(1);
@@ -1639,6 +1879,14 @@ pub(crate) fn build_default_solvers(
         multi_zone: building.is_multi_zone(),
         ..ThermalSolverConfig::new(indoor.id)
     };
+    thermal_cfg.doorways = build_doorway_configs(building, env, schedule_column_index)?;
+    apply_zone_ventilation_config(
+        building,
+        env,
+        indoor.id,
+        schedule_column_index,
+        &mut thermal_cfg,
+    )?;
     for (zone_idx, zone) in env.zones.iter().enumerate() {
         wiring
             .zone_state_indices
@@ -2473,6 +2721,18 @@ pub(crate) fn build_default_solvers(
 
         use hares_input::hpxml::infiltration_geometry::{foundation_top_m, walls_top_m};
         let exterior_ach50 = unit_exterior_ach50(building)?;
+        let multi_zone_weights = if building.is_multi_zone() {
+            let positive_leakage = exterior_ach50.is_some_and(|ach| ach > 0.0)
+                || building
+                    .infiltration_constant_ach
+                    .is_some_and(|ach| ach > 0.0);
+            Some(compute_indoor_infiltration_weights(
+                building,
+                positive_leakage,
+            )?)
+        } else {
+            None
+        };
         let height_above_grade =
             |height: std::result::Result<f64, hares_input::hpxml::HpxmlError>| {
                 height.map_err(|err| HaresError::Dwelling(format!("height above grade: {err}")))
@@ -2486,65 +2746,58 @@ pub(crate) fn build_default_solvers(
                 ))
             })?;
 
-            let method = match (bz.kind, bz.conditioning) {
-                (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Conditioned) => {
-                    if let Some(ach) = building.infiltration_constant_ach {
-                        InfiltrationMethod::Ach { ach }
-                    } else if let Some(ach50) = exterior_ach50 {
+            let method = if let Some(weights) = multi_zone_weights.as_ref()
+                && bz.kind == hares_types::SpaceKind::Indoor
+            {
+                let weight = weights.get(&zone_idx).copied().unwrap_or(0.0);
+                if let Some(ach) = building.infiltration_constant_ach {
+                    InfiltrationMethod::Ach { ach: ach * weight }
+                } else if let Some(ach50_total) = exterior_ach50 {
+                    if weight == 0.0 {
+                        InfiltrationMethod::Ach { ach: 0.0 }
+                    } else {
+                        let volume = bz.volume_m3.ok_or_else(|| {
+                            HaresError::Dwelling(format!(
+                                "indoor zone {} (key '{}') has no volume for per-zone infiltration",
+                                zone_id.0, bz.key
+                            ))
+                        })?;
                         let foundation = if has_vented_crawlspace(building) {
                             FoundationLeakageClass::VentedCrawlspace
                         } else {
                             FoundationLeakageClass::Other
                         };
-                        // The infiltration height the AIM-2 model runs at:
-                        // the declared `<InfiltrationHeight>`, else
-                        // OS-HPXML's estimate (defaults.rb:5789-5856,
-                        // `get_infiltration_height_and_volume`).
                         let h = match building.infiltration_height_m {
                             Some(height_m) => height_m,
-                            None => {
-                                let estimated = hares_input::hpxml::infiltration_geometry::infiltration_height_estimate_m(building).map_err(|err| {
-                                    HaresError::Dwelling(format!("infiltration height: {err}"))
-                                })?;
-                                tracing::debug!(
-                                    infiltration_height_m = estimated,
-                                    "the HPXML declares no InfiltrationHeight; the AIM-2 height is the OpenStudio-HPXML estimate"
-                                );
-                                estimated
-                            }
+                            None => hares_input::hpxml::infiltration_geometry::infiltration_height_estimate_m(building)
+                                .map_err(|err| HaresError::Dwelling(format!("infiltration height: {err}")))?,
                         };
-                        // The flue flag the AIM-2 model runs at: the
-                        // declared element, else OS-HPXML's rule
-                        // (defaults.rb:5096-5132) over the systems'
-                        // post-merge efficiencies.
                         let flue = match building.has_flue_or_chimney {
                             Some(has_flue) => has_flue,
                             None => {
                                 let empty_root = Value::Object(serde_json::Map::new());
                                 let overrides_root = overrides.unwrap_or(&empty_root);
-                                let has_flue =
-                                    super::conversions::flue_or_chimney_in_conditioned_space(
-                                        env,
-                                        building,
-                                        equipment_specs,
-                                        overrides_root,
-                                    )?;
-                                tracing::debug!(
-                                    has_flue,
-                                    "the HPXML declares no HasFlueOrChimneyInConditionedSpace; the AIM-2 flue flag is the OpenStudio-HPXML rule over the resolved heating systems and water heaters"
-                                );
-                                has_flue
+                                super::conversions::flue_or_chimney_in_conditioned_space(
+                                    env,
+                                    building,
+                                    equipment_specs,
+                                    overrides_root,
+                                )?
                             }
                         };
                         let shielding = shielding_of()?;
-                        aim2_record = Some(crate::resolved::Aim2Defaults {
-                            height_m: h,
-                            has_flue: flue,
-                            shielding,
-                        });
+                        if aim2_record.is_none() {
+                            aim2_record = Some(crate::resolved::Aim2Defaults {
+                                height_m: h,
+                                has_flue: flue,
+                                shielding,
+                            });
+                        }
+                        let ach50 =
+                            ach50_total * weight * (building.conditioned_volume_m3 / volume);
                         let coeffs = aim2_coefficients_from_ach50(&Aim2Params {
                             ach50,
-                            volume_m3: building.conditioned_volume_m3,
+                            volume_m3: volume,
                             infiltration_height_m: h,
                             foundation,
                             shielding,
@@ -2553,59 +2806,147 @@ pub(crate) fn build_default_solvers(
                             n_i: N_I_DEFAULT,
                             floors_above_grade: building.floors_above_grade,
                         });
-
-                        #[cfg(feature = "observe")]
-                        tracing::info!(
-                            target: "observe",
-                            zone_type = "conditioned",
-                            ?shielding,
-                            ?terrain,
-                            zone_idx,
-                            c_s = coeffs.c_s,
-                            c_w = coeffs.c_w,
-                            shelter_coeff = coeffs.shelter_coeff,
-                            n_i = coeffs.n_i,
-                            "conditioned zone AIM-2 infiltration coefficients"
-                        );
-
                         InfiltrationMethod::AshraeWindStack {
                             c_s: coeffs.c_s,
                             c_w: coeffs.c_w,
                             shielding_coeff: coeffs.shelter_coeff,
                             n_i: coeffs.n_i,
                         }
-                    } else {
-                        return Err(HaresError::Dwelling(
-                            "the building declares no air infiltration measurement and no \
+                    }
+                } else if bz.conditioning == hares_types::Conditioning::Unconditioned {
+                    InfiltrationMethod::Ach { ach: 0.0 }
+                } else {
+                    return Err(HaresError::Dwelling(
+                        "the building declares no air infiltration measurement and no \
+                         constant air changes rate: OS-HPXML errors on the missing \
+                         measurement (airflow.rb:124, 'Could not find air infiltration \
+                         measurement.'); declare an infiltration measurement (ACH, CFM, \
+                         ELA or SLA) or a constant ACH"
+                            .into(),
+                    ));
+                }
+            } else {
+                match (bz.kind, bz.conditioning) {
+                    (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Conditioned) => {
+                        if let Some(ach) = building.infiltration_constant_ach {
+                            InfiltrationMethod::Ach { ach }
+                        } else if let Some(ach50) = exterior_ach50 {
+                            let foundation = if has_vented_crawlspace(building) {
+                                FoundationLeakageClass::VentedCrawlspace
+                            } else {
+                                FoundationLeakageClass::Other
+                            };
+                            // The infiltration height the AIM-2 model runs at:
+                            // the declared `<InfiltrationHeight>`, else
+                            // OS-HPXML's estimate (defaults.rb:5789-5856,
+                            // `get_infiltration_height_and_volume`).
+                            let h = match building.infiltration_height_m {
+                                Some(height_m) => height_m,
+                                None => {
+                                    let estimated = hares_input::hpxml::infiltration_geometry::infiltration_height_estimate_m(building).map_err(|err| {
+                                    HaresError::Dwelling(format!("infiltration height: {err}"))
+                                })?;
+                                    tracing::debug!(
+                                        infiltration_height_m = estimated,
+                                        "the HPXML declares no InfiltrationHeight; the AIM-2 height is the OpenStudio-HPXML estimate"
+                                    );
+                                    estimated
+                                }
+                            };
+                            // The flue flag the AIM-2 model runs at: the
+                            // declared element, else OS-HPXML's rule
+                            // (defaults.rb:5096-5132) over the systems'
+                            // post-merge efficiencies.
+                            let flue = match building.has_flue_or_chimney {
+                                Some(has_flue) => has_flue,
+                                None => {
+                                    let empty_root = Value::Object(serde_json::Map::new());
+                                    let overrides_root = overrides.unwrap_or(&empty_root);
+                                    let has_flue =
+                                        super::conversions::flue_or_chimney_in_conditioned_space(
+                                            env,
+                                            building,
+                                            equipment_specs,
+                                            overrides_root,
+                                        )?;
+                                    tracing::debug!(
+                                        has_flue,
+                                        "the HPXML declares no HasFlueOrChimneyInConditionedSpace; the AIM-2 flue flag is the OpenStudio-HPXML rule over the resolved heating systems and water heaters"
+                                    );
+                                    has_flue
+                                }
+                            };
+                            let shielding = shielding_of()?;
+                            aim2_record = Some(crate::resolved::Aim2Defaults {
+                                height_m: h,
+                                has_flue: flue,
+                                shielding,
+                            });
+                            let coeffs = aim2_coefficients_from_ach50(&Aim2Params {
+                                ach50,
+                                volume_m3: building.conditioned_volume_m3,
+                                infiltration_height_m: h,
+                                foundation,
+                                shielding,
+                                terrain,
+                                has_flue: flue,
+                                n_i: N_I_DEFAULT,
+                                floors_above_grade: building.floors_above_grade,
+                            });
+
+                            #[cfg(feature = "observe")]
+                            tracing::info!(
+                                target: "observe",
+                                zone_type = "conditioned",
+                                ?shielding,
+                                ?terrain,
+                                zone_idx,
+                                c_s = coeffs.c_s,
+                                c_w = coeffs.c_w,
+                                shelter_coeff = coeffs.shelter_coeff,
+                                n_i = coeffs.n_i,
+                                "conditioned zone AIM-2 infiltration coefficients"
+                            );
+
+                            InfiltrationMethod::AshraeWindStack {
+                                c_s: coeffs.c_s,
+                                c_w: coeffs.c_w,
+                                shielding_coeff: coeffs.shelter_coeff,
+                                n_i: coeffs.n_i,
+                            }
+                        } else {
+                            return Err(HaresError::Dwelling(
+                                "the building declares no air infiltration measurement and no \
                              constant air changes rate: OS-HPXML errors on the missing \
                              measurement (airflow.rb:124, 'Could not find air infiltration \
                              measurement.'); declare an infiltration measurement (ACH, CFM, \
                              ELA or SLA) or a constant ACH"
-                                .into(),
-                        ));
+                                    .into(),
+                            ));
+                        }
                     }
-                }
-                (hares_types::SpaceKind::Attic, _) => attic_infiltration_method(
-                    bz,
-                    || height_above_grade(walls_top_m(building)),
-                    weather_avgs.wsf,
-                    shielding_of,
-                    terrain,
-                    zone_idx,
-                )?,
-                (hares_types::SpaceKind::Garage, _) => garage_infiltration_method(
-                    bz,
-                    exterior_ach50,
-                    height_above_grade(foundation_top_m(building))?,
-                    shielding_of,
-                    terrain,
-                    zone_idx,
-                )?,
-                (hares_types::SpaceKind::Foundation, _) => {
-                    foundation_infiltration_method(bz, weather_avgs.wsf)?
-                }
-                (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Unconditioned) => {
-                    continue;
+                    (hares_types::SpaceKind::Attic, _) => attic_infiltration_method(
+                        bz,
+                        || height_above_grade(walls_top_m(building)),
+                        weather_avgs.wsf,
+                        shielding_of,
+                        terrain,
+                        zone_idx,
+                    )?,
+                    (hares_types::SpaceKind::Garage, _) => garage_infiltration_method(
+                        bz,
+                        exterior_ach50,
+                        height_above_grade(foundation_top_m(building))?,
+                        shielding_of,
+                        terrain,
+                        zone_idx,
+                    )?,
+                    (hares_types::SpaceKind::Foundation, _) => {
+                        foundation_infiltration_method(bz, weather_avgs.wsf)?
+                    }
+                    (hares_types::SpaceKind::Indoor, hares_types::Conditioning::Unconditioned) => {
+                        continue;
+                    }
                 }
             };
 
@@ -2628,10 +2969,39 @@ pub(crate) fn build_default_solvers(
             hares_physics::duct_model::MechanicalVentilationDirection::Balanced;
     }
     if let Some(vent_spec) = equipment_specs.iter().find(|s| s.name == "Ventilation Fan") {
+        let typed_zone = vent_spec
+            .typed_config
+            .as_ref()
+            .and_then(|tc| tc.typed::<hares_equipment::VentilationConfig>().ok())
+            .and_then(|cfg| cfg.zone_id);
+        let param_zone = vent_spec
+            .parameters
+            .get("zone_id")
+            .and_then(Value::as_u64)
+            .and_then(|value| u16::try_from(value).ok());
+        let vent_zone = if let Some(zone_id) = typed_zone.or(param_zone) {
+            ZoneId(zone_id)
+        } else if let Some(key) = vent_spec.zone_key.as_ref() {
+            let idx = building.zone_index_by_key(key).ok_or_else(|| {
+                HaresError::Dwelling(format!("Ventilation Fan references unknown zone '{}'", key))
+            })?;
+            ZoneId(u16::try_from(idx + 1).map_err(|_| {
+                HaresError::Dwelling(format!("zone '{}' id exceeds the u16 zone range", key))
+            })?)
+        } else {
+            indoor.id
+        };
         let applied = if let Some(ref tc) = vent_spec.typed_config {
             match tc.typed::<hares_equipment::VentilationConfig>() {
                 Ok(cfg) => {
-                    thermal_cfg.ventilation_flow_m3_s = cfg.flow_rate_m3_s;
+                    if vent_zone == indoor.id {
+                        thermal_cfg.ventilation_flow_m3_s = cfg.flow_rate_m3_s;
+                    } else {
+                        thermal_cfg
+                            .ventilation
+                            .zone_flow_m3_s
+                            .insert(vent_zone, cfg.flow_rate_m3_s);
+                    }
                     thermal_cfg.ventilation.balanced = cfg.resolved_balanced();
                     thermal_cfg.ventilation.mechanical_direction =
                         cfg.resolved_mechanical_direction();
@@ -2654,6 +3024,18 @@ pub(crate) fn build_default_solvers(
         };
         if !applied {
             apply_raw_ventilation_params(&vent_spec.parameters, &mut thermal_cfg);
+            if vent_zone != indoor.id {
+                let flow = vent_spec
+                    .parameters
+                    .get("flow_rate_m3_s")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(0.0);
+                thermal_cfg.ventilation_flow_m3_s = 0.0;
+                thermal_cfg
+                    .ventilation
+                    .zone_flow_m3_s
+                    .insert(vent_zone, flow);
+            }
         }
     }
 
@@ -3218,6 +3600,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -3281,6 +3668,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -3626,6 +4016,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -3808,6 +4199,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -3846,6 +4238,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut annual_warnings,
@@ -4075,6 +4468,7 @@ mod tests {
                 overrides: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method,
                 natural_ventilation: None,
             },
@@ -4474,6 +4868,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -4532,6 +4927,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -4585,6 +4981,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -4994,6 +5391,7 @@ mod tests {
                     natural_ventilation: None,
                     site_elevation_m: 0.0,
                     envelope_scales: &hares_input::EnvelopeScales::default(),
+                    schedule_column_index: &std::collections::HashMap::new(),
                     interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
                 },
                 warnings,
@@ -5234,6 +5632,11 @@ mod tests {
             ventilation_sla,
             height_m,
             hpxml_location: location.map(str::to_string),
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -5869,6 +6272,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: "Wall1".to_string(),
@@ -5945,6 +6353,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         let boundary_inputs = vec![BoundaryInput {
@@ -6123,6 +6534,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: "Wall1".to_string(),
@@ -6199,6 +6615,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         let boundary_inputs = vec![BoundaryInput {
@@ -6777,6 +7196,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
             },
             &mut warnings,
@@ -6921,6 +7341,11 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
                     key: hares_types::ZoneKey::from("attic"),
@@ -6937,6 +7362,11 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
             ],
             // Floor1 of BEopt_example.xml: Floor type, interior = living
@@ -7017,6 +7447,9 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         // Production resolves an attic exterior zone to ExteriorTarget::Zone
@@ -7278,6 +7711,11 @@ occupancy = 1.0
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: skylight_id.to_string(),
@@ -7368,6 +7806,9 @@ occupancy = 1.0
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         building.windows.push(Window {
@@ -7616,6 +8057,11 @@ occupancy = 1.0
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: window_id.to_string(),
@@ -7706,6 +8152,9 @@ occupancy = 1.0
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         // r_glass and film resistances from the E+ Step 1 polynomial for U=1.8.
@@ -7928,6 +8377,11 @@ occupancy = 1.0
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: window_id.to_string(),
@@ -8018,6 +8472,9 @@ occupancy = 1.0
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         // NFRC conditions: moderate wind (2 m/s), moderate ΔT.
@@ -8239,6 +8696,11 @@ occupancy = 1.0
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: window_id.to_string(),
@@ -8329,6 +8791,9 @@ occupancy = 1.0
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         // High wind (15 m/s) — boundary_input still carries E+ polynomial values.
@@ -8571,6 +9036,7 @@ occupancy = 1.0
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -8724,6 +9190,11 @@ occupancy = 1.0
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
@@ -8928,6 +9399,7 @@ occupancy = 1.0
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: method,
             },
             &mut warnings,

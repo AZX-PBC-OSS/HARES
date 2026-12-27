@@ -443,6 +443,7 @@ fn nightly_strategy_keeps_ev_charged_through_a_sustained_cold_snap() {
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, Some(overrides), 100, None),
+        zone_manifest: None,
     };
     SimulationEngine::new()
         .run(config)
@@ -517,6 +518,7 @@ fn cold_ev_run(days: i64, overrides: serde_json::Value) -> ColdEvRun {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     SimulationEngine::new()
         .run(config)
@@ -832,6 +834,7 @@ fn override_keyed_by_unknown_equipment_name_errors_loudly() {
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, Some(overrides), 100, None),
+        zone_manifest: None,
     };
     let err = SimulationEngine::new()
         .run(config)
@@ -939,6 +942,7 @@ fn override_keyed_by_spec_handled_outside_registry_errors_loudly() {
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, Some(overrides), 100, None),
+        zone_manifest: None,
     };
     let err = SimulationEngine::new()
         .run(config)
@@ -983,6 +987,7 @@ fn non_object_overrides_payload_fails_the_build_loudly() {
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 100, None),
+        zone_manifest: None,
     };
 
     // Control: the identical build with no overrides payload must succeed —

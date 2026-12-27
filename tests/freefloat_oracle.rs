@@ -116,6 +116,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -520,7 +521,8 @@ mod tests {
                     n_i,
                 } => {
                     eprintln!(
-                        "    Zone {:?}: ASHRAE c_s={:.10}, c_w={:.10}, shelter={:.6}, n_i={:.2}",
+                        "    Zone {:?
+}: ASHRAE c_s={:.10}, c_w={:.10}, shelter={:.6}, n_i={:.2}",
                         zone_id, c_s, c_w, shielding_coeff, n_i
                     );
                 }
@@ -530,12 +532,17 @@ mod tests {
                     wind_coeff,
                 } => {
                     eprintln!(
-                        "    Zone {:?}: ELA ela={:.6} m², stack={:.10}, wind={:.10}",
+                        "    Zone {:?
+}: ELA ela={:.6} m², stack={:.10}, wind={:.10}",
                         zone_id, ela_m2, stack_coeff, wind_coeff
                     );
                 }
                 hares_envelope::InfiltrationMethod::Ach { ach } => {
-                    eprintln!("    Zone {:?}: ACH={:.4}", zone_id, ach);
+                    eprintln!(
+                        "    Zone {:?
+}: ACH={:.4}",
+                        zone_id, ach
+                    );
                 }
             }
         }

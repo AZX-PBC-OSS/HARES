@@ -543,6 +543,7 @@ fn kiva_fixture_config(hpxml: &str, simulation_toml: &str) -> hares_core::Dwelli
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: hares_core::DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     }
 }
 
