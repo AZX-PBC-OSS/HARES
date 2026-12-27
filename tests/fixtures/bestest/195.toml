@@ -207,6 +207,12 @@ id = "floor"
 boundary_type = "Floor"
 area_m2 = 48.0
 tilt_deg = 180.0
+# The ground-facing floor never enters the exterior-surface list, so these
+# optics are the interior face's: ASHRAE 140 5.2.3.2.1's interior IR
+# emittance 0.1 on all interior surfaces, and the adjudicated interior
+# floor absorptance 0.6 (numerically invariant here: no windows, no gains).
+solar_absorptance = 0.6
+emittance = 0.1
 interior_zone = "Conditioned"
 exterior_zone = "Ground"
 

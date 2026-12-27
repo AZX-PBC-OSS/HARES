@@ -481,8 +481,7 @@ impl GroundSystem {
     /// input vector the raw ZOH step advanced against. Column coupling
     /// corrections are separate end-of-step external exchanges, so the
     /// ground-face integral remains exact for the raw step in every supported
-    /// coupling configuration; `PerStepTarp` is rejected at construction
-    /// because its diagonal operator changes the HARES trajectory itself.
+    /// coupling configuration.
     pub(crate) fn advance(
         &mut self,
         x_prev: &DVector<f64>,

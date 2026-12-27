@@ -11,12 +11,21 @@ use std::path::Path;
 #[derive(Debug, Deserialize)]
 struct FixtureConfig {
     boundaries: Option<Vec<BoundaryConfig>>,
+    windows: Option<Vec<WindowConfig>>,
 }
 
 #[derive(Debug, Deserialize)]
 struct BoundaryConfig {
     id: String,
+    solar_absorptance: Option<f64>,
+    emittance: Option<f64>,
     material_layers: Vec<MaterialLayerConfig>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WindowConfig {
+    u_factor_w_m2_k: f64,
+    shgc: f64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -333,6 +342,93 @@ fn lightweight_floor_timber_matches_standard_capacitance_and_resistance() {
             1e-9,
             &format!("{case}: assembled floor full-stack capacitance"),
         );
+    }
+}
+
+/// ASHRAE 140's opaque radiative properties. The Case 600 family (Table
+/// 5-2 and 140-2023 Section 7's fabric tables) declares solar absorptance
+/// 0.6 and IR emittance 0.9 on every opaque boundary. The in-depth pair
+/// declares exterior solar absorptance 0.1 on the above-grade walls and
+/// roof (ASHRAE 140-2017 Table B1-3), with the pair's IR emittance: 0.1 on
+/// every face of Case 195 (5.2.3.2.1/5.2.3.4.1) and 0.9 on every face of
+/// Case 395. The floor's declared optics are its interior face's - a
+/// ground-facing floor never enters the exterior-surface list, so its
+/// ground side reads the ground driver, not the sky - so every floor
+/// absorbs at the adjudicated interior 0.6, with the standard's interior
+/// emittance 0.1 on Case 195's floor alone.
+fn expected_boundary_optics(case: &str, boundary: &BoundaryConfig) -> (f64, f64) {
+    let is_floor = boundary.id == "floor";
+    match (case, is_floor) {
+        ("195", true) => (0.6, 0.1),
+        ("195", false) => (0.1, 0.1),
+        ("395", false) => (0.1, 0.9),
+        _ => (0.6, 0.9),
+    }
+}
+
+/// Every active fixture declares the standard's boundary optics explicitly
+/// (no silent 0.70/0.90 fallbacks) and the transparent fixtures keep the
+/// calculated clear double-pane glazing values: U 3.0 W/(m2 K) and the
+/// fixture's rounded SHGC 0.769 (Table 5-11 prints 0.76989). A dropped floor optic falls back
+/// to the EnergyPlus defaults (absorptance 0.70, emittance 0.90) and
+/// distorts the interior shortwave split and the star-mesh radiation
+/// without any assembly error.
+#[test]
+fn active_fixtures_declare_standard_boundary_optics_and_glazing() {
+    for case in ACTIVE_CASES {
+        let path = fixture_root().join(format!("{case}.toml"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read fixture {case}: {err}"));
+        let config: FixtureConfig = toml::from_str(&text)
+            .unwrap_or_else(|err| panic!("failed to parse {case}.toml: {err}"));
+        let boundaries = config
+            .boundaries
+            .expect("fixture must declare [[boundaries]]");
+        for boundary in &boundaries {
+            let (absorptance, emittance) = expected_boundary_optics(case, boundary);
+            assert_eq!(
+                boundary.solar_absorptance,
+                Some(absorptance),
+                "{case}: boundary {} carries solar_absorptance {:?}, not the standard's {absorptance}",
+                boundary.id,
+                boundary.solar_absorptance
+            );
+            assert_eq!(
+                boundary.emittance,
+                Some(emittance),
+                "{case}: boundary {} carries emittance {:?}, not the standard's {emittance}",
+                boundary.id,
+                boundary.emittance
+            );
+        }
+
+        // The windowless in-depth controls declare no windows at all; the
+        // eight transparent fixtures pin the calculated clear double-pane
+        // pair (ASHRAE 140 Table 5-11) on every window.
+        if matches!(case, "195" | "395") {
+            assert!(
+                config.windows.is_none_or(|windows| windows.is_empty()),
+                "{case}: the windowless in-depth control declares no [[windows]]"
+            );
+            continue;
+        }
+        let windows = config
+            .windows
+            .unwrap_or_else(|| panic!("{case}: the transparent fixture must declare [[windows]]"));
+        assert!(
+            !windows.is_empty(),
+            "{case}: the transparent fixture declares at least one window"
+        );
+        for window in &windows {
+            assert_eq!(
+                window.u_factor_w_m2_k, 3.0,
+                "{case}: ASHRAE 140 Table 5-11's calculated double-pane U-factor is 3.0"
+            );
+            assert_eq!(
+                window.shgc, 0.769,
+                "{case}: the fixture's rounded Table 5-11 double-pane SHGC is 0.769"
+            );
+        }
     }
 }
 

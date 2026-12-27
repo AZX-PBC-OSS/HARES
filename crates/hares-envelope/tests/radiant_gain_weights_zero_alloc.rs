@@ -25,8 +25,8 @@ use std::time::Duration;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    AirflowControl, BoundaryCategory, ExteriorSurfaceInfo, FilmCoefficientModel,
-    InfiltrationMethod, InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
+    AirflowControl, BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod,
+    InteriorLwrZoneConfig, InteriorSurfaceInfo, MechanicalVentilationParams,
     NaturalVentilationConfig, NaturalVentilationPolicy, OutputMapping, StateSpaceModel,
     StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
 };
@@ -272,9 +272,7 @@ fn make_solver(
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
-        film_coefficient_model: FilmCoefficientModel::default(),
-        interior_convection_injections: Vec::new(),
-        floor_buoyancy_surfaces: Vec::new(),
+        interior_convection_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),
@@ -449,9 +447,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
-        film_coefficient_model: FilmCoefficientModel::default(),
-        interior_convection_injections: Vec::new(),
-        floor_buoyancy_surfaces: Vec::new(),
+        interior_convection_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),
@@ -513,9 +509,7 @@ fn make_ground_airflow_solver(
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
-        film_coefficient_model: FilmCoefficientModel::default(),
-        interior_convection_injections: Vec::new(),
-        floor_buoyancy_surfaces: Vec::new(),
+        interior_convection_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),

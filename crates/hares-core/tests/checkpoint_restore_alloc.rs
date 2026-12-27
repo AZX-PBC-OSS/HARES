@@ -839,12 +839,13 @@ fn tick_checkpoint_serialization_allocates_only_output_buffers() {
 
 /// Report-carrying checkpoints add row streams whose size varies with the
 /// dwelling's report columns as well as its equipment; the same capacity tiers
-/// must cover both codecs in one allocation.
+/// must cover both codecs in one allocation. The tiers are measured on the
+/// live tree after the two-sided StarMesh interior TARP projection.
 const KIVA_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
     ("base.xml", 20 * 1024, 10 * 1024),
     ("base-pv.xml", 22 * 1024 + 512, 12 * 1024),
     ("base-misc-loads-large-uncommon.xml", 32 * 1024, 16 * 1024),
-    ("base-hvac-multiple.xml", 49 * 1024, 30 * 1024),
+    ("base-hvac-multiple.xml", 49 * 1024, 28 * 1024),
 ];
 
 const BASE_KIVA_REPORT_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\

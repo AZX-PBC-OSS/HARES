@@ -1522,32 +1522,21 @@ the references' differing scopes.
   HPXML Floor element takes it from `FloorOrCeiling` (a floor faces
   down, 180; the attic ceiling faces up, 0), so a floor over a garage,
   crawlspace, or another unit reaches the reduced branch and the
-  interior beam distribution. Production pins
-  `FilmCoefficientModel::AshraeSimple`
-  (`crates/hares-core/src/dwelling/solver_builder.rs:1248`), so the
-  per-step TARP correction is wired but not enabled in production
-  (`solver_builder.rs:1249-1252`) and nothing adds
-  `delta_h = h_tarp - h_static` today; when the model is enabled, the
-  correction adds it on top wherever TARP at the actual difference
-  exceeds the frozen value (stepping.rs `apply_convection_forcing`).
-  The enum's `#[default]` derive sat on `PerStepTarp`
-  (`crates/hares-envelope/src/thermal_solver/config.rs:623-624`), a
-  library-level default the production wiring overrides: the derive was
-  live and consumed, so a consumer constructing the solver config
-  through `Default` re-enabled the model production disables, and the
-  enum's docstring still advertised the per-step form as the default
-  going forward. The branch carrying this entry re-points the derive at
-  `AshraeSimple`, the production state, and the docstring now describes
-  it; nothing moves with the re-pointing, because the correction needs
-  a non-empty `interior_convection_injections` and every `Default`
-  consumer in the tree passes an empty one.
+  interior beam distribution. Production now uses the unified two-sided
+  StarMesh Schur/Norton interior TARP projection (`InteriorConvectionSurface`,
+  `InteriorConvectionPrepared`, and `solve_interior_tarp_convection`), which
+  corrects `delta_h = h_live - h_static` for both signs of the surface-air
+  difference on every conditioned interior RC surface; the frozen ASHRAE
+  Simple values remain the A-matrix baseline. The experimental
+  `PerStepTarp` enum, diagonal injection records, and legacy sandwich
+  operator are retired.
 - **Justification:** on vertical surfaces the two frozen forms agree
   (3.076 against TARP's 1.31·12.9^(1/3) = 3.0723, 0.12%), so the choice
   of baseline is invisible there. On horizontal and tilted surfaces the
   two frozen forms disagree by up to 2x (the reduced horizontal: 0.948
-  against 1.782), and the correction only ever adds conductance. The
-  geometric direction rule puts the winter ceiling in the enhanced
-  class, E+'s own per-step branch for the heating regime, where the
+  against 1.782), and the unified correction applies either sign of the
+  conductance difference. The geometric direction rule puts the winter ceiling
+  in the enhanced class, E+'s own per-step branch for the heating regime, where the
   earlier rule kept the reduced value. The static film is the
   A-matrix's linearization baseline, and the ASHRAE Simple table is a
   defensible baseline: it is EnergyPlus's own default inside convection
@@ -1574,10 +1563,10 @@ the references' differing scopes.
   gain -277.7 to -221.1 W against OCHRE's -239.6 W; on the summer oracle
   the same move is the attic mean 29.47 to 29.30 against OCHRE's 28.96
   (the hot bias +0.51 to +0.34 °C) with the MAE 0.899 to 0.563, and on
-  the spring oracle the MAE 0.791 to 0.589. Enabling the per-step TARP
-  model instead (the OS-HPXML-literal form, disabled in production)
-  moves the attic 0.03 °C and no further (the 2026-10-08 triage
-  measurement). The floor
+  the spring oracle the MAE 0.791 to 0.589. The retired explicit per-step
+  TARP path's historical measurement moved the attic 0.03 C and no further
+  (the 2026-10-08 triage measurement); the current production path is the
+  unified two-sided projection described above. The floor
   coupling's frozen films therefore contribute at most about 0.14 °C of
   the conditioned-attic winter cold bias on the two boundaries probed
   (the deck's attic face and the attic floor; the slab's conditioned
@@ -2643,7 +2632,7 @@ the references' differing scopes.
   `frame_golden compare-all` (default and `-F dst`), and the OCHRE parity
   suite.
 
-## D-049: The StarMesh slab surface is injected exactly and upward floor buoyancy is a conservative projection
+## D-049: The StarMesh surface injection is exact and interior convection is a conservative projection
 
 - **Quantity:** how a slab's absorbed solar and radiant gain reach the
   reduced zone network, and the interior convection on a floor warmer than
@@ -2656,8 +2645,8 @@ the references' differing scopes.
   radiative conductance `G_rad = h_rad(e) * A` (about `5.143 * A` at the
   default 0.9 emissivity) that the divider ignored, and its upward floor
   convection never engaged.
-- **HARES behavior (since this change):** an eligible `BoundaryType::Slab`
-  surface with interior wiring in StarMesh mode receives the exact
+- **HARES behavior (original slab projection):** an eligible
+  `BoundaryType::Slab` surface with interior wiring in StarMesh mode receives the exact
   Schur/Norton injection of its floating surface node
   (`BuildingRC::surface_schur_maps`): one `G_FF` LU factorization per
   component and one solve per mapped surface at assembly yield
@@ -2677,7 +2666,10 @@ the references' differing scopes.
   unconditioned slabs, and the synthetic BESTEST `Floor` boundaries keep the
   established divider. Design-day window solar follows the same prepared
   interior distribution, and design-day sizing applies the projection and
-  ideal-capacity fold against a scratch solver.
+  ideal-capacity fold against a scratch solver. The current implementation
+  generalizes that projection to every conditioned interior RC surface and
+  both signs of `delta_h` through the unified two-sided StarMesh TARP decision
+  recorded in `docs/PHYSICS_DECISIONS.md`.
 - **Justification:** class (b) with a class (a) component. The omitted
   radiation path and the never-engaged upward convection were HARES defects;
   the deeper upstream reference is EnergyPlus's full surface convection
@@ -2696,9 +2688,9 @@ the references' differing scopes.
   `crates/hares-envelope/src/boundary_rc.rs` and `rc_network.rs` (the Schur
   map KCL, `sum(W_I) + sum(W_E) = 1`, and isolated-star handling),
   `crates/hares-core/src/dwelling/solver_builder.rs`
-  (`star_mesh_slab_wires_exact_schur_injection_and_floor_buoyancy`,
+  (`star_mesh_slab_wires_exact_schur_injection_and_interior_convection`,
   `two_conditioned_slabs_carry_cross_surface_coupling`,
-  `exact_schur_and_buoyancy_are_limited_to_star_mesh_slabs`),
+  `exact_schur_and_interior_convection_cover_conditioned_rc_surfaces`),
   `crates/hares-envelope/tests/thermal_pathway_physics.rs` (the First-Law
   identity, warm/cold regimes, `floor_heat_gain_includes_the_projected_upward_flux`,
   and `cooling_design_day_applies_solar_driven_floor_buoyancy`),
@@ -3827,8 +3819,10 @@ the references' differing scopes.
   exponential-backward-Euler operator". Eliminated-skin damping above the
   0.15 dimensionless feedback-gain threshold is routed through the same
   column operator with the current node temperature as its driving
-  temperature, so it remains zero at its fixed point; the experimental
-  `PerStepTarp` diagonal correction keeps the legacy combined diagonal solve.
+  temperature, so it remains zero at its fixed point. The explicit
+  per-step TARP diagonal path is retired; every state-dependent conductance
+  coupling rides the column operator, while interior TARP convection uses its
+  conservative surface-to-zone input transfer.
 - **Justification:** class (b) at the root: HARES's previous per-step blend
   rode the zone air row's post-step diagonal, left every surface row
   integrating against a partially coupled air node within the step, and
@@ -3849,7 +3843,7 @@ the references' differing scopes.
   exterior-skin share, and interior ScriptF longwave) alongside the prepare
   build's full non-HVAC port input vector (convective, radiant, and shortwave
   port contributions across every input column, less the HVAC categories) and
-  the previous integrate's full-column late-arrival delta; floor-buoyancy
+  the previous integrate's full-column late-arrival delta; interior-convection
   capacity folds read the prepared-plus-late background. The dwelling
   pipeline refreshes the prepared non-HVAC port background to the current
   ports before thermal equipment runs; the legacy pipeline retains the
@@ -3861,7 +3855,7 @@ the references' differing scopes.
   solve to the refresh, which owns the open-window delivery latch that closes
   the windows and re-solves once when ideal delivery is available, and
   same-step repeated solves reuse target-independent scalar-tail gain and
-  single-surface floor-buoyancy response/fold coefficients by exact cache. The heater staging refresh advances compressor
+  single-surface interior-convection response/fold coefficients by exact cache. The heater staging refresh advances compressor
   availability hysteresis before staging a late ideal request.
   The ten active BESTEST cases are re-measured on the combined tree after
   the gross 21.6 m2 south wall and rural terrain fixture corrections: Case

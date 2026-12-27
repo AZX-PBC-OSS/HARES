@@ -3,8 +3,7 @@
 //! The step-start doorway conductance is frozen once per step. The doorway
 //! heat injections `f_e = h_e * (T_b - T_a)` enter the zone sensible input
 //! columns and are solved exactly against the live fixed coupling operator
-//! (full-column Woodbury or the experimental PerStepTarp diagonal path) via
-//! the small `E x E` system
+//! (full-column Woodbury) via the small `E x E` system
 //!
 //! ```text
 //! (I - H * D * G) f = H * D * base
@@ -96,7 +95,7 @@ impl ThermalSolver {
             self.last_mixing.clone_from(&self.doorway_mixing_save_buf);
         }
         self.invalidate_doorway_operator();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
     }
 
     /// Evaluates every configured doorway's Brown and Solvason flow at the
@@ -156,7 +155,7 @@ impl ThermalSolver {
             )?;
         }
         self.invalidate_doorway_operator();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
         Ok(())
     }
 
@@ -192,33 +191,18 @@ impl ThermalSolver {
             )?;
         }
         self.invalidate_doorway_operator();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
         Ok(())
     }
 
     /// Linear response of the active fixed coupling operator to a raw state
-    /// vector perturbation: identity when uncoupled, `(I + D)^-1 v` for the
-    /// PerStepTarp diagonal path, and the full-column Woodbury response
-    /// otherwise.
+    /// vector perturbation: identity when uncoupled and the full-column
+    /// Woodbury response otherwise.
     pub(super) fn fixed_linear_response_into(
         &mut self,
         input: &nalgebra::DVector<f64>,
         out: &mut nalgebra::DVector<f64>,
     ) -> std::result::Result<(), HaresError> {
-        if !self.diag_coupling_buf.is_empty() {
-            // The caller's operator build froze the step-start forcing. Only
-            // the diagonal divisors are needed for this linear response.
-            let n = self.model.state_dim();
-            for row in 0..n {
-                let d = self.balance_d_agg[row];
-                out[row] = if d != 0.0 {
-                    input[row] / (1.0 + d)
-                } else {
-                    input[row]
-                };
-            }
-            return Ok(());
-        }
         if self.coupling_buf.is_empty() || self.coupling_is_inert {
             out.copy_from(input);
             return Ok(());
@@ -265,11 +249,8 @@ impl ThermalSolver {
         if self.doorway_response_buf.len() != n_states {
             self.doorway_response_buf = nalgebra::DVector::zeros(n_states).into();
         }
-        let has_diag = !self.diag_coupling_buf.is_empty();
-        let column_coupled = !has_diag && !self.coupling_buf.is_empty() && !self.coupling_is_inert;
-        if has_diag {
-            self.build_legacy_couplings()?;
-        } else if column_coupled {
+        let column_coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
+        if column_coupled {
             self.factor_woodbury_couplings(
                 false,
                 false,
@@ -375,28 +356,14 @@ impl ThermalSolver {
     }
 
     /// Combined fixed plus doorway affine step from an uncoupled raw state
-    /// `raw = N x + B u`, using the current state for the PerStepTarp
-    /// diagonal forcing.
+    /// `raw = N x + B u`.
     pub(super) fn combined_step_from_raw_into(
         &mut self,
         raw: &nalgebra::DVector<f64>,
         out: &mut nalgebra::DVector<f64>,
     ) -> std::result::Result<(), HaresError> {
         self.ensure_doorway_operator()?;
-        if !self.diag_coupling_buf.is_empty() {
-            self.build_legacy_couplings()?;
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_with_identity_coupling_from_rhs_into_scratch(
-                &self.x,
-                raw,
-                out,
-                &self.legacy_coupling_buf,
-                &mut self.balance_d_agg,
-            );
-        } else if self.coupling_buf.is_empty() || self.coupling_is_inert {
+        if self.coupling_buf.is_empty() || self.coupling_is_inert {
             out.copy_from(raw);
         } else {
             self.factor_woodbury_couplings(
@@ -535,11 +502,8 @@ impl ThermalSolver {
         if self.doorway_raw_buf.len() != n_states {
             self.doorway_raw_buf = nalgebra::DVector::zeros(n_states).into();
         }
-        let has_diag = !self.diag_coupling_buf.is_empty();
-        // The integrate step already built the legacy forcing before swapping
-        // `self.x` to the next state. Rebuilding here would corrupt the
-        // step-start affine term with post-step temperatures.
-        if !has_diag && !self.coupling_buf.is_empty() && !self.coupling_is_inert {
+        let column_coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
+        if column_coupled {
             self.factor_woodbury_couplings(
                 false,
                 false,
@@ -559,24 +523,7 @@ impl ThermalSolver {
             };
             model.b_eff().mul_to(u, &mut ext);
         }
-        if has_diag {
-            for row in 0..n_states {
-                let d = self.balance_d_agg[row];
-                if d != 0.0 {
-                    ext[row] /= 1.0 + d;
-                    internal[row] /= 1.0 + d;
-                }
-            }
-            for &(idx, d, forcing) in &self.legacy_coupling_buf {
-                affine[idx] += forcing - d * x_prev[idx];
-            }
-            for row in 0..n_states {
-                let d = self.balance_d_agg[row];
-                if d != 0.0 {
-                    affine[row] /= 1.0 + d;
-                }
-            }
-        } else if !self.coupling_buf.is_empty() && !self.coupling_is_inert {
+        if column_coupled {
             let result: std::result::Result<(), HaresError> = {
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,

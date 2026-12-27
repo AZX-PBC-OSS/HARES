@@ -24551,10 +24551,11 @@ latent_gain_fraction = 0.08
     }
 
     /// The tolerance test's candidate is the heavyweight free-float pair's
-    /// 900FF: after the net-area material layers and live window exterior
-    /// film physics its day-temperature residual separates at 0.2 C versus
-    /// 0.1 C, so the looser tolerance stops earlier. The measured day counts
-    /// are pinned exactly for the combined operator.
+    /// 900FF: after the net-area material layers, live window exterior film,
+    /// and unified two-sided interior TARP convection physics its
+    /// day-temperature residual separates at 0.2 C versus 0.1 C, so the looser
+    /// tolerance stops earlier. The measured day counts are pinned exactly for
+    /// the combined operator.
     #[test]
     fn warmup_tolerance_changes_days_run() {
         let bestest_days = |temperature_tolerance_c: f64| {
@@ -24588,8 +24589,8 @@ latent_gain_fraction = 0.08
         let days_at_02 = bestest_days(0.2);
         let days_at_01 = bestest_days(0.1);
         assert_eq!(
-            days_at_02, 10,
-            "the temperature tolerance 0.2 accepts the day-10 residuals"
+            days_at_02, 9,
+            "the temperature tolerance 0.2 accepts the day-9 residuals"
         );
         assert_eq!(
             days_at_01, 11,
@@ -26057,12 +26058,11 @@ occupancy = 1.0
         );
     }
 
-    /// An uncoupled dwelling propagates a NaN sensible gain into the zone
-    /// temperature during warm-up, and the step pipeline's
-    /// `zone_temperature_nan` invariant fires for the unconditioned warm-up
-    /// zone.
+    /// An uncoupled StarMesh dwelling propagates a NaN sensible gain into the
+    /// zone temperature during warm-up and fails closed at the interior
+    /// convection projection before the invalid state can be integrated.
     #[test]
-    fn nan_zone_temperature_during_warmup_fails_uncoupled_pipeline_invariant() {
+    fn nan_sensible_gain_during_warmup_fails_interior_convection_projection() {
         let mut dwelling = Dwelling::from_toml_config_with_reports(
             &bestest_fixture_path("195.toml"),
             Some(Vec::new()),
@@ -26082,12 +26082,8 @@ occupancy = 1.0
             .expect_err("a NaN zone temperature during warm-up must fail the run");
 
         assert!(
-            matches!(
-                &err,
-                HaresError::InvariantViolation { check_name, .. }
-                    if *check_name == "zone_temperature_nan"
-            ),
-            "the warm-up pipeline must trip zone_temperature_nan, got: {err:?}"
+            matches!(&err, HaresError::Envelope(message) if message.contains("interior convection projection")),
+            "the interior convection projection must reject the non-finite state: {err:?}"
         );
     }
 

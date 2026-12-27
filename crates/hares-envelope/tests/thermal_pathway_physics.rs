@@ -1146,11 +1146,12 @@ fn floor_heat_gain_includes_the_projected_upward_flux() {
     );
 }
 
-/// Without a radiant source the cold concrete core leaves the surface cooler
-/// than the zone air, so the projection is a strict no-op: neither column
-/// moves.
+/// A cold concrete core leaves the floor surface cooler than the zone air.
+/// At that delta-T the reduced TARP branch exceeds the frozen downward film,
+/// so the two-sided projection applies the additional surface-to-zone flux
+/// with exact equal-and-opposite columns and First-Law conservation.
 #[test]
-fn cold_floor_buoyancy_is_a_strict_no_op() {
+fn cold_floor_convection_corrects_the_static_film_and_conserves() {
     let (mut solver, env, wiring) = common::floor_buoyancy_solver(DT_S, 24.0, 17.0, 20.0, true);
     common::warm_zone_above_slab(&mut solver, &env, DT_S, 400.0, 24);
 
@@ -1158,14 +1159,154 @@ fn cold_floor_buoyancy_is_a_strict_no_op() {
         .prepare_inputs(&common::convective_ports(0.0), &env)
         .unwrap();
     let u = solver.last_u_debug().to_vec();
-    assert_eq!(
-        u[wiring.zone_col], 0.0,
-        "an inactive floor must not move the zone column"
+    assert!(
+        u[wiring.zone_col] != 0.0,
+        "the two-sided projection must correct the frozen film at a nonzero delta-T"
     );
-    assert_eq!(
-        u[wiring.surface_col], 0.0,
-        "an inactive floor must not move the surface column"
+    assert!(
+        u[wiring.zone_col] * u[wiring.surface_col] < 0.0,
+        "the equal-and-opposite columns must have opposite signs: zone={}, surface={}",
+        u[wiring.zone_col],
+        u[wiring.surface_col]
     );
+    assert!(
+        (u[wiring.zone_col] + u[wiring.surface_col]).abs() < 1e-9,
+        "the transfer must conserve energy: zone={}, surface={}",
+        u[wiring.zone_col],
+        u[wiring.surface_col]
+    );
+}
+
+/// Both signs of the two-sided interior TARP correction are stable from 60 to
+/// 3600 seconds and conserve the First Law exactly. Floor, wall, and roof
+/// cases cover enhanced and reduced branches above and below each static
+/// film. No case reverses sign, diverges, or moves net energy between the
+/// surface and zone columns.
+#[test]
+fn two_sided_interior_convection_stays_stable_and_conserves_across_timesteps() {
+    use hares_envelope::InteriorConvectionSurface;
+
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE, 0)]),
+        zone_output_indices: HashMap::from([(ZONE, 0)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE, 0)]),
+        c_zone_j_k: HashMap::from([(ZONE, 1_000_000.0)]),
+        ..Default::default()
+    };
+    let mut env = make_env(20.0, 20.0, 20.0);
+
+    for dt_s in [3600.0, 900.0, 300.0, 60.0] {
+        env.time_res = chrono::Duration::seconds(dt_s as i64);
+        // states: 0 zone air, 1 surface mass.
+        // inputs: 0 zone sensible, 1 surface source. Scaling B_d with dt
+        // exercises the changing port resistance without adding conduction
+        // that could mask the projection's own stability.
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(2, 2, &[1.0, 0.0, 0.0, 1.0]),
+            DMatrix::from_row_slice(2, 2, &[dt_s * 1e-6, 0.0, 0.0, dt_s * 1e-7]),
+            DMatrix::from_row_slice(1, 2, &[1.0, 0.0]),
+            DMatrix::zeros(1, 2),
+        )
+        .unwrap();
+
+        for (label, tilt_deg, h_static, area_m2, zone0, surface0, expected_sign) in [
+            // Warm horizontal floor: enhanced TARP coefficient exceeds 0.948.
+            (
+                "floor h_live > h_static",
+                180.0_f64,
+                0.948_f64,
+                20.0,
+                20.0,
+                30.0,
+                1.0_f64,
+            ),
+            // Warm vertical wall at small delta-T: TARP is below the frozen
+            // 3.076 film.
+            (
+                "wall h_live < h_static",
+                90.0_f64,
+                3.076_f64,
+                10.0,
+                20.0,
+                21.0,
+                -1.0_f64,
+            ),
+            // A warm roof takes the reduced branch below the frozen 4.040
+            // film, the largest static film and tightest Thevenin margin.
+            (
+                "warm roof h_live < h_static",
+                0.0_f64,
+                4.040_f64,
+                10.0,
+                20.0,
+                21.0,
+                -1.0_f64,
+            ),
+            // A sufficiently cool roof takes the enhanced branch above 4.040.
+            // The negative surface-air difference makes the correction negative.
+            (
+                "cool roof h_live > h_static",
+                0.0_f64,
+                4.040_f64,
+                10.0,
+                20.0,
+                -7.0,
+                -1.0_f64,
+            ),
+        ] {
+            let config = ThermalSolverConfig {
+                interior_convection_surfaces: vec![InteriorConvectionSurface {
+                    surface_input_col: 1,
+                    zone_state_row: 0,
+                    zone_input_col: 0,
+                    diagnostic_index: None,
+                    area_m2,
+                    tilt_deg,
+                    h_static_w_m2_k: h_static,
+                    r_th_k_w: 0.01,
+                    temp_from_state: vec![(1, 1.0)],
+                    temp_from_ext: Vec::new(),
+                    cross_surface_inputs: Vec::new(),
+                }],
+                ..ThermalSolverConfig::new(ZONE)
+            };
+            let mut solver =
+                ThermalSolver::new(model.clone(), wiring.clone(), config, dt_s, &env, 20.0)
+                    .unwrap()
+                    .clone_with_state(&[zone0, surface0])
+                    .unwrap();
+            for step in 0..8 {
+                solver
+                    .resolve_new(&PortSlots::default(), &env, Duration::from_secs_f64(dt_s))
+                    .unwrap();
+                let u = solver.last_u_debug();
+                assert!(
+                    u.iter().all(|value| value.is_finite()),
+                    "{label} at {dt_s} s: step {step} must keep the input vector finite: {u:?}"
+                );
+                assert_eq!(
+                    u[0].signum(),
+                    expected_sign,
+                    "{label} at {dt_s} s: step {step} must keep the expected correction sign: {} W",
+                    u[0]
+                );
+                assert!(
+                    (u[0] + u[1]).abs() < 1e-9,
+                    "{label} at {dt_s} s: step {step} must transfer energy equal-and-opposite: zone={}, surface={}",
+                    u[0],
+                    u[1]
+                );
+                assert!(
+                    solver
+                        .state_vector()
+                        .iter()
+                        .all(|t| t.is_finite() && t.abs() < 500.0),
+                    "{label} at {dt_s} s: step {step} state must stay bounded: {:?}",
+                    solver.state_vector()
+                );
+            }
+        }
+    }
 }
 
 /// The buoyancy projection is a deterministic function of the state and
@@ -2068,13 +2209,13 @@ fn floor_buoyancy_ideal_capacity_restore_is_bitwise() {
     );
 }
 
-/// Two coupled slabs share the zone radiation star. Each floor's projection
-/// runs sequentially against the live input vector, so the second sees the
-/// first's corrected surface source through its cross Thevenin term, and the
-/// total transfer still conserves the First Law exactly.
+/// Two coupled slabs share the zone radiation star while infiltration activates
+/// the Woodbury operator. The bounded solve converges to the mutual fixed point
+/// of both TARP balances through the active `R_port` matrix, and the
+/// equal-and-opposite transfers conserve the First Law exactly.
 #[test]
-fn two_coupled_slabs_project_sequentially_and_conserve() {
-    use hares_envelope::FloorBuoyancySurface;
+fn two_coupled_slabs_with_woodbury_converge_and_conserve() {
+    use hares_envelope::{InteriorConvectionSurface, WoodburyScratch};
 
     // states: 0 zone air, 1 slab A, 2 slab B
     // inputs: 0 outdoor, 1 zone sensible, 2 slab A surface, 3 slab B surface
@@ -2134,17 +2275,15 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
     };
 
     let tilt_deg = 180.0_f64;
-    let c_up = 9.482 / (7.238 - 1.0);
     let h_static = 0.948;
-    let surface = |surface_col: usize, cross_col: usize| FloorBuoyancySurface {
+    let surface = |surface_col: usize, cross_col: usize| InteriorConvectionSurface {
         surface_input_col: surface_col,
         zone_state_row: 0,
         zone_input_col: 1,
         diagnostic_index: None,
         area_m2: 20.0,
-        c_up_w_m2_k43: c_up,
+        tilt_deg,
         h_static_w_m2_k: h_static,
-        x_thresh_k: (h_static / c_up).powi(3),
         r_th_k_w: 0.01,
         temp_from_state: Vec::new(),
         temp_from_ext: vec![(0, 1.0)],
@@ -2152,6 +2291,7 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
     };
     let config = ThermalSolverConfig {
         indoor_zone_id: ZONE,
+        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 0.5 })],
         interior_solar_zones: vec![InteriorSolarZoneConfig {
             zone_id: ZONE,
             surfaces: vec![
@@ -2175,12 +2315,10 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
                 },
             ],
         }],
-        floor_buoyancy_surfaces: vec![surface(2, 3), surface(3, 2)],
+        interior_convection_surfaces: vec![surface(2, 3), surface(3, 2)],
         ..ThermalSolverConfig::new(ZoneId(1))
     };
 
-    let r_eff_a = 0.01 + model.b_eff()[(0, 1)] - model.b_eff()[(0, 2)];
-    let r_eff_b = 0.01 + model.b_eff()[(0, 1)] - model.b_eff()[(0, 3)];
     let oracle_model = model.clone();
     let env = make_env(24.0, 30.0, 30.0);
     let mut solver = ThermalSolver::new(model, wiring, config, DT_S, &env, 24.0).unwrap();
@@ -2193,41 +2331,86 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
     let q_b = 2000.0 - u[3];
     assert!(q_a > 0.0, "slab A must activate: q_a={q_a} W");
     assert!(q_b > 0.0, "slab B must activate: q_b={q_b} W");
-    fn expected_transfer(x0: f64, r_eff: f64, area: f64, c_up: f64, h_static: f64) -> f64 {
-        let mut lo = 0.0_f64;
-        let mut hi = x0;
-        for _ in 0..100 {
-            let x = 0.5 * (lo + hi);
-            let delta_h = (c_up * x.cbrt() - h_static).max(0.0);
-            let residual = x + r_eff * area * delta_h * x - x0;
-            if residual > 0.0 {
-                hi = x;
+
+    let couplings = solver.snapshot_state().last_coupling;
+    assert!(
+        !couplings.is_empty(),
+        "the fixture must exercise the active Woodbury transfer responses"
+    );
+    let mut scratch = WoodburyScratch::new(3, couplings.len());
+    oracle_model
+        .factor_column_couplings(&couplings, &mut scratch)
+        .unwrap();
+    let raw_input = DVector::from_vec(vec![30.0, 0.0, 2_000.0, 2_000.0]);
+    let mut base_next = DVector::zeros(3);
+    oracle_model
+        .step_with_column_coupling_into(
+            &initial,
+            &raw_input,
+            &couplings,
+            &mut scratch,
+            &mut base_next,
+        )
+        .unwrap();
+    let raw_response = |surface_col| {
+        DVector::from_fn(3, |row, _| {
+            oracle_model.b_eff()[(row, 1)] - oracle_model.b_eff()[(row, surface_col)]
+        })
+    };
+    let mut response_a = DVector::zeros(3);
+    let mut response_b = DVector::zeros(3);
+    oracle_model
+        .column_coupling_response_into(&raw_response(2), &mut response_a, &mut scratch)
+        .unwrap();
+    oracle_model
+        .column_coupling_response_into(&raw_response(3), &mut response_b, &mut scratch)
+        .unwrap();
+    let r_ii = 0.01 + response_a[0];
+    let r_cross = 0.005 + response_b[0];
+    let x0_a = 30.0 + 0.01 * 2_000.0 + 0.005 * 2_000.0 - base_next[0];
+    let x0_b = x0_a;
+    let prepared = hares_physics::film_coefficients::InteriorConvectionPrepared::new(tilt_deg);
+    let transfer = |x0: f64, ra: f64| -> f64 {
+        let theta = 1.0 - ra * h_static;
+        let lo = 0.0_f64;
+        let hi = x0 / theta;
+        let f = |x: f64| {
+            let h = prepared.h_w_m2_k(x);
+            x + ra * (h - h_static) * x - x0
+        };
+        let mut left = lo;
+        let mut right = hi;
+        for _ in 0..120 {
+            let mid = 0.5 * (left + right);
+            if f(mid) > 0.0 {
+                right = mid;
             } else {
-                lo = x;
+                left = mid;
             }
         }
-        let x = 0.5 * (lo + hi);
-        (c_up * x.cbrt() - h_static).max(0.0) * area * x
+        let x = 0.5 * (left + right);
+        (prepared.h_w_m2_k(x) - h_static) * 20.0 * x
+    };
+    let mut expected_a = transfer(x0_a, r_ii * 20.0);
+    let mut expected_b = transfer(x0_b, r_ii * 20.0);
+    for _ in 0..200 {
+        let next_a = transfer(x0_a - r_cross * expected_b, r_ii * 20.0);
+        let next_b = transfer(x0_b - r_cross * next_a, r_ii * 20.0);
+        if (next_a - expected_a).abs() < 1e-12 && (next_b - expected_b).abs() < 1e-12 {
+            expected_a = next_a;
+            expected_b = next_b;
+            break;
+        }
+        expected_a = next_a;
+        expected_b = next_b;
     }
-    let raw_input = DVector::from_vec(vec![30.0, 0.0, 2_000.0, 2_000.0]);
-    let base_next = oracle_model.step(&initial, &raw_input);
-    let x0_a = 30.0 + 0.01 * 2_000.0 + 0.005 * 2_000.0 - base_next[0];
-    let expected_a = expected_transfer(x0_a, r_eff_a, 20.0, c_up, h_static);
-    let mut after_a = raw_input.clone();
-    after_a[1] += expected_a;
-    after_a[2] -= expected_a;
-    let base_next_after_a = oracle_model.step(&initial, &after_a);
-    let x0_b = 30.0 + 0.01 * 2_000.0 + 0.005 * (2_000.0 - expected_a) - base_next_after_a[0];
-    let expected_b = expected_transfer(x0_b, r_eff_b, 20.0, c_up, h_static);
     assert!(
         (q_a - expected_a).abs() < 1e-6,
-        "the first slab must satisfy its independent scalar balance: \
-         actual={q_a}, expected={expected_a}"
+        "slab A must satisfy the converged coupled balance: actual={q_a}, expected={expected_a}"
     );
     assert!(
         (q_b - expected_b).abs() < 1e-6,
-        "the second slab must use the first slab's corrected source in its \
-         independent scalar balance: actual={q_b}, expected={expected_b}"
+        "slab B must satisfy the converged coupled balance: actual={q_b}, expected={expected_b}"
     );
     assert!(
         (u[1] - (q_a + q_b)).abs() < 1e-9,
@@ -2247,7 +2430,7 @@ fn two_coupled_slabs_project_sequentially_and_conserve() {
 /// integration, matching a post-prepare restored snapshot bit for bit.
 #[test]
 fn multi_slab_floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise() {
-    use hares_envelope::FloorBuoyancySurface;
+    use hares_envelope::InteriorConvectionSurface;
 
     let build_solver = || {
         let (cz, ca, cb) = (500_000.0_f64, 200_000.0, 200_000.0);
@@ -2300,17 +2483,15 @@ fn multi_slab_floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise
             ..Default::default()
         };
         let tilt_deg = 180.0_f64;
-        let c_up = 9.482 / (7.238 - 1.0);
         let h_static = 0.948;
-        let surface = |surface_col: usize, cross_col: usize| FloorBuoyancySurface {
+        let surface = |surface_col: usize, cross_col: usize| InteriorConvectionSurface {
             surface_input_col: surface_col,
             zone_state_row: 0,
             zone_input_col: 1,
             diagnostic_index: None,
             area_m2: 20.0,
-            c_up_w_m2_k43: c_up,
+            tilt_deg: 180.0,
             h_static_w_m2_k: h_static,
-            x_thresh_k: (h_static / c_up).powi(3),
             r_th_k_w: 0.01,
             temp_from_state: Vec::new(),
             temp_from_ext: vec![(0, 1.0)],
@@ -2341,7 +2522,7 @@ fn multi_slab_floor_buoyancy_ideal_capacity_nets_late_gains_and_restores_bitwise
                     },
                 ],
             }],
-            floor_buoyancy_surfaces: vec![surface(2, 3), surface(3, 2)],
+            interior_convection_surfaces: vec![surface(2, 3), surface(3, 2)],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut env = make_env(24.0, 30.0, 30.0);

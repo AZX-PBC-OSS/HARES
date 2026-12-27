@@ -211,9 +211,9 @@ use serde::{Deserialize, Serialize};
 /// accumulator snapshot, changing the checkpoint schema. Checkpoints written
 /// by v31 builds are rejected by the version gate.
 ///
-/// v33: the thermal snapshot carries the pre-buoyancy input vector the
-/// next ideal-capacity solve folds the floor buoyancy against, so a
-/// restored solver reproduces the written run's first capacity before the
+/// v33: the thermal snapshot carries the pre-projection input vector the
+/// next ideal-capacity solve folds the interior convection transfer against,
+/// so a restored solver reproduces the written run's first capacity before the
 /// next prepare rebuilds the step inputs. The new field changes the
 /// checkpoint schema. Checkpoints written by v32 builds are rejected by the
 /// version gate.

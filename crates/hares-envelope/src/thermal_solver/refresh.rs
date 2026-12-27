@@ -51,7 +51,7 @@ impl ThermalSolver {
     /// current non-HVAC port vector already matches the prepared one with no
     /// late delta to clear. Otherwise the prepared port share is updated and
     /// `Ok(true)` signals the caller to re-collect ideal capacities. On the
-    /// floor-buoyancy path the pre-buoyancy background is updated and the
+    /// interior-convection path the pre-projection background is updated and the
     /// projected `last_u` is left to the upcoming integrate, which rebuilds it
     /// from the step's full ports; the cached `N*x`, the airflow and
     /// environment captures, and the Woodbury factorization stay intact.
@@ -195,11 +195,11 @@ impl ThermalSolver {
             // and re-solve the coupled Kiva driver columns before committing,
             // so a rejected cross-source input leaves the committed background
             // and recorded sources untouched.
-            if self.config.floor_buoyancy_surfaces.is_empty() {
+            if self.config.interior_convection_surfaces.is_empty() {
                 self.ideal_background_buf.copy_from(&self.last_u);
             } else {
                 self.ideal_background_buf
-                    .copy_from(&self.floor_buoyancy_pre_u);
+                    .copy_from(&self.interior_convection_pre_u);
             }
             for i in 0..self.ideal_background_buf.len() {
                 self.ideal_background_buf[i] +=
@@ -210,19 +210,19 @@ impl ThermalSolver {
                 &mut self.ideal_background_buf,
                 &mut self.kiva_temperatures_buf,
             )?;
-            if self.config.floor_buoyancy_surfaces.is_empty() {
+            if self.config.interior_convection_surfaces.is_empty() {
                 self.last_u.copy_from(&self.ideal_background_buf);
             } else {
-                self.floor_buoyancy_pre_u
+                self.interior_convection_pre_u
                     .copy_from(&self.ideal_background_buf);
             }
-        } else if self.config.floor_buoyancy_surfaces.is_empty() {
+        } else if self.config.interior_convection_surfaces.is_empty() {
             for i in 0..self.last_u.len() {
                 self.last_u[i] += self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
             }
         } else {
-            for i in 0..self.floor_buoyancy_pre_u.len() {
-                self.floor_buoyancy_pre_u[i] +=
+            for i in 0..self.interior_convection_pre_u.len() {
+                self.interior_convection_pre_u[i] +=
                     self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
             }
         }

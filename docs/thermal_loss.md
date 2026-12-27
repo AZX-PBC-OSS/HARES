@@ -2,19 +2,19 @@
 
   Envelope Conduction
 
-  ┌─────────────────────────────────┬─────────────────────────────────────────────┬─────────────────────────────────────────────────────────┐
-  │           Phenomenon            │                    OCHRE                    │                          HARES                          │
-  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
-  │ RC network (walls/roof/floor)   │ Yes - state-space model                     │ Yes - state-space model                                 │
-  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
-  │ Multi-layer material properties │ Yes                                         │ Yes                                                     │
-  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
-  │ Exterior film resistance        │ Frozen at init (annual avg wind, r_f=1.67)  │ Live per-step terrain/height DOE-2 MoWITT/TARP + r_f    │
-  ├─────────────────────────────────┼─────────────────────────────────────────────┼─────────────────────────────────────────────────────────┤
-  │ Interior film resistance        │ Frozen at init (tilt-dependent TARP)        │ Tilt-dependent ASHRAE Simple (+ upward floor buoyancy)  │
-  └─────────────────────────────────┴─────────────────────────────────────────────┴─────────────────────────────────────────────────────────┘
+  +---------------------------------+---------------------------------------------+---------------------------------------------------------+
+  |           Phenomenon            |                    OCHRE                    |                          HARES                          |
+  +---------------------------------+---------------------------------------------+---------------------------------------------------------+
+  | RC network (walls/roof/floor)   | Yes - state-space model                     | Yes - state-space model                                 |
+  +---------------------------------+---------------------------------------------+---------------------------------------------------------+
+  | Multi-layer material properties | Yes                                         | Yes                                                     |
+  +---------------------------------+---------------------------------------------+---------------------------------------------------------+
+  | Exterior film resistance        | Frozen at init (annual avg wind, r_f=1.67)  | Live per-step terrain/height DOE-2 MoWITT/TARP + r_f    |
+  +---------------------------------+---------------------------------------------+---------------------------------------------------------+
+  | Interior film resistance        | Frozen at init (tilt-dependent TARP)        | Static ASHRAE Simple + live two-sided StarMesh TARP     |
+  +---------------------------------+---------------------------------------------+---------------------------------------------------------+
 
-  Status: HARES evaluates live per-step terrain- and height-corrected DOE-2 exterior convection (MoWITT windward/leeward forced + dynamic TARP buoyancy + ASHRAE 2005 roughness) on outdoor opaque surfaces via a safeguarded-Newton skin balance and on outdoor fenestration via a bracketed safeguarded-Newton exterior-skin balance with combined convection and longwave, while OCHRE freezes exterior films at initialization (see `docs/alignment/DIVERGENCES.md`, D-026 and D-064). Both use tilt-dependent interior films.
+  Status: HARES evaluates live per-step terrain- and height-corrected DOE-2 exterior convection (MoWITT windward/leeward forced + dynamic TARP buoyancy + ASHRAE 2005 roughness) on outdoor opaque surfaces via a safeguarded-Newton skin balance and on outdoor fenestration via a bracketed safeguarded-Newton exterior-skin balance with combined convection and longwave, while OCHRE freezes exterior films at initialization (see `docs/alignment/DIVERGENCES.md`, D-026 and D-064). HARES also evaluates live two-sided TARP convection on every conditioned interior StarMesh RC surface; OCHRE freezes interior films at initialization.
 
   Radiation
 

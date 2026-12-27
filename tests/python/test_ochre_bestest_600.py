@@ -210,12 +210,18 @@ def test_input_identity_against_the_fixture_toml() -> None:
         fixture["geometry"]["zone_volume_m3"], rel=1e-9
     )
 
-    # Surface optics: one absorptance and emittance pair for the solar
-    # -exposed boundaries (the ground-facing floor carries none).
+    # Surface optics: one absorptance and emittance pair shared by every
+    # boundary, the ground-facing floor included. The OCHRE construction
+    # declares the same pair on its wall, roof, and floor rows
+    # (scripts/ochre_bestest_600.py's _build_boundaries), so the fixture's
+    # floor optics must match them exactly.
     for boundary in fixture["boundaries"]:
-        if "solar_absorptance" in boundary:
-            assert boundary["solar_absorptance"] == script.SOLAR_ABSORPTANCE
-            assert boundary["emittance"] == script.EMITTANCE
+        assert "solar_absorptance" in boundary, (
+            f"boundary {boundary['id']} omits solar_absorptance; every"
+            " BESTEST boundary declares the standard's optics pair"
+        )
+        assert boundary["solar_absorptance"] == script.SOLAR_ABSORPTANCE
+        assert boundary["emittance"] == script.EMITTANCE
 
     # Boundary areas and orientations: four walls, the roof, the floor. The
     # fixture declares each wall's gross area; the attached south windows

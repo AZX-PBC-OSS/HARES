@@ -6,10 +6,10 @@ use hares_envelope::{
     BoundaryCategory, BoundaryDiagnostic, BoundaryDiagnosticInfo, BoundaryInput, BuildingRC,
     DoorwayConfig, DoorwayOpenFraction, DrivingTemp, EMISSIVITY_DEFAULT,
     EMISSIVITY_RADIANT_BARRIER, EMISSIVITY_WINDOW, ElectricalSolver, ElectricalSolverConfig,
-    EnvelopeDiagnostics, ExteriorSurfaceInfo, ExteriorTarget, FilmCoefficientModel,
-    FloatingSurfaceSchurMap, FloorBuoyancySurface, GroundDriver, GroundInterface,
-    GroundInterfaceReconstruction, HumiditySolver, HumiditySolverConfig,
-    INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionInjection, InteriorSolarSurfaceInfo,
+    EnvelopeDiagnostics, ExteriorSurfaceInfo, ExteriorTarget, FloatingSurfaceSchurMap,
+    GroundDriver, GroundInterface, GroundInterfaceReconstruction, HumiditySolver,
+    HumiditySolverConfig, INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionSurface,
+    InteriorSolarSurfaceInfo,
     InteriorSolarZoneConfig, NaturalVentilationConfig, NaturalVentilationPolicy, NodeId,
     SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring,
     SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
@@ -62,9 +62,9 @@ struct NodeWiring {
     b_col: usize,
 }
 
-/// An eligible exact-Schur slab: the boundary's dedicated interior input column
-/// and the floating-surface Schur map that column is wired from.
-struct SchurSlab<'a> {
+/// An eligible exact-Schur surface: the boundary's dedicated interior input
+/// column and the floating-surface Schur map that column is wired from.
+struct SchurSurface<'a> {
     input_col: usize,
     map: &'a FloatingSurfaceSchurMap,
 }
@@ -1772,14 +1772,21 @@ pub(crate) fn build_default_solvers(
     // inputs: the production construction names StarMesh, the
     // residual-attribution study's experimental construction names the
     // variant it studies.
-    // Only Slab boundaries consume StarMesh floating-surface Schur maps below;
-    // requesting Schur reduction for slab indices only avoids factoring and
-    // solving floating blocks for non-slab surfaces and non-slab buildings.
-    let slab_boundary_indices: Vec<usize> = building
+    // Every conditioned interior RC surface consumes a StarMesh
+    // floating-surface Schur map below. Requesting the reduction only for
+    // those boundaries avoids factoring floating blocks for unconditioned
+    // non-ground zones, outdoor-only non-slab surfaces, and massless fenestration.
+    let interior_convection_boundary_indices: Vec<usize> = building
         .boundaries
         .iter()
         .enumerate()
-        .filter(|(_, b)| b.boundary_type == hares_input::hpxml::BoundaryType::Slab)
+        .filter(|(idx, b)| {
+            let is_conditioned =
+                b.interior_zone.as_ref() == Some(&hares_input::hpxml::ZoneType::Conditioned);
+            let is_ground = boundary_inputs[*idx].exterior == ExteriorTarget::Ground;
+            let is_slab = b.boundary_type == hares_input::hpxml::BoundaryType::Slab;
+            boundary_inputs[*idx].area_m2 > 0.0 && (is_conditioned || is_ground || is_slab)
+        })
         .map(|(idx, _)| idx)
         .collect();
     let (rc, envelope_diagnostics) = assemble_building_rc_with_schur_targets(
@@ -1787,7 +1794,7 @@ pub(crate) fn build_default_solvers(
         n_zones,
         &zone_capacitances,
         interior_lwr_method,
-        Some(&slab_boundary_indices),
+        Some(&interior_convection_boundary_indices),
     )
     .map_err(HaresError::Envelope)?;
 
@@ -1834,30 +1841,21 @@ pub(crate) fn build_default_solvers(
         interior_lwr_method,
     )?;
 
-    // Exact StarMesh Schur/Norton injection is wired only for eligible Slab
-    // boundaries: a slab in the conditioned zone carries an interior RC node
-    // (`inner_wiring`) and, in StarMesh mode, a floating-surface Schur map.
-    // `surface_schur_maps` is empty in ScriptF mode, so the map's presence is
-    // itself the StarMesh gate. ScriptF, non-slab boundaries, massless dirt
-    // slabs, unconditioned-zone slabs and synthetic Floor boundaries keep the
+    // Exact StarMesh Schur/Norton injection is wired for every conditioned
+    // interior RC surface: it carries an interior RC node (`inner_wiring`) and,
+    // in StarMesh mode, a floating-surface Schur map. `surface_schur_maps` is
+    // empty in ScriptF mode, so the map's presence is itself the StarMesh gate.
+    // ScriptF, unconditioned-zone surfaces, and massless boundaries keep the
     // two-path convection divider untouched.
-    let schur_slabs: HashMap<usize, SchurSlab<'_>> = solver_boundaries
+    let schur_surfaces: HashMap<usize, SchurSurface<'_>> = solver_boundaries
         .iter()
-        .filter(|sb| {
-            // Indoor-only: ScriptF extends `inner_wiring` to unconditioned
-            // enclosed zones, but an attic, foundation, or garage slab must
-            // not enter the indoor Schur/buoyancy machinery.
-            sb.is_indoor_interior
-                && sb.inner_wiring.is_some()
-                && building.boundaries[sb.surface_idx].boundary_type
-                    == hares_input::hpxml::BoundaryType::Slab
-        })
+        .filter(|sb| sb.is_indoor_interior && sb.inner_wiring.is_some())
         .filter_map(|sb| {
             let iw = sb.inner_wiring.as_ref()?;
             surface_schur_maps.get(&sb.surface_idx).map(|map| {
                 (
                     sb.surface_idx,
-                    SchurSlab {
+                    SchurSurface {
                         input_col: iw.b_col,
                         map,
                     },
@@ -1903,12 +1901,12 @@ pub(crate) fn build_default_solvers(
         }
     }
 
-    // Eligible slabs: replace the single surface-node injection with the exact
-    // eliminated-network Norton weights `W_I[:, s] / C_i`. A source deposited
-    // at the slab's floating surface node reaches the zone air and the
+    // Eligible surfaces: replace the single surface-node injection with the
+    // exact eliminated-network Norton weights `W_I[:, s] / C_i`. A source
+    // deposited at the surface's floating node reaches the zone air and the
     // neighbouring surfaces through the true radiation network, not through
     // the convection-only two-path divider the single-entry column encodes.
-    if !schur_slabs.is_empty() {
+    if !schur_surfaces.is_empty() {
         let mut c_by_row = vec![0.0_f64; n_states];
         for (&node, &row) in &node_index {
             c_by_row[row] = node_capacitances
@@ -1918,7 +1916,7 @@ pub(crate) fn build_default_solvers(
                 .max(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
         }
         for sb in &solver_boundaries {
-            let Some(schur) = schur_slabs.get(&sb.surface_idx) else {
+            let Some(schur) = schur_surfaces.get(&sb.surface_idx) else {
                 continue;
             };
             let Some(iw) = sb.inner_wiring.as_ref() else {
@@ -2121,7 +2119,7 @@ pub(crate) fn build_default_solvers(
                                 .cross_r_th_k_w
                                 .iter()
                                 .filter_map(|&(sibling_bd, weight)| {
-                                    schur_slabs
+                                    schur_surfaces
                                         .get(&sibling_bd)
                                         .map(|sibling| (sibling.input_col, weight))
                                 })
@@ -2350,7 +2348,7 @@ pub(crate) fn build_default_solvers(
             // radiant gain at its floating surface node (the input column the
             // Norton weights distribute from), so the divider split is 1.0.
             // Every other surface keeps its computed divider fraction.
-            let radiation_frac = if schur_slabs.contains_key(&sb.surface_idx) {
+            let radiation_frac = if schur_surfaces.contains_key(&sb.surface_idx) {
                 1.0
             } else {
                 radiation_frac
@@ -2581,84 +2579,6 @@ pub(crate) fn build_default_solvers(
         }
     }
 
-    // ── Per-step interior convection injection metadata ──────────────────────
-    // Populate when using PerStepTarp model so the stepping loop can inject
-    // ΔQ = (h_tarp − h_static) × A × (T_surface − T_zone) as explicit forcing
-    // into the surface and zone-air state rows each timestep.
-    //
-    // Reference: Walton, G. N. 1983. TARP Reference Manual, NBSSIR 83-2655,
-    // Eqs. 90-92, the EnergyPlus default interior convection model.
-    thermal_cfg.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
-    // PerStepTarp infrastructure is wired but disabled by default: the
-    // Courant-condition constraint blocks enabling it at a 60 s timestep with
-    // typical surface layer capacitances.
-    for sb in &solver_boundaries {
-        // Only indoor-interior boundaries with RC interior nodes participate.
-        // Unconditioned enclosed zones carry `inner_wiring` in ScriptF mode
-        // for LWR, but the per-step TARP correction is indoor physics.
-        if sb.is_indoor_interior
-            && let Some(ref iw) = sb.inner_wiring
-            && let Some(&zone_state_idx) = wiring.zone_state_indices.get(&sb.zone_id)
-            && let Some(info) = layer_info.get(&sb.surface_idx)
-        {
-            let c_zone = wiring
-                .c_zone_j_k
-                .get(&sb.zone_id)
-                .copied()
-                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-            // Surface node capacitance from the per-node capacitance map
-            // (populated during RC network assembly).
-            let c_surface = wiring
-                .node_capacitances
-                .get(&info.inner_node)
-                .copied()
-                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-            thermal_cfg
-                .interior_convection_injections
-                .push(InteriorConvectionInjection {
-                    surface_state_index: iw.state_row,
-                    zone_state_index: zone_state_idx,
-                    area_m2: sb.area_m2,
-                    tilt_deg: sb.tilt_deg,
-                    static_r_film_int_m2_k_w: sb.r_film_int_m2_k_w,
-                    c_surface_j_k: c_surface,
-                    c_zone_j_k: c_zone,
-                });
-        }
-        // The adjacent face of an indoor-to-indoor partition has its own
-        // surface capacitance and zone air capacitance.
-        if sb.exterior_is_indoor_zone
-            && let Some(ext_idx) = sb.inter_zone_idx
-            && let Some(ext_zone) = env.zones.get(ext_idx)
-            && let Some(ref ow) = sb.outer_wiring
-            && let Some(info) = layer_info.get(&sb.surface_idx)
-            && let Some(&zone_state_idx) = wiring.zone_state_indices.get(&ext_zone.id)
-        {
-            let c_zone = wiring
-                .c_zone_j_k
-                .get(&ext_zone.id)
-                .copied()
-                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-            let c_surface = wiring
-                .node_capacitances
-                .get(&info.outer_node)
-                .copied()
-                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-            let (exterior_tilt_deg, _) = opposite_face_normal(sb.tilt_deg, sb.azimuth_deg);
-            thermal_cfg
-                .interior_convection_injections
-                .push(InteriorConvectionInjection {
-                    surface_state_index: ow.state_row,
-                    zone_state_index: zone_state_idx,
-                    area_m2: sb.area_m2,
-                    tilt_deg: exterior_tilt_deg,
-                    static_r_film_int_m2_k_w: sb.r_film_exterior_m2_k_w,
-                    c_surface_j_k: c_surface,
-                    c_zone_j_k: c_zone,
-                });
-        }
-    }
-
     // The diffuse distribution's window shares accumulate in surface-id
     // order: the map's per-process iteration order would vary the float
     // accumulation bit by bit and break the bit-exact goldens.
@@ -2694,43 +2614,33 @@ pub(crate) fn build_default_solvers(
         }
     }
 
-    // ── Conservative upward floor buoyancy metadata ──────────────────────────
-    // Horizontal exact-Schur slabs register the reconstructed surface
-    // temperature (the Schur reconstruction weights) and the TARP upward
-    // correlation the solver projects each step. The surface-input column is
-    // the same column the slab's solar and radiant gain lands in, so the
+    // -- Two-sided StarMesh interior TARP convection metadata -----------------
+    // Every conditioned interior RC surface registers the reconstructed
+    // surface temperature (the Schur reconstruction weights), its orientation,
+    // and the static film the A-matrix carries. The surface-input column is the
+    // same column the surface's solar and radiant gain lands in, so the
     // projection's source swap and the base conduction share one column.
-    // Non-slab, non-horizontal and non-Schur surfaces keep the frozen static
-    // film.
+    // ScriptF and non-Schur surfaces keep the frozen static film.
     for sb in &solver_boundaries {
-        let Some(schur) = schur_slabs.get(&sb.surface_idx) else {
+        let Some(schur) = schur_surfaces.get(&sb.surface_idx) else {
             continue;
         };
         let Some(inner_wiring) = sb.inner_wiring.as_ref() else {
             continue;
         };
-        // A floor presents its downward face to the zone (interior tilt
-        // near 180); a vertical or ceiling-facing slab takes no upward
-        // buoyancy.
-        let cos_tilt = libm::cos(sb.tilt_deg.to_radians());
-        if !(cos_tilt < 0.0 && cos_tilt.abs() >= 0.9239) {
-            continue;
-        }
         let Some(&zone_state_row) = wiring.zone_state_indices.get(&sb.zone_id) else {
             continue;
         };
         let Some(&zone_input_col) = wiring.zone_sensible_input_indices.get(&sb.zone_id) else {
             continue;
         };
-        let abs_cos_tilt = cos_tilt.abs();
-        let c_up_w_m2_k43 = hares_physics::film_coefficients::tarp_upward_coeff(abs_cos_tilt);
         let h_static_w_m2_k = 1.0 / sb.r_film_int_m2_k_w;
         let cross_surface_inputs: Vec<(usize, f64)> = schur
             .map
             .cross_r_th_k_w
             .iter()
             .filter_map(|&(sibling_bd, weight)| {
-                schur_slabs
+                schur_surfaces
                     .get(&sibling_bd)
                     .map(|sibling| (sibling.input_col, weight))
             })
@@ -2744,18 +2654,16 @@ pub(crate) fn build_default_solvers(
                 } => *inner_state_index == inner_wiring.state_row,
                 BoundaryDiagnosticInfo::SteadyState { .. } => false,
             });
-        let x_thresh_ratio = h_static_w_m2_k / c_up_w_m2_k43;
         thermal_cfg
-            .floor_buoyancy_surfaces
-            .push(FloorBuoyancySurface {
+            .interior_convection_surfaces
+            .push(InteriorConvectionSurface {
                 surface_input_col: schur.input_col,
                 zone_state_row,
                 zone_input_col,
                 diagnostic_index,
                 area_m2: sb.area_m2,
-                c_up_w_m2_k43,
+                tilt_deg: sb.tilt_deg,
                 h_static_w_m2_k,
-                x_thresh_k: x_thresh_ratio * x_thresh_ratio * x_thresh_ratio,
                 r_th_k_w: schur.map.r_th_k_w,
                 temp_from_state: schur.map.state_weights.clone(),
                 temp_from_ext: schur.map.ext_weights.clone(),
@@ -4151,7 +4059,11 @@ mod tests {
             "the site's soil diffusivity reaches the thermal solver config"
         );
         assert!(
-            bundle.thermal.config().floor_buoyancy_surfaces.is_empty(),
+            bundle
+                .thermal
+                .config()
+                .interior_convection_surfaces
+                .is_empty(),
             "an unconditioned massless slab stays out of upward buoyancy"
         );
         let ground_domains = &bundle.thermal.config().ground_domains;
@@ -4684,11 +4596,11 @@ mod tests {
     /// A real conditioned-zone StarMesh slab dwelling wires the slab's interior
     /// input column through the exact Schur/Norton weights (not the
     /// convection-only two-path divider), deposits all of its absorbed gain at
-    /// the floating surface node, and registers it as an upward floor-buoyancy
-    /// surface. The expected weights come from an independently assembled RC
+    /// the floating surface node, and registers it for two-sided interior
+    /// convection. The expected weights come from an independently assembled RC
     /// network over the same boundary inputs.
     #[test]
-    fn star_mesh_slab_wires_exact_schur_injection_and_floor_buoyancy() {
+    fn star_mesh_slab_wires_exact_schur_injection_and_interior_convection() {
         let building = {
             let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
             building.boundaries = vec![concrete_slab_boundary()];
@@ -4710,11 +4622,11 @@ mod tests {
 
         let cfg = bundle.thermal.config();
         assert_eq!(
-            cfg.floor_buoyancy_surfaces.len(),
+            cfg.interior_convection_surfaces.len(),
             1,
-            "the conditioned slab is the dwelling's only floor-buoyancy surface"
+            "the conditioned slab is the dwelling's only interior convection surface"
         );
-        let surface = &cfg.floor_buoyancy_surfaces[0];
+        let surface = &cfg.interior_convection_surfaces[0];
 
         // All of the slab's absorbed gain lands at its floating surface node:
         // the divider fraction is 1.0 and the column is the one the buoyancy
@@ -4766,30 +4678,23 @@ mod tests {
             b_c_row[surface.surface_input_col]
         );
 
-        // A horizontal floor's TARP correlation and frozen static film.
+        // The surface's orientation and frozen static film reach the solver.
         assert!(
-            (surface.c_up_w_m2_k43 - 1.520).abs() < 1e-3,
-            "the horizontal-floor upward coefficient is 9.482 / (7.238 - 1), got {}",
-            surface.c_up_w_m2_k43
+            (surface.tilt_deg - 180.0).abs() < 1e-12,
+            "the conditioned slab presents a downward-facing floor (tilt 180), got {}",
+            surface.tilt_deg
         );
         assert!(
             (surface.h_static_w_m2_k - 0.948).abs() < 1e-6,
             "the frozen winter downward floor film is 0.948, got {}",
             surface.h_static_w_m2_k
         );
-        assert_eq!(
-            surface.x_thresh_k.to_bits(),
-            (surface.h_static_w_m2_k / surface.c_up_w_m2_k43)
-                .powi(3)
-                .to_bits(),
-            "the floor buoyancy threshold must preserve the legacy cubic bits"
-        );
         assert!((surface.area_m2 - 60.0).abs() < 1e-12);
     }
 
-    /// Two conditioned slabs sharing one zone: each floor-buoyancy surface
+    /// Two conditioned slabs sharing one zone: each interior convection surface
     /// carries the sibling's `G_FF^-1` cross term on the sibling's input
-    /// column, so the sequential projection reads the sources the step will.
+    /// column, so the coupled projection reads the sources the step will.
     #[test]
     fn two_conditioned_slabs_carry_cross_surface_coupling() {
         let building = {
@@ -4811,11 +4716,11 @@ mod tests {
 
         let cfg = bundle.thermal.config();
         assert_eq!(
-            cfg.floor_buoyancy_surfaces.len(),
+            cfg.interior_convection_surfaces.len(),
             2,
-            "both conditioned slabs register as floor-buoyancy surfaces"
+            "both conditioned slabs register for interior convection"
         );
-        for (index, surface) in cfg.floor_buoyancy_surfaces.iter().enumerate() {
+        for (index, surface) in cfg.interior_convection_surfaces.iter().enumerate() {
             let reference = reference_maps
                 .get(&index)
                 .expect("each slab carries a floating-surface Schur map");
@@ -4824,7 +4729,7 @@ mod tests {
                 "slab {index} shares the zone radiation star with its sibling"
             );
             let sibling_col = cfg
-                .floor_buoyancy_surfaces
+                .interior_convection_surfaces
                 .iter()
                 .find(|other| other.surface_input_col != surface.surface_input_col)
                 .expect("the sibling slab is wired")
@@ -4837,10 +4742,12 @@ mod tests {
         }
     }
 
-    /// Exact injection and upward buoyancy do not leak into ScriptF or into
-    /// a non-slab StarMesh floor, both of which keep the two-path divider.
+    /// Exact StarMesh Schur/Norton injection and the two-sided interior
+    /// convection projection cover every conditioned interior RC surface, while
+    /// ScriptF and unconditioned or massless boundaries keep the two-path
+    /// divider.
     #[test]
-    fn exact_schur_and_buoyancy_are_limited_to_star_mesh_slabs() {
+    fn exact_schur_and_interior_convection_cover_conditioned_rc_surfaces() {
         let building = {
             let mut building = building_with_zones(vec![zone_of_type(ZoneType::Conditioned)]);
             let mut floor = concrete_slab_boundary();
@@ -4853,7 +4760,18 @@ mod tests {
                 density_kg_m3: hares_physics::constants::CONCRETE_DENSITY_KG_M3,
                 specific_heat_j_kg_k: hares_physics::constants::CONCRETE_CP_J_KG_K,
             }];
-            building.boundaries = vec![concrete_slab_boundary(), floor];
+            let mut wall = concrete_slab_boundary();
+            wall.id = "conditioned-wall".to_string();
+            wall.boundary_type = BoundaryType::Wall;
+            wall.exterior_zone = Some(ZoneType::Outdoor);
+            wall.tilt_deg = Some(90.0);
+            wall.slab_spec = None;
+            wall.material_layers = floor.material_layers.clone();
+            let mut roof = wall.clone();
+            roof.id = "conditioned-roof".to_string();
+            roof.boundary_type = BoundaryType::Roof;
+            roof.tilt_deg = Some(0.0);
+            building.boundaries = vec![concrete_slab_boundary(), floor, wall, roof];
             building
         };
         let weather_avgs = super::WeatherAverages {
@@ -4866,29 +4784,52 @@ mod tests {
 
         let star_mesh = slab_bundle(&building, &defaults, &weather_avgs);
         let star_cfg = star_mesh.thermal.config();
-        assert_eq!(star_cfg.floor_buoyancy_surfaces.len(), 1);
-        let slab_col = star_cfg.floor_buoyancy_surfaces[0].surface_input_col;
-        let non_slab = star_cfg
-            .interior_solar_zones
-            .iter()
-            .flat_map(|zone| &zone.surfaces)
-            .find(|surface| surface.input_index != Some(slab_col))
-            .expect("the non-slab floor has its own solar surface");
-        assert!(
-            non_slab.radiation_frac < 1.0,
-            "the non-slab floor keeps the two-path divider"
+        assert_eq!(
+            star_cfg.interior_convection_surfaces.len(),
+            4,
+            "floor, wall, and roof RC surfaces all register for the interior TARP projection"
         );
-        let non_slab_col = non_slab
-            .input_index
-            .expect("the non-slab floor has a dedicated interior input");
+        let orientation_and_static_film: Vec<(f64, f64)> = star_cfg
+            .interior_convection_surfaces
+            .iter()
+            .map(|surface| (surface.tilt_deg, surface.h_static_w_m2_k))
+            .collect();
+        for ((tilt_deg, h_static), (expected_tilt, expected_h)) in orientation_and_static_film
+            .iter()
+            .zip([(180.0, 0.948), (180.0, 0.948), (90.0, 3.076), (0.0, 4.040)])
+        {
+            assert!(
+                (tilt_deg - expected_tilt).abs() < 1e-12,
+                "surface tilt {tilt_deg} does not match {expected_tilt}"
+            );
+            assert!(
+                (h_static - expected_h).abs() < 1e-12,
+                "surface static film {h_static} does not match {expected_h}"
+            );
+        }
+        let schur_cols: Vec<usize> = star_cfg
+            .interior_convection_surfaces
+            .iter()
+            .map(|surface| surface.surface_input_col)
+            .collect();
+        assert!(
+            star_cfg
+                .interior_solar_zones
+                .iter()
+                .flat_map(|zone| &zone.surfaces)
+                .all(|surface| surface.radiation_frac == 1.0),
+            "every exact-Schur conditioned surface receives its whole absorbed gain at the surface node"
+        );
         let star_b_c_row = star_mesh
             .thermal
             .b_c_zone_row_debug()
             .expect("the StarMesh continuous zone input row resolves");
-        assert_eq!(
-            star_b_c_row[non_slab_col], 0.0,
-            "the non-slab column must not inject directly into zone air"
-        );
+        for col in schur_cols {
+            assert_ne!(
+                star_b_c_row[col], 0.0,
+                "the exact Schur/Norton column {col} must inject directly into zone air"
+            );
+        }
 
         let script_f = slab_bundle_with_method(
             &building,
@@ -4897,7 +4838,7 @@ mod tests {
             hares_envelope::InteriorLwrMethod::ScriptF,
         );
         let script_cfg = script_f.thermal.config();
-        assert!(script_cfg.floor_buoyancy_surfaces.is_empty());
+        assert!(script_cfg.interior_convection_surfaces.is_empty());
         assert!(
             script_cfg
                 .interior_solar_zones
@@ -7379,23 +7320,18 @@ mod tests {
         );
 
         // The unconditioned attic roof carries `inner_wiring` for the LWR
-        // radiosity, but it must stay out of the conditioned diagnostics,
-        // the per-step TARP convection injections and the Schur/buoyancy
-        // machinery. Only the two conditioned boundaries qualify.
+        // radiosity, but it must stay out of the conditioned diagnostics and
+        // the StarMesh interior convection projection. Only the two conditioned
+        // boundaries qualify, and ScriptF carries no Schur maps at all.
         assert_eq!(
             cfg.boundary_diagnostics.len(),
             2,
             "only the two conditioned boundaries emit diagnostics, got {:?}",
             cfg.boundary_diagnostics
         );
-        assert_eq!(
-            cfg.interior_convection_injections.len(),
-            2,
-            "only the two conditioned boundaries enter the convection injections"
-        );
         assert!(
-            cfg.floor_buoyancy_surfaces.is_empty(),
-            "no floor-buoyancy surface is wired without a Schur slab"
+            cfg.interior_convection_surfaces.is_empty(),
+            "ScriptF carries no Schur-wired interior convection surfaces"
         );
 
         // With no windows and zero equipment gains, the two dedicated

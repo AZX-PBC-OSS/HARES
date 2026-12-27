@@ -415,6 +415,13 @@ const TARP_UPWARD_DENOM_OFFSET: f64 = 7.238;
 const TARP_DOWNWARD_NUMERATOR: f64 = 1.810;
 const TARP_DOWNWARD_DENOM_OFFSET: f64 = 1.382;
 
+/// Lowest allowed interior convection coefficient [W/(m^2*K)].
+///
+/// EnergyPlus DataHeatBalance.hh `LowHConvLimit = 0.1`: the detailed
+/// interior TARP coefficient is clamped from below so a zero or near-zero
+/// surface-air difference never divides by a vanishing film resistance.
+pub const TARP_LOW_H_CONV_LIMIT_W_M2_K: f64 = 0.1;
+
 #[inline]
 fn tarp_is_vertical(tilt_deg: f64) -> bool {
     (tilt_deg - 90.0).abs() < TARP_VERTICAL_TILT_TOL_DEG
@@ -423,7 +430,7 @@ fn tarp_is_vertical(tilt_deg: f64) -> bool {
 /// Upward (enhanced) TARP natural-convection prefactor [W/(m^2*K^(4/3))]
 /// for a non-vertical surface with precomputed `abs_cos_tilt = |cos(tilt)|`.
 ///
-/// Used by the floor-buoyancy projection and [`ExteriorConvectionPrepared`] so
+/// Used by the interior-convection projection and [`ExteriorConvectionPrepared`] so
 /// they share the Walton (1983) upward constants with
 /// [`tarp_h_natural_with_abs_cos`].
 #[must_use]
@@ -437,6 +444,103 @@ pub fn tarp_upward_coeff(abs_cos_tilt: f64) -> f64 {
 #[inline]
 fn tarp_downward_coeff(abs_cos_tilt: f64) -> f64 {
     TARP_DOWNWARD_NUMERATOR / (TARP_DOWNWARD_DENOM_OFFSET + abs_cos_tilt)
+}
+
+/// Prepared interior TARP natural-convection slopes for one static surface
+/// orientation, matching EnergyPlus `CalcASHRAEDetailedIntConvCoeff`
+/// (`ConvectionCoefficients.cc` `CalcASHRAETARPNatural`).
+///
+/// EnergyPlus selects the enhanced (unstable) branch when
+/// `(T_air - T_surface) * cos(tilt_outward) > 0`, which is the same as a
+/// negative `(T_surface - T_air) * cos(tilt_outward)` product, and uses the
+/// reduced (stable) branch otherwise. A vertical surface always uses the
+/// vertical `1.31` slope. The evaluated coefficient is clamped from below at
+/// [`TARP_LOW_H_CONV_LIMIT_W_M2_K`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InteriorConvectionPrepared {
+    vertical: bool,
+    surface_warmer_slope_w_m2_k43: f64,
+    surface_cooler_slope_w_m2_k43: f64,
+}
+
+impl InteriorConvectionPrepared {
+    /// Precompute the interior TARP slopes for a surface whose outward-normal
+    /// tilt from horizontal is `tilt_deg` (HPXML convention: 0 roof, 90 wall,
+    /// 180 floor).
+    #[must_use]
+    pub fn new(tilt_deg: f64) -> Self {
+        let signed_cos_tilt = libm::cos(tilt_deg.to_radians());
+        Self::from_signed_cos_tilt(tilt_deg, signed_cos_tilt)
+    }
+
+    /// [`Self::new`] with a caller-precomputed outward-normal
+    /// `signed_cos_tilt = cos(tilt_deg.to_radians())`.
+    #[must_use]
+    pub fn from_signed_cos_tilt(tilt_deg: f64, signed_cos_tilt: f64) -> Self {
+        let vertical = tarp_is_vertical(tilt_deg);
+        let abs_cos_tilt = signed_cos_tilt.abs();
+        let enhanced = tarp_upward_coeff(abs_cos_tilt);
+        let reduced = tarp_downward_coeff(abs_cos_tilt);
+        let (surface_warmer_slope_w_m2_k43, surface_cooler_slope_w_m2_k43) =
+            if vertical || signed_cos_tilt == 0.0 {
+                (TARP_VERTICAL_COEFF, TARP_VERTICAL_COEFF)
+            } else if signed_cos_tilt < 0.0 {
+                // Floor-like outward normal points down: a warmer surface
+                // drives the enhanced (unstable) branch.
+                (enhanced, reduced)
+            } else {
+                // Ceiling/roof-like outward normal points up: a cooler
+                // surface drives the enhanced (unstable) branch.
+                (reduced, enhanced)
+            };
+        Self {
+            vertical,
+            surface_warmer_slope_w_m2_k43,
+            surface_cooler_slope_w_m2_k43,
+        }
+    }
+
+    /// Whether the surface uses the vertical TARP branch.
+    #[must_use]
+    pub fn is_vertical(&self) -> bool {
+        self.vertical
+    }
+
+    /// Slope [W/(m^2*K^(4/3))] for a surface warmer than the zone air.
+    #[must_use]
+    pub fn surface_warmer_slope_w_m2_k43(&self) -> f64 {
+        self.surface_warmer_slope_w_m2_k43
+    }
+
+    /// Slope [W/(m^2*K^(4/3))] for a surface cooler than the zone air.
+    #[must_use]
+    pub fn surface_cooler_slope_w_m2_k43(&self) -> f64 {
+        self.surface_cooler_slope_w_m2_k43
+    }
+
+    /// Slope [W/(m^2*K^(4/3))] selected by the signed surface-air difference.
+    #[must_use]
+    pub fn slope_for_delta_t(&self, delta_t_k: f64) -> f64 {
+        if self.vertical {
+            TARP_VERTICAL_COEFF
+        } else if delta_t_k < 0.0 {
+            self.surface_cooler_slope_w_m2_k43
+        } else {
+            self.surface_warmer_slope_w_m2_k43
+        }
+    }
+
+    /// Detailed interior TARP coefficient [W/(m^2*K)] at the signed
+    /// surface-to-air difference `delta_t_k`, clamped at
+    /// [`TARP_LOW_H_CONV_LIMIT_W_M2_K`].
+    #[must_use]
+    pub fn h_w_m2_k(&self, delta_t_k: f64) -> f64 {
+        if !delta_t_k.is_finite() {
+            return f64::NAN;
+        }
+        let h = self.slope_for_delta_t(delta_t_k) * libm::cbrt(delta_t_k.abs());
+        h.max(TARP_LOW_H_CONV_LIMIT_W_M2_K)
+    }
 }
 
 /// TARP natural convection coefficient h [W/(m²·K)].
@@ -2545,5 +2649,104 @@ mod tests {
         let calm = doe2_exterior_convection_and_derivative(90.0, 0.0, 0.0, 1.67, 12.0, 12.0);
         assert_eq!(calm.h_w_m2_k, 0.0);
         assert!(!calm.dh_dt_surface_w_m2_k2.is_finite());
+    }
+    /// Vertical interior TARP uses the fixed 1.31 slope on both temperature
+    /// signs and clamps near zero delta-T at the EnergyPlus low limit.
+    #[test]
+    fn interior_tarp_vertical_clamps_low_h_and_ignores_delta_sign() {
+        let prepared = InteriorConvectionPrepared::new(90.0);
+        assert!(prepared.is_vertical());
+        for delta_t in [-27.0_f64, -8.0, -1.0, 1.0, 8.0, 27.0] {
+            let expected = (1.31 * libm::cbrt(delta_t.abs())).max(TARP_LOW_H_CONV_LIMIT_W_M2_K);
+            let h = prepared.h_w_m2_k(delta_t);
+            assert!(
+                (h - expected).abs() <= 1e-12,
+                "vertical delta {delta_t}: h {h} vs {expected}"
+            );
+        }
+        assert_eq!(prepared.h_w_m2_k(0.0), TARP_LOW_H_CONV_LIMIT_W_M2_K);
+        assert_eq!(prepared.h_w_m2_k(1e-12), TARP_LOW_H_CONV_LIMIT_W_M2_K);
+    }
+
+    /// Horizontal floor (tilt 180) uses enhanced upward convection when the
+    /// surface is warmer than the zone, and reduced downward convection when
+    /// it is cooler.
+    #[test]
+    fn interior_tarp_floor_selects_enhanced_upward_and_reduced_downward() {
+        let floor = InteriorConvectionPrepared::new(180.0);
+        let delta_t = 4.0_f64;
+        let warmer_expected = 9.482 * libm::cbrt(delta_t) / (7.238 - 1.0);
+        let cooler_expected = 1.810 * libm::cbrt(delta_t) / (1.382 + 1.0);
+        let warmer = floor.h_w_m2_k(delta_t);
+        let cooler = floor.h_w_m2_k(-delta_t);
+        assert!(
+            (warmer - warmer_expected).abs() <= 1e-12,
+            "floor warmer: {warmer} vs {warmer_expected}"
+        );
+        assert!(
+            (cooler - cooler_expected).abs() <= 1e-12,
+            "floor cooler: {cooler} vs {cooler_expected}"
+        );
+        assert!(warmer > cooler);
+    }
+
+    /// Horizontal ceiling/roof (tilt 0) reverses the floor branch selection:
+    /// a cooler roof is enhanced, a warmer roof is reduced.
+    #[test]
+    fn interior_tarp_roof_selects_enhanced_when_cooler_and_reduced_when_warmer() {
+        let roof = InteriorConvectionPrepared::new(0.0);
+        let delta_t = 9.0_f64;
+        let cooler_expected = 9.482 * libm::cbrt(delta_t) / (7.238 - 1.0);
+        let warmer_expected = 1.810 * libm::cbrt(delta_t) / (1.382 + 1.0);
+        let cooler = roof.h_w_m2_k(-delta_t);
+        let warmer = roof.h_w_m2_k(delta_t);
+        assert!(
+            (cooler - cooler_expected).abs() <= 1e-12,
+            "roof cooler: {cooler} vs {cooler_expected}"
+        );
+        assert!(
+            (warmer - warmer_expected).abs() <= 1e-12,
+            "roof warmer: {warmer} vs {warmer_expected}"
+        );
+        assert!(cooler > warmer);
+    }
+
+    /// Tilted surfaces follow the same signed-cosine branch rule, and every
+    /// orientation clamps to the low limit near zero delta-T.
+    #[test]
+    fn interior_tarp_tilted_surfaces_clamp_near_zero_and_preserve_sign_flip() {
+        for tilt_deg in [0.0_f64, 30.0, 45.0, 90.0, 135.0, 180.0] {
+            let prepared = InteriorConvectionPrepared::new(tilt_deg);
+            for delta_t in [0.0_f64, 1e-12, 1e-6, 1e-4] {
+                assert_eq!(
+                    prepared.h_w_m2_k(delta_t),
+                    TARP_LOW_H_CONV_LIMIT_W_M2_K,
+                    "tilt {tilt_deg} near-zero warmer delta {delta_t}"
+                );
+                assert_eq!(
+                    prepared.h_w_m2_k(-delta_t),
+                    TARP_LOW_H_CONV_LIMIT_W_M2_K,
+                    "tilt {tilt_deg} near-zero cooler delta {delta_t}"
+                );
+            }
+            let large_positive = prepared.h_w_m2_k(12.0);
+            let large_negative = prepared.h_w_m2_k(-12.0);
+            if (tilt_deg - 90.0).abs() > 1e-9 {
+                let test_point = prepared.slope_for_delta_t(1.0);
+                let expected_warmer =
+                    (test_point * libm::cbrt(12.0)).max(TARP_LOW_H_CONV_LIMIT_W_M2_K);
+                assert!(
+                    (large_positive - expected_warmer).abs() <= 1e-12,
+                    "tilt {tilt_deg}: warmer h {large_positive} vs {expected_warmer}"
+                );
+                assert_ne!(
+                    large_positive.to_bits(),
+                    large_negative.to_bits(),
+                    "tilt {tilt_deg}: non-vertical sign flip must swap TARP branches"
+                );
+            } else {
+                assert_eq!(large_positive.to_bits(), large_negative.to_bits());
+            }
+        }
     }
 }

@@ -7,9 +7,9 @@ use std::collections::HashMap;
 
 use chrono::{FixedOffset, TimeZone};
 use hares_envelope::{
-    FilmCoefficientModel, InteriorLwrZoneConfig, InteriorSurface, InteriorSurfaceInfo,
-    MechanicalVentilationParams, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSnapshot,
-    ThermalSolver, ThermalSolverConfig, interior_longwave_net_w,
+    InteriorLwrZoneConfig, InteriorSurface, InteriorSurfaceInfo, MechanicalVentilationParams,
+    OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSnapshot, ThermalSolver,
+    ThermalSolverConfig, interior_longwave_net_w,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, SurfaceIrradiance, ThermalAccumulator,
@@ -408,9 +408,7 @@ fn lwr_zone_without_scriptf_must_error_at_construction() {
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
-        film_coefficient_model: FilmCoefficientModel::default(),
-        interior_convection_injections: Vec::new(),
-        floor_buoyancy_surfaces: Vec::new(),
+        interior_convection_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),
@@ -622,9 +620,7 @@ fn interior_lwr_converges_by_flux_residual_within_iter_budget() {
         interior_lwr_method: hares_envelope::InteriorLwrMethod::ScriptF,
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
-        film_coefficient_model: FilmCoefficientModel::default(),
-        interior_convection_injections: Vec::new(),
-        floor_buoyancy_surfaces: Vec::new(),
+        interior_convection_surfaces: Vec::new(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),

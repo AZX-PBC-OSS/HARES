@@ -272,7 +272,7 @@ fn doorway_mixing_closes_affine_balance_with_woodbury_and_infiltration() {
 }
 
 #[test]
-fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
+fn doorway_mixing_couples_simultaneously_with_full_column_coupling() {
     let temps = [30.0, 20.0];
     let humidity = [0.008, 0.008];
     let dt_s = 300.0;
@@ -308,20 +308,10 @@ fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
     };
     let config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
-        film_coefficient_model: hares_envelope::FilmCoefficientModel::PerStepTarp,
         infiltration: vec![
             (ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 }),
             (ZoneId(2), InfiltrationMethod::Ach { ach: 0.5 }),
         ],
-        interior_convection_injections: vec![hares_envelope::InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: 30.0,
-            tilt_deg: 0.0,
-            static_r_film_int_m2_k_w: 1.5,
-            c_surface_j_k: caps[1],
-            c_zone_j_k: caps[0],
-        }],
         doorways: chain_doorways(2),
         ..ThermalSolverConfig::new(ZoneId(1))
     };
@@ -374,20 +364,17 @@ fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
     let closure = gains.iter().sum::<f64>() - stored - loss;
     assert!(
         closure.abs() < 1e-8,
-        "PerStepTarp+doorway closure {closure} W"
+        "doorway+column-coupling closure {closure} W"
     );
     assert!(
         solver.component_gains().zone_air_balance_residual_w.abs() < 1e-8,
-        "PerStepTarp indoor-zone balance omitted doorway flow: {} W",
+        "indoor-zone balance omitted doorway flow: {} W",
         solver.component_gains().zone_air_balance_residual_w
     );
     assert!(
-        solver
-            .snapshot_state()
-            .last_diag_coupling
-            .as_ref()
-            .is_some_and(|diag| !diag.is_empty()),
-        "fixture must activate the PerStepTarp diagonal correction"
+        solver.component_gains().wall_heat_gain_w.abs() >= 0.0
+            && solver.component_gains().zone_air_balance_residual_w.abs() < 1e-8,
+        "the column-coupled doorway step must close its zone balance"
     );
 }
 
@@ -886,7 +873,7 @@ fn doorway_schedule_open_fraction_scales_flow_and_rejects_out_of_range() {
 }
 
 #[test]
-fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
+fn simultaneous_ideal_targets_include_multi_zone_interior_convection_projection() {
     let temps = [20.0, 30.0];
     let humidity = [0.008, 0.008];
     let dt_s = 60.0;
@@ -920,19 +907,16 @@ fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
             .collect(),
         ..Default::default()
     };
-    let c_up = 9.482 / (7.238 - 1.0);
-    let h_static = 0.948;
     let config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
-        floor_buoyancy_surfaces: vec![hares_envelope::FloorBuoyancySurface {
+        interior_convection_surfaces: vec![hares_envelope::InteriorConvectionSurface {
             surface_input_col: 3,
             zone_state_row: 0,
             zone_input_col: 1,
             diagnostic_index: None,
             area_m2: 20.0,
-            c_up_w_m2_k43: c_up,
-            h_static_w_m2_k: h_static,
-            x_thresh_k: (h_static / c_up).powi(3),
+            tilt_deg: 180.0,
+            h_static_w_m2_k: 0.948,
             r_th_k_w: 0.01,
             temp_from_state: vec![(1, 1.0)],
             temp_from_ext: Vec::new(),
@@ -980,7 +964,7 @@ fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
     let zone_shift = (snap.last_u[1] - snap.floor_buoyancy_pre_u[1]).abs();
     assert!(
         zone_shift > 1e-6,
-        "floor-buoyancy projection must be active: {zone_shift} W"
+        "interior-convection projection must be active: {zone_shift} W"
     );
 }
 

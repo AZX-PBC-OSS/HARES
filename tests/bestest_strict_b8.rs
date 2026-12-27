@@ -8,29 +8,27 @@
 //! target is the band's own witness: each test asserts the metric against
 //! the standard's band. The residual tests are `#[ignore]`d with the reason
 //! recorded on the attribute: an always-failing default target would break
-//! every unrelated gate run. The five passing witnesses share that explicit
-//! selection so the whole strict surface runs together:
+//! every unrelated gate run. The residual rows and passing witnesses share
+//! that explicit selection so the whole strict surface runs together:
 //! `cargo nextest -p hares-core --test bestest_strict_b8 --run-ignored only`.
 //! The selection never replaces or weakens the drift locks or the general
 //! regression harness: those targets are untouched and keep running.
 //!
-//! Re-measured after the corrected lightweight timber floor (650 kg/m3,
-//! 1200 J/(kg K)): the six current residuals are Case 600 annual heating
-//! 4532.727643 against the 4504 ceiling, Case 640 annual heating 2790.493844
-//! against the 2682 ceiling, Case 195 annual heating 4353.105032 against
-//! the 4217 ceiling, Case 900 annual heating 1862.975726 against the 1814
-//! ceiling, Case 920 annual heating 3609.648811 against the 3607 ceiling,
-//! and Case 950 annual cooling 817.855141 against the 707 ceiling. Five
-//! passing witnesses stay in the selection: Case 600 annual cooling
-//! 5882.847006 inside [5432, 6162], Case 650 annual cooling 4735.474639
-//! inside [4186, 4945], Case 600FF peak zone temperature 66.012855 inside
-//! [62.4, 68.4], and Case 900FF peak 44.728472 and minimum 0.732278 inside
-//! their bands. The bands are unchanged; each residual is the attribution
-//! study's object. Cases 650 and 950 declare additive scheduled ventilation
-//! (ASHRAE 140 Section 7.2.2.1.5), which moves Case 950 annual cooling
-//! 821.389432 -> 817.855141 and Case 650 annual cooling 4732.565359 ->
-//! 4735.474639; every other case is bitwise unchanged.
-
+//! Re-measured after the unified two-sided StarMesh Schur/Norton interior
+//! TARP convection projection over all conditioned interior RC surfaces: of
+//! the original six residual rows, Case 600 annual heating 4382.672210 sits
+//! inside [3993, 4504], Case 900 annual heating 1777.834110 inside
+//! [1379, 1814], Case 920 annual heating 3437.855989 inside [2956, 3607],
+//! and Case 195 annual heating 4018.874189 inside [3951, 4217]. Two original
+//! residuals remain outside their bands: Case 640 annual heating 2704.345026
+//! against the 2682 ceiling and Case 950 annual cooling 711.427039 against
+//! the 707 ceiling. Case 195 annual cooling 587.253719 newly sits below its
+//! [592, 712] band and is added to the strict residual selection. The five
+//! passing witnesses stay inside their bands: Case 600 annual cooling
+//! 5853.430627 in [5432, 6162], Case 650 annual cooling 4730.773202 in
+//! [4186, 4945], Case 600FF peak zone temperature 66.789285 in [62.4, 68.4],
+//! Case 900FF peak 44.968064 and minimum 0.639857. The bands are unchanged;
+//! each residual is the attribution study's object.
 //!
 //! Band provenance is the standard's, unchanged: ANSI/ASHRAE 140-2023
 //! Annex B8 Tables B8-1, B8-2 and B8-5 (the rows pinned in
@@ -58,9 +56,9 @@ struct StrictCheck {
     metric: BestestMetric,
 }
 
-/// The six metrics currently outside their B8 bands plus the five passing
-/// witnesses retained in the explicit selection. Every other metric stays
-/// with the drift-lock checks and the bands they already run against.
+/// The named strict selection: the currently out-of-band residuals plus the
+/// passing witnesses retained in the explicit selection. Every other metric
+/// stays with the drift-lock checks and the bands they already run against.
 fn strict_checks() -> Vec<StrictCheck> {
     use BestestMetric::*;
     vec![
@@ -107,6 +105,10 @@ fn strict_checks() -> Vec<StrictCheck> {
         StrictCheck {
             case_id: "900FF",
             metric: MinZoneTempC,
+        },
+        StrictCheck {
+            case_id: "195",
+            metric: AnnualCoolingLoadKwh,
         },
     ]
 }
@@ -218,10 +220,8 @@ fn assert_strict(check: &StrictCheck) {
     );
 }
 
-#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
-     are the residual-attribution study's measured object and the study moves \
-     no production number, so the tests stay red until a separately evidenced \
-     physics row closes each residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residuals; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_600_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[0]);
@@ -243,28 +243,22 @@ fn strict_b8_case_640_annual_heating_energy_is_in_band() {
     assert_strict(&strict_checks()[2]);
 }
 
-#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
-     are the residual-attribution study's measured object and the study moves \
-     no production number, so the tests stay red until a separately evidenced \
-     physics row closes each residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residuals; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_900_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[3]);
 }
 
-#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
-     are the residual-attribution study's measured object and the study moves \
-     no production number, so the tests stay red until a separately evidenced \
-     physics row closes each residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residuals; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_920_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[4]);
 }
 
-#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
-     are the residual-attribution study's measured object and the study moves \
-     no production number, so the tests stay red until a separately evidenced \
-     physics row closes each residual; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residuals; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_195_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[5]);
@@ -307,9 +301,18 @@ fn strict_b8_case_900ff_min_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[10]);
 }
 
-/// The strict selection is exactly the six residuals and five passing
-/// witnesses the header names. An extra entry would silently grow the strict
-/// surface; a missing entry would hide a residual or a passing witness.
+#[ignore = "the strict Annex B8 band selection: the out-of-band residuals it asserts \
+     are the residual-attribution study's measured object and the study moves \
+     no production number, so the tests stay red until a separately evidenced \
+     physics row closes each residual; select with --run-ignored only"]
+#[test]
+fn strict_b8_case_195_annual_cooling_load_is_in_band() {
+    assert_strict(&strict_checks()[11]);
+}
+
+/// The strict selection is exactly the named residuals and passing witnesses
+/// the header names. An extra entry would silently grow the strict surface; a
+/// missing entry would hide a residual or a passing witness.
 #[test]
 fn strict_selection_matches_the_named_residual_and_passing_witness_set() {
     use BestestMetric::*;
@@ -329,6 +332,7 @@ fn strict_selection_matches_the_named_residual_and_passing_witness_set() {
             ("600FF", PeakZoneTempC),
             ("900FF", PeakZoneTempC),
             ("900FF", MinZoneTempC),
+            ("195", AnnualCoolingLoadKwh),
         ]
     );
     let six_hundreds: Vec<&StrictCheck> = checks.iter().filter(|c| c.case_id == "600").collect();

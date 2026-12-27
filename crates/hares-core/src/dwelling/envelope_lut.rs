@@ -247,8 +247,8 @@ pub(crate) fn convert_building_boundaries_with_site(
 
         // Film resistances first -- needed to strip from assembly R-value.
         // Only a plain tiltless slab needs the type-default horizontal interior
-        // film for the buoyancy threshold. Every non-slab boundary keeps its
-        // established interior film conversion; in particular, a real attic
+        // film for the two-sided convection projection. Every non-slab boundary
+        // keeps its established interior film conversion; in particular, a real attic
         // floor with `FloorOrCeiling = ceiling` must not have its interior film
         // changed by the solver's interior-face geometry.
         let interior_tilt_deg = if bd.boundary_type == BoundaryType::Slab

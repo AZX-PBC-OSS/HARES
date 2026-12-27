@@ -38,9 +38,11 @@ pub enum BoundaryCategory {
 /// Per-step recomputation fixes the frozen-film-coefficient defect for
 /// diagnostics (interior film coefficients must recompute per timestep).
 ///
-/// Note: the A-matrix conductance still uses the frozen init-time film
-/// resistance; this diagnostic-only fix reports the physically correct
-/// convective flux without changing the state-space discretization.
+/// The A-matrix keeps the frozen init-time film as its linearization
+/// baseline. A mapped StarMesh surface's diagnostic reads the same corrected
+/// Schur reconstruction and live coefficient as the state projection; other
+/// RC-node diagnostics evaluate the live coefficient without changing the
+/// state-space discretization.
 ///
 /// This matches OCHRE's `H_{surface}_{zone}` energy flow variable.
 #[derive(Debug, Clone)]
@@ -162,72 +164,39 @@ pub struct GroundInterface {
     pub reconstruction: Option<GroundInterfaceReconstruction>,
 }
 
-/// Per-boundary data for per-step interior convection injection.
+/// Per-surface data for the conservative backward-Euler interior TARP
+/// convection projection.
 ///
-/// Used when [`FilmCoefficientModel::PerStepTarp`] to compute the per-step
-/// convective heat transfer correction ΔQ = (h_tarp − h_static) × A × ΔT
-/// and inject it into the explicit forcing vector before each step.
+/// Every conditioned interior RC surface in StarMesh mode carries an exact
+/// Schur map of its floating surface node. The projection reconstructs the
+/// true surface temperature from that map and applies the EnergyPlus
+/// `CalcASHRAEDetailedIntConvCoeff` TARP coefficient as an equal-and-opposite
+/// surface-to-air input transfer, so the strict First-Law identity holds and
+/// both the `h_live > h_static` and `h_live < h_static` regimes are corrected.
 #[derive(Debug, Clone)]
-pub struct InteriorConvectionInjection {
-    /// Row index of the innermost wall-layer node in the state vector.
-    pub surface_state_index: usize,
-    /// Row index of the zone air node in the state vector.
-    pub zone_state_index: usize,
-    /// Surface area (m²).
-    pub area_m2: f64,
-    /// Surface tilt from horizontal [°]; 0° = horizontal, 90° = vertical.
-    pub tilt_deg: f64,
-    /// Static interior film resistance [m²·K/W] from the A-matrix
-    /// (ASHRAE Simple value, frozen at init). The correction subtracts
-    /// this path's contribution from the forcing.
-    pub static_r_film_int_m2_k_w: f64,
-    /// Thermal capacitance of the surface layer node [J/K].
-    pub c_surface_j_k: f64,
-    /// Thermal capacitance of the zone air node [J/K].
-    pub c_zone_j_k: f64,
-}
-
-/// Per-surface data for the conservative backward-Euler TARP upward floor
-/// buoyancy projection.
-///
-/// A sunlit floor can be warmer than the indoor air while its concrete core
-/// is still colder, because the absorbed solar and radiant gain lifts the
-/// surface temperature by `R_th_ss · Q_s` above the reduced-state
-/// reconstruction. The projection reconstructs that true surface temperature
-/// from the exact Schur map, then applies the TARP upward-flow correlation
-/// (`h_up = c_up · ΔT^(1/3)`) as an equal-and-opposite surface-to-air input
-/// transfer, so the strict First-Law identity holds exactly.
-///
-/// The A-matrix's frozen winter downward `0.948 W/(m²·K)` film is left
-/// untouched (preserving the ZOH/LU reuse and winter stratification); only
-/// the additional upward buoyancy above that static value is projected.
-#[derive(Debug, Clone)]
-pub struct FloorBuoyancySurface {
+pub struct InteriorConvectionSurface {
     /// Input column carrying the surface-node source (solar, radiant, and
-    /// short-wave gain absorbed by the slab).
+    /// short-wave gain absorbed by the surface).
     pub surface_input_col: usize,
     /// State-vector row of the zone air node the surface exchanges with.
     pub zone_state_row: usize,
     /// Input column of the zone's sensible heat injection.
     pub zone_input_col: usize,
-    /// Index of this slab's RC-node boundary diagnostic, when one is
+    /// Index of this surface's RC-node boundary diagnostic, when one is
     /// configured. The inside-face heat-gain column uses the same corrected
     /// Schur surface reconstruction as the projection instead of the legacy
     /// two-path surface divider.
     pub diagnostic_index: Option<usize>,
-    /// Floor area (`m²`).
+    /// Surface area (`m^2`).
     pub area_m2: f64,
-    /// TARP upward-flow correlation coefficient (`W/(m²·K^(4/3))`):
-    /// `9.482 / (7.238 − |cos(tilt)|)`.
-    pub c_up_w_m2_k43: f64,
-    /// Frozen static interior film coefficient (`W/(m²·K)`) the A-matrix
-    /// carries; the projection applies only the upward excess above it.
+    /// Outward-normal surface tilt from horizontal [degrees]: 0 roof,
+    /// 90 wall, 180 floor in the HPXML convention. Selects the TARP branch.
+    pub tilt_deg: f64,
+    /// Frozen static interior film coefficient (`W/(m^2*K)`) the A-matrix
+    /// carries; the projection applies the difference from the live TARP
+    /// coefficient.
     pub h_static_w_m2_k: f64,
-    /// Surface-to-air temperature difference (`K`) below which the upward
-    /// correlation does not exceed the static film, so the projection is a
-    /// strict no-op: `(h_static / c_up)^3`.
-    pub x_thresh_k: f64,
-    /// Self Thevenin resistance of the surface node (`K/W`), `G_FF⁻¹[s, s]`.
+    /// Self Thevenin resistance of the surface node (`K/W`), `G_FF^-1[s, s]`.
     pub r_th_k_w: f64,
     /// `(state_row, M_FI[s, i])` pairs reconstructing the surface temperature
     /// from the reduced states.
@@ -235,8 +204,8 @@ pub struct FloorBuoyancySurface {
     /// `(external_col, M_FE[s, e])` pairs reconstructing the surface
     /// temperature from the fixed external driving temperatures.
     pub temp_from_ext: Vec<(usize, f64)>,
-    /// `(sibling_surface_input_col, G_FF⁻¹[s, s'])` cross terms to the other
-    /// mapped slab surface nodes sharing the radiation star.
+    /// `(sibling_surface_input_col, G_FF^-1[s, s'])` cross terms to the other
+    /// mapped surface nodes sharing the radiation star.
     pub cross_surface_inputs: Vec<(usize, f64)>,
 }
 
@@ -1195,35 +1164,6 @@ pub struct StateSpaceWiring {
     pub node_index: HashMap<NodeId, usize>,
 }
 
-/// Interior convective film coefficient model selection.
-///
-/// Controls whether the interior convective coefficient is frozen at init
-/// time (`AshraeSimple`, the enum default and the value production pins in
-/// `solver_builder`) or recomputed per timestep from the TARP natural
-/// convection model (`PerStepTarp`, wired but disabled in production under
-/// the registered constraint that blocks it at the 60 s step).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FilmCoefficientModel {
-    /// Frozen ASHRAE Simple values by surface orientation only (the enum
-    /// default, and production's pinned model). h_conv does not depend on
-    /// surface-to-air ΔT. Same values as EnergyPlus
-    /// `CalcASHRAESimpleIntConvCoeff` and OCHRE's init-time calculation.
-    #[default]
-    AshraeSimple,
-    /// Per-step TARP natural convection via
-    /// [`hares_physics::film_coefficients::tarp_h_natural`] (EnergyPlus's
-    /// default inside convection algorithm).
-    /// h_conv ∝ |ΔT|^(1/3), evaluated each timestep from T_surface and T_zone,
-    /// injected as explicit forcing rather than a static A-matrix conductance.
-    ///
-    /// Reference: Walton, G. N. 1983. TARP Reference Manual, NBSSIR 83-2655, Eqs. 90-92.
-    ///
-    /// Rejected at construction when `KivaInterface` ground interfaces are
-    /// configured: the diagonal operator advances HARES through a different
-    /// discrete step than the exact ZOH interface-energy integration.
-    PerStepTarp,
-}
-
 #[derive(Debug, Clone)]
 pub struct ThermalSolverConfig {
     /// Primary conditioned zone for diagnostics and HVAC port lookups.
@@ -1304,27 +1244,11 @@ pub struct ThermalSolverConfig {
     /// the A-matrix at construction time. No iterative LWR injection needed.
     /// `ScriptF`: iterative T⁴ radiosity injection each timestep (legacy mode).
     pub interior_lwr_method: crate::boundary_rc::InteriorLwrMethod,
-    /// Interior convective film coefficient model.
-    ///
-    /// `AshraeSimple` (the enum default, and the value production pins in
-    /// `solver_builder`): frozen init-time coefficients by surface
-    /// orientation. `PerStepTarp`: recomputes h_conv from actual
-    /// surface-to-zone ΔT each timestep using the TARP natural convection
-    /// model, the convective flux injected as explicit forcing so the
-    /// A-matrix stays static. Wired but disabled in production; enable it by
-    /// naming the variant explicitly.
-    pub film_coefficient_model: FilmCoefficientModel,
-    /// Per-boundary interior convection injection metadata.
-    ///
-    /// Populated by `solver_builder` for every interior-facing boundary with
-    /// RC nodes; the per-step correction reads it only when
-    /// `film_coefficient_model == PerStepTarp`.
-    pub interior_convection_injections: Vec<InteriorConvectionInjection>,
-    /// Eligible floor surfaces for the conservative backward-Euler TARP upward
-    /// buoyancy projection. Empty (the default) disables the projection
-    /// entirely; each entry names a Schur-wired horizontal slab surface and
-    /// its exact surface-temperature reconstruction map.
-    pub floor_buoyancy_surfaces: Vec<FloorBuoyancySurface>,
+    /// Conditioned interior RC surfaces for the two-sided StarMesh Schur/Norton
+    /// TARP convection projection. Empty (the default) disables the projection
+    /// entirely; each entry names a Schur-wired surface and its exact
+    /// surface-temperature reconstruction map.
+    pub interior_convection_surfaces: Vec<InteriorConvectionSurface>,
     /// Maximum number of consecutive solver non-convergence events before the
     /// solver falls back to the last-good capacity value for a zone.
     ///
@@ -1471,8 +1395,8 @@ impl ThermalSolverConfig {
             window.validate(surface_id)?;
         }
         let mut seen_diagnostic_indices = std::collections::HashSet::new();
-        for (idx, surface) in self.floor_buoyancy_surfaces.iter().enumerate() {
-            let label = format!("floor buoyancy surface {idx}");
+        for (idx, surface) in self.interior_convection_surfaces.iter().enumerate() {
+            let label = format!("interior convection surface {idx}");
             if let Some(diagnostic_index) = surface.diagnostic_index {
                 if diagnostic_index >= self.boundary_diagnostics.len() {
                     return Err(format!(
@@ -1490,7 +1414,7 @@ impl ThermalSolverConfig {
                 }
                 if !seen_diagnostic_indices.insert(diagnostic_index) {
                     return Err(format!(
-                        "{label}: diagnostic_index {diagnostic_index} is shared by multiple buoyancy surfaces"
+                        "{label}: diagnostic_index {diagnostic_index} is shared by multiple interior convection surfaces"
                     ));
                 }
             }
@@ -1518,22 +1442,16 @@ impl ThermalSolverConfig {
                     surface.area_m2
                 ));
             }
-            if !surface.c_up_w_m2_k43.is_finite() || surface.c_up_w_m2_k43 <= 0.0 {
+            if !surface.tilt_deg.is_finite() {
                 return Err(format!(
-                    "{label}: c_up must be finite and positive, got {}",
-                    surface.c_up_w_m2_k43
+                    "{label}: tilt_deg must be finite, got {}",
+                    surface.tilt_deg
                 ));
             }
             if !surface.h_static_w_m2_k.is_finite() || surface.h_static_w_m2_k < 0.0 {
                 return Err(format!(
                     "{label}: h_static must be finite and non-negative, got {}",
                     surface.h_static_w_m2_k
-                ));
-            }
-            if !surface.x_thresh_k.is_finite() || surface.x_thresh_k < 0.0 {
-                return Err(format!(
-                    "{label}: x_thresh must be finite and non-negative, got {}",
-                    surface.x_thresh_k
                 ));
             }
             if !surface.r_th_k_w.is_finite() || surface.r_th_k_w <= 0.0 {
@@ -1710,15 +1628,6 @@ impl ThermalSolverConfig {
                 }
             }
         }
-        if self.film_coefficient_model == FilmCoefficientModel::PerStepTarp
-            && !self.ground_interfaces.is_empty()
-        {
-            return Err("KivaInterface ground coupling is not supported with \
-                 FilmCoefficientModel::PerStepTarp: the diagonal PerStepTarp operator advances \
-                 HARES through a different discrete step than the exact ZOH interface-energy \
-                 integration; use FilmCoefficientModel::AshraeSimple"
-                .to_string());
-        }
         Ok(())
     }
 }
@@ -1764,9 +1673,7 @@ impl ThermalSolverConfig {
             multi_zone: false,
             boundary_diagnostics: Vec::new(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             ground_domains: Vec::new(),
@@ -1817,29 +1724,13 @@ pub enum ThermalSolverError {
     #[error(
         "{site}: state {state_index}'s coupling column has coefficient \
          b = {coefficient}, which must be finite and non-negative and the column \
-         must directly inject into the observed state, so the physical column \
-         orientation and legacy diagonal divisor are not guaranteed"
+         must directly inject into the observed state, so the coupled solve \
+         is not guaranteed to preserve the physical column orientation"
     )]
     CouplingCoefficientInvalid {
         site: String,
         state_index: usize,
         coefficient: f64,
-    },
-    /// An interior-convection (TARP) injection's divisor inputs are invalid.
-    /// The injection's coupling diagonal is `dt·Δh·A/C`, applied only when
-    /// `Δh > 0`, with the capacitances clamped positive at the use site, so a
-    /// negative or non-finite area or static film resistance is what can
-    /// still make the divisor zero, negative or non-finite. Checked once at
-    /// construction.
-    #[error(
-        "interior-convection injection (surface state {surface_state_index}, zone state \
-         {zone_state_index}): {detail}; the coupled solve's divisor 1 + d_i is not \
-         guaranteed finite and positive"
-    )]
-    ConvectionInjectionInvalid {
-        surface_state_index: usize,
-        zone_state_index: usize,
-        detail: String,
     },
     #[error("{0}")]
     Configuration(String),
@@ -2090,11 +1981,7 @@ pub struct EnvelopeComponentGains {
     /// with `stored_w = C_zone * (T_next - T_prev) / dt`, `scale = C_zone / dt`,
     /// and the effective input `u_eff = u + sum_k q_k e_{c_k}` on the Woodbury
     /// path, plus the committed doorway response `G f` when mixing is active.
-    /// On the legacy `PerStepTarp` path the direct zone input is
-    /// `u[zone_in] + (scale * B_eff[zone, zone_in] - 1) * u[zone_in]`, plus
-    /// the diagonal terms `scale * (f - d * (T_prev + T_base))`, where `T_base`
-    /// is the fixed-operator state before the doorway response. The matrix
-    /// exchange uses the active model's discrete state equation
+    /// The matrix exchange uses the active model's discrete state equation
     /// (A_d - I row + environmental B_d columns). The coupling terms read the
     /// committed corrections that actually stepped, so the zone closes to
     /// machine precision without double-counting a scheduled flow variant's
@@ -2185,15 +2072,6 @@ pub struct EnvelopeComponentGains {
     /// path to the full-bracket safeguarded-Newton solver this step.
     #[cfg(feature = "observe")]
     pub skin_solver_full_bracket_fallbacks: u64,
-    /// Interior-convection injections whose per-step TARP correction was
-    /// withheld this step because the TARP coefficient did not exceed the
-    /// frozen static film (`delta_h <= 0`, Walton 1983 NBSSIR 83-2655
-    /// Eqs. 90-92 against the ASHRAE Simple value): the documented PerStepTarp
-    /// limitation's per-step reach. Zero whenever the film model is not
-    /// `PerStepTarp` - the production default's own state, the frozen
-    /// film the A-matrix carries - so a zero count is the disabled
-    /// correction, not an immaterial limitation.
-    pub tarp_negative_delta_skips: u64,
     /// Largest certified exterior-skin bracket width this step (K) over the
     /// iterative-path surfaces. The safeguarded-Newton kernel certifies a
     /// width at or below `1e-10 K` (or an exact zero root, reported as
@@ -2294,7 +2172,6 @@ impl Clone for EnvelopeComponentGains {
             skin_solver_memo_hits: self.skin_solver_memo_hits,
             #[cfg(feature = "observe")]
             skin_solver_full_bracket_fallbacks: self.skin_solver_full_bracket_fallbacks,
-            tarp_negative_delta_skips: self.tarp_negative_delta_skips,
             #[cfg(feature = "observe")]
             max_skin_bracket_k: self.max_skin_bracket_k,
             #[cfg(feature = "observe")]
@@ -2383,7 +2260,6 @@ impl Clone for EnvelopeComponentGains {
             self.max_skin_bracket_k = source.max_skin_bracket_k;
             self.max_skin_residual_k = source.max_skin_residual_k;
         }
-        self.tarp_negative_delta_skips = source.tarp_negative_delta_skips;
         self.air_density_kg_m3 = source.air_density_kg_m3;
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
         {
@@ -2646,16 +2522,6 @@ mod tests {
         assert!(
             win.validate(31).is_ok(),
             "the diffuse-weighted sum remains physical and must be accepted"
-        );
-    }
-
-    #[test]
-    fn the_enum_default_is_the_production_pin() {
-        // The library default must not re-enable the model production
-        // disables: production pins AshraeSimple in solver_builder.
-        assert_eq!(
-            FilmCoefficientModel::default(),
-            FilmCoefficientModel::AshraeSimple
         );
     }
 

@@ -5,11 +5,10 @@ use std::collections::HashMap;
 
 use hares_physics::kiva_2d::{FoundationFace, GroundDomainState};
 use hares_types::ZoneId;
-use nalgebra::DVector;
 use serde::{Deserialize, Serialize};
 
-use super::config::{FilmCoefficientModel, Result, ThermalSolverError};
-use super::{ThermalSolver, validate_direct_coupling_site, validate_legacy_divisor};
+use super::config::{Result, ThermalSolverError};
+use super::{ThermalSolver, validate_direct_coupling_site};
 use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON};
 
 /// The schema version of the serialized [`ThermalSnapshot`], independent of
@@ -35,9 +34,9 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 /// the recovery efficiencies ride the snapshot: the propagation from the
 /// equipment runs inside a step, and a restore lands between steps.
 ///
-/// v4: the pre-buoyancy input vector the next ideal-capacity solve reads
-/// when floor buoyancy is configured. The solve folds the nonlinear floor
-/// transfer in against that raw vector, and the first post-restore solve
+/// v4: the pre-projection input vector the next ideal-capacity solve reads
+/// when interior convection surfaces are configured. The solve folds the
+/// nonlinear interior convection transfer in against that raw vector, and the first post-restore solve
 /// runs before the next prepare rebuilds it, so it must travel with the
 /// snapshot rather than be reconstructed from the corrected `last_u`.
 ///
@@ -49,8 +48,8 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 /// override rather than the rebuilding solver's default.
 ///
 /// v6: `last_coupling` carries typed column couplings of the full-column
-/// Woodbury operator, and the experimental `PerStepTarp` diagonal couplings
-/// travel separately in the optional `last_diag_coupling`.
+/// Woodbury operator; the legacy `last_diag_coupling` field is retained in
+/// the wire layout and always serialized as `None`.
 ///
 /// v7: the snapshot carried the prepare build's non-HVAC port share of the
 /// zone sensible input column and the previous integrate's late-arrival
@@ -165,9 +164,10 @@ pub struct ThermalSnapshot {
     pub schema_version: u32,
     pub x: Vec<f64>,
     pub last_u: Vec<f64>,
-    /// Pre-buoyancy (raw) input vector of the last prepare or integrate
-    /// phase, the background the next ideal-capacity solve folds the floor
-    /// buoyancy against. Empty when no floor buoyancy surface is configured.
+    /// Pre-projection (raw) input vector of the last prepare or integrate
+    /// phase, the background the next ideal-capacity solve folds the interior
+    /// convection transfer against. Field name retained for schema v10 wire
+    /// compatibility. Empty when no interior convection surface is configured.
     pub floor_buoyancy_pre_u: Vec<f64>,
     pub lwr_t_prev_c: Vec<f64>,
     pub interior_surface_temps: Vec<Vec<f64>>,
@@ -175,8 +175,9 @@ pub struct ThermalSnapshot {
     /// Typed column couplings of the last prepared or integrated step.
     pub last_coupling: Vec<ColumnCoupling>,
     /// Legacy diagonal coupling tuples `(state_idx, d_implicit, forcing)`
-    /// for the experimental `PerStepTarp` correction, `None` when no
-    /// diagonal correction model is configured.
+    /// retained for wire compatibility with schema v10. The explicit
+    /// per-step TARP diagonal path is retired: this is always serialized as
+    /// `None` and a restored `Some(_)` payload fails closed.
     pub last_diag_coupling: Option<Vec<(usize, f64, f64)>>,
     /// The last step's active ventilation-flow model variant (an index into
     /// the configured variants), or `None` when the base model governed.
@@ -262,10 +263,8 @@ pub struct ThermalSnapshot {
 
 /// Upper bound on the reference temperatures a restored coupling may carry
 /// [°C]. A Woodbury column record's `driving_temp_c` is that reference and
-/// must stay within this bound; a legacy diagonal record stores `forcing =
-/// d·T_ref`, so its implied `|forcing| / d` must stay within it too. Beyond
-/// the bound the reference cannot come from envelope temperatures and the
-/// coupled solve trends toward overflow.
+/// must stay within this bound. Beyond it the reference cannot come from
+/// envelope temperatures and the coupled solve trends toward overflow.
 const MAX_COUPLING_REFERENCE_TEMPERATURE_C: f64 = 1.0e4;
 
 /// Validate and canonicalize an operable-window open-fraction override: a
@@ -347,16 +346,16 @@ impl ThermalSolver {
             schema_version: THERMAL_SNAPSHOT_SCHEMA_VERSION,
             x: self.x.iter().copied().collect(),
             last_u: self.last_u.iter().copied().collect(),
-            floor_buoyancy_pre_u: if self.config.floor_buoyancy_surfaces.is_empty() {
+            floor_buoyancy_pre_u: if self.config.interior_convection_surfaces.is_empty() {
                 Vec::new()
             } else {
-                self.floor_buoyancy_pre_u.iter().copied().collect()
+                self.interior_convection_pre_u.iter().copied().collect()
             },
             lwr_t_prev_c: self.exterior_surface_temps.clone(),
             interior_surface_temps: self.interior_surface_temps.clone(),
             interior_surface_prev_temps: self.interior_surface_prev_temps.clone(),
             last_coupling: self.last_coupling.clone(),
-            last_diag_coupling: self.last_diag_coupling.clone(),
+            last_diag_coupling: None,
             active_flow_model: self.active_flow_model,
             ventilation_balanced: self.config.ventilation.balanced,
             ventilation_direction: self.config.ventilation.mechanical_direction,
@@ -410,8 +409,8 @@ impl ThermalSolver {
     /// `schema_version` is this build's, every vector has this solver's
     /// dimensions and finite entries, every coupling keeps the coupled solve
     /// finite and leaves every zone's ideal-capacity gain as solvable as the
-    /// uncoupled model makes it, diagonal records appear only when PerStepTarp
-    /// is configured, a positive restored ventilation flow satisfies the same
+    /// uncoupled model makes it, retired diagonal records are rejected, a
+    /// positive restored ventilation flow satisfies the same
     /// direct-column invariant as the runtime setter, the recovery efficiencies
     /// and optional open-fraction override are in `[0, 1]`, the active flow
     /// variant names one of this solver's configured variants, and the fallback
@@ -440,10 +439,10 @@ impl ThermalSolver {
         check_finite("x", &snap.x)?;
         check_len("last_u", snap.last_u.len(), self.last_u.len())?;
         check_finite("last_u", &snap.last_u)?;
-        // The pre-buoyancy background is either absent (no floor surfaces) or
-        // the full input vector. Its length is validated so a mismatch fails
+        // The pre-projection background is either absent (no convection
+        // surfaces) or the full input vector. Its length is validated so a mismatch fails
         // before any mutation, and its entries so the fold cannot read NaN.
-        let expected_pre_u = if self.config.floor_buoyancy_surfaces.is_empty() {
+        let expected_pre_u = if self.config.interior_convection_surfaces.is_empty() {
             0
         } else {
             self.last_u.len()
@@ -478,41 +477,14 @@ impl ThermalSolver {
                 self.max_column_couplings
             )));
         }
-        if let Some(diag) = &snap.last_diag_coupling
-            && diag.len() > self.max_diag_couplings
-        {
-            return Err(invalid(format!(
-                "last_diag_coupling carries {} records, exceeding this solver's preallocated \
-                 capacity {}",
-                diag.len(),
-                self.max_diag_couplings
-            )));
+        if snap.last_diag_coupling.is_some() {
+            return Err(invalid(
+                "last_diag_coupling must be None: the explicit per-step TARP diagonal path \
+                 is retired and emits no diagonal records"
+                    .to_string(),
+            ));
         }
-        let legacy_diag_active = snap
-            .last_diag_coupling
-            .as_ref()
-            .is_some_and(|diag| !diag.is_empty());
-        self.validate_column_couplings(
-            &snap.last_coupling,
-            snap.active_flow_model,
-            !legacy_diag_active,
-        )?;
-        if let Some(diag) = &snap.last_diag_coupling {
-            self.validate_diag_couplings(diag, snap.active_flow_model)?;
-            if !diag.is_empty() {
-                self.validate_combined_legacy_couplings(
-                    &snap.last_coupling,
-                    diag,
-                    snap.active_flow_model,
-                )?;
-                if self.config.film_coefficient_model != FilmCoefficientModel::PerStepTarp {
-                    return Err(invalid(
-                        "last_diag_coupling is non-empty but PerStepTarp is not configured"
-                            .to_string(),
-                    ));
-                }
-            }
-        }
+        self.validate_column_couplings(&snap.last_coupling, snap.active_flow_model)?;
         self.validate_mixing_snapshot(snap)?;
         validate_recovery_efficiencies(
             snap.sensible_recovery_efficiency,
@@ -599,12 +571,6 @@ impl ThermalSolver {
                     !snap.non_hvac_zone_input_w.is_empty(),
                 ),
                 ("last_coupling", !snap.last_coupling.is_empty()),
-                (
-                    "last_diag_coupling",
-                    snap.last_diag_coupling
-                        .as_ref()
-                        .is_some_and(|diag| !diag.is_empty()),
-                ),
                 (
                     "last_mixing",
                     snap.last_mixing.iter().any(|record| {
@@ -746,16 +712,6 @@ impl ThermalSolver {
         probe.raw_coupling_buf.clear();
         probe.coupling_is_inert = false;
         probe.ensure_coupling_buffer_capacities();
-        match &snap.last_diag_coupling {
-            Some(diag) => {
-                probe.diag_coupling_buf.clone_from(diag);
-                probe.last_diag_coupling = Some(diag.clone());
-            }
-            None => {
-                probe.diag_coupling_buf.clear();
-                probe.last_diag_coupling = None;
-            }
-        }
         probe.apply_mixing_snapshot(&snap.last_mixing)?;
         probe.invalidate_woodbury_factorization();
         probe.invalidate_doorway_operator();
@@ -843,7 +799,6 @@ impl ThermalSolver {
         &self,
         couplings: &[ColumnCoupling],
         active_flow_model: Option<usize>,
-        require_woodbury: bool,
     ) -> Result<()> {
         let active_model = match active_flow_model {
             Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -877,9 +832,7 @@ impl ThermalSolver {
             )
             .map_err(|err| invalid(err.to_string()))?;
         }
-        if !require_woodbury || couplings.is_empty() {
-            // PerStepTarp selects the combined legacy diagonal operator, so
-            // the column-only Woodbury system is not the one restore will use.
+        if couplings.is_empty() {
             return Ok(());
         }
         if couplings.len() <= MAX_STACK_COUPLINGS {
@@ -941,117 +894,6 @@ impl ThermalSolver {
                 return Err(invalid(format!(
                     "last_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
                      which no solve can divide by (uncoupled gain {uncoupled})"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    fn validate_diag_couplings(
-        &self,
-        couplings: &[(usize, f64, f64)],
-        active_flow_model: Option<usize>,
-    ) -> Result<()> {
-        let active_model = match active_flow_model {
-            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-            None => &self.model,
-        };
-        let n = active_model.state_dim();
-        let mut d_agg = DVector::<f64>::zeros(n);
-        for (i, &(state_idx, d, forcing)) in couplings.iter().enumerate() {
-            let in_range = state_idx < n
-                && d.is_finite()
-                && d >= 0.0
-                && forcing.is_finite()
-                && forcing.abs() <= d * MAX_COUPLING_REFERENCE_TEMPERATURE_C;
-            if !in_range {
-                return Err(invalid(format!(
-                    "last_diag_coupling[{i}] = ({state_idx}, {d}, {forcing}): the state index \
-                     must be below {n}, the coefficient d finite and non-negative, and \
-                     |forcing| at most d x {MAX_COUPLING_REFERENCE_TEMPERATURE_C} C"
-                )));
-            }
-            d_agg[state_idx] += d;
-        }
-        if let Some(i) = d_agg.iter().position(|d| !d.is_finite()) {
-            return Err(invalid(format!(
-                "last_diag_coupling aggregates to a non-finite coefficient at state {i}"
-            )));
-        }
-
-        let no_coupling = DVector::zeros(n);
-        let mut gain = DVector::zeros(n);
-        for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
-            let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
-                continue;
-            };
-            let uncoupled = active_model.identity_coupled_effective_gain(
-                output_idx,
-                input_idx,
-                &no_coupling,
-                &mut gain,
-            );
-            let coupled = active_model
-                .identity_coupled_effective_gain(output_idx, input_idx, &d_agg, &mut gain);
-            if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
-                return Err(invalid(format!(
-                    "last_diag_coupling damps zone {zone:?}'s ideal-capacity gain to {coupled}, \
-                     which no solve can divide by (uncoupled gain {uncoupled})"
-                )));
-            }
-        }
-        Ok(())
-    }
-
-    /// Validates the diagonal operator selected when diagonal corrections
-    /// are present. The individual Woodbury and diagonal checks cannot see a
-    /// singular divisor formed only by their sum.
-    fn validate_combined_legacy_couplings(
-        &self,
-        columns: &[ColumnCoupling],
-        diag: &[(usize, f64, f64)],
-        active_flow_model: Option<usize>,
-    ) -> Result<()> {
-        let active_model = match active_flow_model {
-            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-            None => &self.model,
-        };
-        let n = active_model.state_dim();
-        let mut d_agg = DVector::<f64>::zeros(n);
-        for coupling in columns {
-            let d = coupling.conductance_w_k
-                * active_model.b_eff()[(coupling.state_idx, coupling.input_col)];
-            if !d.is_finite() {
-                return Err(invalid(format!(
-                    "combined legacy coupling has a non-finite coefficient at state {}",
-                    coupling.state_idx
-                )));
-            }
-            d_agg[coupling.state_idx] += d;
-        }
-        for &(state_idx, d, _) in diag {
-            d_agg[state_idx] += d;
-        }
-        validate_legacy_divisor(d_agg.as_slice()).map_err(invalid)?;
-
-        let no_coupling = DVector::zeros(n);
-        let mut gain = DVector::zeros(n);
-        for (&zone, &input_idx) in &self.wiring.zone_sensible_input_indices {
-            let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
-                continue;
-            };
-            let uncoupled = active_model.identity_coupled_effective_gain(
-                output_idx,
-                input_idx,
-                &no_coupling,
-                &mut gain,
-            );
-            let coupled = active_model
-                .identity_coupled_effective_gain(output_idx, input_idx, &d_agg, &mut gain);
-            if uncoupled.abs() > ZERO_GAIN_EPSILON && coupled.abs() <= ZERO_GAIN_EPSILON {
-                return Err(invalid(format!(
-                    "combined legacy coupling damps zone {zone:?}'s ideal-capacity gain to \
-                     {coupled}, which no solve can divide by (uncoupled gain {uncoupled})"
                 )));
             }
         }
@@ -1131,28 +973,22 @@ impl ThermalSolver {
         self.x.copy_from_slice(&snap.x);
         self.last_u.copy_from_slice(&snap.last_u);
         if !snap.floor_buoyancy_pre_u.is_empty() {
-            self.floor_buoyancy_pre_u
+            self.interior_convection_pre_u
                 .copy_from_slice(&snap.floor_buoyancy_pre_u);
         }
         self.last_coupling.clone_from(&snap.last_coupling);
-        // The floor buoyancy projection aggregates the coupled operator from
-        // `coupling_buf`, so a solve before the next prepare must see the
+        // The interior convection projection aggregates the coupled operator
+        // from `coupling_buf`, so a solve before the next prepare must see the
         // restored coupling there; `last_coupling` alone is not enough.
         self.coupling_buf.clone_from(&snap.last_coupling);
         self.raw_coupling_buf.clear();
         self.coupling_is_inert = false;
         self.coupling_inputs_reusable = false;
-        match &snap.last_diag_coupling {
-            Some(diag) => {
-                self.diag_coupling_buf.clone_from(diag);
-                self.last_diag_coupling = Some(diag.clone());
-            }
-            None => {
-                self.diag_coupling_buf.clear();
-                self.last_diag_coupling = None;
-            }
-        }
         self.apply_mixing_snapshot(&snap.last_mixing)?;
+        // Restore runs on a clone of the live solver, whose vectors carry
+        // only their live-length capacities; reserve here, outside the timed
+        // step, so the restored solver's first build never allocates.
+        self.ensure_coupling_buffer_capacities();
         self.invalidate_woodbury_factorization();
         self.invalidate_doorway_operator();
         if !self.doorway_connections.is_empty() {

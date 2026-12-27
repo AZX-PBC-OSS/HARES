@@ -206,6 +206,8 @@ id = "floor"
 boundary_type = "Floor"
 area_m2 = 48.0
 tilt_deg = 180.0
+solar_absorptance = 0.6
+emittance = 0.9
 interior_zone = "Conditioned"
 exterior_zone = "Ground"
 

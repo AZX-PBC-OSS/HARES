@@ -29,9 +29,9 @@
 //!   means, recorded against the EPW's own monthly ground row and the
 //!   BESTEST constant. Input identity only: a ground-policy replacement
 //!   is not an arm unless the inputs first disagree.
-//! - **Arm e - the TARP skip**: the withheld-correction count per case
-//!   (the withheld TARP correction's measured reach) plus the film-regime
-//!   identity.
+//! - **Arm e - interior convection wiring**: the configured two-sided
+//!   interior-convection surface count in each method, proving the StarMesh
+//!   projection is active and ScriptF carries no Schur-wired surfaces.
 //!
 //! Every arm delta printed is a measurement of the two runs named. The
 //! assertions are limited to control reproducibility, selector fingerprints,
@@ -42,7 +42,6 @@ use chrono::Datelike;
 use hares_core::Dwelling;
 use hares_core::ResolvedModel;
 use hares_envelope::InteriorLwrMethod;
-use hares_envelope::thermal_solver::FilmCoefficientModel;
 
 use super::cases::{BestestCase, core_cases, in_depth_cases};
 
@@ -67,51 +66,39 @@ const CLOSURE_MEAN_MAX_W: f64 = 1e-10;
 
 /// Full-precision production controls, `(heating kWh, cooling kWh, peak C,
 /// min C)`, printed at round-trip precision, with their `f64::to_bits()`
-/// anchors matching `tests/bestest/mod.rs::zero_ulp_pin`. The certified
-/// live-window skin Newton solve and scalar `m = 1` Woodbury path re-measured
-/// Case 900 heating (`0x409d1be724d1068e`) and cooling (`0x40a408afe5232eee`)
-/// plus Case 900FF minimum zone temperature (`0x3fe76ed1e3ed0b31`) by 1-3
-/// ULP; the other controls, including 600, 600FF, 195 and 395, remain
-/// bitwise unchanged. The pins are the current production runs' bitwise
-/// output; a future physics change re-bases them with its own measured
-/// movement rather than editing an arm's delta.
+/// anchors matching `tests/bestest/mod.rs::zero_ulp_pin`. Re-measured after
+/// the unified two-sided StarMesh Schur/Norton interior TARP convection
+/// projection over all conditioned interior RC surfaces; every control row
+/// moved with that physics change and is pinned to the live production run's
+/// bitwise output. A future physics change re-bases them with its own
+/// measured movement rather than editing an arm's delta.
 fn pinned_control(case_id: &str) -> (f64, f64, f64, f64) {
     match case_id {
         "600" => (
-            4532.727642620939, // 0x40b1b4ba46c96c1c
-            5882.847006453437, // 0x40b6fad8d56a3903
-            27.00000000000002, // 0x403b000000000006
-            19.99999999999999, // 0x4033fffffffffffd
+            4382.672210227137,
+            5853.430626982276,
+            27.000000000378254,
+            19.99999999963001,
         ),
         "900" => (
-            1862.9757263813258, // 0x409d1be724d1068e
-            2564.3435450548923, // 0x40a408afe5232eee
-            27.000000000000014, // 0x403b000000000004
-            19.99999999999999,  // 0x4033fffffffffffd
+            1777.834109644232,
+            2420.056004876296,
+            27.00000000030086,
+            19.999999999701565,
         ),
-        "600FF" => (
-            0.0,                 // 0x0000000000000000
-            0.0,                 // 0x0000000000000000
-            66.01285457268399,   // 0x405080d29bfc5209
-            -12.825459174151641, // 0xc029a6a295ba5435
-        ),
-        "900FF" => (
-            0.0,                // 0x0000000000000000
-            0.0,                // 0x0000000000000000
-            44.72847225412827,  // 0x40465d3e942dc31d
-            0.7322778178862334, // 0x3fe76ed1e3ed0b31
-        ),
+        "600FF" => (0.0, 0.0, 66.78928460115004, -12.833329131677324),
+        "900FF" => (0.0, 0.0, 44.968063907240484, 0.639857486843754),
         "195" => (
-            4353.105031960523, // 0x40b1011ae35fe37b
-            699.7728543621507, // 0x4085de2ece449011
-            20.00000000000001, // 0x4034000000000003
-            19.99999999999999, // 0x4033fffffffffffd
+            4018.8741893431807,
+            587.2537192423135,
+            20.000000000417153,
+            19.999999999584563,
         ),
         "395" => (
-            4918.626317950703,  // 0x40b336a0565f8b2b
-            10.443694518034269, // 0x4024e32bed88be4b
-            27.00000000000001,  // 0x403b000000000003
-            19.99999999999999,  // 0x4033fffffffffffd
+            4596.834056103713,
+            7.430578060020219,
+            27.000000000057447,
+            19.999999999598604,
         ),
         _ => panic!("no control pin for case {case_id}"),
     }
@@ -152,10 +139,8 @@ struct ArmRecord {
     ground_monthly_mean_c: [f64; 12],
     ground_min_c: f64,
     ground_max_c: f64,
-    /// The withheld-TARP-correction count summed over the year (arm e),
-    /// and the film regime the run armed.
-    tarp_negative_delta_skips: u64,
-    film_model: FilmCoefficientModel,
+    /// The configured StarMesh interior convection surface count (arm e).
+    interior_convection_surfaces: usize,
     /// The zone-air balance residual's extremes (W): the run's own
     /// energy-closure account.
     closure_residual_max_abs_w: f64,
@@ -251,8 +236,11 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
         ground_monthly_mean_c: [0.0; 12],
         ground_min_c: f64::INFINITY,
         ground_max_c: f64::NEG_INFINITY,
-        tarp_negative_delta_skips: 0,
-        film_model: dwelling.thermal_solver().config().film_coefficient_model,
+        interior_convection_surfaces: dwelling
+            .thermal_solver()
+            .config()
+            .interior_convection_surfaces
+            .len(),
         closure_residual_max_abs_w: 0.0,
         closure_residual_sum_abs_w: 0.0,
         lwr_exact_activity_kwh: 0.0,
@@ -294,7 +282,6 @@ fn run_arm(case: &BestestCase, method: InteriorLwrMethod) -> (ArmRecord, Resolve
         record.roof_conduction_kwh += gains.roof_heat_gain_w * dt_hours / 1000.0;
         record.opaque_solar_kwh += gains.opaque_solar_w * dt_hours / 1000.0;
         record.exterior_lwr_kwh += gains.exterior_lwr_w * dt_hours / 1000.0;
-        record.tarp_negative_delta_skips += gains.tarp_negative_delta_skips;
         record.closure_residual_max_abs_w = record
             .closure_residual_max_abs_w
             .max(gains.zone_air_balance_residual_w.abs());
@@ -461,16 +448,13 @@ fn print_arm_delta(control: &ArmRecord, arm: &ArmRecord) {
         control.case_id, control.ground_monthly_mean_c, control.ground_min_c, control.ground_max_c,
     );
     eprintln!(
-        "[arm-e] case={} TARP: withheld-correction count control={} arm={} over {} steps; \
-         film regime control={:?} arm={:?}; boundary conduction kWh \
-         wall={:.3}/{:.3} floor={:.3}/{:.3} roof={:.3}/{:.3}; exterior drivers \
-         solar={:.3}/{:.3} lwr={:.3}/{:.3} (control/arm)",
+        "[arm-e] case={} interior convection: surfaces control={} arm={} over {} steps; \
+         boundary conduction kWh wall={:.3}/{:.3} floor={:.3}/{:.3} roof={:.3}/{:.3}; \
+         exterior drivers solar={:.3}/{:.3} lwr={:.3}/{:.3} (control/arm)",
         control.case_id,
-        control.tarp_negative_delta_skips,
-        arm.tarp_negative_delta_skips,
+        control.interior_convection_surfaces,
+        arm.interior_convection_surfaces,
         control.steps,
-        control.film_model,
-        arm.film_model,
         control.wall_conduction_kwh,
         arm.wall_conduction_kwh,
         control.floor_conduction_kwh,
@@ -550,18 +534,16 @@ fn run_case_arms(case_id: &str) {
          identically zero (StarMesh bakes the exchange)",
         case_id
     );
-    assert_eq!(
-        control.film_model,
-        FilmCoefficientModel::AshraeSimple,
-        "case {}: the production film regime is the frozen AshraeSimple \
-         coefficient (the PerStepTarp correction is disabled by default)",
+    assert!(
+        control.interior_convection_surfaces > 0,
+        "case {}: the StarMesh control wires conditioned interior convection surfaces",
         case_id
     );
 
     let (arm, arm_resolved) = run_arm(&case, InteriorLwrMethod::ScriptF);
-    assert_eq!(
-        arm.film_model, control.film_model,
-        "case {}: the arm changes the interior-LWR method and nothing else",
+    assert!(
+        arm.interior_convection_surfaces == 0,
+        "case {}: ScriptF carries no Schur-wired interior convection surfaces",
         case_id
     );
     // The resolved read-back's input identity is unchanged: the same

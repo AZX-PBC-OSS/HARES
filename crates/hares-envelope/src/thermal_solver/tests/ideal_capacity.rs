@@ -382,41 +382,11 @@ fn directed_projection_recomputes_after_active_model_switch() {
 }
 
 #[test]
-fn directed_identity_coupled_roots_match_legacy_and_skip_non_delivering_targets() {
-    let env = env_for_temp(20.0, 10.0);
-    let ports = empty_single_zone_ports();
-    let mut solver = prepared_single_zone(&env, &ports, one_zone_solver(&env));
-    solver.diag_coupling_buf = vec![(0, 0.01, 0.0)];
-    let zone = ZoneId(1);
-    let mut reference = solver.clone();
-
-    let expected_heat = reference.solve_ideal_capacity_for_target(zone, 21.0);
-    let heat = solver
-        .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Heating(21.0));
-    assert!(heat > 0.0);
-    assert_eq!(heat.to_bits(), expected_heat.to_bits());
-
-    let expected_cool = reference.solve_ideal_capacity_for_target(zone, 19.0);
-    let cool = solver
-        .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Cooling(19.0));
-    assert!(cool < 0.0);
-    assert_eq!(cool.to_bits(), expected_cool.to_bits());
-
-    let skipped = solver
-        .solve_ideal_capacity_for_target_directed(zone, crate::IdealCapacityTarget::Cooling(21.0));
-    assert_eq!(skipped, 0.0);
-    let counters = solver.ideal_capacity_counters();
-    assert_eq!(counters.roots_skipped, 1);
-    assert_eq!(counters.roots_solved, 2);
-    assert_eq!(counters.free_float_projections, 1);
-}
-
-#[test]
-fn directed_floor_buoyancy_never_skips_cooling_and_still_skips_heating() {
+fn directed_interior_convection_folds_two_sided_targets() {
     let env = env_for_temp(24.0, 24.0);
     let ports = empty_single_zone_ports();
     let config = ThermalSolverConfig {
-        floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+        interior_convection_surfaces: vec![discrete_floor_surface()],
         ..ThermalSolverConfig::new(ZoneId(1))
     };
     let mut solver = ThermalSolver::new(
@@ -571,7 +541,7 @@ fn joint_mixed_active_and_inactive_requests_run_the_full_sensitivity_solve() {
 }
 
 #[test]
-fn joint_shortcut_falls_through_for_fixed_nonzero_neutral_and_floor_buoyancy() {
+fn joint_shortcut_falls_through_for_fixed_nonzero_neutral_and_interior_convection() {
     let env = env_for_temp(20.0, 10.0);
     let empty_ports = two_zone_ports();
 
@@ -613,7 +583,7 @@ fn joint_shortcut_falls_through_for_fixed_nonzero_neutral_and_floor_buoyancy() {
     let floor_config = ThermalSolverConfig {
         indoor_zone_id: ZoneId(1),
         multi_zone: true,
-        floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+        interior_convection_surfaces: vec![discrete_floor_surface()],
         ..ThermalSolverConfig::new(ZoneId(1))
     };
     let mut floor_solver = ThermalSolver::new(

@@ -2451,19 +2451,22 @@ pub fn assemble_building_rc_with_schur_targets(
     //
     // Before the star-mesh reduction discards the floating surface and star
     // nodes, capture each interior surface node's exact Norton/Thevenin
-    // equivalent against the reduced network. Slab callers reconstruct the
-    // true surface temperature (including the self and cross-surface source
-    // terms) from these weights instead of the convection-only two-path
-    // divider. StarMesh only: ScriptF carries no floating surface node. The
-    // raw maps are NodeId-keyed here; they are resolved to state rows and
+    // equivalent against the reduced network. Conditioned interior surfaces
+    // and coupled ground reconstructions reconstruct the true surface
+    // temperature, including self and cross-surface source terms, instead of
+    // using the convection-only two-path divider. StarMesh only: ScriptF
+    // carries no floating surface node. The raw maps are NodeId-keyed here;
+    // they are resolved to state rows and
     // external columns once `build_matrices` fixes that ordering below.
     let mut schur_target_by_bd: Vec<(usize, NodeId)> = Vec::new();
     let mut raw_schur_maps: HashMap<NodeId, FloatingNodeSchur> = HashMap::new();
     let collect_schur = interior_lwr_method == InteriorLwrMethod::StarMesh
         && !matches!(schur_boundary_indices, Some(&[]));
     if collect_schur {
+        let allowed_targets: Option<HashSet<usize>> =
+            schur_boundary_indices.map(|indices| indices.iter().copied().collect());
         let include_bd = |bd_idx: usize| -> bool {
-            match schur_boundary_indices {
+            match &allowed_targets {
                 None => true,
                 Some(allowed) => allowed.contains(&bd_idx),
             }

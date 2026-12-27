@@ -1346,7 +1346,7 @@ mod tests {
                 scheduled_combination: ScheduledVentilationCombination::Additive,
                 ..Default::default()
             },
-            natural_ventilation: Some(NaturalVentilationConfig::from_window_area(0.5)),
+            natural_ventilation: vec![(ZoneId(1), NaturalVentilationConfig::from_window_area(0.5))],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut env = make_env(15.0, 2.0, 26.0, 129.6);

@@ -592,24 +592,21 @@ fn scriptf_wires_two_sided_inter_zone_lwr_on_a_multi_zone_dwelling() {
     );
 
     // The conditioned-only guards hold: the unconditioned boundaries stay
-    // out of the conditioned diagnostics, the per-step TARP injections and
-    // the buoyancy projection.
+    // out of the conditioned diagnostics and the two-sided StarMesh interior
+    // convection projection, while ScriptF carries no floating-surface Schur
+    // maps and therefore wires no interior convection surfaces at all.
     assert_eq!(
         script_cfg.boundary_diagnostics.len(),
         star_cfg.boundary_diagnostics.len(),
         "unconditioned boundaries must not enter the conditioned diagnostics"
     );
-    assert_eq!(
-        script_cfg.interior_convection_injections.len(),
-        star_cfg.interior_convection_injections.len(),
-        "unconditioned boundaries must not enter the conditioned convection injections"
-    );
-    // ScriptF carries no floating-surface Schur maps, so it wires no exact
-    // Schur buoyancy surface at all; the conditioned-only guard on the Schur
-    // slab filter keeps an unconditioned slab out of it if one ever did.
     assert!(
-        script_cfg.floor_buoyancy_surfaces.len() <= star_cfg.floor_buoyancy_surfaces.len(),
-        "ScriptF must not add an unconditioned floor-buoyancy surface"
+        !star_cfg.interior_convection_surfaces.is_empty(),
+        "the StarMesh control wires its conditioned interior RC surfaces"
+    );
+    assert!(
+        script_cfg.interior_convection_surfaces.is_empty(),
+        "ScriptF carries no Schur-wired interior convection surfaces"
     );
 
     // Step both dwellings: the ScriptF run injects nonzero interior LWR with

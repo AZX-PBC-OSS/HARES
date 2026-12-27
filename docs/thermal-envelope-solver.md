@@ -17,6 +17,7 @@ hares-envelope/src/
 │   ├── stepping.rs      resolve_internal() ZOH step, full-column Woodbury coupling
 |   +-- doorway.rs       Step-start doorway mixing operator and InterzoneExchange publication
 |   +-- ideal_multi_zone.rs  Coupled K x K ideal-HVAC back-solve over the step operator
+|   +-- interior_convection.rs Two-sided StarMesh interior TARP projection and precomputed R_port
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
 │   ├── ports.rs         Thermal-port convective, radiant, and shortwave inputs
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
@@ -147,8 +148,7 @@ coupled state indices, `C` their input columns, and `U = B_d[:, C]`, the step
 solves `M_c q = H (T_drive − x_raw[I])` with `M_c = I_m + H B_d[I, C]` and
 forms `x_next = x_raw + U q`, where `x_raw = A_d x + B_d u`. The scratch
 factors `M_c` through closed forms for zero, one, and two couplings and
-deterministic partial-pivoting LU otherwise; the experimental `PerStepTarp`
-diagonal path keeps the legacy identity-coupled solve.
+deterministic partial-pivoting LU otherwise.
 
 ### Zero-Allocation Stepping
 
@@ -160,6 +160,61 @@ buf += B_d·u[k]     // gemv accumulate (B_eff = B_d)
 ```
 
 `ThermalSolver` owns `rhs_buf` and swaps it with `x` after each step.
+
+### Two-Sided StarMesh Interior TARP Convection
+
+Every conditioned interior RC surface in StarMesh mode carries an exact
+Schur-complement (Norton/Thevenin) reduction of its floating interior surface
+node (`BuildingRC::surface_schur_maps`). The reduced weights fill the surface
+input column (`W_I[:, s] / C_i`), the surface's interior radiant fraction is
+one so absorbed solar and radiant gain lands at the surface node once, and
+the solver registers an `InteriorConvectionSurface` with the reconstruction
+weights, area, tilt, static film, and self Thevenin resistance. ScriptF,
+unconditioned-zone, and massless non-ground boundaries keep the two-path
+convection divider.
+
+The projection evaluates the EnergyPlus `CalcASHRAEDetailedIntConvCoeff`
+interior TARP coefficient for both signs of the surface-to-air difference
+(`InteriorConvectionPrepared` holds the enhanced/reduced slopes and clamps
+below at `TARP_LOW_H_CONV_LIMIT_W_M2_K = 0.1`), then applies
+`delta_h = h_live - h_static` as an equal-and-opposite surface-to-zone input
+transfer. The monotone backward-Euler balance
+
+```
+x + r_eff * A * (h_live(x) - h_static) * x = x0
+```
+
+is solved in `solve_interior_tarp_convection` with a safeguarded Newton solve
+on the cube-root coordinate plus an explicit residual check. The Thevenin
+condition `1 - r_eff * A * h_static > 0` guarantees a positive coefficient for
+every positive `h_live`, so both `h_live > h_static` and `h_live < h_static`
+are unconditionally stable at any timestep and the root preserves the sign of
+`x0`.
+
+For zero-allocation uncoupled solves, the per-model-variant
+`N_surf x N_surf` port interaction response `R_port` (the reconstructed
+surface-air response of each surface to each unit surface-to-zone transfer)
+and the unit transfer vectors are precomputed at construction for the base
+model and every scheduled-flow variant. When column couplings are active, the
+same matrix is assembled from the active Woodbury transfer responses. A
+bounded Gauss-Seidel solve converges the coupled multi-surface system against
+an explicit flux residual and fails closed with a typed error on invalid
+resistance, Thevenin violation, or non-convergence. The projection adds zero
+Woodbury columns; Cases 195 and 395 remain zero-column-coupling controls.
+
+The pre-projection input vector travels in
+`ThermalSnapshot::floor_buoyancy_pre_u` (field name retained for schema
+compatibility) so checkpoint restore matches the continuous run bitwise. The
+ideal-capacity solve folds the nonlinear transfer into its target zone input
+(single-surface closed form where valid, bounded secant fixed point
+otherwise), and the inside-face boundary diagnostic reconstructs the same
+Schur surface and evaluates the same prepared TARP coefficient.
+
+The explicit `PerStepTarp` diagonal runtime path is retired: there is no
+`FilmCoefficientModel`, no diagonal convection injection, and no legacy
+identity-coupled stepping branch. `ThermalSnapshot::last_diag_coupling`
+remains in the v10 wire layout as an always-`None` field; a restored snapshot
+supplying `Some(_)` fails closed with a clear validation error.
 
 ### Discretization Fallback: Van Loan
 
@@ -558,11 +613,7 @@ by the step and the ideal-HVAC solve, uses closed forms for zero, one, and
 two couplings with deterministic partial-pivoting LU otherwise, and fails
 closed on singular or non-finite systems. This closes the discrete zone-air
 balance to machine precision and keeps the first-order-in-`dt` dynamic order
-of the underlying ZOH step. Nonempty experimental `PerStepTarp` diagonal
-records in `diag_coupling_buf` select the combined legacy diagonal operator
-for all state-dependent couplings (infiltration, mechanical and natural
-ventilation, scheduled residuals, and `rad_frac == 0` exterior LWR), not only
-convection.
+of the underlying ZOH step.
 
 ### Committed-Temperature Airflow Diagnostics
 
@@ -603,24 +654,19 @@ exchange_w = Σ_j scale·(A_d − I)[zone, j]·T_j^n
 residual   = stored_w − exchange_w
 ```
 The Woodbury path absorbs the committed coupling corrections into the
-effective input vector `u_eff`. When doorway mixing is active, both paths
-also include the committed doorway response `G f`. The legacy `PerStepTarp`
-path evaluates its fixed diagonal terms at the pre-doorway base state
-`T_base = T_z^{n+1} - G f`, using `scale*(f - d*(T_z^n + T_base))`, and then
-adds the doorway response separately.
+effective input vector `u_eff`. When doorway mixing is active, the committed
+doorway response `G f` is included with it.
 
 `exchange_w` reads the active model variant's precomputed row
 (`scale·(A_d − I)[zone, :]` and the driving-temperature `B_eff` columns),
 so a scheduled forced-flow step closes against the variant whose
-conductance the step folded into the continuous matrices. Both the Woodbury
-and legacy paths sum every coupling operator entry at the zone node
-(airflow, linearised exterior LWR, per-step TARP convection correction),
-which is exact for every coupling type and carries the multi-node
-`C_zone·B_eff[zone, input]/dt` factor, so it neither double-counts the
-folded forced conductance nor re-introduces the pre-step-temperature
+conductance the step folded into the continuous matrices. The balance sums
+every coupling operator entry at the zone node (airflow and linearised
+exterior LWR), which is exact for every coupling type and carries the
+multi-node `C_zone*B_eff[zone, input]/dt` factor, so it neither double-counts
+the folded forced conductance nor re-introduces the pre-step-temperature
 error. Coupled and uncoupled zones, free-floating and conditioned alike,
-close to machine precision (`|residual| <= 1e-10 W`) on both the Woodbury and
-the legacy `PerStepTarp` paths.
+close to machine precision (`|residual| <= 1e-10 W`).
 
 ### Airflow Control and Cache
 
@@ -652,15 +698,12 @@ airflow solve rather than creating a negative conductance.
 ### Ideal HVAC Capacity
 
 For zones configured with ideal HVAC, the solver back-calculates the input
-power needed to hold the setpoint after one ZOH step. Three paths based on
-the step's active coupling operator:
+power needed to hold the setpoint after one ZOH step. Two paths based on the
+step's active coupling operator:
 
 - **Full-column Woodbury** (`last_coupling` non-empty): `solve_column_coupled_tail()`
   solves the coupled step with the factored Woodbury response, reusing the
   shared prefix and cached factorization.
-- **Legacy identity-coupled** (`PerStepTarp` diagonal entries present):
-  `solve_identity_coupled_tail()` uses the O(n) closed-form diagonal solve
-  `x[i] = b[i] / (1 + d_i)`.
 - **Uncoupled** (no couplings): `solve_uncoupled_tail()` uses the base ZOH
   `B_d` column directly.
 
@@ -690,9 +733,10 @@ before the next prepare nets the gains already present in that background.
 
 `solve_ideal_capacity_for_target()` is called during the step's equipment
 phase. With `prepare_inputs()` already run, it reads the current step's
-background in `last_u`, the step's `last_coupling`, and the cached Woodbury
-factorization; without a prepare phase it falls back to the previous step's
-inputs. Every solve runs on the preallocated `SolveScratch` and
+background (`interior_convection_pre_u` when interior convection is
+configured, `last_u` otherwise), the step's `last_coupling`, and the cached
+Woodbury factorization; without a prepare phase it falls back to the previous
+step's inputs. Every solve runs on the preallocated `SolveScratch` and
 `WoodburyScratch` buffers, so a steady-state call performs no heap
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
@@ -775,6 +819,7 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), full-column Woodbury ZOH step |
 | `hares-envelope/src/thermal_solver/doorway.rs` | Doorway mixing operator, combined balance terms, exchange publication |
 | `hares-envelope/src/thermal_solver/ideal_multi_zone.rs` | Coupled K x K ideal-HVAC back-solve and comfort-band active set |
+| `hares-envelope/src/thermal_solver/interior_convection.rs` | Two-sided StarMesh interior TARP projection, R_port, bounded coupled solve |
 | `hares-envelope/src/interzone_mixing.rs` | Brown-Solvason doorway flow, flat Cholesky/LU solvers, mixing Laplacian |
 | `hares-envelope/src/thermal_solver/ports.rs` | Thermal-port convective, radiant, and shortwave input application |
 | `hares-envelope/src/thermal_solver/longwave.rs` | Exterior iterative + interior LWR application |

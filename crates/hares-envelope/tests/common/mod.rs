@@ -20,8 +20,9 @@ use hares_envelope::boundary_rc::{
 };
 use hares_envelope::{
     BoundaryCategory, BoundaryDiagnosticInfo, ExteriorSurfaceInfo, FloatingSurfaceSchurMap,
-    FloorBuoyancySurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, NodeId, OutputMapping,
-    StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig, WindowSolarProperties,
+    InteriorConvectionSurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, NodeId,
+    OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    WindowSolarProperties,
 };
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
@@ -249,18 +250,15 @@ pub fn floor_buoyancy_solver_with_window_column(
     };
 
     let tilt_deg = 180.0_f64;
-    let abs_cos = libm::cos(tilt_deg.to_radians()).abs();
-    let c_up = 9.482 / (7.238 - abs_cos);
     let h_static = 0.948;
-    let surface = FloorBuoyancySurface {
+    let surface = InteriorConvectionSurface {
         surface_input_col: surface_col,
         zone_state_row: zone_row,
         zone_input_col: zone_col,
         diagnostic_index: Some(0),
         area_m2,
-        c_up_w_m2_k43: c_up,
+        tilt_deg: 180.0,
         h_static_w_m2_k: h_static,
-        x_thresh_k: (h_static / c_up).powi(3),
         r_th_k_w: schur.r_th_k_w,
         temp_from_state: schur.state_weights.clone(),
         temp_from_ext: schur.ext_weights.clone(),
@@ -310,7 +308,7 @@ pub fn floor_buoyancy_solver_with_window_column(
         } else {
             Vec::new()
         },
-        floor_buoyancy_surfaces: if enable_buoyancy {
+        interior_convection_surfaces: if enable_buoyancy {
             vec![surface]
         } else {
             Vec::new()

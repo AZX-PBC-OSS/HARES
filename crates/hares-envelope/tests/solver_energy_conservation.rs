@@ -19,7 +19,6 @@ use hares_envelope::{
     StateSpaceWiring, ThermalSolver, ThermalSolverConfig, VentilationFlowModel, matrix_exp,
 };
 #[cfg(debug_assertions)]
-use hares_envelope::{FilmCoefficientModel, InteriorConvectionInjection};
 use hares_types::{
     DomainSolver, EnvironmentState, GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId,
     ZoneState,
@@ -1383,79 +1382,6 @@ fn coupled_woodbury_port_receipt_matches_the_operator_loss_identity() {
     assert!(
         (measured_loss - expected_loss).abs() < 1e-9,
         "the coupled receipt loss must equal the exact Woodbury operator identity: \
-         measured {measured_loss} W vs expected {expected_loss} W"
-    );
-}
-
-#[test]
-#[cfg(debug_assertions)]
-fn coupled_per_step_tarp_port_receipt_matches_the_diagonal_identity() {
-    let config = ThermalSolverConfig {
-        indoor_zone_id: ZONE,
-        infiltration: vec![(ZONE, InfiltrationMethod::Ach { ach: 5.0 })],
-        film_coefficient_model: FilmCoefficientModel::PerStepTarp,
-        interior_convection_injections: vec![InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: 20.0,
-            tilt_deg: 0.0,
-            static_r_film_int_m2_k_w: 1.0,
-            c_surface_j_k: 500_000.0,
-            c_zone_j_k: 200_000.0,
-        }],
-        ..ThermalSolverConfig::new(ZONE)
-    };
-    let (mut solver, model, capacitances) = build_coupled_receipt_fixture(config, 30.0);
-    let mut env = one_zone_env(30.0, 5.0);
-    env.time_res = chrono::Duration::seconds(DT_S as i64);
-    let mut ports = one_zone_ports();
-    ports.thermal[0].sensible_gain_w = 1_000.0;
-    for _ in 0..4 {
-        solver
-            .resolve_new(&ports, &env, Duration::from_secs_f64(DT_S))
-            .unwrap();
-    }
-
-    let snapshot = solver.snapshot_state();
-    let diag_records = snapshot
-        .last_diag_coupling
-        .as_ref()
-        .expect("PerStepTarp must serialize its diagonal records");
-    assert!(
-        !diag_records.is_empty(),
-        "the fixture must activate the PerStepTarp diagonal correction"
-    );
-    let u_port = port_vector_for_1000_w();
-    let v = model.b_eff() * &u_port;
-    let uncoupled_expected: f64 = capacitances
-        .iter()
-        .zip(v.iter())
-        .map(|(c, v_i)| c * v_i / DT_S)
-        .sum();
-    let uncoupled_receipt = solver.port_receipt_uncoupled_w();
-    assert!(
-        (uncoupled_receipt - uncoupled_expected).abs() < 1e-9,
-        "port_receipt_uncoupled_w must equal the independent B_d u_port account: \
-         {uncoupled_receipt} vs {uncoupled_expected}"
-    );
-
-    let mut damping = vec![0.0_f64; model.state_dim()];
-    for cc in &snapshot.last_coupling {
-        damping[cc.state_idx] += cc.conductance_w_k * model.b_eff()[(cc.state_idx, cc.input_col)];
-    }
-    for &(state_idx, d, _) in diag_records {
-        damping[state_idx] += d;
-    }
-    let expected_loss: f64 = capacitances
-        .iter()
-        .zip(v.iter())
-        .zip(damping.iter())
-        .map(|((c, v_i), d)| c * v_i / DT_S * d / (1.0 + d))
-        .sum();
-    let measured_loss = uncoupled_receipt - solver.port_receipt_w();
-    assert!(
-        (measured_loss - expected_loss).abs() < 1e-9,
-        "the PerStepTarp receipt loss must equal the closed-form diagonal identity: \
          measured {measured_loss} W vs expected {expected_loss} W"
     );
 }

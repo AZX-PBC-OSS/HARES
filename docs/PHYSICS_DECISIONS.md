@@ -4946,7 +4946,7 @@ manifests re-captured (`consumer_shape_900s`, `der_pv_battery_900s`,
 stayed bitwise identical. See `docs/alignment/DIVERGENCES.md` D-048. The
 production Kiva domain's measured impact is recorded below.
 
-## Under-slab insulation sits below the concrete, and the StarMesh slab surface injection and upward floor buoyancy are exact
+## Under-slab insulation sits below the concrete, and the StarMesh surface injection is exact
 
 Two slab-assembly decisions follow from the same single-source-of-truth
 rule.
@@ -4960,47 +4960,92 @@ the concrete mass stays thermally coupled to the room instead of being
 split off from it by insulation above it, matching OpenStudio-HPXML's
 `apply_kiva_foundation_slab` exterior-to-interior stack.
 
-Second, an eligible `BoundaryType::Slab` surface in StarMesh mode receives
-the exact Schur/Norton injection of its floating surface node
+Second, every conditioned interior RC surface in StarMesh mode receives the
+exact Schur/Norton injection of its floating surface node
 (`BuildingRC::surface_schur_maps`): the reduced weights `W_I` and the
 Thevenin terms are computed once at assembly using one `G_FF` LU
 factorization per component and one solve per mapped surface, the
-slab's existing input column is filled with `W_I[:, s] / C_i`, and its
+surface's existing input column is filled with `W_I[:, s] / C_i`, and its
 interior radiant fraction is one so solar and radiant ports deposit once
 into that column. This replaces the two-path convection-only divider,
 which ignored the surface-to-star radiation path (`G_rad`); it adds no
-state, no input column, and no hot-loop allocation. `ScriptF`, every
-non-slab surface, dirt and unconditioned slabs, and the synthetic BESTEST
-`Floor` boundaries keep the established divider.
+state, no input column, and no hot-loop allocation. `ScriptF`,
+unconditioned-zone surfaces, and massless non-ground boundaries keep the
+established divider.
 
 Because the exact injection has a direct zone-air component, the zone-air
 balance accounting (`ZoneExchangeRow::env_col_coeffs`) now includes every input column
 with a nonzero `B_d` row, so the direct Norton surface columns add no
 spurious `zone_air_balance_residual_w`.
 
-A sunlit floor can be warmer than the indoor air while its concrete core
-is still colder, so the A-matrix's frozen winter downward `0.948
-W/(m^2*K)` film understates the interior convection. The solver adds a
-conservative backward-Euler TARP upward projection (`h_up = c_up
-dT^(1/3)`, `c_up = 9.482 / (7.238 - |cos(tilt)|)`) when the reconstructed
-surface temperature (including the `R_th_ss Q_s` solar and radiant lift)
-exceeds the zone air. The projection transfers equal and opposite watts
-between the surface and zone-air input columns, so the First-Law identity
-holds exactly, and it contracts the surface-air difference rather than
-amplifying it. The static film and the ZOH/LU reuse are left in place;
-only the upward excess above the static value is projected. The
-inside-face floor heat-gain diagnostic uses the same corrected Schur
-surface, so its reported convection includes the projected transfer. The
-pre-buoyancy input vector rides the thermal snapshot
-(`floor_buoyancy_pre_u`) so the first post-restore ideal-capacity solve
-matches the continuous run, which bumps `CHECKPOINT_VERSION` to 33 and the
-thermal snapshot schema to 4. Design-day window solar follows the same
-prepared interior distribution as the runtime, and design-day equipment
-autosizing (`autosize_design_day_heating` / `autosize_design_day_cooling`)
-runs the same projection and ideal-capacity fold against a scratch copy of
-the solver, so design-day sizing includes the upward transfer the runtime
-delivers (the `dc_gain_autosize` entry points do not apply the floor-buoyancy
-projection).
+The original floor-only projection addressed a sunlit floor warmer than the
+indoor air while its concrete core was still colder, using a conservative
+backward-Euler TARP upward term above the A-matrix's frozen winter downward
+`0.948 W/(m^2*K)` film. The next section records the generalization of that
+projection to a unified two-sided TARP correction across every conditioned
+interior RC surface. The pre-projection input vector still rides the thermal
+snapshot as `floor_buoyancy_pre_u` (the field name retained for compatibility)
+so the first post-restore ideal-capacity solve matches the continuous run;
+design-day window solar follows the same prepared interior distribution as
+the runtime, and design-day equipment autosizing
+(`autosize_design_day_heating` / `autosize_design_day_cooling`) runs the same
+projection and ideal-capacity fold against a scratch copy of the solver (the
+`dc_gain_autosize` entry points do not apply the projection).
+
+## Unified two-sided StarMesh Schur/Norton interior TARP convection
+
+Every conditioned interior RC surface in StarMesh mode shares one interior
+convection model: `InteriorConvectionSurface` carries the exact Schur/Norton
+surface reconstruction, the surface area, the outward-normal tilt, the static
+ASHRAE Simple film the A-matrix freezes, and the self Thevenin resistance.
+`InteriorConvectionPrepared` (`hares-physics/src/film_coefficients.rs`) holds
+the prepared interior TARP enhanced/reduced slopes matching EnergyPlus
+`CalcASHRAEDetailedIntConvCoeff` and clamps the coefficient from below at
+`TARP_LOW_H_CONV_LIMIT_W_M2_K = 0.1` (`DataHeatBalance.hh` `LowHConvLimit`).
+Vertical surfaces use 1.31; non-vertical surfaces select the enhanced
+`9.482 / (7.238 - |cos(tilt)|)` or reduced `1.810 / (1.382 + |cos(tilt)|)`
+branch from the sign of `(T_air - T_surface) * cos(tilt_outward)` so floors,
+ceilings, walls, and tilted surfaces all follow the same signed-cosine rule.
+
+The projection applies `delta_h = h_live - h_static` as an equal-and-opposite
+transfer between the surface and zone-air input columns, so the First Law
+holds exactly. The backward-Euler balance
+
+```
+x + r_eff * A * (h_live(x) - h_static) * x = x0
+```
+
+is solved by `solve_interior_tarp_convection` in the cube-root coordinate
+with a safeguarded Newton solve and an explicit residual check. The Thevenin
+condition `1 - r_eff * A * h_static > 0` guarantees a positive coefficient for
+every positive `h_live`, making both `h_live > h_static` and
+`h_live < h_static` unconditionally stable at any timestep; the root always
+preserves the sign of the unaugmented difference. There is no activation
+threshold and no withheld negative correction, so walls and ceilings at low
+delta-T and sunlit warm surfaces both correct the frozen film.
+
+For uncoupled solves, the `N_surf x N_surf` port interaction response
+`R_port` and the unit transfer responses are precomputed at construction for
+the base model and each scheduled-flow variant, adding zero Woodbury columns
+(so Cases 195 and 395 remain zero-column-coupling controls). When column
+couplings are active, the same response matrix is assembled from the active
+Woodbury transfer responses. The coupled multi-surface system uses a bounded
+Gauss-Seidel solve with an explicit flux residual check and fails closed with
+a typed error on invalid resistance, Thevenin violation, or non-convergence.
+The ideal-capacity solve folds the transfer into its target zone input with a
+single-surface closed form where valid and a bounded secant fixed point
+otherwise; design-day sizing uses the same fold. The inside-face boundary
+diagnostic reconstructs the same Schur surface and evaluates the same
+prepared TARP coefficient.
+
+The dead explicit `PerStepTarp` runtime path is retired: `FilmCoefficientModel`,
+`InteriorConvectionInjection`, diagonal convection coupling entries, and the
+legacy identity-coupled stepping branches are removed.
+`ThermalSnapshot::last_diag_coupling` remains in the v10 wire layout for
+schema compatibility, is always serialized as `None`, and fails closed at
+restore if a payload supplies `Some(_)`; the schema versions stay
+`CHECKPOINT_VERSION = 41`, `THERMAL_SNAPSHOT_SCHEMA_VERSION = 10`, and
+`ENVELOPE_VERSION = 3`.
 
 ## An inter-zone boundary's exterior face radiates to the adjacent zone's star node, and the enclosed-zone ScriptF wiring includes the garage
 
@@ -5070,8 +5115,8 @@ convection, LWR, and interior solar distribution. The experimental
 `ScriptF` interior-LWR path is completed alongside: unconditioned material
 nodes receive their `inner_wiring` and inter-zone boundaries their
 `outer_wiring` `B_c` columns and `surfaces_by_zone` registration; and
-`BoundaryDiagnosticInfo::RCNode`, `interior_convection_injections`, and
-`schur_slabs` guard explicitly on `is_indoor_interior` so the extended
+`BoundaryDiagnosticInfo::RCNode`, `interior_convection_surfaces`, and the
+Schur surface wiring guard explicitly on `is_indoor_interior` so the extended
 wiring never leaks unconditioned enclosed-zone surfaces into indoor
 diagnostics.
 
@@ -6236,14 +6281,15 @@ The zone air balance closes exactly on the coupled paths:
 `zone_air_balance_residual_w` reads the committed step's own discrete
 operator rows with the committed coupling corrections absorbed into the
 effective input vector and stays below `1e-10 W` on free-float and
-conditioned steps, on both the Woodbury and the legacy `PerStepTarp`
-diagonal paths. Airflow diagnostics report the same split they always did
+conditioned steps on both the coupled Woodbury and uncoupled paths. Airflow
+diagnostics report the same split they always did
 (residual plus the variant's baked share summing to the committed total),
 evaluated at the committed post-step temperature.
 
 The persisted state layout is versioned explicitly: `ThermalSnapshot.last_coupling`
 is retyped to the coupling records with an optional `last_diag_coupling` beside
-it for the `PerStepTarp` diagonal records, `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+it retained for wire compatibility (the retired `PerStepTarp` path always
+serializes it as `None`), `THERMAL_SNAPSHOT_SCHEMA_VERSION`
 advances from `5` to `9`, and `CHECKPOINT_VERSION` advances from `36` to
 `40` (the port-share repair below adds the prepare non-HVAC port input
 vector, the full-column late-arrival delta, the non-port environmental
@@ -6314,8 +6360,8 @@ previous delta to a prepared background and nets the zone column's prepared
 plus late shares. An integrated background already contains that delta, so a
 solve between integrate and the next prepare does not add it again. That
 full-column late estimate lands repeated late radiant and shortwave gains on
-target just as the zone-column terms do. When floor buoyancy surfaces are
-configured, the ideal solve's background and both buoyancy capacity folds
+target just as the zone-column terms do. When interior convection surfaces are
+configured, the ideal solve's background and the convection capacity fold
 read that prepared-plus-late background, so late radiant and shortwave slab
 gains net the same way and a restored snapshot matches the live solve bit for
 bit. The previous integrate's
@@ -6340,7 +6386,7 @@ environmental zone-column injection and the explicit three-phase input
 state).
 
 With the combined live exterior convection, ideal-capacity netting, and
-floor-buoyancy late-gain repairs, the re-measured BESTEST rows in
+interior-convection late-gain repairs, the re-measured BESTEST rows in
 `tests/bestest/mod.rs` are the values above; Cases 195 and 395 remain
 structural zero-column-coupling controls (no active column couplings), and no
 ASHRAE 140 band was widened.
@@ -6373,7 +6419,7 @@ zone below the thermostat cut-out and drop ideal cooling for a full step.
 `ThermalSolver::refresh_prepared_port_inputs` recomputes the current non-HVAC
 port-only vector through the same injection traversal as the prepare build,
 stages the per-column delta into the prepared background (or the
-floor-buoyancy pre-transfer vector, leaving the projected `last_u` to the
+interior-convection pre-transfer vector, leaving the projected `last_u` to the
 upcoming integrate), clears the late-arrival delta, and leaves the shared
 prefix to refill on the next ideal solve while the cached `N·x`, the airflow
 and environment captures, and the Woodbury factorization stay intact. Both
@@ -6402,7 +6448,7 @@ deferred ideal-capacity pass when the scheduled phase left it for later and
 owns the open-window delivery latch that closes the windows and re-solves once
 when ideal delivery is available. Repeated ideal-capacity solves in
 one prepared step reuse the target-independent scalar-tail gain and
-effective-gain and the single-surface floor-buoyancy transfer response and
+effective-gain and the single-surface interior-convection transfer response and
 fold coefficients through a cache invalidated on prepare, integrate, active
 model, or coupling changes; the reused values are bitwise identical to
 recomputation. The heat-pump heater's post-dispatch staging refresh advances

@@ -543,7 +543,15 @@ impl SolveScratch {
         &self.n_x
     }
 
-    /// The cached `N·x + B_eff·u` shared prefix, filled by
+    /// The per-state effective gain column produced by the most recent
+    /// identity- or column-coupled tail call.
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn d_agg(&self) -> &DVector<f64> {
+        &self.d_agg
+    }
+
+    /// The shared per-step fixed-input prefix `N·x + B_eff·u`, filled by
     /// [`StateSpaceModel::fill_shared_prefix`] or
     /// [`StateSpaceModel::fill_shared_prefix_from_nx`].
     #[must_use]
@@ -563,13 +571,6 @@ impl SolveScratch {
     #[must_use]
     pub(crate) fn gain(&self) -> &DVector<f64> {
         &self.gain
-    }
-
-    /// The per-state aggregated diagonal damping produced by the most recent
-    /// `solve_identity_coupled_tail` call.
-    #[must_use]
-    pub(crate) fn d_agg(&self) -> &DVector<f64> {
-        &self.d_agg
     }
 
     /// The cached effective gain for `key`, when the gain column already in
@@ -1586,6 +1587,7 @@ impl StateSpaceModel {
     /// `build_coupled_rhs`, including signed zeros and NaN payloads. The
     /// step and balance paths use it to share one `N·x` across the whole
     /// coupled step.
+    #[cfg(test)]
     fn build_coupled_rhs_from_products(
         &self,
         x: Option<&DVector<f64>>,
@@ -1630,6 +1632,7 @@ impl StateSpaceModel {
     /// Coupled RHS for a zero state and zero input: `N·0 + B·0 + f` with the
     /// `-D·0` coupling subtraction. Reuses the construction-time `N·0` and
     /// the cached-or-dense zero-input product.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_zero(
         &self,
         buf: &mut DVector<f64>,
@@ -1641,6 +1644,7 @@ impl StateSpaceModel {
     /// Coupled RHS for a zero state and the given input: `N·0 + B_eff·u + f`
     /// with the `-D·0` coupling subtraction. Reuses the construction-time
     /// `N·0` and computes only `B_eff·u`.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_u_only(
         &self,
         u: &DVector<f64>,
@@ -1654,6 +1658,7 @@ impl StateSpaceModel {
     /// already-computed `n_x = N·x`: `n_x - D·x + B·0 + f`. A finite,
     /// non-empty `B` reuses its precomputed zero product; other matrices use
     /// the original dense operation with a preallocated zero operand.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_from_nx_u_zero(
         &self,
         x: &DVector<f64>,
@@ -1667,6 +1672,7 @@ impl StateSpaceModel {
     /// Coupled RHS for the given state and input, reusing an already-computed
     /// `n_x = N·x`: `n_x - D·x + B_eff·u + f`. This is the coupled step's RHS
     /// build; the balance decomposition then reuses the same `n_x`.
+    #[cfg(test)]
     pub(crate) fn build_coupled_rhs_from_nx(
         &self,
         x: &DVector<f64>,
@@ -1755,43 +1761,6 @@ impl StateSpaceModel {
         d_agg: &mut [f64],
     ) {
         self.build_coupled_rhs(x, u, buf, couplings);
-        self.apply_identity_coupling_divide(buf, couplings, d_agg);
-    }
-
-    /// Same as [`Self::step_with_identity_coupling_into_scratch`] but reuses
-    /// an already-computed `n_x = N·x` instead of recomputing the state
-    /// product. The step and the balance decomposition then share one
-    /// `N·x` per coupled step; `n_x` must be this model's `N·x`.
-    pub(crate) fn step_with_identity_coupling_from_nx_into_scratch(
-        &self,
-        x: &DVector<f64>,
-        n_x: &DVector<f64>,
-        u: &DVector<f64>,
-        buf: &mut DVector<f64>,
-        couplings: &[(usize, f64, f64)],
-        d_agg: &mut [f64],
-    ) {
-        self.build_coupled_rhs_from_nx(x, n_x, u, buf, couplings);
-        self.apply_identity_coupling_divide(buf, couplings, d_agg);
-    }
-
-    /// Applies semi-implicit identity coupling to an already-computed uncoupled
-    /// RHS `rhs = N·x + B_eff·u`, writing `(I + D)⁻¹·(rhs - D·x + f)` into
-    /// `buf` and the aggregated damping diagonal into `d_agg`.
-    pub(crate) fn step_with_identity_coupling_from_rhs_into_scratch(
-        &self,
-        x: &DVector<f64>,
-        rhs: &DVector<f64>,
-        buf: &mut DVector<f64>,
-        couplings: &[(usize, f64, f64)],
-        d_agg: &mut [f64],
-    ) {
-        buf.copy_from(rhs);
-        for &(idx, d, forcing) in couplings {
-            debug_assert!(idx < self.state_dim(), "coupling index {idx} out of bounds");
-            buf[idx] -= d * x[idx];
-            buf[idx] += forcing;
-        }
         self.apply_identity_coupling_divide(buf, couplings, d_agg);
     }
 
@@ -1983,6 +1952,7 @@ impl StateSpaceModel {
 
     /// Public crate-visible entry for the target-independent identity-coupled
     /// tail, validating the request before checking the same-step cache.
+    #[cfg(test)]
     pub(crate) fn scalar_free_tail_identity_coupled(
         &self,
         x: &DVector<f64>,

@@ -40,6 +40,7 @@ mod ideal_multi_zone;
 mod infiltration;
 mod initialization;
 mod input_cache;
+mod interior_convection;
 mod longwave;
 mod natural_ventilation_control;
 mod ports;
@@ -58,9 +59,8 @@ pub use stepping::SiteLocation;
 pub(crate) use config::Result;
 pub use config::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
-    DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, FilmCoefficientModel,
-    FloorBuoyancySurface, GroundDomainInitialization, GroundInterface,
-    GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionInjection,
+    DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, GroundDomainInitialization,
+    GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionSurface,
     InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
     KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
     NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
@@ -99,6 +99,7 @@ use input_cache::{
     AirflowCache, GroundTemperatureCache, dvector_bits_eq, f64_cache_eq, irradiance_bits_eq,
     slice_bits_eq,
 };
+use interior_convection::build_interior_convection_r_port;
 use longwave::{PreparedExteriorSurface, PreparedWindowSurface};
 use solar::{PreparedSolarZone, ResolvedSolarWindow, build_prepared_solar_zones, resnet_is_winter};
 
@@ -144,21 +145,6 @@ struct AirflowBuildState {
     /// Whether the observe-only delivery telemetry bit is set.
     #[cfg(feature = "observe")]
     hvac_delivery_call: bool,
-}
-
-/// Checks the divisor of the combined legacy diagonal operator used by the
-/// experimental PerStepTarp path, sharing one fail-closed contract between
-/// runtime coupling construction and snapshot validation.
-fn validate_legacy_divisor(d_agg: &[f64]) -> std::result::Result<(), String> {
-    if let Some(i) = d_agg
-        .iter()
-        .position(|&d| !d.is_finite() || (1.0 + d).abs() <= crate::state_space::ZERO_GAIN_EPSILON)
-    {
-        return Err(format!(
-            "combined legacy coupling has a singular or non-finite divisor at state {i}"
-        ));
-    }
-    Ok(())
 }
 
 /// Checks that a coupling observes the same state its heat input directly
@@ -266,20 +252,29 @@ fn precompute_zone_exchange_row(
     }
 }
 
-/// Precomputed per-surface response vectors for the upward floor buoyancy
-/// projection: `d_i = B_d[i, zone_col] - B_d[i, surface_col]`, the next-state
-/// response of every state to a unit equal-and-opposite surface-to-air input
-/// transfer, for the base model and each ventilation flow-model variant.
+/// Precomputed per-surface response vectors and port interaction resistances
+/// for the two-sided StarMesh interior TARP convection projection.
 ///
-/// Stored once at construction so the per-step projection allocates nothing
-/// and reads the response matching the step's active model variant.
+/// For a model variant, `d[i] = B_d[:, zone_col_i] - B_d[:, surface_col_i]` is
+/// the next-state response to a unit equal-and-opposite surface-to-zone input
+/// transfer, and `r_port[i * n + j] = -d(T_surface_i - T_zone_i) / dq_j` is the
+/// surface-air difference response of surface `i` to a unit transfer on port
+/// `j`. Both are computed once at construction per model variant so uncoupled
+/// per-step solves allocate nothing and add no Woodbury columns.
 #[derive(Debug, Clone)]
-struct FloorBuoyancyResponse {
-    /// Base-model response vector.
-    d_base: DVector<f64>,
-    /// Per-variant response vectors, parallel to
-    /// `config.ventilation.flow_models`.
-    d_variants: Vec<DVector<f64>>,
+struct InteriorConvectionModelResponse {
+    /// Unit transfer response vectors, parallel to the configured surfaces.
+    d: Vec<DVector<f64>>,
+    /// Row-major `n_surface x n_surface` port interaction response matrix.
+    r_port: Vec<f64>,
+}
+
+#[derive(Debug, Clone)]
+struct InteriorConvectionResponse {
+    /// Base-model responses.
+    base: InteriorConvectionModelResponse,
+    /// Per-variant responses, parallel to `config.ventilation.flow_models`.
+    variants: Vec<InteriorConvectionModelResponse>,
 }
 
 /// Normalizes every configured scheduled-flow variant to the
@@ -375,16 +370,6 @@ fn normalize_ventilation_flow_models(
     Ok(())
 }
 
-fn floor_buoyancy_response_vector(
-    surface: &FloorBuoyancySurface,
-    model: &StateSpaceModel,
-) -> DVector<f64> {
-    let b = model.b_eff();
-    DVector::from_fn(model.state_dim(), |row, _| {
-        b[(row, surface.zone_input_col)] - b[(row, surface.surface_input_col)]
-    })
-}
-
 fn zone_exchange_rows_for(
     base_model: &StateSpaceModel,
     variants: &[VentilationFlowModel],
@@ -432,12 +417,10 @@ type ZoneLatentLoads = Vec<(ZoneId, f64)>;
 #[derive(Debug, Clone)]
 struct ThermalResolveBackup {
     last_u: DVector<f64>,
-    floor_buoyancy_pre_u: DVector<f64>,
+    interior_convection_pre_u: DVector<f64>,
     interior_surface_temps: Vec<Vec<f64>>,
     interior_surface_prev_temps: Vec<Vec<f64>>,
     last_coupling: Vec<ColumnCoupling>,
-    last_diag_coupling: Vec<(usize, f64, f64)>,
-    last_diag_coupling_present: bool,
     active_flow_model: Option<usize>,
     input_phase: ThermalInputPhase,
     non_hvac_port_input_w: DVector<f64>,
@@ -621,8 +604,8 @@ pub struct ThermalSolver {
     /// Reusable scratch for the D·u half of `StateSpaceModel::output_into`.
     du_buf: DVector<f64>,
     /// Reusable scratch for the per-zone ideal-capacity scalar solves
-    /// (full-column Woodbury, legacy diagonal, or uncoupled), sized to the
-    /// state dimension at construction. Its `n_x`/`b_u`/`rhs` half is the
+    /// (full-column Woodbury or uncoupled), sized to the state dimension at
+    /// construction. Its `n_x`/`b_u`/`rhs` half is the
     /// step-shared prefix (filled once per step by the first
     /// `solve_ideal_capacity_for_target` call); `tail_rhs`/`gain`/`d_agg`
     /// are the per-call tail region.
@@ -680,20 +663,11 @@ pub struct ThermalSolver {
     /// Maximum raw column couplings the solver can emit per step and the
     /// capacity the coupling buffers are preallocated to.
     max_column_couplings: usize,
-    /// Maximum legacy diagonal `PerStepTarp` coupling entries per step.
-    max_diag_couplings: usize,
     /// Raw per-step column couplings emitted by `build_coupling` before
     /// coalescing. Preallocated to the maximum raw emission count.
     raw_coupling_buf: Vec<ColumnCoupling>,
     /// Coalesced active column couplings for the step, in factorization order.
     coupling_buf: Vec<ColumnCoupling>,
-    /// Legacy diagonal coupling tuples `(state_idx, d_implicit, forcing)`
-    /// retained strictly for the experimental `PerStepTarp` correction.
-    diag_coupling_buf: Vec<(usize, f64, f64)>,
-    /// Combined legacy diagonal tuples built when `PerStepTarp` adds diagonal
-    /// entries to column couplings, so the legacy fallback sees the step's
-    /// complete operator.
-    legacy_coupling_buf: Vec<(usize, f64, f64)>,
     /// Persistent zero-allocation Woodbury scratch for the active coupling
     /// factorization and its committed step products.
     woodbury_scratch: WoodburyScratch,
@@ -729,10 +703,6 @@ pub struct ThermalSolver {
     /// Column couplings of the last prepared or integrated step, read by
     /// `solve_ideal_capacity_for_target` and persisted in the snapshot.
     last_coupling: Vec<ColumnCoupling>,
-    /// Legacy diagonal `PerStepTarp` couplings of the last prepared or
-    /// integrated step, persisted alongside the column couplings when the
-    /// experimental model is configured.
-    last_diag_coupling: Option<Vec<(usize, f64, f64)>>,
     /// Configured doorway connections, parallel to `last_mixing`.
     doorway_connections: Vec<DoorwayConnection>,
     /// Step-start frozen doorway mixing state, parallel to
@@ -796,10 +766,10 @@ pub struct ThermalSolver {
     ideal_base_state: CloneScratch<DVector<f64>>,
     ideal_raw_buf: CloneScratch<DVector<f64>>,
     ideal_response_buf: CloneScratch<DVector<f64>>,
-    ideal_floor_trial_u: CloneScratch<DVector<f64>>,
-    ideal_floor_coeff: Vec<f64>,
-    ideal_floor_flux: Vec<f64>,
-    ideal_floor_flux_next: Vec<f64>,
+    ideal_convection_trial_u: CloneScratch<DVector<f64>>,
+    ideal_convection_coeff: Vec<f64>,
+    ideal_convection_flux: Vec<f64>,
+    ideal_convection_flux_next: Vec<f64>,
     /// Per-exterior-surface converged surface temperatures [°C] for LWR continuity.
     /// Indexed parallel to `config.exterior_surfaces`.
     exterior_surface_temps: Vec<f64>,
@@ -928,13 +898,6 @@ pub struct ThermalSolver {
     /// temperature). Tracked separately for diagnostic reporting because
     /// neither path's `u` delta isolates the LWR component.
     opaque_exterior_lwr_w: f64,
-    /// Interior-convection injections whose per-step TARP coefficient did
-    /// not exceed the frozen static film this step (the documented PerStepTarp
-    /// limitation's reach: the correction is withheld, the A-matrix's
-    /// frozen value stands). Counted in `apply_convection_forcing` in
-    /// every build profile; the count is zero whenever the film model is
-    /// not `PerStepTarp`, which is the production default's own state.
-    tarp_negative_delta_skips: u64,
     /// The indoor zone air node's exact discrete matrix exchange, one row per
     /// model variant: index 0 is the base model, index `i + 1` is
     /// `config.ventilation.flow_models[i]`. Computed once at construction; the
@@ -978,95 +941,89 @@ pub struct ThermalSolver {
     /// Pre-allocated buffer for previous-iteration interior LWR net flux values.
     /// Used for relative flux-residual convergence checking.
     lwr_net_flux_prev_buf: Vec<f64>,
-    /// Per-boundary A-matrix film resistance [m²·K/W] paralleling the
-    /// `convection_injection` vec for computing per-step correction.
-    /// Cached at init to avoid repeated HashMap lookups.
-    per_boundary_static_r_film: Vec<f64>,
-    /// Per-boundary precomputed `|cos(tilt)|`, parallel to
-    /// `config.boundary_diagnostics` (0.0 for `SteadyState` boundaries,
-    /// which never evaluate TARP). Surface tilts are static for the
-    /// solver's lifetime, so the per-step TARP diagnostic reads the
-    /// precomputed trig instead of recomputing `libm::cos` every step.
-    abs_cos_tilt: Vec<f64>,
-    /// Signed `cos(tilt)` per interior convection injection, parallel to
-    /// `config.interior_convection_injections`, precomputed for the same
-    /// reason as `abs_cos_tilt`. The sign selects the TARP branch the way
-    /// EnergyPlus does: `(T_zone − T_surface)·cos(tilt_outward) > 0` is the
-    /// enhanced upward-flow branch. Only read by the disabled `PerStepTarp`
-    /// path.
-    per_injection_cos_tilt: Vec<f64>,
-    /// Precomputed response vectors for the upward floor buoyancy projection,
-    /// parallel to `config.floor_buoyancy_surfaces`.
-    floor_buoyancy_responses: Vec<FloorBuoyancyResponse>,
-    /// Boundary-diagnostic index to optional buoyancy-surface index. A marked
-    /// slab's inside-face diagnostic reads the same corrected Schur surface
-    /// reconstruction as the projection.
-    floor_buoyancy_by_diagnostic: Vec<Option<usize>>,
-    /// Pre-allocated per-state coupling-diagonal scratch for the buoyancy
-    /// projection, so the per-step aggregation allocates nothing.
-    floor_buoyancy_d_agg: Vec<f64>,
-    /// Per-surface upward buoyancy flux [W] from the most recent projection,
-    /// parallel to `config.floor_buoyancy_surfaces`. Read by the port-receipt
-    /// instrument so the ports' response reflects the corrected inputs.
-    floor_buoyancy_flux_buf: Vec<f64>,
-    /// Scratch holding the base (pre-transfer) next-step state the buoyancy
-    /// projection evaluates its surface-air balance against, including the
-    /// active coupling operator. Advanced by each sequential
-    /// contraction so the following surface sees the same inputs the step
-    /// will.
-    floor_buoyancy_base_next: DVector<f64>,
-    /// The most recent prepare or integrate phase's pre-buoyancy input vector.
-    /// The ideal-capacity solve reads it as its background (instead of the
-    /// buoyancy-corrected `last_u`) so its absolute zone-column result is the
-    /// pre-transfer value the integration then projects, keeping the nonlinear
-    /// transfer from being counted twice. It travels in the checkpoint so a
+    /// Prepared interior TARP slopes per RC-node boundary diagnostic, parallel
+    /// to `config.boundary_diagnostics`; `None` for steady-state diagnostics
+    /// that never evaluate interior convection.
+    prepared_boundary_tarp:
+        Vec<Option<hares_physics::film_coefficients::InteriorConvectionPrepared>>,
+    /// Prepared interior TARP slopes per configured interior convection
+    /// surface, parallel to `config.interior_convection_surfaces`.
+    prepared_interior_convection: Vec<hares_physics::film_coefficients::InteriorConvectionPrepared>,
+    /// Precomputed unit transfer responses and `R_port` matrices per model
+    /// variant for the interior convection projection.
+    interior_convection_responses: InteriorConvectionResponse,
+    /// Boundary-diagnostic index to optional interior-convection surface index.
+    /// A mapped surface's inside-face diagnostic reads the same corrected Schur
+    /// surface reconstruction as the projection.
+    interior_convection_by_diagnostic: Vec<Option<usize>>,
+    /// Per-surface convection transfer flux [W] from the most recent
+    /// projection, parallel to `config.interior_convection_surfaces`. Read by
+    /// the port-receipt instrument so the ports' response reflects the
+    /// corrected inputs.
+    interior_convection_flux_buf: Vec<f64>,
+    /// Scratch holding the base (pre-transfer) next-step state the convection
+    /// projection evaluates its surface-air balances against, including the
+    /// active coupling operator.
+    interior_convection_base_next: DVector<f64>,
+    /// The most recent prepare or integrate phase's pre-projection input
+    /// vector. The ideal-capacity solve reads it as its background (instead of
+    /// the convection-corrected `last_u`) so its absolute zone-column result
+    /// is the pre-transfer value the integration then projects, keeping the
+    /// nonlinear transfer from being counted twice. It travels in the
+    /// checkpoint (under the legacy `floor_buoyancy_pre_u` field name) so a
     /// solve before the next prepare sees the written run's background.
-    floor_buoyancy_pre_u: DVector<f64>,
-    /// Pre-allocated backup of `floor_buoyancy_pre_u` for failed-integrate
+    interior_convection_pre_u: DVector<f64>,
+    /// Pre-allocated backup of `interior_convection_pre_u` for failed-integrate
     /// rollback, so restoring the committed background allocates nothing.
-    floor_buoyancy_pre_u_save_buf: DVector<f64>,
-    /// Reusable trial input vector for the ideal-capacity solve's buoyancy
-    /// fixed point: the pre-buoyancy background with the zone's sensible
+    interior_convection_pre_u_save_buf: DVector<f64>,
+    /// Reusable trial input vector for the ideal-capacity solve's convection
+    /// fixed point: the pre-projection background with the zone's sensible
     /// column overridden, so the projection can be evaluated without a second
     /// allocation. During prepare it also backs up the previous raw vector so
     /// a failed build can restore the committed capacity inputs.
-    floor_buoyancy_trial_u: DVector<f64>,
-    /// Working copy of the pre-transfer input vector the projection contracts
-    /// sequentially, so a later surface's cross-surface reconstruction reads
-    /// the earlier surfaces' corrected sources exactly as the step will.
-    floor_buoyancy_work_u: DVector<f64>,
+    interior_convection_trial_u: DVector<f64>,
     /// The base next-step state at a zero zone-column input, saved by the
     /// ideal-capacity fixed point. The base state is affine in the zone input
     /// (`base_next(z) = ref + gain*z`), so each trial adjusts `O(n)` rows
     /// instead of re-running the step.
-    floor_buoyancy_base_next_ref: DVector<f64>,
+    interior_convection_base_next_ref: DVector<f64>,
     /// Per-state response of the base next-step state to the zone column
     /// (`b_eff[:, zone_col] / (1 + d_agg)`), the gain in the affine relation
     /// above.
-    floor_buoyancy_zone_gain: Vec<f64>,
-    /// Reusable coupled response of an equal-and-opposite surface-to-zone
+    interior_convection_zone_gain: Vec<f64>,
+    /// Scratch next-state response of one equal-and-opposite surface-to-zone
     /// transfer under the active coupling factorization.
-    floor_buoyancy_response_buf: DVector<f64>,
-    /// Whether `floor_buoyancy_response_buf` holds the single surface's
-    /// response for the current prepare/integrate step's model and coupling.
-    floor_buoyancy_single_response_valid: bool,
+    interior_convection_response_buf: DVector<f64>,
+    /// Flat active-model unit transfer responses for every surface
+    /// (`surface_idx * n_states + row`), filled when coupled responses are
+    /// evaluated for `R_port` and reused by the ideal-capacity fold.
+    interior_convection_coupled_responses: Vec<f64>,
+    /// Whether `interior_convection_coupled_responses` and
+    /// `interior_convection_r_port_buf` hold the coupled operator's responses
+    /// for the token below.
+    interior_convection_coupled_r_port_token: Option<ActiveModelToken>,
+    /// Working `n_surface x n_surface` port response matrix for the active
+    /// step: copied from the precomputed uncoupled variant or filled from the
+    /// coupled transfer responses.
+    interior_convection_r_port_buf: Vec<f64>,
+    /// Per-surface unaugmented next-step surface-air differences for the
+    /// active projection solve.
+    interior_convection_x0_buf: Vec<f64>,
     /// Whether the single-surface fixed-point coefficients below are cached
     /// for the current step and gain target key.
-    floor_buoyancy_single_fold_valid: bool,
+    interior_convection_single_fold_valid: bool,
     /// Zone state row / sensible input column and gain key the cached
     /// single-surface fold coefficients were computed for.
-    floor_buoyancy_single_fold_zone_row: usize,
-    floor_buoyancy_single_fold_zone_col: usize,
-    floor_buoyancy_single_fold_gain_key: Option<crate::state_space::TailGainKey>,
+    interior_convection_single_fold_zone_row: usize,
+    interior_convection_single_fold_zone_col: usize,
+    interior_convection_single_fold_gain_key: Option<crate::state_space::TailGainKey>,
     /// Cached single-surface fold coefficients `beta` and `r_eff_fold`.
-    floor_buoyancy_single_fold_beta: f64,
-    floor_buoyancy_single_fold_r_eff: f64,
-    /// Test-visible counts of single-surface buoyancy response and fold
-    /// coefficient recomputations (cache misses).
+    interior_convection_single_fold_beta: f64,
+    interior_convection_single_fold_r_eff: f64,
+    /// Test-visible count of single-surface fold coefficient recomputations
+    /// (cache misses).
     #[cfg(test)]
-    floor_buoyancy_single_response_misses: usize,
-    #[cfg(test)]
-    floor_buoyancy_single_fold_misses: usize,
+    interior_convection_single_fold_misses: usize,
     /// Prior-step zone-air temperatures [°C] used to emit telemetry about the
     /// LWR zone temperature lag (the last committed value from a completed step).
     prev_zone_temps_c: HashMap<ZoneId, f64>,
@@ -1207,20 +1164,11 @@ pub struct ThermalSolver {
     /// the dwelling's thermal-balance invariant runs unconditionally).
     balance_buf_a: DVector<f64>,
     balance_buf_b: DVector<f64>,
-    balance_buf_c: DVector<f64>,
-    /// Pre-allocated per-state diagonal-damping aggregation buffer for the
-    /// legacy diagonal balance decomposition used under `PerStepTarp`. Holds
-    /// `Σ d_j` for all coupling entries sharing a state index, so the legacy
-    /// solve applies `rhs[i] / (1 + Σ d_j)` rather than the buggy sequential
-    /// `rhs[i] / Π(1 + d_j)`. The legacy path fills it from the step's
-    /// combined coupling list; the balance decomposition and the port receipt
-    /// reuse the same per-state damping.
-    balance_d_agg: Vec<f64>,
     /// The network solve's receipt of the thermal ports' delivery, in W,
     /// from the most recent `integrate`: the port-only input vector's
     /// capacitance-weighted account through the operator the step actually
     /// applies (`B_d` when uncoupled, the full-column Woodbury response on a
-    /// coupled step, or the legacy diagonal response under `PerStepTarp`).
+    /// coupled step).
     /// The meter-versus-network reconciliation's read side: the ports'
     /// meters compare against this receipt directly. Test and debug builds
     /// only: the release step runs the identical integration without the
@@ -1757,15 +1705,10 @@ impl ThermalSolver {
         self.prev_zone_temps_c
             .clone_from(&self.initial_prev_zone_temps_c);
         self.last_u.fill(0.0);
-        self.floor_buoyancy_pre_u.fill(0.0);
+        self.interior_convection_pre_u.fill(0.0);
         self.raw_coupling_buf.clear();
         self.coupling_buf.clear();
         self.last_coupling.clear();
-        self.diag_coupling_buf.clear();
-        self.legacy_coupling_buf.clear();
-        if let Some(diag) = &mut self.last_diag_coupling {
-            diag.clear();
-        }
         self.lwr_coupling_buf.clear();
         self.window_live_delta_ua_buf.clear();
         self.window_diagnostic_residual_w.fill(0.0);
@@ -2375,10 +2318,10 @@ impl ThermalSolver {
     /// from the most recent `integrate`: the port-only input vector's
     /// capacitance-weighted account through the same operator the balance
     /// block applies to the full input vector (the discrete `B_d` when the
-    /// step is uncoupled, the full-column Woodbury response when it carries
-    /// column couplings, or the legacy diagonal response under
-    /// `PerStepTarp`). With floor buoyancy, the port vector is the full corrected
-    /// input minus an independently projected environment-only input, so the
+    /// step is uncoupled or the full-column Woodbury response when it carries
+    /// column couplings). With interior convection surfaces, the port vector is
+    /// the full corrected input minus an independently projected
+    /// environment-only input, so the
     /// operator's linearity still splits the production gains term into the
     /// ports' receipt and the boundary and weather columns' share. This is the network's own
     /// account of the joules the ports metered: the meter-versus-network
@@ -2957,11 +2900,9 @@ impl ThermalSolver {
         // must directly drive its observed state through B_c, and B_eff must be
         // finite and non-negative after discretization. All-zero placeholder
         // columns stay inert. This rejects indirect ZOH-mixed columns and
-        // preserves the physical column orientation and legacy diagonal
-        // divisor. The production Woodbury factorization adds the runtime
-        // scale-aware singularity check. Convection injections also require
-        // finite, non-negative divisor inputs whose capacitances are clamped
-        // positive at the use site.
+        // preserves the physical column orientation for the coupled solve.
+        // The production Woodbury factorization adds the runtime scale-aware
+        // singularity check.
         for (variant_idx, coupling_model) in std::iter::once((None, &model)).chain(
             config
                 .ventilation
@@ -3020,42 +2961,6 @@ impl ThermalSolver {
                     info.input_index,
                     || site,
                 )?;
-            }
-        }
-        // Interior-convection (TARP) coupling sites: the diagonal
-        // `dt·Δh·A/C` is finite and positive whenever applied (Δh > 0,
-        // capacitances clamped positive) as long as the area, the static
-        // film resistance and the tilt are finite and non-negative: a NaN
-        // in any of them reaches `delta_h` as NaN (NaN comparisons are
-        // false, so the `Δh > 0` gate passes it) and divides by NaN. The
-        // film resistance is the fail-fast guard for the frozen A-matrix
-        // too; the tilt is the one input `h` recomputes per step.
-        if config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
-            for inj in &config.interior_convection_injections {
-                let detail = |value: f64, what: &str| {
-                    format!("{what} {value} must be finite and non-negative")
-                };
-                if !inj.area_m2.is_finite() || inj.area_m2 < 0.0 {
-                    return Err(ThermalSolverError::ConvectionInjectionInvalid {
-                        surface_state_index: inj.surface_state_index,
-                        zone_state_index: inj.zone_state_index,
-                        detail: detail(inj.area_m2, "area"),
-                    });
-                }
-                if !inj.static_r_film_int_m2_k_w.is_finite() || inj.static_r_film_int_m2_k_w < 0.0 {
-                    return Err(ThermalSolverError::ConvectionInjectionInvalid {
-                        surface_state_index: inj.surface_state_index,
-                        zone_state_index: inj.zone_state_index,
-                        detail: detail(inj.static_r_film_int_m2_k_w, "static film resistance"),
-                    });
-                }
-                if !inj.tilt_deg.is_finite() || inj.tilt_deg < 0.0 {
-                    return Err(ThermalSolverError::ConvectionInjectionInvalid {
-                        surface_state_index: inj.surface_state_index,
-                        zone_state_index: inj.zone_state_index,
-                        detail: detail(inj.tilt_deg, "tilt"),
-                    });
-                }
             }
         }
         // True double-registration of a DEDICATED injection column: sharing
@@ -3288,48 +3193,54 @@ impl ThermalSolver {
         let y_buf = DVector::<f64>::zeros(model.output_dim());
         let du_buf = DVector::<f64>::zeros(model.output_dim());
         let solve_scratch = SolveScratch::new(n_states);
-        let per_boundary_static_r_film = config
-            .interior_convection_injections
-            .iter()
-            .map(|inj| inj.static_r_film_int_m2_k_w)
-            .collect();
-        let abs_cos_tilt = config
+        let prepared_boundary_tarp = config
             .boundary_diagnostics
             .iter()
             .map(|diag| match diag {
-                BoundaryDiagnosticInfo::RCNode { tilt_deg, .. } => {
-                    libm::cos(tilt_deg.to_radians()).abs()
-                }
+                BoundaryDiagnosticInfo::RCNode { tilt_deg, .. } => Some(
+                    hares_physics::film_coefficients::InteriorConvectionPrepared::new(*tilt_deg),
+                ),
                 // SteadyState boundaries never evaluate TARP.
-                BoundaryDiagnosticInfo::SteadyState { .. } => 0.0,
+                BoundaryDiagnosticInfo::SteadyState { .. } => None,
             })
             .collect();
-        let per_injection_cos_tilt = config
-            .interior_convection_injections
+        let prepared_interior_convection = config
+            .interior_convection_surfaces
             .iter()
-            .map(|inj| libm::cos(inj.tilt_deg.to_radians()))
+            .map(|surface| {
+                hares_physics::film_coefficients::InteriorConvectionPrepared::new(surface.tilt_deg)
+            })
             .collect();
-        // The buoyancy projection's per-state response vectors: one pass per
-        // model variant over the surface's own and the zone's input columns,
-        // computed once so the hot loop reads a preallocated vector.
-        let floor_buoyancy_responses: Vec<FloorBuoyancyResponse> = config
-            .floor_buoyancy_surfaces
-            .iter()
-            .map(|surface| FloorBuoyancyResponse {
-                d_base: floor_buoyancy_response_vector(surface, &model),
-                d_variants: config
-                    .ventilation
-                    .flow_models
+        let build_model_response =
+            |candidate: &StateSpaceModel| -> InteriorConvectionModelResponse {
+                let b = candidate.b_eff();
+                let d: Vec<DVector<f64>> = config
+                    .interior_convection_surfaces
                     .iter()
-                    .map(|variant| floor_buoyancy_response_vector(surface, &variant.model))
-                    .collect(),
-            })
-            .collect();
-        let n_floor_buoyancy_surfaces = floor_buoyancy_responses.len();
-        let mut floor_buoyancy_by_diagnostic = vec![None; config.boundary_diagnostics.len()];
-        for (surface_idx, surface) in config.floor_buoyancy_surfaces.iter().enumerate() {
+                    .map(|surface| {
+                        DVector::from_fn(candidate.state_dim(), |row, _| {
+                            b[(row, surface.zone_input_col)] - b[(row, surface.surface_input_col)]
+                        })
+                    })
+                    .collect();
+                let r_port =
+                    build_interior_convection_r_port(&config.interior_convection_surfaces, &d);
+                InteriorConvectionModelResponse { d, r_port }
+            };
+        let interior_convection_responses = InteriorConvectionResponse {
+            base: build_model_response(&model),
+            variants: config
+                .ventilation
+                .flow_models
+                .iter()
+                .map(|variant| build_model_response(&variant.model))
+                .collect(),
+        };
+        let n_interior_convection_surfaces = config.interior_convection_surfaces.len();
+        let mut interior_convection_by_diagnostic = vec![None; config.boundary_diagnostics.len()];
+        for (surface_idx, surface) in config.interior_convection_surfaces.iter().enumerate() {
             if let Some(diagnostic_index) = surface.diagnostic_index {
-                floor_buoyancy_by_diagnostic[diagnostic_index] = Some(surface_idx);
+                interior_convection_by_diagnostic[diagnostic_index] = Some(surface_idx);
             }
         }
         // Maximum raw column couplings emitted per step: at most one per
@@ -3339,20 +3250,11 @@ impl ThermalSolver {
         // steady-state coalescing, factorization, and snapshot validation never
         // allocate; exceeding this capacity fails closed with a typed error.
         let max_column_couplings = env.zones.len() + config.exterior_surfaces.len();
-        let max_diag_couplings = config.interior_convection_injections.len() * 2;
         let raw_coupling_buf = Vec::with_capacity(max_column_couplings);
         let coupling_buf = Vec::with_capacity(max_column_couplings);
         let last_coupling = Vec::with_capacity(max_column_couplings);
-        let diag_coupling_buf = Vec::with_capacity(max_diag_couplings);
-        let legacy_coupling_buf = Vec::with_capacity(max_column_couplings + max_diag_couplings);
         let woodbury_scratch = WoodburyScratch::new(n_states, max_column_couplings);
         let validation_scratch = ValidationScratch::new(n_states, max_column_couplings);
-        let last_diag_coupling =
-            if config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
-                Some(Vec::with_capacity(max_diag_couplings))
-            } else {
-                None
-            };
         let latent_buf = Vec::with_capacity(wiring.zone_output_indices.len());
         let exterior_surface_temps =
             vec![env.weather.outdoor_temp_c; config.exterior_surfaces.len()];
@@ -3640,10 +3542,11 @@ impl ThermalSolver {
         let ideal_active = vec![false; ideal_zone_count];
         let ideal_rhs_buf = vec![0.0_f64; ideal_zone_count];
         let ideal_single_out_buf = Vec::with_capacity(1);
-        let floor_count = config.floor_buoyancy_surfaces.len();
-        let ideal_floor_coeff = vec![0.0_f64; ideal_zone_count.saturating_mul(floor_count)];
-        let ideal_floor_flux = vec![0.0_f64; floor_count];
-        let ideal_floor_flux_next = vec![0.0_f64; floor_count];
+        let convection_surface_count = config.interior_convection_surfaces.len();
+        let ideal_convection_coeff =
+            vec![0.0_f64; ideal_zone_count.saturating_mul(convection_surface_count)];
+        let ideal_convection_flux = vec![0.0_f64; convection_surface_count];
+        let ideal_convection_flux_next = vec![0.0_f64; convection_surface_count];
 
         // Used unconditionally by `lwr_coupling_buf` below (and additionally by
         // cfg-gated diagnostic buffers), so this binding must not be cfg-gated.
@@ -3835,7 +3738,7 @@ impl ThermalSolver {
         };
         let resolve_backup = ThermalResolveBackup {
             last_u: DVector::zeros(n_inputs),
-            floor_buoyancy_pre_u: DVector::zeros(n_inputs),
+            interior_convection_pre_u: DVector::zeros(n_inputs),
             interior_surface_temps: interior_surface_temps
                 .iter()
                 .map(|zone| vec![0.0; zone.len()])
@@ -3845,8 +3748,6 @@ impl ThermalSolver {
                 .map(|zone| vec![0.0; zone.len()])
                 .collect(),
             last_coupling: Vec::with_capacity(max_column_couplings),
-            last_diag_coupling: Vec::with_capacity(max_diag_couplings),
-            last_diag_coupling_present: false,
             active_flow_model: None,
             input_phase: ThermalInputPhase::Unprepared,
             non_hvac_port_input_w: DVector::zeros(n_inputs),
@@ -3883,11 +3784,8 @@ impl ThermalSolver {
             ideal_capacity_counters: IdealCapacityCounters::default(),
             airflow_computations: 0,
             max_column_couplings,
-            max_diag_couplings,
             raw_coupling_buf,
             coupling_buf,
-            diag_coupling_buf,
-            legacy_coupling_buf,
             woodbury_scratch,
             validation_scratch,
             woodbury_factorized_model: None,
@@ -3896,7 +3794,6 @@ impl ThermalSolver {
             resolve_backup,
             active_flow_model: None,
             last_coupling,
-            last_diag_coupling,
             doorway_connections,
             last_mixing,
             doorway_mixing_save_buf,
@@ -3933,10 +3830,10 @@ impl ThermalSolver {
             ideal_base_state: CloneScratch(DVector::zeros(n_states)),
             ideal_raw_buf: CloneScratch(DVector::zeros(n_states)),
             ideal_response_buf: CloneScratch(DVector::zeros(n_states)),
-            ideal_floor_trial_u: CloneScratch(DVector::zeros(n_inputs)),
-            ideal_floor_coeff,
-            ideal_floor_flux,
-            ideal_floor_flux_next,
+            ideal_convection_trial_u: CloneScratch(DVector::zeros(n_inputs)),
+            ideal_convection_coeff,
+            ideal_convection_flux,
+            ideal_convection_flux_next,
             latent_buf,
             exterior_surface_temps,
             initial_exterior_surface_temps,
@@ -4064,7 +3961,6 @@ impl ThermalSolver {
             #[cfg(feature = "observe")]
             max_skin_residual_k: 0.0,
             opaque_exterior_lwr_w: 0.0,
-            tarp_negative_delta_skips: 0,
             solar_irr_slot_buf: HashMap::with_capacity(
                 n_ext_surfaces.max(env.weather.solar_irradiance.len()),
             ),
@@ -4074,32 +3970,37 @@ impl ThermalSolver {
             opaque_exterior_solar_w: 0.0,
             lwr_net_flux_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_net_flux_prev_buf: Vec::with_capacity(max_interior_surfaces),
-            per_boundary_static_r_film,
-            abs_cos_tilt,
-            per_injection_cos_tilt,
-            floor_buoyancy_flux_buf: vec![0.0f64; n_floor_buoyancy_surfaces],
-            floor_buoyancy_responses,
-            floor_buoyancy_by_diagnostic,
-            floor_buoyancy_d_agg: vec![0.0f64; n_states],
-            floor_buoyancy_base_next: DVector::zeros(n_states),
-            floor_buoyancy_pre_u: DVector::zeros(n_inputs),
-            floor_buoyancy_pre_u_save_buf: DVector::zeros(n_inputs),
-            floor_buoyancy_trial_u: DVector::zeros(n_inputs),
-            floor_buoyancy_work_u: DVector::zeros(n_inputs),
-            floor_buoyancy_base_next_ref: DVector::zeros(n_states),
-            floor_buoyancy_zone_gain: vec![0.0f64; n_states],
-            floor_buoyancy_response_buf: DVector::zeros(n_states),
-            floor_buoyancy_single_response_valid: false,
-            floor_buoyancy_single_fold_valid: false,
-            floor_buoyancy_single_fold_zone_row: 0,
-            floor_buoyancy_single_fold_zone_col: 0,
-            floor_buoyancy_single_fold_gain_key: None,
-            floor_buoyancy_single_fold_beta: 0.0,
-            floor_buoyancy_single_fold_r_eff: 0.0,
+            prepared_boundary_tarp,
+            prepared_interior_convection,
+            interior_convection_flux_buf: vec![0.0f64; n_interior_convection_surfaces],
+            interior_convection_responses,
+            interior_convection_by_diagnostic,
+            interior_convection_base_next: DVector::zeros(n_states),
+            interior_convection_pre_u: DVector::zeros(n_inputs),
+            interior_convection_pre_u_save_buf: DVector::zeros(n_inputs),
+            interior_convection_trial_u: DVector::zeros(n_inputs),
+            interior_convection_base_next_ref: DVector::zeros(n_states),
+            interior_convection_zone_gain: vec![0.0f64; n_states],
+            interior_convection_response_buf: DVector::zeros(n_states),
+            interior_convection_coupled_responses: vec![
+                0.0f64;
+                n_interior_convection_surfaces * n_states
+            ],
+            interior_convection_coupled_r_port_token: None,
+            interior_convection_r_port_buf: vec![
+                0.0f64;
+                n_interior_convection_surfaces
+                    * n_interior_convection_surfaces
+            ],
+            interior_convection_x0_buf: vec![0.0f64; n_interior_convection_surfaces],
+            interior_convection_single_fold_valid: false,
+            interior_convection_single_fold_zone_row: 0,
+            interior_convection_single_fold_zone_col: 0,
+            interior_convection_single_fold_gain_key: None,
+            interior_convection_single_fold_beta: 0.0,
+            interior_convection_single_fold_r_eff: 0.0,
             #[cfg(test)]
-            floor_buoyancy_single_response_misses: 0,
-            #[cfg(test)]
-            floor_buoyancy_single_fold_misses: 0,
+            interior_convection_single_fold_misses: 0,
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
             prepared_solar_zones,
@@ -4150,8 +4051,6 @@ impl ThermalSolver {
             thermal_balance_q_loss: 0.0,
             balance_buf_a: DVector::<f64>::zeros(n_states),
             balance_buf_b: DVector::<f64>::zeros(n_states),
-            balance_buf_c: DVector::<f64>::zeros(n_states),
-            balance_d_agg: vec![0.0f64; n_states],
             #[cfg(any(test, debug_assertions))]
             port_receipt_w: 0.0,
             #[cfg(any(test, debug_assertions))]
@@ -4161,7 +4060,7 @@ impl ThermalSolver {
             #[cfg(any(test, debug_assertions))]
             port_receipt_u_buf: DVector::<f64>::zeros(n_inputs),
             #[cfg(any(test, debug_assertions))]
-            port_receipt_buoyancy_flux_buf: vec![0.0; n_floor_buoyancy_surfaces],
+            port_receipt_buoyancy_flux_buf: vec![0.0; n_interior_convection_surfaces],
             #[cfg(any(test, debug_assertions))]
             port_receipt_bd_buf: DVector::<f64>::zeros(n_states),
             #[cfg(any(debug_assertions, feature = "observe_detailed"))]
@@ -4308,7 +4207,7 @@ impl ThermalSolver {
         self.shared_prefix_valid = false;
         self.n_x_valid = false;
         self.solve_scratch.invalidate_prefix();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
     }
 
     /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
@@ -4319,7 +4218,7 @@ impl ThermalSolver {
     fn invalidate_solve_prefix(&mut self) {
         self.shared_prefix_valid = false;
         self.solve_scratch.invalidate_prefix();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
     }
 
     /// Clears the cached `N·x` after the step's state swap: the next step's
@@ -4334,16 +4233,16 @@ impl ThermalSolver {
         self.woodbury_factorized_model = None;
         self.woodbury_scratch.invalidate_factorization();
         self.solve_scratch.invalidate_gain_cache();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
     }
 
-    /// Clears the same-step single-surface buoyancy response and fold
+    /// Clears the cached coupled port responses and single-surface fold
     /// coefficients whenever the active model, state, or coupling operator
     /// can change.
-    fn invalidate_floor_buoyancy_solve_cache(&mut self) {
-        self.floor_buoyancy_single_response_valid = false;
-        self.floor_buoyancy_single_fold_valid = false;
-        self.floor_buoyancy_single_fold_gain_key = None;
+    fn invalidate_interior_convection_solve_cache(&mut self) {
+        self.interior_convection_coupled_r_port_token = None;
+        self.interior_convection_single_fold_valid = false;
+        self.interior_convection_single_fold_gain_key = None;
     }
 
     /// Factors `coupling_buf` or `last_coupling` into the Woodbury scratch
@@ -4379,7 +4278,7 @@ impl ThermalSolver {
         }
         self.woodbury_factorized_model = None;
         self.solve_scratch.invalidate_gain_cache();
-        self.invalidate_floor_buoyancy_solve_cache();
+        self.invalidate_interior_convection_solve_cache();
         #[cfg(test)]
         {
             self.woodbury_factorizations += 1;
@@ -4421,7 +4320,6 @@ impl ThermalSolver {
     /// capacity invariant without allocating in a steady-state solver.
     fn ensure_coupling_buffer_capacities(&mut self) {
         let max_columns = self.max_column_couplings;
-        let max_diag = self.max_diag_couplings;
         let reserve = |buf: &mut Vec<ColumnCoupling>| {
             if buf.capacity() < max_columns {
                 let additional = max_columns.saturating_sub(buf.len());
@@ -4431,20 +4329,18 @@ impl ThermalSolver {
         reserve(&mut self.raw_coupling_buf);
         reserve(&mut self.coupling_buf);
         reserve(&mut self.last_coupling);
-        if self.legacy_coupling_buf.capacity() < max_columns + max_diag {
-            let additional =
-                (max_columns + max_diag).saturating_sub(self.legacy_coupling_buf.len());
-            self.legacy_coupling_buf.reserve_exact(additional);
-        }
-        if self.diag_coupling_buf.capacity() < max_diag {
-            let additional = max_diag.saturating_sub(self.diag_coupling_buf.len());
-            self.diag_coupling_buf.reserve_exact(additional);
-        }
-        if let Some(diag) = self.last_diag_coupling.as_mut()
-            && diag.capacity() < max_diag
+        let n_convection_surfaces = self.config.interior_convection_surfaces.len();
+        let n_states = self.model.state_dim();
+        if self.interior_convection_r_port_buf.capacity()
+            < n_convection_surfaces * n_convection_surfaces
         {
-            let additional = max_diag.saturating_sub(diag.len());
-            diag.reserve_exact(additional);
+            self.interior_convection_r_port_buf
+                .reserve_exact(n_convection_surfaces * n_convection_surfaces);
+        }
+        if self.interior_convection_coupled_responses.capacity() < n_convection_surfaces * n_states
+        {
+            self.interior_convection_coupled_responses
+                .reserve_exact(n_convection_surfaces * n_states);
         }
 
         // Exterior evaluation buffers have the same clone-of-an-empty-Vec
@@ -4521,10 +4417,6 @@ impl ThermalSolver {
         reserve(
             &mut self.resolve_backup.last_coupling,
             self.max_column_couplings,
-        );
-        reserve(
-            &mut self.resolve_backup.last_diag_coupling,
-            self.max_diag_couplings,
         );
         reserve(&mut self.resolve_backup.non_port_zone_input_w, zone_count);
         reserve_set(
@@ -4624,7 +4516,17 @@ impl ThermalSolver {
         self.ideal_base_state = nalgebra::DVector::zeros(n_states).into();
         self.ideal_raw_buf = nalgebra::DVector::zeros(n_states).into();
         self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
-        self.ideal_floor_trial_u = nalgebra::DVector::zeros(n_inputs).into();
+        self.ideal_convection_trial_u = nalgebra::DVector::zeros(n_inputs).into();
+        let n_convection = self.config.interior_convection_surfaces.len();
+        reserve(&mut self.interior_convection_flux_buf, n_convection);
+        reserve(&mut self.interior_convection_zone_gain, n_states);
+        reserve(&mut self.interior_convection_coupled_responses, n_convection * n_states);
+        reserve(&mut self.interior_convection_r_port_buf, n_convection * n_convection);
+        reserve(&mut self.interior_convection_x0_buf, n_convection);
+        self.interior_convection_base_next = nalgebra::DVector::zeros(n_states).into();
+        self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states).into();
+        self.interior_convection_response_buf = nalgebra::DVector::zeros(n_states).into();
+        self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs).into();
         self.zone_scheduled_flows_buf = CloneScratch::from(Vec::with_capacity(
             self.config.ventilation.zone_flow_schedule_cols.len(),
         ));
@@ -4640,46 +4542,6 @@ impl ThermalSolver {
             CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
         self.window_through_glass_by_zone_buf =
             CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
-    }
-
-    /// Builds the legacy diagonal tuple list combining the column couplings
-    /// and the `PerStepTarp` diagonal entries. Retained only so the
-    /// experimental per-step TARP path keeps its historical diagonal operator
-    /// alongside the full-column production operator. Every divisor is
-    /// validated before the operator can reach a step or ideal-input solve.
-    fn build_legacy_couplings(&mut self) -> std::result::Result<(), HaresError> {
-        self.legacy_coupling_buf.clear();
-        self.balance_d_agg.fill(0.0);
-        let model = match self.active_flow_model {
-            Some(idx) => &self.config.ventilation.flow_models[idx].model,
-            None => &self.model,
-        };
-        let b_eff = model.b_eff();
-        for cc in &self.coupling_buf {
-            let b_coeff = b_eff[(cc.state_idx, cc.input_col)];
-            let d = cc.conductance_w_k * b_coeff;
-            let forcing =
-                cc.conductance_w_k * cc.driving_temp_c * b_coeff + d * self.x[cc.state_idx];
-            if !d.is_finite() || !forcing.is_finite() {
-                return Err(HaresError::Envelope(format!(
-                    "combined legacy coupling has a non-finite coefficient or forcing at state {}",
-                    cc.state_idx
-                )));
-            }
-            self.balance_d_agg[cc.state_idx] += d;
-            self.legacy_coupling_buf.push((cc.state_idx, d, forcing));
-        }
-        for &(state_idx, d, forcing) in &self.diag_coupling_buf {
-            if !d.is_finite() || !forcing.is_finite() {
-                return Err(HaresError::Envelope(format!(
-                    "combined legacy coupling has a non-finite coefficient or forcing at state {state_idx}"
-                )));
-            }
-            self.balance_d_agg[state_idx] += d;
-        }
-        self.legacy_coupling_buf
-            .extend_from_slice(&self.diag_coupling_buf);
-        validate_legacy_divisor(&self.balance_d_agg).map_err(HaresError::Envelope)
     }
 
     /// Assembles the full input vector from outdoor, solar, LWR, and port
@@ -5227,7 +5089,6 @@ impl ThermalSolver {
             // Pre-step placeholder: the forcing that counts the skips runs
             // later in the step; integrate's end overwrites this with the
             // step's own count.
-            tarp_negative_delta_skips: self.tarp_negative_delta_skips,
             total_airflow_m3_s: indoor_inf.map(|c| c.combined_flow_m3_s).unwrap_or(0.0),
             raw_infiltration_m3_s: indoor_inf.map(|c| c.raw_inf_m3_s).unwrap_or(0.0),
             forced_vent_m3_s: indoor_inf.map(|c| c.forced_flow_m3_s).unwrap_or(0.0),
@@ -5958,13 +5819,13 @@ mod tests {
         ColumnCoupling, OutputMapping, StateSpaceModel, VentilationFlowModel, WoodburyScratch,
     };
     use crate::thermal_solver::{
-        AirflowControl, BoundaryCategory, DrivingTemp, ExteriorSurfaceInfo, FilmCoefficientModel,
+        AirflowControl, BoundaryCategory, DrivingTemp, ExteriorSurfaceInfo,
         GroundDomainInitialization, GroundInterface, GroundInterfaceReconstruction,
-        InfiltrationMethod, InteriorConvectionInjection, InteriorLwrZoneConfig,
-        InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
-        KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
-        NaturalVentilationPolicy, StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
-        ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
+        InfiltrationMethod, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
+        InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
+        MechanicalVentilationParams, NaturalVentilationConfig, NaturalVentilationPolicy,
+        StateSpaceWiring, ThermalSolver, ThermalSolverConfig, ThermalSolverError,
+        WindowDiffuseShare, WindowSolarProperties,
     };
 
     fn component_duct_loss_after_step(
@@ -6269,9 +6130,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7228,9 +7087,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7341,9 +7198,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7401,9 +7256,7 @@ mod tests {
                 surfaces,
             }],
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7551,9 +7404,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7656,9 +7507,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8158,9 +8007,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8219,9 +8066,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8582,9 +8427,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8663,9 +8506,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8726,9 +8567,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8793,9 +8632,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8882,9 +8719,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8952,9 +8787,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -9032,9 +8865,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -9115,9 +8946,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -9203,9 +9032,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -9362,9 +9189,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -9542,9 +9367,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -9734,9 +9557,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10114,9 +9935,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10245,9 +10064,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -10343,9 +10160,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -10456,9 +10271,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10633,9 +10446,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10808,9 +10619,7 @@ mod tests {
             return_duct_leakage_m3_s: 0.0,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
@@ -10933,9 +10742,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -11087,9 +10894,7 @@ mod tests {
                     interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                     interior_solar_zones: Vec::new(),
                     boundary_diagnostics: Vec::new(),
-                    film_coefficient_model: FilmCoefficientModel::default(),
-                    interior_convection_injections: Vec::new(),
-                    floor_buoyancy_surfaces: Vec::new(),
+                    interior_convection_surfaces: Vec::new(),
                     ideal_capacity_degraded_threshold: 3,
                     ground_domains: Vec::new(),
                     ground_interfaces: Vec::new(),
@@ -11449,9 +11254,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -11526,9 +11329,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -11703,7 +11504,7 @@ mod tests {
         solver
     }
 
-    fn natural_vent_floor_buoyancy_solver(env: &EnvironmentState) -> ThermalSolver {
+    fn natural_vent_convection_solver(env: &EnvironmentState) -> ThermalSolver {
         use hares_physics::duct_model::MechanicalVentilationDirection as Direction;
 
         let mut nv = NaturalVentilationConfig::from_window_area(12.0);
@@ -11723,7 +11524,7 @@ mod tests {
             natural_ventilation: vec![(ZoneId(1), nv)],
             supply_duct_leakage_m3_s: 0.01,
             return_duct_leakage_m3_s: 0.01,
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut solver = ThermalSolver::new(
@@ -11907,8 +11708,8 @@ mod tests {
             hvac_delivery_call: true,
             actual_dehumidifier_active: None,
         };
-        let mut two_prepare = natural_vent_floor_buoyancy_solver(&env);
-        let mut one_prepare = natural_vent_floor_buoyancy_solver(&env);
+        let mut two_prepare = natural_vent_convection_solver(&env);
+        let mut one_prepare = natural_vent_convection_solver(&env);
 
         two_prepare
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, None)
@@ -12004,8 +11805,8 @@ mod tests {
             hvac_delivery_call: true,
             actual_dehumidifier_active: None,
         };
-        let mut two_prepare = natural_vent_floor_buoyancy_solver(&env);
-        let mut one_prepare = natural_vent_floor_buoyancy_solver(&env);
+        let mut two_prepare = natural_vent_convection_solver(&env);
+        let mut one_prepare = natural_vent_convection_solver(&env);
 
         two_prepare
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, preview_control, None)
@@ -12080,7 +11881,7 @@ mod tests {
             hvac_delivery_call: true,
             actual_dehumidifier_active: None,
         };
-        let mut solver = natural_vent_floor_buoyancy_solver(&env);
+        let mut solver = natural_vent_convection_solver(&env);
         solver
             .prepare_inputs_with_control_and_duct_flow(&ports, &env, closed, None)
             .unwrap();
@@ -12150,8 +11951,8 @@ mod tests {
         let open = AirflowControl::default();
 
         for bad_flow in [-0.5, f64::NAN] {
-            let mut prepared = natural_vent_floor_buoyancy_solver(&env);
-            let mut previewed = natural_vent_floor_buoyancy_solver(&env);
+            let mut prepared = natural_vent_convection_solver(&env);
+            let mut previewed = natural_vent_convection_solver(&env);
             let before = serde_json::to_string(&previewed.snapshot_state()).unwrap();
             let prepared_err = prepared
                 .prepare_inputs_with_control_and_duct_flow(&ports, &env, open, Some(bad_flow))
@@ -12169,7 +11970,7 @@ mod tests {
         }
 
         let schedule_solver = |env: &EnvironmentState| {
-            let mut solver = natural_vent_floor_buoyancy_solver(env);
+            let mut solver = natural_vent_convection_solver(env);
             solver.config.ventilation.flow_schedule_col = Some(0);
             solver
         };
@@ -12211,7 +12012,7 @@ mod tests {
         let mut once = scriptf_cache_solver(&env);
         let mut twice = scriptf_cache_solver(&env);
         assert!(!once.can_drop_open_preview_prepare());
-        assert!(natural_vent_floor_buoyancy_solver(&env).can_drop_open_preview_prepare());
+        assert!(natural_vent_convection_solver(&env).can_drop_open_preview_prepare());
         once.prepare_inputs_with_control(&ports, &env, open)
             .unwrap();
         twice
@@ -12418,9 +12219,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -12603,9 +12402,7 @@ mod tests {
                 return_duct_leakage_m3_s: 0.0,
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
-                film_coefficient_model: FilmCoefficientModel::default(),
-                interior_convection_injections: Vec::new(),
-                floor_buoyancy_surfaces: Vec::new(),
+                interior_convection_surfaces: Vec::new(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -13093,9 +12890,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13244,9 +13039,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13521,9 +13314,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: vec![solar_zone],
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13668,9 +13459,7 @@ mod tests {
                 radiation_frac: 1.0, // t_surface = t_node (no zone-air mixing)
                 category: BoundaryCategory::Wall,
             }],
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13725,643 +13514,6 @@ mod tests {
             rel_err < 0.20,
             "wall_gain={wall_gain:.2} W deviates from TARP prediction {q_tarp:.2} W by {:.1}%",
             rel_err * 100.0
-        );
-    }
-
-    const TARP_TEST_C_ZONE: f64 = 50_000.0;
-    const TARP_TEST_C_SURFACE: f64 = 500_000.0;
-    const TARP_TEST_AREA_M2: f64 = 10.0;
-    const TARP_TEST_STATIC_R_FILM: f64 = 1.0 / 3.076;
-
-    fn per_step_tarp_solver(
-        env: &EnvironmentState,
-        tilt_deg: f64,
-        boundary_diagnostics: Vec<crate::thermal_solver::BoundaryDiagnosticInfo>,
-    ) -> (StateSpaceModel, ThermalSolver) {
-        let r_zw = 0.5;
-        let a_c = DMatrix::from_row_slice(
-            2,
-            2,
-            &[
-                -1.0 / (r_zw * TARP_TEST_C_ZONE),
-                1.0 / (r_zw * TARP_TEST_C_ZONE),
-                1.0 / (r_zw * TARP_TEST_C_SURFACE),
-                -1.0 / (r_zw * TARP_TEST_C_SURFACE),
-            ],
-        );
-        let b_c = DMatrix::zeros(2, 2);
-        let mapping = OutputMapping {
-            output_count: 1,
-            node_to_output: vec![(0, 0, 1.0)],
-            input_to_output: vec![],
-        };
-        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
-        let wiring = StateSpaceWiring {
-            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
-            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
-            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
-            ..Default::default()
-        };
-        let mut config = ThermalSolverConfig::new(ZoneId(1));
-        config.boundary_diagnostics = boundary_diagnostics;
-        config.film_coefficient_model = FilmCoefficientModel::PerStepTarp;
-        config.interior_convection_injections = vec![InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: TARP_TEST_AREA_M2,
-            tilt_deg,
-            static_r_film_int_m2_k_w: TARP_TEST_STATIC_R_FILM,
-            c_surface_j_k: TARP_TEST_C_SURFACE,
-            c_zone_j_k: TARP_TEST_C_ZONE,
-        }];
-        let solver = ThermalSolver::new(
-            model.clone(),
-            wiring,
-            config,
-            60.0,
-            env,
-            env.zones[0].temperature_c,
-        )
-        .unwrap();
-        (model, solver)
-    }
-
-    fn per_step_tarp_airflow_solver(
-        env: &EnvironmentState,
-        scheduled_flow: Option<f64>,
-        forced_conductance_override: Option<f64>,
-    ) -> ThermalSolver {
-        let r_zw = 0.5;
-        let a_c = DMatrix::from_row_slice(
-            2,
-            2,
-            &[
-                -1.0 / (r_zw * TARP_TEST_C_ZONE),
-                1.0 / (r_zw * TARP_TEST_C_ZONE),
-                1.0 / (r_zw * TARP_TEST_C_SURFACE),
-                -1.0 / (r_zw * TARP_TEST_C_SURFACE),
-            ],
-        );
-        let b_c = DMatrix::from_row_slice(
-            2,
-            2,
-            &[
-                1.0 / (r_zw * TARP_TEST_C_ZONE),
-                1.0 / TARP_TEST_C_ZONE,
-                0.0,
-                0.0,
-            ],
-        );
-        let mapping = OutputMapping {
-            output_count: 1,
-            node_to_output: vec![(0, 0, 1.0)],
-            input_to_output: vec![],
-        };
-        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
-        let flow_models = scheduled_flow
-            .map(|flow_m3_s| {
-                let density = hares_physics::air_properties::moist_air_density_kg_m3(
-                    101_325.0,
-                    env.weather.outdoor_temp_c,
-                    env.weather.outdoor_humidity_ratio,
-                );
-                let model_conductance_w_k =
-                    density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
-                let forced_conductance_w_k =
-                    forced_conductance_override.unwrap_or(model_conductance_w_k);
-                let mut a_variant = a_c.clone();
-                a_variant[(0, 0)] -= model_conductance_w_k / TARP_TEST_C_ZONE;
-                let mut b_variant = b_c.clone();
-                b_variant[(0, 0)] += model_conductance_w_k / TARP_TEST_C_ZONE;
-                vec![VentilationFlowModel {
-                    flow_m3_s,
-                    forced_conductance_w_k,
-                    unrecovered_conductance_w_k: forced_conductance_w_k,
-                    model: StateSpaceModel::from_continuous(&a_variant, &b_variant, 60.0, &mapping)
-                        .unwrap(),
-                }]
-            })
-            .unwrap_or_default();
-        let wiring = StateSpaceWiring {
-            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
-            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
-            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
-            outdoor_temp_input_indices: vec![0],
-            c_zone_j_k: HashMap::from([(ZoneId(1), TARP_TEST_C_ZONE)]),
-            ..Default::default()
-        };
-        let mut config = ThermalSolverConfig::new(ZoneId(1));
-        config.infiltration = vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })];
-        config.ventilation = MechanicalVentilationParams {
-            flow_schedule_col: scheduled_flow.map(|_| 0),
-            flow_models,
-            ..MechanicalVentilationParams::default()
-        };
-        config.film_coefficient_model = FilmCoefficientModel::PerStepTarp;
-        config.interior_convection_injections = vec![InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: TARP_TEST_AREA_M2,
-            tilt_deg: 90.0,
-            static_r_film_int_m2_k_w: TARP_TEST_STATIC_R_FILM,
-            c_surface_j_k: TARP_TEST_C_SURFACE,
-            c_zone_j_k: TARP_TEST_C_ZONE,
-        }];
-        ThermalSolver::new(model, wiring, config, 60.0, env, 20.0).unwrap()
-    }
-
-    /// The experimental PerStepTarp diagonal corrections travel in their own
-    /// optional snapshot field and restore atomically.
-    #[test]
-    fn per_step_tarp_snapshot_round_trips_diagonal_couplings() {
-        let env = env_for_temp(20.0, 20.0);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let (_, mut solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-        let mut out = DomainUpdate::empty(hares_types::THERMAL);
-        solver
-            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-            .unwrap();
-        let snapshot = solver.snapshot_state();
-        assert!(
-            snapshot
-                .last_diag_coupling
-                .as_ref()
-                .is_some_and(|d| !d.is_empty()),
-            "the applied PerStepTarp entries must be serialized in last_diag_coupling"
-        );
-        assert!(
-            snapshot.last_coupling.is_empty(),
-            "the TARP diagonal entries must not masquerade as column couplings"
-        );
-        let (_, mut restored) = per_step_tarp_solver(&env, 90.0, Vec::new());
-        restored.restore_state(&snapshot).unwrap();
-        assert_eq!(restored.snapshot_state(), snapshot);
-    }
-
-    /// Diagonal records are meaningful only when the restored solver is
-    /// configured for the legacy PerStepTarp operator. Accepting them on the
-    /// production film model would silently change the next direct solve.
-    #[test]
-    fn restore_rejects_diagonal_couplings_when_legacy_model_is_not_configured() {
-        let env = env_for_temp(20.0, 5.0);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut source = per_step_tarp_airflow_solver(&env, None, None);
-        source.x = DVector::from_vec(vec![20.0, 40.0]);
-        let mut out = DomainUpdate::empty(hares_types::THERMAL);
-        source
-            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-            .unwrap();
-        let snapshot = source.snapshot_state();
-        assert!(
-            snapshot
-                .last_diag_coupling
-                .as_ref()
-                .is_some_and(|diag| !diag.is_empty())
-        );
-
-        let mut target = per_step_tarp_airflow_solver(&env, None, None);
-        target.config.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
-        target.diag_coupling_buf.clear();
-        target.last_diag_coupling = None;
-        assert_restore_rejected_atomically(&mut target, &snapshot, "PerStepTarp");
-    }
-
-    /// Snapshot validation must screen the operator the restored solve will
-    /// actually use. Column and diagonal records can be invertible separately
-    /// yet sum to a singular diagonal when PerStepTarp selects the legacy path.
-    #[test]
-    fn restore_rejects_a_singular_combined_legacy_coupling_atomically() {
-        let env = env_for_temp(20.0, 5.0);
-        let mut solver = per_step_tarp_airflow_solver(&env, None, None);
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut out = DomainUpdate::empty(hares_types::THERMAL);
-        solver
-            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-            .unwrap();
-
-        let mut bad_snap = solver.snapshot_state();
-        let diag_d = bad_snap
-            .last_diag_coupling
-            .as_ref()
-            .and_then(|diag| diag.iter().find(|&&(state, _, _)| state == 0))
-            .map(|&(_, d, _)| d)
-            .expect("the zone must have a diagonal correction");
-        assert!(diag_d > 0.0);
-        let b_zone = solver.model.b_eff()[(0, 1)];
-        let signed_conductance = -(1.0 + diag_d) / b_zone;
-        assert!((1.0 + signed_conductance * b_zone + diag_d).abs() <= 1e-12);
-        bad_snap.last_coupling = vec![ColumnCoupling {
-            state_idx: 0,
-            input_col: 1,
-            conductance_w_k: signed_conductance,
-            driving_temp_c: 5.0,
-        }];
-
-        assert_restore_rejected_atomically(&mut solver, &bad_snap, "combined legacy coupling");
-    }
-
-    /// A singular column-only system does not reject a snapshot when the
-    /// diagonal correction makes the legacy operator production uses valid.
-    #[test]
-    fn restore_accepts_a_column_singular_but_combined_valid_legacy_coupling() {
-        let env = env_for_temp(20.0, 5.0);
-        let mut solver = per_step_tarp_airflow_solver(&env, None, None);
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut out = DomainUpdate::empty(hares_types::THERMAL);
-        solver
-            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-            .unwrap();
-
-        let mut snap = solver.snapshot_state();
-        let diag_d = snap
-            .last_diag_coupling
-            .as_ref()
-            .and_then(|diag| diag.iter().find(|&&(state, _, _)| state == 0))
-            .map(|&(_, d, _)| d)
-            .expect("the zone must have a diagonal correction");
-        assert!(diag_d > 0.0);
-        let b_zone = solver.model.b_eff()[(0, 1)];
-        let signed_conductance = -1.0 / b_zone;
-        assert!((1.0 + signed_conductance * b_zone).abs() <= 1e-12);
-        assert!((1.0 + signed_conductance * b_zone + diag_d).abs() > 1e-12);
-        snap.last_coupling = vec![ColumnCoupling {
-            state_idx: 0,
-            input_col: 1,
-            conductance_w_k: signed_conductance,
-            driving_temp_c: 5.0,
-        }];
-
-        solver
-            .restore_state(&snap)
-            .expect("the combined legacy operator is invertible and must restore");
-        assert_eq!(solver.snapshot_state(), snap);
-        assert!(
-            solver
-                .solve_ideal_capacity_for_target(ZoneId(1), 21.0)
-                .is_finite()
-        );
-    }
-
-    /// The legacy diagonal balance includes the zone input column's
-    /// within-step absorption as well as the diagonal coupling terms.
-    #[test]
-    fn per_step_tarp_zone_air_balance_includes_direct_input_absorption() {
-        for scheduled_flow in [None, Some(0.4731)] {
-            let mut env = env_for_temp(20.0, 5.0);
-            if let Some(flow) = scheduled_flow {
-                env.domains.schedule.payload_mut().push(flow);
-            }
-            let ports = PortSlots {
-                thermal: vec![ThermalAccumulator {
-                    zone: ZoneId(1),
-                    sensible_gain_w: 500.0,
-                    ..ThermalAccumulator::new(ZoneId(1))
-                }],
-                ..Default::default()
-            };
-            let mut solver = per_step_tarp_airflow_solver(&env, scheduled_flow, None);
-            solver.x = DVector::from_vec(vec![20.0, 40.0]);
-            let mut out = DomainUpdate::empty(hares_types::THERMAL);
-
-            solver
-                .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-                .unwrap();
-
-            assert!(!solver.last_coupling.is_empty() && !solver.diag_coupling_buf.is_empty());
-            assert!(
-                solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10,
-                "the legacy zone-air balance must close with direct input and both coupling \
-                 forms (scheduled flow {scheduled_flow:?}): {} W",
-                solver.component_gains().zone_air_balance_residual_w
-            );
-        }
-    }
-
-    /// The first post-restore solve matches the written run when column
-    /// couplings and PerStepTarp corrections coexist.
-    #[test]
-    fn per_step_tarp_restore_matches_written_legacy_solve() {
-        let env = env_for_temp(20.0, 5.0);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut written = per_step_tarp_airflow_solver(&env, None, None);
-        written.x = DVector::from_vec(vec![20.0, 40.0]);
-        let mut out = DomainUpdate::empty(hares_types::THERMAL);
-        written
-            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-            .unwrap();
-        assert!(!written.last_coupling.is_empty() && !written.diag_coupling_buf.is_empty());
-
-        let snapshot = written.snapshot_state();
-        let expected = written.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
-        let mut restored = per_step_tarp_airflow_solver(&env, None, None);
-        restored.restore_state(&snapshot).unwrap();
-        let actual = restored.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
-
-        assert_eq!(
-            actual.to_bits(),
-            expected.to_bits(),
-            "the restored legacy solve must match the written run: \
-             actual={actual} W, expected={expected} W"
-        );
-    }
-
-    #[test]
-    fn per_step_tarp_fresh_restore_prepare_allocates_nothing() {
-        let env = env_for_temp(20.0, 5.0);
-        let ports = PortSlots::default();
-        let mut source = per_step_tarp_airflow_solver(&env, None, None);
-        source.x = DVector::from_vec(vec![20.0, 40.0]);
-        let mut out = DomainUpdate::empty(hares_types::THERMAL);
-        source
-            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
-            .unwrap();
-        let snapshot = source.snapshot_state();
-        assert!(
-            snapshot
-                .last_diag_coupling
-                .as_ref()
-                .is_some_and(|diag| !diag.is_empty())
-        );
-
-        let mut restored = per_step_tarp_airflow_solver(&env, None, None).clone();
-        restored.restore_state(&snapshot).unwrap();
-        let before = hares_types::alloc_count::thread_allocations()
-            .expect("the test counting allocator is installed");
-        restored.prepare_inputs(&ports, &env).unwrap();
-        let after = hares_types::alloc_count::thread_allocations()
-            .expect("the test counting allocator is installed");
-        assert_eq!(
-            after - before,
-            0,
-            "a fresh PerStepTarp restore allocated {} times on its first prepare; solar-slot, \
-             diagonal, and column scratch must all be rehydrated",
-            after - before,
-        );
-    }
-
-    /// A signed scheduled-flow residual and a diagonal correction can cancel
-    /// the legacy divisor even while the production Woodbury matrix is
-    /// invertible. The runtime path must reject that operator before stepping.
-    #[test]
-    fn per_step_tarp_rejects_a_singular_combined_legacy_divisor_at_runtime() {
-        let flow_m3_s = 0.4731;
-        let mut env = env_for_temp(20.0, 5.0);
-        env.domains.schedule.payload_mut().push(flow_m3_s);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut solver = per_step_tarp_airflow_solver(&env, Some(flow_m3_s), None);
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-        let (_u, _latent) = solver
-            .build_input_vector(&ports, &env, true, AirflowControl::default())
-            .unwrap();
-        let h_tarp = hares_physics::film_coefficients::tarp_h_natural(90.0, 20.0, false);
-        let delta_h = h_tarp - 1.0 / TARP_TEST_STATIC_R_FILM;
-        let diag_d = 60.0 * delta_h * TARP_TEST_AREA_M2 / TARP_TEST_C_ZONE;
-        let b_zone = solver.model_for_step().b_eff()[(0, 1)];
-        let signed_conductance = -(1.0 + diag_d) / b_zone;
-        let h_total = solver.infiltration_buf[0].h_inf_w_k;
-        let forced_conductance = h_total - signed_conductance;
-        assert!((1.0 + signed_conductance * b_zone + diag_d).abs() <= 1e-12);
-        assert!((1.0 + signed_conductance * b_zone).abs() > 0.0);
-        let mut solver =
-            per_step_tarp_airflow_solver(&env, Some(flow_m3_s), Some(forced_conductance));
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-
-        let result = solver.resolve_new(&ports, &env, Duration::from_secs(60));
-        let err = result.expect_err("a singular combined legacy divisor must fail the step");
-        assert!(
-            err.to_string().contains("legacy") && err.to_string().contains("divisor"),
-            "the failure must name the singular legacy operator: {err}"
-        );
-    }
-
-    /// The experimental legacy operator must not require the column-only
-    /// Woodbury matrix to be invertible when its diagonal correction makes the
-    /// combined operator valid.
-    #[test]
-    fn per_step_tarp_accepts_a_column_singular_but_combined_valid_legacy_coupling() {
-        let flow_m3_s = 0.4731;
-        let mut env = env_for_temp(20.0, 5.0);
-        env.domains.schedule.payload_mut().push(flow_m3_s);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut solver = per_step_tarp_airflow_solver(&env, Some(flow_m3_s), None);
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-        let (_u, _latent) = solver
-            .build_input_vector(&ports, &env, true, AirflowControl::default())
-            .unwrap();
-        let b_zone = solver.model_for_step().b_eff()[(0, 1)];
-        let signed_conductance = -1.0 / b_zone;
-        let forced_conductance = solver.infiltration_buf[0].h_inf_w_k - signed_conductance;
-        let mut solver =
-            per_step_tarp_airflow_solver(&env, Some(flow_m3_s), Some(forced_conductance));
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-
-        solver
-            .prepare_inputs_inner(&ports, &env, AirflowControl::default())
-            .expect("the prepared combined legacy operator must be valid");
-        let prepared = solver.snapshot_state();
-        assert!(
-            prepared
-                .last_diag_coupling
-                .as_ref()
-                .is_some_and(|diag| !diag.is_empty())
-        );
-        let prepared_capacity = solver.solve_ideal_capacity_for_target(ZoneId(1), 21.0);
-        assert!(
-            prepared_capacity.is_finite() && prepared_capacity != 0.0,
-            "the prepared ideal solve must use the valid combined legacy operator: \
-             {prepared_capacity}"
-        );
-
-        solver
-            .resolve_new(&ports, &env, Duration::from_secs(60))
-            .expect("the combined legacy operator is invertible and must step");
-        assert!(solver.x.iter().all(|value| value.is_finite()));
-        assert!(
-            solver
-                .last_diag_coupling
-                .as_ref()
-                .is_some_and(|diag| !diag.is_empty())
-        );
-        let expected_model = solver.model_for_step().clone();
-        let mut expected = DVector::zeros(2);
-        expected_model.step_with_identity_coupling_into(
-            &DVector::from_vec(vec![20.0, 40.0]),
-            &solver.last_u,
-            &mut expected,
-            &solver.legacy_coupling_buf,
-        );
-        assert_state_bits_equal(&solver.x, &expected, "combined legacy runtime step");
-    }
-
-    /// Both non-vertical TARP consumers use the same coefficient as a direct
-    /// evaluation: the injection determines the next state, and the diagnostic
-    /// determines the reported wall gain from that state. A steady-state entry
-    /// precedes the RC diagnostic so their parallel tilt storage must preserve
-    /// the config's indexing rather than compacting only RC entries.
-    #[test]
-    fn non_vertical_tarp_paths_match_direct_correlation_bitwise() {
-        let env = env_for_temp(20.0, 20.0);
-        let tilt_deg = 0.0;
-        let (model, mut solver) = per_step_tarp_solver(
-            &env,
-            tilt_deg,
-            vec![
-                crate::thermal_solver::BoundaryDiagnosticInfo::SteadyState {
-                    zone_id: ZoneId(1),
-                    ua_w_k: 0.0,
-                    driving_temp: DrivingTemp::Outdoor,
-                    category: BoundaryCategory::Floor,
-                    surface_id: None,
-                },
-                crate::thermal_solver::BoundaryDiagnosticInfo::RCNode {
-                    inner_state_index: 1,
-                    zone_id: ZoneId(1),
-                    area_m2: TARP_TEST_AREA_M2,
-                    tilt_deg,
-                    radiation_frac: 1.0,
-                    category: BoundaryCategory::Wall,
-                },
-            ],
-        );
-        // A roof-class surface (tilt 0, outward normal up) takes the enhanced
-        // branch when the zone is warmer than the surface, matching the
-        // EnergyPlus branch criterion `(T_zone - T_surface)·cos(tilt) > 0`.
-        let x_initial = DVector::from_vec(vec![40.0, 20.0]);
-        solver.x.copy_from(&x_initial);
-
-        let delta_t_k = 20.0;
-        let above_hotter = (40.0 - 20.0) * libm::cos(tilt_deg.to_radians()) > 0.0;
-        let h_tarp =
-            hares_physics::film_coefficients::tarp_h_natural(tilt_deg, delta_t_k, above_hotter);
-        let delta_h = h_tarp - 1.0 / TARP_TEST_STATIC_R_FILM;
-        assert!(delta_h > 0.0, "the fixture must apply the correction");
-        let d_surface = 60.0 * delta_h * TARP_TEST_AREA_M2 / TARP_TEST_C_SURFACE;
-        let d_zone = 60.0 * delta_h * TARP_TEST_AREA_M2 / TARP_TEST_C_ZONE;
-        let couplings = [
-            (
-                1,
-                d_surface,
-                60.0 * delta_h * TARP_TEST_AREA_M2 * 40.0 / TARP_TEST_C_SURFACE,
-            ),
-            (
-                0,
-                d_zone,
-                60.0 * delta_h * TARP_TEST_AREA_M2 * 20.0 / TARP_TEST_C_ZONE,
-            ),
-        ];
-        let mut expected = DVector::zeros(2);
-        model.step_with_identity_coupling_into(
-            &x_initial,
-            &DVector::zeros(2),
-            &mut expected,
-            &couplings,
-        );
-
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-        let mut update = DomainUpdate::empty(hares_types::THERMAL);
-        solver
-            .resolve(&ports, &env, Duration::from_secs(60), &mut update)
-            .unwrap();
-        assert_state_bits_equal(&solver.x, &expected, "non-vertical TARP injection");
-
-        let t_surface = expected[1];
-        let t_zone = expected[0];
-        let delta_t_k = (t_surface - t_zone).abs().max(0.1);
-        let h_nat = hares_physics::film_coefficients::tarp_h_natural(
-            tilt_deg,
-            delta_t_k,
-            t_surface > t_zone,
-        );
-        let expected_wall_w = h_nat * TARP_TEST_AREA_M2 * (t_surface - t_zone);
-        assert_eq!(
-            solver.component_gains().wall_heat_gain_w.to_bits(),
-            expected_wall_w.to_bits(),
-            "the diagnostic must use the direct non-vertical TARP coefficient"
-        );
-    }
-
-    /// The withheld-TARP-correction counter counts the documented
-    /// withheld-correction limitation's reach when the per-step correction
-    /// is armed. The armed solver
-    /// (PerStepTarp, one interior-convection injection, vertical wall,
-    /// static film 1/3.076) runs one step at two states:
-    ///
-    /// - Wall at 21 °C, zone at 20 °C (ΔT = 1 K): the TARP coefficient
-    ///   1.31·ΔT^(1/3) = 1.31 W/(m²·K) sits below the frozen static
-    ///   3.076, the correction is withheld (the A-matrix's frozen value
-    ///   stands), and the counter reads 1.
-    /// - Wall at 40 °C, zone at 20 °C (ΔT = 20 K): the TARP coefficient
-    ///   1.31·20^(1/3) = 3.556 W/(m²·K) exceeds the frozen static, the
-    ///   correction applies, and the counter reads 0.
-    ///
-    /// The thresholds are the two correlations' own crossover: the TARP
-    /// coefficient passes the ASHRAE Simple vertical value first at
-    /// ΔT = (3.076/1.31)³ ≈ 16.8 K (Walton 1983 NBSSIR 83-2655 Eqs. 90-92
-    /// against ASHRAE 1985 Table 1).
-    #[test]
-    fn tarp_negative_delta_skip_counter_counts_the_withheld_correction() {
-        let env = env_for_temp(20.0, 20.0);
-        let ports = PortSlots {
-            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
-            ..Default::default()
-        };
-
-        // ΔT = 1 K: the TARP coefficient sits below the frozen static, the
-        // correction is withheld, the counter reads the skip.
-        let (_, mut solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
-        solver.x[0] = 20.0;
-        solver.x[1] = 21.0;
-        let mut update = DomainUpdate::empty(hares_types::THERMAL);
-        solver
-            .resolve(&ports, &env, Duration::from_secs(60), &mut update)
-            .unwrap();
-        assert_eq!(
-            solver.component_gains().tarp_negative_delta_skips,
-            1,
-            "the withheld correction at ΔT = 1 K is the documented limitation's \
-             one counted skip"
-        );
-
-        // ΔT = 20 K: the TARP coefficient exceeds the frozen static, the
-        // correction applies, the counter reads zero.
-        let (_, mut solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
-        solver.x[0] = 20.0;
-        solver.x[1] = 40.0;
-        let mut update = DomainUpdate::empty(hares_types::THERMAL);
-        solver
-            .resolve(&ports, &env, Duration::from_secs(60), &mut update)
-            .unwrap();
-        assert_eq!(
-            solver.component_gains().tarp_negative_delta_skips,
-            0,
-            "the applied correction at ΔT = 20 K counts no skip"
         );
     }
 
@@ -14489,9 +13641,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -14701,9 +13851,7 @@ mod tests {
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -14827,9 +13975,7 @@ mod tests {
             supply_duct_leakage_m3_s: 0.0,
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: Vec::new(),
-            floor_buoyancy_surfaces: Vec::new(),
+            interior_convection_surfaces: Vec::new(),
             boundary_diagnostics: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
@@ -15011,9 +14157,9 @@ mod tests {
     }
 
     #[test]
-    fn restore_state_rejects_a_floor_buoyancy_pre_u_this_solver_does_not_configure() {
-        // A solver with no floor buoyancy surface snapshots an empty
-        // pre-buoyancy background; a snapshot carrying one is from a
+    fn restore_state_rejects_interior_convection_pre_u_this_solver_does_not_configure() {
+        // A solver with no interior convection surface snapshots an empty
+        // pre-projection background; a snapshot carrying one is from a
         // differently configured solver and must be rejected before the fold
         // can index it.
         let env = env_for_temp(22.0, 5.0);
@@ -15114,7 +14260,7 @@ mod tests {
             discrete_floor_model(),
             discrete_floor_wiring(),
             ThermalSolverConfig {
-                floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+                interior_convection_surfaces: vec![discrete_floor_surface()],
                 ..ThermalSolverConfig::new(ZoneId(1))
             },
             60.0,
@@ -15130,10 +14276,11 @@ mod tests {
             "floor_buoyancy_pre_u",
         );
 
-        let (_, mut tarp_solver) = per_step_tarp_solver(&env, 90.0, Vec::new());
-        let mut non_empty_diag = tarp_solver.snapshot_state();
-        non_empty_diag.last_diag_coupling = Some(vec![(0, 0.5, 1.0)]);
-        assert_restore_rejected_atomically(&mut tarp_solver, &non_empty_diag, "last_diag_coupling");
+        for last_diag_coupling in [Some(Vec::new()), Some(vec![(0, 0.5, 1.0)])] {
+            let mut retired_diag = solver.snapshot_state();
+            retired_diag.last_diag_coupling = last_diag_coupling;
+            assert_restore_rejected_atomically(&mut solver, &retired_diag, "last_diag_coupling");
+        }
     }
 
     #[test]
@@ -15256,33 +14403,6 @@ mod tests {
             assert_restore_rejected_atomically(&mut solver, &bad_snap, expected_in_error);
         }
 
-        // Allow diagnostic records through the capacity gate so the value
-        // validation itself is exercised; the oversized case below checks the
-        // preallocated-capacity rejection.
-        solver.max_diag_couplings = 2;
-        for (bad_diag, expected_in_error) in [
-            (vec![(n_states, 0.1, 1.0)], "last_diag_coupling[0]"),
-            (vec![(zone_state, -0.1, 1.0)], "last_diag_coupling[0]"),
-            (vec![(zone_state, f64::NAN, 1.0)], "last_diag_coupling[0]"),
-            (
-                vec![(zone_state, 0.1, f64::INFINITY)],
-                "last_diag_coupling[0]",
-            ),
-            (vec![(zone_state, 0.1, f64::MAX)], "last_diag_coupling[0]"),
-            (vec![(zone_state, 0.0, 1.0)], "last_diag_coupling[0]"),
-            (
-                vec![(zone_state, f64::MAX, 0.0), (zone_state, f64::MAX, 0.0)],
-                "aggregates to a non-finite coefficient",
-            ),
-            (vec![(zone_state, 1.0e300, 0.0)], "damps zone"),
-        ] {
-            let bad_snap = ThermalSnapshot {
-                last_diag_coupling: Some(bad_diag),
-                ..valid.clone()
-            };
-            assert_restore_rejected_atomically(&mut solver, &bad_snap, expected_in_error);
-        }
-
         let oversized_column = ColumnCoupling {
             state_idx: zone_state,
             input_col: zone_input,
@@ -15291,15 +14411,6 @@ mod tests {
         };
         let bad_snap = ThermalSnapshot {
             last_coupling: vec![oversized_column; solver.max_column_couplings + 1],
-            ..valid.clone()
-        };
-        assert_restore_rejected_atomically(
-            &mut solver,
-            &bad_snap,
-            "exceeding this solver's preallocated capacity",
-        );
-        let bad_snap = ThermalSnapshot {
-            last_diag_coupling: Some(vec![(zone_state, 0.1, 1.0); solver.max_diag_couplings + 1]),
             ..valid.clone()
         };
         assert_restore_rejected_atomically(
@@ -16220,7 +15331,7 @@ mod tests {
     #[test]
     fn solar_slot_map_first_build_allocates_nothing() {
         let env = env_for_temp(20.0, 10.0);
-        let mut solver = per_step_tarp_airflow_solver(&env, None, None);
+        let mut solver = one_zone_solver(&env);
         let before = hares_types::alloc_count::thread_allocations()
             .expect("the test counting allocator is installed");
         solver.refresh_solar_slot_map(&env);
@@ -17367,38 +16478,6 @@ mod tests {
         );
     }
 
-    /// An inert column candidate must not mark the step inert while a
-    /// PerStepTarp diagonal correction still runs the combined legacy operator.
-    #[test]
-    fn inert_column_candidate_is_not_inert_when_diagonal_corrections_run() {
-        let env = env_for_temp(24.0, 33.0);
-        let mut solver = inert_placeholder_solver(&env, 0.0);
-        solver.config.film_coefficient_model = FilmCoefficientModel::PerStepTarp;
-        solver.config.interior_convection_injections = vec![InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: TARP_TEST_AREA_M2,
-            tilt_deg: 90.0,
-            static_r_film_int_m2_k_w: TARP_TEST_STATIC_R_FILM,
-            c_surface_j_k: TARP_TEST_C_SURFACE,
-            c_zone_j_k: TARP_TEST_C_ZONE,
-        }];
-        solver.max_diag_couplings = 2;
-        solver.per_boundary_static_r_film = vec![TARP_TEST_STATIC_R_FILM];
-        solver.per_injection_cos_tilt = vec![libm::cos(90.0_f64.to_radians())];
-        solver.x = DVector::from_vec(vec![20.0, 40.0]);
-        solver.lwr_coupling_buf = vec![(1, 2, 5.0, 20.0)];
-
-        solver.build_coupling().unwrap();
-
-        assert!(solver.coupling_buf.is_empty());
-        assert!(!solver.diag_coupling_buf.is_empty());
-        assert!(
-            !solver.coupling_is_inert,
-            "a non-empty diagonal correction must keep the step non-inert"
-        );
-    }
-
     /// When only inert zero-transfer placeholder columns are emitted, the
     /// solver stays on the uncoupled operator while preserving the two-term
     /// `[external_w, 0.0]` thermal-balance gain layout and an empty committed
@@ -17747,17 +16826,6 @@ mod tests {
         let model = solver.model_for_step();
         let n = model.state_dim();
         let mut buf = DVector::zeros(n);
-        if !solver.diag_coupling_buf.is_empty() {
-            let mut d_agg = vec![0.0f64; n];
-            model.step_with_identity_coupling_into_scratch(
-                &solver.rhs_buf,
-                &solver.last_u,
-                &mut buf,
-                &solver.legacy_coupling_buf,
-                &mut d_agg,
-            );
-            return buf;
-        }
         let mut scratch = WoodburyScratch::new(n, solver.last_coupling.len().max(1));
         model
             .step_with_column_coupling_into(
@@ -17859,7 +16927,7 @@ mod tests {
         let expected_gap: f64;
 
         let u_port = &solver.port_receipt_u_buf;
-        if couplings.is_empty() && solver.diag_coupling_buf.is_empty() {
+        if couplings.is_empty() {
             let mut b_d_u = DVector::zeros(n);
             model.step_into(&x_zero, u, &mut b_d_u);
             let mut external_w = 0.0;
@@ -17879,59 +16947,6 @@ mod tests {
             }
             let mut port_response = DVector::zeros(n);
             model.step_into(&x_zero, u_port, &mut port_response);
-            for &(idx, capacitance) in &solver.balance_node_terms {
-                expected_receipt += capacitance * port_response[idx] / solver.dt_s;
-            }
-            expected_gap = u_port.iter().sum::<f64>() - expected_receipt;
-            let (actual_gains, _, actual_loss) = solver.thermal_balance_terms();
-            assert_eq!(actual_gains.len(), expected_gains.len(), "{label}");
-            for (i, (&actual, &expected)) in actual_gains.iter().zip(&expected_gains).enumerate() {
-                assert_eq!(actual.to_bits(), expected.to_bits(), "{label}: gain {i}");
-            }
-            assert_eq!(
-                actual_loss.to_bits(),
-                (-internal_w).to_bits(),
-                "{label}: loss"
-            );
-        } else if !solver.diag_coupling_buf.is_empty() {
-            let mut h = DVector::zeros(n);
-            let mut d_agg = vec![0.0; n];
-            let mut g_u = DVector::zeros(n);
-            let mut f_minus_i_x = DVector::zeros(n);
-            let legacy = &solver.legacy_coupling_buf;
-            for &(idx, d, _) in legacy {
-                d_agg[idx] += d;
-            }
-            model.build_coupled_rhs(&x_zero, &u_zero, &mut h, legacy);
-            model.build_coupled_rhs(&x_zero, u, &mut g_u, legacy);
-            model.build_coupled_rhs(x_prev, &u_zero, &mut f_minus_i_x, legacy);
-            for i in 0..n {
-                if d_agg[i] != 0.0 {
-                    h[i] /= 1.0 + d_agg[i];
-                    g_u[i] /= 1.0 + d_agg[i];
-                    f_minus_i_x[i] /= 1.0 + d_agg[i];
-                }
-                g_u[i] -= h[i];
-                f_minus_i_x[i] = f_minus_i_x[i] - h[i] - x_prev[i];
-            }
-            let mut external_w = 0.0;
-            let mut internal_w = 0.0;
-            let mut affine_w = 0.0;
-            for &(idx, capacitance) in &solver.balance_node_terms {
-                external_w += capacitance * g_u[idx] / solver.dt_s;
-                internal_w += capacitance * f_minus_i_x[idx] / solver.dt_s;
-                affine_w += capacitance * h[idx] / solver.dt_s;
-            }
-            expected_gains.push(external_w);
-            expected_gains.push(affine_w);
-            let mut port_response = DVector::zeros(n);
-            model.build_coupled_rhs(&x_zero, u_port, &mut port_response, legacy);
-            for i in 0..n {
-                if d_agg[i] != 0.0 {
-                    port_response[i] /= 1.0 + d_agg[i];
-                }
-                port_response[i] -= h[i];
-            }
             for &(idx, capacitance) in &solver.balance_node_terms {
                 expected_receipt += capacitance * port_response[idx] / solver.dt_s;
             }
@@ -20134,7 +19149,7 @@ mod tests {
     }
 
     #[test]
-    fn buoyancy_corrected_kiva_step_closes_raw_interface_energy() {
+    fn interior_convection_corrected_kiva_step_closes_raw_interface_energy() {
         let env = env_for_temp(20.0, 15.0);
         // The ground column is G * M_FI / C_i, and each diagonal decay uses
         // the corresponding ground-path conductance over capacitance.
@@ -20168,15 +19183,14 @@ mod tests {
             ..Default::default()
         };
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![crate::FloorBuoyancySurface {
+            interior_convection_surfaces: vec![crate::InteriorConvectionSurface {
                 surface_input_col: 1,
                 zone_state_row: 0,
                 zone_input_col: 2,
                 diagnostic_index: None,
-                area_m2: 20.0,
-                c_up_w_m2_k43: 1.52,
+                area_m2: 8.0,
+                tilt_deg: 180.0,
                 h_static_w_m2_k: 0.948,
-                x_thresh_k: (0.948_f64 / 1.52_f64).powi(3),
                 r_th_k_w: 0.01,
                 temp_from_state: vec![(1, 1.0)],
                 temp_from_ext: Vec::new(),
@@ -20211,7 +19225,7 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
-            .expect("buoyancy energy solver");
+            .expect("interior convection energy solver");
         solver.x = DVector::from_vec(vec![20.0, 20.0]);
         let before_x = solver.x.clone();
         let before_hares = 1_000.0 * before_x[0] + 5_000.0 * before_x[1];
@@ -20220,11 +19234,11 @@ mod tests {
         solver.apply_outdoor_inputs(&mut u, &env).unwrap();
         u[1] = 50_000.0;
         solver
-            .apply_floor_buoyancy_forcing(&mut u)
-            .expect("active buoyancy projection");
+            .apply_interior_convection_forcing(&mut u)
+            .expect("active interior convection projection");
         assert!(
-            solver.floor_buoyancy_flux_buf[0].abs() > 0.0,
-            "the fixture must apply a nonzero buoyancy transfer"
+            solver.interior_convection_flux_buf[0].abs() > 0.0,
+            "the fixture must apply a nonzero interior convection transfer"
         );
         solver.refresh_kiva_ground_temperatures(&mut u).unwrap();
         let soil_conductance = solver
@@ -20242,7 +19256,7 @@ mod tests {
             / (soil_conductance + 4.0 - 4.0 * 0.25);
         assert!(
             (u[0] - expected_driver).abs() < 1.0e-9,
-            "the ground driver must be refreshed after buoyancy: got {}, expected {expected_driver}",
+            "the ground driver must be refreshed after interior convection: got {}, expected {expected_driver}",
             u[0]
         );
         let probe_template = solver.clone();
@@ -20868,18 +19882,16 @@ mod tests {
         }
     }
 
-    fn discrete_floor_surface() -> crate::FloorBuoyancySurface {
-        let c_up = 1.520_f64;
+    fn discrete_floor_surface() -> crate::InteriorConvectionSurface {
         let h_static = 0.948_f64;
-        crate::FloorBuoyancySurface {
+        crate::InteriorConvectionSurface {
             surface_input_col: 1,
             zone_state_row: 0,
             zone_input_col: 0,
             diagnostic_index: None,
             area_m2: 20.0,
-            c_up_w_m2_k43: c_up,
+            tilt_deg: 180.0,
             h_static_w_m2_k: h_static,
-            x_thresh_k: (h_static / c_up).powi(3),
             r_th_k_w: 0.01,
             temp_from_state: vec![(1, 1.0)],
             temp_from_ext: Vec::new(),
@@ -20891,12 +19903,12 @@ mod tests {
     /// surface-air difference, including the production coupled operator,
     /// not on the current state difference.
     #[test]
-    fn floor_buoyancy_satisfies_the_next_step_balance_with_coupling() {
+    fn interior_convection_satisfies_the_next_step_balance_with_coupling() {
         let model = discrete_floor_model();
         let surface = discrete_floor_surface();
         let r_th = surface.r_th_k_w;
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![surface],
+            interior_convection_surfaces: vec![surface],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -20938,7 +19950,7 @@ mod tests {
         let x0 = base_next[1] - base_next[0];
         assert!(x0 > 0.0, "the base next-step floor must be warmer");
 
-        solver.apply_floor_buoyancy_forcing(&mut u).unwrap();
+        solver.apply_interior_convection_forcing(&mut u).unwrap();
         let q = u[0];
         assert!(
             q > 0.0,
@@ -20976,11 +19988,11 @@ mod tests {
     }
 
     #[test]
-    fn floor_buoyancy_rejects_a_non_positive_effective_resistance() {
+    fn interior_convection_rejects_a_non_positive_effective_resistance() {
         let mut surface = discrete_floor_surface();
         surface.temp_from_state = vec![(0, 10.0)];
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![surface],
+            interior_convection_surfaces: vec![surface],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -20997,7 +20009,7 @@ mod tests {
         let mut u = DVector::zeros(2);
 
         let err = solver
-            .apply_floor_buoyancy_forcing(&mut u)
+            .apply_interior_convection_forcing(&mut u)
             .expect_err("a non-positive response must fail closed");
 
         assert!(
@@ -21011,16 +20023,16 @@ mod tests {
             .autosize_design_day_heating(ZoneId(1), 21.0, -10.0)
             .expect_err("design-day sizing must not continue without the failed projection");
         assert!(
-            err.to_string().contains("floor buoyancy projection"),
+            err.to_string().contains("interior convection"),
             "unexpected design-day error: {err}"
         );
     }
 
-    /// The network's port receipt uses the full-minus-environment buoyancy
-    /// transfer. With only port radiant gain active, the corrected port vector
-    /// is exactly that incremental surface loss and zone gain.
+    /// The network's port receipt uses the full-minus-environment interior
+    /// convection transfer. With only port radiant gain active, the corrected
+    /// port vector is exactly that incremental surface loss and zone gain.
     #[test]
-    fn port_receipt_uses_the_buoyancy_corrected_port_inputs() {
+    fn port_receipt_uses_the_interior_convection_corrected_port_inputs() {
         let model = discrete_floor_model();
         let config = ThermalSolverConfig {
             interior_solar_zones: vec![InteriorSolarZoneConfig {
@@ -21035,7 +20047,7 @@ mod tests {
                     azimuth_deg: 180.0,
                 }],
             }],
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(12.0, 12.0);
@@ -21080,7 +20092,10 @@ mod tests {
             .unwrap();
 
         let q = solver.last_u[0] - q_environment;
-        assert!(q > 0.0, "the port-driven floor must add buoyancy");
+        assert!(
+            q > 0.0,
+            "the port-driven floor must add interior convection"
+        );
         let corrected_port = DVector::from_vec(vec![q, 2_000.0 - q]);
         let response = model.step(&DVector::zeros(2), &corrected_port);
         let expected_receipt = (1_000.0 * response[0] + 5_000.0 * response[1]) / 60.0;
@@ -21092,12 +20107,12 @@ mod tests {
     }
 
     /// The first post-restore capacity solve uses both the saved raw inputs
-    /// and the saved coupling when folding floor buoyancy.
+    /// and the saved coupling when folding interior convection.
     #[test]
-    fn floor_buoyancy_ideal_capacity_restore_preserves_coupling() {
+    fn interior_convection_ideal_capacity_restore_preserves_coupling() {
         let config = ThermalSolverConfig {
             infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 5.0);
@@ -21135,12 +20150,12 @@ mod tests {
         );
     }
 
-    /// The buoyancy projection reads the response vector of the active
+    /// The interior convection projection reads the response vector of the active
     /// ventilation flow-model variant, not the base model: a variant with extra
     /// zone-air conductance changes the effective resistance and therefore the
     /// projected flux.
     #[test]
-    fn floor_buoyancy_uses_the_active_flow_variant_response() {
+    fn interior_convection_uses_the_active_flow_variant_response() {
         // 2 states: 0 zone air, 1 slab. 3 inputs: 0 outdoor, 1 zone sensible,
         // 2 slab surface source.
         let (cz, cs) = (200_000.0_f64, 500_000.0);
@@ -21207,17 +20222,14 @@ mod tests {
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             boundary_diagnostics: vec![],
-            film_coefficient_model: FilmCoefficientModel::default(),
-            interior_convection_injections: vec![],
-            floor_buoyancy_surfaces: vec![crate::FloorBuoyancySurface {
+            interior_convection_surfaces: vec![crate::InteriorConvectionSurface {
                 surface_input_col: 2,
                 zone_state_row: 0,
                 zone_input_col: 1,
                 diagnostic_index: None,
                 area_m2: 20.0,
-                c_up_w_m2_k43: 1.520,
+                tilt_deg: 180.0,
                 h_static_w_m2_k: 0.948,
-                x_thresh_k: (0.948_f64 / 1.520).powi(3),
                 r_th_k_w: 0.01,
                 temp_from_state: vec![],
                 temp_from_ext: vec![(0, 1.0)],
@@ -21234,7 +20246,7 @@ mod tests {
         let projected_flux = |solver: &mut ThermalSolver, active: Option<usize>| {
             solver.active_flow_model = active;
             let mut u = source_u.clone();
-            solver.apply_floor_buoyancy_forcing(&mut u).unwrap();
+            solver.apply_interior_convection_forcing(&mut u).unwrap();
             u[1]
         };
         let base_flux = projected_flux(&mut solver, None);
@@ -21255,7 +20267,7 @@ mod tests {
     fn single_surface_closed_form_matches_fixed_point_capacity_fold() {
         let model = discrete_floor_model();
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -21334,14 +20346,17 @@ mod tests {
                         .unwrap()
                 };
 
-                let (closed_z, closed_valid) =
-                    solver.floor_buoyancy_capacity_share(ZoneId(1), total, coupled);
-                let closed_q = solver.floor_buoyancy_flux_buf[0];
+                let (closed_z, closed_valid) = solver
+                    .interior_convection_capacity_share(ZoneId(1), total, coupled)
+                    .unwrap();
+                let closed_q = solver.interior_convection_flux_buf[0];
 
-                let (fp_z, fp_converged) = solver.floor_buoyancy_capacity_share_fixed_point(
-                    0, 0, b_zone, n_states, total, coupled,
-                );
-                let fp_q = solver.floor_buoyancy_flux_buf[0];
+                let (fp_z, fp_converged) = solver
+                    .interior_convection_capacity_share_fixed_point(
+                        0, 0, b_zone, n_states, total, coupled,
+                    )
+                    .unwrap();
+                let fp_q = solver.interior_convection_flux_buf[0];
 
                 assert!(
                     closed_valid && fp_converged,
@@ -21359,124 +20374,17 @@ mod tests {
         }
     }
 
-    /// Convection joins the operator before buoyancy, without bypassing the
-    /// zero-flux staging optimization or changing the combined legacy step.
+    /// Trial solves during interior convection and the debug port receipt
+    /// reuse the Woodbury scratch, but the committed step products (and the
+    /// staged zero-flux base state) must survive: the final state, thermal
+    /// balance terms, port receipt and exact zone-air residual all match the
+    /// dense Woodbury oracle for the compiled inputs.
     #[test]
-    fn integrate_inner_composes_convection_with_buoyancy() {
-        let model = discrete_floor_model();
-        let wiring = discrete_floor_wiring();
-        let env = env_for_temp(24.0, 24.0);
-        let conv_injection = InteriorConvectionInjection {
-            surface_state_index: 1,
-            zone_state_index: 0,
-            area_m2: 20.0,
-            tilt_deg: 0.0,
-            static_r_film_int_m2_k_w: 1.0,
-            c_surface_j_k: 5_000.0,
-            c_zone_j_k: 1_000.0,
-        };
-        let make_solver = |with_buoyancy: bool, film_model: FilmCoefficientModel| {
-            let config = ThermalSolverConfig {
-                floor_buoyancy_surfaces: if with_buoyancy {
-                    let mut surface = discrete_floor_surface();
-                    // Isolate the zero-flux staging branch: convection is
-                    // built before the projection, so its coupled base step
-                    // must not activate a transfer in this fixture.
-                    surface.x_thresh_k = 1.0e6;
-                    vec![surface]
-                } else {
-                    Vec::new()
-                },
-                film_coefficient_model: film_model,
-                interior_convection_injections: vec![conv_injection.clone()],
-                ..ThermalSolverConfig::new(ZoneId(1))
-            };
-            let mut solver =
-                ThermalSolver::new(model.clone(), wiring.clone(), config, 60.0, &env, 24.0)
-                    .unwrap();
-            // Zone air at 30 C and surface at 10 C gives PerStepTarp a 20 K
-            // difference and nonempty diagonal couplings. The high activation
-            // threshold above keeps floor buoyancy inactive.
-            solver.x = DVector::from_vec(vec![30.0, 10.0]);
-            solver
-        };
-
-        let mut with_both = make_solver(true, FilmCoefficientModel::PerStepTarp);
-        let mut without_buoyancy = make_solver(false, FilmCoefficientModel::PerStepTarp);
-        let mut without_convection = make_solver(true, FilmCoefficientModel::AshraeSimple);
-
-        let ports = PortSlots::default();
-        let mut out_both = DomainUpdate::empty(hares_types::THERMAL);
-        let mut out_no_buoy = DomainUpdate::empty(hares_types::THERMAL);
-        let mut out_no_conv = DomainUpdate::empty(hares_types::THERMAL);
-        with_both
-            .integrate_inner(&ports, &env, &mut out_both, AirflowControl::default())
-            .unwrap();
-        without_buoyancy
-            .integrate_inner(&ports, &env, &mut out_no_buoy, AirflowControl::default())
-            .unwrap();
-        without_convection
-            .integrate_inner(&ports, &env, &mut out_no_conv, AirflowControl::default())
-            .unwrap();
-
-        assert_eq!(
-            with_both.floor_buoyancy_flux_buf,
-            vec![0.0],
-            "buoyancy must be inactive so the zero-flux staging branch runs"
-        );
-        assert!(
-            !with_both.diag_coupling_buf.is_empty(),
-            "apply_convection_forcing must append diagonal couplings on this step"
-        );
-        assert!(
-            (with_both.x[0] - without_convection.x[0]).abs() > 1e-3
-                && (with_both.x[1] - without_convection.x[1]).abs() > 1e-3,
-            "convection couplings must materially move the next state instead of \
-             reusing the uncoupled buoyancy base state: both={:?}, no_conv={:?}",
-            with_both.x,
-            without_convection.x
-        );
-        for i in 0..2 {
-            assert_eq!(
-                with_both.x[i].to_bits(),
-                without_buoyancy.x[i].to_bits(),
-                "zero-flux buoyancy with convection couplings must match the \
-                 no-buoyancy coupled step bit-for-bit on state {i}"
-            );
-        }
-
-        let mut active = make_solver(true, FilmCoefficientModel::PerStepTarp);
-        active.config.floor_buoyancy_surfaces[0].x_thresh_k = discrete_floor_surface().x_thresh_k;
-        let mut active_out = DomainUpdate::empty(hares_types::THERMAL);
-        active
-            .integrate_inner(&ports, &env, &mut active_out, AirflowControl::default())
-            .unwrap();
-
-        assert!(
-            active.floor_buoyancy_flux_buf[0] > 0.0,
-            "the convection-coupled base state must activate buoyancy"
-        );
-        let mut expected = DVector::zeros(2);
-        model.step_with_identity_coupling_into(
-            &DVector::from_vec(vec![30.0, 10.0]),
-            &active.last_u,
-            &mut expected,
-            &active.legacy_coupling_buf,
-        );
-        assert_state_bits_equal(&active.x, &expected, "active buoyancy combined legacy step");
-    }
-
-    /// Trial solves during floor buoyancy and the debug port receipt reuse
-    /// the Woodbury scratch, but the committed step products (and the staged
-    /// zero-flux base state) must survive: the final state, thermal balance
-    /// terms, port receipt and exact zone-air residual all match the dense
-    /// Woodbury oracle for the compiled inputs.
-    #[test]
-    fn committed_step_products_survive_buoyancy_and_port_receipt_trials() {
+    fn committed_step_products_survive_interior_convection_and_port_receipt_trials() {
         let model = discrete_floor_model();
         let config = ThermalSolverConfig {
             infiltration: vec![(ZoneId(1), InfiltrationMethod::Ach { ach: 0.5 })],
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 5.0);
@@ -21501,8 +20409,11 @@ mod tests {
             "the fixture must exercise the coupled path"
         );
         assert!(
-            solver.floor_buoyancy_flux_buf.iter().all(|&q| q == 0.0),
-            "the fixture must exercise the staged zero-flux buoyancy branch"
+            solver
+                .interior_convection_flux_buf
+                .iter()
+                .all(|q| q.is_finite()),
+            "the two-sided projection must leave finite surface fluxes"
         );
         assert_eq!(
             solver.woodbury_scratch.committed_q().len(),
@@ -21512,7 +20423,7 @@ mod tests {
         assert_state_bits_equal(
             &solver.x,
             &dense_step_reference(&solver),
-            "committed step products with buoyancy and receipt trials",
+            "committed step products with interior convection and receipt trials",
         );
         assert_balance_and_receipt_match_dense(&solver, "committed step products");
         assert!(
@@ -21523,7 +20434,7 @@ mod tests {
     }
 
     #[test]
-    fn floor_buoyancy_capacity_share_falls_back_to_fixed_point_when_r_eff_fold_non_positive() {
+    fn interior_convection_capacity_share_falls_back_to_fixed_point_when_r_eff_fold_non_positive() {
         // Choose b_eff so r_eff > 0 while r_eff_fold = r_eff + alpha * beta <= 0:
         // d = [0.003 - 0.002, 0.001 - 0.0001] = [0.001, 0.0009],
         // beta = 0.001 / 0.003 = 1/3, alpha = 0.001 - 0.003 = -0.002,
@@ -21541,7 +20452,7 @@ mod tests {
         surface.area_m2 = 1.0;
 
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![surface],
+            interior_convection_surfaces: vec![surface],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -21576,14 +20487,17 @@ mod tests {
             )
             .unwrap();
 
-        let (share_z, share_valid) = solver.floor_buoyancy_capacity_share(ZoneId(1), total, false);
-        let share_q = solver.floor_buoyancy_flux_buf[0];
+        let (share_z, share_valid) = solver
+            .interior_convection_capacity_share(ZoneId(1), total, false)
+            .unwrap();
+        let share_q = solver.interior_convection_flux_buf[0];
 
         let b_zone = solver.model.b_eff()[(0, 0)];
         let n_states = solver.model.state_dim();
-        let (fp_z, fp_converged) =
-            solver.floor_buoyancy_capacity_share_fixed_point(0, 0, b_zone, n_states, total, false);
-        let fp_q = solver.floor_buoyancy_flux_buf[0];
+        let (fp_z, fp_converged) = solver
+            .interior_convection_capacity_share_fixed_point(0, 0, b_zone, n_states, total, false)
+            .unwrap();
+        let fp_q = solver.interior_convection_flux_buf[0];
 
         assert!(
             share_valid && fp_converged,
@@ -21605,7 +20519,7 @@ mod tests {
         );
 
         let mut u = DVector::from_vec(vec![share_z, 0.0]);
-        solver.apply_floor_buoyancy_forcing(&mut u).unwrap();
+        solver.apply_interior_convection_forcing(&mut u).unwrap();
         let mut x_next = DVector::zeros(2);
         model.step_into(&solver.x, &u, &mut x_next);
         assert!(
@@ -21614,6 +20528,48 @@ mod tests {
              got {}, target={target_c}",
             x_next[0]
         );
+    }
+
+    #[test]
+    fn capacity_fold_errors_are_repeatable_without_corrupting_scratch() {
+        let model = StateSpaceModel::from_discrete(
+            DMatrix::from_row_slice(3, 3, &[0.5, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]),
+            DMatrix::from_row_slice(3, 3, &[0.003, 0.0, 0.0, 0.0, 0.0002, 0.0, 0.0, 0.0, 0.0002]),
+            DMatrix::from_row_slice(1, 3, &[1.0, 0.0, 0.0]),
+            DMatrix::zeros(1, 3),
+        )
+        .unwrap();
+        let surface = |surface_input_col, state_row| crate::InteriorConvectionSurface {
+            surface_input_col,
+            zone_state_row: 0,
+            zone_input_col: 0,
+            diagnostic_index: None,
+            area_m2: 20.0,
+            tilt_deg: 180.0,
+            h_static_w_m2_k: 0.948,
+            r_th_k_w: 0.01,
+            temp_from_state: vec![(state_row, 1.0)],
+            temp_from_ext: Vec::new(),
+            cross_surface_inputs: Vec::new(),
+        };
+        let mut invalid_second_surface = surface(2, 2);
+        invalid_second_surface.temp_from_state = vec![(0, 10.0)];
+        let config = ThermalSolverConfig {
+            interior_convection_surfaces: vec![surface(1, 1), invalid_second_surface],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let env = env_for_temp(24.0, 24.0);
+        let mut solver =
+            ThermalSolver::new(model, discrete_floor_wiring(), config, 60.0, &env, 24.0).unwrap();
+        solver.x = DVector::from_vec(vec![24.0, 30.0, 30.0]);
+
+        for attempt in 0..2 {
+            let failed = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+            assert_eq!(
+                failed, 0.0,
+                "attempt {attempt}: the invalid surface response must fail closed without a panic"
+            );
+        }
     }
 
     #[test]
@@ -21702,7 +20658,7 @@ mod tests {
         let mut live = fresh.clone();
         live.exterior_surface_temps.fill(41.3);
         live.last_u.fill(7.0);
-        live.floor_buoyancy_pre_u.fill(3.0);
+        live.interior_convection_pre_u.fill(3.0);
 
         let reference = live
             .clone_with_state(&initial_state)
@@ -21730,7 +20686,7 @@ mod tests {
         );
         assert!(
             reference
-                .floor_buoyancy_pre_u
+                .interior_convection_pre_u
                 .iter()
                 .all(|&value| value.to_bits() == 0),
             "the reference clone must clear the buoyancy background input"
@@ -21748,7 +20704,7 @@ mod tests {
     }
 
     #[test]
-    fn run_design_day_applies_floor_buoyancy_for_non_target_zone_slab() {
+    fn run_design_day_applies_interior_convection_for_non_target_zone_slab() {
         // 3 states: 0 = Zone 1 (target), 1 = Zone 2 (other zone), 2 = Zone 2 slab.
         // 4 inputs: 0 = outdoor/ground temp, 1 = Zone 1 sensible,
         //           2 = Zone 2 sensible, 3 = Zone 2 slab surface source.
@@ -21803,24 +20759,23 @@ mod tests {
             c_zone_j_k: HashMap::from([(ZoneId(1), c1), (ZoneId(2), c2)]),
             ..StateSpaceWiring::default()
         };
-        let zone2_slab = crate::FloorBuoyancySurface {
+        let zone2_slab = crate::InteriorConvectionSurface {
             surface_input_col: 3,
             zone_state_row: 1,
             zone_input_col: 2,
             diagnostic_index: None,
             area_m2: 30.0,
-            c_up_w_m2_k43: 1.520,
+            tilt_deg: 180.0,
             h_static_w_m2_k: 0.948,
-            x_thresh_k: (0.948_f64 / 1.520).powi(3),
             r_th_k_w: 0.01,
             temp_from_state: vec![(2, 1.0)],
             temp_from_ext: Vec::new(),
             cross_surface_inputs: Vec::new(),
         };
         let env = env_for_temp(24.0, 35.0);
-        let make_solver = |surfaces: Vec<crate::FloorBuoyancySurface>| {
+        let make_solver = |surfaces: Vec<crate::InteriorConvectionSurface>| {
             let config = ThermalSolverConfig {
-                floor_buoyancy_surfaces: surfaces,
+                interior_convection_surfaces: surfaces,
                 ..ThermalSolverConfig::new(ZoneId(1))
             };
             ThermalSolver::new(model.clone(), wiring.clone(), config, 3600.0, &env, 24.0).unwrap()
@@ -21831,8 +20786,9 @@ mod tests {
 
         // Confirm directly that capacity folding for Zone 1 returns
         // fluxes_ready == false when the only slab serves Zone 2.
-        let (folded_total, fluxes_ready) =
-            with_other_slab.floor_buoyancy_capacity_share(ZoneId(1), -500.0, false);
+        let (folded_total, fluxes_ready) = with_other_slab
+            .interior_convection_capacity_share(ZoneId(1), -500.0, false)
+            .unwrap();
         assert!(
             !fluxes_ready,
             "non-target-zone slab must report fluxes_ready == false"
@@ -21848,7 +20804,7 @@ mod tests {
 
         assert!(
             peak_with > peak_without + 1.0,
-            "run_design_day must force apply_floor_buoyancy_forcing for Zone 2's warm \
+            "run_design_day must force apply_interior_convection_forcing for Zone 2's warm \
              slab when fluxes_ready is false, increasing Zone 1's cooling load: \
              with={peak_with}, without={peak_without}"
         );
@@ -22173,7 +21129,7 @@ mod tests {
     }
 
     #[test]
-    fn failed_buoyancy_prepare_preserves_the_committed_capacity_inputs() {
+    fn failed_interior_convection_prepare_preserves_the_committed_capacity_inputs() {
         let base_model = discrete_floor_model();
         let alternate_model = StateSpaceModel::from_discrete(
             DMatrix::from_row_slice(2, 2, &[0.5, 0.0, 0.0, 1.0]),
@@ -22214,7 +21170,7 @@ mod tests {
                     azimuth_deg: 180.0,
                 }],
             }],
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let mut env = env_for_temp(24.0, 5.0);
@@ -22244,13 +21200,13 @@ mod tests {
         assert!(expected_capacity_w.is_finite() && expected_capacity_w != 0.0);
 
         env.domains.schedule.payload_mut()[0] = 0.2;
-        solver.config.floor_buoyancy_surfaces[0].temp_from_state = vec![(0, 10.0)];
+        solver.config.interior_convection_surfaces[0].temp_from_state = vec![(0, 10.0)];
         ports.thermal[0].radiant_gain_w = 5_000.0;
         solver
             .prepare_inputs(&ports, &env)
-            .expect_err("the invalid buoyancy response must fail the prepare");
+            .expect_err("the invalid interior convection response must fail the prepare");
 
-        solver.config.floor_buoyancy_surfaces[0] = discrete_floor_surface();
+        solver.config.interior_convection_surfaces[0] = discrete_floor_surface();
         let recovered_capacity_w = solver.solve_ideal_capacity_for_target(ZoneId(1), 26.0);
         assert_eq!(
             recovered_capacity_w.to_bits(),
@@ -22261,14 +21217,15 @@ mod tests {
         );
     }
 
-    /// `refresh_prepared_port_inputs` updates the floor-buoyancy pre-buoyancy
-    /// background atomically, clears the stale late delta, and leaves the
+    /// `refresh_prepared_port_inputs` updates the interior convection
+    /// pre-projection background atomically, clears the stale late delta, and leaves the
     /// shared solve prefix to fill once on the next solve and reuse for the
     /// following target.
     #[test]
-    fn refresh_prepared_port_inputs_updates_floor_buoyancy_background_and_reuses_solve_prefix() {
+    fn refresh_prepared_port_inputs_updates_interior_convection_background_and_reuses_solve_prefix()
+    {
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -22298,7 +21255,7 @@ mod tests {
             solver
                 .refresh_prepared_port_inputs(&current_ports, &env)
                 .expect("the refresh returns"),
-            "the floor-buoyancy refresh succeeds"
+            "the interior convection refresh succeeds"
         );
         let refreshed = solver.snapshot_state();
         assert!(
@@ -22310,14 +21267,14 @@ mod tests {
         );
         assert_ne!(
             refreshed.floor_buoyancy_pre_u, prepared_pre_u,
-            "the refresh must advance the pre-buoyancy background by the current gains"
+            "the refresh must advance the pre-projection background by the current gains"
         );
         let c1 = solver.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
         let c2 = solver.solve_ideal_capacity_for_target(ZoneId(1), 24.5);
         assert!(c1.is_finite() && c2.is_finite());
         assert_eq!(
             solver.shared_prefix_fills, 1,
-            "the first solve fills the new pre-buoyancy prefix once and the second reuses it"
+            "the first solve fills the new pre-projection prefix once and the second reuses it"
         );
         assert_eq!(
             solver.solve_tail_calls, 2,
@@ -22327,13 +21284,13 @@ mod tests {
 
     /// Two ideal-capacity solves in one prepared step with a refreshed
     /// background reuse the target-independent scalar-tail gain and
-    /// single-surface floor-buoyancy response/fold coefficients, and the
+    /// single-surface interior-convection response/fold coefficients, and the
     /// reused result is bitwise identical to clearing the caches and
     /// recomputing them.
     #[test]
-    fn refreshed_ideal_solve_reuses_same_step_tail_and_floor_cache_bitwise() {
+    fn refreshed_ideal_solve_reuses_same_step_tail_and_interior_convection_cache_bitwise() {
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -22370,8 +21327,7 @@ mod tests {
                 .expect("the refresh returns")
         );
         let gain_hits_before = solver.solve_scratch.gain_cache_hits();
-        let response_misses_before = solver.floor_buoyancy_single_response_misses;
-        let fold_misses_before = solver.floor_buoyancy_single_fold_misses;
+        let fold_misses_before = solver.interior_convection_single_fold_misses;
 
         let reused = solver.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
         assert_eq!(
@@ -22380,18 +21336,14 @@ mod tests {
             "the second solve must reuse the cached scalar-tail gain"
         );
         assert_eq!(
-            solver.floor_buoyancy_single_response_misses, response_misses_before,
-            "the second solve must reuse the cached single-surface response"
-        );
-        assert_eq!(
-            solver.floor_buoyancy_single_fold_misses, fold_misses_before,
+            solver.interior_convection_single_fold_misses, fold_misses_before,
             "the second solve must reuse the cached single-surface fold coefficients"
         );
 
         let mut reference = solver.clone();
         reference.shared_prefix_valid = false;
         reference.solve_scratch.invalidate_prefix();
-        reference.invalidate_floor_buoyancy_solve_cache();
+        reference.invalidate_interior_convection_solve_cache();
         let recomputed = reference.solve_ideal_capacity_for_target(ZoneId(1), 23.5);
         assert_eq!(
             reused.to_bits(),
@@ -22408,7 +21360,7 @@ mod tests {
     #[test]
     fn refresh_prepared_port_inputs_retaining_late_delta_keeps_it_across_recompute() {
         let config = ThermalSolverConfig {
-            floor_buoyancy_surfaces: vec![discrete_floor_surface()],
+            interior_convection_surfaces: vec![discrete_floor_surface()],
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         let env = env_for_temp(24.0, 24.0);
@@ -22452,7 +21404,7 @@ mod tests {
         );
         assert_ne!(
             refreshed.floor_buoyancy_pre_u, prepared.floor_buoyancy_pre_u,
-            "the retaining refresh must advance the pre-buoyancy background by the current gains"
+            "the retaining refresh must advance the pre-projection background by the current gains"
         );
 
         assert!(

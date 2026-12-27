@@ -63,11 +63,10 @@ pub use state_space::{
 pub use thermal_solver::IdealCapacityCounters;
 pub use thermal_solver::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
-    DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, FilmCoefficientModel,
-    FloorBuoyancySurface, GroundDomainInitialization, GroundDomainSnapshot, GroundInterface,
-    GroundInterfaceReconstruction, IdealCapacityRequest, IdealCapacityTarget, InfiltrationMethod,
-    InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
-    InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
+    DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, GroundDomainInitialization,
+    GroundDomainSnapshot, GroundInterface, GroundInterfaceReconstruction, IdealCapacityRequest,
+    IdealCapacityTarget, InfiltrationMethod, InteriorConvectionSurface, InteriorLwrZoneConfig,
+    InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
     MechanicalVentilationParams, MixingSnapshotRecord, NaturalVentilationConfig,
     NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
     THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
