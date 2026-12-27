@@ -15,12 +15,13 @@
 use std::sync::Arc;
 
 use hares_core::{Dwelling, FieldBinding, MissingFieldPolicy, ObservationPlan};
-use hares_types::Unit;
+use hares_types::{HaresError, Unit};
 
 use super::{FleetError, Result, SteppableFleet};
 
 /// One field list resolved against every dwelling of a fleet: the shared
 /// observation layout a batch step fills row by row.
+#[derive(Clone)]
 pub struct BatchObservationPlan {
     fields: Vec<String>,
     field_units: Vec<Unit>,
@@ -118,6 +119,95 @@ impl BatchObservationPlan {
     pub fn dwelling_plans(&self) -> &[ObservationPlan] {
         &self.dwelling_plans
     }
+
+    /// Whether at least one dwelling's plan carries a thermal-epoch
+    /// requirement: the exact condition that makes
+    /// [`Self::check_thermal_epochs`] able to fail, so a false guard
+    /// means the fleet check passes at every topology age.
+    #[must_use]
+    pub fn has_thermal_epoch_guard(&self) -> bool {
+        self.dwelling_plans
+            .iter()
+            .any(|plan| plan.required_thermal_epoch().is_some())
+    }
+
+    /// Every dwelling plan's required thermal epoch, in fleet order:
+    /// `Some(epoch)` for a home whose plan binds a mass node, `None` for
+    /// a home whose plan reads only patch-independent channels.
+    #[must_use]
+    pub fn required_thermal_epochs(&self) -> Vec<Option<u64>> {
+        self.dwelling_plans
+            .iter()
+            .map(ObservationPlan::required_thermal_epoch)
+            .collect()
+    }
+
+    /// Restamps every dwelling plan's required thermal epoch from
+    /// `thermal_epochs`, in fleet order: the call that records a plan
+    /// deliberately rebound after an envelope patch. Plans that bind no
+    /// mass node stay unstamped whatever their entry says.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Control`] when `thermal_epochs` does not hold one
+    /// entry per dwelling, naming both counts.
+    pub fn with_thermal_epochs(
+        mut self,
+        thermal_epochs: &[u64],
+    ) -> std::result::Result<Self, HaresError> {
+        if thermal_epochs.len() != self.dwelling_plans.len() {
+            return Err(HaresError::Control(format!(
+                "the thermal epoch slice holds {} entries for {} dwelling plans",
+                thermal_epochs.len(),
+                self.dwelling_plans.len()
+            )));
+        }
+        self.dwelling_plans = self
+            .dwelling_plans
+            .into_iter()
+            .zip(thermal_epochs)
+            .map(|(plan, &epoch)| plan.with_thermal_epoch(epoch))
+            .collect();
+        Ok(self)
+    }
+
+    /// Fails closed when any mass-node-binding dwelling plan predates the
+    /// fleet's current thermal topology. `current_epochs` is indexed in
+    /// fleet order; homes whose plan binds no mass node pass at any
+    /// epoch, so an envelope patch that touched only other homes' shells
+    /// leaves those reads valid.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Control`] when `current_epochs` does not hold one
+    /// entry per dwelling, naming both counts, or naming the mismatched
+    /// dwelling's fleet index, required epoch, and current epoch.
+    pub fn check_thermal_epochs(
+        &self,
+        current_epochs: &[u64],
+    ) -> std::result::Result<(), HaresError> {
+        if current_epochs.len() != self.dwelling_plans.len() {
+            return Err(HaresError::Control(format!(
+                "the current thermal epoch slice holds {} entries for {} dwelling plans",
+                current_epochs.len(),
+                self.dwelling_plans.len()
+            )));
+        }
+        for (index, (plan, &current)) in self.dwelling_plans.iter().zip(current_epochs).enumerate()
+        {
+            let Some(required) = plan.required_thermal_epoch() else {
+                continue;
+            };
+            if required != current {
+                return Err(HaresError::Control(format!(
+                    "dwelling {index} requires thermal epoch {required}, but its thermal \
+                     topology is at epoch {current}; rebuild the fleet observation plan \
+                     after the envelope patch"
+                )));
+            }
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Debug for BatchObservationPlan {
@@ -201,6 +291,54 @@ impl FleetObservationPlan {
                 fleet: fleet.fleet_id,
             })
         }
+    }
+
+    /// Whether at least one home's plan carries a thermal-epoch
+    /// requirement: the exact condition that makes the fleet epoch check
+    /// able to fail.
+    #[must_use]
+    pub fn has_thermal_epoch_guard(&self) -> bool {
+        self.inner.has_thermal_epoch_guard()
+    }
+
+    /// Every home's plan's required thermal epoch, in fleet order.
+    #[must_use]
+    pub fn required_thermal_epochs(&self) -> Vec<Option<u64>> {
+        self.inner.required_thermal_epochs()
+    }
+
+    /// Restamps every home's plan's required thermal epoch from
+    /// `thermal_epochs`, in fleet order; see
+    /// [`BatchObservationPlan::with_thermal_epochs`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Control`] when `thermal_epochs` does not hold one
+    /// entry per dwelling, naming both counts.
+    pub fn with_thermal_epochs(
+        self,
+        thermal_epochs: &[u64],
+    ) -> std::result::Result<Self, HaresError> {
+        Ok(Self {
+            fleet_id: self.fleet_id,
+            inner: Arc::new(Arc::unwrap_or_clone(self.inner).with_thermal_epochs(thermal_epochs)?),
+        })
+    }
+
+    /// Fails closed when any mass-node-binding home's plan predates its
+    /// current thermal topology; see
+    /// [`BatchObservationPlan::check_thermal_epochs`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Control`] when `current_epochs` does not hold one
+    /// entry per dwelling, naming both counts, or naming the mismatched
+    /// dwelling's fleet index, required epoch, and current epoch.
+    pub fn check_thermal_epochs(
+        &self,
+        current_epochs: &[u64],
+    ) -> std::result::Result<(), HaresError> {
+        self.inner.check_thermal_epochs(current_epochs)
     }
 }
 

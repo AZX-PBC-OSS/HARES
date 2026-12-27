@@ -1398,6 +1398,22 @@ mod tests {
             MissingFieldPolicy::Error,
         )
         .expect("plan resolves canonical ids");
+        assert!(plan.binds_mass_node_temp());
+        assert_eq!(plan.required_thermal_epoch(), Some(0));
+        plan.check_thermal_epoch(0)
+            .expect("the snapshot plan matches the epoch it was stamped at");
+        // A plan over channels no envelope patch can renumber stamps
+        // nothing.
+        let mut warned = ObservationWarnOnce::default();
+        let zone_only_plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &["zone_temp[Indoor]"],
+            &mut warned,
+            MissingFieldPolicy::Error,
+        )
+        .expect("zone-only plan resolves");
+        assert!(!zone_only_plan.binds_mass_node_temp());
+        assert_eq!(zone_only_plan.required_thermal_epoch(), None);
         let mut planned = vec![0.0; fields.len()];
         crate::observation::telemetry_observe_into(&t, &plan, &mut planned).expect("plan reads");
         for (a, b) in direct.iter().zip(&planned) {
