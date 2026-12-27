@@ -14,6 +14,7 @@ use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
 use crate::cache::{BoundedSingleFlightCache, CacheConfig};
 use crate::defaults::{DefaultsStore, ZipLoad, normalize_equipment_key};
+use crate::external_weather::ExternalWeatherConfig;
 use crate::forcing::{ForcingKey, ForcingTable, LazyForcingBlocks};
 use crate::hpxml::Building;
 use crate::input::{InputRecord, InputRecordSource};
@@ -160,10 +161,8 @@ fn content_digest(content: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The weather input: a path (the format detected from the file, today's
-/// behavior) or in-memory content with the format given, because a
-/// content source cannot be re-detected (the detection reads the path's
-/// extension and header lines).
+/// The weather input: a path (the format detected from the file), in-memory
+/// content with an explicit format, or a file-free external configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WeatherInput {
     /// The weather file at this path; the format detected as today.
@@ -178,6 +177,9 @@ pub enum WeatherInput {
         content: Arc<[u8]>,
         format: WeatherFormat,
     },
+    /// File-free external weather: per-tick values and a site climate
+    /// summary, stepped with `WeatherTick` values rather than a weather file.
+    External(ExternalWeatherConfig),
 }
 
 impl WeatherInput {
@@ -192,12 +194,33 @@ impl WeatherInput {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Path(path) => Some(path.as_path()),
-            Self::Text { .. } | Self::Bytes { .. } => None,
+            Self::Text { .. } | Self::Bytes { .. } | Self::External(_) => None,
+        }
+    }
+
+    /// Whether this input is the file-free external weather form.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
+    /// The external-weather configuration when this input is external.
+    #[must_use]
+    pub fn external_config(&self) -> Option<&ExternalWeatherConfig> {
+        match self {
+            Self::External(config) => Some(config),
+            Self::Path(_) | Self::Text { .. } | Self::Bytes { .. } => None,
         }
     }
 
     /// The input's content as UTF-8 text (a byte source must be UTF-8:
     /// every weather format is text).
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Io`] when a path cannot be read, bytes are not UTF-8, or
+    /// the input is the file-free external weather form, which carries no
+    /// document text.
     pub fn read_text(&self) -> Result<String, HaresError> {
         match self {
             Self::Path(path) => std::fs::read_to_string(path).map_err(|err| {
@@ -207,22 +230,39 @@ impl WeatherInput {
             Self::Bytes { content, .. } => String::from_utf8(content.to_vec()).map_err(|err| {
                 HaresError::Io(format!("the weather input is not valid UTF-8: {err}"))
             }),
+            Self::External(_) => Err(HaresError::Io(
+                "external weather carries no weather document text: its values are \
+                 supplied per step as WeatherTick"
+                    .to_string(),
+            )),
         }
     }
 
-    pub(crate) fn identity(&self) -> (SourceIdentity, Option<WeatherFormat>) {
+    pub(crate) fn identity(&self) -> WeatherCacheKey {
         match self {
-            Self::Path(path) => (SourceIdentity::Path(path.clone()), None),
-            Self::Text { content, format } => (
+            Self::Path(path) => WeatherCacheKey::File(SourceIdentity::Path(path.clone()), None),
+            Self::Text { content, format } => WeatherCacheKey::File(
                 SourceIdentity::Content(content_digest(content.as_bytes())),
                 Some(*format),
             ),
-            Self::Bytes { content, format } => (
+            Self::Bytes { content, format } => WeatherCacheKey::File(
                 SourceIdentity::Content(content_digest(content)),
                 Some(*format),
             ),
+            Self::External(config) => {
+                let bytes = serde_json::to_vec(config).unwrap_or_default();
+                WeatherCacheKey::External(content_digest(&bytes))
+            }
         }
     }
+}
+
+/// The parse cache's weather identity: a document source's identity and
+/// format, or the digest of an external weather configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum WeatherCacheKey {
+    File(SourceIdentity, Option<WeatherFormat>),
+    External(u64),
 }
 
 /// The defaults source: a base directory plus per-file replacements. Every
@@ -339,22 +379,32 @@ impl ParsedHpxml {
     }
 }
 
-/// One weather file, parsed once and shared by reference; each target
-/// step's resampled grid is cached on the handle (lazy hourly blocks for
-/// sub-hour steps, materialized for same-step reads and small downsamples),
-/// so blueprints on a retained grid share one copy, and so is the
-/// surface-independent forcing: an eager [`ForcingTable`] within the 32 MiB
-/// estimate limit or a bounded lazy block grid above it is built on demand
-/// per time grid and cached on the handle with bounded strong retention. The
-/// explicit eager [`ParsedWeather::resampled`] hatch has its own bounded,
-/// byte-capped 64 MiB cache. The handle is the weather content's identity,
-/// so the grids and tables live and die with it: a dropped handle drops its
-/// caches, and a re-parse of a changed file is a new handle with its own.
-/// Every cache is bounded and single-flight: concurrent callers of one grid
-/// build it once, and only the most recently used values are retained
-/// strongly.
+/// One weather input, parsed once and shared by reference: either a weather
+/// document (resampled grids and surface-independent forcing cached on the
+/// handle, with bounded strong retention and single-flight builds) or the
+/// file-free external weather configuration (per-step ticks supplied at
+/// stepping time). The handle is the weather input's identity, so its caches
+/// live and die with it: a dropped handle drops its caches, and a re-parse of
+/// a changed file is a new handle with its own.
 #[derive(Debug)]
 pub struct ParsedWeather {
+    kind: ParsedWeatherKind,
+    source: WeatherInput,
+    /// The weather input's record (the bytes read and their SHA-256) and
+    /// the resolved format, computed once from the parse's own read. A
+    /// handle built from an already-parsed series carries none, because
+    /// no file was read to build it.
+    provenance: Option<(InputRecord, WeatherFormat)>,
+}
+
+#[derive(Debug)]
+enum ParsedWeatherKind {
+    File(Box<FileWeather>),
+    External(Box<ExternalParsedWeather>),
+}
+
+#[derive(Debug)]
+struct FileWeather {
     series: Arc<WeatherTimeSeries>,
     /// The resolved grids per time grid, first-hour rule, start and
     /// weather-year rule: the key holds all four (they choose the
@@ -373,12 +423,26 @@ pub struct ParsedWeather {
     /// demand and shared lock-free across every dwelling built from this
     /// handle.
     monthly_avg_dry_bulb_c: OnceLock<Option<[f64; 12]>>,
-    source: WeatherInput,
-    /// The weather input's record (the bytes read and their SHA-256) and
-    /// the resolved format, computed once from the parse's own read. A
-    /// handle built from an already-parsed series carries none, because
-    /// no file was read to build it.
-    provenance: Option<(InputRecord, WeatherFormat)>,
+}
+
+#[derive(Debug)]
+struct ExternalParsedWeather {
+    config: ExternalWeatherConfig,
+    meta: WeatherMeta,
+    monthly_avg_dry_bulb_c: OnceLock<[f64; 12]>,
+}
+
+impl FileWeather {
+    fn new(series: Arc<WeatherTimeSeries>) -> Self {
+        Self {
+            series,
+            resampled_grids: resampled_grid_cache(),
+            resampled_eager: resampled_eager_cache(),
+            forcing: ForcingCache::default(),
+            forcing_blocks: forcing_blocks_cache(),
+            monthly_avg_dry_bulb_c: OnceLock::new(),
+        }
+    }
 }
 
 /// The resample cache's key: the step, the first-hour interpolation, the
@@ -422,12 +486,35 @@ fn resampled_eager_cache() -> BoundedSingleFlightCache<ResampleKey, Arc<WeatherT
 }
 
 impl ParsedWeather {
-    /// Parse the weather file from a path or from memory.
+    /// Parse the weather input: a weather document from a path or memory, or
+    /// the file-free external weather configuration.
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the input cannot be read or parsed.
+    /// [`HaresError`] when the input cannot be read or parsed, or an external
+    /// configuration fails physical validation.
     pub fn parse(source: &WeatherInput) -> Result<Self, HaresError> {
+        if let WeatherInput::External(config) = source {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+            let bytes: Arc<[u8]> = serde_json::to_vec(config)
+                .map_err(|err| HaresError::Io(format!("external weather config: {err}")))?
+                .into();
+            let record = InputRecord {
+                sha256: sha2::Sha256::digest(bytes.as_ref()).into(),
+                source: InputRecordSource::Bytes(Arc::clone(&bytes)),
+            };
+            return Ok(Self {
+                kind: ParsedWeatherKind::External(Box::new(ExternalParsedWeather {
+                    config: config.clone(),
+                    meta: config.weather_meta(),
+                    monthly_avg_dry_bulb_c: OnceLock::new(),
+                })),
+                source: source.clone(),
+                provenance: Some((record, WeatherFormat::External)),
+            });
+        }
         // The bytes are read once and both parsed and digested from
         // memory: the same read feeds the series and the provenance, so a
         // later records build re-reads nothing.
@@ -475,14 +562,10 @@ impl ParsedWeather {
                 };
                 (series, Some((record, *format)))
             }
+            WeatherInput::External(_) => unreachable!("handled above"),
         };
         Ok(Self {
-            series: Arc::new(series),
-            resampled_grids: resampled_grid_cache(),
-            resampled_eager: resampled_eager_cache(),
-            forcing: ForcingCache::default(),
-            forcing_blocks: forcing_blocks_cache(),
-            monthly_avg_dry_bulb_c: OnceLock::new(),
+            kind: ParsedWeatherKind::File(Box::new(FileWeather::new(Arc::new(series)))),
             source: source.clone(),
             provenance,
         })
@@ -493,14 +576,24 @@ impl ParsedWeather {
     #[must_use]
     pub fn from_series(series: WeatherTimeSeries) -> Self {
         Self {
-            series: Arc::new(series),
-            resampled_grids: resampled_grid_cache(),
-            resampled_eager: resampled_eager_cache(),
-            forcing: ForcingCache::default(),
-            forcing_blocks: forcing_blocks_cache(),
-            monthly_avg_dry_bulb_c: OnceLock::new(),
+            kind: ParsedWeatherKind::File(Box::new(FileWeather::new(Arc::new(series)))),
             source: WeatherInput::Path(PathBuf::new()),
             provenance: None,
+        }
+    }
+
+    /// Whether this handle is the file-free external weather form.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        matches!(self.kind, ParsedWeatherKind::External(_))
+    }
+
+    /// The external weather configuration, when this handle is external.
+    #[must_use]
+    pub fn external_config(&self) -> Option<&ExternalWeatherConfig> {
+        match &self.kind {
+            ParsedWeatherKind::External(external) => Some(&external.config),
+            ParsedWeatherKind::File(_) => None,
         }
     }
 
@@ -513,27 +606,57 @@ impl ParsedWeather {
         self.provenance.as_ref()
     }
 
-    /// The parsed series at the file's own step, shared by reference.
+    /// The parsed series at the file's own step, shared by reference, or
+    /// `None` for an external-weather handle, which carries no series.
     #[must_use]
-    pub fn series(&self) -> Arc<WeatherTimeSeries> {
-        Arc::clone(&self.series)
+    pub fn series(&self) -> Option<Arc<WeatherTimeSeries>> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => Some(Arc::clone(&file.series)),
+            ParsedWeatherKind::External(_) => None,
+        }
     }
 
-    /// The file's header metadata (the site-location resolution reads it).
+    /// The weather metadata: the file header for a document, or the site's
+    /// synthesized metadata for external weather.
     #[must_use]
     pub fn meta(&self) -> &WeatherMeta {
-        &self.series.meta
+        match &self.kind {
+            ParsedWeatherKind::File(file) => &file.series.meta,
+            ParsedWeatherKind::External(external) => &external.meta,
+        }
     }
 
-    /// Full-year monthly mean dry-bulb temperatures (°C), computed at most once
-    /// per weather handle and memoized for subsequent dwellings sharing this
-    /// handle. Returns `None` when the underlying series does not cover all
-    /// twelve calendar months.
+    /// Monthly mean dry-bulb temperatures `[C]`, computed at most once per
+    /// weather handle and memoized for subsequent dwellings sharing it. File
+    /// weather returns `None` when the source series does not cover all twelve
+    /// calendar months; external weather synthesizes the months from its
+    /// annual climate summary.
     #[must_use]
     pub fn monthly_avg_dry_bulb_c(&self) -> Option<[f64; 12]> {
-        *self
-            .monthly_avg_dry_bulb_c
-            .get_or_init(|| self.series.monthly_avg_dry_bulb_c())
+        match &self.kind {
+            ParsedWeatherKind::File(file) => *file
+                .monthly_avg_dry_bulb_c
+                .get_or_init(|| file.series.monthly_avg_dry_bulb_c()),
+            ParsedWeatherKind::External(external) => {
+                Some(*external.monthly_avg_dry_bulb_c.get_or_init(|| {
+                    external
+                        .config
+                        .climate
+                        .monthly_avg_dry_bulb_c(external.config.site_location.latitude_deg)
+                }))
+            }
+        }
+    }
+
+    fn file(&self) -> Result<&FileWeather, HaresError> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => Ok(file),
+            ParsedWeatherKind::External(_) => Err(HaresError::Io(
+                "external weather has no weather file grid: step an external-weather \
+                 dwelling with WeatherTick values instead"
+                    .to_string(),
+            )),
+        }
     }
 
     /// The resolved grid for one time grid, shared across every blueprint and
@@ -542,7 +665,7 @@ impl ParsedWeather {
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the resample fails.
+    /// [`HaresError`] when the resample fails or the handle is external.
     pub fn resampled_grid(
         &self,
         step_secs: u32,
@@ -550,10 +673,11 @@ impl ParsedWeather {
         start: chrono::NaiveDateTime,
         weather_year: crate::weather::WeatherYear,
     ) -> Result<Arc<ResampledWeather>, HaresError> {
+        let file = self.file()?;
         let key = (step_secs, first_hour, start, weather_year);
-        self.resampled_grids.get_or_build(&key, || {
+        file.resampled_grids.get_or_build(&key, || {
             ResampledWeather::resample(
-                Arc::clone(&self.series),
+                Arc::clone(&file.series),
                 step_secs,
                 first_hour,
                 start,
@@ -570,7 +694,8 @@ impl ParsedWeather {
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the resample fails or exceeds the eager limit.
+    /// [`HaresError`] when the resample fails, the eager grid exceeds the
+    /// limit, or the handle is external.
     pub fn resampled(
         &self,
         step_secs: u32,
@@ -578,8 +703,9 @@ impl ParsedWeather {
         start: chrono::NaiveDateTime,
         weather_year: crate::weather::WeatherYear,
     ) -> Result<Arc<WeatherTimeSeries>, HaresError> {
+        let file = self.file()?;
         let key = (step_secs, first_hour, start, weather_year);
-        let holder = self.resampled_eager.get_or_build(&key, || {
+        let holder = file.resampled_eager.get_or_build(&key, || {
             let grid = self.resampled_grid(step_secs, first_hour, start, weather_year)?;
             grid.materialize()
                 .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))
@@ -587,7 +713,7 @@ impl ParsedWeather {
         Ok(Arc::clone(holder.as_ref()))
     }
 
-    /// Where the file came from: the identity the shared-parse cache keys
+    /// Where the input came from: the identity the shared-parse cache keys
     /// on, and the provenance record's seed.
     #[must_use]
     pub fn record(&self) -> &WeatherInput {
@@ -597,24 +723,18 @@ impl ParsedWeather {
     /// The surface-independent forcing table for one time grid, resolved
     /// once per grid key and cached on the handle: every dwelling built
     /// from this handle on that grid reads the same table through its own
-    /// `Arc`. The key is the grid key alone, because this handle is the
-    /// weather content's identity: a table belongs to the weather it was
-    /// built from, and a table built from another handle's weather is that
-    /// handle's, never shared through a process-global map. Concurrent
-    /// callers of one key run `build` once and share its table. A dropped
-    /// handle drops its cache and every table it retains, so the resident
-    /// tables are bounded by the handle's lifetime and the cache's
-    /// four-table strong-retention bound.
+    /// `Arc`.
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the table's build fails.
+    /// [`HaresError`] when the table's build fails or the handle is external.
     pub fn forcing_table(
         &self,
         key: &ForcingKey,
         build: impl FnOnce() -> Result<ForcingTable, HaresError>,
     ) -> Result<Arc<ForcingTable>, HaresError> {
-        self.forcing.get_or_build(key, build)
+        let file = self.file()?;
+        file.forcing.get_or_build(key, build)
     }
 
     /// The bounded lazy forcing grid for one `key`, built once per key and
@@ -622,13 +742,15 @@ impl ParsedWeather {
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the grid cannot be constructed.
+    /// [`HaresError`] when the grid cannot be constructed or the handle is
+    /// external.
     pub fn forcing_blocks(
         &self,
         key: &ForcingKey,
         build: impl FnOnce() -> Result<LazyForcingBlocks, HaresError>,
     ) -> Result<Arc<LazyForcingBlocks>, HaresError> {
-        self.forcing_blocks.get_or_build(key, build)
+        let file = self.file()?;
+        file.forcing_blocks.get_or_build(key, build)
     }
 }
 
@@ -719,6 +841,9 @@ fn parse_weather_str(
             );
             crate::resstock_csv::parse_resstock_csv_str(content, 0.0, 0.0, 0.0, 0.0)
         }
+        WeatherFormat::External => Err(crate::weather::WeatherError::Validation(
+            "external weather cannot be parsed from document content".to_string(),
+        )),
     }
 }
 
@@ -751,6 +876,12 @@ pub fn read_weather_meta_input(input: &WeatherInput) -> Result<WeatherMeta, Hare
                 HaresError::Io(format!("the weather input is not valid UTF-8: {err}"))
             })?;
             weather_meta_from_lines(&text, *format)
+        }
+        WeatherInput::External(config) => {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))?;
+            Ok(config.weather_meta())
         }
     }
 }
@@ -788,6 +919,9 @@ fn weather_meta_from_lines(
             dst_dates: WeatherDstDates::Absent,
             pressure_source: crate::weather::PressureSource::ElevationDerived,
         }),
+        WeatherFormat::External => Err(crate::weather::WeatherError::Validation(
+            "external weather has no weather document text".to_string(),
+        )),
     }
     .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))
 }
@@ -1543,9 +1677,6 @@ fn collect_tree_files(dir: &Path, relative: &str, out: &mut Vec<String>) -> std:
     Ok(())
 }
 
-/// The weather cache's key: the input's identity and the format a content
-/// input parses as.
-type WeatherCacheKey = (SourceIdentity, Option<WeatherFormat>);
 /// A schedule parse also depends on the weather's declared UTC offset when
 /// its timestamps are naive or generated from annual row indices.
 type ScheduleCacheKey = (SourceIdentity, u64);
@@ -2799,7 +2930,10 @@ mod tests {
             .resampled_grid(1, first_hour, start, typical)
             .expect("the internal grid stays lazy");
         assert!(grid.is_hourly_blocks());
-        assert_eq!(grid.len(), weather.series().len() * 3600);
+        assert_eq!(
+            grid.len(),
+            weather.series().expect("file weather").len() * 3600
+        );
         assert!(
             grid.estimated_materialized_bytes()
                 .is_some_and(|bytes| bytes > crate::weather::WEATHER_EAGER_LIMIT_BYTES),
@@ -2830,13 +2964,14 @@ mod tests {
             .resampled(3600, first_hour, start, typical)
             .expect("the same-step request resamples");
         assert!(
-            Arc::ptr_eq(&weather.series(), &same_step),
+            Arc::ptr_eq(&weather.series().expect("file weather"), &same_step),
             "a request at the file's own step shares the source series"
         );
 
         // A zero step fails closed with the full resample's own error.
         let direct = weather
             .series()
+            .expect("file weather")
             .resample(0, first_hour, start, typical)
             .expect_err("a zero step is an error");
         let via_handle = weather
@@ -2858,7 +2993,7 @@ mod tests {
             .expect("the weather resamples");
         let no_stamps = ParsedWeather::from_series((*resampled).clone());
         assert!(
-            no_stamps.series().stamps.is_empty(),
+            no_stamps.series().expect("file weather").stamps.is_empty(),
             "a resampled series carries no stamps"
         );
         let err = no_stamps
@@ -2962,7 +3097,7 @@ mod tests {
             crate::resstock_csv::parse_resstock_csv_str(&content, 1609.0, 39.7, -105.0, -7.0)
                 .expect("the direct parse succeeds");
 
-        let handle = handle.series();
+        let handle = handle.series().expect("file weather");
         assert_eq!(handle.opaque_sky_cover.len(), direct.opaque_sky_cover.len());
         for (i, (from_handle, from_direct)) in handle
             .opaque_sky_cover

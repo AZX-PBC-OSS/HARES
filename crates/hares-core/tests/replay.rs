@@ -14,7 +14,8 @@ use arrow::record_batch::RecordBatch;
 use hares_core::replay;
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, RunResult, derive_dwelling_rng, rng};
 use hares_input::{
-    DefaultsSource, GridServiceConfig, InputSource, SimulationConfig, WeatherFormat, WeatherInput,
+    AnnualClimateSummary, DefaultsSource, ExternalWeatherConfig, FieldSource, GridServiceConfig,
+    InputSource, SimulationConfig, SiteLocation, WeatherFormat, WeatherInput, WeatherTick,
 };
 use hares_types::{GridState, HaresError, ReplayBlocker};
 use serde_json::json;
@@ -1685,4 +1686,60 @@ mod construction_pins {
         assert_eq!(rng::RNG_STREAM_DWELLING, 0);
         assert_eq!(rng::RNG_STREAM_EV_DRIVER_BASE, 1);
     }
+}
+
+/// A recorded script drives a run's external inputs, but file-free external
+/// weather supplies per-step ticks no manifest carries: the export must still
+/// refuse it with the external-input blocker instead of writing a manifest
+/// whose weather cannot replay.
+#[test]
+fn external_weather_run_with_script_is_still_not_replayable() {
+    let fixture = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let sim_config = SimulationConfig::from_toml(
+        r#"
+start_time = "2023-01-01T00:00:00-07:00"
+duration = 3600
+time_res = 3600
+master_seed = 0
+warmup = "disabled"
+"#,
+    )
+    .expect("the sim config parses");
+    let site = SiteLocation {
+        latitude_deg: 39.74,
+        longitude_deg: -105.0,
+        elevation_m: 1609.0,
+        utc_offset_h: -7.0,
+        latitude_source: FieldSource::CallerOverride,
+        longitude_source: FieldSource::CallerOverride,
+        elevation_source: FieldSource::CallerOverride,
+        utc_offset_source: FieldSource::CallerOverride,
+    };
+    let external = ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0));
+    let mut dwelling = Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("building.xml")),
+        schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
+        weather: WeatherInput::External(external),
+        defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 1, None),
+    })
+    .expect("the external dwelling builds");
+    dwelling.record_script("external-study", [9u8; 32]);
+    let ts = dwelling.current_timestamp_unix_s();
+    dwelling
+        .step_with_weather(Some(WeatherTick::new(ts, 5.0, 0.5, 0.0, 0.0, 0.0, 2.0)))
+        .expect("the external step succeeds");
+    let result = dwelling.finish().expect("the run finishes");
+    let export = tempfile::tempdir().expect("the export directory");
+    let err = result
+        .export_replay(export.path())
+        .expect_err("external weather cannot export for replay");
+    assert!(
+        matches!(
+            err,
+            HaresError::NotReplayable { ref blockers }
+                if blockers.contains(&ReplayBlocker::ExternalInput)
+        ),
+        "the refusal carries the external-input blocker: {err:?}"
+    );
 }

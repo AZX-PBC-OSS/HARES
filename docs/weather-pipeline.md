@@ -9,9 +9,9 @@ per-timestep environmental state to equipment and solvers.
 
 ```
 hares-input/src/
-├── cache.rs            Bounded single-flight cache shared by weather and forcing grids
+|-- cache.rs            Bounded single-flight cache shared by weather and forcing grids
 ├── epw.rs              EPW file parser, sky temp, ground temp models
-├── forcing.rs          Surface-independent forcing table and lazy block builder
+|-- forcing.rs          Surface-independent forcing table and lazy block builder
 ├── psm3.rs             NREL PSM3/NSRDB CSV parser (5/15/30/60-min native solar)
 └── weather.rs          WeatherTimeSeries, WeatherFormat dispatch, resampling
 

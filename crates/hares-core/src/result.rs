@@ -364,6 +364,10 @@ impl RunResult {
     /// exact replay. A script whose run applied no external input leaves
     /// an export the configuration alone replays, and it loads.
     ///
+    /// File-free external weather is the exception: it is never exported,
+    /// even with a recorded script, because the per-step `WeatherTick`
+    /// values are not carried by the manifest.
+    ///
     /// # Errors
     ///
     /// [`HaresError::NotReplayable`] naming every recorded blocker, or

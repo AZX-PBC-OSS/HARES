@@ -271,8 +271,11 @@ fn a_seed_swap_moves_the_schedule_and_nothing_else() {
         "the swap must re-derive the schedule for the weather pin to mean \
          anything"
     );
-    let parent = blueprint.resampled_weather();
-    let reseeded = rebuilt.blueprint().resampled_weather();
+    let parent = blueprint.resampled_weather().expect("file weather");
+    let reseeded = rebuilt
+        .blueprint()
+        .resampled_weather()
+        .expect("file weather");
     assert_eq!(
         parent.len(),
         reseeded.len(),

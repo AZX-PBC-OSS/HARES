@@ -15,7 +15,7 @@ use hares_types::DstWindow;
 use crate::epw::DesignConditions;
 use crate::epw::{SkyTempModel, compute_sky_temp_c};
 
-/// Supported weather file formats.
+/// Supported weather input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WeatherFormat {
@@ -32,6 +32,9 @@ pub enum WeatherFormat {
     /// Reference: Wilcox & Marion (2008), NREL/TP-581-43156.
     /// <https://docs.nlr.gov/docs/fy08osti/43156.pdf>
     Tmy3,
+    /// File-free external weather: per-tick values and a site climate
+    /// summary, with no weather document read.
+    External,
 }
 
 /// Whether the run treats the weather file as a typical (TMY-style) year
@@ -379,6 +382,9 @@ pub fn read_weather_meta(path: impl AsRef<Path>) -> Result<WeatherMeta, WeatherE
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::ElevationDerived,
         }),
+        WeatherFormat::External => Err(WeatherError::Validation(
+            "external weather has no weather file header".to_string(),
+        )),
     }
 }
 
@@ -408,6 +414,9 @@ pub fn parse_weather(path: impl AsRef<Path>) -> Result<WeatherTimeSeries, Weathe
             );
             crate::resstock_csv::parse_resstock_csv(path, 0.0, 0.0, 0.0, 0.0)
         }
+        WeatherFormat::External => Err(WeatherError::Validation(
+            "external weather has no weather file to parse".to_string(),
+        )),
     }
 }
 
@@ -459,6 +468,9 @@ pub fn parse_weather_with_location(
             longitude,
             timezone_offset_h,
         ),
+        WeatherFormat::External => Err(WeatherError::Validation(
+            "external weather has no weather file to parse".to_string(),
+        )),
     }?;
 
     // Coordinate mismatch warning for formats with embedded location metadata.

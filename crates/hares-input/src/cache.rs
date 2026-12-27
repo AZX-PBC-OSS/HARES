@@ -487,7 +487,7 @@ mod tests {
         for key in [2u64, 3] {
             drop(
                 cache
-                    .get_or_build(&key, || Ok::<u64, ()>(u64::from(key)))
+                    .get_or_build(&key, || Ok::<u64, ()>(key))
                     .expect("a transient value"),
             );
         }

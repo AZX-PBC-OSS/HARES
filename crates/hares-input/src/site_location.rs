@@ -107,7 +107,7 @@ const UTC_OFFSET_MISMATCH_THRESHOLD_H: f64 = 0.5;
 const DEGREES_PER_HOUR: f64 = 15.0;
 
 /// Where a single resolved field's value came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FieldSource {
     /// An explicit caller-supplied override.
     CallerOverride,
@@ -347,7 +347,7 @@ impl SiteLocationOverride {
 /// Latitude, longitude, and UTC offset are always populated (the resolver
 /// guarantees a value via the longitude fallback). Elevation defaults to sea
 /// level when no source provides it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SiteLocation {
     pub latitude_deg: f64,
     pub longitude_deg: f64,

@@ -29,6 +29,7 @@ fn weather_arg(obj: &Bound<'_, PyAny>) -> PyResult<WeatherInput> {
                 content: Arc::clone(content),
                 format: *format,
             },
+            WeatherInput::External(config) => WeatherInput::External(config.clone()),
         });
     }
     if let Ok((text, format)) = obj.extract::<(String, String)>() {

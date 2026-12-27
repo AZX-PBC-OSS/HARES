@@ -1563,7 +1563,12 @@ fn lazy_forcing_counts_completed_blocks_not_grid_construction() {
         .expect("the schedule resamples");
     let building = shared.hpxml.building();
     let manager = hares_core::EnvironmentManager::new_with_options(
-        shared.weather.series().as_ref().clone(),
+        shared
+            .weather
+            .series()
+            .expect("file weather")
+            .as_ref()
+            .clone(),
         schedule,
         &building,
         std::time::Duration::from_secs(1),

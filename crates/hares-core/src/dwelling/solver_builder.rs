@@ -16,7 +16,10 @@ use hares_envelope::{
     WindowSolarProperties, assemble_building_rc_with_schur_targets, derive_zone_capacitances,
     skin_rad_coupling,
 };
-use hares_input::{Building, DefaultsStore, EquipmentSpec, SimulationConfig, WeatherTimeSeries};
+use hares_input::{
+    Building, DefaultsStore, EquipmentSpec, ExternalWeatherConfig, SimulationConfig,
+    WeatherTimeSeries,
+};
 use hares_physics::constants::CP_DRY_AIR_J_KG_K;
 #[cfg(feature = "observe")]
 use hares_physics::film_coefficients::{SurfaceRoughness, film_resistances};
@@ -1188,6 +1191,34 @@ pub(crate) fn daily_weather_history(
         days,
         start_day_of_year,
         is_annual,
+    })
+}
+
+/// The weather averages of a file-free external weather source: the
+/// explicit climate summary supplies the ambient, ground and wind averages,
+/// and the ASHRAE 62.2 weather and shielding factor is required whenever the
+/// building's ventilation needs it, failing closed when absent.
+pub(crate) fn compute_external_weather_averages(
+    config: &ExternalWeatherConfig,
+    building: &Building,
+) -> Result<WeatherAverages> {
+    let wsf = if building.zones.iter().any(needs_wsf) {
+        Some(config.climate.ashrae_622_wsf.ok_or_else(|| {
+            HaresError::Dwelling(
+                "external weather requires annual climate `ashrae_622_wsf` because the \
+                 building's ventilation (a vented crawlspace or attic SLA/ACH) needs the \
+                 ASHRAE 62.2 weather and shielding factor"
+                    .to_string(),
+            )
+        })?)
+    } else {
+        None
+    };
+    Ok(WeatherAverages {
+        avg_wind_m_s: config.climate.annual_mean_wind_speed_m_s,
+        avg_ambient_c: config.climate.annual_mean_temp_c,
+        avg_ground_c: config.climate.annual_mean_temp_c,
+        wsf,
     })
 }
 

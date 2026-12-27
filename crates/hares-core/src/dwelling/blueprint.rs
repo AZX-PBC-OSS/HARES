@@ -14,7 +14,9 @@ use hares_input::{
 use hares_output::Catalogue;
 use hares_types::{DstWindow, ElectricalService, EndUse, HaresError, ServicePhase, Warning};
 
-use super::solver_builder::{WeatherAverages, compute_weather_averages};
+use super::solver_builder::{
+    WeatherAverages, compute_external_weather_averages, compute_weather_averages,
+};
 use crate::clock::DstRule;
 use crate::derive_dwelling_rng_scenario;
 use crate::dwelling::{DwellingConfig, DwellingSettings, WarningLog};
@@ -44,7 +46,7 @@ pub struct DwellingBlueprint {
     /// wholesale, otherwise a single HPXML service panel supplies its ampacity
     /// and topology.
     pub(super) electrical_service: ElectricalService,
-    pub(super) resampled_weather: Arc<hares_input::ResampledWeather>,
+    pub(super) resampled_weather: Option<Arc<hares_input::ResampledWeather>>,
     pub(super) resampled_schedule: Arc<hares_input::ScheduleTimeSeries>,
     pub(super) weather_avgs: WeatherAverages,
     /// Daily weather history for Kiva ground-domain initialization, derived
@@ -794,10 +796,11 @@ impl DwellingBlueprint {
     }
 
     /// The weather grid resampled to the blueprint's step, shared with
-    /// every blueprint at the same resolution over the same weather file.
+    /// every blueprint at the same resolution over the same weather file;
+    /// `None` for a file-free external-weather blueprint.
     #[must_use]
-    pub fn resampled_weather(&self) -> Arc<hares_input::ResampledWeather> {
-        Arc::clone(&self.resampled_weather)
+    pub fn resampled_weather(&self) -> Option<Arc<hares_input::ResampledWeather>> {
+        self.resampled_weather.as_ref().map(Arc::clone)
     }
 
     /// The schedule resampled to the blueprint's step.
@@ -1083,12 +1086,23 @@ impl DwellingBlueprintBuilder {
             .validate()
             .map_err(|err| HaresError::Io(err.to_string()))?;
         let mut inputs = diversify_generated_schedule(inputs, &settings)?;
+        if inputs.weather.is_external() && settings.sim_config.warmup.config().is_some() {
+            return Err(HaresError::Dwelling(
+                "external weather supports warmup = \"disabled\" only: a warm-up replay \
+                 needs a repeatable weather series, which a file-free external source does \
+                 not carry"
+                    .to_string(),
+            ));
+        }
         let building = inputs.hpxml.building();
-        let site_location = resolve_site_location(
-            &building.site,
-            inputs.weather.meta(),
-            &settings.sim_config.site_location,
-        );
+        let site_location = match inputs.weather.external_config() {
+            Some(config) => config.site_location,
+            None => resolve_site_location(
+                &building.site,
+                inputs.weather.meta(),
+                &settings.sim_config.site_location,
+            ),
+        };
 
         // The blueprint's construction-time warnings, in report order: the
         // HPXML parse warnings first, then the climate zone resolution's,
@@ -1169,10 +1183,8 @@ impl DwellingBlueprintBuilder {
         // the day is not simulated (the weather-year rule's Feb 29 skip
         // depends on the weather file, which SimulationConfig::validate
         // does not see), so the run cannot start there.
-        if settings
-            .sim_config
-            .weather_year
-            .skips_feb29(&inputs.weather.series())
+        if let Some(series) = inputs.weather.series()
+            && settings.sim_config.weather_year.skips_feb29(&series)
         {
             let start_date = settings.sim_config.start_time.naive_local().date();
             if start_date.month() == 2 && start_date.day() == 29 {
@@ -1182,6 +1194,15 @@ impl DwellingBlueprintBuilder {
                      simulate that day, so the run cannot start on it"
                 )));
             }
+        }
+        if let Some(config) = inputs.weather.external_config() {
+            config
+                .resolve_initial_weather(local_start.timestamp())
+                .map_err(|err| {
+                    HaresError::Dwelling(format!(
+                        "external weather initial state is invalid: {err}"
+                    ))
+                })?;
         }
 
         let mut equipment_specs = resolve_equipment(
@@ -1466,10 +1487,10 @@ impl DwellingBlueprintBuilder {
 
         let mut inputs = inputs;
         if inputs.schedule.was_generated() {
-            let skip_feb29 = settings
-                .sim_config
-                .weather_year
-                .skips_feb29(&inputs.weather.series());
+            let skip_feb29 = inputs
+                .weather
+                .series()
+                .is_some_and(|series| settings.sim_config.weather_year.skips_feb29(&series));
             let tail = generated_schedule_tail(
                 dst_rule,
                 local_start,
@@ -1491,12 +1512,15 @@ impl DwellingBlueprintBuilder {
             &inputs.schedule.schedule(),
             &building.unavailable_periods,
         )?;
-        let resampled_weather = inputs.weather.resampled_grid(
-            step_secs,
-            settings.sim_config.first_hour_interpolation,
-            settings.sim_config.start_time.naive_local(),
-            settings.sim_config.weather_year,
-        )?;
+        let resampled_weather = match &inputs.weather.external_config() {
+            Some(_) => None,
+            None => Some(inputs.weather.resampled_grid(
+                step_secs,
+                settings.sim_config.first_hour_interpolation,
+                settings.sim_config.start_time.naive_local(),
+                settings.sim_config.weather_year,
+            )?),
+        };
         let resampled_schedule = Arc::new(
             inputs
                 .schedule
@@ -1504,16 +1528,28 @@ impl DwellingBlueprintBuilder {
                 .resample(step_secs)
                 .map_err(|err| HaresError::Io(format!("schedule resample failed: {err}")))?,
         );
-        // The averages over the file's own step, the same series the
-        // single-dwelling parse averaged.
-        let weather_avgs = compute_weather_averages(&inputs.weather.series(), &building)?;
-        let daily_weather_history = super::solver_builder::daily_weather_history(
-            &inputs.weather.series(),
-            &building,
-            settings.sim_config.weather_year,
-            settings.sim_config.start_time.naive_local().date(),
-        )?;
-        let design_conditions = inputs.weather.series().design_conditions;
+        let (weather_avgs, daily_weather_history, design_conditions) =
+            if let Some(external) = inputs.weather.external_config() {
+                (
+                    compute_external_weather_averages(external, &building)?,
+                    super::solver_builder::DailyWeatherHistory::default(),
+                    None,
+                )
+            } else {
+                let series = inputs.weather.series().ok_or_else(|| {
+                    HaresError::Io("the weather handle carries no file series".to_string())
+                })?;
+                (
+                    compute_weather_averages(&series, &building)?,
+                    super::solver_builder::daily_weather_history(
+                        &series,
+                        &building,
+                        settings.sim_config.weather_year,
+                        settings.sim_config.start_time.naive_local().date(),
+                    )?,
+                    series.design_conditions,
+                )
+            };
         let rng = derive_dwelling_rng_scenario(
             settings.sim_config.master_seed,
             settings.sim_config.scenario_seed,
@@ -1763,6 +1799,9 @@ pub fn site_offset_from_inputs(
     weather: &WeatherInput,
     override_location: &hares_input::SiteLocationOverride,
 ) -> Result<FixedOffset, HaresError> {
+    if let Some(config) = weather.external_config() {
+        return checked_offset(config.site_location.utc_offset_h);
+    }
     let site = hares_input::read_site_input(hpxml)
         .map_err(|err| HaresError::Io(format!("HPXML site read failed: {err}")))?;
     let weather_meta = hares_input::read_weather_meta_input(weather)
@@ -1821,6 +1860,12 @@ pub fn site_offset_cached_with_diagnostics(
     weather: &WeatherInput,
     override_location: &hares_input::SiteLocationOverride,
 ) -> SiteOffsetResolution {
+    if let Some(config) = weather.external_config() {
+        return SiteOffsetResolution {
+            offset: checked_offset(config.site_location.utc_offset_h),
+            diagnostics: Vec::new(),
+        };
+    }
     let site = match cache.site(hpxml) {
         Ok(site) => site,
         Err(err) => {

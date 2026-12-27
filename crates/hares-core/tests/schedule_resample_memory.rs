@@ -247,14 +247,20 @@ fn same_step_actual_weather_cache_hits_allocate_nothing() {
     let first = weather
         .resampled(3600, FirstHour::Hour24, start, WeatherYear::Actual)
         .expect("the actual-year series resolves");
-    assert!(Arc::ptr_eq(&weather.series(), &first));
+    assert!(Arc::ptr_eq(
+        &weather.series().expect("file weather"),
+        &first
+    ));
 
     let (_, calls, ()) = measured(|| {
         for _ in 0..3 {
             let series = weather
                 .resampled(3600, FirstHour::Hour24, start, WeatherYear::Actual)
                 .expect("the cached actual-year series resolves");
-            assert!(Arc::ptr_eq(&weather.series(), &series));
+            assert!(Arc::ptr_eq(
+                &weather.series().expect("file weather"),
+                &series
+            ));
         }
     });
     assert_eq!(
@@ -385,15 +391,14 @@ fn full_year_one_second_build_is_compact_lazy_and_bounded() {
             error.to_string().contains("64 MiB"),
             "the eager hatch names its limit: {error}"
         );
-        let grid = weather
+        weather
             .resampled_grid(
                 1,
                 FirstHour::Hour24,
                 start.naive_local(),
                 WeatherYear::Typical,
             )
-            .expect("the lazy grid resolves");
-        grid
+            .expect("the lazy grid resolves")
     });
     assert!(grid.is_hourly_blocks());
     println!("full-year 1 s weather grid: {weather_bytes} bytes");
@@ -436,7 +441,12 @@ fn full_year_one_second_build_is_compact_lazy_and_bounded() {
         settings: DwellingSettings::new(sim_config, None, 1, None),
     };
     let blueprint = DwellingBlueprint::from_config(config).expect("the full-year blueprint builds");
-    assert!(blueprint.resampled_weather().is_hourly_blocks());
+    assert!(
+        blueprint
+            .resampled_weather()
+            .expect("file weather")
+            .is_hourly_blocks()
+    );
     let (dwelling_bytes, _, mut dwelling) =
         measured(|| blueprint.build().expect("the dwelling builds"));
     println!("full-year 1 s dwelling build: {dwelling_bytes} bytes");

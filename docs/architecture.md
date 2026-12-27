@@ -759,28 +759,30 @@ Time-series data is stored column-major with O(1) per-field access:
 // canonical resampled row (materialized or computed from a lazy hourly block)
 let weather_row = resampled_weather.row_at(weather_idx);
 
-// Schedule: one Vec<f64> per column, indexed by timestep
-let schedule_values = self.schedule.columns
-    .iter()
-    .map(|col| col[schedule_idx])  // direct index, no iteration over unused steps
-    .collect::<Vec<_>>();          // single small allocation (~20 columns)
+// Schedule: source columns stay allocated; the retained payload is refilled
+let schedule_payload = state.domains.schedule.payload_mut();
+schedule_payload.clear();
+schedule_payload.extend(self.schedule.columns.iter().map(|col| col.get(held_row)));
 ```
 
 - Weather fields (dry-bulb, humidity, irradiance, wind) are separate contiguous arrays for cache locality; sub-hourly runs cache at most four 900-row lazy weather blocks and four 900-row lazy forcing blocks per grid
-- Schedule values produce one small `Vec` per timestep (unavoidable for `EnvironmentState` construction); generated sub-hour schedules store compact hourly rows and expand through zero-order hold
-- Annual weather wraps via `(step + offset) % len` for multi-year simulations
+- Schedule values refill one retained payload `Vec` per timestep; generated sub-hour schedules store compact hourly rows and expand through zero-order hold
+- Typical-year weather wraps through the source's calendar addressing for multi-year simulations; actual-year runs enforce the file's dated coverage
 
 ### Solar Irradiance: Lazy per-Surface Computation
 
-Perez tilted irradiance is computed **only for surfaces defined in this building**, not all possible orientations:
+Perez tilted irradiance is computed **only for surfaces defined in this building**, not all possible orientations. The projection plan evaluates each unique orientation once, scatters it to the building's surfaces, and reuses the irradiance allocation through a buffer swap:
 
 ```rust
-let solar_irradiance = self.surfaces.iter()
-    .map(|s| perez_tilted_irradiance(s.surface_id, ghi, dni, dhi, ...))
-    .collect();
+self.solar_irradiance_buf.clear();
+// Evaluate the plan's unique orientations and push each surface's projection.
+std::mem::swap(
+    &mut state.weather.solar_irradiance,
+    &mut self.solar_irradiance_buf,
+);
 ```
 
-The thermal solver then iterates only these surfaces, looking up each surface's input index in a pre-built `HashMap<SurfaceId, usize>`.
+The thermal solver then iterates only these surfaces through the pre-built projection plan.
 
 ### Pre-Computed Config Indices
 
@@ -849,9 +851,9 @@ heap allocations and never rebuilds the A-matrix.
 | Thermal solver `last_u` | 1x DVector | 0 (clone_from reuses capacity) |
 | Thermal solver `latent_buf` | 1x HashMap | 0 (take + clear) |
 | Port accumulators | 1x per zone/loop | 0 (zero in-place) |
-| Weather/forcing lookup | source columns at parse time; bounded lazy block caches | 0 (direct read or cached block row) |
-| Schedule payload | column Vecs at parse time | 1x small Vec (~20 elements) |
-| Solar irradiance | surface list at init | 1x Vec (n_surfaces, typically 4-8) |
+| Weather/forcing lookup | source columns at parse time; bounded lazy block caches | 0 on cache hits; bounded block builds on misses |
+| Schedule payload | column Vecs and retained domain payload | 0 in steady state (clear + extend reuses capacity) |
+| Solar irradiance | surface list and projection plan at init | 0 in steady state (buffer swap) |
 | Config index maps | HashMaps at init | 0 (read-only) |
 
 ---
@@ -863,7 +865,7 @@ heap allocations and never rebuilds the A-matrix.
 3. **Stage-ordered execution** -- Causal ordering (Independent -> Electrical -> Thermal -> Envelope Resolution) prevents circular dependencies
 4. **Capability-gated control** -- Control signals are type-safe and validated against equipment capabilities before dispatch
 5. **SI units internally** -- All physics computed in SI (W, kg/s, K, m); unit conversions only at I/O boundaries
-6. **Zero hot-path allocation** -- Pre-allocated buffer swap, fixed-size stack arrays, column-major indexed lookup, lazy per-surface computation
+6. **Zero steady-state hot-path allocation** -- Pre-allocated buffer swap, fixed-size stack arrays, column-major indexed lookup, lazy per-surface computation
 7. **Deterministic & checkpointable** -- ChaCha8 RNG seeding, postcard-serializable equipment state, full checkpoint/restore support
 8. **Extensible solvers** -- Custom `DomainSolver` implementations can be registered at runtime without modifying core
 9. **Fleet parallelism** -- Dwelling simulation state is independent; Rayon enables parallel scaling across cores. Parsed inputs and bounded weather/forcing caches may be shared across dwellings and are synchronized

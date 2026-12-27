@@ -27,6 +27,27 @@ use crate::weather::{
 
 const EXPECTED_RECORDS_STANDARD: usize = 8760;
 const EXPECTED_RECORDS_LEAP: usize = 8784;
+
+/// Physical observation bounds shared by file parsers and external ticks.
+pub(crate) const DRY_BULB_MIN_C: f64 = -60.0;
+pub(crate) const DRY_BULB_MAX_C: f64 = 55.0;
+pub(crate) const RELATIVE_HUMIDITY_MIN: f64 = 0.0;
+pub(crate) const RELATIVE_HUMIDITY_MAX: f64 = 1.0;
+pub(crate) const RELATIVE_HUMIDITY_MIN_PCT: f64 = RELATIVE_HUMIDITY_MIN * 100.0;
+pub(crate) const RELATIVE_HUMIDITY_MAX_PCT: f64 = RELATIVE_HUMIDITY_MAX * 100.0;
+pub(crate) const GHI_MIN_W_M2: f64 = 0.0;
+pub(crate) const GHI_MAX_W_M2: f64 = 1500.0;
+pub(crate) const DNI_MIN_W_M2: f64 = 0.0;
+pub(crate) const DNI_MAX_W_M2: f64 = 1100.0;
+pub(crate) const DHI_MIN_W_M2: f64 = 0.0;
+pub(crate) const DHI_MAX_W_M2: f64 = 800.0;
+pub(crate) const WIND_SPEED_MIN_M_S: f64 = 0.0;
+pub(crate) const WIND_SPEED_MAX_M_S: f64 = 60.0;
+pub(crate) const PRESSURE_MIN_KPA: f64 = 60.0;
+pub(crate) const PRESSURE_MAX_KPA: f64 = 110.0;
+pub(crate) const OPAQUE_SKY_COVER_MIN: f64 = 0.0;
+pub(crate) const OPAQUE_SKY_COVER_MAX: f64 = 10.0;
+
 const LOCATION_MIN_FIELDS: usize = 10;
 const DATA_PERIOD_MIN_FIELDS: usize = 3;
 const EPW_RECORD_MIN_FIELDS: usize = 24;
@@ -253,7 +274,7 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
         }
 
         let dry_bulb_value = parse_f64(fields[IDX_DRY_BULB_C], row, "dry_bulb_c")?;
-        if !(-60.0..=55.0).contains(&dry_bulb_value) {
+        if !(DRY_BULB_MIN_C..=DRY_BULB_MAX_C).contains(&dry_bulb_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row}: dry bulb out of range [-60, 55] C: {dry_bulb_value}"
             )));
@@ -269,14 +290,14 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
         let rel_humidity_value = parse_f64(fields[IDX_REL_HUMIDITY_PCT], row, "rel_humidity_pct")?;
 
         let pressure_value = parse_f64(fields[IDX_PRESSURE_PA], row, "pressure_pa")? / 1000.0;
-        if !(60.0..=110.0).contains(&pressure_value) {
+        if !(PRESSURE_MIN_KPA..=PRESSURE_MAX_KPA).contains(&pressure_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row}: pressure out of range [60, 110] kPa: {pressure_value}"
             )));
         }
 
         let ghi_value = parse_f64(fields[IDX_GHI_W_M2], row, "ghi_w_m2")?;
-        if !(0.0..=1500.0).contains(&ghi_value) {
+        if !(GHI_MIN_W_M2..=GHI_MAX_W_M2).contains(&ghi_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row}: GHI out of range [0, 1500] W/m^2: {ghi_value}"
             )));
@@ -287,7 +308,7 @@ pub(crate) fn parse_epw_str(contents: &str) -> Result<WeatherTimeSeries, Weather
 
         let wind_dir_value = parse_f64(fields[IDX_WIND_DIR_DEG], row, "wind_dir_deg")?;
         let wind_speed_value = parse_f64(fields[IDX_WIND_SPEED_M_S], row, "wind_speed_m_s")?;
-        if !(0.0..=60.0).contains(&wind_speed_value) {
+        if !(WIND_SPEED_MIN_M_S..=WIND_SPEED_MAX_M_S).contains(&wind_speed_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row}: wind speed out of range [0, 60] m/s: {wind_speed_value}"
             )));
@@ -1040,7 +1061,10 @@ pub(crate) const MAX_HORIZONTAL_INFRARED_W_M2: f64 = 700.0;
 ///
 /// Cite: EnergyPlus WeatherManager.cc:121–130 (SkyTempModel enum), 3191–3217
 /// (CalcSkyEmissivity), 6699–6892 (WeatherProperty:SkyTemperature parsing).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
 pub enum SkyTempModel {
     /// Clark & Allen (1978) — EnergyPlus default.
     /// ε_clear = 0.787 + 0.764 × ln(T_dp_K / 273.15)

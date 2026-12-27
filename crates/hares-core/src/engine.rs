@@ -68,6 +68,13 @@ impl SimulationEngine {
     /// typed error: an `InvariantViolation` from the simulation reaches
     /// the caller as that value, unchanged.
     pub fn run(&self, config: DwellingConfig) -> Result<Arc<RunResult>, HaresError> {
+        if config.weather.is_external() {
+            return Err(HaresError::Simulation(
+                "the simulation engine cannot run a file-free external-weather dwelling: \
+                 step it with Dwelling::step_with_weather(Some(tick))"
+                    .to_string(),
+            ));
+        }
         validate_input_paths(&config)?;
 
         let run_started = Instant::now();
@@ -122,6 +129,13 @@ impl SimulationEngine {
         dwelling: &mut Dwelling,
         _sim_config: &SimulationConfig,
     ) -> Result<Arc<RunResult>, HaresError> {
+        if dwelling.is_external_weather() {
+            return Err(HaresError::Simulation(
+                "the simulation engine cannot run a file-free external-weather dwelling: \
+                 step it with Dwelling::step_with_weather(Some(tick))"
+                    .to_string(),
+            ));
+        }
         self.run_finalisation(dwelling)
     }
 

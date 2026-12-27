@@ -367,7 +367,7 @@ pub(crate) enum ScheduleArg {
 
 #[derive(Clone)]
 pub(crate) enum WeatherArg {
-    Source(WeatherInput),
+    Source(Box<WeatherInput>),
     Parsed(Arc<ParsedWeather>),
 }
 
@@ -406,7 +406,7 @@ impl WeatherArg {
     /// The weather record the dwelling config stores.
     pub(crate) fn into_record(self) -> WeatherInput {
         match self {
-            Self::Source(source) => source,
+            Self::Source(source) => *source,
             Self::Parsed(handle) => handle.record().clone(),
         }
     }
@@ -503,7 +503,9 @@ pub(crate) fn weather_arg(obj: &Bound<'_, PyAny>) -> PyResult<WeatherArg> {
     let path: String = obj
         .extract()
         .map_err(|_| PyValueError::new_err("weather must be a path or a ParsedWeather"))?;
-    Ok(WeatherArg::Source(WeatherInput::Path(path.into())))
+    Ok(WeatherArg::Source(Box::new(WeatherInput::Path(
+        path.into(),
+    ))))
 }
 
 /// The `defaults` argument: a path string or a `ParsedDefaults`. `None`

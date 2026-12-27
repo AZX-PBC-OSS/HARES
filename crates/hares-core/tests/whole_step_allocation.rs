@@ -2337,3 +2337,85 @@ flow_schedule_m3_s = [{schedule}]
          allocated {allocations} times over 24 steps"
     );
 }
+
+/// A file-free external-weather dwelling stepped through the one-shot
+/// `step_into_with_weather` path allocates nothing in steady state.
+#[test]
+fn the_external_weather_step_allocates_nothing_in_steady_state() {
+    use hares_input::{
+        AnnualClimateSummary, DefaultsSource, ExternalWeatherConfig, InputSource, SimulationConfig,
+        SiteLocationOverride, WeatherInput, WeatherTick,
+    };
+
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = root.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let weather_path = fixture.join("weather.epw");
+    let building =
+        hares_input::parse_hpxml(&fixture.join("building.xml")).expect("the fixture HPXML parses");
+    let weather = hares_input::parse_weather(&weather_path).expect("the fixture EPW parses");
+    let site = hares_input::resolve_site_location(
+        &building.site,
+        &weather.meta,
+        &SiteLocationOverride::default(),
+    );
+    let start =
+        chrono::DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("start time");
+    let sim_config = SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::Off,
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: start,
+        duration: chrono::Duration::hours(16),
+        time_res: chrono::Duration::seconds(900),
+        reports: Vec::new(),
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 10_000,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: hares_input::FirstHour::Hour24,
+        weather_year: hares_input::WeatherYear::Typical,
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    };
+    let external = ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0));
+    let mut dwelling = Dwelling::from_config(DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("building.xml")),
+        schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
+        weather: WeatherInput::External(external),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 1, None),
+    })
+    .expect("the external dwelling builds");
+    let mut step_result = StepResult::default();
+    for step in 0..32usize {
+        let ts = start.timestamp() + i64::try_from(step).expect("step fits") * 900;
+        let tick = WeatherTick::new(ts, 5.0, 0.5, 0.0, 0.0, 0.0, 2.0);
+        dwelling
+            .step_into_with_weather(Some(tick), &mut step_result)
+            .unwrap_or_else(|err| panic!("external warm-in step {step} must succeed: {err:?}"));
+    }
+    let before = thread_allocations().expect("the counting allocator is installed");
+    for step in 32..64usize {
+        let ts = start.timestamp() + i64::try_from(step).expect("step fits") * 900;
+        let tick = WeatherTick::new(ts, 5.0, 0.5, 0.0, 0.0, 0.0, 2.0);
+        dwelling
+            .step_into_with_weather(Some(tick), &mut step_result)
+            .unwrap_or_else(|err| panic!("external asserted step {step} must succeed: {err:?}"));
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the external-weather step allocated {} times over 32 steady-state steps",
+        after - before,
+    );
+}
