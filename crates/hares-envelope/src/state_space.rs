@@ -1,5 +1,7 @@
 //! State-space representation with ZOH discretization and per-step coupling support.
 
+use std::sync::Arc;
+
 use nalgebra::linalg::LU;
 use nalgebra::{Complex, DMatrix, DVector, Dyn};
 use serde::{Deserialize, Serialize};
@@ -118,6 +120,7 @@ pub struct ColumnCoupling {
 impl ColumnCoupling {
     /// Validates this coupling's bounds and finite values, reporting `index`
     /// as its position in the caller's coupling list.
+    #[inline(always)]
     pub(crate) fn validate(&self, index: usize, state_dim: usize, input_dim: usize) -> Result<()> {
         if self.state_idx >= state_dim {
             return Err(StateSpaceError::CouplingStateIndexOutOfBounds {
@@ -255,7 +258,14 @@ pub struct StateSpaceModel {
     b_zero_reusable: bool,
     /// Construction-time zero input for the allocation-free dense fallback.
     u_zero: DVector<f64>,
+    /// Per input column, the single state row whose `B_eff` entry is nonzero,
+    /// or `NO_SINGLE_NONZERO_ROW` when the column has zero or multiple nonzero
+    /// rows. Shared across clones so cloning a model does not duplicate the row-index slice.
+    single_nonzero_b_row: Arc<[usize]>,
 }
+
+/// Sentinel for a `B_eff` column without exactly one nonzero state row.
+const NO_SINGLE_NONZERO_ROW: usize = usize::MAX;
 
 /// Precomputes the zero-operand state/input products and dense-fallback
 /// operand for a model's immutable matrices. A finite, non-empty `B` can add
@@ -272,6 +282,29 @@ fn precompute_zero_operand_products(
     b_eff.mul_to(&u_zero, &mut b_zero);
     let b_zero_reusable = b_eff.ncols() > 0 && b_eff.iter().all(|v| v.is_finite());
     (n_zero, b_zero, b_zero_reusable, u_zero)
+}
+
+fn single_nonzero_b_rows(b_eff: &DMatrix<f64>) -> Arc<[usize]> {
+    let mut rows = vec![NO_SINGLE_NONZERO_ROW; b_eff.ncols()];
+    for (col, row_slot) in rows.iter_mut().enumerate() {
+        let column = b_eff.column(col);
+        let slice = column.as_slice();
+        let mut single = NO_SINGLE_NONZERO_ROW;
+        let mut multiple = false;
+        for (row, &value) in slice.iter().enumerate() {
+            if value != 0.0 {
+                if single != NO_SINGLE_NONZERO_ROW {
+                    multiple = true;
+                    break;
+                }
+                single = row;
+            }
+        }
+        if !multiple {
+            *row_slot = single;
+        }
+    }
+    rows.into()
 }
 
 impl std::fmt::Debug for StateSpaceModel {
@@ -712,8 +745,11 @@ impl WoodburyScratch {
     /// committed buffers. Call after the step whose products must survive
     /// trial solves and before any trial response or forward step reuses the
     /// scratch.
+    #[inline]
     pub fn commit_step_products(&mut self) {
-        self.committed_b_u.copy_from(&self.b_u);
+        self.committed_b_u
+            .as_mut_slice()
+            .copy_from_slice(self.b_u.as_slice());
         self.committed_q[..self.m].copy_from_slice(&self.q[..self.m]);
         self.committed_m = self.m;
     }
@@ -740,9 +776,17 @@ impl WoodburyScratch {
     /// `couplings`: the active factorization is not `Unfactored` and every
     /// coupling's indices, conductance bits, and driving-temperature bits
     /// match the metadata copied at factorization time.
+    #[inline]
     pub(crate) fn matches_couplings(&self, couplings: &[ColumnCoupling]) -> bool {
         if self.factorization == CouplingFactorization::Unfactored || self.m != couplings.len() {
             return false;
+        }
+        if self.m == 1 {
+            let coupling = &couplings[0];
+            return self.state_indices[0] == coupling.state_idx
+                && self.input_cols[0] == coupling.input_col
+                && self.conductances[0].to_bits() == coupling.conductance_w_k.to_bits()
+                && self.driving_temps[0].to_bits() == coupling.driving_temp_c.to_bits();
         }
         self.state_indices[..self.m]
             .iter()
@@ -874,6 +918,7 @@ impl StateSpaceModel {
         }
         let (n_zero, b_zero, b_zero_reusable, u_zero) =
             precompute_zero_operand_products(&a_d, &b_d);
+        let single_nonzero_b_row = single_nonzero_b_rows(&b_d);
         Ok(Self {
             a_c: None,
             b_c: None,
@@ -888,6 +933,7 @@ impl StateSpaceModel {
             b_zero,
             b_zero_reusable,
             u_zero,
+            single_nonzero_b_row,
         })
     }
 
@@ -1113,6 +1159,7 @@ impl StateSpaceModel {
 
         let (n_zero, b_zero, b_zero_reusable, u_zero) =
             precompute_zero_operand_products(&a_d, &b_d);
+        let single_nonzero_b_row = single_nonzero_b_rows(&b_d);
         Ok(Self {
             a_c: Some(a_c.clone()),
             b_c: Some(b_c.clone()),
@@ -1127,6 +1174,7 @@ impl StateSpaceModel {
             b_zero,
             b_zero_reusable,
             u_zero,
+            single_nonzero_b_row,
         })
     }
 
@@ -1745,6 +1793,41 @@ impl StateSpaceModel {
         couplings: &[ColumnCoupling],
         scratch: &mut WoodburyScratch,
     ) -> Result<()> {
+        self.factor_column_couplings_impl::<true>(couplings, scratch)
+    }
+
+    /// Factors couplings whose bounds and finite fields were already
+    /// validated by the caller. Coalescing can only sum conductances, so this
+    /// path still rejects a merged non-finite conductance and keeps the matrix
+    /// finite/singularity checks.
+    #[inline(always)]
+    pub(crate) fn factor_column_couplings_validated(
+        &self,
+        couplings: &[ColumnCoupling],
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        self.factor_column_couplings_impl::<false>(couplings, scratch)
+    }
+
+    #[inline(always)]
+    fn factor_column_couplings_impl<const VALIDATE: bool>(
+        &self,
+        couplings: &[ColumnCoupling],
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        if couplings.len() == 1
+            && scratch.factorization == CouplingFactorization::Scalar
+            && scratch.m == 1
+            && scratch.state_dim == self.state_dim()
+            && scratch.factored_input_dim == Some(self.input_dim())
+            && scratch.max_couplings >= 1
+            && scratch.state_indices.len() == 1
+            && scratch.input_cols.len() == 1
+            && scratch.conductances.len() == 1
+            && scratch.driving_temps.len() == 1
+        {
+            return self.update_scalar_column_coupling_in_place::<VALIDATE>(couplings[0], scratch);
+        }
         scratch.invalidate();
         if scratch.state_dim != self.state_dim() {
             return Err(StateSpaceError::DimensionMismatch(format!(
@@ -1753,14 +1836,71 @@ impl StateSpaceModel {
                 self.state_dim()
             )));
         }
-        let result = self.factor_column_couplings_into(couplings, scratch);
+        let result = self.factor_column_couplings_into::<VALIDATE>(couplings, scratch);
         if result.is_err() {
             scratch.invalidate();
         }
         result
     }
 
-    fn factor_column_couplings_into(
+    #[inline(always)]
+    fn update_scalar_column_coupling_in_place<const VALIDATE: bool>(
+        &self,
+        coupling: ColumnCoupling,
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        if VALIDATE {
+            if let Err(err) = coupling.validate(0, self.state_dim(), self.input_dim()) {
+                scratch.invalidate();
+                return Err(err);
+            }
+        } else {
+            if !coupling.conductance_w_k.is_finite() {
+                scratch.invalidate();
+                return Err(StateSpaceError::NonFiniteCoupling {
+                    index: 0,
+                    field: "conductance_w_k",
+                    value: coupling.conductance_w_k,
+                });
+            }
+            debug_assert!(
+                coupling.state_idx < self.state_dim()
+                    && coupling.input_col < self.input_dim()
+                    && coupling.driving_temp_c.is_finite(),
+                "validated scalar coupling must stay in bounds and finite"
+            );
+        }
+        let value =
+            1.0 + coupling.conductance_w_k * self.b_eff[(coupling.state_idx, coupling.input_col)];
+        if !value.is_finite() {
+            scratch.invalidate();
+            return Err(StateSpaceError::NonFiniteCouplingMatrix {
+                row: 0,
+                col: 0,
+                value,
+            });
+        }
+        let scale = value.abs().max(1.0);
+        if value.abs() <= RCOND_THRESHOLD * scale {
+            scratch.invalidate();
+            return Err(StateSpaceError::SingularCouplingMatrix {
+                pivot: value,
+                scale,
+            });
+        }
+        scratch.state_indices[0] = coupling.state_idx;
+        scratch.input_cols[0] = coupling.input_col;
+        scratch.conductances[0] = coupling.conductance_w_k;
+        scratch.driving_temps[0] = coupling.driving_temp_c;
+        scratch.lu[0] = value;
+        scratch.factorization = CouplingFactorization::Scalar;
+        scratch.factored_input_dim = Some(self.input_dim());
+        scratch.m = 1;
+        scratch.coupling_generation = scratch.coupling_generation.wrapping_add(1);
+        Ok(())
+    }
+
+    fn factor_column_couplings_into<const VALIDATE: bool>(
         &self,
         couplings: &[ColumnCoupling],
         scratch: &mut WoodburyScratch,
@@ -1771,7 +1911,25 @@ impl StateSpaceModel {
                 capacity: scratch.max_couplings,
             });
         }
-        validate_column_couplings(couplings, self.state_dim(), self.input_dim())?;
+        if VALIDATE {
+            validate_column_couplings(couplings, self.state_dim(), self.input_dim())?;
+        } else {
+            for (index, coupling) in couplings.iter().enumerate() {
+                if !coupling.conductance_w_k.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCoupling {
+                        index,
+                        field: "conductance_w_k",
+                        value: coupling.conductance_w_k,
+                    });
+                }
+                debug_assert!(
+                    coupling.state_idx < self.state_dim()
+                        && coupling.input_col < self.input_dim()
+                        && coupling.driving_temp_c.is_finite(),
+                    "validated coupling must stay in bounds and finite"
+                );
+            }
+        }
         scratch.factored_input_dim = Some(self.input_dim());
 
         let m = couplings.len();
@@ -1908,24 +2066,34 @@ impl StateSpaceModel {
         self.validate_input_vector(u)?;
         self.validate_output_vector(out)?;
         self.b_eff.mul_to(u, &mut scratch.b_u);
-        for i in 0..self.state_dim() {
-            let b_u = scratch.b_u[i];
-            if !b_u.is_finite() {
-                return Err(StateSpaceError::NonFiniteCouplingValue {
-                    stage: "b_u",
-                    index: i,
-                    value: b_u,
-                });
+        {
+            let WoodburyScratch { b_u, x_raw, .. } = &mut *scratch;
+            let b_u_slice = b_u.as_slice();
+            let x_raw_slice = x_raw.as_mut_slice();
+            let n_x_slice = n_x.as_slice();
+            for (i, ((x_raw_value, &b_u), &n_x_value)) in x_raw_slice
+                .iter_mut()
+                .zip(b_u_slice)
+                .zip(n_x_slice)
+                .enumerate()
+            {
+                if !b_u.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "b_u",
+                        index: i,
+                        value: b_u,
+                    });
+                }
+                let x_raw = n_x_value + b_u;
+                if !x_raw.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "x_raw",
+                        index: i,
+                        value: x_raw,
+                    });
+                }
+                *x_raw_value = x_raw;
             }
-            let x_raw = n_x[i] + b_u;
-            if !x_raw.is_finite() {
-                return Err(StateSpaceError::NonFiniteCouplingValue {
-                    stage: "x_raw",
-                    index: i,
-                    value: x_raw,
-                });
-            }
-            scratch.x_raw[i] = x_raw;
         }
         if scratch.m == 1 && scratch.factorization == CouplingFactorization::Scalar {
             return self.finish_scalar_column_coupled_step_into(out, scratch);
@@ -2021,6 +2189,34 @@ impl StateSpaceModel {
         Ok(())
     }
 
+    /// Whether the scalar column-coupled balance is trivially zero: the
+    /// active scalar scratch is valid for this model and every scalar input
+    /// is bounded so all three balance solves stay finite.
+    #[inline]
+    pub(crate) fn scalar_column_balance_is_trivially_zero(
+        &self,
+        n_x: &DVector<f64>,
+        scratch: &WoodburyScratch,
+    ) -> bool {
+        scratch.state_dim == self.state_dim()
+            && scratch.factored_input_dim == Some(self.input_dim())
+            && scratch.factorization == CouplingFactorization::Scalar
+            && scratch.m == 1
+            && n_x.len() == self.state_dim()
+            && scratch.max_couplings >= 1
+            && {
+                let state_idx = scratch.state_indices[0];
+                let conductance = scratch.conductances[0];
+                let driving_temp = scratch.driving_temps[0];
+                let pivot = scratch.lu[0];
+                conductance.abs() <= 1.0e100
+                    && driving_temp.abs() <= 1.0e100
+                    && scratch.committed_b_u[state_idx].abs() <= 1.0e100
+                    && n_x[state_idx].abs() <= 1.0e100
+                    && pivot.abs() >= 1.0e-12
+            }
+    }
+
     /// Capacitance-weighted full-system balance components for the active
     /// Woodbury step: returns `(external_w, internal_w, affine_w)` in the
     /// exact rounding order of the per-row response decomposition. Reads the
@@ -2036,6 +2232,14 @@ impl StateSpaceModel {
         scratch: &mut WoodburyScratch,
     ) -> Result<(f64, f64, f64)> {
         self.validate_coupling_scratch(scratch)?;
+        // With no capacity-weighted nodes all three sums are zero; skip the
+        // scalar solves only when bounded inputs prove every intermediate
+        // stays finite, preserving the fail-closed errors on extreme values.
+        if balance_node_terms.is_empty()
+            && self.scalar_column_balance_is_trivially_zero(n_x, scratch)
+        {
+            return Ok((0.0, 0.0, 0.0));
+        }
         let m = scratch.m;
         if m == 1 && scratch.factorization == CouplingFactorization::Scalar {
             let state_idx = scratch.state_indices[0];
@@ -2044,6 +2248,9 @@ impl StateSpaceModel {
             let pivot = scratch.lu[0];
             let b_col = self.b_eff.column(scratch.input_cols[0]);
             let b_slice = b_col.as_slice();
+            let committed_b_u = scratch.committed_b_u.as_slice();
+            let n_x_slice = n_x.as_slice();
+            let x_prev_slice = x_prev.as_slice();
 
             let rhs_affine = conductance * (driving_temp - 0.0);
             if !rhs_affine.is_finite() {
@@ -2061,7 +2268,7 @@ impl StateSpaceModel {
                     value: q_affine,
                 });
             }
-            let rhs_external = -conductance * scratch.committed_b_u[state_idx];
+            let rhs_external = -conductance * committed_b_u[state_idx];
             if !rhs_external.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
                     stage: "coupling_rhs",
@@ -2078,7 +2285,7 @@ impl StateSpaceModel {
                 });
             }
 
-            let rhs_internal = -conductance * n_x[state_idx];
+            let rhs_internal = -conductance * n_x_slice[state_idx];
             if !rhs_internal.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
                     stage: "coupling_rhs",
@@ -2111,7 +2318,7 @@ impl StateSpaceModel {
                 }
                 affine_w += c_j_k * affine_value / dt_s;
 
-                let mut external_value = scratch.committed_b_u[idx];
+                let mut external_value = committed_b_u[idx];
                 external_value += dq_external * b_value;
                 if !external_value.is_finite() {
                     return Err(StateSpaceError::NonFiniteCouplingValue {
@@ -2122,9 +2329,9 @@ impl StateSpaceModel {
                 }
                 external_w += c_j_k * external_value / dt_s;
 
-                let mut internal_value = n_x[idx];
+                let mut internal_value = n_x_slice[idx];
                 internal_value += dq_internal * b_value;
-                internal_value -= x_prev[idx];
+                internal_value -= x_prev_slice[idx];
                 if !internal_value.is_finite() {
                     return Err(StateSpaceError::NonFiniteCouplingValue {
                         stage: "coupled_response",
@@ -2428,11 +2635,43 @@ impl StateSpaceModel {
             });
         }
         scratch.q[0] = q;
-        let b_col = self.b_eff.column(scratch.input_cols[0]);
+        let input_col = scratch.input_cols[0];
+        let b_col = self.b_eff.column(input_col);
         let b_slice = b_col.as_slice();
-        for i in 0..self.state_dim() {
-            let mut value = scratch.x_raw[i];
-            value += q * b_slice[i];
+        let n = self.state_dim();
+        let x_raw = scratch.x_raw.as_slice();
+        let response_row = self.single_nonzero_b_row[input_col];
+        if response_row != NO_SINGLE_NONZERO_ROW {
+            let mut response_value = x_raw[response_row];
+            response_value += q * b_slice[response_row];
+            if !response_value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_next",
+                    index: response_row,
+                    value: response_value,
+                });
+            }
+            let out_slice = out.as_mut_slice();
+            out_slice.copy_from_slice(x_raw);
+            for i in 0..n {
+                if i == response_row {
+                    continue;
+                }
+                if x_raw[i] == 0.0 {
+                    let mut value = x_raw[i];
+                    value += q * b_slice[i];
+                    out_slice[i] = value;
+                }
+            }
+            out_slice[response_row] = response_value;
+            return Ok(());
+        }
+        let out_slice = out.as_mut_slice();
+        for (i, ((out_value, &x_raw_value), &b_value)) in
+            out_slice.iter_mut().zip(x_raw).zip(b_slice).enumerate()
+        {
+            let mut value = x_raw_value;
+            value += q * b_value;
             if !value.is_finite() {
                 return Err(StateSpaceError::NonFiniteCouplingValue {
                     stage: "x_next",
@@ -2440,7 +2679,7 @@ impl StateSpaceModel {
                     value,
                 });
             }
-            out[i] = value;
+            *out_value = value;
         }
         Ok(())
     }
@@ -2830,9 +3069,39 @@ pub fn coalesce_column_couplings(
     input_dim: usize,
     out: &mut Vec<ColumnCoupling>,
 ) -> Result<()> {
+    coalesce_column_couplings_impl::<true>(raw, state_dim, input_dim, out)
+}
+
+/// Coalesces raw candidates whose bounds and finite fields were already
+/// validated when they were pushed.
+pub(crate) fn coalesce_validated_column_couplings(
+    raw: &[ColumnCoupling],
+    state_dim: usize,
+    input_dim: usize,
+    out: &mut Vec<ColumnCoupling>,
+) -> Result<()> {
+    coalesce_column_couplings_impl::<false>(raw, state_dim, input_dim, out)
+}
+
+fn coalesce_column_couplings_impl<const VALIDATE: bool>(
+    raw: &[ColumnCoupling],
+    state_dim: usize,
+    input_dim: usize,
+    out: &mut Vec<ColumnCoupling>,
+) -> Result<()> {
     out.clear();
     if let [coupling] = raw {
-        coupling.validate(0, state_dim, input_dim)?;
+        if VALIDATE {
+            coupling.validate(0, state_dim, input_dim)?;
+        } else {
+            debug_assert!(
+                coupling.state_idx < state_dim
+                    && coupling.input_col < input_dim
+                    && coupling.conductance_w_k.is_finite()
+                    && coupling.driving_temp_c.is_finite(),
+                "validated coupling candidate must stay in bounds and finite"
+            );
+        }
         if coupling.conductance_w_k != 0.0
             || (0.0 + coupling.conductance_w_k * coupling.driving_temp_c) != 0.0
         {
@@ -2846,7 +3115,19 @@ pub fn coalesce_column_couplings(
         }
         return Ok(());
     }
-    validate_column_couplings(raw, state_dim, input_dim)?;
+    if VALIDATE {
+        validate_column_couplings(raw, state_dim, input_dim)?;
+    } else {
+        debug_assert!(
+            raw.iter().all(|coupling| {
+                coupling.state_idx < state_dim
+                    && coupling.input_col < input_dim
+                    && coupling.conductance_w_k.is_finite()
+                    && coupling.driving_temp_c.is_finite()
+            }),
+            "validated coupling candidates must stay in bounds and finite"
+        );
+    }
     let mut merged = false;
     for coupling in raw.iter().copied() {
         let existing = out
@@ -3052,8 +3333,9 @@ fn solve_factored_into(
     }
 }
 
+#[inline]
 fn ensure_vector_finite(vector: &DVector<f64>, stage: &'static str) -> Result<()> {
-    for (index, &value) in vector.iter().enumerate() {
+    for (index, &value) in vector.as_slice().iter().enumerate() {
         if !value.is_finite() {
             return Err(StateSpaceError::NonFiniteCouplingValue {
                 stage,
@@ -5997,6 +6279,186 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    /// The empty-node scalar balance fast path must return the same zero
+    /// terms as the general path while still rejecting an unfactored scratch.
+    #[test]
+    fn empty_balance_terms_fast_path_matches_general_zero_and_fails_closed() {
+        let model = column_coupling_test_model();
+        let n_x = DVector::from_row_slice(&[21.0, 18.0, 24.0, 16.0]);
+        let x_prev = DVector::from_row_slice(&[20.0, 17.0, 23.0, 15.0]);
+        let couplings = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: 0.75,
+            driving_temp_c: 22.0,
+        }];
+        let mut scratch = WoodburyScratch::new(4, 1);
+        model
+            .factor_column_couplings(&couplings, &mut scratch)
+            .expect("scalar factorization succeeds");
+        assert!(model.scalar_column_balance_is_trivially_zero(&n_x, &scratch));
+        let terms = model
+            .woodbury_balance_terms_w(&n_x, &x_prev, &[], 60.0, &mut scratch)
+            .expect("empty balance terms succeed");
+        assert_eq!(terms, (0.0, 0.0, 0.0));
+
+        let huge = DVector::from_element(4, 1.0e200);
+        assert!(!model.scalar_column_balance_is_trivially_zero(&huge, &scratch));
+        let huge_terms = model
+            .woodbury_balance_terms_w(&huge, &x_prev, &[], 60.0, &mut scratch)
+            .expect("finite huge state still closes with empty terms");
+        assert_eq!(huge_terms, (0.0, 0.0, 0.0));
+
+        scratch.invalidate_factorization();
+        assert!(!model.scalar_column_balance_is_trivially_zero(&n_x, &scratch));
+        assert!(matches!(
+            model.woodbury_balance_terms_w(&n_x, &x_prev, &[], 60.0, &mut scratch),
+            Err(StateSpaceError::CouplingFactorizationRequired)
+        ));
+    }
+
+    /// Refactoring a scalar coupling on a live scratch must produce the same
+    /// bits as a fresh factorization and must leave the scratch unfactored
+    /// after a singular or malformed update.
+    #[test]
+    fn scalar_m1_in_place_refactor_matches_fresh_factorization_and_fails_closed() {
+        let model = column_coupling_test_model();
+        let n_x = DVector::from_row_slice(&[21.0, 18.0, 24.0, 16.0]);
+        let u = DVector::from_row_slice(&[0.5, -1.0, 2.0, 0.25]);
+        let first = [ColumnCoupling {
+            state_idx: 0,
+            input_col: 0,
+            conductance_w_k: 2.0,
+            driving_temp_c: 10.0,
+        }];
+        let second = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: 0.75,
+            driving_temp_c: 22.0,
+        }];
+        let mut reused = WoodburyScratch::new(model.state_dim(), 1);
+        model
+            .factor_column_couplings(&first, &mut reused)
+            .expect("first scalar factorization succeeds");
+        let mut out = DVector::zeros(model.state_dim());
+        model
+            .step_with_column_coupling_from_nx_into(&n_x, &u, &mut out, &mut reused)
+            .expect("step after first factorization succeeds");
+        let generation_before = reused.coupling_generation();
+        model
+            .factor_column_couplings(&second, &mut reused)
+            .expect("in-place scalar refactor succeeds");
+        assert_eq!(
+            reused.coupling_generation(),
+            generation_before.wrapping_add(1),
+            "an in-place scalar refactor must advance the coupling generation once"
+        );
+
+        let mut fresh = WoodburyScratch::new(model.state_dim(), 1);
+        model
+            .factor_column_couplings(&second, &mut fresh)
+            .expect("fresh scalar factorization succeeds");
+        let mut reused_out = DVector::zeros(model.state_dim());
+        let mut fresh_out = DVector::zeros(model.state_dim());
+        model
+            .step_with_column_coupling_from_nx_into(&n_x, &u, &mut reused_out, &mut reused)
+            .expect("reused step succeeds");
+        model
+            .step_with_column_coupling_from_nx_into(&n_x, &u, &mut fresh_out, &mut fresh)
+            .expect("fresh step succeeds");
+        assert_eq!(reused.q()[0].to_bits(), fresh.q()[0].to_bits());
+        for row in 0..model.state_dim() {
+            assert_eq!(
+                reused_out[row].to_bits(),
+                fresh_out[row].to_bits(),
+                "in-place refactor changed row {row}"
+            );
+        }
+
+        let b = model.b_eff()[(2, 2)];
+        let singular = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: -1.0 / b,
+            driving_temp_c: 22.0,
+        }];
+        assert!(matches!(
+            model.factor_column_couplings(&singular, &mut reused),
+            Err(StateSpaceError::SingularCouplingMatrix { .. })
+        ));
+        assert!(matches!(
+            model.step_with_column_coupling_from_nx_into(&n_x, &u, &mut out, &mut reused),
+            Err(StateSpaceError::CouplingFactorizationRequired)
+        ));
+
+        let malformed = [ColumnCoupling {
+            state_idx: 2,
+            input_col: 2,
+            conductance_w_k: f64::NAN,
+            driving_temp_c: 22.0,
+        }];
+        model
+            .factor_column_couplings(&second, &mut reused)
+            .expect("refactor before malformed update succeeds");
+        assert!(matches!(
+            model.factor_column_couplings(&malformed, &mut reused),
+            Err(StateSpaceError::NonFiniteCoupling {
+                index: 0,
+                field: "conductance_w_k",
+                ..
+            })
+        ));
+        assert!(matches!(
+            model.step_with_column_coupling_from_nx_into(&n_x, &u, &mut out, &mut reused),
+            Err(StateSpaceError::CouplingFactorizationRequired)
+        ));
+    }
+
+    /// A scalar response column with one nonzero state row must reproduce the
+    /// general loop's signed-zero results on the zero rows.
+    #[test]
+    fn scalar_m1_single_nonzero_response_column_preserves_signed_zero_bits() {
+        let a_d = DMatrix::zeros(4, 4);
+        let b_d = DMatrix::from_row_slice(4, 2, &[0.0, -0.0, 0.0, 0.25, 0.0, 0.0, 0.0, -0.0]);
+        let model =
+            StateSpaceModel::from_discrete(a_d, b_d, DMatrix::identity(4, 4), DMatrix::zeros(4, 2))
+                .expect("single-response-column model builds");
+        let couplings = [ColumnCoupling {
+            state_idx: 1,
+            input_col: 1,
+            conductance_w_k: 4.0,
+            driving_temp_c: 0.0,
+        }];
+        let mut scratch = WoodburyScratch::new(4, 1);
+        model
+            .factor_column_couplings(&couplings, &mut scratch)
+            .expect("scalar factorization succeeds");
+        let b = model.b_eff();
+        let pivot = 1.0 + 4.0 * b[(1, 1)];
+        for x_raw_values in [
+            [-0.0_f64, 1.0, 0.0, -0.0],
+            [0.0, -2.0, -0.0, 0.0],
+            [-0.0, 0.0, -0.0, 0.0],
+        ] {
+            let x_raw = DVector::from_row_slice(&x_raw_values);
+            let mut out = DVector::zeros(4);
+            model
+                .step_with_column_coupling_from_raw_into(&x_raw, &mut out, &mut scratch)
+                .expect("scalar coupled step succeeds");
+            let q = (4.0 * (0.0 - x_raw[1])) / pivot;
+            for row in 0..4 {
+                let mut expected = x_raw[row];
+                expected += q * b[(row, 1)];
+                assert_eq!(
+                    out[row].to_bits(),
+                    expected.to_bits(),
+                    "row {row} changed for x_raw={x_raw_values:?}"
+                );
+            }
+        }
     }
 
     #[test]

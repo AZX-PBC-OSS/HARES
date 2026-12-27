@@ -3307,6 +3307,7 @@ impl ThermalSolver {
     fn factor_woodbury_couplings(
         &mut self,
         use_last_coupling: bool,
+        couplings_validated: bool,
         error_prefix: &str,
     ) -> std::result::Result<(), HaresError> {
         let token = ActiveModelToken(self.active_flow_model);
@@ -3339,7 +3340,11 @@ impl ThermalSolver {
                 Some(idx) => &self.config.ventilation.flow_models[idx].model,
                 None => &self.model,
             };
-            model.factor_column_couplings(couplings, &mut self.woodbury_scratch)
+            if couplings_validated {
+                model.factor_column_couplings_validated(couplings, &mut self.woodbury_scratch)
+            } else {
+                model.factor_column_couplings(couplings, &mut self.woodbury_scratch)
+            }
         };
         result.map_err(|err| HaresError::Envelope(format!("{error_prefix}: {err}")))?;
         self.woodbury_factorized_model = Some(token);
@@ -3351,6 +3356,7 @@ impl ThermalSolver {
     fn ensure_woodbury_factorization(&mut self) -> std::result::Result<(), HaresError> {
         self.factor_woodbury_couplings(
             true,
+            false,
             "woodbury coupling factorization failed for last_coupling",
         )
     }

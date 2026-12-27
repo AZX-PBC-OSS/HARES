@@ -954,7 +954,7 @@ impl ExteriorConvectionPrepared {
     /// Total exterior convection coefficient only, for calls that do not need
     /// the derivative (bracket endpoint checks and post-solve injection).
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn h_at_delta_cuberoot(&self, delta_cuberoot_c: f64) -> f64 {
         let (h_natural, _) = self.natural_terms(delta_cuberoot_c);
         if self.forced_square == 0.0 && self.roughness_factor.is_finite() {
@@ -967,7 +967,7 @@ impl ExteriorConvectionPrepared {
     /// Evaluate the coefficient and derivative at signed
     /// `y = cbrt(T_surface - T_air)`.
     #[must_use]
-    #[inline]
+    #[inline(always)]
     pub fn sample_at_delta_cuberoot(
         &self,
         delta_cuberoot_c: f64,

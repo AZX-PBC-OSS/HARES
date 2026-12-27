@@ -219,6 +219,7 @@ fn column_coupling_coalesce_error(err: crate::state_space::StateSpaceError) -> H
 /// its active model input column has zero transfer in `B_eff`. Validated inert
 /// candidates set `saw_inert_coupling` and are omitted so they cannot inflate
 /// the active Woodbury system or trigger refactorizations.
+#[inline(always)]
 fn push_validated_coupling_candidate(
     raw: &mut Vec<crate::state_space::ColumnCoupling>,
     candidate: crate::state_space::ColumnCoupling,
@@ -237,6 +238,7 @@ fn push_validated_coupling_candidate(
     Ok(())
 }
 
+#[inline(always)]
 fn push_coupling_candidate(
     raw: &mut Vec<crate::state_space::ColumnCoupling>,
     candidate: crate::state_space::ColumnCoupling,
@@ -1295,7 +1297,7 @@ impl ThermalSolver {
     }
 
     pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
-        use crate::state_space::{ColumnCoupling, coalesce_column_couplings};
+        use crate::state_space::{ColumnCoupling, coalesce_validated_column_couplings};
 
         if self.raw_coupling_buf.capacity() < self.max_column_couplings
             || self.coupling_buf.capacity() < self.max_column_couplings
@@ -1437,7 +1439,7 @@ impl ThermalSolver {
         if self.raw_coupling_buf.is_empty() {
             self.coupling_buf.clear();
         } else {
-            coalesce_column_couplings(
+            coalesce_validated_column_couplings(
                 &self.raw_coupling_buf,
                 state_dim,
                 input_dim,
@@ -1464,7 +1466,7 @@ impl ThermalSolver {
             return Ok(());
         }
         self.coupling_is_inert = false;
-        self.factor_woodbury_couplings(false, "woodbury coupling factorization failed")
+        self.factor_woodbury_couplings(false, true, "woodbury coupling factorization failed")
     }
 
     /// Compute per-step interior convection correction using semi-implicit coupling.
@@ -3553,6 +3555,14 @@ impl ThermalSolver {
             Some(idx) => &self.config.ventilation.flow_models[idx].model,
             None => &self.model,
         };
+        if self.balance_node_terms.is_empty()
+            && model.scalar_column_balance_is_trivially_zero(
+                self.solve_scratch.n_x(),
+                &self.woodbury_scratch,
+            )
+        {
+            return Ok((0.0, 0.0, 0.0));
+        }
         model
             .woodbury_balance_terms_w(
                 self.solve_scratch.n_x(),

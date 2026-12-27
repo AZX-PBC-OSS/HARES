@@ -21,8 +21,7 @@ use hares_physics::film_coefficients::{
     doe2_exterior_convection_and_derivative, doe2_live_forced_h,
 };
 use hares_physics::scalar_solver::{
-    ScalarEndpointSample, ScalarSample, ScalarSampleWithContext,
-    safeguarded_newton_with_context_early_certification,
+    ScalarSample, ScalarSolveError, ScalarSolveErrorWithContext,
     safeguarded_newton_with_stats_early_certification,
 };
 use hares_physics::solar::window_exterior_film_r_nfrc;
@@ -41,6 +40,13 @@ const SKIN_SOLVE_X_TOL_K: f64 = 1e-10;
 // attempts can consume the remainder before certification. Keep enough budget
 // for that cold path while leaving the hot local path unchanged.
 const SKIN_SOLVE_MAX_ITER: u32 = 128;
+/// Maximum consecutive live-window solve iterations without a bracket halving
+/// before forcing bisection, matching the shared safeguarded-Newton kernel.
+const WINDOW_SKIN_MAX_NON_HALVING_ITERS: u32 = 10;
+/// Magnitude bound under which live-window endpoint residuals cannot overflow:
+/// outside it the solver evaluates both bracket endpoints eagerly so the
+/// shared kernel's fail-closed non-finite endpoint behavior is preserved.
+const WINDOW_SKIN_LAZY_ENDPOINT_LIMIT: f64 = 1e30;
 /// Certified live-window skin temperature tolerance [K]. Strictly tighter than
 /// the retired Picard `1e-12` step truncation.
 const WINDOW_SKIN_TEMP_TOL_K: f64 = 1e-13;
@@ -1015,56 +1021,67 @@ fn prepared_window_sidecar_length_error(expected: usize, actual: usize) -> Hares
 struct LiveWindowSkinEval {
     t_ext: f64,
     t_air_k: f64,
+    t_air_k_sq: f64,
     delta_t: f64,
     r_in_plus_glass: f64,
     emissivity_sigma: f64,
     convection: ExteriorConvectionPrepared,
 }
 
-impl LiveWindowSkinEval {
-    #[inline(always)]
-    fn residual(&self, y3: f64, h_out: f64) -> f64 {
-        y3 * (1.0 + self.r_in_plus_glass * h_out) - self.delta_t
-    }
+/// Residual and solved state at one live-window skin evaluation point.
+#[derive(Debug, Clone, Copy)]
+struct LiveWindowSkinPoint {
+    residual: f64,
+    t_surface_c: f64,
+    h_out: f64,
+}
 
-    /// Residual-only endpoint evaluation for the shared kernel's bracket
-    /// validation, avoiding derivative arithmetic at `y_lo`/`y_hi`.
+type LiveWindowSkinSolveResult =
+    Result<(f64, LiveWindowSkinPoint), ScalarSolveErrorWithContext<(f64, f64)>>;
+
+impl LiveWindowSkinEval {
+    /// Residual-only evaluation without derivative arithmetic. Its residual
+    /// and solved state are bit-identical to the derivative-carrying sample
+    /// at the same coordinate.
     #[inline(always)]
-    fn endpoint(&self, y: f64) -> ScalarEndpointSample<(f64, f64)> {
+    fn point_at(&self, y: f64) -> LiveWindowSkinPoint {
         let y2 = y * y;
         let y3 = y2 * y;
         let t_surface_c = self.t_ext + y3;
         let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
         let h_rad = self.emissivity_sigma
-            * (t_surface_k * t_surface_k + self.t_air_k * self.t_air_k)
+            * (t_surface_k * t_surface_k + self.t_air_k_sq)
             * (t_surface_k + self.t_air_k);
         let h_out = (self.convection.h_at_delta_cuberoot(y) + h_rad).max(1.0);
-        ScalarEndpointSample {
-            residual: self.residual(y3, h_out),
-            context: (t_surface_c, h_out),
+        let residual = y3 * (1.0 + self.r_in_plus_glass * h_out) - self.delta_t;
+        LiveWindowSkinPoint {
+            residual,
+            t_surface_c,
+            h_out,
         }
     }
 
+    /// Interior safeguarded-Newton evaluation with its analytic derivative.
     #[inline(always)]
-    fn sample(&self, y: f64) -> ScalarSampleWithContext<(f64, f64)> {
+    fn sample_at(&self, y: f64) -> (LiveWindowSkinPoint, f64) {
         let y2 = y * y;
         let y3 = y2 * y;
         let t_surface_c = self.t_ext + y3;
         let t_surface_k = t_surface_c + CELSIUS_TO_KELVIN;
         let h_rad = self.emissivity_sigma
-            * (t_surface_k * t_surface_k + self.t_air_k * self.t_air_k)
+            * (t_surface_k * t_surface_k + self.t_air_k_sq)
             * (t_surface_k + self.t_air_k);
         let convection_sample = self.convection.sample_at_delta_cuberoot(y);
         let h_total = convection_sample.h_w_m2_k + h_rad;
         let h_out = h_total.max(1.0);
         let one_plus_rh = 1.0 + self.r_in_plus_glass * h_out;
-        let residual = self.residual(y3, h_out);
+        let residual = y3 * one_plus_rh - self.delta_t;
         let derivative = if h_total > 1.0 {
             let d_t_surface_d_y = 3.0 * y2;
             let d_h_rad_d_t = self.emissivity_sigma
                 * (3.0 * t_surface_k * t_surface_k
                     + 2.0 * t_surface_k * self.t_air_k
-                    + self.t_air_k * self.t_air_k);
+                    + self.t_air_k_sq);
             d_t_surface_d_y * one_plus_rh
                 + y3 * self.r_in_plus_glass
                     * (convection_sample.dh_d_delta_cuberoot_w_m2_k4_3
@@ -1072,12 +1089,364 @@ impl LiveWindowSkinEval {
         } else {
             3.0 * y2 * (1.0 + self.r_in_plus_glass)
         };
-        ScalarSampleWithContext {
-            residual,
+        (
+            LiveWindowSkinPoint {
+                residual,
+                t_surface_c,
+                h_out,
+            },
             derivative,
-            context: (t_surface_c, h_out),
+        )
+    }
+}
+
+#[inline(always)]
+fn live_window_bracket_midpoint(lo: f64, hi: f64) -> f64 {
+    let sum = lo + hi;
+    if sum.is_finite() {
+        0.5 * sum
+    } else {
+        lo.midpoint(hi)
+    }
+}
+
+/// Next representable float above a finite coordinate, matching `f64::next_up`
+/// without its NaN/infinity classification branches.
+#[inline(always)]
+fn next_up_finite(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if value == 0.0 {
+        return f64::from_bits(1);
+    }
+    if bits & (1_u64 << 63) == 0 {
+        f64::from_bits(bits + 1)
+    } else {
+        f64::from_bits(bits - 1)
+    }
+}
+
+/// Next representable float below a finite coordinate, matching
+/// `f64::next_down` without its NaN/infinity classification branches.
+#[inline(always)]
+fn next_down_finite(value: f64) -> f64 {
+    let bits = value.to_bits();
+    if value == 0.0 {
+        return f64::from_bits((1_u64 << 63) | 1);
+    }
+    if bits & (1_u64 << 63) == 0 {
+        f64::from_bits(bits - 1)
+    } else {
+        f64::from_bits(bits + 1)
+    }
+}
+
+#[inline(always)]
+fn live_window_non_finite_error(
+    point: LiveWindowSkinPoint,
+) -> ScalarSolveErrorWithContext<(f64, f64)> {
+    ScalarSolveErrorWithContext {
+        error: ScalarSolveError::NonFiniteEvaluation,
+        last_context: Some((point.t_surface_c, point.h_out)),
+    }
+}
+
+/// Resolves a certified live-window bracket, evaluating any endpoint whose
+/// sample was deferred until the root or error context needed it.
+#[inline(always)]
+fn finish_live_window_skin_bracket(
+    eval: &LiveWindowSkinEval,
+    lo: f64,
+    lo_point: LiveWindowSkinPoint,
+    hi: f64,
+    hi_point: LiveWindowSkinPoint,
+) -> LiveWindowSkinSolveResult {
+    let lo_point = if lo_point.residual.is_nan() {
+        eval.point_at(lo)
+    } else {
+        lo_point
+    };
+    if !lo_point.residual.is_finite() {
+        return Err(live_window_non_finite_error(lo_point));
+    }
+    let hi_point = if hi_point.residual.is_nan() {
+        eval.point_at(hi)
+    } else {
+        hi_point
+    };
+    if !hi_point.residual.is_finite() {
+        return Err(live_window_non_finite_error(hi_point));
+    }
+    if (lo_point.residual < 0.0) == (hi_point.residual < 0.0) {
+        let last_context = if lo_point.residual.abs() <= hi_point.residual.abs() {
+            (lo_point.t_surface_c, lo_point.h_out)
+        } else {
+            (hi_point.t_surface_c, hi_point.h_out)
+        };
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::NoSignChange,
+            last_context: Some(last_context),
+        });
+    }
+    if lo_point.residual.abs() <= hi_point.residual.abs() {
+        Ok((lo, lo_point))
+    } else {
+        Ok((hi, hi_point))
+    }
+}
+
+/// Specialized live-window safeguarded-Newton solve with the shared kernel's
+/// early certification, slow/linear/stagnation bisection backoff, finite
+/// checks, and certification order. Bracket endpoints are evaluated lazily
+/// while the input bounds prove their signs finite; otherwise they are
+/// validated eagerly to preserve the shared kernel's fail-closed behavior.
+/// Callers must pass `y_lo` at the negative-residual endpoint: the production
+/// bracket places `0` and `cbrt(delta_t)` with strict opposite signs, and
+/// deferred endpoints are guaranteed nonzero, so the interior loop may update
+/// `lo`/`hi` directly from the residual sign.
+#[inline(always)]
+fn solve_live_window_skin(
+    eval: &LiveWindowSkinEval,
+    y_lo: f64,
+    y_hi: f64,
+    y_bound: f64,
+    x_tol_y: f64,
+    lazy_endpoints: bool,
+) -> LiveWindowSkinSolveResult {
+    if !y_lo.is_finite()
+        || !y_hi.is_finite()
+        || y_lo > y_hi
+        || !x_tol_y.is_finite()
+        || x_tol_y <= 0.0
+    {
+        return Err(ScalarSolveErrorWithContext {
+            error: ScalarSolveError::InvalidBracket,
+            last_context: None,
+        });
+    }
+    let mut lo = y_lo;
+    let mut hi = y_hi;
+    let mut lo_point = if lazy_endpoints {
+        LiveWindowSkinPoint {
+            residual: f64::NAN,
+            t_surface_c: 0.0,
+            h_out: 0.0,
+        }
+    } else {
+        let ep_lo = eval.point_at(lo);
+        if !ep_lo.residual.is_finite() {
+            return Err(live_window_non_finite_error(ep_lo));
+        }
+        ep_lo
+    };
+    let mut hi_point = if lazy_endpoints {
+        LiveWindowSkinPoint {
+            residual: f64::NAN,
+            t_surface_c: 0.0,
+            h_out: 0.0,
+        }
+    } else {
+        let ep_hi = eval.point_at(hi);
+        if !ep_hi.residual.is_finite() {
+            return Err(live_window_non_finite_error(ep_hi));
+        }
+        ep_hi
+    };
+    if !lazy_endpoints {
+        if lo_point.residual == 0.0 {
+            return Ok((lo, lo_point));
+        }
+        if hi_point.residual == 0.0 {
+            return Ok((hi, hi_point));
+        }
+        if (lo_point.residual < 0.0) == (hi_point.residual < 0.0) {
+            let last_context = if lo_point.residual.abs() <= hi_point.residual.abs() {
+                (lo_point.t_surface_c, lo_point.h_out)
+            } else {
+                (hi_point.t_surface_c, hi_point.h_out)
+            };
+            return Err(ScalarSolveErrorWithContext {
+                error: ScalarSolveError::NoSignChange,
+                last_context: Some(last_context),
+            });
         }
     }
+
+    let initial = 0.5 * y_bound;
+    let mut x = if initial.is_finite() && initial > lo && initial < hi {
+        initial
+    } else {
+        live_window_bracket_midpoint(lo, hi)
+    };
+    if hi - lo <= x_tol_y || hi <= next_up_finite(lo) {
+        return finish_live_window_skin_bracket(eval, lo, lo_point, hi, hi_point);
+    }
+    let half_tol = 0.5 * x_tol_y;
+    let mut prev_half = f64::INFINITY;
+    let mut prev_prev_half = f64::INFINITY;
+    let mut slow_steps: u32 = 0;
+    let mut linear_steps: u32 = 0;
+    let mut last_was_cert_step = false;
+    let mut last_was_forced_bisect = false;
+    let mut stagnations: u32 = 0;
+    let mut bisect_remaining: u32 = 0;
+    let mut half_ref_width = 0.5 * (hi - lo);
+    let mut iters_since_halving: u32 = 0;
+
+    for _ in 0..SKIN_SOLVE_MAX_ITER {
+        let point: LiveWindowSkinPoint;
+        let derivative: f64;
+        if last_was_cert_step || bisect_remaining > 0 {
+            point = eval.point_at(x);
+            derivative = 0.0;
+        } else {
+            let (sample_point, sample_derivative) = eval.sample_at(x);
+            point = sample_point;
+            derivative = sample_derivative;
+        }
+        let residual = point.residual;
+        if !residual.is_finite() {
+            return Err(live_window_non_finite_error(point));
+        }
+        if residual == 0.0 {
+            return Ok((x, point));
+        }
+        let updated_lo = residual < 0.0;
+        if updated_lo {
+            lo = x;
+            lo_point = point;
+        } else {
+            hi = x;
+            hi_point = point;
+        }
+        let width = hi - lo;
+        if width <= x_tol_y || hi <= next_up_finite(lo) {
+            return finish_live_window_skin_bracket(eval, lo, lo_point, hi, hi_point);
+        }
+        if width <= half_ref_width {
+            half_ref_width = 0.5 * width;
+            iters_since_halving = 0;
+            if !last_was_forced_bisect && slow_steps == 0 && linear_steps == 0 {
+                stagnations = 0;
+            }
+        } else {
+            iters_since_halving += 1;
+        }
+        if bisect_remaining > 0 {
+            bisect_remaining -= 1;
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            prev_prev_half = f64::INFINITY;
+            prev_half = f64::INFINITY;
+            slow_steps = 0;
+            linear_steps = 0;
+            x = live_window_bracket_midpoint(lo, hi);
+            continue;
+        }
+        if last_was_cert_step {
+            last_was_cert_step = false;
+            last_was_forced_bisect = true;
+            stagnations = stagnations.saturating_add(1);
+            bisect_remaining = 1_u32 << (stagnations + 1).min(4);
+            prev_prev_half = f64::INFINITY;
+            prev_half = f64::INFINITY;
+            slow_steps = 0;
+            linear_steps = 0;
+            x = live_window_bracket_midpoint(lo, hi);
+            continue;
+        }
+        let step = if derivative.is_finite() && derivative != 0.0 {
+            residual / derivative
+        } else {
+            f64::NAN
+        };
+        let newton = x - step;
+        let abs_step = step.abs();
+        if abs_step > prev_prev_half {
+            slow_steps += 1;
+        } else {
+            slow_steps = 0;
+        }
+        if abs_step > half_tol && abs_step >= prev_half {
+            linear_steps += 1;
+        } else {
+            linear_steps = 0;
+        }
+        if abs_step <= half_tol
+            && step.is_finite()
+            && if updated_lo { step <= 0.0 } else { step >= 0.0 }
+        {
+            let cert_x = if updated_lo {
+                (lo + half_tol).max(next_up_finite(lo))
+            } else {
+                (hi - half_tol).min(next_down_finite(hi))
+            };
+            if cert_x > lo && cert_x < hi {
+                last_was_cert_step = true;
+                last_was_forced_bisect = false;
+                prev_prev_half = prev_half;
+                prev_half = 0.5 * abs_step;
+                x = cert_x;
+            } else {
+                last_was_cert_step = false;
+                last_was_forced_bisect = false;
+                prev_prev_half = f64::INFINITY;
+                prev_half = f64::INFINITY;
+                slow_steps = 0;
+                linear_steps = 0;
+                x = live_window_bracket_midpoint(lo, hi);
+            }
+            continue;
+        }
+        if !newton.is_finite() || newton <= lo || newton >= hi {
+            last_was_cert_step = false;
+            last_was_forced_bisect = false;
+            prev_prev_half = f64::INFINITY;
+            prev_half = f64::INFINITY;
+            slow_steps = 0;
+            linear_steps = 0;
+            x = live_window_bracket_midpoint(lo, hi);
+        } else {
+            let stalled =
+                slow_steps >= 3 || iters_since_halving >= WINDOW_SKIN_MAX_NON_HALVING_ITERS;
+            if stalled || linear_steps >= 3 {
+                last_was_cert_step = false;
+                last_was_forced_bisect = true;
+                stagnations = stagnations.saturating_add(1);
+                bisect_remaining = 1_u32 << (stagnations + 1).min(4);
+                prev_prev_half = f64::INFINITY;
+                prev_half = f64::INFINITY;
+                slow_steps = 0;
+                linear_steps = 0;
+                x = live_window_bracket_midpoint(lo, hi);
+            } else {
+                last_was_cert_step = false;
+                last_was_forced_bisect = false;
+                prev_prev_half = prev_half;
+                prev_half = 0.5 * abs_step;
+                x = newton;
+            }
+        }
+    }
+
+    let lo_point = if lo_point.residual.is_nan() {
+        eval.point_at(lo)
+    } else {
+        lo_point
+    };
+    let hi_point = if hi_point.residual.is_nan() {
+        eval.point_at(hi)
+    } else {
+        hi_point
+    };
+    let last_context = if lo_point.residual.abs() <= hi_point.residual.abs() {
+        (lo_point.t_surface_c, lo_point.h_out)
+    } else {
+        (hi_point.t_surface_c, hi_point.h_out)
+    };
+    Err(ScalarSolveErrorWithContext {
+        error: ScalarSolveError::IterationLimit,
+        last_context: Some(last_context),
+    })
 }
 
 /// Solves the live outdoor window exterior skin on a memo miss in the signed
@@ -1114,10 +1483,10 @@ fn evaluate_live_window_skin(
             (f64::NAN, f64::NAN),
         ));
     }
+    let t_air_k_sq = t_air_k * t_air_k;
     if delta_t == 0.0 {
         let h_conv = convection.h_at_delta_cuberoot(0.0);
-        let h_rad =
-            emissivity_sigma * (t_air_k * t_air_k + t_air_k * t_air_k) * (t_air_k + t_air_k);
+        let h_rad = emissivity_sigma * (t_air_k_sq + t_air_k_sq) * (t_air_k + t_air_k);
         let h_out_live = (h_conv + h_rad).max(1.0);
         if !h_out_live.is_finite() {
             return Err(window_skin_solve_error(
@@ -1139,9 +1508,8 @@ fn evaluate_live_window_skin(
         // would only re-round the endpoint residual sign.
         let t_surface_k = t_zone_c + CELSIUS_TO_KELVIN;
         let h_conv = convection.h_at_delta_cuberoot(libm::cbrt(delta_t));
-        let h_rad = emissivity_sigma
-            * (t_surface_k * t_surface_k + t_air_k * t_air_k)
-            * (t_surface_k + t_air_k);
+        let h_rad =
+            emissivity_sigma * (t_surface_k * t_surface_k + t_air_k_sq) * (t_surface_k + t_air_k);
         let h_out_live = (h_conv + h_rad).max(1.0);
         if !h_out_live.is_finite() {
             return Err(window_skin_solve_error(
@@ -1187,35 +1555,47 @@ fn evaluate_live_window_skin(
     let eval = LiveWindowSkinEval {
         t_ext,
         t_air_k,
+        t_air_k_sq,
         delta_t,
         r_in_plus_glass,
         emissivity_sigma,
         convection,
     };
+    // The bounded inputs and the `h_out >= 1` lower bound prove the bracket
+    // endpoints have finite opposite signs, so deferring their evaluation
+    // cannot skip the shared kernel's early zero, sign, or non-finite checks.
+    let endpoint_inputs_bounded = t_ext.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && t_zone_c.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && (0.0..=WINDOW_SKIN_LAZY_ENDPOINT_LIMIT).contains(&r_in_plus_glass)
+        && emissivity_sigma.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && forced_smooth_h.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT
+        && info.roughness_factor.abs() <= WINDOW_SKIN_LAZY_ENDPOINT_LIMIT;
+    let lazy_endpoints = endpoint_inputs_bounded && {
+        let y3_bound = y_bound * y_bound * y_bound;
+        let bound = y3_bound * (1.0 + r_in_plus_glass) - delta_t;
+        if delta_t > 0.0 {
+            bound > 0.0
+        } else {
+            bound < 0.0
+        }
+    };
     // The canonical input-determined seed keeps checkpoint restore independent
     // of memo state.
-    let solved = safeguarded_newton_with_context_early_certification(
-        y_lo,
-        y_hi,
-        0.5 * y_bound,
-        x_tol_y,
-        SKIN_SOLVE_MAX_ITER,
-        |y| eval.endpoint(y),
-        |y| eval.sample(y),
-    )
-    .map_err(|err| {
-        window_skin_solve_error(
-            info.surface_id,
-            &err.error.to_string(),
-            t_ext,
-            t_zone_c,
-            wind_speed_m_s,
-            wind_dir_deg,
-            err.last_context.unwrap_or((f64::NAN, f64::NAN)),
-        )
-    })?;
-    let (t_surface_c, h_out_live) = solved.context;
-    if solved.outcome.root.is_finite() && t_surface_c.is_finite() && h_out_live.is_finite() {
+    let solved = solve_live_window_skin(&eval, y_lo, y_hi, y_bound, x_tol_y, lazy_endpoints)
+        .map_err(|err| {
+            window_skin_solve_error(
+                info.surface_id,
+                &err.error.to_string(),
+                t_ext,
+                t_zone_c,
+                wind_speed_m_s,
+                wind_dir_deg,
+                err.last_context.unwrap_or((f64::NAN, f64::NAN)),
+            )
+        })?;
+    let (root, point) = solved;
+    let (t_surface_c, h_out_live) = (point.t_surface_c, point.h_out);
+    if root.is_finite() && t_surface_c.is_finite() && h_out_live.is_finite() {
         Ok((t_surface_c, h_out_live))
     } else {
         Err(window_skin_solve_error(
@@ -3661,6 +4041,161 @@ mod tests {
                  balance with the independent film (expected {independent_surface} C, \
                  residual {:.3e} K)",
                 (t_surface - independent_surface).abs()
+            );
+        }
+    }
+
+    /// The specialized live-window solver must return bit-identical roots and
+    /// solved skin states to the shared safeguarded-Newton kernel for both its
+    /// deferred-endpoint and eager-endpoint paths across typical,
+    /// near-isothermal, and steep-radiative inputs.
+    #[test]
+    fn live_window_skin_specialized_solver_matches_shared_kernel_bits() {
+        use hares_physics::scalar_solver::{
+            ScalarEndpointSample, ScalarSampleWithContext,
+            safeguarded_newton_with_context_early_certification,
+        };
+
+        let info = crate::thermal_solver::ExteriorSurfaceInfo {
+            surface_id: 100,
+            state_index: 0,
+            input_index: 1,
+            area_m2: 12.0,
+            emissivity: 0.84,
+            tilt_deg: 90.0,
+            azimuth_deg: 180.0,
+            rad_frac: 0.0,
+            rad_res_k_w: 0.0,
+            local_wind_factor: 1.0,
+            roughness_factor: 1.0,
+            baseline_conductance_w_k: 0.0,
+            absorptance: 0.0,
+            boundary_category: Some(super::super::config::BoundaryCategory::Window),
+            u_factor_w_m2_k: 3.0,
+            h_out_w_m2_k: 12.0,
+            sky_dome_factor: 1.0,
+        };
+        let window =
+            PreparedWindowSurface::new(&info).expect("valid window surface prepares its constants");
+        for (t_ext, t_zone, wind_speed_m_s) in [
+            (-15.0, 21.0, 3.5),
+            (33.0, 24.0, 3.5),
+            (20.0, 20.0 + 1e-12, 0.0),
+            (20.0, 20.0 - 1e-12, 0.0),
+            (20.0, 1.0e15, 3.0),
+            (5.0, 21.0, 0.3),
+        ] {
+            let mut prep = PreparedExteriorSurface::new(&info, true, 0.0, Some(1));
+            let forced_smooth_h = prep.live_forced_h(wind_speed_m_s, 180.0);
+            let convection = prep.convection_base.with_forced_smooth_h(forced_smooth_h);
+            let delta_t = t_zone - t_ext;
+            let t_air_k = t_ext + CELSIUS_TO_KELVIN;
+            let eval = LiveWindowSkinEval {
+                t_ext,
+                t_air_k,
+                t_air_k_sq: t_air_k * t_air_k,
+                delta_t,
+                r_in_plus_glass: window.r_in_plus_glass,
+                emissivity_sigma: window.emissivity_sigma,
+                convection,
+            };
+            let y_bound = libm::cbrt(delta_t);
+            let (y_lo, y_hi) = if delta_t > 0.0 {
+                (0.0, y_bound)
+            } else {
+                (y_bound, 0.0)
+            };
+            let bracket_width_y = y_hi - y_lo;
+            let max_slope = 3.0 * y_bound * y_bound;
+            let x_tol_y = if max_slope > 0.0 && max_slope.is_finite() {
+                (WINDOW_SKIN_TEMP_TOL_K / max_slope).min(bracket_width_y)
+            } else {
+                bracket_width_y
+            }
+            .max(f64::MIN_POSITIVE);
+            let shared = safeguarded_newton_with_context_early_certification(
+                y_lo,
+                y_hi,
+                0.5 * y_bound,
+                x_tol_y,
+                SKIN_SOLVE_MAX_ITER,
+                |y| {
+                    let point = eval.point_at(y);
+                    ScalarEndpointSample {
+                        residual: point.residual,
+                        context: (point.t_surface_c, point.h_out),
+                    }
+                },
+                |y| {
+                    let (point, derivative) = eval.sample_at(y);
+                    ScalarSampleWithContext {
+                        residual: point.residual,
+                        derivative,
+                        context: (point.t_surface_c, point.h_out),
+                    }
+                },
+            )
+            .unwrap_or_else(|err| {
+                panic!("shared kernel must solve {t_ext}/{t_zone}/{wind_speed_m_s}: {err:?}")
+            });
+            let shared_context = shared.context;
+            for lazy_endpoints in [true, false] {
+                let (root, point) =
+                    solve_live_window_skin(&eval, y_lo, y_hi, y_bound, x_tol_y, lazy_endpoints)
+                        .unwrap_or_else(|err| {
+                            panic!(
+                                "specialized solver failed for {t_ext}/{t_zone}/{wind_speed_m_s} \
+                                 lazy={lazy_endpoints}: {}",
+                                err.error
+                            )
+                        });
+                assert_eq!(
+                    root.to_bits(),
+                    shared.outcome.root.to_bits(),
+                    "root changed for {t_ext}/{t_zone}/{wind_speed_m_s} lazy={lazy_endpoints}"
+                );
+                assert_eq!(
+                    point.t_surface_c.to_bits(),
+                    shared_context.0.to_bits(),
+                    "surface temperature changed for {t_ext}/{t_zone}/{wind_speed_m_s} \
+                     lazy={lazy_endpoints}"
+                );
+                assert_eq!(
+                    point.h_out.to_bits(),
+                    shared_context.1.to_bits(),
+                    "skin film coefficient changed for {t_ext}/{t_zone}/{wind_speed_m_s} \
+                     lazy={lazy_endpoints}"
+                );
+            }
+        }
+    }
+
+    /// The finite-coordinate next-float helpers must match the standard
+    /// `next_up`/`next_down` bit patterns at zero, normal, subnormal, and
+    /// extreme magnitudes.
+    #[test]
+    fn live_window_skin_finite_next_float_matches_std() {
+        for value in [
+            f64::MIN,
+            -1.0,
+            -f64::MIN_POSITIVE,
+            -f64::from_bits(1),
+            -0.0,
+            0.0,
+            f64::from_bits(1),
+            f64::MIN_POSITIVE,
+            1.0,
+            f64::MAX,
+        ] {
+            assert_eq!(
+                next_up_finite(value).to_bits(),
+                value.next_up().to_bits(),
+                "next_up mismatch for {value:?}"
+            );
+            assert_eq!(
+                next_down_finite(value).to_bits(),
+                value.next_down().to_bits(),
+                "next_down mismatch for {value:?}"
             );
         }
     }
