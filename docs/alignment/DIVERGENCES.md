@@ -570,10 +570,12 @@ the references' differing scopes.
   sides hold): both models cycle the element at its rating (HARES
   10.551 kW, the HPXML's 36000 W; OCHRE 10.944 kW, the element plus its
   0.39 kW blower), and the ducted ElectricResistance resolves through the
-  Electric Furnace path with its supply fan and duct distribution. The
-  delivered energy difference is 4.47 % of HVAC energy and 4.26 % of total
-  site over the window, inside the established bounds, and the indoor
-  temperatures agree within the corpus's 0.6 °C band.
+  Electric Furnace path with its supply fan and duct distribution. HARES
+  delivers 5.943733 kWh of HVAC energy against OCHRE's 6.383620 kWh and
+  6.264092 kWh of total site energy against 6.703980 kWh: 6.89 % less HVAC
+  energy and 6.56 % less total site over the window, locked two-sided within
+  2 % of each side's measured anchor, and the indoor temperatures agree
+  within the corpus's 0.6 °C band.
   The corpus's other heated fixture, `cz2a_gas_furnace_ac_res_wh`, sits
   at 6.5 % on the same window shape; its unheated variants at 0.5 %.
 - **Class:** (a). The reference models the envelope as a fitted RC network
@@ -583,10 +585,10 @@ the references' differing scopes.
   is made toward OCHRE's numbers.
 - **Documented bound:** the fixture's bands in `tests/parity/metrics.rs`
   (`fixture_rule`) lock each side within 2 % of its measured anchor through a
-  two-sided `RecordedDivergence`: 4.795982477248857 kWh actual against
-  6.383620372011027 kWh reference for HVAC energy, and 5.11634226877695 kWh
+  two-sided `RecordedDivergence`: 5.943732621040772 kWh actual against
+  6.383620372011027 kWh reference for HVAC energy, and 6.264092412568871 kWh
   against 6.703980163539126 kWh for total site (measured divergences of about
-  24.9 % and 23.7 %).
+  6.89 % and 6.56 %).
 - **Pinning tests:** the corpus's drift lock
   (`parity::parity_outputs_against_reference_corpus`, which fails when
   the residual leaves the documented bound),

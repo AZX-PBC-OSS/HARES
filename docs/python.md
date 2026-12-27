@@ -2129,6 +2129,44 @@ Maturin builds against the Python in the active virtualenv. Verify with
 
 ## Numeric changes
 
+- 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve
+  committed golden manifests were re-captured cleanly from the clean committed
+  tree at `89a644188` (`git_dirty=false`) under the default and `-F dst`
+  `compare-all` lanes (`consumer_shape_900s`, `der_pv_battery_900s`,
+  `der_pv_battery_ev_900s`, `economizer_shoulder_season`,
+  `fleet_mixed_offset`, `fleet_same_offset_300s`, `full_year_900s_dst`,
+  `full_year_hourly`, `leap_year_february_900s`,
+  `month_boundary_billing_3600s`, `resstock_2025_fleet`, and
+  `weather_wrap_900s`). Representative movements from the Kiva-only base:
+  `consumer_shape_900s` heating `2031.70` to `1994.59` kWh, cooling `7690.84`
+  to `7619.38` kWh, comfort `8657.25` to `8658.00` h, unmet `102.75` to
+  `102.00` h, and duct loss `-1364.82` to `-1360.96` kWh;
+  `der_pv_battery_900s` cooling `9.3472` to `2.9322` kWh and comfort `162.5`
+  to `161.5` h; `der_pv_battery_ev_900s` cooling `70.3911` to `68.0570` kWh;
+  `economizer_shoulder_season` heating `249.763` to `246.440` kWh, cooling
+  `17.587` to `17.485` kWh, and duct loss `47.1626` to `46.5114` kWh;
+  `fleet_mixed_offset` aggregate heating `1075.55` to `1026.40` kWh;
+  `fleet_same_offset_300s` home 1 heating `49.3559` to `44.8347` kWh and
+  comfort `46.667` to `46.583` h; `full_year_900s_dst` heating `9298.29` to
+  `9122.58` kWh, cooling `1274.76` to `1218.35` kWh, comfort `8634.0` to
+  `8631.75` h, and unmet `126.0` to `128.25` h; `full_year_hourly` heating
+  `8141.90` to `7959.97` kWh, cooling `1661.78` to `1600.06` kWh, and comfort
+  `8577.0` to `8576.0` h; `leap_year_february_900s` heating `213.770` to
+  `210.339` kWh; `month_boundary_billing_3600s` heating `792.384` to `774.565`
+  kWh; `weather_wrap_900s` heating `324.848` to `317.667` kWh; and
+  `resstock_2025_fleet` moved its aggregate product digest with metrics and
+  health unchanged. The three OCHRE parity actual anchors that moved beyond the
+  two-sided 2 % drift lock were re-pinned to the measured values:
+  `cz6b_resistance_res_wh` HVAC `4.795982477248857` to
+  `5.943732621040772` kWh and total site `5.11634226877695` to
+  `6.264092412568871` kWh (against the unchanged `6.383620372011027` and
+  `6.703980163539126` kWh references), and `resstock_bldg0112631_24h` HVAC
+  `53.54789340197004` to `48.05583392780458` kWh (against the unchanged
+  `49.49825969060918` kWh reference); the other recorded anchors remain inside
+  the 2 % drift lock. `CHECKPOINT_VERSION` (`41`),
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` (`10`), `HARESFS\0 ENVELOPE_VERSION` (`3`),
+  the ASHRAE bands, tolerances, `THRESHOLD_RATIO` (`1.20`), and
+  `ACCEPTED_RATIOS` are unchanged.
 - 2026-12-25: `GroundDomainState` temperature vectors encode in human-readable
   JSON as one padded standard-base64 string of packed little-endian `f64` bit
   patterns, failing closed on non-finite values on both encode and decode,
