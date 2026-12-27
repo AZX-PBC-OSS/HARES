@@ -240,6 +240,57 @@ fn natural_ventilation_rejects_a_non_primary_zone_configuration() {
     );
 }
 
+#[test]
+fn multi_zone_aggregate_gains_sum_all_zones() {
+    let env = two_zone_env(24.0, 18.0, 5.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        infiltration: vec![
+            (ZONE1, InfiltrationMethod::Ach { ach: 0.5 }),
+            (ZONE2, InfiltrationMethod::Ach { ach: 0.25 }),
+        ],
+        ventilation_flow_m3_s: 0.08,
+        ventilation: hares_envelope::thermal_solver::MechanicalVentilationParams {
+            zone_flow_m3_s: HashMap::from([(ZONE2, 0.04)]),
+            ..Default::default()
+        },
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, 24.0, config);
+    let mut ports = two_zone_ports();
+    ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::HvacDehumidification);
+    ports.thermal[1].add(250.0, 0.0, 0.0, ThermalCategory::HvacDehumidification);
+    ports.thermal[0].add(30.0, 0.0, 0.0, ThermalCategory::ResidualIdealHvac);
+    ports.thermal[1].add(-40.0, 0.0, 0.0, ThermalCategory::ResidualIdealHvac);
+    ports.thermal[0].add(1_000.0, 200.0, 0.0, ThermalCategory::InternalGain);
+    ports.thermal[1].add(2_000.0, 400.0, 0.0, ThermalCategory::InternalGain);
+    ports.thermal[0].shortwave_gain_w = 50.0;
+    ports.thermal[1].shortwave_gain_w = 75.0;
+
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .expect("the ventilated multi-zone step resolves");
+
+    let gains = solver.component_gains();
+    assert_eq!(gains.hvac_dehumidification_w, 350.0);
+    assert_eq!(gains.residual_ideal_hvac_w, -10.0);
+    assert_eq!(gains.port_convective_w, 3_340.0);
+    assert_eq!(gains.port_radiant_w, 600.0);
+    assert_eq!(gains.port_shortwave_w, 125.0);
+    let zone_sum: f64 = gains
+        .by_zone
+        .iter()
+        .map(|(_, zone)| zone.infiltration_w + zone.ventilation_w + zone.natural_ventilation_w)
+        .sum();
+    assert!(
+        (gains.combined_airflow_sensible_w - zone_sum).abs() < 1e-9,
+        "the aggregate combined airflow gain must cover every zone: aggregate={} W, zone sum={zone_sum} W, primary={} W",
+        gains.combined_airflow_sensible_w,
+        gains.infiltration_w + gains.ventilation_w + gains.natural_ventilation_w,
+    );
+}
+
 /// Zone 1 at 25 C, zone 2 at 15 C, connected by a wall. After one step,
 /// zone 1 must have cooled and zone 2 must have warmed (heat flows hot to cold).
 #[test]

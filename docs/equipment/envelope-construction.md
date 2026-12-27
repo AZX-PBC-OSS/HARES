@@ -460,7 +460,7 @@ The raw B_c from RC assembly is augmented with additional input columns for the 
 ```
 Column layout:
 [0..n_ext)                            → External driving (outdoor temp, ground temp)
-[n_ext..n_ext+n_ext_surface_inputs)   → Outdoor and inter-zone outer-face injections (gain = 1/C_outer_node)
+[n_ext..n_ext+n_ext_surface_inputs)   -> Outdoor and inter-zone outer-face injections (gain = 1/C_outer_node)
 [n_ext+n_ext_surface_inputs..+n_int_surface_inputs) → Interior-face injections (gain = 1/C_inner_node)
 [zone_input_offset..+n_zones)         → Zone sensible heat inputs (gain = 1/C_zone)
 ```

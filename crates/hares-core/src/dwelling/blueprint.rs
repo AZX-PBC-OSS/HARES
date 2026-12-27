@@ -610,6 +610,39 @@ fn apply_hvac_setpoint_overrides(
     Ok(())
 }
 
+/// Validate the zone a space-conditioning unit serves in a multi-zone
+/// building. Numeric and key-based bindings share this check, including
+/// equipment added after the initial blueprint was resolved.
+pub(super) fn validate_conditioning_equipment_zone(
+    building: &hares_input::Building,
+    equipment_name: &str,
+    zone_id: hares_types::ZoneId,
+    allow_unconditioned: bool,
+) -> Result<(), HaresError> {
+    let zone = building
+        .zones
+        .get(usize::from(zone_id.0).saturating_sub(1))
+        .ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "equipment '{equipment_name}' targets zone {} which is not modelled",
+                zone_id.0
+            ))
+        })?;
+    if zone.kind != hares_types::SpaceKind::Indoor {
+        return Err(HaresError::Dwelling(format!(
+            "equipment '{equipment_name}' targets non-indoor zone '{}'; HVAC, dehumidifier, and ventilation bindings require an indoor zone",
+            zone.key
+        )));
+    }
+    if !allow_unconditioned && zone.conditioning != hares_types::Conditioning::Conditioned {
+        return Err(HaresError::Dwelling(format!(
+            "equipment '{equipment_name}' targets unconditioned zone '{}'; HVAC and dehumidifier bindings require a conditioned zone",
+            zone.key
+        )));
+    }
+    Ok(())
+}
+
 /// Fail closed when a multi-zone building carries an HVAC or dehumidifier
 /// unit with no explicit zone binding.
 fn validate_multi_zone_equipment_bindings(
@@ -622,42 +655,80 @@ fn validate_multi_zone_equipment_bindings(
     for spec in specs {
         let is_conditioning_equipment = hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
             || matches!(spec.name.as_str(), "Dehumidifier" | "Ventilation Fan");
-        if is_conditioning_equipment && let Some(zone_key) = &spec.zone_key {
-            let zone = building.zone_by_key(zone_key).ok_or_else(|| {
+        if !is_conditioning_equipment {
+            continue;
+        }
+        let raw_zone_id = spec
+            .parameters
+            .get("zone_id")
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| {
+                value.is_finite()
+                    && *value >= 1.0
+                    && value.fract() == 0.0
+                    && *value <= f64::from(u16::MAX)
+            })
+            .map(|value| hares_types::ZoneId(value as u16));
+        let typed_zone_id = spec
+            .typed_config
+            .as_ref()
+            .map(hares_equipment::EquipmentConfig::zone_id)
+            .transpose()?
+            .flatten();
+        if let (Some(raw), Some(typed)) = (raw_zone_id, typed_zone_id)
+            && raw != typed
+        {
+            return Err(HaresError::Dwelling(format!(
+                "equipment '{}' has conflicting zone bindings: raw zone_id is {} but the typed config names {}",
+                spec.effective_instance_name(),
+                raw.0,
+                typed.0
+            )));
+        }
+        let numeric_zone_id = raw_zone_id.or(typed_zone_id);
+        let key_zone_id = if let Some(zone_key) = &spec.zone_key {
+            let index = building.zone_index_by_key(zone_key).ok_or_else(|| {
                 HaresError::Dwelling(format!(
                     "equipment '{}' references unknown zone '{}'",
                     spec.effective_instance_name(),
                     zone_key
                 ))
             })?;
-            if zone.kind != hares_types::SpaceKind::Indoor {
-                return Err(HaresError::Dwelling(format!(
-                    "equipment '{}' targets non-indoor zone '{}'; HVAC, dehumidifier, and ventilation bindings require an indoor zone",
-                    spec.effective_instance_name(),
-                    zone_key
-                )));
-            }
-            if spec.name != "Ventilation Fan"
-                && zone.conditioning != hares_types::Conditioning::Conditioned
-            {
-                return Err(HaresError::Dwelling(format!(
-                    "equipment '{}' targets unconditioned zone '{}'; HVAC and dehumidifier bindings require a conditioned zone",
-                    spec.effective_instance_name(),
-                    zone_key
-                )));
-            }
-        }
-        let has_zone_id = spec
-            .parameters
-            .get("zone_id")
-            .and_then(serde_json::Value::as_f64)
-            .is_some_and(|v| v.is_finite() && v >= 1.0);
-        if is_conditioning_equipment && spec.zone_key.is_none() && !has_zone_id {
+            Some(hares_types::ZoneId(u16::try_from(index + 1).map_err(
+                |_| {
+                    HaresError::Dwelling(format!(
+                        "equipment '{}' references zone '{}' beyond the u16 zone range",
+                        spec.effective_instance_name(),
+                        zone_key
+                    ))
+                },
+            )?))
+        } else {
+            None
+        };
+        if let (Some(key), Some(numeric)) = (key_zone_id, numeric_zone_id)
+            && key != numeric
+        {
             return Err(HaresError::Dwelling(format!(
-                "equipment '{}' has no explicit zone binding in a multi-zone building; bind it with HPXML AttachedToZone or a manifest hvac_bindings entry",
-                spec.effective_instance_name()
+                "equipment '{}' has conflicting zone bindings: zone_key '{}' resolves to zone {}, but zone_id is {}",
+                spec.effective_instance_name(),
+                spec.zone_key.as_ref().expect("key binding is present"),
+                key.0,
+                numeric.0
             )));
         }
+        let zone_id = key_zone_id.or(numeric_zone_id).ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "equipment '{}' has no explicit zone binding in a multi-zone building; bind it with HPXML AttachedToZone or a manifest hvac_bindings entry",
+                spec.effective_instance_name()
+            ))
+        })?;
+        validate_conditioning_equipment_zone(
+            building,
+            spec.effective_instance_name(),
+            zone_id,
+            spec.name == "Ventilation Fan",
+        )?;
     }
     Ok(())
 }
@@ -1125,7 +1196,7 @@ impl DwellingBlueprintBuilder {
             &mut equipment_specs,
         )?;
         validate_multi_zone_equipment_bindings(&building, &equipment_specs)?;
-        if inputs.zone_manifest.is_some() {
+        if inputs.zone_manifest.is_some() || building.is_multi_zone() {
             hares_input::hpxml::validate_zone_hvac_bindings(&building, &mut equipment_specs)
                 .map_err(|err| HaresError::Io(err.to_string()))?;
         }
@@ -1356,7 +1427,18 @@ impl DwellingBlueprintBuilder {
     /// # Errors
     ///
     /// [`HaresError`] when the resample or the weather averages fail.
-    pub fn freeze(self) -> Result<Arc<DwellingBlueprint>, HaresError> {
+    pub fn freeze(mut self) -> Result<Arc<DwellingBlueprint>, HaresError> {
+        // Equipment mutators run after the builder's initial resolution and
+        // validation. Revalidate the final roster so a later spec cannot
+        // bypass multi-zone binding, load-fraction, or primary-system rules.
+        validate_multi_zone_equipment_bindings(&self.building, &self.equipment_specs)?;
+        if self.zone_manifest.is_some() || self.building.is_multi_zone() {
+            hares_input::hpxml::validate_zone_hvac_bindings(
+                &self.building,
+                &mut self.equipment_specs,
+            )
+            .map_err(|err| HaresError::Io(err.to_string()))?;
+        }
         let DwellingBlueprintBuilder {
             inputs,
             settings,

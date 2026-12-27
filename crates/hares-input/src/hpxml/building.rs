@@ -756,12 +756,13 @@ impl Building {
     /// Whether the building needs the multi-zone solver path.
     ///
     /// True when more than one indoor zone is declared, when any indoor zone
-    /// floats unconditioned, or when any boundary connects two distinct
-    /// modelled indoor zones. A legacy single-zone building (with or without
-    /// unconditioned attic, garage, or foundation zones) is not multi-zone.
+    /// floats unconditioned, when any boundary connects two distinct modelled
+    /// indoor zones, or when any doorway connection is configured. A legacy
+    /// single-zone building (with or without unconditioned attic, garage, or
+    /// foundation zones and no doorway) is not multi-zone.
     #[must_use]
     pub fn is_multi_zone(&self) -> bool {
-        is_multi_zone_parts(&self.zones, &self.boundaries)
+        is_multi_zone_parts(&self.zones, &self.boundaries) || !self.doorways.is_empty()
     }
 
     /// Normalize a validated equivalent one-zone declaration back to the
@@ -6733,9 +6734,10 @@ fn default_vented_space_sla(zone: &mut Zone, warnings: &mut Vec<Warning>) {
     zone.ventilation_sla = Some(sla);
 }
 
-/// Whether `zones` and `boundaries` form a multi-zone building: more than one
-/// indoor zone, any floating unconditioned indoor zone, or a boundary between
-/// two distinct modelled indoor zones.
+/// Whether `zones` and `boundaries` form a structurally multi-zone building:
+/// more than one indoor zone, any floating unconditioned indoor zone, or a
+/// boundary between two distinct modelled indoor zones. Configured doorways
+/// are checked by [`Building::is_multi_zone`], the public multi-zone gate.
 pub(crate) fn is_multi_zone_parts(zones: &[Zone], boundaries: &[Boundary]) -> bool {
     let mut indoor_count = 0usize;
     for zone in zones {
@@ -16168,6 +16170,27 @@ mod tests {
                 .zones
                 .iter()
                 .all(|zone| zone.display_name.is_none())
+        );
+    }
+
+    #[test]
+    fn configured_doorway_makes_building_multi_zone() {
+        let mut building = parse_building(SAMPLE_XML).expect("the legacy fixture parses");
+        assert!(!building.is_multi_zone());
+        building.doorways.push(super::Doorway {
+            connection_id: "conditioned-attic-hatch".to_string(),
+            zone_a: hares_types::ZoneKey::from("conditioned"),
+            zone_b: hares_types::ZoneKey::from("attic"),
+            width_m: 0.9,
+            height_m: 2.1,
+            discharge_coefficient: 0.6,
+            opening: super::DoorwayOpening::Constant(1.0),
+            permanent_opening: false,
+            sizing_open_fraction: Some(1.0),
+        });
+        assert!(
+            building.is_multi_zone(),
+            "any configured doorway activates the multi-zone path, even to a non-indoor attic"
         );
     }
 

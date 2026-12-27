@@ -1553,6 +1553,98 @@ volume_m3 = 130.0
 }
 
 #[test]
+fn zone_manifest_area_validation_rejects_indoor_growth_and_total_area_loss() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml");
+    for (living_area, attic_area, expected) in [(120.0, 0.01, "exceeds"), (100.0, 5.0, "below")] {
+        let mut building = hares_input::parse_hpxml(&source).expect("the HPXML fixture parses");
+        let manifest = hares_input::parse_zone_manifest_str(
+            &format!(
+                r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {living_area}
+volume_m3 = 270.0
+
+[[zones]]
+key = "storage_attic"
+kind = "attic"
+conditioning = "unconditioned"
+floor_area_m2 = {attic_area}
+volume_m3 = 13.0
+"#
+            ),
+            "manifest with invalid area accounting",
+        )
+        .expect("the manifest parses");
+        let err = hares_input::apply_zone_manifest(&mut building, &manifest)
+            .expect_err("indoor growth or net area loss must fail closed");
+        assert!(
+            err.to_string().contains(expected) && err.to_string().contains("1 percent"),
+            "the area error identifies the violated bound: {err}"
+        );
+    }
+}
+
+#[test]
+fn zone_manifest_rejects_indoor_only_fields_on_non_indoor_zones() {
+    use hares_input::parse_zone_manifest_str;
+
+    let manifest = |kind: &str, snippet: &str| {
+        format!(
+            r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 60.0
+volume_m3 = 150.0
+
+[[zones]]
+key = "auxiliary"
+kind = "{kind}"
+conditioning = "unconditioned"
+floor_area_m2 = 20.0
+volume_m3 = 50.0
+{snippet}
+"#
+        )
+    };
+    for (kind, snippet, field) in [
+        (
+            "attic",
+            "residual_partition_mass_area_m2 = 4.0",
+            "residual_partition_mass_area_m2",
+        ),
+        ("garage", "infiltration_weight = 0.5", "infiltration_weight"),
+        (
+            "foundation",
+            "ventilation_flow_m3_s = 0.02",
+            "ventilation_flow_m3_s",
+        ),
+        (
+            "attic",
+            "ventilation_schedule_column = \"fan\"",
+            "ventilation_schedule_column",
+        ),
+    ] {
+        let err = parse_zone_manifest_str(&manifest(kind, snippet), "manifest")
+            .expect_err(&format!("{field} on {kind} must fail closed"));
+        let message = err.to_string();
+        assert!(
+            message.contains(field)
+                && message.contains("indoor zones")
+                && message.contains("auxiliary"),
+            "the error names the zone and rejected field: {message}"
+        );
+    }
+}
+
+#[test]
 fn zone_manifest_rejects_unknown_fields_and_unsupported_versions() {
     use hares_input::parse_zone_manifest_str;
 
@@ -1652,6 +1744,20 @@ fn zone_manifest_rejects_malformed_doorways_partitions_occupancy_and_weights() {
         ),
         (
             format!(
+                "{}\n[[partitions]]\nzone_a = \"living\"\nzone_b = \"study\"\narea_m2 = 10.0\nr_value_m2_k_w = 0.5\n[[partitions.material_layers]]\nthickness_m = 0.1\nconductivity_w_m_k = 0.5\n",
+                manifest_base()
+            ),
+            "exactly one",
+        ),
+        (
+            format!(
+                "{}\n[[partitions]]\nzone_a = \"living\"\nzone_b = \"study\"\narea_m2 = 10.0\nconstruction = \"Interior Wall\"\nr_value_m2_k_w = 0.5\n",
+                manifest_base()
+            ),
+            "exactly one",
+        ),
+        (
+            format!(
                 "{}\n[[occupancy]]\nzone_key = \"living\"\nshare = 0.7\n[[occupancy]]\nzone_key = \"study\"\nshare = 0.7\n",
                 manifest_base()
             ),
@@ -1692,4 +1798,103 @@ fn zone_manifest_rejects_malformed_doorways_partitions_occupancy_and_weights() {
             "expected '{needle}' in manifest error: {err}"
         );
     }
+}
+
+#[test]
+fn one_zone_manifest_geometry_overrides_keep_volume_and_height_consistent() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml");
+    let build = |manifest_body: &str| {
+        let mut building = hares_input::parse_hpxml(&source).expect("the HPXML fixture parses");
+        let original_area = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == hares_types::SpaceKind::Indoor)
+            .and_then(|zone| zone.floor_area_m2)
+            .expect("the fixture has an indoor floor area");
+        let original_height = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == hares_types::SpaceKind::Indoor)
+            .and_then(|zone| zone.height_m)
+            .expect("the fixture has an indoor height");
+        let original_volume = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == hares_types::SpaceKind::Indoor)
+            .and_then(|zone| zone.volume_m3)
+            .expect("the fixture has an indoor volume");
+        let manifest = hares_input::parse_zone_manifest_str(manifest_body, "geometry manifest")
+            .expect("the manifest parses");
+        hares_input::apply_zone_manifest(&mut building, &manifest).expect("the manifest applies");
+        let zone = building
+            .zone_by_key(&hares_types::ZoneKey::from("living"))
+            .expect("the manifest zone is present");
+        (
+            zone.floor_area_m2.expect("area"),
+            zone.height_m.expect("height"),
+            zone.volume_m3.expect("volume"),
+            original_area,
+            original_height,
+            original_volume,
+        )
+    };
+
+    // Explicit height derives volume from the declared height, not the
+    // inherited volume.
+    let (area, height, volume, _, _, inherited_volume) = build(
+        r#"schema_version = 1
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = 111.483648
+height_m = 3.0
+"#,
+    );
+    assert_eq!(height, 3.0);
+    assert!((volume - area * 3.0).abs() < 1e-9);
+    assert_ne!(volume, inherited_volume);
+
+    // Explicit volume derives height from the declared volume, not the
+    // inherited height.
+    let (area, height, volume, _, inherited_height, _) = build(
+        r#"schema_version = 1
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 333.0
+"#,
+    );
+    assert_eq!(volume, 333.0);
+    assert!((height - 333.0 / area).abs() < 1e-9);
+    assert_ne!(height, inherited_height);
+
+    // A changed floor area scales the inherited height into a consistent
+    // volume instead of keeping the old volume.
+    let changed_area = 111.483648 * 1.005;
+    let (area, height, volume, _, inherited_height, inherited_volume) = build(&format!(
+        r#"schema_version = 1
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = {changed_area}
+"#
+    ));
+    assert_eq!(area, changed_area);
+    assert_eq!(height, inherited_height);
+    assert!((volume - changed_area * inherited_height).abs() < 1e-9);
+    assert_ne!(volume, inherited_volume);
+
+    // With no geometry override the inherited values are preserved exactly.
+    let (area, height, volume, original_area, original_height, original_volume) = build(
+        r#"schema_version = 1
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+"#,
+    );
+    assert_eq!(area, original_area);
+    assert_eq!(height, original_height);
+    assert_eq!(volume, original_volume);
 }

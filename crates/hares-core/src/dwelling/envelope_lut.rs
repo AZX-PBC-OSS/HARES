@@ -340,11 +340,6 @@ pub(crate) fn convert_building_boundaries_with_site(
         // The envelope's own view of the material layers, mapped once so the
         // RC planner and this module's path ownership and fallback decisions
         // read the same usable-layer predicate.
-        let area_scale = if bd.area_m2 > 0.0 {
-            effective_area_m2 / bd.area_m2
-        } else {
-            1.0
-        };
         let material_layers: Vec<LayerInput> = bd
             .material_layers
             .iter()
@@ -6055,7 +6050,6 @@ mod tests {
                 conductivity_w_m_k: 0.5,
                 density_kg_m3: 1000.0,
                 specific_heat_j_kg_k: 800.0,
-                area_m2: 0.0,
             }],
             construction_type: None,
             finish_type: None,

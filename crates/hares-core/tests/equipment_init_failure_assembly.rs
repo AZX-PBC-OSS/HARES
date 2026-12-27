@@ -211,6 +211,12 @@ fn equipment_init_failure_fails_assembly() {
 /// behind.
 const NOT_BUILDING_FIXTURES: &[&str] = &["base-enclosure-windows-physical-properties.xml"];
 
+/// A parser-only fixture exercising declared multi-zone geometry and
+/// equipment binding. It deliberately omits the infiltration measurement,
+/// facility type, and occupancy manifest assignments that assembly requires,
+/// so it cannot build as a complete dwelling.
+const PARSER_ONLY_FIXTURES: &[&str] = &["zones_spaces_v42.xml"];
+
 /// The battery fixtures declare their control: `Manual`, the idle battery
 /// the fixtures' OCHRE references model. The marker is the HPXML
 /// `<Batteries>` container: vehicle batteries live under `<Vehicles>` and
@@ -297,6 +303,7 @@ fn every_fixture_builds_every_equipment() {
             Err(err) => {
                 let not_building = fixture_path.file_name().is_some_and(|name| {
                     NOT_BUILDING_FIXTURES.contains(&name.to_string_lossy().as_ref())
+                        || PARSER_ONLY_FIXTURES.contains(&name.to_string_lossy().as_ref())
                 });
                 if not_building {
                     continue;
@@ -334,6 +341,11 @@ fn every_fixture_builds_every_equipment() {
                 }
             }
             Err(err) => {
+                if fixture_path.file_name().is_some_and(|name| {
+                    PARSER_ONLY_FIXTURES.contains(&name.to_string_lossy().as_ref())
+                }) {
+                    continue;
+                }
                 problems.push(format!(
                     "{fixture_name}: the dwelling failed to build: {err}"
                 ));
@@ -361,6 +373,7 @@ fn wildcard_corpus() -> Vec<PathBuf> {
         .filter(|path| {
             !path.file_name().is_some_and(|name| {
                 NOT_BUILDING_FIXTURES.contains(&name.to_string_lossy().as_ref())
+                    || PARSER_ONLY_FIXTURES.contains(&name.to_string_lossy().as_ref())
             })
         })
         .collect();

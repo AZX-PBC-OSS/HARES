@@ -336,6 +336,9 @@ struct FreshOutputCaches {
 /// Everything [`Dwelling::plan_roster_caches`] derives from a prospective
 /// roster, installed verbatim by [`Dwelling::install_roster_caches`].
 pub(super) struct RosterPlan {
+    /// `Some` only when the fan roster changed; the signature is preflighted
+    /// against a staged solver and applied after the equipment commit.
+    ventilation_roster: Option<super::ventilation_roster::FanRosterSignature>,
     equipment_id_by_name: HashMap<String, EquipmentId>,
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
@@ -1375,7 +1378,7 @@ impl Dwelling {
             )));
         }
         let planned_next_equipment_id = self.assign_equipment_identity(eq, None)?;
-        self.validate_candidate_ports(eq.as_ref())?;
+        self.validate_candidate_ports(eq.as_ref(), None)?;
         Ok(planned_next_equipment_id)
     }
 
@@ -1407,7 +1410,7 @@ impl Dwelling {
             )));
         }
         let planned_next_equipment_id = self.assign_equipment_identity(eq, Some(replaced_name))?;
-        self.validate_candidate_ports(eq.as_ref())?;
+        self.validate_candidate_ports(eq.as_ref(), Some(replaced_name))?;
         Ok(planned_next_equipment_id)
     }
 
@@ -1417,9 +1420,52 @@ impl Dwelling {
     /// begun every declared port must already be carried by the live table
     /// or be an appendable `Thermal`, `Humidity`, or non-conflicting `Fluid`
     /// slot.
-    pub(super) fn validate_candidate_ports(&self, eq: &dyn Equipment) -> Result<()> {
+    pub(super) fn validate_candidate_ports(
+        &self,
+        eq: &dyn Equipment,
+        replaced_name: Option<&str>,
+    ) -> Result<()> {
         let env_zone_ids: HashSet<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
         validate_equipment_zones(eq.ports(), &env_zone_ids)?;
+        if self.thermal_solver.is_multi_zone() {
+            let descriptor = eq.descriptor();
+            let fan_physics = eq.ventilation_roster_physics();
+            let is_ventilation_fan = fan_physics.is_some();
+            let is_conditioning_equipment = descriptor.end_use.is_hvac() || is_ventilation_fan;
+            if is_conditioning_equipment {
+                let zone = descriptor.zone.ok_or_else(|| {
+                    HaresError::Equipment(format!(
+                        "equipment '{}' has no explicit zone binding in a multi-zone building",
+                        descriptor.name
+                    ))
+                })?;
+                super::blueprint::validate_conditioning_equipment_zone(
+                    &self.blueprint.building,
+                    &descriptor.name,
+                    zone,
+                    is_ventilation_fan,
+                )?;
+                if let Some(physics) = fan_physics {
+                    let mut fans: Vec<super::ventilation_roster::FanRosterEntry> = self
+                        .equipment
+                        .iter()
+                        .filter_map(|existing| {
+                            let descriptor = existing.descriptor();
+                            if replaced_name == Some(descriptor.name.as_str()) {
+                                return None;
+                            }
+                            existing.ventilation_roster_physics().and_then(|physics| {
+                                descriptor
+                                    .zone
+                                    .map(|zone| (descriptor.name.clone(), zone, physics))
+                            })
+                        })
+                        .collect();
+                    fans.push((descriptor.name.clone(), zone, physics));
+                    super::ventilation_roster::validate_fan_roster(&fans)?;
+                }
+            }
+        }
         validate_equipment_stage(eq)?;
         if let Some(location) = eq.ambient_location() {
             self.environment.check_ambient_location(location)?;
@@ -2699,6 +2745,20 @@ impl Dwelling {
         actors: &[&dyn Actor],
     ) -> Result<RosterPlan> {
         let prospective = actor_equipment(equipment);
+        let primary_zone = self.thermal_solver.config().indoor_zone_id;
+        let multi_zone = self.thermal_solver.is_multi_zone();
+        let previous_fans =
+            super::ventilation_roster::signature(&self.equipment_refs(), primary_zone, multi_zone);
+        let prospective_fans =
+            super::ventilation_roster::signature(equipment, primary_zone, multi_zone);
+        let ventilation_roster = (previous_fans != prospective_fans).then_some(prospective_fans);
+        if let Some(signature) = ventilation_roster.as_ref() {
+            let mut staged = self.thermal_solver.clone();
+            super::ventilation_roster::apply_signature(&mut staged, signature, primary_zone)
+                .map_err(|err| {
+                    HaresError::Equipment(format!("live ventilation roster rejected: {err}"))
+                })?;
+        }
         // Assembly retains its legacy unwired-tank allocation behavior. Every
         // later roster plan, including pre-step trait-object changes, must
         // keep each indirect tank coupled to a surviving boiler loop.
@@ -2733,7 +2793,7 @@ impl Dwelling {
             .flat_map(|eq| eq.ports())
             .copied()
             .collect();
-        if self.thermal_solver.config().multi_zone {
+        if self.thermal_solver.is_multi_zone() {
             // Every modelled zone owns thermal and humidity accumulator slots
             // so occupancy shares and zone gains can target a floating room
             // with no equipment of its own.
@@ -2885,6 +2945,7 @@ impl Dwelling {
             super::companion_interlock::order_equipment(equipment, &companion, &sequential_hvac);
 
         Ok(RosterPlan {
+            ventilation_roster,
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
             ambient_locations,
@@ -3291,6 +3352,15 @@ impl Dwelling {
             .roster_epoch
             .checked_add(1)
             .expect("roster epoch overflow is unreachable in a simulation");
+        if let Some(signature) = plan.ventilation_roster.as_ref() {
+            let primary_zone = self.thermal_solver.config().indoor_zone_id;
+            super::ventilation_roster::apply_signature(
+                &mut self.thermal_solver,
+                signature,
+                primary_zone,
+            )
+            .expect("roster planning preflighted the live ventilation solver update");
+        }
         // Every roster change funnels here (add, remove, replace, actor
         // changes, the assembly install). The step path's persistent
         // stage-rank scratch (`stepped_stage_ranks`) is deliberately NOT

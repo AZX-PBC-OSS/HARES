@@ -116,7 +116,41 @@ pub struct VentilationConfig {
     pub hours_in_operation: Option<f64>,
 }
 
+/// The solver-wide balance, mechanical direction, and rated recovery
+/// efficiencies a ventilation device declares and shared multi-zone fan
+/// roster validation compares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VentilationRosterPhysics {
+    /// Whether the system exchanges supply and exhaust air in balance.
+    pub balanced: bool,
+    /// The mechanical supply/exhaust direction the duct model classifies.
+    pub direction: hares_physics::duct_model::MechanicalVentilationDirection,
+    /// Rated sensible heat-recovery effectiveness after no-core normalization.
+    pub sensible_recovery_efficiency: f64,
+    /// Rated latent heat-recovery effectiveness after no-core normalization.
+    pub latent_recovery_efficiency: f64,
+}
+
 impl VentilationConfig {
+    /// Resolve the ventilation roster physics this configuration declares.
+    ///
+    /// Recovery efficiencies are normalized to the fields the runtime unit
+    /// actually applies: no-recovery types report zero, an HRV reports its
+    /// sensible effectiveness (defaulting as the unit does), and an ERV
+    /// additionally reports its latent effectiveness. Invalid type spellings
+    /// fall back to the runtime constructor's HRV default and are rejected at
+    /// equipment init.
+    #[must_use]
+    pub fn roster_physics(&self) -> VentilationRosterPhysics {
+        let ventilation_type = parse_ventilation_type(self.ventilation_type.as_deref())
+            .unwrap_or(VentilationType::Hrv);
+        let mut physics =
+            ventilation_type.roster_physics(self.sensible_effectiveness, self.latent_effectiveness);
+        physics.balanced = self.resolved_balanced();
+        physics.direction = self.resolved_mechanical_direction();
+        physics
+    }
+
     /// The balance the envelope's recovery gate reads: the field when
     /// set, else the ventilation type's own balance (a balanced fan, an
     /// HRV, or an ERV exchanges supply and exhaust; an exhaust or supply
@@ -450,6 +484,56 @@ impl VentilationType {
     }
 }
 
+impl VentilationType {
+    /// Build the roster physics for this unit type from configured
+    /// effectiveness values, using the same defaults the runtime initializer
+    /// resolves. No-recovery types report zero recovery because the runtime
+    /// effectiveness derivation never applies one.
+    fn roster_physics(
+        self,
+        sensible_effectiveness: Option<f64>,
+        latent_effectiveness: Option<f64>,
+    ) -> VentilationRosterPhysics {
+        let (balanced, direction) = match self {
+            VentilationType::ExhaustFan => (
+                false,
+                hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+            ),
+            VentilationType::SupplyFan => (
+                false,
+                hares_physics::duct_model::MechanicalVentilationDirection::Supply,
+            ),
+            VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv => (
+                true,
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+            ),
+        };
+        let sensible_recovery_efficiency = match self {
+            VentilationType::Hrv | VentilationType::Erv => sensible_effectiveness
+                .unwrap_or(DEFAULT_SENSIBLE_EFFECTIVENESS)
+                .clamp(0.0, 1.0),
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced => 0.0,
+        };
+        let latent_recovery_efficiency = match self {
+            VentilationType::Erv => latent_effectiveness
+                .unwrap_or(DEFAULT_LATENT_EFFECTIVENESS)
+                .clamp(0.0, 1.0),
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced
+            | VentilationType::Hrv => 0.0,
+        };
+        VentilationRosterPhysics {
+            balanced,
+            direction,
+            sensible_recovery_efficiency,
+            latent_recovery_efficiency,
+        }
+    }
+}
+
 /// A validated, allocation-free economizer bypass configuration.
 ///
 /// Built once at init from the three required config fields and read by the
@@ -507,6 +591,9 @@ pub struct Ventilation {
     zip_pf_cache: PowerFactorCache,
 
     ventilation_type: VentilationType,
+    /// The configured roster physics resolved at init, retained so live
+    /// multi-zone roster validation reads the same profile as construction.
+    roster_physics: VentilationRosterPhysics,
     /// The zone the unit exchanges air with; `None` until `init` resolves it.
     zone_id: Option<ZoneId>,
     /// Rated supply fan power [W] for balanced systems; 0 for exhaust-only.
@@ -617,6 +704,7 @@ impl Ventilation {
             zip: ResolvedZip::reactive_only(ZipLoad::constant_power()),
             zip_pf_cache: PowerFactorCache::new(0.0),
             ventilation_type,
+            roster_physics: ventilation_type.roster_physics(None, None),
             zone_id,
             // Default type is HRV (balanced): pre-init split is 25 W / 25 W.
             // init_typed() overrides with actual config values.
@@ -797,6 +885,7 @@ impl Ventilation {
     fn init_typed(&mut self, config: &EquipmentConfig) -> crate::Result<()> {
         let c = config.require_typed::<VentilationConfig>("Ventilation")?;
         self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
+        self.roster_physics = c.roster_physics();
         self.descriptor.equipment_type = Cow::Borrowed(self.ventilation_type.equipment_type_name());
         // Resolve the opt-in bypass before the remaining field checks: a
         // non-null bypass field on a coreless type names the unit and type
@@ -1522,6 +1611,10 @@ impl Equipment for Ventilation {
 
     fn core_output(&self) -> &CoreOutput {
         &self.core_output
+    }
+
+    fn ventilation_roster_physics(&self) -> Option<VentilationRosterPhysics> {
+        Some(self.roster_physics)
     }
 
     fn effective_ventilation_effectiveness(&self) -> Option<(f64, f64)> {

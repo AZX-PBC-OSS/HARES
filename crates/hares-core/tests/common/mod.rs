@@ -11,12 +11,16 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
+use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings};
 use hares_equipment::config::ConfigValue;
 use hares_equipment::sample_config::sample_config_for_class;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, ConfigPayload, Equipment, EquipmentConfig};
-use hares_input::{DefaultsSource, EquipmentSpec, InputSource, SimulationConfig, WeatherInput};
+use hares_input::{
+    DefaultsSource, Destination, EquipmentSpec, Frequency, InputSource, ReportSpec, Selection,
+    SimulationConfig, SiteLocationOverride, WeatherInput,
+};
 use hares_types::{BusId, EndUse, FuelType, IslandTransfer};
 use serde_json::{Map, Value, json};
 
@@ -668,4 +672,76 @@ pub fn autosized_equipment_spec(class: &str, instance: &str, flags: &[&str]) -> 
         _ => {}
     }
     spec
+}
+
+/// Workspace root from the core crate's manifest directory.
+pub fn project_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn site_offset() -> FixedOffset {
+    FixedOffset::east_opt(-7 * 3600).expect("offset")
+}
+
+fn start_at() -> DateTime<FixedOffset> {
+    site_offset()
+        .with_ymd_and_hms(2023, 1, 1, 0, 0, 0)
+        .single()
+        .expect("start")
+}
+
+pub fn sim_config(duration_s: i64, step_s: i64) -> SimulationConfig {
+    SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: Default::default(),
+        start_time: start_at(),
+        duration: Duration::seconds(duration_s),
+        time_res: Duration::seconds(step_s),
+        reports: vec![ReportSpec {
+            name: "frame".to_string(),
+            selection: Selection::Verbosity(2),
+            frequency: Frequency::default(),
+            destination: Destination::Memory,
+        }],
+        diagnostics: false,
+        metrics: true,
+        output_chunk_size: 10_000,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: Default::default(),
+        weather_year: hares_input::WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    }
+}
+
+/// The full-year hourly inputs: the gas furnace fixture.
+pub fn cz2a_config(
+    duration_s: i64,
+    step_s: i64,
+    overrides: Option<serde_json::Value>,
+) -> DwellingConfig {
+    let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("building.xml")),
+        schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
+        weather: WeatherInput::Path(fixture.join("weather.epw")),
+        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
+        settings: DwellingSettings {
+            sim_config: sim_config(duration_s, step_s),
+            overrides,
+            bldg_id: 1,
+            patches: None,
+        },
+        zone_manifest: None,
+    }
 }

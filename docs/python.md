@@ -539,7 +539,7 @@ one applies (`None` for a floating unconditioned indoor zone).
 (mean/min/max temperature, floor area, conditioning and HVAC service flags,
 per-axis comfort and unmet hours, and per-zone envelope loads);
 `RunMetrics.worst_zone_unmet_load_hours` is the largest eligible
-conditioned zone's unmet-load hours. Floating unconditioned indoor zones,
+conditioned zone's unmet-load hours. Floating unconditioned indoor zones and
 attic/garage/foundation spaces without setpoints report `None` band metrics
 and are excluded from the dwelling summaries. `FleetResult.zone_metrics`
 nests the same per-zone records by building id and zone key for homes that
@@ -673,7 +673,16 @@ Every typed equipment config class can enter a roster from Python:
   first step and mid-run.
 - `Dwelling.replace_equipment(name, equipment, *, transfer_state=False)`
   replaces the named live unit, initializing it fresh from the supplied
-  configuration by default. Passing `transfer_state=True` preserves supported
+  configuration by default. In a multi-zone dwelling, live equipment addition
+  and replacement enforce the same ventilation-fan roster invariants as build
+  assembly: at most one fan per zone, one shared balance/direction/recovery
+  configuration, and at most one heat-recovery fan, checked against the
+  surviving roster when a replacement evicts a fan. Fan additions, removals,
+  and replacements also update the solver's per-zone flows, shared recovery
+  model, and fan-free mechanical baseline atomically; when a scheduled
+  ventilation flow is configured, the scheduled-flow variants and their
+  derived operator caches are re-discretized for the new recovery/balance
+  factor. Passing `transfer_state=True` preserves supported
   first-law continuity from the evicted unit before the roster commits: a
   storage water heater replacement carries the volume-weighted mean tank
   temperature and draw-schedule positions, a battery carries its stored energy
@@ -2275,9 +2284,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   mass flow in a simultaneous SPD M-matrix solve, and the joint `K x K`
   ideal-HVAC solve reuses the step factorization. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
   advances from `10` to `11` to persist sorted step-start doorway mixing
-  records and `CHECKPOINT_VERSION` from `41` to `42` to persist the per-zone
-  metrics plan and accumulators, with the pinned schema digest re-pinned and
-  the fuzz checkpoint seeds refreshed; `HARESFS\0 ENVELOPE_VERSION` stays `3`
+  records and per-zone mechanical ventilation flows, and `CHECKPOINT_VERSION`
+  from `41` to `42` to persist the per-zone metrics plan and accumulators,
+  with the pinned schema digest re-pinned and the fuzz checkpoint seeds
+  refreshed; `HARESFS\0 ENVELOPE_VERSION` stays `3`
   and no additional per-equipment checkpoint version changes for multi-zone
   state. Python step dictionaries drop the dead `zone_id.0 == 0` branch in both
   the dwelling and fleet paths and share one `ZoneLabelCache` with the output

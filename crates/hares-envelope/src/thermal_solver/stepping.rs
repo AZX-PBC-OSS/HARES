@@ -2502,6 +2502,18 @@ impl ThermalSolver {
                 entry.1 = c.q_infiltration_w;
             }
         }
+        for coupling in &self.infiltration_buf {
+            if let Ok(index) = self
+                .component_gains
+                .by_zone
+                .binary_search_by_key(&coupling.zone, |(zone, _)| *zone)
+            {
+                let gains = &mut self.component_gains.by_zone[index].1;
+                gains.infiltration_w = coupling.q_infiltration_w;
+                gains.ventilation_w = coupling.q_forced_vent_w;
+                gains.natural_ventilation_w = coupling.q_natural_vent_w;
+            }
+        }
         if let Some(c) = self.infiltration_buf.iter().find(|c| c.zone == indoor_zone) {
             self.component_gains.infiltration_w = c.q_infiltration_w;
             self.component_gains.ventilation_w = c.q_forced_vent_w;
@@ -3620,7 +3632,7 @@ impl ThermalSolver {
     /// `component_gains.by_zone` as their multi-zone sums. Single-zone models
     /// leave the legacy indoor aliases untouched bit-for-bit.
     fn recompute_multi_zone_aggregate_gains(&mut self) {
-        if !self.config.multi_zone {
+        if !self.is_multi_zone() {
             return;
         }
         let mut window_solar = 0.0;
@@ -3655,7 +3667,13 @@ impl ThermalSolver {
             hvac_cooling += gains.hvac_cooling_w;
             residual += gains.zone_air_balance_residual_w;
         }
+        let combined_airflow_sensible_w = self
+            .infiltration_buf
+            .iter()
+            .map(|coupling| coupling.q_sensible_diagnostic_w)
+            .sum();
         let gains = &mut self.component_gains;
+        gains.combined_airflow_sensible_w = combined_airflow_sensible_w;
         gains.window_solar_w = window_solar;
         gains.window_through_glass_w = window_through_glass;
         gains.wall_heat_gain_w = wall;
@@ -4251,10 +4269,10 @@ impl ThermalSolver {
             input_indices.push(input_idx);
             output_indices.push(output_idx);
         }
-        // The building-level flag owns legacy parity. A doorway to an attic,
-        // garage, or foundation does not opt a single-conditioned-zone home
-        // into the simultaneous path.
-        let scalar_legacy = target_count == 1 && !self.config.multi_zone;
+        // A configured doorway activates the coupled multi-zone path, so
+        // only a solver with neither the multi-zone flag nor doorways keeps
+        // the legacy scalar design-day loop.
+        let scalar_legacy = target_count == 1 && !self.is_multi_zone();
         if !scalar_legacy {
             for (&(zone, _), &gain) in zone_targets.iter().zip(internal_gains_by_zone) {
                 if !gain.is_finite() {

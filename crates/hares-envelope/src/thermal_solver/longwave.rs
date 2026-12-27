@@ -256,6 +256,14 @@ const _: () = assert!(
     "PreparedExteriorSurface must stay within four 64-byte cache lines"
 );
 
+fn can_damp_skin(info: &super::config::ExteriorSurfaceInfo, max_b_eff: f64) -> bool {
+    info.rad_frac > 0.0
+        && info.rad_res_k_w > 0.0
+        && max_b_eff > 0.0
+        && info.rad_frac * info.rad_frac * max_b_eff
+            > SKIN_DAMPING_COUPLING_THRESHOLD * info.rad_res_k_w
+}
+
 impl PreparedExteriorSurface {
     pub(super) fn new(
         info: &super::config::ExteriorSurfaceInfo,
@@ -270,11 +278,7 @@ impl PreparedExteriorSurface {
         let is_horizontal = doe2_is_horizontal_from_cos_tilt(cos_tilt);
         let convection_base =
             ExteriorConvectionPrepared::new(info.tilt_deg, cos_tilt, 0.0, info.roughness_factor);
-        let can_damp_skin = info.rad_frac > 0.0
-            && info.rad_res_k_w > 0.0
-            && max_b_eff > 0.0
-            && info.rad_frac * info.rad_frac * max_b_eff
-                > SKIN_DAMPING_COUPLING_THRESHOLD * info.rad_res_k_w;
+        let can_damp_skin = can_damp_skin(info, max_b_eff);
         Self {
             f_sky,
             beta,
@@ -298,6 +302,18 @@ impl PreparedExteriorSurface {
             forced_smooth_h: 0.0,
             memo: ExteriorSurfaceMemo::Empty,
         }
+    }
+
+    /// Refreshes the elimination-skin damping gate after a ventilation
+    /// flow-model variant's `B_eff` changed, preserving the surface's static
+    /// geometry and clearing any memo keyed on the old operator.
+    pub(super) fn update_skin_damping_bound(
+        &mut self,
+        info: &super::config::ExteriorSurfaceInfo,
+        max_b_eff: f64,
+    ) {
+        self.can_damp_skin = can_damp_skin(info, max_b_eff);
+        self.clear_memo();
     }
 
     /// Pre-resolved irradiance slot index, if present in the weather vector.

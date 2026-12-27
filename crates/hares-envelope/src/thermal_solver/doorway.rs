@@ -27,7 +27,7 @@ impl ThermalSolver {
     /// doorway connections, i.e. the coupled multi-zone paths are active.
     #[must_use]
     pub fn is_multi_zone(&self) -> bool {
-        self.config.multi_zone || !self.doorway_connections.is_empty()
+        self.config.multi_zone_active()
     }
 
     /// Whether the most recent step has any configured doorway with a
@@ -212,7 +212,11 @@ impl ThermalSolver {
             out.copy_from(input);
             return Ok(());
         }
-        self.factor_woodbury_couplings(false, "doorway operator woodbury factorization failed")?;
+        self.factor_woodbury_couplings(
+            false,
+            false,
+            "doorway operator woodbury factorization failed",
+        )?;
         let active = self.active_flow_model;
         let result = {
             let model = match active {
@@ -244,12 +248,19 @@ impl ThermalSolver {
             return Ok(());
         }
         let n_states = self.model.state_dim();
+        if self.doorway_raw_buf.len() != n_states {
+            self.doorway_raw_buf = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.doorway_response_buf.len() != n_states {
+            self.doorway_response_buf = nalgebra::DVector::zeros(n_states).into();
+        }
         let has_diag = !self.diag_coupling_buf.is_empty();
         let column_coupled = !has_diag && !self.coupling_buf.is_empty() && !self.coupling_is_inert;
         if has_diag {
             self.build_legacy_couplings()?;
         } else if column_coupled {
             self.factor_woodbury_couplings(
+                false,
                 false,
                 "doorway operator woodbury factorization failed",
             )?;
@@ -377,7 +388,11 @@ impl ThermalSolver {
         } else if self.coupling_buf.is_empty() || self.coupling_is_inert {
             out.copy_from(raw);
         } else {
-            self.factor_woodbury_couplings(false, "combined step woodbury factorization failed")?;
+            self.factor_woodbury_couplings(
+                false,
+                false,
+                "combined step woodbury factorization failed",
+            )?;
             let result = {
                 let model = match self.active_flow_model {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
@@ -495,12 +510,28 @@ impl ThermalSolver {
     ) -> std::result::Result<(f64, f64, f64), HaresError> {
         self.ensure_doorway_operator()?;
         let n_states = self.model.state_dim();
+        if self.combined_balance_ext.len() != n_states {
+            self.combined_balance_ext = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.combined_balance_int.len() != n_states {
+            self.combined_balance_int = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.combined_balance_aff.len() != n_states {
+            self.combined_balance_aff = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.combined_balance_tmp.len() != n_states {
+            self.combined_balance_tmp = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.doorway_raw_buf.len() != n_states {
+            self.doorway_raw_buf = nalgebra::DVector::zeros(n_states).into();
+        }
         let has_diag = !self.diag_coupling_buf.is_empty();
         // The integrate step already built the legacy forcing before swapping
         // `self.x` to the next state. Rebuilding here would corrupt the
         // step-start affine term with post-step temperatures.
         if !has_diag && !self.coupling_buf.is_empty() && !self.coupling_is_inert {
             self.factor_woodbury_couplings(
+                false,
                 false,
                 "combined balance woodbury factorization failed",
             )?;

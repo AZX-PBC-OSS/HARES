@@ -68,7 +68,8 @@ pub use config::{
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -82,7 +83,8 @@ use nalgebra::DVector;
 
 use crate::interzone_mixing::{InterzoneMixingRecord, PivotedLu};
 use crate::state_space::{
-    ColumnCoupling, MAX_STACK_COUPLINGS, SolveScratch, StateSpaceModel, WoodburyScratch,
+    ColumnCoupling, MAX_STACK_COUPLINGS, SolveScratch, StateSpaceModel, VentilationFlowModel,
+    WoodburyScratch,
 };
 
 use ground::{GroundSystem, build_ground_domains, resolve_ground_driver_temperature};
@@ -244,6 +246,62 @@ struct FloorBuoyancyResponse {
     d_variants: Vec<DVector<f64>>,
 }
 
+/// Solver-derived state that depends on the scheduled ventilation flow-model
+/// discretization. Built off to the side and installed atomically when a live
+/// recovery/balance change re-discretizes the variants.
+#[derive(Debug, Clone)]
+struct PreparedVentilationModels {
+    flow_models: Vec<VentilationFlowModel>,
+    zone_exchange_rows: Arc<Vec<Vec<(ZoneId, ZoneExchangeRow)>>>,
+    floor_buoyancy_variant_responses: Vec<Vec<DVector<f64>>>,
+    ground_variant_weights: ground::GroundVariantWeights,
+}
+
+fn floor_buoyancy_response_vector(
+    surface: &FloorBuoyancySurface,
+    model: &StateSpaceModel,
+) -> DVector<f64> {
+    let b = model.b_eff();
+    DVector::from_fn(model.state_dim(), |row, _| {
+        b[(row, surface.zone_input_col)] - b[(row, surface.surface_input_col)]
+    })
+}
+
+fn zone_exchange_rows_for(
+    base_model: &StateSpaceModel,
+    variants: &[VentilationFlowModel],
+    zone_ids: &[ZoneId],
+    wiring: &StateSpaceWiring,
+    dt_s: f64,
+) -> Vec<Vec<(ZoneId, ZoneExchangeRow)>> {
+    let mut rows = Vec::with_capacity(1 + variants.len());
+    rows.push(
+        zone_ids
+            .iter()
+            .map(|&zone| {
+                (
+                    zone,
+                    precompute_zone_exchange_row(base_model, wiring, zone, dt_s),
+                )
+            })
+            .collect(),
+    );
+    for variant in variants {
+        rows.push(
+            zone_ids
+                .iter()
+                .map(|&zone| {
+                    (
+                        zone,
+                        precompute_zone_exchange_row(&variant.model, wiring, zone, dt_s),
+                    )
+                })
+                .collect(),
+        );
+    }
+    rows
+}
+
 /// Per-zone latent load pairs `(zone, q_latent_w)` accumulated during one
 /// infiltration pass without hashing.
 type ZoneLatentLoads = Vec<(ZoneId, f64)>;
@@ -324,6 +382,74 @@ impl ValidationScratch {
 impl Clone for ValidationScratch {
     fn clone(&self) -> Self {
         Self::new(self.state_dim, self.max_couplings)
+    }
+}
+
+/// Mutable scratch storage whose clone starts empty so a cloned solver does
+/// not allocate transient buffers it may never use. Methods that index these
+/// buffers restore their dimensions lazily before first use.
+#[derive(Debug)]
+struct CloneScratch<T>(T);
+
+impl<T> CloneScratch<T> {
+    fn into_inner(self) -> T {
+        self.0
+    }
+}
+
+impl<T: Default> Default for CloneScratch<T> {
+    fn default() -> Self {
+        Self(T::default())
+    }
+}
+
+impl<T: Default> Clone for CloneScratch<T> {
+    fn clone(&self) -> Self {
+        Self(T::default())
+    }
+}
+
+impl<T> From<T> for CloneScratch<T> {
+    fn from(value: T) -> Self {
+        Self(value)
+    }
+}
+
+impl<T> Deref for CloneScratch<T> {
+    type Target = T;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl<T> DerefMut for CloneScratch<T> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl<'a, T> IntoIterator for &'a CloneScratch<T>
+where
+    &'a T: IntoIterator,
+{
+    type Item = <&'a T as IntoIterator>::Item;
+    type IntoIter = <&'a T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&self.0).into_iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut CloneScratch<T>
+where
+    &'a mut T: IntoIterator,
+{
+    type Item = <&'a mut T as IntoIterator>::Item;
+    type IntoIter = <&'a mut T as IntoIterator>::IntoIter;
+
+    fn into_iter(self) -> Self::IntoIter {
+        (&mut self.0).into_iter()
     }
 }
 
@@ -480,14 +606,14 @@ pub struct ThermalSolver {
     doorway_rhs_buf: Vec<f64>,
     /// Reusable state-vector scratch for doorway operator assembly and
     /// response evaluation.
-    doorway_raw_buf: DVector<f64>,
-    doorway_response_buf: DVector<f64>,
+    doorway_raw_buf: CloneScratch<DVector<f64>>,
+    doorway_response_buf: CloneScratch<DVector<f64>>,
     /// Scratch vectors for the combined affine balance decomposition when
     /// doorway mixing is active.
-    combined_balance_ext: DVector<f64>,
-    combined_balance_int: DVector<f64>,
-    combined_balance_aff: DVector<f64>,
-    combined_balance_tmp: DVector<f64>,
+    combined_balance_ext: CloneScratch<DVector<f64>>,
+    combined_balance_int: CloneScratch<DVector<f64>>,
+    combined_balance_aff: CloneScratch<DVector<f64>>,
+    combined_balance_tmp: CloneScratch<DVector<f64>>,
     /// Pivoted general solver over the `E x E` doorway coupling system.
     doorway_lu: PivotedLu,
     /// Whether the cached doorway Green's vectors and factorization match the
@@ -497,32 +623,32 @@ pub struct ThermalSolver {
     doorway_operator_active: bool,
     /// Flat `K x K` ideal-capacity sensitivity matrix scratch for the coupled
     /// multi-zone target solve, sized to the zone solve count.
-    ideal_gain_matrix: Vec<f64>,
+    ideal_gain_matrix: CloneScratch<Vec<f64>>,
     /// Compact active-set system matrix scratch for the band back-solve.
-    ideal_system_matrix: Vec<f64>,
+    ideal_system_matrix: CloneScratch<Vec<f64>>,
     /// Pivoted general solver over the `K x K` ideal-capacity system.
-    ideal_gain_lu: PivotedLu,
+    ideal_gain_lu: CloneScratch<PivotedLu>,
     /// Unique target zones in first-seen request order and their solver
     /// zone-solve-index positions.
-    ideal_request_zones: Vec<ZoneId>,
-    ideal_order: Vec<usize>,
-    ideal_active_order: Vec<usize>,
+    ideal_request_zones: CloneScratch<Vec<ZoneId>>,
+    ideal_order: CloneScratch<Vec<usize>>,
+    ideal_active_order: CloneScratch<Vec<usize>>,
     /// Per-request target arrays, in first-seen order.
-    ideal_base_temps: Vec<f64>,
-    ideal_final_temps: Vec<f64>,
-    ideal_capacities: Vec<f64>,
-    ideal_neutral_buf: Vec<f64>,
-    ideal_targets: Vec<f64>,
-    ideal_heat_bounds: Vec<f64>,
-    ideal_cool_bounds: Vec<f64>,
-    ideal_target_kind: Vec<u8>,
-    ideal_active: Vec<bool>,
-    ideal_rhs_buf: Vec<f64>,
-    ideal_single_out_buf: Vec<(ZoneId, f64)>,
-    ideal_base_state: DVector<f64>,
-    ideal_raw_buf: DVector<f64>,
-    ideal_response_buf: DVector<f64>,
-    ideal_floor_trial_u: DVector<f64>,
+    ideal_base_temps: CloneScratch<Vec<f64>>,
+    ideal_final_temps: CloneScratch<Vec<f64>>,
+    ideal_capacities: CloneScratch<Vec<f64>>,
+    ideal_neutral_buf: CloneScratch<Vec<f64>>,
+    ideal_targets: CloneScratch<Vec<f64>>,
+    ideal_heat_bounds: CloneScratch<Vec<f64>>,
+    ideal_cool_bounds: CloneScratch<Vec<f64>>,
+    ideal_target_kind: CloneScratch<Vec<u8>>,
+    ideal_active: CloneScratch<Vec<bool>>,
+    ideal_rhs_buf: CloneScratch<Vec<f64>>,
+    ideal_single_out_buf: CloneScratch<Vec<(ZoneId, f64)>>,
+    ideal_base_state: CloneScratch<DVector<f64>>,
+    ideal_raw_buf: CloneScratch<DVector<f64>>,
+    ideal_response_buf: CloneScratch<DVector<f64>>,
+    ideal_floor_trial_u: CloneScratch<DVector<f64>>,
     ideal_floor_coeff: Vec<f64>,
     ideal_floor_flux: Vec<f64>,
     ideal_floor_flux_next: Vec<f64>,
@@ -570,7 +696,7 @@ pub struct ThermalSolver {
     infiltration_buf: Vec<InfiltrationCoupling>,
     /// Reused per-zone scheduled ventilation flows, shared by the cache
     /// identity and the solve so a step neither reallocates nor rereads them.
-    zone_scheduled_flows_buf: Vec<(ZoneId, f64)>,
+    zone_scheduled_flows_buf: CloneScratch<Vec<(ZoneId, f64)>>,
     /// Bitwise-keyed cache of the infiltration/ventilation solve: its
     /// per-zone latent loads and validated air density, reused across builds
     /// when every runtime-mutable input is unchanged. It owns a copy of the
@@ -592,17 +718,17 @@ pub struct ThermalSolver {
     infiltration_by_zone_buf: Vec<(ZoneId, f64)>,
     /// Pre-allocated scratch buffer for per-zone envelope gains; swapped into
     /// `component_gains.by_zone` each step.
-    by_zone_gains_buf: Vec<(ZoneId, ZoneEnvelopeGains)>,
+    by_zone_gains_buf: CloneScratch<Vec<(ZoneId, ZoneEnvelopeGains)>>,
     /// Pre-allocated buffer for solar distribution absorbed values.
     solar_absorbed_buf: Vec<f64>,
     /// Pre-allocated buffer for interior LWR per-zone results.
     lwr_by_zone_buf: Vec<(ZoneId, f64)>,
     /// Pre-allocated per-zone window solar injected power, parallel to the
     /// sorted environment zones; refreshed by `apply_solar_inputs`.
-    window_solar_by_zone_buf: Vec<(ZoneId, f64)>,
+    window_solar_by_zone_buf: CloneScratch<Vec<(ZoneId, f64)>>,
     /// Pre-allocated per-zone through-glass solar, excluding the glass's
     /// inward absorbed share, in the same sorted zone order.
-    window_through_glass_by_zone_buf: Vec<(ZoneId, f64)>,
+    window_through_glass_by_zone_buf: CloneScratch<Vec<(ZoneId, f64)>>,
     /// Accumulator for window exterior LWR beyond U-factor assumption [W].
     /// Set during `apply_exterior_longwave_inputs_iterative`.
     window_exterior_lwr_w: f64,
@@ -661,10 +787,10 @@ pub struct ThermalSolver {
     /// Schur reduction. See [`ZoneExchangeRow`].
     /// Per-model-variant per-zone exchange rows, sorted by zone id:
     /// variant 0 is the base model, variant i+1 its flow-model variant.
-    zone_exchange_rows: Vec<Vec<(ZoneId, ZoneExchangeRow)>>,
+    zone_exchange_rows: Arc<Vec<Vec<(ZoneId, ZoneExchangeRow)>>>,
     /// Reusable per-zone air heat-balance residuals for one step, sorted by
     /// zone id, published into `component_gains.by_zone` after the loop.
-    zone_balance_residual_buf: Vec<(ZoneId, f64)>,
+    zone_balance_residual_buf: CloneScratch<Vec<(ZoneId, f64)>>,
     /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
     /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
     /// the incoming surface-id sequence changes; capacity is retained across
@@ -1661,27 +1787,225 @@ impl ThermalSolver {
         Ok(())
     }
 
-    /// Sets the mechanical ventilation recovery effectiveness the next step
-    /// reads (the ventilation equipment's effective values after bypass and
-    /// defrost). The only part of the configuration that changes after
-    /// construction; it is part of [`ThermalSnapshot`].
-    pub fn set_ventilation_recovery(&mut self, sensible: f64, latent: f64) -> Result<()> {
+    /// Builds the candidate scheduled-flow models and every derived cache for
+    /// a candidate balance/recovery pair without mutating `self`. The
+    /// construction-time unrecovered conductance of each variant is the flow
+    /// basis; the current effectiveness factor scales it exactly as the
+    /// solver builder did at construction.
+    fn prepare_ventilation_models(
+        &self,
+        balanced: bool,
+        sensible: f64,
+    ) -> Result<PreparedVentilationModels> {
+        let factor = MechanicalVentilationParams::forced_sensible_factor_for(balanced, sensible);
+        let base_a = self.model.a_c().ok_or_else(|| {
+            ThermalSolverError::Configuration(
+                "ventilation flow model re-discretization requires a continuous-time base model"
+                    .to_string(),
+            )
+        })?;
+        let base_b = self.model.b_c().ok_or_else(|| {
+            ThermalSolverError::Configuration(
+                "ventilation flow model re-discretization requires a continuous-time base input matrix"
+                    .to_string(),
+            )
+        })?;
+        let indoor_zone = self.config.indoor_zone_id;
+        let zone_row = *self
+            .wiring
+            .zone_state_indices
+            .get(&indoor_zone)
+            .ok_or_else(|| {
+                ThermalSolverError::Configuration(format!(
+                    "ventilation flow model re-discretization: indoor zone {indoor_zone:?} has no state row"
+                ))
+            })?;
+        let c_zone = *self.wiring.c_zone_j_k.get(&indoor_zone).ok_or_else(|| {
+            ThermalSolverError::Configuration(format!(
+                "ventilation flow model re-discretization: indoor zone {indoor_zone:?} has no air-node capacitance"
+            ))
+        })?;
+        let outdoor_col = *self
+            .wiring
+            .outdoor_temp_input_indices
+            .first()
+            .ok_or_else(|| {
+                ThermalSolverError::Configuration(
+                    "ventilation flow model re-discretization: the configuration has no outdoor \
+                 driving input column"
+                        .to_string(),
+                )
+            })?;
+        let mut flow_models = Vec::with_capacity(self.config.ventilation.flow_models.len());
+        for variant in &self.config.ventilation.flow_models {
+            let forced_conductance_w_k = variant.unrecovered_conductance_w_k * factor;
+            let mut a_c = base_a.clone();
+            let mut b_c = base_b.clone();
+            a_c[(zone_row, zone_row)] -= forced_conductance_w_k / c_zone;
+            b_c[(zone_row, outdoor_col)] += forced_conductance_w_k / c_zone;
+            let model = self
+                .model
+                .rederive_continuous(&a_c, &b_c, self.dt_s)
+                .map_err(|err| {
+                    ThermalSolverError::Configuration(format!(
+                        "ventilation flow variant {} m3/s re-discretization failed: {err}",
+                        variant.flow_m3_s
+                    ))
+                })?;
+            flow_models.push(VentilationFlowModel {
+                flow_m3_s: variant.flow_m3_s,
+                forced_conductance_w_k,
+                unrecovered_conductance_w_k: variant.unrecovered_conductance_w_k,
+                model,
+            });
+        }
+        let zone_exchange_rows = {
+            let mut zone_ids: Vec<ZoneId> = self
+                .zone_energy_balance_specs
+                .iter()
+                .map(|(zone, _, _, _)| *zone)
+                .collect();
+            zone_ids.sort_unstable();
+            zone_ids.dedup();
+            Arc::new(zone_exchange_rows_for(
+                &self.model,
+                &flow_models,
+                &zone_ids,
+                &self.wiring,
+                self.dt_s,
+            ))
+        };
+        let floor_buoyancy_variant_responses = self
+            .config
+            .floor_buoyancy_surfaces
+            .iter()
+            .map(|surface| {
+                flow_models
+                    .iter()
+                    .map(|variant| floor_buoyancy_response_vector(surface, &variant.model))
+                    .collect()
+            })
+            .collect();
+        let variant_refs: Vec<&StateSpaceModel> =
+            flow_models.iter().map(|variant| &variant.model).collect();
+        let ground_variant_weights = ground::compute_model_variant_interface_weights(
+            &self.model,
+            &variant_refs,
+            &self.config.ground_interfaces,
+            self.dt_s,
+        )?;
+        Ok(PreparedVentilationModels {
+            flow_models,
+            zone_exchange_rows,
+            floor_buoyancy_variant_responses,
+            ground_variant_weights,
+        })
+    }
+
+    /// Installs prepared scheduled-flow models and refreshes every derived
+    /// cache without touching the live state vector or Kiva soil domains.
+    fn install_ventilation_models(&mut self, prepared: PreparedVentilationModels) {
+        self.config.ventilation.flow_models = prepared.flow_models;
+        self.zone_exchange_rows = prepared.zone_exchange_rows;
+        for (response, d_variants) in self
+            .floor_buoyancy_responses
+            .iter_mut()
+            .zip(prepared.floor_buoyancy_variant_responses)
+        {
+            response.d_variants = d_variants;
+        }
+        self.ground_system
+            .install_variant_interface_weights(prepared.ground_variant_weights);
+        let max_b_effs: Vec<f64> = self
+            .config
+            .exterior_surfaces
+            .iter()
+            .map(|info| {
+                std::iter::once(&self.model)
+                    .chain(self.config.ventilation.flow_models.iter().map(|v| &v.model))
+                    .map(|candidate| candidate.b_eff()[(info.state_index, info.input_index)])
+                    .fold(0.0_f64, f64::max)
+            })
+            .collect();
+        for ((prep, info), max_b_eff) in self
+            .prepared_exterior_surfaces
+            .iter_mut()
+            .zip(&self.config.exterior_surfaces)
+            .zip(max_b_effs)
+        {
+            prep.update_skin_damping_bound(info, max_b_eff);
+        }
+        self.invalidate_shared_prefix();
+        self.invalidate_woodbury_factorization();
+        self.airflow_cache.invalidate();
+    }
+
+    /// Atomically installs a candidate ventilation physics tuple, rebuilding
+    /// the scheduled-flow variants only when the sensible conductance factor
+    /// actually changes.
+    fn set_ventilation_physics(
+        &mut self,
+        balanced: bool,
+        direction: hares_physics::duct_model::MechanicalVentilationDirection,
+        sensible: f64,
+        latent: f64,
+    ) -> Result<()> {
         snapshot::validate_recovery_efficiencies(sensible, latent)?;
+        let unchanged = self.config.ventilation.balanced == balanced
+            && self.config.ventilation.mechanical_direction == direction
+            && self.config.ventilation.sensible_recovery_efficiency == sensible
+            && self.config.ventilation.latent_recovery_efficiency == latent;
+        if unchanged {
+            return Ok(());
+        }
+        let old_factor = self.config.ventilation.forced_sensible_factor();
+        let new_factor =
+            MechanicalVentilationParams::forced_sensible_factor_for(balanced, sensible);
+        let prepared =
+            if old_factor != new_factor && !self.config.ventilation.flow_models.is_empty() {
+                Some(self.prepare_ventilation_models(balanced, sensible)?)
+            } else {
+                None
+            };
+        let old_balanced = self.config.ventilation.balanced;
+        self.config.ventilation.balanced = balanced;
+        self.config.ventilation.mechanical_direction = direction;
         self.config.ventilation.sensible_recovery_efficiency = sensible;
         self.config.ventilation.latent_recovery_efficiency = latent;
+        if let Some(prepared) = prepared {
+            self.install_ventilation_models(prepared);
+        } else if old_balanced != balanced {
+            // The airflow cache identity keys on balanced; invalidating here
+            // keeps the live roster's balance flip from reusing a stale solve
+            // even before the next step's key comparison.
+            self.airflow_cache.invalidate();
+        }
         Ok(())
+    }
+
+    /// Sets the mechanical ventilation recovery effectiveness the next step
+    /// reads (the ventilation equipment's effective values after bypass and
+    /// defrost). Scheduled-flow model variants and every cache derived from
+    /// their operators are re-discretized when the sensible factor changes;
+    /// this is part of [`ThermalSnapshot`].
+    pub fn set_ventilation_recovery(&mut self, sensible: f64, latent: f64) -> Result<()> {
+        let balanced = self.config.ventilation.balanced;
+        let direction = self.config.ventilation.mechanical_direction;
+        self.set_ventilation_physics(balanced, direction, sensible, latent)
     }
 
     /// Sets the mechanical ventilation forced flow (m³/s) the next step's
     /// infiltration/ventilation coupling reads: the ventilation equipment's
     /// effective flow (the rated flow times the schedule fraction, zero
     /// when the fan is stopped), so the envelope's ventilation load, the
-    /// fan energy and the equipment's reported flow move together. Beside
-    /// [`ThermalSolver::set_ventilation_recovery`], it is the only other
-    /// part of the configuration that changes after construction; it is
-    /// part of [`ThermalSnapshot`]. A flow the equipment's own schedule
-    /// column governs (the config's `flow_schedule_col`) still takes the
-    /// column's value per step: the hook feeds the constant-flow path.
+    /// fan energy and the equipment's reported flow move together. Alongside
+    /// [`ThermalSolver::set_ventilation_recovery`] and
+    /// [`ThermalSolver::replace_ventilation_roster`] (which atomically updates
+    /// shared balance, direction, recovery, and per-zone flows), this is one
+    /// of the runtime configuration hooks; the forced flow is part of
+    /// [`ThermalSnapshot`]. A flow the equipment's own schedule column
+    /// governs (the config's `flow_schedule_col`) still takes the column's
+    /// value per step: the hook feeds the constant-flow path.
     ///
     /// # Errors
     ///
@@ -1720,15 +2044,15 @@ impl ThermalSolver {
         if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
             return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
         }
+        let (Some(&state_idx), Some(&input_idx)) = (
+            self.wiring.zone_state_indices.get(&zone),
+            self.wiring.zone_sensible_input_indices.get(&zone),
+        ) else {
+            return Err(ThermalSolverError::Configuration(format!(
+                "ventilation flow names zone {zone:?}, which is not wired into the thermal solver"
+            )));
+        };
         if flow_m3_s > 0.0 {
-            let (Some(&state_idx), Some(&input_idx)) = (
-                self.wiring.zone_state_indices.get(&zone),
-                self.wiring.zone_sensible_input_indices.get(&zone),
-            ) else {
-                return Err(ThermalSolverError::Configuration(format!(
-                    "ventilation flow names zone {zone:?}, which is not wired into the thermal solver"
-                )));
-            };
             validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
                 format!("zone {zone:?}")
             })?;
@@ -1737,6 +2061,37 @@ impl ThermalSolver {
             .ventilation
             .zone_flow_m3_s
             .insert(zone, flow_m3_s);
+        Ok(())
+    }
+
+    /// Atomically replaces the equipment-driven ventilation roster state.
+    /// This is the live add/remove/replace companion to construction-time
+    /// assembly: shared balance/direction/recovery, primary flow, and every
+    /// secondary-zone flow change together, so a departed fan cannot leave
+    /// stale flow behind. Scheduled flow columns remain authoritative.
+    ///
+    /// # Errors
+    ///
+    /// Applies the same flow, recovery, zone-wiring, and direct-coupling
+    /// validation as the individual setters. Rejection leaves `self`
+    /// unchanged.
+    pub fn replace_ventilation_roster(
+        &mut self,
+        balanced: bool,
+        direction: hares_physics::duct_model::MechanicalVentilationDirection,
+        sensible: f64,
+        latent: f64,
+        primary_flow_m3_s: f64,
+        zone_flows_m3_s: &BTreeMap<ZoneId, f64>,
+    ) -> Result<()> {
+        let mut staged = self.clone();
+        staged.config.ventilation.zone_flow_m3_s.clear();
+        staged.set_ventilation_flow(primary_flow_m3_s)?;
+        for (&zone, &flow) in zone_flows_m3_s {
+            staged.set_ventilation_flow_for_zone(zone, flow)?;
+        }
+        staged.set_ventilation_physics(balanced, direction, sensible, latent)?;
+        *self = staged;
         Ok(())
     }
 
@@ -2125,7 +2480,7 @@ impl ThermalSolver {
         config
             .validate(model.state_dim(), model.input_dim())
             .map_err(ThermalSolverError::Configuration)?;
-        if config.multi_zone {
+        if config.multi_zone_active() {
             // Per-zone solar attribution and the aggregate sums both need an
             // owning zone input. Accepting an unmapped window would simulate
             // its flux but drop it from the recomputed multi-zone totals.
@@ -2208,11 +2563,20 @@ impl ThermalSolver {
                         v.flow_m3_s
                     )));
                 }
-                if !v.forced_conductance_w_k.is_finite() || v.forced_conductance_w_k <= 0.0 {
+                if !v.forced_conductance_w_k.is_finite() || v.forced_conductance_w_k < 0.0 {
                     return Err(ThermalSolverError::Configuration(format!(
                         "ventilation flow model variant {i}: forced conductance must be \
-                         finite and positive, got {}",
+                         finite and non-negative, got {}",
                         v.forced_conductance_w_k
+                    )));
+                }
+                if !v.unrecovered_conductance_w_k.is_finite()
+                    || v.unrecovered_conductance_w_k <= 0.0
+                {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "ventilation flow model variant {i}: unrecovered conductance must be \
+                         finite and positive, got {}",
+                        v.unrecovered_conductance_w_k
                     )));
                 }
                 if v.model.state_dim() != model.state_dim()
@@ -2753,22 +3117,14 @@ impl ThermalSolver {
         let floor_buoyancy_responses: Vec<FloorBuoyancyResponse> = config
             .floor_buoyancy_surfaces
             .iter()
-            .map(|surface| {
-                let response_for = |candidate: &StateSpaceModel| -> DVector<f64> {
-                    let b = candidate.b_eff();
-                    DVector::from_fn(candidate.state_dim(), |row, _| {
-                        b[(row, surface.zone_input_col)] - b[(row, surface.surface_input_col)]
-                    })
-                };
-                FloorBuoyancyResponse {
-                    d_base: response_for(&model),
-                    d_variants: config
-                        .ventilation
-                        .flow_models
-                        .iter()
-                        .map(|variant| response_for(&variant.model))
-                        .collect(),
-                }
+            .map(|surface| FloorBuoyancyResponse {
+                d_base: floor_buoyancy_response_vector(surface, &model),
+                d_variants: config
+                    .ventilation
+                    .flow_models
+                    .iter()
+                    .map(|variant| floor_buoyancy_response_vector(surface, &variant.model))
+                    .collect(),
             })
             .collect();
         let n_floor_buoyancy_surfaces = floor_buoyancy_responses.len();
@@ -3110,32 +3466,13 @@ impl ThermalSolver {
                 .collect();
             zone_ids.sort_unstable();
             zone_ids.dedup();
-            let mut rows = Vec::with_capacity(1 + config.ventilation.flow_models.len());
-            rows.push(
-                zone_ids
-                    .iter()
-                    .map(|&zone| {
-                        (
-                            zone,
-                            precompute_zone_exchange_row(&model, &wiring, zone, dt_s),
-                        )
-                    })
-                    .collect::<Vec<_>>(),
-            );
-            for variant in &config.ventilation.flow_models {
-                rows.push(
-                    zone_ids
-                        .iter()
-                        .map(|&zone| {
-                            (
-                                zone,
-                                precompute_zone_exchange_row(&variant.model, &wiring, zone, dt_s),
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                );
-            }
-            rows
+            Arc::new(zone_exchange_rows_for(
+                &model,
+                &config.ventilation.flow_models,
+                &zone_ids,
+                &wiring,
+                dt_s,
+            ))
         };
 
         // The balance sums' node list, NodeId-sorted: (state index,
@@ -3216,27 +3553,31 @@ impl ThermalSolver {
                     let window_surface = is_window
                         || info.boundary_category == Some(config::BoundaryCategory::Window);
                     let window_zone_input_idx = if window_surface {
-                        let window_zone = config
-                            .window_zone_ids
-                            .get(&info.surface_id)
-                            .copied()
-                            .ok_or_else(|| {
-                                ThermalSolverError::Configuration(format!(
+                        let required = is_window || config.multi_zone;
+                        let window_zone = match config.window_zone_ids.get(&info.surface_id) {
+                            Some(&zone) => zone,
+                            None if required => {
+                                return Err(ThermalSolverError::Configuration(format!(
                                     "surface {}: window has no owning zone in window_zone_ids",
                                     info.surface_id
-                                ))
-                            })?;
+                                )));
+                            }
+                            None => config.indoor_zone_id,
+                        };
                         let input_idx = wiring
                             .zone_sensible_input_indices
                             .get(&window_zone)
-                            .copied()
-                            .ok_or_else(|| {
+                            .copied();
+                        if required {
+                            Some(input_idx.ok_or_else(|| {
                                 ThermalSolverError::Configuration(format!(
                                     "surface {}: window zone {} has no sensible input column",
                                     info.surface_id, window_zone.0
                                 ))
-                            })?;
-                        Some(input_idx)
+                            })?)
+                        } else {
+                            input_idx
+                        }
                     } else {
                         None
                     };
@@ -3363,36 +3704,36 @@ impl ThermalSolver {
             doorway_g_buf,
             doorway_k_buf,
             doorway_rhs_buf,
-            doorway_raw_buf: DVector::zeros(n_states),
-            doorway_response_buf: DVector::zeros(n_states),
-            combined_balance_ext: DVector::zeros(n_states),
-            combined_balance_int: DVector::zeros(n_states),
-            combined_balance_aff: DVector::zeros(n_states),
-            combined_balance_tmp: DVector::zeros(n_states),
+            doorway_raw_buf: CloneScratch(DVector::zeros(n_states)),
+            doorway_response_buf: CloneScratch(DVector::zeros(n_states)),
+            combined_balance_ext: CloneScratch(DVector::zeros(n_states)),
+            combined_balance_int: CloneScratch(DVector::zeros(n_states)),
+            combined_balance_aff: CloneScratch(DVector::zeros(n_states)),
+            combined_balance_tmp: CloneScratch(DVector::zeros(n_states)),
             doorway_lu,
             doorway_operator_valid: false,
             doorway_operator_active: false,
-            ideal_gain_matrix,
-            ideal_system_matrix,
-            ideal_gain_lu,
-            ideal_request_zones,
-            ideal_order,
-            ideal_active_order,
-            ideal_base_temps,
-            ideal_final_temps,
-            ideal_capacities,
-            ideal_neutral_buf,
-            ideal_targets,
-            ideal_heat_bounds,
-            ideal_cool_bounds,
-            ideal_target_kind,
-            ideal_active,
-            ideal_rhs_buf,
-            ideal_single_out_buf,
-            ideal_base_state: DVector::zeros(n_states),
-            ideal_raw_buf: DVector::zeros(n_states),
-            ideal_response_buf: DVector::zeros(n_states),
-            ideal_floor_trial_u: DVector::zeros(n_inputs),
+            ideal_gain_matrix: CloneScratch::from(ideal_gain_matrix),
+            ideal_system_matrix: CloneScratch::from(ideal_system_matrix),
+            ideal_gain_lu: CloneScratch::from(ideal_gain_lu),
+            ideal_request_zones: CloneScratch::from(ideal_request_zones),
+            ideal_order: CloneScratch::from(ideal_order),
+            ideal_active_order: CloneScratch::from(ideal_active_order),
+            ideal_base_temps: CloneScratch::from(ideal_base_temps),
+            ideal_final_temps: CloneScratch::from(ideal_final_temps),
+            ideal_capacities: CloneScratch::from(ideal_capacities),
+            ideal_neutral_buf: CloneScratch::from(ideal_neutral_buf),
+            ideal_targets: CloneScratch::from(ideal_targets),
+            ideal_heat_bounds: CloneScratch::from(ideal_heat_bounds),
+            ideal_cool_bounds: CloneScratch::from(ideal_cool_bounds),
+            ideal_target_kind: CloneScratch::from(ideal_target_kind),
+            ideal_active: CloneScratch::from(ideal_active),
+            ideal_rhs_buf: CloneScratch::from(ideal_rhs_buf),
+            ideal_single_out_buf: CloneScratch::from(ideal_single_out_buf),
+            ideal_base_state: CloneScratch(DVector::zeros(n_states)),
+            ideal_raw_buf: CloneScratch(DVector::zeros(n_states)),
+            ideal_response_buf: CloneScratch(DVector::zeros(n_states)),
+            ideal_floor_trial_u: CloneScratch(DVector::zeros(n_inputs)),
             ideal_floor_coeff,
             ideal_floor_flux,
             ideal_floor_flux_next,
@@ -3477,24 +3818,32 @@ impl ThermalSolver {
             interior_surface_temps,
             interior_surface_prev_temps,
             infiltration_buf: Vec::with_capacity(env.zones.len()),
-            zone_scheduled_flows_buf: Vec::with_capacity(n_zone_scheduled_flows),
+            zone_scheduled_flows_buf: CloneScratch::from(Vec::with_capacity(
+                n_zone_scheduled_flows,
+            )),
             airflow_cache: AirflowCache::default(),
             natural_ventilation_model,
             natural_ventilation_open_fraction_override: None,
             infiltration_by_zone_buf: Vec::with_capacity(env.zones.len()),
-            by_zone_gains_buf: initial_by_zone,
+            by_zone_gains_buf: CloneScratch::from(initial_by_zone),
             solar_absorbed_buf: Vec::with_capacity(max_interior_surfaces),
             lwr_by_zone_buf: Vec::with_capacity(n_lwr_zones),
-            window_solar_by_zone_buf: {
+            window_solar_by_zone_buf: CloneScratch::from({
                 let mut zones: Vec<ZoneId> = env.zones.iter().map(|z| z.id).collect();
                 zones.sort_unstable();
-                zones.into_iter().map(|zone| (zone, 0.0)).collect()
-            },
-            window_through_glass_by_zone_buf: {
+                zones
+                    .into_iter()
+                    .map(|zone| (zone, 0.0))
+                    .collect::<Vec<_>>()
+            }),
+            window_through_glass_by_zone_buf: CloneScratch::from({
                 let mut zones: Vec<ZoneId> = env.zones.iter().map(|z| z.id).collect();
                 zones.sort_unstable();
-                zones.into_iter().map(|zone| (zone, 0.0)).collect()
-            },
+                zones
+                    .into_iter()
+                    .map(|zone| (zone, 0.0))
+                    .collect::<Vec<_>>()
+            }),
             window_exterior_lwr_w: 0.0,
             skin_bracket_air_bits: u64::MAX,
             skin_y_lo: 0.0,
@@ -3560,7 +3909,9 @@ impl ThermalSolver {
             zone_air_stored_w: HashMap::with_capacity(n_zones_for_latent),
             zone_temps_output_indices,
             zone_energy_residuals_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
-            zone_balance_residual_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
+            zone_balance_residual_buf: CloneScratch::from(Vec::with_capacity(
+                zone_energy_balance_specs.len(),
+            )),
             zone_energy_balance_specs,
             zone_coupling_indices,
             zone_sensible_columns,
@@ -3936,6 +4287,32 @@ impl ThermalSolver {
     /// stored in `self.infiltration_buf` for the active integration operator.
     /// Run-path checks surfaced here (air density screen) are unconditional
     /// typed errors.
+    /// Restores zone-indexed scratch buffers cloned without their allocations.
+    fn ensure_zone_scratch(&mut self, env: &EnvironmentState) {
+        if self.by_zone_gains_buf.is_empty()
+            || self.window_solar_by_zone_buf.is_empty()
+            || self.window_through_glass_by_zone_buf.is_empty()
+        {
+            let mut zones: Vec<ZoneId> = env.zones.iter().map(|zone| zone.id).collect();
+            zones.sort_unstable();
+            if self.by_zone_gains_buf.is_empty() {
+                self.by_zone_gains_buf.extend(
+                    zones
+                        .iter()
+                        .map(|&zone| (zone, ZoneEnvelopeGains::default())),
+                );
+            }
+            if self.window_solar_by_zone_buf.is_empty() {
+                self.window_solar_by_zone_buf
+                    .extend(zones.iter().map(|&zone| (zone, 0.0)));
+            }
+            if self.window_through_glass_by_zone_buf.is_empty() {
+                self.window_through_glass_by_zone_buf
+                    .extend(zones.iter().map(|&zone| (zone, 0.0)));
+            }
+        }
+    }
+
     fn build_input_vector(
         &mut self,
         ports: &PortSlots,
@@ -3943,6 +4320,7 @@ impl ThermalSolver {
         capture_env: bool,
         control: AirflowControl,
     ) -> std::result::Result<(DVector<f64>, ZoneLatentLoads), HaresError> {
+        self.ensure_zone_scratch(env);
         let mut u = std::mem::replace(&mut self.u_buf, DVector::zeros(0));
         let n = self.model.input_dim();
         if u.len() == n {
@@ -4111,12 +4489,27 @@ impl ThermalSolver {
         }
 
         let indoor_zone = self.config.indoor_zone_id;
-        let indoor_heat = ports
-            .thermal
-            .iter()
-            .find(|t| t.zone == indoor_zone)
-            .map(hares_types::ThermalAccumulator::heat)
-            .unwrap_or_default();
+        let multi_zone = self.is_multi_zone();
+        let indoor_heat = if multi_zone {
+            ports.thermal.iter().fold(
+                hares_types::ZoneHeat::default(),
+                |mut total, accumulator| {
+                    let heat = accumulator.heat();
+                    total.convective_w += heat.convective_w;
+                    total.radiant_w += heat.radiant_w;
+                    total.shortwave_w += heat.shortwave_w;
+                    total.latent_w += heat.latent_w;
+                    total
+                },
+            )
+        } else {
+            ports
+                .thermal
+                .iter()
+                .find(|t| t.zone == indoor_zone)
+                .map(hares_types::ThermalAccumulator::heat)
+                .unwrap_or_default()
+        };
 
         let mut latent_by_zone = std::mem::take(&mut self.latent_buf);
         latent_by_zone.clear();
@@ -4255,12 +4648,28 @@ impl ThermalSolver {
             })
             .sum();
 
-        let hvac_dehumidification_w = indoor_acc
-            .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
-            .unwrap_or(0.0);
-        let residual_ideal_hvac_w = indoor_acc
-            .map(|a| a.sensible_for_category(ThermalCategory::ResidualIdealHvac))
-            .unwrap_or(0.0);
+        let hvac_dehumidification_w = if multi_zone {
+            ports
+                .thermal
+                .iter()
+                .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
+                .sum()
+        } else {
+            indoor_acc
+                .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
+                .unwrap_or(0.0)
+        };
+        let residual_ideal_hvac_w = if multi_zone {
+            ports
+                .thermal
+                .iter()
+                .map(|a| a.sensible_for_category(ThermalCategory::ResidualIdealHvac))
+                .sum()
+        } else {
+            indoor_acc
+                .map(|a| a.sensible_for_category(ThermalCategory::ResidualIdealHvac))
+                .unwrap_or(0.0)
+        };
 
         self.infiltration_by_zone_buf.clear();
         self.infiltration_by_zone_buf.extend(
@@ -4303,7 +4712,7 @@ impl ThermalSolver {
             std::mem::take(&mut self.component_gains.infiltration_by_zone);
         let prev_interior_lwr_by_zone =
             std::mem::take(&mut self.component_gains.interior_lwr_by_zone);
-        let mut by_zone = std::mem::take(&mut self.by_zone_gains_buf);
+        let mut by_zone = std::mem::take(&mut self.by_zone_gains_buf).into_inner();
         for (_, gains) in &mut by_zone {
             *gains = ZoneEnvelopeGains::default();
         }
@@ -4471,7 +4880,7 @@ impl ThermalSolver {
 
         self.infiltration_by_zone_buf = prev_infiltration_by_zone;
         self.lwr_by_zone_buf = prev_interior_lwr_by_zone;
-        self.by_zone_gains_buf = prev_by_zone;
+        self.by_zone_gains_buf = CloneScratch::from(prev_by_zone);
 
         Ok((u, latent_by_zone))
     }
@@ -5160,6 +5569,18 @@ mod tests {
     /// rate), so the coupling's residual is ~zero and the step runs on the
     /// selected variant's discretization.
     fn flow_variant_solver(env: &EnvironmentState, rates: &[f64]) -> ThermalSolver {
+        flow_variant_solver_with_physics(env, rates, false, 0.0)
+    }
+
+    /// Builds the scheduled-flow solver with an explicit balance/recovery
+    /// configuration so scheduled variants can be exercised under live HRV
+    /// recovery changes.
+    fn flow_variant_solver_with_physics(
+        env: &EnvironmentState,
+        rates: &[f64],
+        balanced: bool,
+        sensible_recovery_efficiency: f64,
+    ) -> ThermalSolver {
         let c_air = 129_262.0;
         let c_mass = 1.0e6;
         let g_film = 300.0;
@@ -5190,10 +5611,16 @@ mod tests {
             env.weather.outdoor_temp_c,
             env.weather.outdoor_humidity_ratio,
         );
+        let forced_sensible_factor = MechanicalVentilationParams::forced_sensible_factor_for(
+            balanced,
+            sensible_recovery_efficiency,
+        );
         let flow_models: Vec<VentilationFlowModel> = rates
             .iter()
             .map(|&flow_m3_s| {
-                let g_fan = density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+                let unrecovered_conductance_w_k =
+                    density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+                let g_fan = unrecovered_conductance_w_k * forced_sensible_factor;
                 let mut a_c_variant = a_c.clone();
                 a_c_variant[(0, 0)] -= g_fan / c_air;
                 let mut b_c_variant = b_c.clone();
@@ -5201,6 +5628,7 @@ mod tests {
                 VentilationFlowModel {
                     flow_m3_s,
                     forced_conductance_w_k: g_fan,
+                    unrecovered_conductance_w_k,
                     model: StateSpaceModel::from_continuous(
                         &a_c_variant,
                         &b_c_variant,
@@ -5238,6 +5666,8 @@ mod tests {
             ventilation: MechanicalVentilationParams {
                 flow_schedule_col: Some(0),
                 flow_models,
+                balanced,
+                sensible_recovery_efficiency,
                 ..MechanicalVentilationParams::default()
             },
             natural_ventilation: Vec::new(),
@@ -5466,6 +5896,135 @@ mod tests {
         );
     }
 
+    /// A live recovery change must re-discretize every scheduled-flow variant
+    /// and refresh its precomputed zone exchange row, not only update the
+    /// scalar recovery field.
+    #[test]
+    fn set_ventilation_recovery_rederives_scheduled_variants_and_derived_rows() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        let initial_conductance = solver.config.ventilation.flow_models[0].forced_conductance_w_k;
+        let initial_n = solver.config.ventilation.flow_models[0]
+            .model
+            .n_mat()
+            .clone();
+        let initial_row = solver.zone_exchange_rows[1][0].1.row_w.clone();
+
+        solver.set_ventilation_recovery(0.25, 0.0).unwrap();
+        let ventilation = &solver.config.ventilation;
+        let conductance = ventilation.flow_models[0].forced_conductance_w_k;
+        assert!(
+            (conductance - initial_conductance * 3.0).abs() <= 1e-12 * initial_conductance,
+            "recovery 0.75 -> 0.25 must triple the scheduled flow conductance: {conductance} vs {}",
+            initial_conductance
+        );
+        assert_ne!(
+            ventilation.flow_models[0].model.n_mat(),
+            &initial_n,
+            "the variant's discretized state matrix must be rebuilt for the new recovery"
+        );
+        let expected_row = crate::thermal_solver::precompute_zone_exchange_row(
+            &ventilation.flow_models[0].model,
+            &solver.wiring,
+            solver.config.indoor_zone_id,
+            solver.dt_s,
+        );
+        assert_eq!(
+            solver.zone_exchange_rows[1][0].1.row_w, expected_row.row_w,
+            "the active variant's zone exchange row must follow the rebuilt model"
+        );
+        assert_ne!(
+            solver.zone_exchange_rows[1][0].1.row_w, initial_row,
+            "the variant's exchange row must change with the rebuilt operator"
+        );
+
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        solver.x[0] = 30.0;
+        solver.x[1] = 30.0;
+        solver
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            solver.active_flow_model,
+            Some(0),
+            "the scheduled flow must run the rebuilt variant"
+        );
+        let residual = solver.component_gains().zone_air_balance_residual_w;
+        assert!(
+            residual.abs() <= 1e-8,
+            "the rebuilt variant must close the zone air balance with its coupling: {residual} W"
+        );
+
+        solver.set_ventilation_recovery(0.0, 0.0).unwrap();
+        let fan_free_conductance = solver.config.ventilation.flow_models[0].forced_conductance_w_k;
+        assert!(
+            (fan_free_conductance - initial_conductance / 0.25).abs()
+                <= 1e-12 * initial_conductance
+        );
+    }
+
+    /// Full recovery at construction must not erase the unrecovered flow
+    /// basis needed when bypass or defrost later reduces effectiveness.
+    #[test]
+    fn full_initial_recovery_retains_the_basis_for_later_derating() {
+        let flow_m3_s = 0.4731_f64;
+        let env = env_for_temp(30.0, 10.0);
+        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 1.0);
+        assert_eq!(
+            solver.config.ventilation.flow_models[0].forced_conductance_w_k,
+            0.0
+        );
+
+        solver.set_ventilation_recovery(0.25, 0.0).unwrap();
+
+        let density = hares_physics::air_properties::moist_air_density_kg_m3(
+            101_325.0,
+            env.weather.outdoor_temp_c,
+            env.weather.outdoor_humidity_ratio,
+        );
+        let expected = 0.75 * density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+        let actual = solver.config.ventilation.flow_models[0].forced_conductance_w_k;
+        assert!(
+            (actual - expected).abs() <= 1e-12 * expected,
+            "derating full initial recovery must restore 75% of the flow conductance: {actual} vs {expected}"
+        );
+    }
+
+    /// Snapshot restore re-discretizes scheduled-flow variants for the
+    /// snapshot's recovery before installing the restored state.
+    #[test]
+    fn restore_state_rederives_scheduled_variants_for_snapshot_recovery() {
+        let flow_m3_s = 0.4731_f64;
+        let env = env_for_temp(30.0, 10.0);
+        let source = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        let snapshot = source.snapshot_state();
+
+        let mut target = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.0);
+        target.restore_state(&snapshot).unwrap();
+        assert_eq!(
+            target.config.ventilation.flow_models[0]
+                .forced_conductance_w_k
+                .to_bits(),
+            source.config.ventilation.flow_models[0]
+                .forced_conductance_w_k
+                .to_bits()
+        );
+        assert_eq!(
+            target.config.ventilation.flow_models[0].model.n_mat(),
+            source.config.ventilation.flow_models[0].model.n_mat(),
+            "the restored scheduled variant must be discretized for the snapshot recovery"
+        );
+        assert_eq!(
+            target.zone_exchange_rows[1][0].1.row_w,
+            source.zone_exchange_rows[1][0].1.row_w
+        );
+    }
+
     /// A schedule read naming no variant: a typed error naming the flow, never
     /// a silent base-model step.
     #[test]
@@ -5539,6 +6098,7 @@ mod tests {
         let variant = |flow_m3_s: f64| VentilationFlowModel {
             flow_m3_s,
             forced_conductance_w_k: 470.0,
+            unrecovered_conductance_w_k: 470.0,
             model: make_model(),
         };
 
@@ -5572,6 +6132,7 @@ mod tests {
             vec![VentilationFlowModel {
                 flow_m3_s,
                 forced_conductance_w_k: 470.0,
+                unrecovered_conductance_w_k: 470.0,
                 model: big_model,
             }],
             true,
@@ -5601,6 +6162,7 @@ mod tests {
             vec![VentilationFlowModel {
                 flow_m3_s,
                 forced_conductance_w_k: 470.0,
+                unrecovered_conductance_w_k: 470.0,
                 model: wide_model,
             }],
             true,
@@ -11778,6 +12340,7 @@ mod tests {
                 vec![VentilationFlowModel {
                     flow_m3_s,
                     forced_conductance_w_k,
+                    unrecovered_conductance_w_k: forced_conductance_w_k,
                     model: StateSpaceModel::from_continuous(&a_variant, &b_variant, 60.0, &mapping)
                         .unwrap(),
                 }]
@@ -13439,6 +14002,56 @@ mod tests {
         assert_eq!(ventilation.latent_recovery_efficiency, 0.12);
     }
 
+    /// Restoring changed recovery into a discrete-model solver with no
+    /// scheduled flow variants must not require continuous matrices: there is
+    /// no variant to re-discretize, matching `set_ventilation_recovery`.
+    #[test]
+    fn restore_state_accepts_changed_recovery_without_scheduled_variants() {
+        let env = env_for_temp(20.0, 5.0);
+        let build = |sensible_recovery_efficiency: f64| {
+            let a_d = DMatrix::from_row_slice(1, 1, &[0.99]);
+            let b_d = DMatrix::from_row_slice(1, 2, &[1.0e-4, 1.0 / 50_000.0]);
+            let c = DMatrix::from_row_slice(1, 1, &[1.0]);
+            let d = DMatrix::from_row_slice(1, 2, &[0.0, 0.0]);
+            let model = StateSpaceModel::from_discrete(a_d, b_d, c, d).expect("model");
+            let wiring = StateSpaceWiring {
+                zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+                zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+                zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+                outdoor_temp_input_indices: vec![0],
+                ..Default::default()
+            };
+            let config = ThermalSolverConfig {
+                indoor_zone_id: ZoneId(1),
+                ventilation: MechanicalVentilationParams {
+                    balanced: true,
+                    sensible_recovery_efficiency,
+                    ..MechanicalVentilationParams::default()
+                },
+                ..ThermalSolverConfig::new(ZoneId(1))
+            };
+            ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0).expect("solver")
+        };
+
+        let source = build(0.75);
+        assert!(source.model.a_c().is_none(), "the fixture is discrete-only");
+        assert!(
+            source.config().ventilation.flow_models.is_empty(),
+            "the fixture has no scheduled flow variants"
+        );
+        let snapshot = source.snapshot_state();
+
+        let mut target = build(0.0);
+        assert!(target.model.a_c().is_none(), "the target is discrete-only");
+        target.restore_state(&snapshot).expect(
+            "a discrete solver without scheduled variants needs no continuous re-discretization",
+        );
+        assert_eq!(
+            target.config().ventilation.sensible_recovery_efficiency,
+            0.75
+        );
+    }
+
     /// The forced ventilation flow set by the dwelling after one step rides
     /// the snapshot beside the recovery effectiveness it sits with: the
     /// first post-restore solve (the ideal-capacity solve's input build)
@@ -13458,6 +14071,93 @@ mod tests {
         assert_eq!(
             restored.snapshot_state().ventilation_flow_m3_s.to_bits(),
             0.0175_f64.to_bits()
+        );
+    }
+
+    /// The per-zone forced ventilation flows ride the snapshot beside the
+    /// primary scalar flow, so a restored multi-zone solver resumes every
+    /// zone's effective flow rather than its construction-time values.
+    #[test]
+    fn restore_state_restores_zone_ventilation_flows() {
+        let env = env_for_temp(20.0, 5.0);
+        let mut original = one_zone_solver(&env);
+        original
+            .set_ventilation_flow_for_zone(ZoneId(1), 0.0125)
+            .unwrap();
+        let snap = original.snapshot_state();
+        assert_eq!(
+            snap.zone_ventilation_flow_m3_s,
+            vec![(ZoneId(1), 0.0125)],
+            "the snapshot carries the per-zone flow in zone order"
+        );
+
+        let mut restored = one_zone_solver(&env);
+        restored
+            .set_ventilation_flow_for_zone(ZoneId(1), 0.05)
+            .unwrap();
+        restored.restore_state(&snap).unwrap();
+        assert_eq!(
+            restored
+                .config()
+                .ventilation
+                .zone_flow_m3_s
+                .get(&ZoneId(1))
+                .copied(),
+            Some(0.0125)
+        );
+        assert_eq!(
+            restored
+                .snapshot_state()
+                .zone_ventilation_flow_m3_s
+                .iter()
+                .map(|(zone, flow)| (*zone, flow.to_bits()))
+                .collect::<Vec<_>>(),
+            vec![(ZoneId(1), 0.0125_f64.to_bits())]
+        );
+    }
+
+    /// Invalid per-zone forced flows are rejected atomically before any
+    /// solver state mutates, matching the scalar flow and zone-pair rules.
+    #[test]
+    fn restore_state_rejects_invalid_zone_ventilation_flows() {
+        let env = env_for_temp(22.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let valid = solver.snapshot_state();
+        for (bad, expected) in [
+            (vec![(ZoneId(1), -0.1)], "zone_ventilation_flow_m3_s[0]"),
+            (vec![(ZoneId(1), f64::NAN)], "zone_ventilation_flow_m3_s[0]"),
+            (vec![(ZoneId(9), 0.01)], "does not solve"),
+            (
+                vec![(ZoneId(1), 0.01), (ZoneId(1), 0.02)],
+                "strictly increasing zone order",
+            ),
+        ] {
+            let bad_snap = ThermalSnapshot {
+                zone_ventilation_flow_m3_s: bad,
+                ..valid.clone()
+            };
+            assert_restore_rejected_atomically(&mut solver, &bad_snap, expected);
+        }
+    }
+
+    #[test]
+    fn zone_ventilation_rejects_an_unknown_zone_even_when_stopped() {
+        let env = env_for_temp(20.0, 5.0);
+        let mut solver = one_zone_solver(&env);
+        let err = solver
+            .set_ventilation_flow_for_zone(ZoneId(9), 0.0)
+            .expect_err("an unknown zone is invalid even when its requested flow is zero");
+        assert!(
+            err.to_string().contains("not wired"),
+            "the rejection names the unwired zone: {err}"
+        );
+        assert!(
+            !solver
+                .config()
+                .ventilation
+                .zone_flow_m3_s
+                .contains_key(&ZoneId(9)),
+            "a rejected zero-flow entry must not enter the checkpointed map"
         );
     }
 
@@ -14245,6 +14945,7 @@ mod tests {
                     flow_models: vec![crate::state_space::VentilationFlowModel {
                         flow_m3_s: 0.1,
                         forced_conductance_w_k: 120.0,
+                        unrecovered_conductance_w_k: 120.0,
                         model: make_model(v_zone_b, v_surface_b),
                     }],
                     ..MechanicalVentilationParams::default()
@@ -14556,6 +15257,7 @@ mod tests {
                 flow_models: vec![VentilationFlowModel {
                     flow_m3_s: 0.1,
                     forced_conductance_w_k: 100.0,
+                    unrecovered_conductance_w_k: 100.0,
                     model: invalid_variant,
                 }],
                 ..MechanicalVentilationParams::default()
@@ -17151,6 +17853,7 @@ mod tests {
                     flow_models: vec![crate::state_space::VentilationFlowModel {
                         flow_m3_s,
                         forced_conductance_w_k: 300.0,
+                        unrecovered_conductance_w_k: 300.0,
                         model: variant_model,
                     }],
                     ..MechanicalVentilationParams::default()
@@ -18624,6 +19327,7 @@ mod tests {
                 flow_models: vec![VentilationFlowModel {
                     flow_m3_s: 0.1,
                     forced_conductance_w_k: g_variant,
+                    unrecovered_conductance_w_k: g_variant,
                     model: variant_model,
                 }],
                 ..MechanicalVentilationParams::default()
@@ -19544,6 +20248,7 @@ mod tests {
             flow_models: vec![VentilationFlowModel {
                 flow_m3_s: scheduled_flow,
                 forced_conductance_w_k: g_singular_when_closed,
+                unrecovered_conductance_w_k: g_singular_when_closed,
                 model: model.clone(),
             }],
             ..MechanicalVentilationParams::default()
@@ -19617,11 +20322,13 @@ mod tests {
                     VentilationFlowModel {
                         flow_m3_s: 0.1,
                         forced_conductance_w_k: 1.0,
+                        unrecovered_conductance_w_k: 1.0,
                         model: base_model.clone(),
                     },
                     VentilationFlowModel {
                         flow_m3_s: 0.2,
                         forced_conductance_w_k: 2.0,
+                        unrecovered_conductance_w_k: 2.0,
                         model: alternate_model,
                     },
                 ],

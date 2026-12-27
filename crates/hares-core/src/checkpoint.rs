@@ -273,11 +273,12 @@ use serde::{Deserialize, Serialize};
 /// older builds are rejected by the version gate.
 ///
 /// v42: the thermal snapshot (schema v11) carries the step-start frozen
-/// doorway mixing records, and the metrics plan/accumulator section carries
+/// doorway mixing records and the per-zone mechanical ventilation forced
+/// flows sorted by zone, and the metrics plan/accumulator section carries
 /// per-zone inputs and per-zone accumulators, so multi-zone runs resume with
-/// identical doorway exchange, per-zone metrics, and first post-restore ideal
-/// capacities. Checkpoints written by v41 and older builds are rejected by
-/// the version gate.
+/// identical doorway exchange, per-zone ventilation flows, per-zone metrics,
+/// and first post-restore ideal capacities. Checkpoints written by v41 and
+/// older builds are rejected by the version gate.
 pub const CHECKPOINT_VERSION: u32 = 42;
 
 /// One equipment's checkpointed state, identity-keyed.
@@ -1845,6 +1846,7 @@ mod tests {
             sensible_recovery_efficiency: 0.0,
             latent_recovery_efficiency: 0.0,
             ventilation_flow_m3_s: 0.0,
+            zone_ventilation_flow_m3_s: vec![],
             ideal_capacity_failure_counts: vec![],
             last_good_capacity_w: vec![],
             non_hvac_zone_input_w: vec![],
@@ -1912,6 +1914,7 @@ mod tests {
                 sensible_recovery_efficiency: 0.34,
                 latent_recovery_efficiency: 0.12,
                 ventilation_flow_m3_s: 0.0175,
+                zone_ventilation_flow_m3_s: vec![(ZoneId(1), 0.015625), (ZoneId(2), 0.0625)],
                 ideal_capacity_failure_counts: vec![(ZoneId(1), 2)],
                 last_good_capacity_w: vec![(ZoneId(1), 5537.98)],
                 non_hvac_zone_input_w: vec![(ZoneId(1), 412.5)],
@@ -2122,7 +2125,7 @@ mod tests {
     /// traced before the root so every variant is recorded.
     const PINNED_VERSION: u32 = 42;
     const PINNED_SCHEMA_SHA256: &str =
-        "89e56c77c4c7d0535417e14e11d47a209d1b1c4027a203b8101d5a0e4ce93bbd";
+        "24c97d138fbb443f7eed4b69544288c029cfd1a1072f3cae75e1b4913dc5fb3b";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

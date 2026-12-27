@@ -80,9 +80,13 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 ///
 /// v11: the snapshot carries the step-start frozen doorway mixing records
 /// (connection identity, endpoints, conductance, dry-air mass flow,
-/// volumetric flow, and open fraction) sorted by connection id. The doorway
-/// factorization is rebuilt deterministically on restore, so a direct
-/// post-restore simultaneous ideal solve reproduces the continuous run.
+/// volumetric flow, and open fraction) sorted by connection id, and the
+/// per-zone mechanical ventilation forced flows in ascending zone order
+/// alongside the primary zone's scalar flow. The doorway factorization is
+/// rebuilt deterministically on restore, so a direct post-restore
+/// simultaneous ideal solve reproduces the continuous run, and a secondary
+/// zone's scheduled or bypassed effective flow resumes the written run's
+/// value instead of the construction-time rated flow.
 pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 11;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
@@ -185,6 +189,11 @@ pub struct ThermalSnapshot {
     /// Mechanical ventilation forced flow (m³/s) the next step's coupling
     /// reads, as last set by [`ThermalSolver::set_ventilation_flow`].
     pub ventilation_flow_m3_s: f64,
+    /// Per-zone mechanical ventilation forced flows (m^3/s) for non-primary
+    /// zones, sorted by zone, as last set by
+    /// [`ThermalSolver::set_ventilation_flow_for_zone`].
+    #[serde(default)]
+    pub zone_ventilation_flow_m3_s: Vec<(ZoneId, f64)>,
     /// Consecutive ideal-capacity solve failures per zone, sorted by zone.
     pub ideal_capacity_failure_counts: Vec<(ZoneId, usize)>,
     /// Last successfully solved ideal capacity (W) per zone, sorted by zone:
@@ -340,6 +349,7 @@ impl ThermalSolver {
             sensible_recovery_efficiency: self.config.ventilation.sensible_recovery_efficiency,
             latent_recovery_efficiency: self.config.ventilation.latent_recovery_efficiency,
             ventilation_flow_m3_s: self.config.ventilation_flow_m3_s,
+            zone_ventilation_flow_m3_s: sorted_zone_pairs(&self.config.ventilation.zone_flow_m3_s),
             ideal_capacity_failure_counts: sorted_zone_pairs(&self.ideal_capacity_failure_counts),
             last_good_capacity_w: sorted_zone_pairs(&self.last_good_capacity_w),
             non_hvac_zone_input_w: sorted_zone_pairs(&self.non_hvac_zone_input_w),
@@ -506,6 +516,27 @@ impl ThermalSolver {
                 self.wiring.zone_state_indices.get(&zone),
                 self.wiring.zone_sensible_input_indices.get(&zone),
             ) {
+                validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                    format!("restored ventilation flow for zone {zone:?}")
+                })
+                .map_err(|err| invalid(err.to_string()))?;
+            }
+        }
+        self.validate_zone_pairs(
+            "zone_ventilation_flow_m3_s",
+            &snap.zone_ventilation_flow_m3_s,
+            |&flow| flow.is_finite() && flow >= 0.0,
+        )?;
+        for &(zone, flow) in &snap.zone_ventilation_flow_m3_s {
+            let (Some(&state_idx), Some(&input_idx)) = (
+                self.wiring.zone_state_indices.get(&zone),
+                self.wiring.zone_sensible_input_indices.get(&zone),
+            ) else {
+                return Err(invalid(format!(
+                    "zone_ventilation_flow_m3_s names zone {zone:?}, which is not wired into the thermal solver"
+                )));
+            };
+            if flow > 0.0 {
                 validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
                     format!("restored ventilation flow for zone {zone:?}")
                 })
@@ -1053,7 +1084,43 @@ impl ThermalSolver {
     /// restored from the snapshot, so a checkpointed run resumes the ideal
     /// capacity solve bit-identically.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
-        self.validate_snapshot(snap)?;
+        // A snapshot's recovery effectiveness can differ from the live
+        // solver's (for example restoring an older checkpoint), and the
+        // scheduled-flow variants are discretized for that effectiveness.
+        // Prepare them off to the side first so validation and installation
+        // both see the snapshot's operator and a failed re-discretization
+        // leaves the solver untouched.
+        validate_recovery_efficiencies(
+            snap.sensible_recovery_efficiency,
+            snap.latent_recovery_efficiency,
+        )?;
+        let current_factor = self.config.ventilation.forced_sensible_factor();
+        let snapshot_factor = super::MechanicalVentilationParams::forced_sensible_factor_for(
+            self.config.ventilation.balanced,
+            snap.sensible_recovery_efficiency,
+        );
+        let prepared_ventilation = if current_factor != snapshot_factor
+            && !self.config.ventilation.flow_models.is_empty()
+        {
+            Some(
+                self.prepare_ventilation_models(
+                    self.config.ventilation.balanced,
+                    snap.sensible_recovery_efficiency,
+                )
+                .map_err(|err| invalid(err.to_string()))?,
+            )
+        } else {
+            None
+        };
+        if let Some(prepared) = &prepared_ventilation {
+            let mut probe = self.clone();
+            probe.config.ventilation.sensible_recovery_efficiency =
+                snap.sensible_recovery_efficiency;
+            probe.install_ventilation_models(prepared.clone());
+            probe.validate_snapshot(snap)?;
+        } else {
+            self.validate_snapshot(snap)?;
+        }
         // Restore the Kiva domains before mutating any other solver field:
         // `validate_snapshot` has already validated every domain/state vector
         // and mapping, and this keeps an unexpected restore error from
@@ -1132,7 +1199,15 @@ impl ThermalSolver {
         }
         self.config.ventilation.sensible_recovery_efficiency = snap.sensible_recovery_efficiency;
         self.config.ventilation.latent_recovery_efficiency = snap.latent_recovery_efficiency;
+        if let Some(prepared) = prepared_ventilation {
+            self.install_ventilation_models(prepared);
+        }
         self.config.ventilation_flow_m3_s = snap.ventilation_flow_m3_s;
+        self.config.ventilation.zone_flow_m3_s.clear();
+        self.config
+            .ventilation
+            .zone_flow_m3_s
+            .extend(snap.zone_ventilation_flow_m3_s.iter().copied());
         self.natural_ventilation_open_fraction_override = snap
             .natural_ventilation_open_fraction_override
             .map(hares_types::canonicalize_signed_zero);

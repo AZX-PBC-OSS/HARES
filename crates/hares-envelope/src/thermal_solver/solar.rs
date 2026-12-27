@@ -75,6 +75,7 @@ impl ThermalSolver {
         u: &mut DVector<f64>,
         env: &EnvironmentState,
     ) -> super::config::WindowSolarTotals {
+        self.ensure_zone_scratch(env);
         let mut total_w = 0.0;
         let mut through_glass_w = 0.0;
         for (_, value) in &mut self.window_solar_by_zone_buf {

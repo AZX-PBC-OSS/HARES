@@ -99,8 +99,9 @@ fn prepare_thermal_inputs_and_sync_ducts(
     for equipment in equipment_models.iter() {
         if let Some(flow) = equipment.preview_effective_ventilation_flow_m3_s(env) {
             duct_flow_m3_s = Some(flow?);
-            // The solver builder selects the first ventilation spec, so the
-            // exposed duct baseline must use that same fan.
+            // The exposed duct baseline follows the first ventilation fan's
+            // preview; the solver applies each fan's declared zone flow
+            // independently.
             break;
         }
     }

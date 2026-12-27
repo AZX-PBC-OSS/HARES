@@ -185,7 +185,7 @@ pub use registry::{
     unavailable_period_gated_classes, unavailable_period_rows,
     unavailable_period_rows_for_equipment,
 };
-pub use ventilation::VentilationConfig;
+pub use ventilation::{VentilationConfig, VentilationRosterPhysics};
 pub use water_heater::wh_config::{
     BranchCircuitConfig, ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig,
     HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
@@ -1441,6 +1441,15 @@ pub trait Equipment: Send + Sync {
     /// reproducibility checks. `None` for equipment the dwelling seeded
     /// no stream into.
     fn rng_stream_state(&self) -> Option<hares_types::rng::RngStreamState> {
+        None
+    }
+
+    /// The configured balance, mechanical direction, and rated recovery
+    /// efficiencies this ventilation device contributes to the solver-wide
+    /// multi-zone ventilation roster, or `None` for non-ventilation
+    /// equipment. Live roster validation compares this profile against the
+    /// assembled fans' shared invariant.
+    fn ventilation_roster_physics(&self) -> Option<VentilationRosterPhysics> {
         None
     }
 

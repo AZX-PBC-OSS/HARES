@@ -71,11 +71,28 @@ pub fn apply_zone_manifest(
         .filter(|zone| zone.kind == SpaceKind::Indoor)
         .filter_map(|zone| zone.floor_area_m2)
         .sum();
-    if existing_indoor_area > 0.0 && declared_indoor_area > 0.0 {
-        let relative = (declared_indoor_area - existing_indoor_area).abs() / existing_indoor_area;
-        if relative > CONDITIONED_AREA_TOLERANCE {
+    let declared_total_area: f64 = manifest
+        .zones
+        .iter()
+        .filter_map(|zone| zone.floor_area_m2)
+        .sum();
+    if existing_indoor_area > 0.0 && declared_total_area > 0.0 {
+        // Additional non-indoor zones are valid, and reclassifying part of
+        // the source's indoor area as attic, garage, or foundation preserves
+        // the total. Reject unexplained indoor growth or net area loss rather
+        // than requiring indoor area to stay identical in either direction.
+        if declared_indoor_area - existing_indoor_area
+            > CONDITIONED_AREA_TOLERANCE * existing_indoor_area
+        {
             return Err(HaresError::Dwelling(format!(
-                "zone manifest indoor floor area {declared_indoor_area} differs from the building indoor floor area {existing_indoor_area} by more than 1 percent"
+                "zone manifest indoor floor area {declared_indoor_area} exceeds the building indoor floor area {existing_indoor_area} by more than 1 percent"
+            )));
+        }
+        if existing_indoor_area - declared_total_area
+            > CONDITIONED_AREA_TOLERANCE * existing_indoor_area
+        {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest total floor area {declared_total_area} is below the building indoor floor area {existing_indoor_area} by more than 1 percent"
             )));
         }
     }
@@ -94,20 +111,29 @@ pub fn apply_zone_manifest(
                     mz.key
                 ))
             })?;
+        let inherited_height = inherit.and_then(|zone| zone.height_m);
+        let inherited_volume = inherit.and_then(|zone| zone.volume_m3);
+        let floor_area_changed = inherit
+            .and_then(|zone| zone.floor_area_m2)
+            .is_some_and(|inherited| inherited != floor_area);
         let height = mz
             .height_m
-            .or_else(|| inherit.and_then(|zone| zone.height_m))
+            .or_else(|| mz.volume_m3.map(|volume| volume / floor_area))
+            .or(inherited_height)
+            .or_else(|| inherited_volume.map(|volume| volume / floor_area))
             .or_else(|| {
                 (mz.conditioning == Conditioning::Conditioned).then_some(building.ceiling_height_m)
-            })
-            .or_else(|| {
-                mz.volume_m3
-                    .or_else(|| inherit.and_then(|zone| zone.volume_m3))
-                    .map(|volume| volume / floor_area)
             });
         let volume = mz
             .volume_m3
-            .or_else(|| inherit.and_then(|zone| zone.volume_m3))
+            .or_else(|| mz.height_m.map(|height| floor_area * height))
+            .or_else(|| {
+                if floor_area_changed {
+                    height.map(|height| floor_area * height)
+                } else {
+                    inherited_volume
+                }
+            })
             .or_else(|| height.map(|height| floor_area * height))
             .ok_or_else(|| {
                 HaresError::Dwelling(format!(
@@ -248,7 +274,6 @@ pub fn apply_zone_manifest(
                 conductivity_w_m_k: layer.conductivity_w_m_k,
                 density_kg_m3: layer.density_kg_m3,
                 specific_heat_j_kg_k: layer.specific_heat_j_kg_k,
-                area_m2: partition.area_m2,
             })
             .collect();
         let construction_only = material_layers.is_empty()

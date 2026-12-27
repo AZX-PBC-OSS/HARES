@@ -533,7 +533,7 @@ mod tests {
                 } => {
                     eprintln!(
                         "    Zone {:?
-}: ELA ela={:.6} m², stack={:.10}, wind={:.10}",
+}: ELA ela={:.6} m^2, stack={:.10}, wind={:.10}",
                         zone_id, ela_m2, stack_coeff, wind_coeff
                     );
                 }

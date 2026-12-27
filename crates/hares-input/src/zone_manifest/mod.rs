@@ -260,6 +260,36 @@ impl ZoneManifest {
                     zone.key
                 )));
             }
+            if zone.kind != SpaceKind::Indoor {
+                let kind = match zone.kind {
+                    SpaceKind::Indoor => "indoor",
+                    SpaceKind::Attic => "attic",
+                    SpaceKind::Garage => "garage",
+                    SpaceKind::Foundation => "foundation",
+                };
+                for (field, present) in [
+                    (
+                        "residual_partition_mass_area_m2",
+                        zone.residual_partition_mass_area_m2.is_some(),
+                    ),
+                    ("infiltration_weight", zone.infiltration_weight.is_some()),
+                    (
+                        "ventilation_flow_m3_s",
+                        zone.ventilation_flow_m3_s.is_some(),
+                    ),
+                    (
+                        "ventilation_schedule_column",
+                        zone.ventilation_schedule_column.is_some(),
+                    ),
+                ] {
+                    if present {
+                        return Err(HaresError::Dwelling(format!(
+                            "zone '{}': {field} is only supported on indoor zones; a {kind} zone cannot declare it",
+                            zone.key
+                        )));
+                    }
+                }
+            }
             for (field, value) in [
                 ("floor_area_m2", zone.floor_area_m2),
                 ("volume_m3", zone.volume_m3),
@@ -446,15 +476,22 @@ impl ZoneManifest {
                     }
                 }
             }
-            if partition.material_layers.is_empty()
-                && partition.r_value_m2_k_w.is_none()
-                && partition
-                    .construction
-                    .as_deref()
-                    .is_none_or(|name| name.trim().is_empty())
-            {
+            let construction_named = partition
+                .construction
+                .as_deref()
+                .is_some_and(|name| !name.trim().is_empty());
+            let construction_forms = usize::from(construction_named)
+                + usize::from(partition.r_value_m2_k_w.is_some())
+                + usize::from(!partition.material_layers.is_empty());
+            if construction_forms == 0 {
                 return Err(HaresError::Dwelling(format!(
                     "partition '{}'-'{}': declare r_value_m2_k_w or material_layers",
+                    partition.zone_a, partition.zone_b
+                )));
+            }
+            if construction_forms > 1 {
+                return Err(HaresError::Dwelling(format!(
+                    "partition '{}'-'{}': declare exactly one of construction, r_value_m2_k_w, or material_layers; conflicting construction forms are not composable",
                     partition.zone_a, partition.zone_b
                 )));
             }

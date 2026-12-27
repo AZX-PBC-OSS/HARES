@@ -176,7 +176,7 @@ pub struct InterzoneExchange {
     pub volume_flow_m3_s: f64,
     /// Dry-air mass flow through the opening [kg/s].
     pub mass_flow_kg_s: f64,
-    /// Sensible heat flow from `from_zone` to `to_zone` [W].
+    /// Sensible heat flow from `from_zone` to `to_zone` \[W\].
     pub sensible_w: f64,
     /// Water-vapour mass flow carried by the exchange [kg/s], when the
     /// humidity solver evaluated it.

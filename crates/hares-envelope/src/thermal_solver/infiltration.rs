@@ -473,11 +473,7 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
         // re-evaluated at the committed post-step temperature without re-running
         // the airflow solve; the scaled flows partition the combined sensible
         // flow, so the three conductances sum to `h_inf_w_k`.
-        let forced_sens_eff = if config.ventilation.balanced {
-            1.0 - config.ventilation.sensible_recovery_efficiency
-        } else {
-            1.0 // Unbalanced: no heat recovery, quadrature combination already applied
-        };
+        let forced_sens_eff = config.ventilation.forced_sensible_factor();
         let h_infiltration_w_k = rho * scaled_q_inf_m3_s * CP_DRY_AIR_J_KG_K;
         let h_natural_w_k = rho * scaled_q_nat_m3_s * CP_DRY_AIR_J_KG_K;
         let h_forced_sensible_w_k = rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K;

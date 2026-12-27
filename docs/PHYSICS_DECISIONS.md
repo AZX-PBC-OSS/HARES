@@ -3636,6 +3636,13 @@ infiltration and natural-ventilation shares). The constants' ventilation
 path (no declared schedule column) keeps the same split: its whole
 conductance rides the per-step coupling as before, now through the
 full-column Woodbury operator rather than the legacy diagonal blend.
+A live ventilation recovery or balance change (live fan roster update or
+per-step HRV bypass/defrost effectiveness) re-discretizes every variant from
+the base continuous matrices with the construction-time operating-density
+flow made unrecovered and the new sensible factor applied, then refreshes
+the zone-exchange rows, floor-buoyancy variant responses, exterior
+skin-damping gate, and Kiva per-variant interface weights without replacing
+the live thermal or ground-domain state.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +
@@ -6699,8 +6706,8 @@ heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
 rejected at load with a version-mismatch error and no migration path. The
 global versions advanced to 11 and 42 to persist sorted step-start doorway
-mixing records and per-zone metrics plan/accumulators, with the operator
-factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
+mixing records, per-zone metrics plan/accumulators, and per-zone mechanical
+ventilation flows, with the operator factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
 hot-loop allocation, and the fail-closed snapshot validation are pinned in
 `crates/hares-core/tests/checkpoint_resume.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,
@@ -6954,17 +6961,28 @@ floating unconditioned zones without geometry fail closed.
 
 The canonical `ZoneManifest` (`schema_version = 1`, `deny_unknown_fields`, TOML
 or JSON) is shared by `DwellingConfig.zone_manifest` and `SyntheticTomlConfig`.
-It declares zones (key, kind, conditioning, display name, geometry, setpoints,
-optional infiltration weights and ventilation flows), explicit two-sided
-partitions with either an effective R-value or explicit material layers,
-doorways with constant or stateless-schedule opening fractions, per-zone HVAC
-bindings, occupancy assignments, and zone-load bindings. Unknown fields,
-unsupported schema versions, duplicate keys, dangling references, duplicate
-doorway connections, invalid conductive-door links, occupancy shares that do
-not sum to one, and incomplete infiltration-weight sets fail closed. One-zone
+It declares zones (key, kind, conditioning, display name, geometry, and
+setpoints, plus optional infiltration weights, residual partition-mass areas,
+and ventilation flows on indoor zones), explicit two-sided partitions with
+exactly one of a construction name, an effective R-value, or explicit material
+layers (conflicting forms fail closed), doorways with constant
+or stateless-schedule opening fractions, per-zone HVAC bindings, occupancy
+assignments, and zone-load bindings. Unknown fields, unsupported schema
+versions, duplicate keys, dangling references, duplicate doorway connections,
+invalid conductive-door links, occupancy shares that do not sum to one,
+incomplete infiltration-weight sets, and indoor-only fields declared on
+non-indoor zones fail closed. Sidecar area accounting permits additional
+non-indoor zones and indoor-to-non-indoor reclassification that preserves
+total area, while indoor-area growth or total-area loss beyond one percent
+fails closed. One-zone
 HPXML `<Zones>`, sidecar, and synthetic declarations normalize to the legacy
 `"conditioned"` identity together with their building and resolved bindings, so
-an equivalent one-zone input executes the single-zone path bit for bit.
+an equivalent one-zone input executes the single-zone path bit for bit. A
+one-zone overlay derives volume from an explicitly declared height and height
+from an explicitly declared volume before inheriting geometry, and rescales an
+inherited height by a changed floor area so the resolved dimensions stay
+consistent; an overlay with no geometry override preserves the inherited
+dimensions exactly.
 
 `apportion_by_floor_area` is an opt-in expansion helper for a single-zone HPXML
 source split by a sidecar: it derives occupancy shares by floor area, splits
@@ -6973,16 +6991,37 @@ binds a single-instance water heater, dehumidifier, or ventilation fan to the
 conditioned host zone. It is rejected on synthetic TOML and on an already
 multi-zone HPXML source. Multi-zone runtime occupancy, HVAC, dehumidifier, and
 ventilation bindings must name their zone explicitly; unbound whole-building
-controls fail closed instead of falling back to the default thermostat, and a
-manifest may bypass HPXML controls only when it supplies heating and cooling
-setpoints for every conditioned indoor zone. The append-only deterministic
+controls fail closed instead of falling back to the default thermostat.
+Multiple coreless ventilation fans may serve distinct zones when they share
+the same balanced/direction/recovery configuration. Duplicate fans in one zone,
+mixed recovery models, or more than one heat-recovery fan fail closed because
+the coupled solver has one flow per zone and one shared, dynamically derated
+recovery model. The same roster invariants are enforced at assembly and on
+every live equipment add or replacement; a replacement is validated against the
+surviving roster with the evicted fan excluded. Live fan addition, removal, and
+replacement atomically reconcile the solver's shared recovery model and
+per-zone effective flows, so a removed fan leaves no stale ventilation load;
+removing the last fan restores the construction-time fan-free mechanical
+direction baseline instead of leaving the removed fan's direction in place.
+When a scheduled ventilation flow is configured, a live recovery or balance
+change re-discretizes every scheduled-flow variant from the base continuous
+matrices with the retained unrecovered operating-density flow basis and
+refreshes the derived zone-exchange, floor-buoyancy, exterior-skin-damping,
+and Kiva interface weights while preserving the live thermal state and
+ground-domain state. Full initial recovery is valid: its baked conductance
+is zero, but the retained basis still supports later bypass or defrost
+derating.
+A manifest may bypass HPXML controls only when it
+supplies heating and cooling setpoints for every conditioned indoor zone. The
+append-only deterministic
 `ZoneMap` is the single identity registry, and role lookup fails closed with
 candidate context when a role is missing or ambiguous.
 
 Pinning tests: `crates/hares-input/src/hpxml/declared_zones.rs`,
 `crates/hares-input/src/zone_manifest/mod.rs`,
 `crates/hares-core/src/dwelling/blueprint.rs`,
-`crates/hares-core/tests/blueprint_validate.rs`, and
+`crates/hares-core/tests/blueprint_validate.rs`,
+`crates/hares-core/tests/multizone_blueprint_validate.rs`, and
 `crates/hares-core/tests/equipment_zone_resolution.rs`.
 
 ## Multi-zone design-day autosizing solves every conditioned zone simultaneously
@@ -7019,19 +7058,20 @@ Pinning tests: `crates/hares-core/src/dwelling/autosize.rs`,
 
 `ThermalSnapshot` schema version `11` persists the sorted step-start doorway
 mixing records (connection identity, endpoints, frozen sensible conductance,
-dry-air mass flow, volumetric flow, and open fraction) beside the solver-owned
-Kiva ground domain states and the existing coupling and input-phase state.
-Restore validates the records against the configured doorways before mutating
-state and rebuilds the doorway operator factorization deterministically, so the
-first post-restore simultaneous ideal-HVAC solve reproduces the continuous run
-bit for bit. `DwellingCheckpoint` version `42` carries that snapshot together
-with the roster-frozen per-zone metrics plan and accumulators, with the pinned
+dry-air mass flow, volumetric flow, and open fraction), the sorted per-zone
+mechanical ventilation forced flows, and the solver-owned Kiva ground domain
+states beside the existing coupling and input-phase state. Restore validates
+the records and flows before mutating state and rebuilds the doorway operator
+factorization deterministically, so the first post-restore simultaneous
+ideal-HVAC solve reproduces the continuous run bit for bit.
+`DwellingCheckpoint` version `42` carries that snapshot together with the
+roster-frozen per-zone metrics plan and accumulators, with the pinned
 checkpoint schema digest re-pinned and the fuzz checkpoint seeds refreshed;
 `THERMAL_SNAPSHOT_SCHEMA_VERSION = 11` and `CHECKPOINT_VERSION = 42`, while
 `HARESFS\0 ENVELOPE_VERSION` stays `3` and no per-equipment checkpoint version
 changes for multi-zone state. Checkpoints written at thermal schema 10 or
-checkpoint version 41 are rejected with a version-mismatch error and no
-migration path. Per-zone metrics key every modelled zone by canonical key, keep
+earlier or checkpoint version 41 or earlier are rejected with a
+version-mismatch error and no migration path. Per-zone metrics key every modelled zone by canonical key, keep
 floating unconditioned indoor zones out of comfort and unmet accounting, score
 unserved conditioned zones with zero available capacity, and report
 `worst_zone_unmet_load_hours` as the maximum eligible conditioned zone's

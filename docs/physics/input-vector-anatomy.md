@@ -14,7 +14,7 @@ construction in `hares-core::dwelling::solver_builder`:
                                       each indoor-to-indoor partition in
                                       StarMesh mode (outer_wiring),
                                       gain 1/C_outer_node
-[ … .. +n_int_surface_inputs )        StarMesh: one column per indoor-interior
+[ ... .. +n_int_surface_inputs )      StarMesh: one column per indoor-interior
                                       boundary with RC layers, conditioned or
                                       floating unconditioned.
                                       ScriptF: every enclosed-zone interior
@@ -32,7 +32,7 @@ Writers per column class (all in `thermal_solver/`):
 | Columns | Writer | Contents |
 |---|---|---|
 | environmental | `apply_outdoor_inputs` | driving temperatures (outdoor, and each ground driver's legacy Kusuda depth temperature or coupled 2D Kiva interface temperature) |
-| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr+DeltaQ_conv)·rad_frac`; rad_frac==0 surfaces: explicit `DeltaQ_conv`). Inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
+| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr+DeltaQ_conv)*rad_frac`; rad_frac==0 surfaces: explicit `DeltaQ_conv`). Inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
 | int-surface | solar distribution deposits (`solar.rs`), interior LWR (ScriptF mode), radiant port distribution | interior flux splits via `radiation_frac` |
 | zone sensible | port accumulators (convective, radiant, shortwave), window solar air share, window sky-LWR correction, opaque iterative skin share, interior-LWR air residual, no-node boundary fallbacks | direct zone-air watts |
 

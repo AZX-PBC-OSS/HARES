@@ -12,16 +12,16 @@ hares-envelope/src/
 ├── thermal_solver/
 │   ├── mod.rs           ThermalSolver struct, DomainSolver impl, resolve() dispatch,
 │   │                    build_input_vector() (environment and port input passes)
-│   ├── config.rs        Config types, DoorwayConfig, EnvelopeComponentGains, wiring indices
+|   +-- config.rs        Config types, DoorwayConfig, EnvelopeComponentGains, wiring indices
 │   ├── initialization.rs Steady-state initialization from outdoor conditions
 │   ├── stepping.rs      resolve_internal() ZOH step, full-column Woodbury coupling
-│   ├── doorway.rs       Step-start doorway mixing operator and InterzoneExchange publication
-│   ├── ideal_multi_zone.rs  Coupled K x K ideal-HVAC back-solve over the step operator
+|   +-- doorway.rs       Step-start doorway mixing operator and InterzoneExchange publication
+|   +-- ideal_multi_zone.rs  Coupled K x K ideal-HVAC back-solve over the step operator
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
 │   ├── ports.rs         Thermal-port convective, radiant, and shortwave inputs
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
 │   └── infiltration.rs  InfiltrationCoupling: conductance + forcing for per-step coupling
-├── interzone_mixing.rs  Brown-Solvason doorway flow, flat SPD/LU solvers, mixing Laplacian
++-- interzone_mixing.rs  Brown-Solvason doorway flow, flat SPD/LU solvers, mixing Laplacian
 ├── boundary_rc.rs       Building geometry → RC network assembly
 ├── rc_network.rs        RCNetwork graph → Kirchhoff A_c/B_ext matrices
 ├── state_space.rs       ZOH discretization, full-column Woodbury coupling, matrix exponential, stepping
@@ -116,8 +116,8 @@ The continuous-time RC system `dx/dt = A_c·x + B_c·u` is discretized using the
 ZOH (zero-order hold) method:
 
 ```
-A_d = exp(A_c·dt)                   : matrix exponential (13th-order Padé)
-B_d = A_c⁻¹·(A_d − I)·B_c           : solved via LU factorization
+A_d = exp(A_c*dt)                    : matrix exponential (13th-order Pade)
+B_d = A_c^-1*(A_d - I)*B_c           : solved via LU factorization
 ```
 
 ZOH is the same approach used by OCHRE and is unconditionally stable: every
@@ -269,7 +269,16 @@ Woodbury coupling carries only the residual (the operating density's ratio
 and the infiltration and natural-ventilation shares); without the variant the
 surface nodes' within-step dynamics would integrate against a fan-free air
 node and the mass's night-purge discharge would be lost (BESTEST 950's
-documented failure mode). See `docs/PHYSICS_DECISIONS.md`, "The scheduled
+documented failure mode). A live ventilation recovery or balance change
+re-discretizes every variant from the base continuous matrices using the
+retained unrecovered flow conductance basis (construction-time operating
+density times flow and heat capacity) times the current sensible factor. The
+basis remains available when full initial recovery makes the baked
+conductance zero and later bypass or defrost restores part of it. The update
+refreshes the precomputed zone exchange rows, floor
+buoyancy variant responses, exterior skin-damping gate, and Kiva interface
+weights without replacing the live state or ground-domain soil state. See
+`docs/PHYSICS_DECISIONS.md`, "The scheduled
 ventilation flow's conductance joins the discretized RC model".
 
 ### Input Application Order
@@ -336,7 +345,7 @@ For each window surface in `env.weather.solar_irradiance`:
    `GlazingCurve::from_u_shgc()` (6 variants: A, Bdcd, D, E, F, J; curves
    B/C/D are collapsed)
 2. Compute angle-of-incidence modifier:
-   - Beam: `iam_beam = window_iam(θ, curve)`: degree-4 polynomial (Horner's
+   - Beam: `iam_beam = window_iam(theta, curve)`: degree-4 polynomial (Horner's
      method), normalized by normal-incidence transmittance. Returns 0 for
      θ ≥ π/2.
    - Diffuse: `iam_diffuse = curve.diffuse_iam()`: hemispherical average
@@ -479,7 +488,7 @@ u vector.
 |-------|---------|-------|
 | ASHRAE wind-stack | Q = √[(c_s·\|ΔT\|^n)² + (c_w·(shelter·v)^(2n))²] | n ∈ [0.5, 0.7]; default 0.65 |
 | ELA | Q = ela · √(stack·\|ΔT\| + wind·v²) | Per ASHRAE 62.2; API takes ela in m² (SI) |
-| ACH | Q = ach · volume / 3600 | Simplest; 0.3-0.7 typical |
+| ACH | Q = ach * volume / 3600 | Simplest; 0.3-0.7 typical |
 
 **Natural ventilation** (operable windows, EnergyPlus AirflowNetwork):
 - Per-facade, per-storey apertures built from the parsed window and wall
@@ -511,7 +520,7 @@ held across the hour's steps. The constants (`ventilation_flow_m3_s`,
 `zone_flow_m3_s`) remain the default when no column is declared.
 
 **Load calculation** (dry-air basis):
-- Density: `ρ = moist_air_density_kg_m3(P, T_out, w_out)`: inverts ASHRAE HOF
+- Density: `rho = moist_air_density_kg_m3(P, T_out, w_out)`: inverts ASHRAE HOF
   2021 Ch.1 Eq.28 specific volume `v = R_da·T·(1+W/ε)/p`, yielding kg_da/m³
   (dry air mass per unit volume, not total moist air mass)
 - Mass flow: `ṁ = ρ · q` [kg_da/s]
@@ -589,7 +598,7 @@ The Woodbury path absorbs the committed coupling corrections into the
 effective input vector `u_eff`. When doorway mixing is active, both paths
 also include the committed doorway response `G f`. The legacy `PerStepTarp`
 path evaluates its fixed diagonal terms at the pre-doorway base state
-`T_base = T_z^{n+1} - G f`, using `scale·(f − d·(T_z^n + T_base))`, and then
+`T_base = T_z^{n+1} - G f`, using `scale*(f - d*(T_z^n + T_base))`, and then
 adds the doorway response separately.
 
 `exchange_w` reads the active model variant's precomputed row
@@ -622,8 +631,9 @@ wind speed and direction, the `UnavailablePeriod` availability, the
 scheduled forced flow, the duct-leakage-normalized fan state, the
 `close_windows_for_hvac` bit, the evaluated stateless natural-ventilation
 schedule fraction, the per-zone scheduled and constant ventilation flows,
-the runtime open-fraction override, the recovery efficiencies, the constant
-ventilation flow, and the per-zone temperature/humidity/volume snapshot.
+the runtime open-fraction override, the balanced flag, the recovery
+efficiencies, the constant ventilation flow, and the per-zone
+temperature/humidity/volume snapshot.
 While an override is active its fraction replaces the schedule in the key,
 so schedule transitions hit but override transitions miss. An unchanged
 prepare-to-integrate step reuses the prepare solve; any interlock or relevant
@@ -679,8 +689,9 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
 prepare port input vector, late-arrival delta, non-port environmental
-zone-column injection, input phase, and the sorted step-start doorway
-mixing records all travel in `ThermalSnapshot` schema `11`, so a restored
+zone-column injection, input phase, sorted step-start doorway mixing records,
+and sorted per-zone mechanical ventilation flows all travel in
+`ThermalSnapshot` schema `11`, so a restored
 `Prepared` or `Integrated` snapshot solves bit-identically to the live run
 without a fresh prepare; the doorway operator factorization is rebuilt on
 restore rather than serialized.

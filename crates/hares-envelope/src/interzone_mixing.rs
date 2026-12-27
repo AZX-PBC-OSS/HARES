@@ -457,6 +457,12 @@ pub struct PivotedLu {
     scale: f64,
 }
 
+impl Default for PivotedLu {
+    fn default() -> Self {
+        Self::new(0)
+    }
+}
+
 impl PivotedLu {
     /// Allocates scratch for matrices up to `capacity x capacity`.
     #[must_use]

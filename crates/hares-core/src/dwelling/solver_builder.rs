@@ -2472,6 +2472,8 @@ pub(crate) fn build_default_solvers(
                         ua_w_k: d.ua_w_per_k,
                         driving_temp,
                         category: cat,
+                        surface_id: (sb.is_exterior && cat == BoundaryCategory::Window)
+                            .then_some(sb.surface_id),
                     });
             }
             // The adjacent face of an indoor-to-indoor partition carries its
@@ -2507,6 +2509,7 @@ pub(crate) fn build_default_solvers(
                             ua_w_k: d.ua_w_per_k,
                             driving_temp: DrivingTemp::Zone(sb.zone_id),
                             category: cat,
+                            surface_id: None,
                         });
                 }
             }
@@ -3000,7 +3003,14 @@ pub(crate) fn build_default_solvers(
         thermal_cfg.ventilation.mechanical_direction =
             hares_physics::duct_model::MechanicalVentilationDirection::Balanced;
     }
-    if let Some(vent_spec) = equipment_specs.iter().find(|s| s.name == "Ventilation Fan") {
+    let multi_zone = building.is_multi_zone();
+    let baseline_ventilation_physics = super::ventilation_roster::from_config(&thermal_cfg);
+    let mut ventilation_fan_roster = Vec::new();
+    for vent_spec in equipment_specs
+        .iter()
+        .filter(|s| s.name == "Ventilation Fan")
+        .take(if multi_zone { usize::MAX } else { 1 })
+    {
         let typed_zone = vent_spec
             .typed_config
             .as_ref()
@@ -3023,52 +3033,57 @@ pub(crate) fn build_default_solvers(
         } else {
             indoor.id
         };
-        let applied = if let Some(ref tc) = vent_spec.typed_config {
-            match tc.typed::<hares_equipment::VentilationConfig>() {
-                Ok(cfg) => {
-                    if vent_zone == indoor.id {
-                        thermal_cfg.ventilation_flow_m3_s = cfg.flow_rate_m3_s;
-                    } else {
-                        thermal_cfg
-                            .ventilation
-                            .zone_flow_m3_s
-                            .insert(vent_zone, cfg.flow_rate_m3_s);
-                    }
-                    thermal_cfg.ventilation.balanced = cfg.resolved_balanced();
-                    thermal_cfg.ventilation.mechanical_direction =
-                        cfg.resolved_mechanical_direction();
-                    if let Some(sens) = cfg.sensible_effectiveness {
-                        thermal_cfg.ventilation.sensible_recovery_efficiency = sens;
-                    }
-                    if let Some(lat) = cfg.latent_effectiveness {
-                        thermal_cfg.ventilation.latent_recovery_efficiency = lat;
-                    }
-                    true
-                }
-                Err(e) => {
-                    return Err(HaresError::Dwelling(format!(
-                        "Ventilation Fan typed config could not be read: {e}"
-                    )));
-                }
-            }
+        let typed_cfg = vent_spec
+            .typed_config
+            .as_ref()
+            .map(|config| config.typed::<hares_equipment::VentilationConfig>())
+            .transpose()
+            .map_err(|err| {
+                HaresError::Dwelling(format!(
+                    "Ventilation Fan typed config could not be read: {err}"
+                ))
+            })?;
+        let physics = if let Some(config) = typed_cfg.as_ref() {
+            super::ventilation_roster::from_typed(config)
         } else {
-            false
+            super::ventilation_roster::from_raw(&vent_spec.parameters, baseline_ventilation_physics)
         };
-        if !applied {
-            apply_raw_ventilation_params(&vent_spec.parameters, &mut thermal_cfg);
-            if vent_zone != indoor.id {
-                let flow = vent_spec
-                    .parameters
-                    .get("flow_rate_m3_s")
-                    .and_then(Value::as_f64)
-                    .unwrap_or(0.0);
-                thermal_cfg.ventilation_flow_m3_s = 0.0;
+        if multi_zone {
+            ventilation_fan_roster.push((
+                vent_spec.effective_instance_name().to_string(),
+                vent_zone,
+                physics,
+            ));
+        }
+        if let Some(cfg) = typed_cfg {
+            if vent_zone == indoor.id {
+                thermal_cfg.ventilation_flow_m3_s = cfg.flow_rate_m3_s;
+            } else {
                 thermal_cfg
                     .ventilation
                     .zone_flow_m3_s
-                    .insert(vent_zone, flow);
+                    .insert(vent_zone, cfg.flow_rate_m3_s);
+            }
+        } else {
+            let flow = vent_spec
+                .parameters
+                .get("flow_rate_m3_s")
+                .and_then(Value::as_f64);
+            if vent_zone == indoor.id {
+                if let Some(flow_m3_s) = flow {
+                    thermal_cfg.ventilation_flow_m3_s = flow_m3_s;
+                }
+            } else {
+                thermal_cfg
+                    .ventilation
+                    .zone_flow_m3_s
+                    .insert(vent_zone, flow.unwrap_or(0.0));
             }
         }
+        super::ventilation_roster::apply(physics, &mut thermal_cfg);
+    }
+    if multi_zone {
+        super::ventilation_roster::validate_fan_roster(&ventilation_fan_roster)?;
     }
 
     // --- Scheduled mechanical ventilation (the synthetic fixture's fan schedule) ---
@@ -3111,11 +3126,7 @@ pub(crate) fn build_default_solvers(
             let zone_row = zone_state_rows[zone_idx];
             let c_zone_j_k =
                 zone_capacitances[zone_idx].max(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-            let forced_sens_eff = if thermal_cfg.ventilation.balanced {
-                1.0 - thermal_cfg.ventilation.sensible_recovery_efficiency
-            } else {
-                1.0
-            };
+            let forced_sens_eff = thermal_cfg.ventilation.forced_sensible_factor();
             let rho_nominal_kg_m3 = hares_physics::air_properties::moist_air_density_kg_m3(
                 site_pressure_pa,
                 weather_avgs.avg_ambient_c,
@@ -3134,8 +3145,8 @@ pub(crate) fn build_default_solvers(
                 )
             })?;
             for &flow_m3_s in &building.ventilation_flow_schedule_values {
-                let forced_conductance_w_k =
-                    rho_nominal_kg_m3 * flow_m3_s * CP_DRY_AIR_J_KG_K * forced_sens_eff;
+                let unrecovered_conductance_w_k = rho_nominal_kg_m3 * flow_m3_s * CP_DRY_AIR_J_KG_K;
+                let forced_conductance_w_k = unrecovered_conductance_w_k * forced_sens_eff;
                 let mut a_c_with_flow = a_c.clone();
                 let mut b_c_with_flow = b_c.clone();
                 a_c_with_flow[(zone_row, zone_row)] -= forced_conductance_w_k / c_zone_j_k;
@@ -3158,6 +3169,7 @@ pub(crate) fn build_default_solvers(
                     .push(VentilationFlowModel {
                         flow_m3_s,
                         forced_conductance_w_k,
+                        unrecovered_conductance_w_k,
                         model: variant_model,
                     });
             }
@@ -3285,6 +3297,7 @@ pub(crate) fn build_default_solvers(
 /// config's direction inference. Without a type, only an explicit balanced
 /// declaration establishes direction; other raw configs stay `Unknown` so
 /// the dynamic duct model fails closed to its static path.
+#[cfg(test)]
 fn apply_raw_ventilation_params(
     params: &serde_json::Map<String, Value>,
     thermal_cfg: &mut ThermalSolverConfig,
@@ -3292,24 +3305,9 @@ fn apply_raw_ventilation_params(
     if let Some(flow_m3_s) = params.get("flow_rate_m3_s").and_then(Value::as_f64) {
         thermal_cfg.ventilation_flow_m3_s = flow_m3_s;
     }
-    let balanced = params.get("balanced").and_then(Value::as_bool);
-    if let Some(balanced) = balanced {
-        thermal_cfg.ventilation.balanced = balanced;
-    }
-    let ventilation_type = params.get("ventilation_type").and_then(Value::as_str);
-    thermal_cfg.ventilation.mechanical_direction = if balanced.is_none()
-        && ventilation_type.is_none()
-    {
-        hares_physics::duct_model::MechanicalVentilationDirection::Unknown
-    } else {
-        hares_equipment::VentilationConfig::resolve_mechanical_direction(balanced, ventilation_type)
-    };
-    if let Some(sens_re) = params.get("sensible_effectiveness").and_then(Value::as_f64) {
-        thermal_cfg.ventilation.sensible_recovery_efficiency = sens_re;
-    }
-    if let Some(lat_re) = params.get("latent_effectiveness").and_then(Value::as_f64) {
-        thermal_cfg.ventilation.latent_recovery_efficiency = lat_re;
-    }
+    let baseline = super::ventilation_roster::from_config(thermal_cfg);
+    let physics = super::ventilation_roster::from_raw(params, baseline);
+    super::ventilation_roster::apply(physics, thermal_cfg);
 }
 
 /// Air changes of an unvented crawlspace, unconditioned basement or unvented
@@ -4313,8 +4311,8 @@ mod tests {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Attic),
+            interior: legacy_zone_ref(&ZoneType::Conditioned),
+            exterior: legacy_zone_ref(&ZoneType::Attic),
             material_layers: Vec::new(),
             framing_factor: None,
             construction_type: None,
@@ -4326,6 +4324,7 @@ mod tests {
             tilt_deg: Some(90.0),
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -4370,6 +4369,7 @@ mod tests {
                 natural_ventilation: None,
                 site_elevation_m: 0.0,
                 envelope_scales: &hares_input::EnvelopeScales::default(),
+                schedule_column_index: &std::collections::HashMap::new(),
                 interior_lwr_method: hares_envelope::InteriorLwrMethod::StarMesh,
             },
             &mut warnings,
@@ -9221,7 +9221,6 @@ occupancy = 1.0
             conductivity_w_m_k,
             density_kg_m3,
             specific_heat_j_kg_k,
-            area_m2: 0.0,
         }
     }
 

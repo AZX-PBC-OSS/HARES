@@ -336,10 +336,35 @@ pub struct MechanicalVentilationParams {
     /// that flow's sensible conductance on the zone air node before
     /// discretization, so the step's within-step dynamics move the surface
     /// nodes against the fan-pinned zone air; the per-step full-column
-    /// Woodbury coupling then carries only the residual. Empty (the default)
-    /// on the constants' path, where the whole airflow conductance rides the
-    /// per-step coupling.
+    /// Woodbury coupling then carries only the residual. A live recovery or
+    /// balance change re-discretizes every variant and refreshes the derived
+    /// exchange, buoyancy, skin-damping, and Kiva interface caches. Empty
+    /// (the default) on the constants' path, where the whole airflow
+    /// conductance rides the per-step coupling.
     pub flow_models: Vec<VentilationFlowModel>,
+}
+
+impl MechanicalVentilationParams {
+    /// The sensible effectiveness factor multiplying the scheduled airflow
+    /// conductance: `1 - sensible_recovery_efficiency` for a balanced system
+    /// with recovery, `1` for an unbalanced system. This one factor drives
+    /// both the construction-time scheduled-flow discretization and its live
+    /// recovery/balance refresh so the two cannot drift.
+    #[must_use]
+    pub fn forced_sensible_factor(&self) -> f64 {
+        Self::forced_sensible_factor_for(self.balanced, self.sensible_recovery_efficiency)
+    }
+
+    /// [`Self::forced_sensible_factor`] for a candidate balance/recovery pair
+    /// before it is installed on the configuration.
+    #[must_use]
+    pub fn forced_sensible_factor_for(balanced: bool, sensible_recovery_efficiency: f64) -> f64 {
+        if balanced {
+            1.0 - sensible_recovery_efficiency
+        } else {
+            1.0
+        }
+    }
 }
 
 /// The validated control policy for natural ventilation through operable
@@ -1239,9 +1264,13 @@ pub struct ThermalSolverConfig {
     /// solver paths bit-for-bit.
     pub doorways: Vec<DoorwayConfig>,
     /// Whether the dwelling has multi-zone conditioned or floating indoor
-    /// spaces. Legacy single-indoor-zone buildings (including those carrying
-    /// an attic, garage, or foundation zone) keep this false and execute the
-    /// untouched single-zone fast paths.
+    /// spaces. Legacy single-indoor-zone buildings without configured
+    /// doorways (including those carrying an attic, garage, or foundation
+    /// zone) keep this false and execute the untouched single-zone fast
+    /// paths. A configured doorway always activates the coupled multi-zone
+    /// paths, even when this flag is unset; read
+    /// [`crate::ThermalSolver::is_multi_zone`] rather than this field to
+    /// decide whether the multi-zone paths are active.
     pub multi_zone: bool,
     /// Per-boundary conduction diagnostics for BESTEST per-component heat gain tracking.
     pub boundary_diagnostics: Vec<BoundaryDiagnosticInfo>,
@@ -1294,6 +1323,13 @@ pub struct ThermalSolverConfig {
 }
 
 impl ThermalSolverConfig {
+    /// Whether the coupled multi-zone paths are active: the explicit
+    /// multi-zone flag or any configured doorway connection.
+    #[must_use]
+    pub(crate) fn multi_zone_active(&self) -> bool {
+        self.multi_zone || !self.doorways.is_empty()
+    }
+
     /// Validates structural invariants that are otherwise only discoverable
     /// by reading two files side by side. Called by [`crate::ThermalSolver::new`]
     /// with the assembled model's dimensions so mis-wiring fails fast with

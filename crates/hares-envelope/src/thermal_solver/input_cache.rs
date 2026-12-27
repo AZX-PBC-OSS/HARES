@@ -214,6 +214,7 @@ struct AirflowIdentity {
     /// so any override change misses the cache. Under an override the
     /// schedule key stays `None`, so schedule transitions still hit.
     nv_open_fraction_override: Option<f64>,
+    balanced: bool,
     sensible_recovery_efficiency: f64,
     latent_recovery_efficiency: f64,
     ventilation_flow_m3_s: f64,
@@ -278,6 +279,7 @@ impl AirflowIdentity {
             && self.close_windows_for_hvac == close_windows_for_hvac
             && option_f64_cache_eq(self.nv_schedule_fraction, nv_schedule_fraction)
             && option_f64_cache_eq(self.nv_open_fraction_override, nv_open_fraction_override)
+            && self.balanced == config.ventilation.balanced
             && f64_cache_eq(
                 self.sensible_recovery_efficiency,
                 config.ventilation.sensible_recovery_efficiency,
@@ -336,6 +338,7 @@ impl AirflowIdentity {
         self.close_windows_for_hvac = close_windows_for_hvac;
         self.nv_schedule_fraction = nv_schedule_fraction;
         self.nv_open_fraction_override = nv_open_fraction_override;
+        self.balanced = config.ventilation.balanced;
         self.sensible_recovery_efficiency = config.ventilation.sensible_recovery_efficiency;
         self.latent_recovery_efficiency = config.ventilation.latent_recovery_efficiency;
         self.ventilation_flow_m3_s = config.ventilation_flow_m3_s;
@@ -956,6 +959,11 @@ mod tests {
         }
 
         let config_changes = [
+            ("balanced flag", {
+                let mut changed = config.clone();
+                changed.ventilation.balanced = false;
+                changed
+            }),
             ("sensible recovery", {
                 let mut changed = config.clone();
                 changed.ventilation.sensible_recovery_efficiency = 0.6;

@@ -411,6 +411,7 @@ fn scheduled_variant_solver(env: &EnvironmentState, flow_rates_m3_s: &[f64]) -> 
             VentilationFlowModel {
                 flow_m3_s,
                 forced_conductance_w_k: g_fan,
+                unrecovered_conductance_w_k: g_fan,
                 model: StateSpaceModel::from_continuous(&a_c_variant, &b_c_variant, dt, &mapping)
                     .unwrap(),
             }

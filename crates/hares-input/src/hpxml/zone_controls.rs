@@ -749,16 +749,77 @@ pub fn validate_zone_hvac_bindings(
     building: &Building,
     specs: &mut [EquipmentSpec],
 ) -> std::result::Result<(), HpxmlError> {
+    fn axis_value(spec: &EquipmentSpec, key: &str) -> Option<f64> {
+        spec.parameters
+            .get(key)
+            .and_then(Value::as_f64)
+            .or_else(
+                || match spec.typed_config.as_ref().map(|config| &config.payload) {
+                    Some(ConfigPayload::Typed { data, .. }) => {
+                        data.get(key).and_then(Value::as_f64)
+                    }
+                    _ => None,
+                },
+            )
+    }
+
     fn axis_fraction(spec: &EquipmentSpec, axis: &str) -> f64 {
         let axis_key = match axis {
             "heating" => "fraction_heating_load_served",
             _ => "fraction_cooling_load_served",
         };
-        spec.parameters
-            .get(axis_key)
-            .or_else(|| spec.parameters.get("fraction_load_served"))
-            .and_then(Value::as_f64)
+        axis_value(spec, axis_key)
+            .or_else(|| axis_value(spec, "fraction_load_served"))
             .unwrap_or(1.0)
+    }
+
+    fn numeric_spec_zone(spec: &EquipmentSpec) -> std::result::Result<Option<u16>, HpxmlError> {
+        let raw = match spec.parameters.get("zone_id") {
+            None => None,
+            Some(value) => {
+                let id = value.as_f64().filter(|id| {
+                    id.is_finite() && *id >= 1.0 && id.fract() == 0.0 && *id <= f64::from(u16::MAX)
+                });
+                let Some(id) = id else {
+                    return Err(HpxmlError::Parse(
+                        format!(
+                            "equipment '{}' has malformed zone_id {value}",
+                            spec.effective_instance_name()
+                        )
+                        .into(),
+                    ));
+                };
+                Some(id as u16)
+            }
+        };
+        let typed = spec
+            .typed_config
+            .as_ref()
+            .map(hares_equipment::EquipmentConfig::zone_id)
+            .transpose()
+            .map_err(|err| {
+                HpxmlError::Parse(
+                    format!(
+                        "equipment '{}' zone_id could not be read: {err}",
+                        spec.effective_instance_name()
+                    )
+                    .into(),
+                )
+            })?
+            .flatten()
+            .map(|zone| zone.0);
+        if let (Some(raw), Some(typed)) = (raw, typed)
+            && raw != typed
+        {
+            return Err(HpxmlError::Parse(
+                format!(
+                    "equipment '{}' has conflicting zone bindings: raw zone_id is {raw} but the typed config names {typed}",
+                    spec.effective_instance_name()
+                )
+                .into(),
+            ));
+        }
+        Ok(raw.or(typed))
     }
 
     for (axis, field, is_axis) in [
@@ -773,7 +834,7 @@ pub fn validate_zone_hvac_bindings(
             is_cooling_equipment as fn(&str) -> bool,
         ),
     ] {
-        let mut groups: std::collections::BTreeMap<ZoneKey, Vec<usize>> =
+        let mut groups: std::collections::BTreeMap<ZoneKey, (u16, Vec<usize>)> =
             std::collections::BTreeMap::new();
         for (idx, spec) in specs.iter().enumerate() {
             if !is_axis(&spec.name) {
@@ -782,24 +843,45 @@ pub fn validate_zone_hvac_bindings(
             if axis == "heating" && spec.hvac_is_backup {
                 continue;
             }
-            let Some(zone_key) = spec.zone_key.as_ref() else {
+            let zone_index = if let Some(zone_key) = spec.zone_key.as_ref() {
+                building.zone_index_by_key(zone_key).ok_or_else(|| {
+                    HpxmlError::Parse(
+                        format!(
+                            "zone-bound HVAC validation: equipment '{}' references unknown zone '{}'",
+                            spec.effective_instance_name(),
+                            zone_key
+                        )
+                        .into(),
+                    )
+                })?
+            } else if let Some(zone_id) = numeric_spec_zone(spec)? {
+                usize::from(zone_id)
+                    .checked_sub(1)
+                    .filter(|index| *index < building.zones.len())
+                    .ok_or_else(|| {
+                        HpxmlError::Parse(
+                            format!(
+                                "zone-bound HVAC validation: equipment '{}' targets zone {} which is not modelled",
+                                spec.effective_instance_name(),
+                                zone_id
+                            )
+                            .into(),
+                        )
+                    })?
+            } else {
                 continue;
             };
-            groups.entry(zone_key.clone()).or_default().push(idx);
-        }
-        for (zone_key, indices) in groups {
-            let zone_idx = building.zone_index_by_key(&zone_key).ok_or_else(|| {
-                HpxmlError::Parse(
-                    format!(
-                        "zone-bound HVAC validation: equipment references unknown zone '{}'",
-                        zone_key
-                    )
-                    .into(),
-                )
-            })?;
-            let zone_id = u16::try_from(zone_idx + 1).map_err(|_| {
+            let zone_key = building.zones[zone_index].key.clone();
+            let zone_id = u16::try_from(zone_index + 1).map_err(|_| {
                 HpxmlError::Parse(format!("zone '{}' exceeds the u16 zone range", zone_key).into())
             })?;
+            groups
+                .entry(zone_key)
+                .or_insert_with(|| (zone_id, Vec::new()))
+                .1
+                .push(idx);
+        }
+        for (zone_key, (zone_id, indices)) in groups {
             let fractions: Vec<(String, f64)> = indices
                 .iter()
                 .map(|&idx| {

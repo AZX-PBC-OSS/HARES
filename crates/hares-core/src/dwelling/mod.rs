@@ -25,6 +25,7 @@ mod surface_geometry;
 mod synthetic;
 #[cfg(test)]
 mod testing;
+mod ventilation_roster;
 mod warmup;
 mod warnings;
 mod zone_labels;
@@ -7448,7 +7449,7 @@ impl Dwelling {
             }
             return Ok(());
         }
-        if self.thermal_solver.config().multi_zone && self.occupancy_column_idx.is_some() {
+        if self.thermal_solver.is_multi_zone() && self.occupancy_column_idx.is_some() {
             return Err(HaresError::Simulation(format!(
                 "dwelling {} is multi-zone and carries an occupancy schedule column without explicit per-zone assignments; no primary-room broadcast is permitted",
                 self.bldg_id

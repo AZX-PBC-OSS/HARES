@@ -1038,7 +1038,7 @@ fn legacy_snapshot_payload_reports_version_mismatch() {
 
     assert!(
         err.to_string()
-            .contains("schema version: got 9, expected 10"),
+            .contains("schema version: got 9, expected 11"),
         "the old payload must produce an actionable version error: {err}"
     );
     assert_snapshot_bitwise_eq(&solver.snapshot_state(), &live_before);

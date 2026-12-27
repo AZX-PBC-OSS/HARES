@@ -1717,7 +1717,7 @@ impl Dwelling {
                 &mut staged_warnings,
             ));
         }
-        if let Err(err) = self.validate_candidate_ports(eq.as_ref()) {
+        if let Err(err) = self.validate_candidate_ports(eq.as_ref(), replace_name) {
             return Err(reject_live_spec(
                 err,
                 Some(eq.as_mut()),

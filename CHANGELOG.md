@@ -34,8 +34,18 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   programmatic `Floor` boundaries and BESTEST keep the legacy driver.
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` moves from `10` to `11` and
   `CHECKPOINT_VERSION` from `41` to `42` to persist sorted doorway mixing
-  records and the per-zone metrics plan and accumulators, with the pinned
-  schema digest re-pinned and fuzz checkpoint seeds refreshed;
+  records, per-zone mechanical ventilation flows, and the per-zone metrics
+  plan and accumulators, with the pinned schema digest re-pinned and fuzz
+  checkpoint seeds refreshed;
+  Multi-zone ventilation fans obey one fan per zone, one shared
+  balance/direction/recovery configuration, and at most one heat-recovery fan
+  at assembly and on live equipment add or replacement (the evicted fan is
+  excluded from the surviving roster). Live fan additions, removals, and
+  replacements atomically reconcile per-zone flow and shared recovery state,
+  re-discretizing scheduled-flow variants and their derived operator caches
+  when the recovery or balance factor changes. Variants retain their
+  unrecovered conductance basis, including under full initial recovery, so
+  later bypass or defrost derating restores the correct airflow dynamics.
   `HARESFS\0 ENVELOPE_VERSION` stays `3` and no additional per-equipment
   checkpoint version changes for multi-zone state. Single-zone inputs execute
   the untouched single-zone solver path bit for bit; their Python step keys

@@ -883,43 +883,37 @@ fn doorway_sizing_open_fraction_controls_design_day_load() {
     );
 }
 
-/// A legacy single-conditioned-zone building keeps the scalar design-day
-/// path even when a doorway to a non-indoor zone makes the solver's
-/// doorway-inclusive predicate true.
+/// A solver carrying a doorway is multi-zone even when the explicit
+/// multi-zone flag is unset; the simultaneous design-day path must then
+/// honor the doorway's resolved sizing open fraction instead of taking the
+/// legacy scalar loop.
 #[test]
-fn legacy_single_zone_design_day_ignores_non_indoor_doorways_bit_for_bit() {
+fn doorway_sizing_open_fraction_applies_when_multi_zone_flag_is_unset() {
     let capacitances = [100_000.0, 100_000.0];
     let ua_ext = [50.0, 30.0];
-    let doorway = hares_envelope::DoorwayConfig::new(
-        "conditioned-attic-hatch",
-        ZoneId(1),
-        ZoneId(2),
-        0.9,
-        2.1,
-        hares_envelope::DoorwayOpenFraction::Constant(1.0),
-    )
-    .with_sizing_open_fraction(1.0);
-    let without_doorway =
-        multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], Vec::new(), false);
-    let with_doorway =
-        multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], vec![doorway], false);
-    let site = hares_envelope::thermal_solver::SiteLocation::default();
-
-    let expected_heating = without_doorway
+    let solver_with = |sizing_open_fraction: f64| {
+        let doorway = hares_envelope::DoorwayConfig::new(
+            "conditioned-attic-hatch",
+            ZoneId(1),
+            ZoneId(2),
+            0.9,
+            2.1,
+            hares_envelope::DoorwayOpenFraction::Constant(1.0),
+        )
+        .with_sizing_open_fraction(sizing_open_fraction);
+        multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], vec![doorway], false)
+    };
+    let closed = solver_with(0.0)
         .autosize_design_day_heating(ZoneId(1), 21.0, -10.0)
-        .expect("the legacy heating design day converges");
-    let actual_heating = with_doorway
+        .expect("the closed-doorway design day converges");
+    let open = solver_with(1.0)
         .autosize_design_day_heating(ZoneId(1), 21.0, -10.0)
-        .expect("the doorway-bearing legacy heating design day converges");
-    assert_eq!(actual_heating.to_bits(), expected_heating.to_bits());
-
-    let expected_cooling = without_doorway
-        .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, site, 100.0)
-        .expect("the legacy cooling design day converges");
-    let actual_cooling = with_doorway
-        .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, site, 100.0)
-        .expect("the doorway-bearing legacy cooling design day converges");
-    assert_eq!(actual_cooling.to_bits(), expected_cooling.to_bits());
+        .expect("the open-doorway design day converges");
+    assert!(
+        open > closed + 1.0,
+        "a configured doorway activates the coupled design day even with the \
+         multi-zone flag unset: closed={closed} W, open={open} W"
+    );
 }
 
 /// A non-finite per-zone gain is not a legitimate zero-load result.

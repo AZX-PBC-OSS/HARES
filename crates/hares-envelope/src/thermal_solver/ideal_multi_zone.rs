@@ -243,6 +243,30 @@ impl ThermalSolver {
         self.joint_background_prefix()?;
         let n_states = self.model.state_dim();
         let input_dim = self.model.input_dim();
+        let zone_count = self.zone_solve_indices.len();
+        let matrix_len = zone_count.saturating_mul(zone_count);
+        self.ideal_gain_lu.ensure_capacity(zone_count);
+        if self.ideal_gain_matrix.len() < matrix_len {
+            self.ideal_gain_matrix.resize(matrix_len, 0.0);
+        }
+        if self.ideal_system_matrix.len() < matrix_len {
+            self.ideal_system_matrix.resize(matrix_len, 0.0);
+        }
+        if self.ideal_rhs_buf.len() < request_count {
+            self.ideal_rhs_buf.resize(request_count, 0.0);
+        }
+        if self.ideal_base_state.len() != n_states {
+            self.ideal_base_state = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.ideal_raw_buf.len() != n_states {
+            self.ideal_raw_buf = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.ideal_response_buf.len() != n_states {
+            self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
+        }
+        if self.ideal_floor_trial_u.len() != input_dim {
+            self.ideal_floor_trial_u = nalgebra::DVector::zeros(input_dim).into();
+        }
 
         // Raw uncoupled next state with every requested zone input column
         // zeroed; the requested zone column values are the unknowns.
@@ -283,7 +307,7 @@ impl ThermalSolver {
                 None => &self.model,
             };
             let c_row = model.c().row(output_idx);
-            let mut value = (c_row * &self.ideal_base_state)[0];
+            let mut value = (c_row * &*self.ideal_base_state)[0];
             for col in 0..input_dim {
                 let d = model.d()[(output_idx, col)];
                 if d == 0.0 {
@@ -353,8 +377,8 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                let sensitivity =
-                    (model.c().row(output_idx) * &response)[0] + model.d()[(output_idx, input_col)];
+                let sensitivity = (model.c().row(output_idx) * &*response)[0]
+                    + model.d()[(output_idx, input_col)];
                 if !sensitivity.is_finite() {
                     self.ideal_response_buf = response;
                     return Err(ThermalSolverError::IdealCapacitySolveFailed {
@@ -575,7 +599,7 @@ impl ThermalSolver {
                     Some(idx) => &self.config.ventilation.flow_models[idx].model,
                     None => &self.model,
                 };
-                let coeff = (model.c().row(output_idx) * &response)[0]
+                let coeff = (model.c().row(output_idx) * &*response)[0]
                     + model.d()[(output_idx, zone_input_col)]
                     - model.d()[(output_idx, surface_input_col)];
                 self.ideal_floor_coeff[row_pos * floor_count + surface_index] = coeff;

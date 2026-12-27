@@ -171,7 +171,10 @@ pub struct OutputMapping {
 /// is that conductance at the construction-time operating density; the
 /// per-step full-column coupling subtracts it from the step's total airflow
 /// conductance so only the residual (the density's ratio and the infiltration
-/// and natural-ventilation shares) rides that correction.
+/// and natural-ventilation shares) rides that correction. A live ventilation
+/// recovery or balance change re-discretizes the variant from the base
+/// continuous matrices with the same operating-density flow basis and updates
+/// this field alongside its derived balance and coupling caches.
 ///
 /// Precedent: OCHRE `Envelope.py add_infiltration_resistances` (the
 /// `linearize_infiltration` mode) puts the linearized infiltration and
@@ -186,6 +189,11 @@ pub struct VentilationFlowModel {
     /// density [W/K]: `ρ_nom · flow · cp` (times the balanced-recovery's
     /// sensible factor when one is configured).
     pub forced_conductance_w_k: f64,
+    /// The same operating-density conductance before heat recovery [W/K]:
+    /// `rho_nom * flow * cp`. Keeping this basis independently is necessary
+    /// when full initial recovery makes `forced_conductance_w_k` zero and a
+    /// later bypass or defrost restores part of the airflow conductance.
+    pub unrecovered_conductance_w_k: f64,
     /// The discretized model: the same state/input/output dimensions as the
     /// base model, with the conductance folded into the zone air row.
     pub model: StateSpaceModel,
@@ -1080,6 +1088,52 @@ impl StateSpaceModel {
 
         let n = a_c.nrows();
         let (c, d) = build_output_matrices(n, b_c.ncols(), output_mapping)?;
+        Self::from_continuous_matrices(a_c, b_c, dt, c, d)
+    }
+
+    /// Re-discretizes the same output mapping against updated continuous-time
+    /// matrices. Used by the thermal solver when a live ventilation recovery
+    /// change updates a scheduled-flow variant's continuous zone conductance
+    /// while preserving the model's states, inputs, and outputs.
+    pub(crate) fn rederive_continuous(
+        &self,
+        a_c: &DMatrix<f64>,
+        b_c: &DMatrix<f64>,
+        dt: f64,
+    ) -> Result<Self> {
+        if a_c.nrows() != self.c.ncols()
+            || a_c.ncols() != self.c.ncols()
+            || b_c.nrows() != a_c.nrows()
+            || b_c.ncols() != self.d.ncols()
+            || self.d.nrows() != self.c.nrows()
+        {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "rederived continuous matrices {}x{}/{}x{} do not match output dimensions {}x{}/{}x{} and state dimension {}",
+                a_c.nrows(),
+                a_c.ncols(),
+                b_c.nrows(),
+                b_c.ncols(),
+                self.c.nrows(),
+                self.c.ncols(),
+                self.d.nrows(),
+                self.d.ncols(),
+                self.n_mat.nrows()
+            )));
+        }
+        Self::from_continuous_matrices(a_c, b_c, dt, self.c.clone(), self.d.clone())
+    }
+
+    fn from_continuous_matrices(
+        a_c: &DMatrix<f64>,
+        b_c: &DMatrix<f64>,
+        dt: f64,
+        c: DMatrix<f64>,
+        d: DMatrix<f64>,
+    ) -> Result<Self> {
+        validate_continuous_dimensions(a_c, b_c)?;
+        if !dt.is_finite() || dt < 0.0 {
+            return Err(StateSpaceError::InvalidTimestep(dt));
+        }
 
         let (a_d, b_d) = discretize_auto(a_c, b_c, dt)?;
 
