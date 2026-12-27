@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use chrono::{DateTime, Duration, FixedOffset};
 use hares_core::{
     ActorConfig, ActorRegistry, BatteryLutData, Dwelling, DwellingBlueprint,
-    DwellingBlueprintBuilder, DwellingCheckpoint, DwellingConfig, PremiseZip,
+    DwellingBlueprintBuilder, DwellingCheckpoint, DwellingConfig, FleetDwellingRuntimeState,
+    PremiseZip, RUNTIME_STATE_VERSION,
 };
 use hares_equipment::{
     BatteryConfig, BatteryLutType, DerUpdate, EV_AC_MAX_CHARGING_POWER_W,
@@ -2913,27 +2914,60 @@ impl PyDwelling {
     pub fn load_state(&self, state: &[u8]) -> PyResult<()> {
         let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
         let mut dwelling = self.acquire()?;
-        match self.scope_equipment_error(|| dwelling.load_checkpoint(checkpoint)) {
-            (Ok(()), _) => {
-                crate::py_bridge::clear_py_error(&self.equipment_errors);
-                self.set_last_step_error_msg(None);
-                Ok(())
-            }
-            (Err(err @ HaresError::DwellingCorrupted(_)), original) => {
-                crate::py_bridge::clear_py_error(&self.equipment_errors);
-                let py_err = self.chain_callback_cause(err);
-                if let Some(cause) = original {
-                    Python::attach(|py| {
-                        if py_err.cause(py).is_none() {
-                            py_err.set_cause(py, Some(cause));
-                        }
-                    });
-                }
-                Err(py_err)
-            }
-            (Err(_), Some(original)) => Err(original),
-            (Err(err), None) => Err(self.chain_callback_cause(err)),
+        let (result, original) =
+            self.scope_equipment_error(|| dwelling.load_checkpoint(checkpoint));
+        self.finish_state_load(result, original)
+    }
+
+    /// Captures the dwelling's runtime sidecar: the external inputs and
+    /// between-steps views that a single-dwelling checkpoint deliberately
+    /// omits (grid overrides, stored price signal, queued controls, interest
+    /// shift registers, warn-once latches and published views).
+    ///
+    /// Process-level orchestrators pair these versioned bytes with
+    /// `save_checkpoint()` so a restore into a fresh dwelling reproduces the
+    /// source run instead of keeping the fresh dwelling's default inputs. The
+    /// codec refuses a foreign sidecar version before decoding its payload.
+    pub fn save_runtime_state<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+        let dwelling = self.acquire()?;
+        let runtime = self.map_nonterminal(|| dwelling.save_runtime_state_checked())?;
+        runtime.validate().map_err(to_py_err)?;
+        let bytes = postcard::to_allocvec(&(RUNTIME_STATE_VERSION, &runtime)).map_err(|err| {
+            PyRuntimeError::new_err(format!("runtime state encode failed: {err}"))
+        })?;
+        Ok(PyBytes::new(py, &bytes))
+    }
+
+    /// Restores a full checkpoint together with the runtime sidecar bytes
+    /// from `save_runtime_state()`, adopting the source run's external inputs
+    /// and between-steps views as well as its physics and clock.
+    ///
+    /// The restore is atomic: a malformed sidecar or a rejected checkpoint
+    /// leaves the dwelling unchanged.
+    pub fn load_state_with_runtime(&self, state: &[u8], runtime_state: &[u8]) -> PyResult<()> {
+        let checkpoint = DwellingCheckpoint::deserialize_gated(state).map_err(to_py_err)?;
+        let (version, payload) = postcard::take_from_bytes::<u32>(runtime_state)
+            .map_err(|err| PyValueError::new_err(format!("runtime state decode failed: {err}")))?;
+        if version != RUNTIME_STATE_VERSION {
+            return Err(PyValueError::new_err(format!(
+                "runtime state version {version}; expected {RUNTIME_STATE_VERSION}"
+            )));
         }
+        let (runtime, remaining) = postcard::take_from_bytes::<FleetDwellingRuntimeState>(payload)
+            .map_err(|err| PyValueError::new_err(format!("runtime state decode failed: {err}")))?;
+        if !remaining.is_empty() {
+            return Err(PyValueError::new_err(format!(
+                "runtime state has {} trailing bytes",
+                remaining.len()
+            )));
+        }
+        let mut dwelling = self.acquire()?;
+        let (result, original) = self.scope_equipment_error(|| {
+            let prepared = dwelling.prepare_checkpoint_restore(&checkpoint, &runtime, None)?;
+            dwelling.commit_prepared_restore(prepared);
+            Ok(())
+        });
+        self.finish_state_load(result, original)
     }
 
     pub fn save_checkpoint<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
@@ -3901,6 +3935,34 @@ impl PyDwelling {
             crate::py_bridge::record_py_error(&self.equipment_errors, previous);
         }
         (result, recorded)
+    }
+
+    fn finish_state_load(
+        &self,
+        result: Result<(), HaresError>,
+        original: Option<PyErr>,
+    ) -> PyResult<()> {
+        match (result, original) {
+            (Ok(()), _) => {
+                crate::py_bridge::clear_py_error(&self.equipment_errors);
+                self.set_last_step_error_msg(None);
+                Ok(())
+            }
+            (Err(err @ HaresError::DwellingCorrupted(_)), original) => {
+                crate::py_bridge::clear_py_error(&self.equipment_errors);
+                let py_err = self.chain_callback_cause(err);
+                if let Some(cause) = original {
+                    Python::attach(|py| {
+                        if py_err.cause(py).is_none() {
+                            py_err.set_cause(py, Some(cause));
+                        }
+                    });
+                }
+                Err(py_err)
+            }
+            (Err(_), Some(original)) => Err(original),
+            (Err(err), None) => Err(self.chain_callback_cause(err)),
+        }
     }
 
     /// Maps one electrical-service mutation through the scoped equipment

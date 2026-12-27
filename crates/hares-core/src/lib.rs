@@ -55,6 +55,7 @@ pub use actor_registry::{ActorConfig, ActorFactory, ActorRegistry};
 pub use checkpoint::CHECKPOINT_VERSION;
 pub use checkpoint::DwellingCheckpoint;
 pub use checkpoint::FleetDwellingRuntimeState;
+pub use checkpoint::RUNTIME_STATE_VERSION;
 pub use clock::{DstRule, SimClock};
 pub use dwelling::COLLECTOR_AREA_PER_W;
 pub use dwelling::{

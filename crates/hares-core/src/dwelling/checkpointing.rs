@@ -117,14 +117,21 @@ pub struct PreparedDwellingRestore {
 type Result<T> = std::result::Result<T, HaresError>;
 
 impl Dwelling {
-    /// Snapshot current simulation state to an in-memory checkpoint struct.
-    pub fn save_checkpoint(&self) -> Result<DwellingCheckpoint> {
+    /// Refuses a checkpoint export once a failure has latched the run's
+    /// terminal error, naming the latched cause.
+    fn ensure_checkpointable(&self) -> Result<()> {
         if let Some(ended) = &self.terminal_error {
             return Err(HaresError::Simulation(format!(
                 "the run ended part way through a step, so its state is not a \
                  resumable checkpoint: {ended}"
             )));
         }
+        Ok(())
+    }
+
+    /// Snapshot current simulation state to an in-memory checkpoint struct.
+    pub fn save_checkpoint(&self) -> Result<DwellingCheckpoint> {
+        self.ensure_checkpointable()?;
         // humidity_ratios is a HashMap; sort by zone so serialized checkpoints
         // of identical state are byte-identical (restore is order-insensitive).
         let mut humidity_states: Vec<(ZoneId, f64)> = self
@@ -422,6 +429,15 @@ impl Dwelling {
             observation_warn_once: self.observation_warn_once.clone(),
             replay_blockers: self.replay_blockers.clone(),
         }
+    }
+
+    /// Checked runtime sidecar capture for process-level checkpoint pairing:
+    /// refuses a dwelling with a latched terminal error with the same error
+    /// [`Self::save_checkpoint`] reports, while [`Self::save_runtime_state`]
+    /// stays infallible for its internal callers.
+    pub fn save_runtime_state_checked(&self) -> Result<FleetDwellingRuntimeState> {
+        self.ensure_checkpointable()?;
+        Ok(self.save_runtime_state())
     }
 
     /// Phase 1 of an atomic restore: validates the checkpoint and the

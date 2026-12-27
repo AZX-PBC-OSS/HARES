@@ -84,8 +84,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import struct
 import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import datetime
 from itertools import chain
 from typing import Any, TypedDict
@@ -108,6 +109,55 @@ from ._types import HELICSSubscriptionConfig as HELICSSubscriptionConfig
 from .federate import DEFAULT_CONNECT_TIMEOUT_S, DEFAULT_GRANT_TIMEOUT_S
 
 _LOG = logging.getLogger(__name__)
+
+# The HELICS dwelling checkpoint envelope frames the model's checkpoint blob
+# beside the runtime sidecar the single-dwelling checkpoint deliberately omits
+# (grid overrides, stored price signal, queued controls, interest history,
+# warn-once latches and published views). A fresh replacement process needs both to
+# reproduce the source run when subscriptions are not republished.
+_DWELLING_CHECKPOINT_MAGIC = b"HARESHD\0"
+# Both payloads carry their own schema versions; this envelope version covers
+# the framing that carries them together.
+_DWELLING_CHECKPOINT_ENVELOPE_VERSION = 1
+_DWELLING_CHECKPOINT_HEADER = struct.Struct("<8sHQQ")
+
+
+def _pack_dwelling_checkpoint(model_state: bytes, runtime_state: bytes) -> bytes:
+    return (
+        _DWELLING_CHECKPOINT_HEADER.pack(
+            _DWELLING_CHECKPOINT_MAGIC,
+            _DWELLING_CHECKPOINT_ENVELOPE_VERSION,
+            len(model_state),
+            len(runtime_state),
+        )
+        + model_state
+        + runtime_state
+    )
+
+
+def _unpack_dwelling_checkpoint(state: bytes) -> tuple[bytes, bytes]:
+    header_size = _DWELLING_CHECKPOINT_HEADER.size
+    if len(state) < header_size:
+        raise ValueError(
+            f"HELICS dwelling checkpoint is {len(state)} bytes, shorter than the "
+            f"{header_size}-byte envelope header"
+        )
+    magic, version, model_len, runtime_len = _DWELLING_CHECKPOINT_HEADER.unpack_from(state)
+    if magic != _DWELLING_CHECKPOINT_MAGIC:
+        raise ValueError("HELICS dwelling checkpoint has an invalid envelope magic")
+    if version != _DWELLING_CHECKPOINT_ENVELOPE_VERSION:
+        raise ValueError(
+            f"unsupported HELICS dwelling checkpoint envelope version {version}; "
+            f"expected {_DWELLING_CHECKPOINT_ENVELOPE_VERSION}"
+        )
+    expected_len = header_size + model_len + runtime_len
+    if len(state) != expected_len:
+        raise ValueError(
+            f"corrupt HELICS dwelling checkpoint envelope: expected {expected_len} bytes, "
+            f"got {len(state)}"
+        )
+    model_end = header_size + model_len
+    return state[header_size:model_end], state[model_end:]
 
 
 class HELICSDiagnostics(TypedDict):
@@ -478,7 +528,7 @@ class HELICSDwelling(HELICSOrchestrator):
         )
         return list(self._subscription_configs)
 
-    def run(self) -> None:
+    def run(self, on_step_boundary: Callable[[int], None] | None = None) -> None:
         """Run HELICS-coupled stepping loop until dwelling timesteps are exhausted.
 
         Each dwelling timestep at ``start_time + n * period`` represents the
@@ -490,6 +540,16 @@ class HELICSDwelling(HELICSOrchestrator):
         before the federate's current time, so requesting entry time 0 for
         the first step would be granted the *next* period boundary instead,
         silently shifting every subsequent request one period late.
+
+        Args:
+            on_step_boundary: Optional callback invoked at each completed step
+                boundary -- after the step advanced the dwelling and its results
+                were published, before the next time grant is requested. It
+                receives the completed step's absolute 1-based index (the
+                dwelling clock's step count). Intermediate grants that publish
+                without stepping do not invoke it. A caller checkpointing at a
+                barrier saves inside this callback and resumes in a fresh
+                federate via ``save_checkpoint()`` / ``restore_checkpoint()``.
         """
         try:
             if self._pub_power is None or self._pub_reactive is None:
@@ -498,7 +558,7 @@ class HELICSDwelling(HELICSOrchestrator):
                 )
 
             self._prepare_run()
-            self._step_index = 0
+            self._step_index = int(self._dwelling.telemetry().timestep_index)
             self._time_drift_cumulative_s = 0.0
             for timestamp in self._timesteps:
                 exit_time_s = (timestamp - self._start_time).total_seconds() + self._period_s
@@ -516,10 +576,13 @@ class HELICSDwelling(HELICSOrchestrator):
                 self._read_subscriptions()
                 self._dwelling.step()
                 self._publish_results()
+                if on_step_boundary is not None:
+                    on_step_boundary(self._step_index)
             # The stepping loop's end finalises the dwelling's run: the
             # finished RunResult carries the reports the run published (the
-            # final partial batch included). A federation termination before
-            # the first step leaves a run that has stepped nothing: there is
+            # final partial batch included). The step index is seeded from the
+            # model clock, so a checkpoint restored at the final barrier still
+            # finalises. A federation termination before any model step leaves
             # nothing to finalise and finish() refuses it, so ``run_result``
             # stays ``None``.
             if self._step_index > 0:
@@ -535,6 +598,37 @@ class HELICSDwelling(HELICSOrchestrator):
         termination after steps ran); ``None`` while the dwelling has
         stepped nothing to finalise."""
         return self._run_result
+
+    def save_checkpoint(self) -> bytes:
+        """Capture the wrapped dwelling's full state at this step boundary.
+
+        The returned bytes are a versioned HELICS envelope carrying the
+        dwelling's model checkpoint (thermal solver, equipment timers and
+        thermostat timestamps, humidity, fluid and electrical state, RNG
+        streams, reports and the clock) beside its runtime sidecar (grid
+        voltage/frequency overrides, stored price signal, queued controls,
+        interest history and between-steps views). Both survive a process
+        boundary, so a resumed federate keeps pre-barrier external inputs
+        even when its replacement subscriptions are not republished.
+        """
+        model_state = bytes(self._dwelling.save_checkpoint())
+        runtime_state = bytes(self._dwelling.save_runtime_state())
+        return _pack_dwelling_checkpoint(model_state, runtime_state)
+
+    def restore_checkpoint(self, state: bytes) -> None:
+        """Restore a full checkpoint into this orchestrator before ``run()``.
+
+        The fresh dwelling must have the same configuration and equipment
+        roster as the one that saved the checkpoint, and its reports must use
+        memory destinations. The restore replaces the dwelling's physics,
+        clock and runtime inputs, then re-anchors the stepping iterator so a
+        subsequent ``run()`` resumes at the checkpoint's next step and
+        requests the matching absolute HELICS step time rather than
+        restarting the federate's time base at zero.
+        """
+        model_state, runtime_state = _unpack_dwelling_checkpoint(state)
+        self._dwelling.load_state_with_runtime(model_state, runtime_state)
+        self._timesteps = iter(self._dwelling.timesteps())
 
     def _mark_voltage_refused(self) -> None:
         self._last_voltage_out_of_range = True

@@ -929,8 +929,10 @@ def test_helics_fleet_multi_rate_grants_only_steps_at_requested_time(
     )
     orchestrator._fed = multi_fed
 
-    orchestrator.run()
+    step_boundaries: list[int] = []
+    orchestrator.run(on_step_boundary=step_boundaries.append)
 
+    assert step_boundaries == [1, 2]
     assert grant_calls == [
         (60.0, 10.0),
         (60.0, 20.0),

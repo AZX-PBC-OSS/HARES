@@ -1868,6 +1868,7 @@ fn fleet_envelope_and_sidecar_schema() -> String {
 }
 
 const PINNED_ENVELOPE_VERSION: u16 = 3;
+const PINNED_RUNTIME_STATE_VERSION: u32 = 1;
 const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
     "8cdb05d53ad071edb067b652e8bf6bdcab2c83653783c402e78a6312dc9905d6";
 
@@ -1875,8 +1876,9 @@ const PINNED_ENVELOPE_SCHEMA_SHA256: &str =
 /// and `FleetDwellingRuntimeState` recursive serde schema to
 /// `ENVELOPE_VERSION`. Any field addition, removal, rename, reorder, or
 /// retype in the sidecar or envelope fails this test until
-/// `ENVELOPE_VERSION` is bumped and both constants are re-pinned together
-/// (independently of `CHECKPOINT_VERSION`).
+/// `ENVELOPE_VERSION` is bumped and its constants are re-pinned together
+/// (independently of `CHECKPOINT_VERSION`). A sidecar change also bumps and
+/// re-pins the standalone `RUNTIME_STATE_VERSION`.
 #[test]
 fn fleet_snapshot_envelope_and_sidecar_shape_is_pinned_to_its_version() {
     let schema = fleet_envelope_and_sidecar_schema();
@@ -1886,7 +1888,14 @@ fn fleet_snapshot_envelope_and_sidecar_shape_is_pinned_to_its_version() {
         "the fleet snapshot envelope or runtime sidecar schema changed: bump \
          ENVELOPE_VERSION and re-pin PINNED_ENVELOPE_VERSION and \
          PINNED_ENVELOPE_SCHEMA_SHA256 together (do not bump CHECKPOINT_VERSION \
-         for a sidecar-only change). Actual fingerprint: {fingerprint}. Schema:\n{schema}"
+         for a sidecar-only change). If the sidecar changed, also bump \
+         RUNTIME_STATE_VERSION and re-pin PINNED_RUNTIME_STATE_VERSION. Actual \
+         fingerprint: {fingerprint}. Schema:\n{schema}"
+    );
+    assert_eq!(
+        hares_core::RUNTIME_STATE_VERSION,
+        PINNED_RUNTIME_STATE_VERSION,
+        "RUNTIME_STATE_VERSION changed: re-pin PINNED_RUNTIME_STATE_VERSION for the new schema"
     );
     assert_eq!(
         crate::fleet::snapshot::ENVELOPE_VERSION,

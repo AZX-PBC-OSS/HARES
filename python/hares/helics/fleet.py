@@ -86,6 +86,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from functools import partial
 from typing import Any
 
@@ -513,7 +514,7 @@ class HELICSFleet(HELICSOrchestrator):
         )
         return list(self._subscription_configs)
 
-    def run(self) -> None:
+    def run(self, on_step_boundary: Callable[[int], None] | None = None) -> None:
         """Run HELICS-coupled stepping loop until fleet timesteps are exhausted.
 
         Each fleet step advances state from ``sim_time_s`` to
@@ -524,6 +525,20 @@ class HELICSFleet(HELICSOrchestrator):
         before the federate's current time, so requesting entry time 0 for
         the first step would be granted the *next* period boundary instead,
         silently shifting every subsequent request one period late.
+
+        A fleet restored from a checkpoint starts its time base at the
+        restored fleet clock's step, so the first request continues the
+        uninterrupted run's absolute HELICS time.
+
+        Args:
+            on_step_boundary: Optional callback invoked at each completed step
+                boundary -- after the fleet stepped and its results were
+                published, before the next time grant is requested. It receives
+                the completed step's absolute 1-based index (the fleet clock's
+                step count). Intermediate grants that publish without stepping
+                do not invoke it. A caller checkpointing at a barrier saves
+                inside this callback and resumes in a fresh federate via
+                ``save_checkpoint()`` / ``restore_checkpoint()``.
         """
         try:
             if self._pub_aggregate_power is None or self._pub_aggregate_reactive is None:
@@ -532,9 +547,9 @@ class HELICSFleet(HELICSOrchestrator):
                 )
 
             self._prepare_run()
-            sim_time_s = 0.0
-            step_count = 0
             self._time_drift_cumulative_s = 0.0
+            step_count = int(self._fleet.current_step())
+            sim_time_s = step_count * self._time_res_s
             while not self._fleet.is_finished():
                 if step_count >= self._total_steps:
                     _LOG.warning(
@@ -560,11 +575,34 @@ class HELICSFleet(HELICSOrchestrator):
                 self._read_subscriptions()
                 self._fleet.step()
                 self._publish_results()
+                if on_step_boundary is not None:
+                    on_step_boundary(step_count)
 
                 sim_time_s = exit_time_s
             self._signal_completion()
         finally:
             self.finalize()
+
+    def save_checkpoint(self) -> bytes:
+        """Capture the wrapped fleet's full snapshot at this step boundary.
+
+        The bytes are the fleet's own ``HARESFS\0`` frame (the same frame as
+        ``hares.SteppableFleet.snapshot_state()``): every dwelling's full
+        checkpoint beside its runtime sidecar, plus the fleet clock, surviving
+        a process boundary.
+        """
+        return bytes(self._fleet.snapshot_state())
+
+    def restore_checkpoint(self, state: bytes) -> None:
+        """Restore a full fleet snapshot into this orchestrator before ``run()``.
+
+        The fresh fleet must mirror the saving fleet's dwellings and their
+        equipment rosters, and every configured report must use memory
+        destinations. The restore rewinds the fleet clock to the snapshot's
+        step, so a subsequent ``run()`` resumes at the snapshot's next step and
+        requests the matching absolute HELICS step time.
+        """
+        self._fleet.restore_state(state)
 
     def _mark_voltage_all_refused(self) -> None:
         self._last_voltage_all_out_of_range = True

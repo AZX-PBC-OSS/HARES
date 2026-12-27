@@ -1033,8 +1033,12 @@ def test_failed_rollback_namespace_restore_corrupts_dwelling_and_fails_closed():
     # Every later operation fails closed with the latched corruption error.
     with pytest.raises(HaresSimulationError, match="reloading the previous"):
         dw.step()
-    with pytest.raises(HaresSimulationError, match="reloading the previous"):
+    with pytest.raises(HaresSimulationError, match="reloading the previous") as checkpoint_exc:
         dw.save_state()
+    with pytest.raises(HaresSimulationError, match="reloading the previous") as runtime_exc:
+        dw.save_runtime_state()
+    assert str(runtime_exc.value) == str(checkpoint_exc.value)
+    assert runtime_exc.value.__cause__ is checkpoint_exc.value.__cause__
     with pytest.raises(HaresSimulationError, match="reloading the previous"):
         dw.load_state(snapshot)
     with pytest.raises(HaresSimulationError, match="reloading the previous"):

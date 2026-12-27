@@ -608,6 +608,11 @@ pub struct ElectricalIslandCheckpoint {
     pub island_excess_w: f64,
 }
 
+/// The standalone runtime-sidecar postcard codec version used by process-level
+/// bindings. Bump it when [`FleetDwellingRuntimeState`] or any nested serde
+/// schema changes; the fleet snapshot's schema tripwire pins this version too.
+pub const RUNTIME_STATE_VERSION: u32 = 1;
+
 /// The snapshot-time runtime sidecar state of one dwelling, outside
 /// [`DwellingCheckpoint`]: the fields a restore must bring back for a
 /// restored home to step exactly as the saved run would, which the pinned

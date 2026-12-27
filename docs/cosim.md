@@ -49,6 +49,69 @@ defect and one of them changes.
   grant returned as the termination sentinel; the federates never make
   one.
 
+## Checkpoint and restore across a time barrier
+
+Both federates expose a byte-oriented checkpoint surface for capturing state
+at a HELICS step barrier and restoring it into a fresh federate process:
+
+- `save_checkpoint() -> bytes` captures the wrapped federate's full resume
+  state. For a dwelling it returns a versioned HELICS envelope carrying both
+  the model checkpoint (`Dwelling.save_checkpoint()`) and its runtime sidecar
+  (`Dwelling.save_runtime_state()`). The model checkpoint carries the thermal
+  solver state (including the ground-coupled slab and foundation surfaces),
+  equipment timers and thermostat timestamps, humidity/fluid/electrical state,
+  RNG streams, reports and the model clock; the runtime sidecar carries the
+  external inputs and between-steps views a fresh process cannot reconstruct:
+  grid voltage and frequency overrides, the stored price signal, queued
+  controls, interest history and warn-once state. For a fleet it returns the
+  `HARESFS\0` snapshot frame (`SteppableFleet.snapshot_state()`), which
+  already frames each dwelling's checkpoint beside its runtime sidecar and the
+  fleet clock. Both forms survive a process boundary.
+- `restore_checkpoint(state: bytes) -> None` restores that full state into an
+  orchestrator over a fresh model built from the same inputs and equipment
+  roster. The restoring model's reports must use memory destinations. For a
+  dwelling the restore adopts the sidecar's external inputs and views (the
+  model's standalone `load_state` deliberately keeps the restoring run's own
+  sidecar), so a publisher that emits only on change does not lose its last
+  grid voltage, frequency or price across the barrier. The prior-segment
+  `Dwelling.restore_building_state` contract is not a resume contract: it
+  keeps live equipment state and resets the clock to step 0, so it cannot
+  reproduce a continuous trajectory.
+- `run(on_step_boundary=...)` accepts an optional callback invoked at every
+  completed step boundary after the model stepped and its results were
+  published, receiving the absolute 1-based completed step index. A caller
+  saves its checkpoint inside this callback; intermediate grants that publish
+  without stepping do not invoke it. The callback does not suspend `run()`:
+  after it returns, the current process continues. Coordinating a live pause,
+  peer federates, and process replacement remains the caller's responsibility.
+- A restored federate re-anchors its HELICS time base to the checkpoint's
+  step: when steps remain, its first time request is the uninterrupted run's
+  next step exit time, not one period from zero. Given the same subsequent
+  subscription inputs, resuming reproduces the uninterrupted run's trajectory
+  and publications across the barrier. A restore at the final step has no
+  further step requests; completion still uses `HELICS_TIME_MAXTIME`.
+
+```python
+checkpoint: dict[str, bytes] = {}
+continuous = HELICSDwelling(dwelling, fed_name="house_1")
+continuous.register_publications()
+
+
+def save_at_barrier(step_index: int) -> None:
+    if step_index == BARRIER_STEP:
+        checkpoint["state"] = continuous.save_checkpoint()
+
+
+# Uninterrupted run: capture the checkpoint at the barrier while continuing.
+continuous.run(on_step_boundary=save_at_barrier)
+
+# Fresh federate over an identical fresh dwelling/fleet.
+resumed = HELICSDwelling(fresh_dwelling, fed_name="house_1")
+resumed.register_publications()
+resumed.restore_checkpoint(checkpoint["state"])
+resumed.run()
+```
+
 ## The boundary's variables and their units
 
 Publications (per dwelling; the fleet federate prefixes
