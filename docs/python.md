@@ -680,10 +680,11 @@ report schema stays frozen and `RunMetrics` end-use accounting evolves.
 Removing or replacing equipment invalidates observation plans compiled
 against its old `EquipmentId`; recompile with
 `Dwelling.observation_plan(fields)`.
-Checkpoints restore onto the same equipment roster, port layout, and
-report/metrics layout they were saved with; reconstruction onto a different
-roster or output layout is not supported. Live HVAC autosizing sizes against
-an assembly-reference clone whose runtime warm starts (exterior-skin and
+Checkpoints restore onto the same equipment roster and report/metrics layout
+they were saved with; reconstruction onto a different roster or output layout
+is not supported. Restored equipment may extend the live thermal and humidity
+port layout to match its checkpointed declarations. Live HVAC autosizing sizes
+against an assembly-reference clone whose runtime warm starts (exterior-skin and
 interior-surface temperatures and per-step coupling caches) reset to their
 construction-time values, so a unit added or replaced after warmup or stepping
 matches blueprint assembly bitwise.
@@ -1900,6 +1901,26 @@ Each column's Arrow type is the report's schema's type for that column,
 with units and enum labels read from the catalogue (polars drops Arrow
 field metadata, so the schema, `ReportResult`'s and the catalogue's, is
 where a column's unit and labels live).
+
+## Checkpoints and restore
+
+`Dwelling.save_checkpoint()` returns the model's versioned checkpoint blob
+(physics, equipment and actor state, reports and the model clock) and
+`Dwelling.load_state(state)` restores it while keeping the restoring run's own
+runtime sidecar inputs (grid overrides, stored price signal, queued controls
+and interest history). Process-level orchestrators
+that must resume a run from bytes alone pair the checkpoint with the runtime
+sidecar: `Dwelling.save_runtime_state()` returns versioned postcard bytes of
+that sidecar and `Dwelling.load_state_with_runtime(state, runtime_state)`
+atomically restores both. The HELICS dwelling federate's `save_checkpoint()` /
+`restore_checkpoint()` use this pair inside a versioned envelope; the fleet
+snapshot frame already carries each dwelling's runtime sidecar.
+
+A full restore requires the same equipment roster and report/metrics layout;
+restored equipment may extend the live thermal and humidity port layout to
+match its checkpointed declarations. Reports must use memory destinations. The
+prior-segment `restore_building_state` keeps live equipment state and resets
+the clock to step 0 and is not a resume contract.
 
 ## SteppableFleet
 

@@ -56,6 +56,7 @@ pyo3-arrow = "0.20"
 rand = { workspace = true }
 rand_chacha = { workspace = true }
 rayon = { workspace = true }
+postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }

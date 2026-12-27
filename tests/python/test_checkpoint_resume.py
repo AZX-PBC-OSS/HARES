@@ -588,6 +588,40 @@ class TestPanelHeadroomCheckpointResume:
         assert [resumed.step() for _ in range(2)] == forward_steps
 
 
+class TestRuntimeSidecarCheckpointRestore:
+    @pytest.mark.parametrize("corruption", ["truncated", "trailing", "version"])
+    def test_invalid_runtime_sidecar_leaves_dwelling_unchanged(self, corruption: str):
+        from conftest import make_dwelling
+
+        source = make_dwelling(duration_s=600, time_res_s=60)
+        source.set_grid_voltage(0.95)
+        source.step()
+        checkpoint = bytes(source.save_checkpoint())
+        runtime = bytes(source.save_runtime_state())
+        if corruption == "truncated":
+            invalid_runtime = runtime[:-1]
+        elif corruption == "trailing":
+            invalid_runtime = runtime + b"\0"
+        else:
+            invalid_runtime = b"\x02" + runtime[1:]
+
+        target = make_dwelling(duration_s=600, time_res_s=60)
+        target.step()
+        checkpoint_before = bytes(target.save_checkpoint())
+        runtime_before = bytes(target.save_runtime_state())
+        error = (
+            r"runtime state version 2; expected 1"
+            if corruption == "version"
+            else "runtime state"
+        )
+        with pytest.raises(ValueError, match=error):
+            target.load_state_with_runtime(checkpoint, invalid_runtime)
+
+        assert bytes(target.save_checkpoint()) == checkpoint_before
+        assert bytes(target.save_runtime_state()) == runtime_before
+        target.step()
+
+
 class TestRuntimeMultiplierCheckpointResume:
     """The persistent occupancy multiplier and operable-window override ride
     the checkpoint and continue to the uninterrupted run's exact steps."""
