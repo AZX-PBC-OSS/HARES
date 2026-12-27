@@ -40,7 +40,7 @@ use crate::scheduler::{ActorSlot, ExecutionPhase};
 
 use hares_output::recording::{
     OutputRowBindings, ZoneColumnCaches, build_output_column_index, build_output_row_bindings,
-    build_zone_column_caches_with_meta, enrich_schema_with_telemetry_units, zone_display_name,
+    build_zone_column_caches_with_meta, enrich_schema_with_telemetry_units,
 };
 
 use super::bus_topology::{self, BusTopology};
@@ -2454,72 +2454,10 @@ impl Dwelling {
     }
 
     pub(super) fn zone_names(&self) -> Vec<(ZoneId, String)> {
-        let indoor_zone = self.thermal_solver.config().indoor_zone_id;
-        let multi_zone = self.thermal_solver.is_multi_zone();
-        let building_zones = &self.blueprint.building.zones;
-        if !multi_zone {
-            return self
-                .latest_env
-                .zones
-                .iter()
-                .enumerate()
-                .map(|(idx, z)| {
-                    (
-                        z.id,
-                        zone_display_name(
-                            z.id,
-                            indoor_zone,
-                            self.environment.zone_types().get(idx),
-                        ),
-                    )
-                })
-                .collect();
-        }
-
-        let mut display_counts: HashMap<&str, usize> = HashMap::new();
-        for zone in building_zones {
-            if let Some(display) = &zone.display_name {
-                *display_counts.entry(display.as_str()).or_default() += 1;
-            }
-        }
-        let zone_keys: HashSet<&str> = building_zones
+        self.zone_labels
+            .entries()
             .iter()
-            .map(|zone| zone.key.0.as_str())
-            .collect();
-        // The aggregate Indoor and weather Ground columns are always present,
-        // so neither is an eligible per-zone label. Unique display names win
-        // only when they cannot collide with another zone's canonical key.
-        let mut used: HashSet<String> = HashSet::from(["Indoor".to_string(), "Ground".to_string()]);
-        self.latest_env
-            .zones
-            .iter()
-            .enumerate()
-            .map(|(idx, z)| {
-                let building_zone = building_zones.get(idx);
-                let key = building_zone
-                    .map(|zone| zone.key.0.clone())
-                    .unwrap_or_else(|| format!("Zone_{}", z.id.0));
-                let display = building_zone
-                    .and_then(|zone| zone.display_name.as_ref())
-                    .filter(|display| {
-                        display_counts.get(display.as_str()) == Some(&1)
-                            && display.as_str() != "Indoor"
-                            && display.as_str() != "Ground"
-                            && !zone_keys.contains(display.as_str())
-                    });
-                let mut label = display.unwrap_or(&key).clone();
-                if used.contains(&label) {
-                    let base = format!("{key} (zone {})", z.id.0);
-                    label = base.clone();
-                    let mut suffix = 2u32;
-                    while used.contains(&label) {
-                        label = format!("{base} #{suffix}");
-                        suffix += 1;
-                    }
-                }
-                used.insert(label.clone());
-                (z.id, label)
-            })
+            .map(|entry| (entry.id, entry.label.clone()))
             .collect()
     }
 

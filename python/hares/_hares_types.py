@@ -19,14 +19,153 @@ from typing import Any, Literal, NotRequired, Protocol
 import numpy as np
 from typing_extensions import TypedDict
 
+SpaceKindName = Literal["indoor", "attic", "garage", "foundation"]
+ConditioningName = Literal["conditioned", "unconditioned"]
+ZoneRoleName = Literal[
+    "Indoor", "Garage", "Basement", "Attic", "Crawlspace", "Outdoor"
+]
+
+
+class ZoneInfoDict(TypedDict):
+    """One dwelling zone in the ``Dwelling.zones`` read-back.
+
+    Entries are ordered by ascending ``id``. ``display_name`` is the
+    canonical label the step dictionaries and output columns use (legacy
+    single-zone labels ``Indoor``, ``Attic``, ``Zone_N``; multi-zone unique
+    display name or canonical key). ``legacy_alias`` is the zone's primary
+    legacy routing alias where one applies (for example ``Indoor`` or
+    ``Basement``), ``None`` for a floating unconditioned indoor zone.
+    """
+
+    id: int
+    key: str
+    display_name: str
+    kind: SpaceKindName
+    conditioning: ConditioningName
+    floor_area_m2: float | None
+    volume_m3: float
+    legacy_alias: ZoneRoleName | None
+
+
+class ZoneManifestSetpointsDict(TypedDict):
+    """Optional nested per-zone setpoint block of a zone manifest."""
+
+    heating_c: NotRequired[float | None]
+    cooling_c: NotRequired[float | None]
+
+
+class ZoneManifestZoneDict(TypedDict):
+    """One zone declared by a canonical ``ZoneManifest`` sidecar."""
+
+    key: str
+    conditioning: ConditioningName
+    kind: NotRequired[SpaceKindName]
+    display_name: NotRequired[str | None]
+    floor_area_m2: NotRequired[float | None]
+    volume_m3: NotRequired[float | None]
+    height_m: NotRequired[float | None]
+    residual_partition_mass_area_m2: NotRequired[float | None]
+    infiltration_weight: NotRequired[float | None]
+    heating_setpoint_c: NotRequired[float | None]
+    cooling_setpoint_c: NotRequired[float | None]
+    setpoints: NotRequired[ZoneManifestSetpointsDict | None]
+    ventilation_flow_m3_s: NotRequired[float | None]
+    ventilation_schedule_column: NotRequired[str | None]
+
+
+class ZoneManifestMaterialLayerDict(TypedDict):
+    """One opaque layer of a manifest partition construction."""
+
+    thickness_m: float
+    conductivity_w_m_k: float
+    density_kg_m3: NotRequired[float]
+    specific_heat_j_kg_k: NotRequired[float]
+
+
+class ZoneManifestPartitionDict(TypedDict):
+    """One explicit two-sided interior partition between two zones."""
+
+    zone_a: str
+    zone_b: str
+    area_m2: float
+    id: NotRequired[str | None]
+    azimuth_deg: NotRequired[float | None]
+    construction: NotRequired[str | None]
+    r_value_m2_k_w: NotRequired[float | None]
+    material_layers: NotRequired[list[ZoneManifestMaterialLayerDict]]
+    solar_absorptance: NotRequired[float | None]
+    emittance: NotRequired[float | None]
+
+
+class ZoneManifestDoorwayDict(TypedDict):
+    """One doorway or open partition between two zones."""
+
+    connection_id: str
+    zone_a: str
+    zone_b: str
+    width_m: float
+    height_m: float
+    discharge_coeff: NotRequired[float]
+    open_fraction: NotRequired[float | None]
+    schedule_column: NotRequired[str | None]
+    schedule: NotRequired[dict[str, object] | None]
+    permanent_opening: NotRequired[bool]
+    sizing_open_fraction: NotRequired[float | None]
+    door_id: NotRequired[str | None]
+
+
+class ZoneManifestHvacBindingDict(TypedDict):
+    """One explicit equipment-to-zone HVAC binding."""
+
+    equipment: str
+    zone_key: str
+    heating_setpoint_c: NotRequired[float | None]
+    cooling_setpoint_c: NotRequired[float | None]
+
+
+class ZoneManifestOccupancyDict(TypedDict):
+    """One explicit occupancy assignment for a zone."""
+
+    zone_key: str
+    share: float
+    schedule_column: NotRequired[str | None]
+
+
+class ZoneManifestZoneLoadDict(TypedDict):
+    """One explicit zone-heat load binding for a named load."""
+
+    load: str
+    zone_key: str
+
+
+class ZoneManifestDict(TypedDict):
+    """The canonical multi-zone manifest (``schema_version = 1``).
+
+    Accepted by ``DwellingConfig``, ``Dwelling.from_hpxml``, and
+    ``DwellingBlueprint.from_hpxml`` as an alternative to a manifest file
+    path or inline TOML/JSON text. Unknown keys fail closed with
+    ``HaresConfigError``.
+    """
+
+    schema_version: int
+    apportion_by_floor_area: NotRequired[bool]
+    zones: NotRequired[list[ZoneManifestZoneDict]]
+    partitions: NotRequired[list[ZoneManifestPartitionDict]]
+    doorways: NotRequired[list[ZoneManifestDoorwayDict]]
+    hvac_bindings: NotRequired[list[ZoneManifestHvacBindingDict]]
+    occupancy: NotRequired[list[ZoneManifestOccupancyDict]]
+    zone_loads: NotRequired[list[ZoneManifestZoneLoadDict]]
+
 
 class StepResult(TypedDict, extra_items=float):
     """Result from ``Dwelling.step()``.
 
-    Zone temperatures are flattened as ``"Temperature - Indoor (C)"`` for zone 0,
-    and ``"Temperature - Zone_N (C)"`` for other zones. The dynamic
-    per-zone keys are covered by the ``extra_items`` entry, so every
-    value of the mapping is a float.
+    Zone temperatures are flattened as ``"Temperature - {label} (C)"`` using
+    the dwelling-owned ZoneMap labels: single-zone labels stay
+    ``"Temperature - Indoor (C)"``, ``"Temperature - Attic (C)"``, and
+    ``"Temperature - Zone_N (C)"``; multi-zone labels use the zone's unique
+    display name or canonical zone key. The dynamic per-zone keys are covered
+    by the ``extra_items`` entry, so every dynamic temperature value is a float.
     """
 
     timestamp: datetime.datetime

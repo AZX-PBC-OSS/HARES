@@ -8,6 +8,13 @@ import sys
 import threading
 
 import pytest
+from conftest import (
+    HARES_DEFAULTS,
+    SCHEDULE,
+    WEATHER,
+    multizone_hpxml,
+    multizone_manifest,
+)
 from steppable_fleet_helpers import (
     BASE_HPXML,
     BEOPT_HPXML,
@@ -105,6 +112,65 @@ def test_steppable_fleet_step_includes_reactive_power() -> None:
     assert result is not None
     assert "reactive_power_var" in result
     assert isinstance(result["reactive_power_var"], float)
+
+
+def test_steppable_fleet_step_keys_are_zone_map_backed() -> None:
+    """SteppableFleet step dictionaries consume the same dwelling-owned
+    ZoneMap label cache as Dwelling.step: a legacy single-zone home emits
+    canonical Indoor/Attic keys and a manifest multi-zone home emits its
+    zone labels identically on both paths."""
+    from hares import Dwelling
+
+    single = SteppableFleet.from_configs([_build_valid_config(bldg_id=1)], n_threads=0)
+    single_step = single.step()[0].get("result")
+    assert single_step is not None
+    assert "Temperature - Indoor (C)" in single_step
+    assert "Temperature - Zone_1 (C)" not in single_step
+
+    config = SimulationConfig(
+        start_time="2019-01-01T00:00:00",
+        duration=600,
+        time_res=600,
+        warmup=None,
+    )
+    dwelling = Dwelling.from_hpxml(
+        multizone_hpxml(),
+        SCHEDULE,
+        WEATHER,
+        config=config,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=8,
+        zone_manifest=multizone_manifest(),
+    )
+    dwelling.initialize()
+    expected = [
+        key
+        for key in dwelling.step()
+        if key.startswith("Temperature - ")
+    ]
+    fleet = SteppableFleet.from_configs(
+        [
+            DwellingConfig(
+                hpxml=multizone_hpxml(),
+                schedule=SCHEDULE,
+                weather=WEATHER,
+                config=config,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=8,
+                zone_manifest=multizone_manifest(),
+            )
+        ],
+        n_threads=0,
+    )
+    assert fleet.build_errors == []
+    result = fleet.step()[0].get("result")
+    assert result is not None
+    actual = [key for key in result if key.startswith("Temperature - ")]
+    assert actual == expected == [
+        "Temperature - Living (C)",
+        "Temperature - Sunroom (C)",
+        "Temperature - attic (C)",
+    ]
 
 
 def test_steppable_fleet_step_after_finish_raises() -> None:
@@ -756,7 +822,7 @@ def test_snapshot_frame_versions_and_bitwise_round_trip() -> None:
     state = fleet.snapshot_state()
     assert state[:8] == b"HARESFS\0"
     assert struct.unpack_from("<H", state, 8)[0] == 3
-    assert struct.unpack_from("<I", state, 12)[0] == 41
+    assert struct.unpack_from("<I", state, 12)[0] == 42
     forward = [step_keys(fleet) for _ in range(2)]
     fleet.restore_state(state)
     assert fleet.current_step() == 1

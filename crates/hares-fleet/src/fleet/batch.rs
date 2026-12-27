@@ -1180,6 +1180,13 @@ fn build_dwelling(
         &config.defaults,
         Some(generation),
     )?;
+    let inputs = match &config.zone_manifest {
+        Some(source) => {
+            let manifest = hares_input::parse_zone_manifest(source, "the zone manifest")?;
+            inputs.with_zone_manifest(&manifest)?
+        }
+        None => inputs,
+    };
     build_blueprint(inputs, &config.settings)
 }
 

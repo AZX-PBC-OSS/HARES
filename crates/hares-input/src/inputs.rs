@@ -1792,6 +1792,26 @@ impl ParsedInputs {
         })
     }
 
+    /// Overlay a validated canonical multi-zone manifest on the parsed
+    /// building and record it on these inputs. One application path serves
+    /// the config, fleet, and Python constructors so every surface builds the
+    /// same building from the same manifest.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Dwelling`] when the manifest is invalid for this
+    /// building.
+    pub fn with_zone_manifest(
+        mut self,
+        manifest: &crate::ZoneManifest,
+    ) -> Result<Self, HaresError> {
+        let mut building = (*self.hpxml.building()).clone();
+        crate::apply_zone_manifest(&mut building, manifest)?;
+        self.hpxml = Arc::new(self.hpxml.with_building(building));
+        self.zone_manifest = Some(Arc::new(manifest.clone()));
+        Ok(self)
+    }
+
     /// Parse every input: the HPXML, the weather, the schedule (the CSV
     /// source, or the generated schedule over `generation`'s span when the
     /// source is absent) and the defaults tree.

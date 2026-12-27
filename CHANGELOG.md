@@ -31,6 +31,30 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   every depth, reporting the offending key instead of silently keeping the
   last value.
 
+- Fixed: Python step dictionaries now key zone temperatures by the canonical
+  ZoneMap label (`Temperature - Indoor (C)`, `Temperature - Attic (C)`, or a
+  multi-zone unique display name/canonical key) instead of the dead
+  `zone_id.0 == 0` branch that emitted `Temperature - Zone_1 (C)` for the
+  first zone. `Dwelling.step()`, the batch step, and `SteppableFleet.step()`
+  share one dwelling-owned label cache, so Python and Rust output labels
+  agree. Callers reading `Temperature - Zone_1 (C)` must read
+  `Temperature - Indoor (C)`, and a legacy attic zone's former
+  `Temperature - Zone_2 (C)` key must read `Temperature - Attic (C)`.
+
+- Added: Python multi-zone configuration and read-back.
+  `DwellingConfig`, `Dwelling.from_hpxml`, and
+  `DwellingBlueprint.from_hpxml` accept `zone_manifest` as a file path,
+  inline TOML/JSON string, or `ZoneManifestDict` mapping normalized through
+  the canonical `ZoneManifest` schema, and `DwellingConfig.zone_manifest`
+  reports its retained source. `Dwelling.zones` returns `ZoneInfoDict`
+  entries with each zone's id, key, display name, kind, conditioning, floor
+  area, volume, and primary legacy alias;
+  `RunMetrics.zone_metrics` and `RunMetrics.worst_zone_unmet_load_hours`
+  expose per-zone and summary comfort metrics as typed `ZoneMetrics`
+  objects, and `FleetResult.zone_metrics` nests them by building id and zone
+  key without altering the fleet tables. Duplicate building ids carrying
+  metrics fail that read-back rather than overwriting one home's records.
+
 - Changed: Python equipment wrappers reject Python `bool` for integer ID
   keywords (`zone_id`, `electrical_bus_id`, `backed_buses` elements, and
   `boiler_loop_id`), equipment/port declaration IDs, `StepPorts` write IDs,

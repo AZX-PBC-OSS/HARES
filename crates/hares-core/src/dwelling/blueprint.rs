@@ -1193,11 +1193,7 @@ impl DwellingBlueprintBuilder {
             Some(generation),
         )?;
         if let Some(manifest) = manifest {
-            let manifest = (*manifest).clone();
-            let mut building = (*inputs.hpxml.building()).clone();
-            hares_input::apply_zone_manifest(&mut building, &manifest)?;
-            inputs.hpxml = Arc::new(inputs.hpxml.with_building(building));
-            inputs.zone_manifest = Some(Arc::new(manifest));
+            inputs = inputs.with_zone_manifest(&manifest)?;
         }
         Self::new(inputs, settings)
     }

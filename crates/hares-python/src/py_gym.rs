@@ -24,9 +24,7 @@ use rayon::prelude::*;
 
 use crate::buffer::{F64Buffer, buffers_overlap};
 use crate::py_action_plan::PyActionPlan;
-use crate::py_dwelling::{
-    PyDwelling, StepFailure, step_result_to_py_dict, to_py_err, zone_keys_for_step,
-};
+use crate::py_dwelling::{PyDwelling, StepFailure, step_result_to_py_dict, to_py_err};
 
 /// The frozen observation plan, built once per episode against a built
 /// dwelling and read every step: the Python handle over
@@ -84,6 +82,9 @@ struct StepResult {
     /// dwelling's step. `None` when the step failed: a failed step carries
     /// no step dict.
     step: Option<hares_core::StepResult>,
+    /// The dwelling's shared zone label cache for the step's temperature
+    /// keys, present exactly when the step dict is.
+    zone_labels: Option<Arc<hares_core::ZoneLabelCache>>,
     terminated: bool,
     truncated: bool,
     /// The per-step info entries, `&'static str` keys so a step allocates
@@ -283,6 +284,8 @@ struct BatchEnvOutcome {
     /// The step dict source, present only when the caller asked for the dict
     /// and the step stepped.
     step: Option<hares_core::StepResult>,
+    /// The dwelling's shared zone label cache for the step's temperature keys.
+    zone_labels: Option<Arc<hares_core::ZoneLabelCache>>,
     /// The step's failure, `None` when the step stepped. A failed step
     /// carries no step dict.
     step_failure: Option<StepFailure>,
@@ -328,7 +331,7 @@ fn step_and_observe(
     scratch: &mut Option<hares_core::StepResult>,
     env_index: usize,
 ) -> BatchEnvOutcome {
-    let (step, step_failure) = {
+    let (step, step_failure, zone_labels) = {
         #[cfg(test)]
         {
             let injected = crate::py_dwelling::TEST_STEP_FAILURE
@@ -336,7 +339,7 @@ fn step_and_observe(
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
             match injected {
-                Some(msg) => (None, Some(StepFailure::message(msg, false))),
+                Some(msg) => (None, Some(StepFailure::message(msg, false)), None),
                 None => step_once(dwelling, guard, include_step_dict, scratch),
             }
         }
@@ -355,6 +358,7 @@ fn step_and_observe(
     let observation_error = observe_into_locked(guard, plan, obs_out, env_index);
     BatchEnvOutcome {
         step,
+        zone_labels,
         step_failure,
         observation_error,
         warnings,
@@ -368,7 +372,11 @@ fn step_once(
     guard: &mut hares_core::Dwelling,
     include_step_dict: bool,
     scratch: &mut Option<hares_core::StepResult>,
-) -> (Option<hares_core::StepResult>, Option<StepFailure>) {
+) -> (
+    Option<hares_core::StepResult>,
+    Option<StepFailure>,
+    Option<Arc<hares_core::ZoneLabelCache>>,
+) {
     if !dwelling.is_initialized() {
         return (
             None,
@@ -377,6 +385,7 @@ fn step_once(
                  first.",
                 false,
             )),
+            None,
         );
     }
     #[cfg(test)]
@@ -385,17 +394,23 @@ fn step_once(
         // poisons the lock, the state the caller's panic branch reads.
         panic!("injected step panic while the dwelling's lock is held");
     }
-    let stepped = if include_step_dict {
-        guard.step().map(Some)
+    if include_step_dict {
+        let zone_labels = guard.zone_labels();
+        match guard.step() {
+            Ok(step) => (Some(step), None, Some(zone_labels)),
+            Err(err) => {
+                let terminal = guard.has_terminal_error();
+                (None, Some(as_step_failure(err, terminal)), None)
+            }
+        }
     } else {
         let scratch = scratch.get_or_insert_with(hares_core::StepResult::default);
-        guard.step_into(scratch).map(|()| None)
-    };
-    match stepped {
-        Ok(step) => (step, None),
-        Err(err) => {
-            let terminal = guard.has_terminal_error();
-            (None, Some(as_step_failure(err, terminal)))
+        match guard.step_into(scratch) {
+            Ok(()) => (None, None, None),
+            Err(err) => {
+                let terminal = guard.has_terminal_error();
+                (None, Some(as_step_failure(err, terminal)), None)
+            }
         }
     }
 }
@@ -453,6 +468,7 @@ fn assemble_env_result(outcome: BatchEnvOutcome) -> StepResult {
     };
     StepResult {
         step: outcome.step,
+        zone_labels: outcome.zone_labels,
         terminated,
         truncated: false,
         info,
@@ -657,6 +673,7 @@ fn execute_env(
                 observe_environment_into(dwelling, observation_plan, obs_out, env_index).err();
             assemble_env_result(BatchEnvOutcome {
                 step: None,
+                zone_labels: None,
                 step_failure: Some(step_failure),
                 observation_error,
                 warnings: Vec::new(),
@@ -671,6 +688,7 @@ fn execute_env(
                 observe_environment_into(dwelling, observation_plan, obs_out, env_index).err();
             assemble_env_result(BatchEnvOutcome {
                 step: None,
+                zone_labels: None,
                 step_failure: Some(StepFailure::message(
                     format!(
                         "HARES internal panic: {}",
@@ -1084,17 +1102,17 @@ fn batch_step_impl(
         if include_step_dict {
             match item.step {
                 Some(step) => {
-                    // The row's zone keys come from the dwelling's cache:
-                    // derived at the first dict build, reused for every later
-                    // step, so a step allocates no key strings.
-                    let mut cache = borrows[env_index]
-                        .zone_keys
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let zone_keys = cache.get_or_insert_with(|| zone_keys_for_step(&step));
+                    // The row's zone keys come from the dwelling-owned label
+                    // cache captured with this step, so the batch dict names
+                    // zones exactly as the single-dwelling step does.
+                    let zone_labels = item.zone_labels.as_deref().ok_or_else(|| {
+                        PyRuntimeError::new_err(
+                            "the step result is missing its dwelling's zone label cache",
+                        )
+                    })?;
                     d.set_item(
                         intern!(py, "step"),
-                        step_result_to_py_dict(py, &step, zone_keys)?,
+                        step_result_to_py_dict(py, &step, zone_labels)?,
                     )?;
                 }
                 None => d.set_item(intern!(py, "step"), py.None())?,
@@ -1781,6 +1799,7 @@ mod tests {
                 )
                 .as_any(),
             ),
+            None,
             None,
             None,
             None,

@@ -2,10 +2,14 @@
 
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_type
 
 import pytest
-from conftest import as_float
+from conftest import (
+    as_float,
+    multizone_hpxml,
+    multizone_manifest,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -747,3 +751,70 @@ class TestSeasonalCopGuards:
             metrics_min_hvac_runtime_fraction=1.0,
         )
         assert from_table == metrics
+
+
+class TestMultiZoneMetrics:
+    def test_zone_metrics_and_worst_zone_expose_per_zone_records(self) -> None:
+        """A multi-zone run exposes every modelled zone's metrics keyed by
+        canonical zone key: eligible conditioned zones carry band metrics,
+        floating and attic zones report ``None`` bands, the dwelling summary
+        matches the single eligible zone, and the worst-zone summary is its
+        unmet-load hours."""
+        from hares import ZoneMetrics
+
+        dw = Dwelling.from_hpxml(
+            multizone_hpxml(),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=11,
+            zone_manifest=multizone_manifest(),
+            config=_base_config(
+                verbosity=0,
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=3600,
+                warmup=None,
+                master_seed=0,
+            ),
+        )
+        zones_by_key = {zone["key"]: zone for zone in dw.zones}
+        dw.initialize()
+        metrics = _run_metrics(dw.simulate())
+        assert_type(metrics.zone_metrics, dict[str, ZoneMetrics])
+        assert_type(metrics.worst_zone_unmet_load_hours, float | None)
+
+        assert list(metrics.zone_metrics) == ["attic", "living", "sunroom"]
+        for key, zone in metrics.zone_metrics.items():
+            assert isinstance(zone, ZoneMetrics)
+            assert zone.zone_key == key
+            assert zone.display_name == zones_by_key[key]["display_name"]
+            assert zone.floor_area_m2 == zones_by_key[key]["floor_area_m2"]
+            assert zone.is_conditioned == (zones_by_key[key]["conditioning"] == "conditioned")
+            assert math.isfinite(zone.mean_temp_c)
+            assert zone.min_temp_c <= zone.mean_temp_c <= zone.max_temp_c
+            assert zone.envelope_loads_kwh is not None
+
+        living = metrics.zone_metrics["living"]
+        assert living.is_conditioned is True
+        assert living.served_by_hvac is True
+        assert living.comfort_hours is not None
+        assert living.unmet_load_hours is not None
+        assert living.comfort_hours + living.unmet_load_hours == pytest.approx(1.0)
+        assert metrics.comfort_hours == pytest.approx(living.comfort_hours)
+        assert metrics.unmet_load_hours == pytest.approx(living.unmet_load_hours)
+        assert metrics.worst_zone_unmet_load_hours == living.unmet_load_hours
+
+        sunroom = metrics.zone_metrics["sunroom"]
+        assert sunroom.is_conditioned is False
+        assert sunroom.served_by_hvac is False
+        assert sunroom.comfort_hours is None
+        assert sunroom.unmet_load_hours is None
+        assert sunroom.unmet_heating_hours is None
+        assert sunroom.unmet_cooling_hours is None
+
+        attic = metrics.zone_metrics["attic"]
+        assert attic.comfort_hours is None
+        assert attic.unmet_load_hours is None
+        assert metrics.zone_metrics["living"] == metrics.zone_metrics["living"]
+        assert metrics.zone_metrics["living"] != metrics.zone_metrics["sunroom"]

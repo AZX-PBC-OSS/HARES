@@ -7,7 +7,16 @@ from pathlib import Path
 from typing import get_type_hints
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER
+from conftest import (
+    HARES_DEFAULTS,
+    HPXML,
+    ROOT,
+    SCHEDULE,
+    WEATHER,
+    multizone_hpxml,
+    multizone_manifest,
+    multizone_manifest_toml,
+)
 
 from hares import (
     DwellingBlueprint,
@@ -513,3 +522,59 @@ def test_gshp_wrappers_validate_build_and_step(
     assert active_samples, f"{active_unit} never ran its compressor"
     if active_unit == "GC":
         assert active_samples[0]["pump_power_kw"] > 0.0
+
+
+def test_blueprint_from_hpxml_zone_manifest_builds_the_same_multi_zone_home() -> None:
+    """``DwellingBlueprint.from_hpxml`` accepts an inline or mapping manifest
+    and its built dwelling exposes the same zone read-back and step keys."""
+    blueprint = DwellingBlueprint.from_hpxml(
+        multizone_hpxml(),
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=600,
+            warmup=None,
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=7,
+        zone_manifest=multizone_manifest_toml(),
+    )
+    model = blueprint.validate()
+    assert [(zone["id"], zone["name"], zone["volume_m3"]) for zone in model["zones"]] == [
+        (1, "Indoor", 181.227817),
+        (2, "Zone2", 90.613909),
+        (3, "Zone3", 127.425816075048),
+    ]
+
+    dwelling = blueprint.build()
+    assert [zone["display_name"] for zone in dwelling.zones] == [
+        "Living",
+        "Sunroom",
+        "attic",
+    ]
+    assert dwelling.zones[0]["key"] == "living"
+    dwelling.initialize()
+    step = dwelling.step()
+    assert [key for key in step if key.startswith("Temperature - ")] == [
+        "Temperature - Living (C)",
+        "Temperature - Sunroom (C)",
+        "Temperature - attic (C)",
+    ]
+
+    blueprint_mapping = DwellingBlueprint.from_hpxml(
+        multizone_hpxml(),
+        SCHEDULE,
+        WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=600,
+            warmup=None,
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=7,
+        zone_manifest=multizone_manifest(),
+    )
+    assert blueprint_mapping.validate() == model

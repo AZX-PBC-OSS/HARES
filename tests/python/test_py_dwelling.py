@@ -3,9 +3,14 @@
 import math
 from datetime import datetime
 from pathlib import Path
-from typing import Any, cast
+from typing import Any, assert_type, cast
 
 import pytest
+from conftest import (
+    multizone_hpxml,
+    multizone_manifest,
+    multizone_manifest_toml,
+)
 
 from hares import ElectricalService, ElectricalServiceName, SimulationConfig
 
@@ -1136,3 +1141,193 @@ class TestDuctSealingMutation:
             assert distribution is not None
             assert distribution["effective_duct_dse"] == 0.75
         assert dw.seal_all_ducts(dse=0.75) == 0
+
+
+class TestMultiZoneDwelling:
+    @pytest.mark.parametrize("form", ["path", "inline", "dict"])
+    def test_zone_manifest_forms_build_identical_multi_zone_dwelling(
+        self, form: str, tmp_path: Path
+    ) -> None:
+        """File paths, inline TOML strings, and dicts reach the same canonical
+        ZoneManifest schema on ``Dwelling.from_hpxml``: every form builds the
+        same zones, labels, and step keys."""
+        import json
+
+        from hares import Dwelling
+
+        if form == "path":
+            path = tmp_path / "manifest.json"
+            path.write_text(json.dumps(multizone_manifest()))
+            source: object = str(path)
+        elif form == "inline":
+            source = multizone_manifest_toml()
+        else:
+            source = multizone_manifest()
+        dw = Dwelling.from_hpxml(
+            multizone_hpxml(),
+            SCHEDULE,
+            WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=600,
+                warmup=None,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=3,
+            zone_manifest=source,  # pyright: ignore[reportArgumentType]  # per-form runtime input
+        )
+
+        assert dw.zones == [
+            {
+                "id": 1,
+                "key": "living",
+                "display_name": "Living",
+                "kind": "indoor",
+                "conditioning": "conditioned",
+                "floor_area_m2": 74.322432,
+                "volume_m3": 181.227817,
+                "legacy_alias": "Indoor",
+            },
+            {
+                "id": 2,
+                "key": "sunroom",
+                "display_name": "Sunroom",
+                "kind": "indoor",
+                "conditioning": "unconditioned",
+                "floor_area_m2": 37.161216,
+                "volume_m3": 90.613909,
+                "legacy_alias": None,
+            },
+            {
+                "id": 3,
+                "key": "attic",
+                "display_name": "attic",
+                "kind": "attic",
+                "conditioning": "unconditioned",
+                "floor_area_m2": 111.483648,
+                "volume_m3": 127.425816075048,
+                "legacy_alias": "Attic",
+            },
+        ]
+
+        dw.initialize()
+        step = dw.step()
+        assert [key for key in step if key.startswith("Temperature - ")] == [
+            "Temperature - Living (C)",
+            "Temperature - Sunroom (C)",
+            "Temperature - attic (C)",
+        ]
+        assert "Temperature - Zone_1 (C)" not in step
+
+    def test_doorway_only_multi_zone_uses_declared_zone_labels(self) -> None:
+        """A doorway to an unconditioned non-indoor zone activates the
+        multi-zone solver even with one indoor zone; its labels must not fall
+        back to the legacy single-zone naming rule."""
+        from hares import Dwelling, ParsedHpxml
+
+        hpxml_text = (ROOT / "tests/fixtures/hpxml/zones_spaces_v42.xml").read_text()
+        hpxml_text = hpxml_text.replace(
+            "<SiteType>suburban</SiteType>",
+            "<SiteType>suburban</SiteType><ShieldingofHome>normal</ShieldingofHome>",
+        )
+        hpxml = ParsedHpxml.from_text(
+            hpxml_text.replace(
+                "      <Enclosure>",
+                """      <Enclosure>
+        <AirInfiltration>
+          <AirInfiltrationMeasurement>
+            <SystemIdentifier id="AirInfiltrationMeasurement"/>
+            <HousePressure>50.0</HousePressure>
+            <BuildingAirLeakage>
+              <UnitofMeasure>ACH</UnitofMeasure>
+              <AirLeakage>3.0</AirLeakage>
+            </BuildingAirLeakage>
+            <InfiltrationVolume>3531.47</InfiltrationVolume>
+          </AirInfiltrationMeasurement>
+        </AirInfiltration>""",
+            )
+        )
+        dw = Dwelling.from_hpxml(
+            hpxml,
+            SCHEDULE,
+            WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=600,
+                warmup=None,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            zone_manifest={
+                "schema_version": 1,
+                "zones": [
+                    {
+                        "key": "living",
+                        "kind": "indoor",
+                        "conditioning": "conditioned",
+                        "display_name": "Living",
+                        "floor_area_m2": 40.0,
+                        "volume_m3": 100.0,
+                    },
+                    {
+                        "key": "attic",
+                        "kind": "attic",
+                        "conditioning": "unconditioned",
+                        "display_name": "Attic",
+                        "floor_area_m2": 20.0,
+                        "volume_m3": 50.0,
+                    },
+                ],
+                "doorways": [
+                    {
+                        "connection_id": "living-attic-door",
+                        "zone_a": "living",
+                        "zone_b": "attic",
+                        "width_m": 0.9,
+                        "height_m": 2.1,
+                        "open_fraction": 1.0,
+                    }
+                ],
+                "occupancy": [{"zone_key": "living", "share": 1.0}],
+            },
+        )
+
+        assert [zone["display_name"] for zone in dw.zones] == ["Living", "Attic"]
+        dw.initialize()
+        assert [key for key in dw.step() if key.startswith("Temperature - ")] == [
+            "Temperature - Living (C)",
+            "Temperature - Attic (C)",
+        ]
+
+    def test_single_zone_step_keys_use_canonical_labels(self) -> None:
+        """A legacy single-zone home emits the canonical ``Indoor`` and
+        ``Attic`` temperature keys, never the legacy ``Zone_1`` fallback."""
+        from hares import Dwelling, ZoneInfoDict
+
+        dw = Dwelling.from_hpxml(
+            HPXML,
+            SCHEDULE,
+            WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=600,
+                warmup=None,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=4,
+        )
+        zones = dw.zones
+        assert_type(zones, list[ZoneInfoDict])
+        assert [(zone["id"], zone["key"], zone["display_name"]) for zone in zones] == [
+            (1, "conditioned", "Indoor"),
+            (2, "attic", "Attic"),
+        ]
+        dw.initialize()
+        step = dw.step()
+        assert [key for key in step if key.startswith("Temperature - ")] == [
+            "Temperature - Indoor (C)",
+            "Temperature - Attic (C)",
+        ]
+        assert "Temperature - Zone_1 (C)" not in step

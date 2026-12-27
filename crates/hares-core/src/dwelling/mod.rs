@@ -27,6 +27,8 @@ mod synthetic;
 mod testing;
 mod warmup;
 mod warnings;
+mod zone_labels;
+pub use zone_labels::{ZoneLabelCache, ZoneLabelEntry, ZoneSummary};
 
 pub use warnings::{WarningLog, WarningLogSnapshot};
 
@@ -2025,6 +2027,11 @@ pub struct Dwelling {
     /// The blueprint the dwelling was built from: the shared parsed-input
     /// handles and the frozen state every build of the blueprint clones.
     blueprint: Arc<DwellingBlueprint>,
+    /// The dwelling-owned per-zone labels and precomputed temperature keys,
+    /// derived once from the building's `ZoneMap` at assembly. Output columns,
+    /// per-zone metrics, and Python step dictionaries read this one cache so
+    /// their zone labels agree.
+    zone_labels: Arc<ZoneLabelCache>,
     /// The resolved-parameter read-back: the parameters the physics
     /// actually uses, computed at assembly after defaults, autosizing and
     /// overrides and before warm-up. Read through
@@ -3747,6 +3754,11 @@ fn assemble_from_blueprint_with_seed(
     // the sorted building zone list. Ambiguous or missing role lookups fail
     // closed through `ZoneMap::require`.
     let zone_map = zone_role_map(&bp.building)?;
+    let zone_labels = Arc::new(ZoneLabelCache::from_zone_map(
+        &zone_map,
+        solvers.thermal.config().indoor_zone_id,
+        solvers.thermal.is_multi_zone(),
+    ));
 
     // Invariant: after zone map construction, verify that every Attic zone's
     // `vented` flag is consistent. By default (no `<Attics>` group in HPXML),
@@ -4221,6 +4233,7 @@ fn assemble_from_blueprint_with_seed(
         bldg_id: config.bldg_id,
         dwelling_id: next_dwelling_id(),
         blueprint: Arc::clone(bp),
+        zone_labels,
         resolved,
         electrical_service,
         hvac_stage_tables,
@@ -5164,6 +5177,46 @@ impl Dwelling {
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
+    }
+
+    /// The dwelling-owned zone label cache shared by output columns, metrics,
+    /// and the Python bindings. The handle is cheap to clone and immutable
+    /// after assembly because the zone roster is fixed at construction.
+    #[must_use]
+    pub fn zone_labels(&self) -> Arc<ZoneLabelCache> {
+        Arc::clone(&self.zone_labels)
+    }
+
+    /// The dwelling's zones as deterministic read-back metadata: canonical
+    /// identity, display label, space kind, conditioning, resolved floor area
+    /// and volume, and the primary legacy routing alias where one applies.
+    /// Ordered by ascending [`ZoneId`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] when a resolved zone is missing from the
+    /// label cache, which construction makes unreachable.
+    pub fn zones(&self) -> Result<Vec<ZoneSummary>> {
+        let mut zones = Vec::with_capacity(self.resolved.zones.len());
+        for zone in &self.resolved.zones {
+            let entry = self.zone_labels.entry(zone.id).ok_or_else(|| {
+                HaresError::InvalidState(format!(
+                    "zone {} is missing from the zone label cache",
+                    zone.id.0
+                ))
+            })?;
+            zones.push(ZoneSummary {
+                id: zone.id,
+                key: entry.key.0.clone(),
+                display_name: entry.label.clone(),
+                kind: entry.kind,
+                conditioning: entry.conditioning,
+                floor_area_m2: zone.floor_area_m2,
+                volume_m3: zone.volume_m3,
+                legacy_alias: entry.legacy_alias,
+            });
+        }
+        Ok(zones)
     }
 
     /// The live panel headroom from the current service, raw utility voltage,

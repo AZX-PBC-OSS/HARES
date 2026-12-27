@@ -1310,6 +1310,7 @@ pub(crate) struct DwellingConfigArgs<'a> {
     pub config: PySimulationConfig,
     pub bldg_id: i64,
     pub overrides: Option<&'a Bound<'a, PyDict>>,
+    pub zone_manifest: Option<hares_input::InputSource>,
     pub unexpected: Option<&'a Bound<'a, PyDict>>,
 }
 
@@ -1348,6 +1349,7 @@ impl PyDwellingConfig {
         bldg_id = 0,
         defaults = None,
         overrides = None,
+        zone_manifest = None,
         **unexpected,
     ))]
     // PyO3 #[new] constructor must match the Python API parameter list.
@@ -1360,6 +1362,7 @@ impl PyDwellingConfig {
         bldg_id: i64,
         defaults: Option<&Bound<'_, PyAny>>,
         overrides: Option<&Bound<'_, PyDict>>,
+        zone_manifest: Option<&Bound<'_, PyAny>>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
         let schedule = crate::py_blueprint::schedule_arg_maybe(schedule)?;
@@ -1388,6 +1391,7 @@ impl PyDwellingConfig {
             config,
             bldg_id,
             overrides,
+            zone_manifest: crate::py_inputs::zone_manifest_arg(zone_manifest)?,
             unexpected,
         })
     }
@@ -1408,6 +1412,15 @@ impl PyDwellingConfig {
             Some(path) => path.display().to_string(),
             None => "<weather content>".to_string(),
         }
+    }
+
+    /// The multi-zone manifest source's display form (`None` when absent).
+    #[getter]
+    pub fn zone_manifest(&self) -> Option<String> {
+        self.0
+            .zone_manifest
+            .as_ref()
+            .map(hares_input::InputSource::display)
     }
 
     #[getter]
@@ -1500,7 +1513,7 @@ impl PyDwellingConfig {
                 args.bldg_id,
                 None,
             ),
-            zone_manifest: None,
+            zone_manifest: args.zone_manifest,
         }))
     }
 
@@ -1518,6 +1531,7 @@ pub(crate) struct ConstructorInputs {
     pub schedule: Option<crate::py_inputs::ScheduleArg>,
     pub weather: crate::py_inputs::WeatherArg,
     pub defaults: crate::py_inputs::DefaultsArg,
+    pub zone_manifest: Option<hares_input::InputSource>,
     pub generation: Option<hares_input::ScheduleGeneration>,
 }
 
@@ -1550,6 +1564,7 @@ pub(crate) fn resolve_args(
         schedule: args.schedule.clone(),
         weather: args.weather.clone(),
         defaults: args.defaults.clone(),
+        zone_manifest: args.zone_manifest.clone(),
         generation: Some(generation),
     };
     let config = PyDwellingConfig::from_args(args)?.0;

@@ -422,6 +422,54 @@ impl DefaultsArg {
     }
 }
 
+/// The `zone_manifest` argument: a file path, inline TOML/JSON content, a
+/// mapping normalized to JSON, or `None`.
+///
+/// A mapping crosses as canonical JSON text through the same `ZoneManifest`
+/// serde schema the Rust config path parses, so unknown keys and malformed
+/// values fail closed with the parser's own error. A plain string is a file
+/// path unless it is not an existing file and reads as inline content
+/// (leading JSON object/array, a newline, or a TOML `key = value`).
+pub(crate) fn zone_manifest_arg(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<InputSource>> {
+    let Some(obj) = obj else {
+        return Ok(None);
+    };
+    if obj.is_none() {
+        return Ok(None);
+    }
+    if obj.cast::<PyDict>().is_ok() {
+        let value = python_to_json_value(obj)?;
+        let text = serde_json::to_string(&value).map_err(|err| {
+            PyValueError::new_err(format!("zone_manifest could not be serialized: {err}"))
+        })?;
+        return validated_zone_manifest_text(text).map(Some);
+    }
+    let text: String = obj.extract().map_err(|_| {
+        PyValueError::new_err(
+            "zone_manifest must be a path, inline TOML/JSON string, dict, or None",
+        )
+    })?;
+    let trimmed = text.trim_start();
+    let is_inline = trimmed.starts_with('{')
+        || trimmed.starts_with('[')
+        || text.contains('\n')
+        || trimmed.contains('=');
+    if is_inline && !std::path::Path::new(&text).is_file() {
+        validated_zone_manifest_text(text).map(Some)
+    } else {
+        Ok(Some(InputSource::Path(text.into())))
+    }
+}
+
+/// Validate an in-memory manifest text through the canonical `ZoneManifest`
+/// schema before it is recorded, so a malformed mapping or inline string
+/// fails immediately with the parser's typed error rather than surfacing
+/// later during construction.
+fn validated_zone_manifest_text(text: String) -> PyResult<InputSource> {
+    hares_input::parse_zone_manifest_str(&text, "the zone manifest").map_err(to_py_err)?;
+    Ok(InputSource::Text(text.into()))
+}
+
 /// The `hpxml` argument: a path string or a `ParsedHpxml`.
 pub(crate) fn hpxml_arg(obj: &Bound<'_, PyAny>) -> PyResult<HpxmlArg> {
     if let Ok(handle) = obj.extract::<PyRef<'_, PyParsedHpxml>>() {

@@ -9,10 +9,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import pytest
+import tomli_w
 from skip_gate import pytest_addoption, pytest_configure  # noqa: F401  (hooks)
 
 if TYPE_CHECKING:
-    from hares import Battery, Dwelling, ParsedDefaults, ReportSpec, SimulationConfig
+    from hares import Battery, Dwelling, ParsedDefaults, ParsedHpxml, ReportSpec, SimulationConfig
+    from hares._hares_types import ZoneManifestDict
 
 # Every test runs off the network unless marked ``network`` (offline_guard).
 pytest_plugins = ["offline_guard_plugin", "pytester"]
@@ -173,6 +175,82 @@ def reports_for(verbosity: int = 0, csv_path: str | None = None) -> list[ReportS
             ReportSpec("file", Selection.verbosity(max(verbosity, 0)), Destination.csv(csv_path))
         )
     return reports
+
+
+MULTIZONE_HPXML = ROOT / "data" / "examples" / "BEopt_example.xml"
+
+
+def multizone_hpxml() -> ParsedHpxml:
+    """The BEopt example home with its ventilation fan bound to the
+    manifest's conditioned host zone, ready for a multi-zone manifest."""
+    from hares import ParsedHpxml
+
+    text = MULTIZONE_HPXML.read_text()
+    fan = "<SystemIdentifier id='WholeVentilationFan'/>"
+    assert text.count(fan) == 1, "the fixture declares one whole-house ventilation fan"
+    patched = text.replace(fan, fan + '<AttachedToZone idref="living"/>')
+    return ParsedHpxml.from_text(patched)
+
+
+def multizone_manifest() -> ZoneManifestDict:
+    """A valid two-indoor-zone manifest over the BEopt example home: a
+    conditioned living zone, a floating unconditioned sunroom, an explicit
+    partition and open doorway, HVAC bindings, and occupancy shares."""
+    return {
+        "schema_version": 1,
+        "zones": [
+            {
+                "key": "living",
+                "kind": "indoor",
+                "conditioning": "conditioned",
+                "display_name": "Living",
+                "floor_area_m2": 74.322432,
+                "volume_m3": 181.227817,
+                "heating_setpoint_c": 20.0,
+                "cooling_setpoint_c": 27.0,
+            },
+            {
+                "key": "sunroom",
+                "kind": "indoor",
+                "conditioning": "unconditioned",
+                "display_name": "Sunroom",
+                "floor_area_m2": 37.161216,
+                "volume_m3": 90.613909,
+            },
+        ],
+        "partitions": [
+            {
+                "id": "living-sunroom-partition",
+                "zone_a": "living",
+                "zone_b": "sunroom",
+                "area_m2": 12.0,
+                "r_value_m2_k_w": 0.65,
+            }
+        ],
+        "doorways": [
+            {
+                "connection_id": "living-sunroom-door",
+                "zone_a": "living",
+                "zone_b": "sunroom",
+                "width_m": 0.9,
+                "height_m": 2.1,
+                "open_fraction": 1.0,
+            }
+        ],
+        "hvac_bindings": [
+            {"equipment": "ASHP Heater", "zone_key": "living"},
+            {"equipment": "ASHP Cooler", "zone_key": "living"},
+        ],
+        "occupancy": [
+            {"zone_key": "living", "share": 0.7},
+            {"zone_key": "sunroom", "share": 0.3},
+        ],
+    }
+
+
+def multizone_manifest_toml() -> str:
+    """The inline TOML form of :func:`multizone_manifest`."""
+    return tomli_w.dumps(multizone_manifest())
 
 
 def as_float(value: object, what: str = "value") -> float:

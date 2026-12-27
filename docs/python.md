@@ -392,7 +392,12 @@ column and, for each nullable variable, a `<name> [valid steps]` column
 counting the steps that contributed a value.
 
 `step()`'s dict carries `"timestamp"` as a naive `datetime` equal to the
-row's `Time`. A schedule row maps to a step by the step's local time of
+row's `Time`. Per-zone temperatures ride the step dict under
+`"Temperature - {label} (C)"` using the dwelling's ZoneMap labels: legacy
+single-zone homes keep `Indoor`, `Attic`, and `Zone_N`, and multi-zone
+homes use each zone's unique display name or canonical key; `Dwelling.step`,
+the batch step, and `SteppableFleet.step` share the same dwelling-owned
+label cache. A schedule row maps to a step by the step's local time of
 year divided by the step length, over a 365-day year: dates after
 February 28 in a leap year take their non-leap ordinal. The local time
 is the step's civil time under the run's resolved daylight-saving rule:
@@ -480,10 +485,13 @@ name; a unit that names none fails when the dwelling is built.
 
 ## Resolved zone metadata
 
-Every dwelling read-back names its zones the same way, so a consumer can
-tell conditioned living zones from unconditioned spaces (attics, garages,
-foundations) without re-deriving the rule. `Dwelling.resolved_model()` and
-`DwellingBlueprint.validate()` carry a `zones` list sorted by ascending
+The resolved, environment, and telemetry read-backs name their zones the
+same way, so a consumer can tell conditioned living zones from
+unconditioned spaces (attics, garages, foundations) without re-deriving the
+rule. The output-label and step-key read-back is `Dwelling.zones`, described
+under "Multi-zone configuration and read-back" below.
+`Dwelling.resolved_model()` and `DwellingBlueprint.validate()` carry a
+`zones` list sorted by ascending
 zone id, one entry per zone with its `id`, canonical `name`
 (`"Indoor"` for the conditioned zone, `"Zone<N>"` otherwise), `zone_type`
 label, `is_conditioned` flag, assembled `volume_m3` and resolved
@@ -492,14 +500,46 @@ declares nor derives one). The same identity
 rides `Dwelling.latest_env()["zones"]` (`zone_type` and `is_conditioned`
 looked up by id from the resolved model) and `Telemetry.zone()`, whose
 `ids`, `zone_types` and `is_conditioned` vectors align index-for-index
-with `names` and the per-zone `temperature_c`. A conditioned attic,
-garage or foundation merges into the conditioned zone at parse, so only
-the `Conditioned` zone type reports `is_conditioned == True`. Every
+with `names` and the per-zone `temperature_c`. HPXML parsing merges a
+conditioned attic, garage or foundation into the conditioned zone; an
+explicitly modelled manifest zone instead reports its own conditioning,
+independently of its `zone_type`. Every
 configured inter-zone doorway is reported under
 `resolved_model()["doorways"]` with its `connection_id`, modelled `zone_a`
 and `zone_b` zone ids, and the resolved design-day `sizing_open_fraction`
 (`0.0` for a closeable interior door, the declared fraction for a permanent
 archway, or the explicit override).
+
+## Multi-zone configuration and read-back
+
+`DwellingConfig`, `Dwelling.from_hpxml`, and `DwellingBlueprint.from_hpxml`
+accept a `zone_manifest` keyword carrying a manifest file path, inline
+TOML/JSON text, or a `ZoneManifestDict` mapping (`schema_version = 1`).
+Mappings and inline text are validated through the same canonical
+`ZoneManifest` schema as the Rust config path, so unknown keys, unsupported
+schema versions, duplicate zones, dangling references, and non-finite
+geometry fail closed with `ValueError` (`HaresConfigError` for manifest
+parser and assembly errors); an inline or mapping manifest fails at
+construction, while a path is parsed with the dwelling's inputs.
+The `DwellingConfig.zone_manifest` getter reports the retained source
+(path, or `<content text>` for inline/mapping input).
+
+`Dwelling.zones` returns one `ZoneInfoDict` per modelled zone in ascending
+zone-id order: `id`, canonical `key`, the `display_name` used in output
+columns and step keys, `kind`, `conditioning`, resolved `floor_area_m2`,
+assembled `volume_m3`, and the primary legacy routing `legacy_alias` where
+one applies (`None` for a floating unconditioned indoor zone).
+`RunMetrics.zone_metrics` maps canonical zone key to `ZoneMetrics` records
+(mean/min/max temperature, floor area, conditioning and HVAC service flags,
+per-axis comfort and unmet hours, and per-zone envelope loads);
+`RunMetrics.worst_zone_unmet_load_hours` is the largest eligible
+conditioned zone's unmet-load hours. Floating unconditioned indoor zones,
+attic/garage/foundation spaces without setpoints report `None` band metrics
+and are excluded from the dwelling summaries. `FleetResult.zone_metrics`
+nests the same per-zone records by building id and zone key for homes that
+requested metrics, without changing the `homes`, `aggregate`, or
+`covered_weight` tables. Reading it with duplicate building ids carrying
+metrics raises `ValueError` rather than silently dropping one home's records.
 
 
 ## Ground-coupled foundations

@@ -8,10 +8,19 @@ defaults, and the validation the TOML path runs runs here too.
 import inspect
 import re
 import tomllib
-from typing import Any, cast
+from typing import Any, assert_type, cast
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, REMOVED_SITE_KEYWORD_MESSAGES, SCHEDULE, WEATHER
+from conftest import (
+    HARES_DEFAULTS,
+    HPXML,
+    REMOVED_SITE_KEYWORD_MESSAGES,
+    SCHEDULE,
+    WEATHER,
+    multizone_hpxml,
+    multizone_manifest,
+    multizone_manifest_toml,
+)
 
 from hares import (
     Destination,
@@ -1336,6 +1345,85 @@ class TestNaturalVentilationConfig:
     def test_unknown_keyword_is_a_type_error(self):
         with pytest.raises(TypeError, match="not_a_field"):
             NaturalVentilationConfig(not_a_field=1.0)
+
+    def test_dwelling_config_zone_manifest_accepts_path_inline_and_dict(self, tmp_path):
+        """The record-based config accepts every manifest source form, reports
+        the retained source, and builds the same multi-zone fleet home."""
+        import json
+
+        from hares import SteppableFleet
+
+        config = SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=600,
+            warmup=None,
+        )
+        path = tmp_path / "manifest.json"
+        path.write_text(json.dumps(multizone_manifest()))
+        for form, expected in [
+            (str(path), str(path)),
+            (multizone_manifest_toml(), "<content text>"),
+            (multizone_manifest(), "<content text>"),
+        ]:
+            cfg = DwellingConfig(
+                multizone_hpxml(),
+                SCHEDULE,
+                WEATHER,
+                config=config,
+                defaults=str(HARES_DEFAULTS),
+                bldg_id=9,
+                zone_manifest=form,
+            )
+            assert cfg.zone_manifest == expected
+            assert_type(cfg.zone_manifest, str | None)
+            fleet = SteppableFleet.from_configs([cfg], n_threads=0)
+            assert fleet.build_errors == []
+            step = fleet.step()[0].get("result")
+            assert step is not None
+            assert [key for key in step if key.startswith("Temperature - ")] == [
+                "Temperature - Living (C)",
+                "Temperature - Sunroom (C)",
+                "Temperature - attic (C)",
+            ]
+
+    def test_zone_manifest_unknown_key_fails_closed(self):
+        """A manifest mapping with an unknown key crosses the same
+        deny_unknown_fields schema as the Rust config path and raises a
+        typed configuration error naming the field."""
+        bad = cast(
+            "Any",
+            {**multizone_manifest(), "unexpected_key": 1},
+        )
+        with pytest.raises(ValueError, match="unknown field.*unexpected_key"):
+            DwellingConfig(
+                multizone_hpxml(),
+                SCHEDULE,
+                WEATHER,
+                config=SimulationConfig(start_time=START, duration=3600, warmup=None),
+                defaults=str(HARES_DEFAULTS),
+                zone_manifest=bad,
+            )
+        with pytest.raises(ValueError, match="unknown field.*unexpected_key"):
+            Dwelling.from_hpxml(
+                multizone_hpxml(),
+                SCHEDULE,
+                WEATHER,
+                config=SimulationConfig(start_time=START, duration=3600, warmup=None),
+                defaults=str(HARES_DEFAULTS),
+                zone_manifest=bad,
+            )
+
+    def test_zone_manifest_wrong_type_names_the_accepted_forms(self):
+        with pytest.raises(ValueError, match="path, inline TOML/JSON string, dict"):
+            Dwelling.from_hpxml(
+                multizone_hpxml(),
+                SCHEDULE,
+                WEATHER,
+                config=SimulationConfig(start_time=START, duration=3600, warmup=None),
+                defaults=str(HARES_DEFAULTS),
+                zone_manifest=cast("Any", 123),
+            )
 
     def test_dwelling_constructor_refuses_the_override_supplied_twice(self):
         with pytest.raises(ValueError, match="natural_ventilation.*twice"):
