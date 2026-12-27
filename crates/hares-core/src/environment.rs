@@ -2408,10 +2408,31 @@ impl EnvironmentManager {
         clock: &SimClock,
         weather: Option<ResolvedWeatherTick>,
     ) -> Result<(), HaresError> {
+        self.update_in_place_preserving_zones_inner(state, clock, weather, false)
+    }
+
+    /// [`Self::update_in_place_preserving_zones`] at the assembly baseline:
+    /// external weather evaluates its assembly-only initial tick (or the
+    /// documented baseline) and a file-backed source reads step 0.
+    pub(crate) fn update_initial_in_place_preserving_zones(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+    ) -> Result<(), HaresError> {
+        self.update_in_place_preserving_zones_inner(state, clock, None, true)
+    }
+
+    fn update_in_place_preserving_zones_inner(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+        weather: Option<ResolvedWeatherTick>,
+        initial: bool,
+    ) -> Result<(), HaresError> {
         if state.zones.is_empty() {
             state.zones.extend_from_slice(&self.zones);
         }
-        self.update_in_place_inner(state, clock, weather, false)
+        self.update_in_place_inner(state, clock, weather, initial)
     }
 
     /// Resolve a [`WeatherTick`] with this manager's site elevation and sky

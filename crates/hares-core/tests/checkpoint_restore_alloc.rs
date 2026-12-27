@@ -781,6 +781,61 @@ fn kiva_json_validation_allocates_nothing_and_serialization_allocates_only_the_o
     );
 }
 
+/// A recorded tick is part of the serialized payload, so both codecs must
+/// include it when presizing their output buffers.
+#[test]
+fn tick_checkpoint_serialization_allocates_only_output_buffers() {
+    let mut checkpoint = kiva_checkpoint("base-hvac-multiple.xml", BASE_KIVA_SIM_TOML, 2);
+    checkpoint.last_external_weather = Some(
+        hares_input::WeatherTick::new(
+            1_700_000_000,
+            12.345678901234567,
+            0.1234567890123456,
+            320.123_456_789_012_3,
+            410.123_456_789_012_3,
+            85.12345678901234,
+            3.1234567890123456,
+        )
+        .with_pressure_kpa(98.76543210987654)
+        .with_dew_point_c(-1.2345678901234567)
+        .with_sky_temp_c(-15.234567890123456)
+        .with_opaque_sky_cover(3.1234567890123456),
+    );
+
+    let expected_json = checkpoint
+        .to_json_bytes()
+        .expect("warm up JSON serialization");
+    let expected_postcard = checkpoint
+        .to_postcard_payload()
+        .expect("warm up postcard serialization");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let json = checkpoint
+        .to_json_bytes()
+        .expect("serialize tick checkpoint to JSON");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "JSON serialization allocated {} times after warm-up; expected only the output Vec",
+        after - before
+    );
+    assert_eq!(json, expected_json);
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let postcard = checkpoint
+        .to_postcard_payload()
+        .expect("serialize tick checkpoint to postcard");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "postcard serialization allocated {} times after warm-up; expected only the output Vec",
+        after - before
+    );
+    assert_eq!(postcard, expected_postcard);
+}
+
 /// Report-carrying checkpoints add row streams whose size varies with the
 /// dwelling's report columns as well as its equipment; the same capacity tiers
 /// must cover both codecs in one allocation.

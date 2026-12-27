@@ -357,6 +357,21 @@ The +6°F offset accounts for ground buffering above outdoor average.
 
 ---
 
+## External Weather Ticks and Checkpoints
+
+A file-free dwelling built with `WeatherInput::External` and a file-backed
+dwelling stepped with a one-shot `WeatherTick` record the raw tick that drove
+the most recent completed step in `DwellingCheckpoint::last_external_weather`,
+including any authoritative optional fields such as `dew_point_c`. Restore
+re-evaluates that historical tick at the preceding step to rebuild
+`latest_env` bitwise, and a following file-driven step clears the field. The
+recorded tick is never reused as the next step's runtime input: an
+external-weather dwelling still requires a fresh tick matching the current UTC
+epoch on every step. `restore_building_state` resets to the step-0 baseline
+and clears the recorded tick.
+
+---
+
 ## Source Files
 
 | File | Purpose |

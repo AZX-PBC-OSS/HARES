@@ -2273,6 +2273,12 @@ pub struct Dwelling {
     /// heater autosizing sizes against this reference.
     initial_mains_temp_c: f64,
     latest_env: EnvironmentState,
+    /// The raw weather tick that drove the most recently completed step, or
+    /// `None` when that step read the weather file. Saved as the
+    /// checkpoint's `last_external_weather` so a restore can re-evaluate the
+    /// historical tick and rebuild `latest_env` at the previous step; it is
+    /// never reused as the next step's runtime input.
+    last_external_weather: Option<WeatherTick>,
     /// The finished run's result, `Some` from the first `finish()` on:
     /// every later `finish()` returns the same Arc, and a step past it is
     /// a typed error.
@@ -4344,6 +4350,7 @@ fn assemble_from_blueprint_with_seed(
         initial_thermal_state,
         initial_mains_temp_c,
         latest_env: initial_env,
+        last_external_weather: None,
         run_result: None,
         tariff_record: None,
         script: None,
@@ -8077,6 +8084,10 @@ impl Dwelling {
         let result = StepPipeline::default().run(self, record_output, prepared_weather, out);
         self.warnings.set_step(None);
         if result.is_ok() {
+            // Only a committed step records the tick that drove it; a
+            // file-driven step clears the previous step's tick so a restore
+            // reads the file for the history step.
+            self.last_external_weather = weather;
             self.refresh_resolved_der_priorities();
         }
         result

@@ -272,12 +272,17 @@ use serde::{Deserialize, Serialize};
 /// same-shaped domain reordering fails closed. Checkpoints written by v40 and
 /// older builds are rejected by the version gate.
 ///
-/// v42: the thermal snapshot (schema v11) carries the step-start frozen
-/// doorway mixing records and the per-zone mechanical ventilation forced
-/// flows sorted by zone, and the metrics plan/accumulator section carries
-/// per-zone inputs and per-zone accumulators, so multi-zone runs resume with
-/// identical doorway exchange, per-zone ventilation flows, per-zone metrics,
-/// and first post-restore ideal capacities. Checkpoints written by v41 and
+/// v42: the checkpoint carries `last_external_weather`, the raw weather tick
+/// that drove the most recently completed step when that step was tick-driven
+/// or read an external-weather source. A restore re-evaluates the recorded
+/// tick to rebuild `latest_env` at the previous step bitwise; it is never
+/// reused as the next step's runtime input. The thermal snapshot (schema v11)
+/// carries the step-start frozen doorway mixing records and the per-zone
+/// mechanical ventilation forced flows sorted by zone, and the metrics
+/// plan/accumulator section carries per-zone inputs and per-zone accumulators,
+/// so multi-zone runs resume with identical doorway exchange, per-zone
+/// ventilation flows, per-zone metrics, and first post-restore ideal
+/// capacities. Checkpoints written by v41 and
 /// older builds are rejected by the version gate.
 pub const CHECKPOINT_VERSION: u32 = 42;
 
@@ -421,6 +426,17 @@ pub struct DwellingCheckpoint {
     /// `Dwelling::set_occupancy_multiplier`. Restored by `load_checkpoint`;
     /// a building-only restore keeps the new segment's default.
     pub occupancy_multiplier: f64,
+    /// The raw weather tick that drove the most recently completed step, or
+    /// `None` when that step read the weather file. A restore re-evaluates
+    /// this historical tick to rebuild `latest_env` at `timestep_index - 1`;
+    /// it is never reused as a future step's runtime input. A file-driven
+    /// step clears it, and a run-start checkpoint with warm-up disabled
+    /// carries `None`. The optional authoritative fields are stored verbatim,
+    /// including `dew_point_c`, and validated by [`WeatherTick::validate`].
+    ///
+    /// [`WeatherTick::validate`]: hares_input::WeatherTick::validate
+    #[serde(default)]
+    pub last_external_weather: Option<hares_input::WeatherTick>,
 }
 
 /// One report's checkpoint section: its name and its recorder's row
@@ -1152,6 +1168,11 @@ impl DwellingCheckpoint {
                 check_finite_lazy!(value, "billing_summaries[{index}].{field}");
             }
         }
+        if let Some(tick) = &self.last_external_weather {
+            tick.validate().map_err(|err| {
+                HaresError::InvalidState(format!("checkpoint last_external_weather: {err}"))
+            })?;
+        }
         Ok(())
     }
 
@@ -1402,6 +1423,14 @@ impl DwellingCheckpoint {
                         .saturating_add(45),
                 )
             });
+        // A populated tick, its JSON field name, and the longest round-trip
+        // float representations fit within this fixed allowance. The `None`
+        // tag is covered by the fixed-section allowance below.
+        estimate = estimate.add(if self.last_external_weather.is_some() {
+            512
+        } else {
+            0
+        });
         estimate.value().saturating_add(80).saturating_add(warnings)
     }
 
@@ -1598,6 +1627,14 @@ impl DwellingCheckpoint {
                         .saturating_add(14),
                 )
             });
+        // Postcard carries a populated tick in 93 bytes: one option tag, one
+        // i64 timestamp, six required f64 fields, and four optional f64
+        // fields with their tags. Round up to the same small fixed allowance.
+        estimate = estimate.add(if self.last_external_weather.is_some() {
+            96
+        } else {
+            0
+        });
         estimate.value().saturating_add(8).saturating_add(warnings)
     }
 
@@ -1692,7 +1729,8 @@ impl DwellingCheckpoint {
         Ok(checkpoint)
     }
 
-    /// Deserialize a checkpoint from JSON bytes, gating on `format_version`.
+    /// Deserialize a checkpoint from JSON bytes, gating on `format_version`
+    /// and the same content invariants as [`Self::from_postcard_payload`].
     ///
     /// The document is parsed directly into `Self` first so the common
     /// valid-restore path scans the payload once. When that parse fails, a
@@ -1716,6 +1754,7 @@ impl DwellingCheckpoint {
                         checkpoint.format_version, CHECKPOINT_VERSION
                     )));
                 }
+                checkpoint.validate_for_json()?;
                 Ok(checkpoint)
             }
             Err(parse_err) => match serde_json::from_slice::<FormatProbe>(json_bytes) {
@@ -2156,6 +2195,13 @@ mod tests {
                 pending_dropped: 8,
             },
             occupancy_multiplier: 0.75,
+            last_external_weather: Some(
+                hares_input::WeatherTick::new(1_700_000_000, 12.5, 0.4, 320.0, 410.0, 85.0, 3.2)
+                    .with_pressure_kpa(98.75)
+                    .with_dew_point_c(-1.25)
+                    .with_sky_temp_c(-15.0)
+                    .with_opaque_sky_cover(3.0),
+            ),
         }
     }
 
@@ -2426,6 +2472,58 @@ mod tests {
     }
 
     #[test]
+    fn validate_for_json_rejects_invalid_last_external_weather() {
+        let valid = || hares_input::WeatherTick::new(1_700_000_000, 10.0, 0.5, 0.0, 0.0, 0.0, 2.0);
+        let mut cp = populated_checkpoint();
+        cp.last_external_weather = Some(valid());
+        cp.validate_for_json()
+            .expect("a physically valid recorded tick validates");
+
+        for (label, tick) in [
+            (
+                "non-finite dry bulb",
+                hares_input::WeatherTick::new(1_700_000_000, f64::NAN, 0.5, 0.0, 0.0, 0.0, 2.0),
+            ),
+            ("dew point above dry bulb", valid().with_dew_point_c(25.0)),
+            (
+                "out-of-range wind speed",
+                hares_input::WeatherTick::new(1_700_000_000, 10.0, 0.5, 0.0, 0.0, 0.0, 61.0),
+            ),
+        ] {
+            cp.last_external_weather = Some(tick);
+            let err = cp
+                .validate_for_json()
+                .expect_err("an invalid recorded tick must be rejected");
+            assert!(
+                err.to_string().contains("last_external_weather"),
+                "{label}: the error names the field: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn deserialize_gated_rejects_invalid_last_external_weather() {
+        let mut cp = populated_checkpoint();
+        cp.last_external_weather = Some(hares_input::WeatherTick::new(
+            1_700_000_000,
+            10.0,
+            0.5,
+            0.0,
+            0.0,
+            0.0,
+            61.0,
+        ));
+        let json = serde_json::to_vec(&cp).expect("serialize the malformed checkpoint");
+
+        let err = DwellingCheckpoint::deserialize_gated(&json)
+            .expect_err("the JSON decoder rejects an invalid recorded tick");
+        assert!(
+            err.to_string().contains("last_external_weather"),
+            "the error names the invalid field: {err}"
+        );
+    }
+
+    #[test]
     fn validate_for_json_rejects_non_finite_ground_domain_state() {
         let finite_ground = || {
             vec![hares_envelope::GroundDomainSnapshot {
@@ -2498,6 +2596,14 @@ mod tests {
             Some(0.4),
             "the runtime open-fraction override survives the round trip"
         );
+        assert_eq!(
+            loaded
+                .last_external_weather
+                .expect("the tick survives")
+                .dew_point_c,
+            Some(-1.25),
+            "the authoritative dew point survives the checkpoint round trip verbatim"
+        );
     }
 
     #[test]
@@ -2536,6 +2642,7 @@ mod tests {
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
+            last_external_weather: None,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2583,6 +2690,7 @@ mod tests {
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
+            last_external_weather: None,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2813,6 +2921,7 @@ mod tests {
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
+            last_external_weather: None,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2879,6 +2988,7 @@ mod tests {
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
+            last_external_weather: None,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -3706,6 +3816,7 @@ occupancy = 0.0
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
+            last_external_weather: None,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -3759,6 +3870,7 @@ occupancy = 0.0
             },
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
+            last_external_weather: None,
         };
 
         let path = std::path::PathBuf::from("/nonexistent-dir-xyz/cp.json");
