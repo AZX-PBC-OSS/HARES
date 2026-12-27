@@ -865,6 +865,11 @@ pub fn apply_window_optical_patch(
         PreparedOverhang::Unchanged => {}
         PreparedOverhang::Clear => {
             window.overhang = None;
+            // HPXML's zero-depth form retains the aperture for natural
+            // ventilation while surface geometry returns to the default height.
+            if let Some(WindowHeight::Overhang(height)) = window.height {
+                window.height = Some(WindowHeight::NonPositiveOverhang(height));
+            }
         }
         PreparedOverhang::Install {
             geometry,
@@ -873,6 +878,10 @@ pub fn apply_window_optical_patch(
             window.overhang = Some(geometry);
             if let Some(height) = height_override {
                 window.height = Some(WindowHeight::Configured(height));
+            } else if let Some(WindowHeight::NonPositiveOverhang(height)) = window.height {
+                // A positive-depth overhang makes the retained aperture the
+                // surface-geometry height instead of the no-overhang default.
+                window.height = Some(WindowHeight::Overhang(height));
             }
         }
     }
@@ -2622,6 +2631,47 @@ mod tests {
             length_ft_to_m(DEFAULT_WINDOW_HEIGHT_FT).to_bits()
         );
         assert_eq!(record.height, None);
+    }
+
+    #[test]
+    fn overhang_changes_update_height_provenance_without_losing_aperture_height() {
+        let aperture_height_m = 2.25;
+        let mut record = window_record("win");
+        record.height = Some(WindowHeight::NonPositiveOverhang(aperture_height_m));
+        let install = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.8,
+                top_offset_m: 0.1,
+                height_m: None,
+            }),
+            ..EnvelopePatch::default()
+        };
+        apply_window_optical_patch(&mut record, &install).expect("overhang installs");
+        assert_eq!(
+            record.overhang.expect("overhang installed").height_m(),
+            aperture_height_m
+        );
+        assert_eq!(
+            record.height,
+            Some(WindowHeight::Overhang(aperture_height_m)),
+            "a positive-depth retrofit must make the existing aperture visible to surface geometry"
+        );
+
+        let clear = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch::default()),
+            ..EnvelopePatch::default()
+        };
+        apply_window_optical_patch(&mut record, &clear).expect("overhang clears");
+        assert!(record.overhang.is_none());
+        assert_eq!(
+            record.height,
+            Some(WindowHeight::NonPositiveOverhang(aperture_height_m)),
+            "clearing must retain the aperture while restoring its no-overhang provenance"
+        );
+        assert_eq!(
+            record.height.map(WindowHeight::metres),
+            Some(aperture_height_m)
+        );
     }
 
     // -- Infiltration and patch wiring ---------------------------------------
