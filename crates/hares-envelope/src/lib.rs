@@ -69,7 +69,8 @@ pub use thermal_solver::{
     InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
     InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
     MechanicalVentilationParams, MixingSnapshotRecord, NaturalVentilationConfig,
-    NaturalVentilationPolicy, StateSpaceWiring, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase,
-    ThermalSnapshot, ThermalSolver, ThermalSolverConfig, ThermalSolverError,
-    VentilationRosterUpdate, WindowSolarProperties, ZoneEnvelopeGains, ZoneSensibleBreakdown,
+    NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
+    THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
+    ThermalSolverConfig, ThermalSolverError, VentilationRosterUpdate, WindowSolarProperties,
+    ZoneEnvelopeGains, ZoneSensibleBreakdown,
 };

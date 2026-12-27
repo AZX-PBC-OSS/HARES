@@ -3301,10 +3301,25 @@ first models a different case; the second expresses the off-state as a
 temperature the case does not declare and silently changes behaviour
 when a case's zone exceeds it.
 
+The combination mode: ASHRAE 140 Section 7.2.2.1.5 specifies the fan flow
+"in addition to specified infiltration", so the fixture's
+`[ventilation] combination = "additive"` selects
+`ScheduledVentilationCombination::Additive`: the unbalanced airflow term is
+`(q_inf + q_nat) + q_forced` (0.4731 + 0.0180 = 0.4911 m3/s for Cases 650
+and 950, 3.73 percent above the quadrature `sqrt(0.0180^2 + 0.4731^2) =
+0.47344 m3/s`). The field is optional and defaults to
+`ScheduledVentilationCombination::Quadrature`, the OCHRE Pythagorean
+combination every fixture without the key keeps bitwise. The combination is
+separate from `MechanicalVentilationParams::balanced`, which owns ERV/HRV
+recovery balance: a balanced system always uses the recovery form
+`(q_inf + q_nat) + q_forced * (1 - recovery)`, whatever the combination
+field says. Under `Additive` the component flows stay unscaled, so
+`h_infiltration_w_k + h_natural_w_k + h_forced_sensible_w_k` still equals
+`h_inf_w_k`.
+
 Source: ANSI/ASHRAE 140-2017 (as amended) Sections 5.2.2.1.5.1.1,
-5.2.2.1.5.2 and Table 5-160; the engine's ventilation combination is
-unchanged (the OCHRE quadrature for an unbalanced fan,
-`docs/thermal-envelope-solver.md`).
+5.2.2.1.5.2 and Table 5-160, and Section 7.2.2.1.5's additive night
+ventilation combination; `docs/thermal-envelope-solver.md`.
 
 ## The envelope's RC split resolves every layer at three sub-layers per diurnal penetration depth
 
@@ -3700,7 +3715,12 @@ the retained airflow density without re-discretizing the variants or
 replacing the live thermal or ground-domain state. The thermal snapshot
 carries the live roster's shared balance and direction as well as its flows
 and recovery efficiencies, so restoring after a live roster change resumes
-the written configuration rather than the rebuilding solver's defaults.
+the written configuration rather than the rebuilding solver's defaults. For
+the thermal state the combination mode (`ScheduledVentilationCombination::Additive`
+or the default quadrature) enters through `h_inf_w_k`: the coupling subtracts
+the variant's baked fan conductance from it, so the additive total is carried
+as the variant plus the residual with no double-counting, and the component
+conductances still partition it.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +

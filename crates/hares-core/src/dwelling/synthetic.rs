@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use hares_envelope::ScheduledVentilationCombination;
 use hares_input::{
     Building, ColumnAggregation, PressureSource, ScheduleColumn, ScheduleTimeSeries,
     ScheduleTimestampOrigin, SimulationConfig, WeatherDstDates, WeatherMeta, WeatherTimeSeries,
@@ -515,6 +516,12 @@ pub(crate) struct SyntheticVentilationConfig {
     /// solver's configuration reads the column's value every step; the
     /// equipment-spec constants are the default when the table is absent.
     pub(crate) flow_schedule_m3_s: Vec<f64>,
+    /// How the fan's flow combines with infiltration and natural ventilation:
+    /// `quadrature` (the default when omitted) keeps OCHRE's Pythagorean
+    /// combination; `additive` adds the fan to the infiltration and natural
+    /// ventilation flow (ASHRAE 140 Section 7.2.2.1.5).
+    #[serde(default)]
+    pub(crate) combination: Option<ScheduledVentilationCombination>,
 }
 
 /// The synthetic `[natural_ventilation]` table: the operable-window control
@@ -813,6 +820,11 @@ pub(crate) fn build_synthetic_building(
             rates.dedup_by(|a, b| a.to_bits() == b.to_bits());
             rates
         })
+        .unwrap_or_default();
+    let ventilation_flow_schedule_combination = config
+        .ventilation
+        .as_ref()
+        .and_then(|vent| vent.combination)
         .unwrap_or_default();
 
     // Window validation: u_factor > 0.0, 0.0 <= SHGC <= 1.0
@@ -1970,6 +1982,9 @@ pub(crate) fn build_synthetic_building(
         // solver's discretized flow variants are built from exactly this set,
         // so a per-step schedule read always names a variant.
         ventilation_flow_schedule_values,
+        // The fan flow's combination mode: Quadrature unless the fixture's
+        // `[ventilation]` table declares `combination = "additive"`.
+        ventilation_flow_schedule_combination,
         infiltration_height_m: None,
         floors_above_grade: 1.0,
         has_flue_or_chimney: None,
@@ -3709,6 +3724,73 @@ flow_schedule_m3_s = {schedule}
                 "the error must name the field, got: {err}"
             );
         }
+    }
+
+    /// The synthetic `[ventilation] combination` field selects how the fan
+    /// flow combines with infiltration: omitted and `quadrature` resolve to
+    /// the default Pythagorean combination, `additive` reaches the building,
+    /// and an unknown combination string fails at parse time.
+    #[test]
+    fn synthetic_ventilation_combination_defaults_to_quadrature_and_parses_modes() {
+        let toml_for = |combination: Option<&str>| {
+            let combination_line = combination
+                .map(|value| format!("combination = \"{value}\"\n"))
+                .unwrap_or_default();
+            let schedule = format!(
+                "[{}]",
+                std::iter::repeat_n("0.4731", 24)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            format!(
+                r#"
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 60
+duration = 3600
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "None"
+
+[ventilation]
+flow_schedule_m3_s = {schedule}
+{combination_line}"#
+            )
+        };
+
+        for (declared, expected) in [
+            (None, ScheduledVentilationCombination::Quadrature),
+            (
+                Some("quadrature"),
+                ScheduledVentilationCombination::Quadrature,
+            ),
+            (Some("additive"), ScheduledVentilationCombination::Additive),
+        ] {
+            let config: SyntheticTomlConfig =
+                toml::from_str(&toml_for(declared)).expect("the ventilation table parses");
+            let building =
+                build_synthetic_building(&config, None, None, None).expect("the building builds");
+            assert_eq!(
+                building.ventilation_flow_schedule_combination, expected,
+                "declared {declared:?} must reach the building as {expected:?}"
+            );
+        }
+
+        let err = toml::from_str::<SyntheticTomlConfig>(&toml_for(Some("mixed")))
+            .expect_err("an invalid combination string is a parse error");
+        let message = err.to_string();
+        assert!(
+            message.contains("mixed") && message.contains("unknown variant"),
+            "the parse error must name the invalid combination, got: {message}"
+        );
     }
 
     #[test]

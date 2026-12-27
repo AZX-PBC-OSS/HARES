@@ -212,11 +212,11 @@ pub fn core_reference_bands(case_id: &str) -> Vec<ReferenceBand> {
         // surface (the fixture's `[ventilation] flow_schedule_m3_s` table:
         // the fan's 1703.16 m3/h = 0.4731 m3/s, ON from 1800 to 0700 per
         // 5.2.2.1.5.1.1/5.2.2.1.5.2) carries both cases against their bands.
-        // On the combined live exterior convection, dynamic-duct, and
-        // combined geometry and terrain their cooling loads (Case 650 5134.54
-        // kWh, Case 950 756.98 kWh) sit above their ceilings and are pinned
-        // as measured drift baselines. Widening or ignoring the bands is
-        // forbidden.
+        // The fixtures declare `combination = "additive"` (Section 7.2.2.1.5:
+        // the fan flow adds to the infiltration rate). Case 650's cooling
+        // load sits inside its band; Case 950's (817.86 kWh) sits above the
+        // 707 ceiling and is pinned as a measured drift baseline. Widening
+        // or ignoring the bands is forbidden.
         "650" => vec![
             ReferenceBand {
                 case_id: "650",

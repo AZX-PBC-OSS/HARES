@@ -16138,6 +16138,8 @@ occupancy = 1.0
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         let zone_map = super::zone_role_map(&building).expect("building zones form one zone map");

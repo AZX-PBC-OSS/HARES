@@ -134,6 +134,8 @@ fn minimal_building() -> hares_input::Building {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
         unavailable_periods: Vec::new(),
         doorways: Vec::new(),
         space_manual_j_inputs: Vec::new(),

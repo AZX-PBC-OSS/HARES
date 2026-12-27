@@ -314,6 +314,8 @@ fn minimal_building() -> hares_input::Building {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     }
 }
 
@@ -795,6 +797,8 @@ fn leap_year_dec31_reads_correct_weather_row() {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         }
     };
 
@@ -1035,6 +1039,8 @@ fn wall_missing_azimuth_constructs_with_warning() {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     };
 
     let start = ts(0);
@@ -1177,6 +1183,8 @@ fn roof_missing_azimuth_constructs_successfully() {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     };
 
     let start = ts(0);
@@ -1315,6 +1323,8 @@ fn window_missing_azimuth_returns_error() {
         building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
+        ventilation_flow_schedule_combination:
+            hares_envelope::ScheduledVentilationCombination::Quadrature,
     };
 
     let start = ts(0);

@@ -156,6 +156,15 @@ fn run_single_case(case: &BestestCase) {
 /// Case 900 heating/cooling, and Case 900FF minimum zone temperature by 1-3
 /// ULP; every other active pin, including 195 and 395, remains bitwise
 /// unchanged.
+///
+/// Re-measured 2026-12-27 after Cases 650 and 950 declare
+/// `combination = "additive"` (ASHRAE 140 Section 7.2.2.1.5: the 0.4731 m3/s
+/// night-purge fan adds to the 0.0180 m3/s infiltration instead of combining
+/// in quadrature). The two night-ventilation cases' peak, minimum and cooling
+/// pins move: Case 650 cooling 4735.474639 kWh, peak 35.399801 C, min
+/// -15.515230 C; Case 950 cooling 817.855141 kWh, peak 33.824116 C, min
+/// -12.872010 C. Both heating loads stay zero and every other case is bitwise
+/// unchanged.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -191,16 +200,17 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
         ("640", MinZoneTempC) => 0x4023fffffffffffd,
         // Case 650
         ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("650", AnnualCoolingLoadKwh) => 0x40b27c90bb6268cd,
+        ("650", AnnualCoolingLoadKwh) => 0x40b27f7981e9283d,
         ("650", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("650", PeakZoneTempC) => 0x4041b287d725bc5e,
-        ("650", MinZoneTempC) => 0xc02efc49bc5b71bd,
+        ("650", PeakZoneTempC) => 0x4041b32cab5a248f,
+        ("650", MinZoneTempC) => 0xc02f07cc474c137c,
         // Case 950
         ("950", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("950", AnnualCoolingLoadKwh) => 0x4089ab1d8eb17859,
+        ("950", AnnualCoolingLoadKwh) => 0x40898ed754688f58,
         ("950", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("950", PeakZoneTempC) => 0x4040e50e3c8089c9,
-        ("950", MinZoneTempC) => 0xc0298d764ab8f14e,
+        ("950", PeakZoneTempC) => 0x4040e97c9fbf23fd,
+        ("950", MinZoneTempC) => 0xc029be78196b307d,
+
         // Case 195
         ("195", AnnualHeatingLoadKwh) => 0x40b1011ae35fe37b,
         ("195", AnnualCoolingLoadKwh) => 0x4085de2ece449011,
@@ -394,6 +404,11 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// energy 2790.49, 195 heating 4353.11, 900 heating 1862.98, 920 heating
 /// 3609.65, and 950 cooling 821.39; the first three re-base below, and the
 /// three heavyweight rows stay bitwise unchanged. No band widened.
+
+/// Re-measured 2026-12-27 after Cases 650 and 950 declare additive scheduled
+/// ventilation: Case 950's cooling load moves 821.39 -> 817.86 and re-bases
+/// below (still above the 707 ceiling); Case 650 stays inside its band at
+/// 4735.47.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
@@ -412,8 +427,9 @@ fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
         // 920: heating 3609.65 vs band [2956, 3607], over the ceiling;
         // cooling 2949.31 stays in [2549, 3128].
         ("920", AnnualHeatingLoadKwh) => 3609.6488109216457,
-        // 950: cooling 821.39 vs band [586, 707], over the ceiling.
-        ("950", AnnualCoolingLoadKwh) => 821.3894323220112,
+        // 950: cooling 817.86 vs band [586, 707], over the ceiling.
+        ("950", AnnualCoolingLoadKwh) => 817.8551414650674,
+
         _ => return None,
     })
 }
@@ -938,8 +954,8 @@ fn case_920_carries_no_occupancy_gain_above_its_declared_internal_gains() {
 // load is exactly zero (heating is always OFF; every example program
 // reports zero), and the annual cooling load, with the fan's outdoor air
 // purging the day's stored heat every night, is the metric:
-// [4186, 4945] kWh (ASHRAE 140-2023 Annex B8 Table B8-2); the corrected
-// timber floor puts cooling at 4732.57 kWh inside the band.
+// [4186, 4945] kWh (ASHRAE 140-2023 Annex B8 Table B8-2); the additive
+// night-ventilation combination puts cooling at 4735.47 kWh inside the band.
 #[test]
 fn bestest_case_650() {
     let case = core_cases().into_iter().find(|c| c.id == "650").unwrap();

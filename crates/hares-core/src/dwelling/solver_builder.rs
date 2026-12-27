@@ -3167,6 +3167,9 @@ pub(crate) fn build_default_solvers(
     // schedule payload every step, so the flow is a runtime input; the
     // equipment-spec constants above remain the default when no column is
     // declared.
+    // The scheduled fan's airflow combination: Quadrature unless the
+    // building's fixture declares the additive night-ventilation mode.
+    thermal_cfg.ventilation.scheduled_combination = building.ventilation_flow_schedule_combination;
     if let Some(col) = building.ventilation_flow_schedule_col {
         thermal_cfg.ventilation.flow_schedule_col = Some(col);
 
@@ -3185,7 +3188,10 @@ pub(crate) fn build_default_solvers(
         // The conductance uses the construction-time operating density (the
         // ISA pressure at the site elevation, the annual-mean ambient, dry
         // air); the per-step density's ratio and the infiltration and
-        // natural-ventilation shares stay on the coupling.
+        // natural-ventilation shares stay on the coupling. For the thermal
+        // state the combination mode enters through h_inf_w_k; the coupling
+        // subtracts the variant's baked fan conductance from it, so neither
+        // combination double-counts the fan or drops the remaining share.
         if !building.ventilation_flow_schedule_values.is_empty() {
             let zone_idx = env
                 .zones
@@ -3785,6 +3791,8 @@ mod tests {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         }
     }
 
@@ -6471,6 +6479,8 @@ mod tests {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         let boundary_inputs = vec![BoundaryInput {
@@ -6736,6 +6746,8 @@ mod tests {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         let boundary_inputs = vec![BoundaryInput {
@@ -7572,6 +7584,8 @@ mod tests {
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         // Production resolves an attic exterior zone to ExteriorTarget::Zone
@@ -7934,6 +7948,8 @@ occupancy = 1.0
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         building.windows.push(Window {
@@ -8282,6 +8298,8 @@ occupancy = 1.0
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         // r_glass and film resistances from the E+ Step 1 polynomial for U=1.8.
@@ -8605,6 +8623,8 @@ occupancy = 1.0
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         // NFRC conditions: moderate wind (2 m/s), moderate ΔT.
@@ -8926,6 +8946,8 @@ occupancy = 1.0
             building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         };
 
         // High wind (15 m/s) — boundary_input still carries E+ polynomial values.

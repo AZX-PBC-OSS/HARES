@@ -56,7 +56,9 @@
   │ Humidity gating for nat vent           │ Yes (max outdoor humidity ratio) │ Yes (0.0115 kg/kg threshold)    │
   └────────────────────────────────────────┴──────────────────────────────────┴─────────────────────────────────┘
 
-  Status: Well matched.
+  Status: Well matched. HARES also supports the opt-in additive combination
+  (`[ventilation] combination = "additive"`) for unbalanced scheduled
+  ventilation; the default remains quadrature.
 
   HVAC Cooling
 

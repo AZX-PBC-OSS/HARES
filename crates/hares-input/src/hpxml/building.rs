@@ -16,6 +16,7 @@ use hares_types::{
     parse_trimmed_f64,
 };
 
+use hares_envelope::ScheduledVentilationCombination;
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::infiltration::{NATURAL_TO_50PA_EXPONENT, ach_nat_to_ach50};
 use hares_physics::solar::OverhangGeometry;
@@ -664,6 +665,11 @@ pub struct Building {
     /// Empty on the HPXML document path and when the fixture's schedule
     /// carries no non-zero rate.
     pub ventilation_flow_schedule_values: Vec<f64>,
+    /// How the synthetic `[ventilation]` table's fan flow combines with
+    /// infiltration and natural ventilation: `Quadrature` when the table omits
+    /// the key (and on the HPXML document path), `Additive` when the fixture
+    /// declares ASHRAE 140 Section 7.2.2.1.5's additive night ventilation.
+    pub ventilation_flow_schedule_combination: ScheduledVentilationCombination,
     /// Warnings raised while parsing and validating the input, including
     /// schema and domain-validation notices, carried to the run instead of
     /// living only as `tracing` lines.
@@ -2194,6 +2200,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         // schedule wires its own when that surface lands.
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        ventilation_flow_schedule_combination: ScheduledVentilationCombination::Quadrature,
         details_xml: details.clone(),
         parse_warnings,
         doorways: Vec::new(),

@@ -20,13 +20,17 @@
 //! against the 2682 ceiling, Case 195 annual heating 4353.105032 against
 //! the 4217 ceiling, Case 900 annual heating 1862.975726 against the 1814
 //! ceiling, Case 920 annual heating 3609.648811 against the 3607 ceiling,
-//! and Case 950 annual cooling 821.389432 against the 707 ceiling. Five
+//! and Case 950 annual cooling 817.855141 against the 707 ceiling. Five
 //! passing witnesses stay in the selection: Case 600 annual cooling
-//! 5882.847006 inside [5432, 6162], Case 650 annual cooling 4732.565359
+//! 5882.847006 inside [5432, 6162], Case 650 annual cooling 4735.474639
 //! inside [4186, 4945], Case 600FF peak zone temperature 66.012855 inside
 //! [62.4, 68.4], and Case 900FF peak 44.728472 and minimum 0.732278 inside
 //! their bands. The bands are unchanged; each residual is the attribution
-//! study's object.
+//! study's object. Cases 650 and 950 declare additive scheduled ventilation
+//! (ASHRAE 140 Section 7.2.2.1.5), which moves Case 950 annual cooling
+//! 821.389432 -> 817.855141 and Case 650 annual cooling 4732.565359 ->
+//! 4735.474639; every other case is bitwise unchanged.
+
 //!
 //! Band provenance is the standard's, unchanged: ANSI/ASHRAE 140-2023
 //! Annex B8 Tables B8-1, B8-2 and B8-5 (the rows pinned in

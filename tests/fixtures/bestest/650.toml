@@ -75,8 +75,12 @@ heating_schedule_c = [-999.0, -999.0, -999.0, -999.0, -999.0, -999.0, -999.0, -9
 # altitude and Table 5-160's sea-level-adjusted rate does not apply. The
 # schedule is hour-resolved and zero-order held at the schedule row's
 # resolution: every step reads the value of the hour its start time falls in.
+# ASHRAE 140 Section 7.2.2.1.5 adds the fan flow to the specified infiltration
+# rate rather than combining them in quadrature: combination = "additive"
+# makes the purge flow 0.0180 + 0.4731 = 0.4911 m3/s at the 0.5 ACH rate.
 [ventilation]
 flow_schedule_m3_s = [0.4731, 0.4731, 0.4731, 0.4731, 0.4731, 0.4731, 0.4731, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4731, 0.4731, 0.4731, 0.4731, 0.4731, 0.4731]
+combination = "additive"
 
 [infiltration]
 ach = 0.5

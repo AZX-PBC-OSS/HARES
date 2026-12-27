@@ -9,6 +9,7 @@ use hares_physics::kiva_2d::{DailyWeather, GroundDomain2DConfig, HarmonicWeather
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::{GlazingCurve, OverhangGeometry};
 use hares_types::{HaresError, ScheduleSource, ZoneId};
+use serde::Deserialize;
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -279,6 +280,24 @@ impl Default for InfiltrationMethod {
     }
 }
 
+/// How an unbalanced mechanical ventilation fan's flow combines with
+/// infiltration and natural ventilation.
+///
+/// [`Self::Quadrature`] is the default and keeps the OCHRE Pythagorean
+/// combination. [`Self::Additive`] adds the fan flow to the infiltration and
+/// natural ventilation flow, the ASHRAE 140 Section 7.2.2.1.5 night-ventilation
+/// rule. A balanced ERV/HRV system keeps its recovery form regardless of this
+/// mode.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ScheduledVentilationCombination {
+    /// `sqrt((infiltration + natural)^2 + forced^2)`, the default.
+    #[default]
+    Quadrature,
+    /// `(infiltration + natural) + forced`, with each component left unscaled.
+    Additive,
+}
+
 /// Runtime parameters for the thermal solver's ventilation/infiltration calculation.
 ///
 /// Distinct from the equipment-level `VentilationConfig` in `hares-equipment`, which owns
@@ -316,8 +335,13 @@ pub struct MechanicalVentilationParams {
     pub zone_flow_schedule_cols: Vec<(ZoneId, usize)>,
     /// Whether the ventilation system is balanced (ERV, HRV, or balanced fan).
     /// Recovery efficiencies are only applied for balanced systems.
-    /// Unbalanced fans use quadrature combination with infiltration.
+    /// Unbalanced fans combine with infiltration by [`Self::scheduled_combination`].
     pub balanced: bool,
+    /// How an unbalanced fan's flow combines with infiltration and natural
+    /// ventilation. Defaults to [`ScheduledVentilationCombination::Quadrature`];
+    /// [`ScheduledVentilationCombination::Additive`] is the scheduled
+    /// night-ventilation option. Balanced ERV/HRV recovery ignores it.
+    pub scheduled_combination: ScheduledVentilationCombination,
     /// Direction classification of the mechanical ventilation system,
     /// derived from configuration at assembly and updated by live roster
     /// replacement. The thermal snapshot carries it so restore resumes the
@@ -1967,19 +1991,23 @@ pub struct EnvelopeComponentGains {
     pub interior_lwr_w: f64,
     /// Infiltration sensible heat gain (indoor zone only) (W), evaluated at
     /// the committed post-step zone temperature.
-    /// After unbalanced ventilation scaling: `raw_inf × nat_flow_ratio`.
+    /// After quadrature unbalanced ventilation scaling: `raw_inf * nat_flow_ratio`;
+    /// additive combination leaves the component unscaled.
     pub infiltration_w: f64,
     /// Forced mechanical ventilation sensible heat gain (indoor zone only) (W),
     /// evaluated at the committed post-step zone temperature.
-    /// For unbalanced systems this is the forced component of the quadrature
-    /// combination `sqrt(nat² + forced²)`. OCHRE may report this differently.
+    /// For unbalanced systems this is the forced component of the configured
+    /// combination (`sqrt(nat^2 + forced^2)` quadrature or `nat + forced`
+    /// additive). OCHRE may report this differently.
     pub ventilation_w: f64,
     /// Natural ventilation sensible heat gain (W), evaluated at the committed
     /// post-step zone temperature.
     pub natural_ventilation_w: f64,
     /// Combined infiltration + ventilation sensible gain (W), evaluated at the
     /// committed post-step zone temperature.
-    /// `= ρ × sqrt(nat² + forced²) × cp × ΔT` for unbalanced systems.
+    /// `= rho * sqrt(nat^2 + forced^2) * cp * delta_T` for the default
+    /// quadrature combination, or `rho * (nat + forced) * cp * delta_T` for the
+    /// additive combination.
     /// Compare this to OCHRE's sum of infiltration + forced + natural ventilation.
     pub combined_airflow_sensible_w: f64,
     /// Total convective sensible gains from all equipment ports (HVAC + appliances) (W).
@@ -2863,6 +2891,7 @@ mod tests {
                 hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
             sensible_recovery_efficiency: 0.75,
             latent_recovery_efficiency: 0.50,
+            scheduled_combination: ScheduledVentilationCombination::Additive,
         };
 
         assert_eq!(params.zone_flow_m3_s[&ZoneId(1)], 0.035);
@@ -2883,6 +2912,10 @@ mod tests {
         );
         assert_eq!(default.sensible_recovery_efficiency, 0.0);
         assert_eq!(default.latent_recovery_efficiency, 0.0);
+        assert_eq!(
+            default.scheduled_combination,
+            ScheduledVentilationCombination::Quadrature
+        );
     }
 
     /// OpenStudio-HPXML computes

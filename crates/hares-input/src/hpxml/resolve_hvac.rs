@@ -9082,6 +9082,8 @@ mod tests {
             building_manual_j_inputs: crate::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
+            ventilation_flow_schedule_combination:
+                hares_envelope::ScheduledVentilationCombination::Quadrature,
         }
     }
 

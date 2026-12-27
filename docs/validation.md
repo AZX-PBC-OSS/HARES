@@ -117,7 +117,10 @@ cases share is the `[ventilation] flow_schedule_m3_s` fixture table, expanded
 to per-step schedule values and read by the thermal solver at every step;
 each distinct non-zero rate also gets a discretized model variant (the
 rate's conductance inside the discretization), the coupling that reduced the
-950's high-mass night purge residual.
+950's high-mass night purge residual. Both fixtures declare
+`combination = "additive"`, so the 0.4731 m3/s fan flow adds to the 0.0180
+m3/s infiltration rate (0.4911 m3/s total) as ASHRAE 140 Section 7.2.2.1.5
+specifies.
 
 ### Reference bands
 

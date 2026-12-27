@@ -507,6 +507,11 @@ u vector.
 **Combination with mechanical ventilation**:
 - Balanced (ERV/HRV): `q_sens = (q_inf + q_nat) + q_forced·(1 − SRE)`
 - Unbalanced: `q = √[(q_inf + q_nat)² + q_forced²]`
+- Unbalanced with `scheduled_combination = Additive` (the synthetic
+  `[ventilation] combination = "additive"` option): `q = (q_inf + q_nat) +
+  q_forced`, the ASHRAE 140 Section 7.2.2.1.5 night-ventilation rule. The
+  component flows stay unscaled so their conductances still partition the
+  combined conductance. Balanced ERV/HRV recovery ignores this mode.
 
 **Scheduled mechanical ventilation**: the forced flow is a runtime
 schedule input when the configuration declares
@@ -516,7 +521,11 @@ schedule values) or per-zone entries in `zone_flow_schedule_cols`: a
 scheduled column's value for the step's schedule row IS the zone's forced
 ventilation flow that step, so an hour-declared fan is the hour's value
 held across the hour's steps. The constants (`ventilation_flow_m3_s`,
-`zone_flow_m3_s`) remain the default when no column is declared.
+`zone_flow_m3_s`) remain the default when no column is declared. The
+synthetic table's optional `combination` key (`quadrature` default,
+`additive` opt-in) reaches
+`MechanicalVentilationParams::scheduled_combination`; Cases 650 and 950
+declare `additive`.
 
 **Load calculation** (dry-air basis):
 - Density: `rho = moist_air_density_kg_m3(P, T_out, w_out)`: inverts ASHRAE HOF

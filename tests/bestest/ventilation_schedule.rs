@@ -47,9 +47,20 @@ fn day_toml(time_res_s: u64) -> tempfile::NamedTempFile {
 /// `schedule` (24 hour-of-day rates), the rewrite the multi-rate witness
 /// needs.
 fn day_toml_with_schedule(time_res_s: u64, schedule: Option<&[f64]>) -> tempfile::NamedTempFile {
+    day_toml_for_case("650", time_res_s, schedule)
+}
+
+/// A fixture's one simulated day at a rewritten timestep, start hour and
+/// horizon. `schedule` optionally replaces the fixture's fan schedule.
+fn day_toml_for_case(
+    case_id: &str,
+    time_res_s: u64,
+    schedule: Option<&[f64]>,
+) -> tempfile::NamedTempFile {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let original = fs::read_to_string(root.join("tests/fixtures/bestest/650.toml"))
-        .expect("650.toml must be readable");
+    let fixture = format!("tests/fixtures/bestest/{case_id}.toml");
+    let original =
+        fs::read_to_string(root.join(&fixture)).unwrap_or_else(|err| panic!("{fixture}: {err}"));
     let original = match schedule {
         Some(rates) => {
             assert_eq!(rates.len(), 24, "the schedule table is hour-resolved");
@@ -75,7 +86,7 @@ fn day_toml_with_schedule(time_res_s: u64, schedule: Option<&[f64]>) -> tempfile
                 .collect();
             assert!(
                 replaced,
-                "650.toml must carry the fan schedule line to rewrite"
+                "{case_id}.toml must carry the fan schedule line to rewrite"
             );
             rewritten.join("\n")
         }
@@ -255,5 +266,88 @@ fn a_multi_rate_fan_schedule_assembles_one_variant_per_distinct_rate() {
         dwelling.step().unwrap_or_else(|err| {
             panic!("day step {step}'s scheduled flow must name a variant: {err}")
         });
+    }
+}
+
+/// ASHRAE 140 Section 7.2.2.1.5: Cases 650 and 950 (the fixtures declare
+/// `combination = "additive"`) run their 0.4731 m3/s night-purge fan in
+/// addition to the 0.5 ACH infiltration (0.0180 m3/s on the 129.6 m3 zone):
+/// the combined airflow on a fan step is 0.4911 m3/s, not the quadrature
+/// 0.47344 m3/s. The component conductances sum to the combined airflow
+/// conductance, and the step's zone-air balance closes without double
+/// counting the discretized fan-flow variant.
+#[test]
+fn case_650_and_950_additive_night_ventilation_combines_with_infiltration() {
+    for case_id in ["650", "950"] {
+        let toml = day_toml_for_case(case_id, 3600, None);
+        let mut dwelling = Dwelling::from_toml_config_with_reports(toml.path(), Some(Vec::new()))
+            .unwrap_or_else(|err| panic!("case {case_id} day builds: {err}"));
+        {
+            let ventilation = &dwelling.thermal_solver().config().ventilation;
+            assert_eq!(
+                ventilation.scheduled_combination,
+                hares_envelope::ScheduledVentilationCombination::Additive,
+                "case {case_id} must reach the solver with the additive combination"
+            );
+            assert!(
+                ventilation.flow_schedule_col.is_some(),
+                "case {case_id} must carry the fan schedule column"
+            );
+            assert_eq!(
+                ventilation.flow_models.len(),
+                1,
+                "case {case_id} must assemble one variant for 0.4731 m3/s"
+            );
+        }
+
+        let mut saw_fan_on = false;
+        for step in 0..24 {
+            dwelling
+                .step()
+                .unwrap_or_else(|err| panic!("case {case_id} step {step}: {err}"));
+            let gains = dwelling.thermal_solver().component_gains();
+            assert!(
+                gains.zone_air_balance_residual_w.abs() < 1e-9,
+                "case {case_id} step {step}: zone-air balance residual {} W",
+                gains.zone_air_balance_residual_w
+            );
+            if gains.forced_vent_m3_s > 0.0 {
+                saw_fan_on = true;
+                let infiltration = gains.raw_infiltration_m3_s;
+                assert!(
+                    (infiltration - 0.018).abs() < 1e-12,
+                    "case {case_id} step {step}: 0.5 ACH flow is 0.018 m3/s, got {infiltration}"
+                );
+                assert_eq!(gains.forced_vent_m3_s, 0.4731);
+                let combined = gains.total_airflow_m3_s;
+                let additive = infiltration + gains.forced_vent_m3_s;
+                assert!(
+                    (combined - additive).abs() < 1e-12,
+                    "case {case_id} step {step}: additive flow {additive} m3/s, got {combined} m3/s"
+                );
+                assert!(
+                    (combined - 0.4911).abs() < 1e-9,
+                    "case {case_id} step {step}: combined flow 0.4911 m3/s, got {combined} m3/s"
+                );
+                let quadrature = (infiltration * infiltration
+                    + gains.forced_vent_m3_s * gains.forced_vent_m3_s)
+                    .sqrt();
+                assert!(
+                    (combined - quadrature).abs() > 0.01,
+                    "case {case_id} step {step}: must differ from quadrature {quadrature} m3/s"
+                );
+                let component_gains =
+                    gains.infiltration_w + gains.ventilation_w + gains.natural_ventilation_w;
+                assert!(
+                    (component_gains - gains.combined_airflow_sensible_w).abs() < 1e-6,
+                    "case {case_id} step {step}: component sum {component_gains} W vs combined {} W",
+                    gains.combined_airflow_sensible_w
+                );
+            }
+        }
+        assert!(
+            saw_fan_on,
+            "case {case_id}: the day must cross a fan-on step"
+        );
     }
 }

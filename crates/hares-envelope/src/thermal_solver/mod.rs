@@ -63,8 +63,9 @@ pub use config::{
     GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionInjection,
     InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
     KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
-    NaturalVentilationPolicy, StateSpaceWiring, ThermalSolverConfig, ThermalSolverError,
-    WindowDiffuseShare, WindowSolarProperties, ZoneEnvelopeGains,
+    NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
+    ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
+    ZoneEnvelopeGains,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -2000,7 +2001,13 @@ impl ThermalSolver {
             && let Some(rho) = self.last_prepared_air_density_kg_m3
         {
             for inf in &mut self.infiltration_buf {
-                infiltration::recompute_sensible_airflow_conductances(inf, rho, balanced, sensible);
+                infiltration::recompute_sensible_airflow_conductances(
+                    inf,
+                    rho,
+                    balanced,
+                    sensible,
+                    self.config.ventilation.scheduled_combination,
+                );
             }
             if let Err(err) = self.build_coupling() {
                 self.config.ventilation.balanced = old_balanced;
@@ -2013,6 +2020,7 @@ impl ThermalSolver {
                         rho,
                         old_balanced,
                         old_sensible,
+                        self.config.ventilation.scheduled_combination,
                     );
                 }
                 self.coupling_buf.clone_from(&self.last_coupling);
