@@ -71,6 +71,10 @@ pub struct ResolvedModel {
     pub boundaries: Vec<ResolvedBoundary>,
     pub windows: Vec<ResolvedWindow>,
     pub infiltration: ResolvedInfiltration,
+    /// Every configured inter-zone doorway with its resolved design-day
+    /// sizing open fraction, in configuration order. `0.0` is a closed
+    /// (room-isolated) opening; a positive value is open during sizing.
+    pub doorways: Vec<ResolvedDoorway>,
     /// The resolved AFN natural-ventilation configuration and per-aperture
     /// geometry/provenance, or `None` when the dwelling has no operable
     /// windows.
@@ -346,6 +350,16 @@ pub struct ResolvedLayer {
     pub r_m2k_w: f64,
     /// Per-area capacitance.
     pub c_j_m2k: f64,
+}
+
+/// One configured inter-zone doorway's resolved design-day sizing state.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedDoorway {
+    pub connection_id: String,
+    pub zone_a: ZoneId,
+    pub zone_b: ZoneId,
+    /// The open fraction held during design-day autosizing, in `[0, 1]`.
+    pub sizing_open_fraction: f64,
 }
 
 /// One window's resolved glazing properties: the effective SHGC and

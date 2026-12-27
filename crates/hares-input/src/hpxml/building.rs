@@ -440,7 +440,7 @@ pub struct Zone {
     /// single-zone inputs leave this `None` so their output labels stay
     /// unchanged.
     pub display_name: Option<String>,
-    /// Optional explicit residual partition-wall mass area [m2] for this
+    /// Optional explicit residual partition-wall mass area in m2 for this
     /// indoor zone, overriding the auto-generated partition mass distributed
     /// by floor area. A manifest supplies one for every indoor zone or none.
     pub residual_partition_mass_area_m2: Option<f64>,
@@ -502,6 +502,18 @@ impl Zone {
     pub fn is_conditioned(&self) -> bool {
         self.conditioning == Conditioning::Conditioned
     }
+}
+
+/// Manual J design-load declarations from an HPXML
+/// `<extension><ManualJInputs>` block.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ManualJDesignInputs {
+    /// Sensible internal design load in watts.
+    pub sensible_w: Option<f64>,
+    /// Latent internal design load in watts.
+    pub latent_w: Option<f64>,
+    /// Design occupant count.
+    pub occupants: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -658,6 +670,12 @@ pub struct Building {
     pub parse_warnings: Vec<Warning>,
     /// Inter-zone doorway buoyancy connections declared by an input manifest.
     pub doorways: Vec<Doorway>,
+    /// Per-zone Manual J design internal gains aggregated from declared
+    /// spaces' `<extension><ManualJInputs>`, keyed by zone.
+    pub space_manual_j_inputs: Vec<(ZoneKey, ManualJDesignInputs)>,
+    /// Whole-building Manual J design inputs from
+    /// `<BuildingSummary>/<extension>/<HVACSizingControl>/<ManualJInputs>`.
+    pub building_manual_j_inputs: ManualJDesignInputs,
     /// Explicit per-zone occupancy shares declared by an input manifest.
     pub occupancy_bindings: Vec<crate::zone_manifest::ManifestOccupancy>,
     /// Whether a canonical `ZoneManifest` has been overlaid on this building.
@@ -1402,6 +1420,40 @@ pub fn read_site_str(xml: &str) -> Result<Site, HpxmlError> {
     extract_site(&root)
 }
 
+/// Parse the building-level `<HVACSizingControl>/<ManualJInputs>` block.
+fn parse_building_manual_j_inputs(summary: &XmlNode) -> Result<ManualJDesignInputs, HpxmlError> {
+    let Some(manual_j) = summary.path(&[&EXTENSION, &HVACSIZING_CONTROL, &MANUAL_J_INPUTS]) else {
+        return Ok(ManualJDesignInputs::default());
+    };
+    let sensible_w =
+        parse_value_with_units(manual_j.child(&INTERNAL_LOADS_SENSIBLE), ValueKind::Power)?;
+    let latent_w =
+        parse_value_with_units(manual_j.child(&INTERNAL_LOADS_LATENT), ValueKind::Power)?;
+    let occupants = parse_value_with_units(manual_j.child(&NUMBEROF_OCCUPANTS), ValueKind::Raw)?;
+    for (field, value) in [
+        ("InternalLoadsSensible", sensible_w),
+        ("InternalLoadsLatent", latent_w),
+        ("NumberofOccupants", occupants),
+    ] {
+        if let Some(value) = value
+            && (!value.is_finite() || value < 0.0)
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "BuildingDetails/BuildingSummary/extension/HVACSizingControl/ManualJInputs",
+                system_kind: "Building",
+                system_id: "manual_j_inputs".to_string(),
+                value_received: value.to_string(),
+                reason: format!("{field} must be finite and non-negative").into(),
+            });
+        }
+    }
+    Ok(ManualJDesignInputs {
+        sensible_w,
+        latent_w,
+        occupants,
+    })
+}
+
 pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> {
     let details = root
         .path(&[&BUILDING, &BUILDING_DETAILS])
@@ -1411,6 +1463,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         .child(&BUILDING_SUMMARY)
         .ok_or_else(|| HpxmlError::Parse("missing BuildingSummary".into()))?;
 
+    let building_manual_j_inputs = parse_building_manual_j_inputs(summary)?;
     let site = extract_site(root)?;
     let site_soil = super::site_soil::extract_site_soil(root)?;
 
@@ -2134,6 +2187,11 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         details_xml: details.clone(),
         parse_warnings,
         doorways: Vec::new(),
+        space_manual_j_inputs: declared_zones
+            .as_ref()
+            .map(|zones| zones.space_manual_j_inputs.clone())
+            .unwrap_or_default(),
+        building_manual_j_inputs,
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     };

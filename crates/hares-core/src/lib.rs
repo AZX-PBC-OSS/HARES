@@ -94,10 +94,10 @@ pub use observation::{FieldBinding, MissingFieldPolicy, ObservationPlan};
 pub use rand_chacha::ChaCha8Rng;
 pub use replay::{RecordedBuild, Replay};
 pub use resolved::{
-    RValueSource, ResolvedBoundary, ResolvedClock, ResolvedEnvelope, ResolvedEquipment,
-    ResolvedInfiltration, ResolvedLayer, ResolvedModel, ResolvedNaturalVentilation,
-    ResolvedOpening, ResolvedOverhang, ResolvedWindow, ResolvedZone, SideRatioSource,
-    WindowHeightSource,
+    RValueSource, ResolvedBoundary, ResolvedClock, ResolvedDoorway, ResolvedEnvelope,
+    ResolvedEquipment, ResolvedInfiltration, ResolvedLayer, ResolvedModel,
+    ResolvedNaturalVentilation, ResolvedOpening, ResolvedOverhang, ResolvedWindow, ResolvedZone,
+    SideRatioSource, WindowHeightSource,
 };
 pub use result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,

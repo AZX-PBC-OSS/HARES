@@ -5542,3 +5542,91 @@ fn declared_zones_route_each_hvac_unit_and_control_to_its_own_zone() {
         "sunroom control setpoint 75F is 23.89C, got {sunroom_setpoint}"
     );
 }
+
+fn living_space_with_manual_j_inputs(xml: String) -> String {
+    xml.replacen(
+        "</Space>",
+        r#"<extension>
+  <ManualJInputs>
+    <InternalLoadsSensible units="W">500.0</InternalLoadsSensible>
+    <InternalLoadsLatent units="W">100.0</InternalLoadsLatent>
+    <NumberofOccupants>2.0</NumberofOccupants>
+  </ManualJInputs>
+</extension>
+</Space>"#,
+        1,
+    )
+}
+
+/// Per-space Manual J declarations must cover every conditioned space; a
+/// partially declared home fails at the parser boundary.
+#[test]
+fn mixed_space_manual_j_inputs_fail_closed() {
+    let xml = living_space_with_manual_j_inputs(
+        zones_spaces_v42_xml()
+            .replace(
+                "<ZoneType>unconditioned</ZoneType>",
+                "<ZoneType>conditioned</ZoneType>",
+            )
+            .replace(
+                r#"<ConditionedFloorArea units="m2">40</ConditionedFloorArea>"#,
+                r#"<ConditionedFloorArea units="m2">60</ConditionedFloorArea>"#,
+            ),
+    );
+    let err = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect_err("mixed per-space Manual J declarations must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("Manual J") && message.contains("conditioned spaces"),
+        "the parse error names the mixed Manual J declaration: {message}"
+    );
+}
+
+/// Per-space Manual J declarations aggregate onto their owning zone with
+/// power units converted to SI watts.
+#[test]
+fn space_manual_j_inputs_parse_into_zone_inputs() {
+    let building = hares_input::hpxml::parse_hpxml_str(&living_space_with_manual_j_inputs(
+        zones_spaces_v42_xml(),
+    ))
+    .expect("the space Manual J declaration parses");
+    let (zone, inputs) = building
+        .space_manual_j_inputs
+        .first()
+        .expect("the parsed building carries its space Manual J inputs");
+    assert_eq!(zone.as_str(), "living");
+    assert_eq!(inputs.sensible_w, Some(500.0));
+    assert_eq!(inputs.latent_w, Some(100.0));
+    assert_eq!(inputs.occupants, Some(2.0));
+}
+
+/// Whole-building Manual J declarations use HPXML's native Btu/h power unit
+/// when `units` is absent and reach the building-level design-day fallback.
+#[test]
+fn building_manual_j_inputs_parse_native_power_units() {
+    let xml = zones_spaces_v42_xml().replace(
+        "</BuildingSummary>",
+        r#"<extension>
+  <HVACSizingControl>
+    <ManualJInputs>
+      <InternalLoadsSensible>4000.0</InternalLoadsSensible>
+      <InternalLoadsLatent>200.0</InternalLoadsLatent>
+      <NumberofOccupants>5.0</NumberofOccupants>
+    </ManualJInputs>
+  </HVACSizingControl>
+</extension>
+</BuildingSummary>"#,
+    );
+    let building = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect("the building-level Manual J declaration parses");
+    let inputs = building.building_manual_j_inputs;
+    assert_eq!(
+        inputs.sensible_w,
+        Some(hares_physics::units::power_btu_h_to_w(4000.0))
+    );
+    assert_eq!(
+        inputs.latent_w,
+        Some(hares_physics::units::power_btu_h_to_w(200.0))
+    );
+    assert_eq!(inputs.occupants, Some(5.0));
+}

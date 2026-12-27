@@ -3965,6 +3965,8 @@ mod tests {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: crate::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         }

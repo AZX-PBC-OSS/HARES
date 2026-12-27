@@ -5662,7 +5662,9 @@ class Dwelling:
         uniform seven-key ``ResolvedElectricalServiceDict``, refreshed by
         ``upgrade_panel`` and ``set_electrical_service``), ``windows``
         (each entry's ``overhang`` as a ``ResolvedOverhangDict`` or
-        ``None``), ``infiltration``,
+        ``None``), ``infiltration``, ``doorways`` (each configured doorway's
+        ``connection_id``, modelled endpoint zone ids and resolved design-day
+        ``sizing_open_fraction``),
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling

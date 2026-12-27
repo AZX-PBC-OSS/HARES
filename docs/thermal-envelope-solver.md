@@ -682,6 +682,23 @@ state, so the untouched-state contract holds at the public boundary as well. Per
 diagnostic and reusable scratch buffers may be rebuilt on that retry; they are
 not committed thermal state.
 
+### Design-Day Autosizing
+
+`autosize_design_day_heating` and `autosize_design_day_cooling` run a
+two-warmup-day plus one-recording-day simulation on a scratch copy of the
+solver. Single-zone dwellings take the untouched scalar loop and return the
+same capacity bit-for-bit. Multi-zone dwellings call
+`autosize_design_day_heating_multizone` / `autosize_design_day_cooling_multizone`
+with every conditioned zone target: the coupled `K x K` ideal-capacity solve
+holds all targets at their design setpoints simultaneously while unrequested
+zones float, and each target records its own directional peak load;
+opposite-mode demand from a neighboring zone does not become capacity for
+the active design day. Doorway mixing uses the assembly-resolved
+`DoorwayConfig::sizing_open_fraction` rather than the
+runtime schedule, and cooling adds each zone's own sensible internal gain.
+Floor buoyancy and Kiva ground refresh follow the same paths as the scalar
+design day.
+
 ### EnvelopeComponentGains
 
 Populated by tracking u-vector sums before/after each application phase:

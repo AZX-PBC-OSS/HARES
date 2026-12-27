@@ -574,11 +574,22 @@ pub struct DoorwayConfig {
     pub discharge_coefficient: f64,
     /// Runtime opening fraction source.
     pub open_fraction: DoorwayOpenFraction,
+    /// Opening fraction used during design-day autosizing, in `[0, 1]`.
+    ///
+    /// Resolved once at assembly from the doorway's explicit sizing
+    /// override, a permanent opening's declared constant fraction, or the
+    /// Manual J room-isolation default of `0.0` for a closeable interior
+    /// door.
+    pub sizing_open_fraction: f64,
 }
 
 impl DoorwayConfig {
     /// A doorway with the Brown and Solvason sharp-edged default discharge
     /// coefficient `0.60` and a constant opening fraction.
+    ///
+    /// The sizing fraction defaults to the constant runtime fraction, or
+    /// `0.0` (Manual J room isolation) for a scheduled opening; production
+    /// assembly sets the resolved sizing state explicitly.
     #[must_use]
     pub fn new(
         connection_id: impl Into<String>,
@@ -588,6 +599,10 @@ impl DoorwayConfig {
         height_m: f64,
         open_fraction: DoorwayOpenFraction,
     ) -> Self {
+        let sizing_open_fraction = match &open_fraction {
+            DoorwayOpenFraction::Constant(fraction) => *fraction,
+            DoorwayOpenFraction::Schedule(_) => 0.0,
+        };
         Self {
             connection_id: connection_id.into(),
             zone_a,
@@ -596,7 +611,15 @@ impl DoorwayConfig {
             height_m,
             discharge_coefficient: hares_physics::constants::DEFAULT_DOORWAY_DISCHARGE_COEFF,
             open_fraction,
+            sizing_open_fraction,
         }
+    }
+
+    /// Sets the doorway's resolved design-day sizing open fraction.
+    #[must_use]
+    pub fn with_sizing_open_fraction(mut self, sizing_open_fraction: f64) -> Self {
+        self.sizing_open_fraction = sizing_open_fraction;
+        self
     }
 }
 

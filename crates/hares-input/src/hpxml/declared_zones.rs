@@ -7,8 +7,8 @@ use hares_types::{Conditioning, SpaceKind, Warning, ZoneKey, ZoneRef, normalize_
 
 use super::HpxmlError;
 use super::building::{
-    ValueKind, XmlNode, Zone, ZoneType, is_conditioned_label, parse_value_with_units,
-    parse_zone_label, zone_ref_from_legacy_type, zone_sort_key,
+    ManualJDesignInputs, ValueKind, XmlNode, Zone, ZoneType, is_conditioned_label,
+    parse_value_with_units, parse_zone_label, zone_ref_from_legacy_type, zone_sort_key,
 };
 use super::elements::*;
 use super::xml_helpers::element_id;
@@ -17,8 +17,70 @@ use super::xml_helpers::element_id;
 /// and the space-id-to-zone lookup that enclosure surfaces resolve through.
 pub(super) struct DeclaredZones {
     pub(super) zones: Vec<Zone>,
+    pub(super) space_manual_j_inputs: Vec<(ZoneKey, ManualJDesignInputs)>,
     space_zones: HashMap<String, ZoneKey>,
     space_name_zones: HashMap<String, Vec<ZoneKey>>,
+}
+
+/// Parse one space's `<extension><ManualJInputs>` block. Every present
+/// numeric value must be finite and non-negative.
+fn parse_space_manual_j_inputs(
+    space_node: &XmlNode,
+    space_id: &str,
+    conditioned: bool,
+) -> Result<Option<ManualJDesignInputs>, HpxmlError> {
+    let Some(manual_j) = space_node
+        .child(&super::elements::EXTENSION)
+        .and_then(|extension| extension.child(&super::elements::MANUAL_J_INPUTS))
+    else {
+        return Ok(None);
+    };
+    if !conditioned {
+        return Err(HpxmlError::InvalidField {
+            path: "BuildingDetails/Zones/Zone/Spaces/Space/extension/ManualJInputs",
+            system_kind: "Space",
+            system_id: space_id.to_string(),
+            value_received: "ManualJInputs".to_string(),
+            reason: "Manual J design loads apply only to conditioned spaces".into(),
+        });
+    }
+    let sensible_w = parse_value_with_units(
+        manual_j.child(&super::elements::INTERNAL_LOADS_SENSIBLE),
+        ValueKind::Power,
+    )?;
+    let latent_w = parse_value_with_units(
+        manual_j.child(&super::elements::INTERNAL_LOADS_LATENT),
+        ValueKind::Power,
+    )?;
+    let occupants = parse_value_with_units(
+        manual_j.child(&super::elements::NUMBEROF_OCCUPANTS),
+        ValueKind::Raw,
+    )?;
+    for (field, value) in [
+        ("InternalLoadsSensible", sensible_w),
+        ("InternalLoadsLatent", latent_w),
+        ("NumberofOccupants", occupants),
+    ] {
+        if let Some(value) = value
+            && (!value.is_finite() || value < 0.0)
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "BuildingDetails/Zones/Zone/Spaces/Space/extension/ManualJInputs",
+                system_kind: "Space",
+                system_id: space_id.to_string(),
+                value_received: value.to_string(),
+                reason: format!("{field} must be finite and non-negative").into(),
+            });
+        }
+    }
+    if sensible_w.is_none() && latent_w.is_none() && occupants.is_none() {
+        return Ok(None);
+    }
+    Ok(Some(ManualJDesignInputs {
+        sensible_w,
+        latent_w,
+        occupants,
+    }))
 }
 
 impl DeclaredZones {
@@ -158,6 +220,11 @@ pub(super) fn parse_declared_zones(
     let mut keys = std::collections::HashSet::new();
     let mut space_zones = HashMap::new();
     let mut space_name_zones = HashMap::new();
+    let mut manual_j_by_zone: Vec<(ZoneKey, ManualJDesignInputs)> = Vec::new();
+    let mut conditioned_spaces = 0usize;
+    let mut spaces_with_sensible = 0usize;
+    let mut spaces_with_latent = 0usize;
+    let mut spaces_with_occupants = 0usize;
     for zone_node in zones_node.children_named(&ZONE) {
         let zone_id = element_id(zone_node).ok_or_else(|| HpxmlError::MissingField {
             path: "BuildingDetails/Zones/Zone/SystemIdentifier",
@@ -303,6 +370,44 @@ pub(super) fn parse_declared_zones(
                     reason: "derived space volume must be finite and positive".into(),
                 });
             }
+            if conditioning == Conditioning::Conditioned {
+                conditioned_spaces += 1;
+                if let Some(inputs) = parse_space_manual_j_inputs(space_node, &space_id, true)? {
+                    if inputs.sensible_w.is_some() {
+                        spaces_with_sensible += 1;
+                    }
+                    if inputs.latent_w.is_some() {
+                        spaces_with_latent += 1;
+                    }
+                    if inputs.occupants.is_some() {
+                        spaces_with_occupants += 1;
+                    }
+                    if let Some((_, aggregate)) = manual_j_by_zone
+                        .iter_mut()
+                        .find(|(zone_key, _)| *zone_key == key)
+                    {
+                        aggregate.sensible_w = match (aggregate.sensible_w, inputs.sensible_w) {
+                            (Some(total), Some(value)) => Some(total + value),
+                            (None, Some(value)) => Some(value),
+                            (existing, None) => existing,
+                        };
+                        aggregate.latent_w = match (aggregate.latent_w, inputs.latent_w) {
+                            (Some(total), Some(value)) => Some(total + value),
+                            (None, Some(value)) => Some(value),
+                            (existing, None) => existing,
+                        };
+                        aggregate.occupants = match (aggregate.occupants, inputs.occupants) {
+                            (Some(total), Some(value)) => Some(total + value),
+                            (None, Some(value)) => Some(value),
+                            (existing, None) => existing,
+                        };
+                    } else {
+                        manual_j_by_zone.push((key.clone(), inputs));
+                    }
+                }
+            } else {
+                let _ = parse_space_manual_j_inputs(space_node, &space_id, false)?;
+            }
             total_area += area;
             total_volume += volume;
         }
@@ -367,8 +472,29 @@ pub(super) fn parse_declared_zones(
             .cmp(&zone_sort_key(b))
             .then_with(|| a.key.cmp(&b.key))
     });
+    let declared_fields = [
+        ("InternalLoadsSensible", spaces_with_sensible),
+        ("InternalLoadsLatent", spaces_with_latent),
+        ("NumberofOccupants", spaces_with_occupants),
+    ];
+    let any_declared = declared_fields.iter().any(|(_, count)| *count > 0);
+    if any_declared {
+        for (field, count) in declared_fields {
+            if count != conditioned_spaces {
+                return Err(HpxmlError::Parse(
+                    format!(
+                        "Manual J design inputs: {field} is declared for {count} of {conditioned_spaces} conditioned spaces; provide consistent per-space Manual J values for every conditioned space or none"
+                    )
+                    .into(),
+                ));
+            }
+        }
+    } else {
+        manual_j_by_zone.clear();
+    }
     Ok(Some(DeclaredZones {
         zones,
+        space_manual_j_inputs: manual_j_by_zone,
         space_zones,
         space_name_zones,
     }))

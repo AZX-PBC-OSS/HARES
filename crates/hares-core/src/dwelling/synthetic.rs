@@ -1988,6 +1988,8 @@ pub(crate) fn build_synthetic_building(
         parse_warnings: Vec::new(),
         eri_calculation_version: None,
         doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     };

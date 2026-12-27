@@ -133,28 +133,52 @@ impl ThermalSolver {
                 })?;
             let temp_a = self.x[connection.state_a];
             let temp_b = self.x[connection.state_b];
-            let flow = brown_solvason_doorway_flow(
-                connection.width_m,
-                connection.height_m,
-                connection.discharge_coefficient,
+            evaluate_doorway_mixing_record(
+                connection,
                 fraction,
                 temp_a,
                 temp_b,
                 pressure_pa,
                 zone_a.humidity_ratio,
                 zone_b.humidity_ratio,
-            )
-            .map_err(|err| {
-                HaresError::Envelope(format!(
-                    "doorway '{}' buoyancy evaluation: {err}",
-                    connection.connection_id
-                ))
-            })?;
-            let record = &mut self.last_mixing[index];
-            record.open_fraction = fraction;
-            record.volume_flow_m3_s = flow.volume_flow_m3_s;
-            record.mass_flow_kg_s = flow.mass_flow_kg_s;
-            record.sensible_conductance_w_k = flow.sensible_conductance_w_k;
+                &mut self.last_mixing[index],
+            )?;
+        }
+        self.invalidate_doorway_operator();
+        self.invalidate_floor_buoyancy_solve_cache();
+        Ok(())
+    }
+
+    /// Evaluates every configured doorway's design-day sizing flow at the
+    /// current state temperatures and freezes its sensible conductance for
+    /// the step.
+    ///
+    /// The design day carries no humidity state and uses sea-level pressure;
+    /// the sizing fraction is the assembly-resolved `sizing_open_fraction`,
+    /// not the runtime schedule.
+    pub(super) fn refresh_doorway_mixing_for_design_day(
+        &mut self,
+    ) -> std::result::Result<(), HaresError> {
+        if self.doorway_connections.is_empty() {
+            self.invalidate_doorway_operator();
+            return Ok(());
+        }
+        let pressure_pa = hares_physics::constants::SEA_LEVEL_PRESSURE_PA;
+        for index in 0..self.doorway_connections.len() {
+            let fraction = self.config.doorways[index].sizing_open_fraction;
+            let connection = &self.doorway_connections[index];
+            let temp_a = self.x[connection.state_a];
+            let temp_b = self.x[connection.state_b];
+            evaluate_doorway_mixing_record(
+                connection,
+                fraction,
+                temp_a,
+                temp_b,
+                pressure_pa,
+                0.0,
+                0.0,
+                &mut self.last_mixing[index],
+            )?;
         }
         self.invalidate_doorway_operator();
         self.invalidate_floor_buoyancy_solve_cache();
@@ -564,6 +588,46 @@ impl ThermalSolver {
         }
         Ok((external_w, internal_w, affine_w))
     }
+}
+
+/// Evaluates one doorway's Brown and Solvason flow and stores it in the
+/// record, naming the connection on failure.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doorway flow takes the connection, open fraction, both zone state temperatures, ambient pressure, and both humidity ratios as independent physical inputs"
+)]
+fn evaluate_doorway_mixing_record(
+    connection: &super::DoorwayConnection,
+    fraction: f64,
+    temp_a: f64,
+    temp_b: f64,
+    pressure_pa: f64,
+    humidity_a: f64,
+    humidity_b: f64,
+    record: &mut InterzoneMixingRecord,
+) -> std::result::Result<(), HaresError> {
+    let flow = brown_solvason_doorway_flow(
+        connection.width_m,
+        connection.height_m,
+        connection.discharge_coefficient,
+        fraction,
+        temp_a,
+        temp_b,
+        pressure_pa,
+        humidity_a,
+        humidity_b,
+    )
+    .map_err(|err| {
+        HaresError::Envelope(format!(
+            "doorway '{}' buoyancy evaluation: {err}",
+            connection.connection_id
+        ))
+    })?;
+    record.open_fraction = fraction;
+    record.volume_flow_m3_s = flow.volume_flow_m3_s;
+    record.mass_flow_kg_s = flow.mass_flow_kg_s;
+    record.sensible_conductance_w_k = flow.sensible_conductance_w_k;
+    Ok(())
 }
 
 impl ThermalSolver {

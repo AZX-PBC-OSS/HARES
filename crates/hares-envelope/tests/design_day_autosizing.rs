@@ -595,3 +595,351 @@ fn autosize_capacity_cooling_rejects_non_finite_targets_without_exterior_surface
         );
     }
 }
+
+/// Builds an n-zone air-node model for simultaneous design-day sizing tests.
+///
+/// Every zone exchanges `ua_ext_w_k` with outdoor air, each `(a, b, g)`
+/// coupling adds a symmetric interior conductance [W/K], and each zone's
+/// sensible column is its own HVAC input.
+fn multi_zone_design_day_solver(
+    n: usize,
+    capacitances: &[f64],
+    ua_ext_w_k: &[f64],
+    interior_couplings: &[(usize, usize, f64)],
+    doorways: Vec<hares_envelope::DoorwayConfig>,
+    multi_zone: bool,
+) -> ThermalSolver {
+    let mut a_c = DMatrix::zeros(n, n);
+    let mut b_c = DMatrix::zeros(n, n + 1);
+    for i in 0..n {
+        a_c[(i, i)] -= ua_ext_w_k[i] / capacitances[i];
+        b_c[(i, 0)] = ua_ext_w_k[i] / capacitances[i];
+        b_c[(i, i + 1)] = 1.0 / capacitances[i];
+    }
+    for &(a, b, conductance) in interior_couplings {
+        a_c[(a, a)] -= conductance / capacitances[a];
+        a_c[(a, b)] += conductance / capacitances[a];
+        a_c[(b, b)] -= conductance / capacitances[b];
+        a_c[(b, a)] += conductance / capacitances[b];
+    }
+    let mapping = OutputMapping {
+        output_count: n,
+        node_to_output: (0..n).map(|i| (i, i, 1.0)).collect(),
+        input_to_output: vec![],
+    };
+    let dt_s = 900.0;
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping)
+        .expect("multi-zone design-day model must be stable");
+    let zone_ids: Vec<ZoneId> = (0..n).map(|i| ZoneId(i as u16 + 1)).collect();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: zone_ids
+            .iter()
+            .enumerate()
+            .map(|(i, zone)| (*zone, i))
+            .collect(),
+        zone_output_indices: zone_ids
+            .iter()
+            .enumerate()
+            .map(|(i, zone)| (*zone, i))
+            .collect(),
+        zone_sensible_input_indices: zone_ids
+            .iter()
+            .enumerate()
+            .map(|(i, zone)| (*zone, i + 1))
+            .collect(),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: zone_ids
+            .iter()
+            .enumerate()
+            .map(|(i, zone)| (*zone, capacitances[i]))
+            .collect(),
+        ..Default::default()
+    };
+    let config = ThermalSolverConfig {
+        indoor_zone_id: zone_ids[0],
+        multi_zone,
+        doorways,
+        ..ThermalSolverConfig::new(zone_ids[0])
+    };
+    let mut env = common::design_day_env(20.0, -10.0, -10.0);
+    env.zones = zone_ids
+        .iter()
+        .map(|zone| hares_types::ZoneState {
+            id: *zone,
+            temperature_c: 20.0,
+            humidity_ratio: 0.008,
+            volume_m3: 200.0,
+        })
+        .collect();
+    ThermalSolver::new(model, wiring, config, dt_s, &env, 20.0)
+        .expect("multi-zone design-day solver constructs")
+}
+
+fn zone_capacity(results: &[(ZoneId, f64)], zone: ZoneId) -> f64 {
+    results
+        .iter()
+        .find(|(id, _)| *id == zone)
+        .map(|(_, capacity)| *capacity)
+        .expect("zone must appear in the sizing results")
+}
+
+/// Multi-zone heating sizing holds both conditioned zones simultaneously at
+/// their own targets while the unconditioned interior zone floats free, so
+/// each zone's capacity matches its steady-state coupled balance including
+/// the floating zone's equilibrium temperature.
+#[test]
+fn multi_zone_heating_design_day_holds_targets_and_floats_unconditioned_zone() {
+    let capacitances = [100_000.0, 100_000.0, 100_000.0];
+    let ua_ext = [40.0, 60.0, 20.0];
+    // Zone 1 <-> Zone 2 partition, Zone 2 <-> floating Zone 3 partition.
+    let couplings = [(0, 1, 20.0), (1, 2, 30.0)];
+    let solver =
+        multi_zone_design_day_solver(3, &capacitances, &ua_ext, &couplings, Vec::new(), true);
+    let targets = [(ZoneId(1), 21.0), (ZoneId(2), 18.0)];
+    let results = solver
+        .autosize_design_day_heating_multizone(&targets, -10.0)
+        .expect("multi-zone heating design day converges");
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].0, ZoneId(1));
+    assert_eq!(results[1].0, ZoneId(2));
+
+    let t_out = -10.0;
+    let (t1, t2) = (21.0, 18.0);
+    // Floating zone 3 has no HVAC input: balance its outdoor loss against
+    // the interior coupling to Zone 2.
+    let t3 = (ua_ext[2] * t_out + 30.0 * t2) / (ua_ext[2] + 30.0);
+    let expected_q1 = ua_ext[0] * (t1 - t_out) + 20.0 * (t1 - t2);
+    let expected_q2 = ua_ext[1] * (t2 - t_out) + 20.0 * (t2 - t1) + 30.0 * (t2 - t3);
+
+    let q1 = zone_capacity(&results, ZoneId(1));
+    let q2 = zone_capacity(&results, ZoneId(2));
+    assert!(
+        (q1 - expected_q1).abs() < 1e-4,
+        "zone 1 capacity {q1} W must match its coupled steady-state load {expected_q1} W"
+    );
+    assert!(
+        (q2 - expected_q2).abs() < 1e-4,
+        "zone 2 capacity {q2} W must include the heat drawn by the floating \
+         zone 3 ({expected_q2} W expected), not an independent-zone load"
+    );
+    assert!(
+        (t3 - 6.8).abs() < 1e-9,
+        "fixture equilibrium sanity check: floating temperature {t3} C"
+    );
+}
+
+/// A strongly coupled room that its warmer neighbor already keeps above its
+/// heating target has no heating design load. Its cooling demand must not be
+/// converted into heating capacity by taking an absolute value.
+#[test]
+fn multi_zone_heating_design_day_does_not_size_from_cooling_demand() {
+    let capacitances = [100_000.0, 100_000.0];
+    let ua_ext = [40.0, 10.0];
+    let solver = multi_zone_design_day_solver(
+        2,
+        &capacitances,
+        &ua_ext,
+        &[(0, 1, 200.0)],
+        Vec::new(),
+        true,
+    );
+    let results = solver
+        .autosize_design_day_heating_multizone(&[(ZoneId(1), 24.0), (ZoneId(2), 18.0)], -10.0)
+        .expect("the coupled heating design day converges");
+
+    let zone_2_balance_w = ua_ext[1] * (18.0 + 10.0) + 200.0 * (18.0 - 24.0);
+    assert!(
+        zone_2_balance_w < 0.0,
+        "the fixture needs cooling in zone 2"
+    );
+    assert!(
+        zone_capacity(&results, ZoneId(1)) > 0.0,
+        "the warmer zone still needs heating"
+    );
+    assert_eq!(
+        zone_capacity(&results, ZoneId(2)),
+        0.0,
+        "zone 2 has no positive heating design load"
+    );
+}
+
+/// The cooling counterpart: a colder neighboring zone can cover a room's
+/// entire envelope cooling load. That heating demand is not cooling capacity.
+#[test]
+fn multi_zone_cooling_design_day_does_not_size_from_heating_demand() {
+    let capacitances = [100_000.0, 100_000.0];
+    let ua_ext = [50.0, 10.0];
+    let solver = multi_zone_design_day_solver(
+        2,
+        &capacitances,
+        &ua_ext,
+        &[(0, 1, 300.0)],
+        Vec::new(),
+        true,
+    );
+    let targets = [(ZoneId(1), 20.0), (ZoneId(2), 26.0)];
+    let results = solver
+        .autosize_design_day_cooling_multizone(
+            &targets,
+            35.0,
+            hares_envelope::thermal_solver::SiteLocation::default(),
+            &[(ZoneId(1), 0.0), (ZoneId(2), 0.0)],
+        )
+        .expect("the coupled cooling design day converges");
+
+    assert!(
+        zone_capacity(&results, ZoneId(1)) > 0.0,
+        "the colder zone still needs cooling"
+    );
+    assert_eq!(
+        zone_capacity(&results, ZoneId(2)),
+        0.0,
+        "zone 2 needs heating from its neighbor, not a cooling nameplate"
+    );
+}
+
+/// Multi-zone cooling sizing applies each zone's own sensible internal gain
+/// rather than duplicating the whole-building gain in every zone.
+#[test]
+fn multi_zone_cooling_design_day_applies_per_zone_internal_gains() {
+    let capacitances = [100_000.0, 100_000.0];
+    let ua_ext = [50.0, 50.0];
+    let solver = multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], Vec::new(), true);
+    let targets = [(ZoneId(1), 24.0), (ZoneId(2), 24.0)];
+    let site = hares_envelope::thermal_solver::SiteLocation::default();
+    let with_gains = solver
+        .autosize_design_day_cooling_multizone(
+            &targets,
+            35.0,
+            site,
+            &[(ZoneId(1), 100.0), (ZoneId(2), 400.0)],
+        )
+        .expect("multi-zone cooling design day converges");
+    let q1 = zone_capacity(&with_gains, ZoneId(1));
+    let q2 = zone_capacity(&with_gains, ZoneId(2));
+    assert!(q1.is_finite() && q1 > 0.0 && q2.is_finite() && q2 > 0.0);
+    assert!(
+        (q2 - q1 - 300.0).abs() < 1e-6,
+        "identical zones must differ only by their internal gains: \
+         zone1={q1} W, zone2={q2} W"
+    );
+
+    let missing =
+        solver.autosize_design_day_cooling_multizone(&targets, 35.0, site, &[(ZoneId(1), 100.0)]);
+    assert!(
+        missing.is_err(),
+        "a missing per-zone internal gain must fail closed, got {missing:?}"
+    );
+    let duplicate = solver.autosize_design_day_cooling_multizone(
+        &targets,
+        35.0,
+        site,
+        &[(ZoneId(1), 100.0), (ZoneId(1), 150.0), (ZoneId(2), 400.0)],
+    );
+    assert!(
+        duplicate.is_err(),
+        "duplicate per-zone internal gains must fail closed, got {duplicate:?}"
+    );
+}
+
+/// A doorway's sizing open fraction, not its runtime schedule fraction,
+/// governs its design-day mixing: a closed doorway isolates the floating
+/// room while an open archway pulls its load into the conditioned zone.
+#[test]
+fn doorway_sizing_open_fraction_controls_design_day_load() {
+    let capacitances = [100_000.0, 100_000.0];
+    let ua_ext = [50.0, 30.0];
+    let sizing_capacity = |sizing_open_fraction: f64| {
+        let doorway = hares_envelope::DoorwayConfig::new(
+            "living-sunroom",
+            ZoneId(1),
+            ZoneId(2),
+            0.9,
+            2.1,
+            hares_envelope::DoorwayOpenFraction::Constant(1.0),
+        )
+        .with_sizing_open_fraction(sizing_open_fraction);
+        multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], vec![doorway], true)
+            .autosize_design_day_heating_multizone(&[(ZoneId(1), 21.0)], -10.0)
+            .expect("design day converges")
+            .into_iter()
+            .next()
+            .expect("one target")
+            .1
+    };
+
+    let closed = sizing_capacity(0.0);
+    let open = sizing_capacity(1.0);
+    let expected_closed = ua_ext[0] * (21.0 + 10.0);
+    assert!(
+        (closed - expected_closed).abs() < 1e-4,
+        "closed doorway must isolate the floating room: actual={closed} W, \
+         expected={expected_closed} W"
+    );
+    assert!(
+        open > closed + 1.0,
+        "an open archway must add the floating room's load to the \
+         conditioned zone: closed={closed} W, open={open} W"
+    );
+}
+
+/// A legacy single-conditioned-zone building keeps the scalar design-day
+/// path even when a doorway to a non-indoor zone makes the solver's
+/// doorway-inclusive predicate true.
+#[test]
+fn legacy_single_zone_design_day_ignores_non_indoor_doorways_bit_for_bit() {
+    let capacitances = [100_000.0, 100_000.0];
+    let ua_ext = [50.0, 30.0];
+    let doorway = hares_envelope::DoorwayConfig::new(
+        "conditioned-attic-hatch",
+        ZoneId(1),
+        ZoneId(2),
+        0.9,
+        2.1,
+        hares_envelope::DoorwayOpenFraction::Constant(1.0),
+    )
+    .with_sizing_open_fraction(1.0);
+    let without_doorway =
+        multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], Vec::new(), false);
+    let with_doorway =
+        multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], vec![doorway], false);
+    let site = hares_envelope::thermal_solver::SiteLocation::default();
+
+    let expected_heating = without_doorway
+        .autosize_design_day_heating(ZoneId(1), 21.0, -10.0)
+        .expect("the legacy heating design day converges");
+    let actual_heating = with_doorway
+        .autosize_design_day_heating(ZoneId(1), 21.0, -10.0)
+        .expect("the doorway-bearing legacy heating design day converges");
+    assert_eq!(actual_heating.to_bits(), expected_heating.to_bits());
+
+    let expected_cooling = without_doorway
+        .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, site, 100.0)
+        .expect("the legacy cooling design day converges");
+    let actual_cooling = with_doorway
+        .autosize_design_day_cooling(ZoneId(1), 24.0, 35.0, site, 100.0)
+        .expect("the doorway-bearing legacy cooling design day converges");
+    assert_eq!(actual_cooling.to_bits(), expected_cooling.to_bits());
+}
+
+/// A non-finite per-zone gain is not a legitimate zero-load result.
+#[test]
+fn multi_zone_cooling_design_day_rejects_non_finite_internal_gains() {
+    let capacitances = [100_000.0, 100_000.0];
+    let ua_ext = [50.0, 50.0];
+    let solver = multi_zone_design_day_solver(2, &capacitances, &ua_ext, &[], Vec::new(), true);
+    let result = solver.autosize_design_day_cooling_multizone(
+        &[(ZoneId(1), 24.0), (ZoneId(2), 24.0)],
+        35.0,
+        hares_envelope::thermal_solver::SiteLocation::default(),
+        &[(ZoneId(1), f64::NAN), (ZoneId(2), 100.0)],
+    );
+
+    assert!(
+        matches!(
+            result,
+            Err(hares_envelope::ThermalSolverError::Configuration(_))
+        ),
+        "a NaN gain must fail closed rather than returning zero capacity: {result:?}"
+    );
+}

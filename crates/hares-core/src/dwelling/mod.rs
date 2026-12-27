@@ -3533,8 +3533,6 @@ fn assemble_from_blueprint_with_seed(
         )
         .map_err(|e| HaresError::Dwelling(format!("autosizing: duct DSE parameters: {e}")))?;
 
-        let indoor_zone = solvers.thermal.config().indoor_zone_id;
-
         let ctx = crate::dwelling::autosize::AutosizeContext {
             design_conditions: bp.design_conditions,
             weather_lat: site_location.latitude_deg,
@@ -3550,7 +3548,6 @@ fn assemble_from_blueprint_with_seed(
             &solvers.thermal,
             &ctx,
             &bp.building,
-            indoor_zone,
             &override_root,
         )?;
     }
@@ -4110,6 +4107,18 @@ fn assemble_from_blueprint_with_seed(
             boundaries: resolved_boundaries,
             windows: resolved_windows,
         } = solvers.resolved_envelope;
+        let resolved_doorways = solvers
+            .thermal
+            .config()
+            .doorways
+            .iter()
+            .map(|doorway| crate::resolved::ResolvedDoorway {
+                connection_id: doorway.connection_id.clone(),
+                zone_a: doorway.zone_a,
+                zone_b: doorway.zone_b,
+                sizing_open_fraction: doorway.sizing_open_fraction,
+            })
+            .collect();
         let step_secs = conversions::duration_to_u32_secs(config.sim_config.time_res)?;
         crate::resolved::ResolvedModel {
             electrical_service,
@@ -4122,6 +4131,7 @@ fn assemble_from_blueprint_with_seed(
             boundaries: resolved_boundaries,
             windows: resolved_windows,
             infiltration: solvers.resolved_infiltration.clone(),
+            doorways: resolved_doorways,
             natural_ventilation: solvers.resolved_natural_ventilation.clone(),
             site: bp.site_location,
             // Filled after assembly finishes (including actor
@@ -15618,6 +15628,8 @@ occupancy = 1.0
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };

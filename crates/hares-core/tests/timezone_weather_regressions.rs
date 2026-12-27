@@ -136,6 +136,8 @@ fn minimal_building() -> hares_input::Building {
         ventilation_flow_schedule_values: Vec::new(),
         unavailable_periods: Vec::new(),
         doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     }

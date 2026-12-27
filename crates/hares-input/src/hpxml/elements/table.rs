@@ -3598,10 +3598,55 @@ pub static HPXML_ZONE_TYPE: HpxmlElement = HpxmlElement {
     description: "whether a declared zone is conditioned or unconditioned",
 };
 
+/// the `<HVACSizingControl>` element carrying building-level Manual J inputs
+pub static HVACSIZING_CONTROL: HpxmlElement = HpxmlElement {
+    name: "HVACSizingControl",
+    context: "BuildingDetails/BuildingSummary/extension/HVACSizingControl",
+    unit: None,
+    description: "the HVAC sizing control block carrying building-level Manual J inputs",
+};
+
+/// the `<ManualJInputs>` element carrying building or space design loads
+pub static MANUAL_J_INPUTS: HpxmlElement = HpxmlElement {
+    name: "ManualJInputs",
+    context: "BuildingDetails/BuildingSummary/extension/HVACSizingControl/ManualJInputs | BuildingDetails/Zones/Zone/Spaces/Space/extension/ManualJInputs",
+    unit: None,
+    description: "the building-level or per-space Manual J design-load inputs block",
+};
+
+/// the `<InternalLoadsSensible>` element inside Manual J inputs
+pub static INTERNAL_LOADS_SENSIBLE: HpxmlElement = HpxmlElement {
+    name: "InternalLoadsSensible",
+    context: "BuildingDetails/BuildingSummary/extension/HVACSizingControl/ManualJInputs/InternalLoadsSensible | BuildingDetails/Zones/Zone/Spaces/Space/extension/ManualJInputs/InternalLoadsSensible",
+    unit: Some(hares_types::Unit::Watt),
+    description: "building or conditioned-space sensible internal design load",
+};
+
+/// the `<InternalLoadsLatent>` element inside Manual J inputs
+pub static INTERNAL_LOADS_LATENT: HpxmlElement = HpxmlElement {
+    name: "InternalLoadsLatent",
+    context: "BuildingDetails/BuildingSummary/extension/HVACSizingControl/ManualJInputs/InternalLoadsLatent | BuildingDetails/Zones/Zone/Spaces/Space/extension/ManualJInputs/InternalLoadsLatent",
+    unit: Some(hares_types::Unit::Watt),
+    description: "building or conditioned-space latent internal design load",
+};
+
+/// the `<NumberofOccupants>` element inside Manual J inputs
+pub static NUMBEROF_OCCUPANTS: HpxmlElement = HpxmlElement {
+    name: "NumberofOccupants",
+    context: "BuildingDetails/BuildingSummary/extension/HVACSizingControl/ManualJInputs/NumberofOccupants | BuildingDetails/Zones/Zone/Spaces/Space/extension/ManualJInputs/NumberofOccupants",
+    unit: None,
+    description: "building or conditioned-space design occupant count",
+};
+
 /// Every element the parser reads. The accessors take these by
 /// reference, so the list is the parser's own vocabulary, never a
 /// parallel list.
 pub static HPXML_ELEMENTS: &[&HpxmlElement] = &[
+    &HVACSIZING_CONTROL,
+    &MANUAL_J_INPUTS,
+    &INTERNAL_LOADS_SENSIBLE,
+    &INTERNAL_LOADS_LATENT,
+    &NUMBEROF_OCCUPANTS,
     &ABOVE_APARTMENT,
     &AC_POWER_SOURCE_VOLTAGE,
     &ACTIVE_DURATION_S,

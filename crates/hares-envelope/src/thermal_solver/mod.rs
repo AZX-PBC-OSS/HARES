@@ -2904,6 +2904,14 @@ impl ThermalSolver {
                                     doorway.zone_b.0
                                 ))
                             })?;
+                    if !doorway.sizing_open_fraction.is_finite()
+                        || !(0.0..=1.0).contains(&doorway.sizing_open_fraction)
+                    {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "{context}: sizing_open_fraction must be finite and in [0, 1], got {}",
+                            doorway.sizing_open_fraction
+                        )));
+                    }
                     if !env.zones.iter().any(|zone| zone.id == doorway.zone_a) {
                         return Err(ThermalSolverError::Configuration(format!(
                             "{context}: zone_a {} is absent from the environment zones",

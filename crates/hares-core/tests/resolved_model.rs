@@ -3261,6 +3261,176 @@ fn resolved_model_reports_each_windows_geometric_overhang() {
     );
 }
 
+/// The read-back records every configured doorway's resolved sizing open
+/// fraction: a closeable interior door defaults to `0.0` (room isolation), a
+/// permanent archway keeps its declared fraction, and an explicit
+/// `sizing_open_fraction` overrides both.
+#[test]
+fn resolved_model_reports_every_doorway_sizing_open_fraction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("doorway_sizing.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 36.0
+volume_m3 = 97.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Bedroom"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[zones]]
+key = "hall"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Hall"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[zones]]
+key = "den"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Den"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[doorways]]
+connection_id = "closeable-bedroom-door"
+zone_a = "living"
+zone_b = "bedroom"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 1.0
+
+[[doorways]]
+connection_id = "permanent-hall-arch"
+zone_a = "living"
+zone_b = "hall"
+width_m = 1.2
+height_m = 2.1
+open_fraction = 0.4
+permanent_opening = true
+
+[[doorways]]
+connection_id = "override-den-arch"
+zone_a = "living"
+zone_b = "den"
+width_m = 1.2
+height_m = 2.1
+open_fraction = 0.9
+permanent_opening = true
+sizing_open_fraction = 0.25
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.4
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.2
+
+[[occupancy]]
+zone_key = "hall"
+share = 0.2
+
+[[occupancy]]
+zone_key = "den"
+share = 0.2
+
+[simulation]
+start_time = "2024-01-01T00:00:00-07:00"
+duration = 3600
+time_res = 3600
+master_seed = 0
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 72.0
+zone_volume_m3 = 194.4
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 27.0
+
+[infiltration]
+ach = 0.5
+"#,
+    )
+    .expect("write doorway sizing fixture");
+
+    let dwelling = Dwelling::from_toml_config(&path).expect("the synthetic dwelling builds");
+    let building = dwelling.blueprint().inputs().hpxml.building();
+    let zone_id_for = |key: &str| {
+        let key = hares_types::ZoneKey::from(key);
+        building
+            .zone_index_by_key(&key)
+            .map(|index| u16::try_from(index + 1).expect("zone id fits"))
+            .expect("declared zone exists")
+    };
+    let doorways: Vec<_> = dwelling
+        .resolved_model()
+        .doorways
+        .iter()
+        .map(|doorway| {
+            (
+                doorway.connection_id.as_str(),
+                doorway.zone_a.0,
+                doorway.zone_b.0,
+                doorway.sizing_open_fraction,
+            )
+        })
+        .collect();
+    assert_eq!(
+        doorways,
+        vec![
+            (
+                "closeable-bedroom-door",
+                zone_id_for("living"),
+                zone_id_for("bedroom"),
+                0.0,
+            ),
+            (
+                "permanent-hall-arch",
+                zone_id_for("living"),
+                zone_id_for("hall"),
+                0.4,
+            ),
+            (
+                "override-den-arch",
+                zone_id_for("living"),
+                zone_id_for("den"),
+                0.25,
+            ),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Zone metadata read-back
 // ---------------------------------------------------------------------------

@@ -495,7 +495,7 @@ fn scale_spec_energy(spec: &mut EquipmentSpec, share: f64) {
 
 /// Set one spec's explicit zone binding on the parameter bag and typed
 /// payload, failing closed when the binding cannot land.
-fn bind_spec_zone(
+pub(super) fn bind_spec_zone(
     spec: &mut EquipmentSpec,
     zone_id: u16,
     zone_key: &hares_types::ZoneKey,

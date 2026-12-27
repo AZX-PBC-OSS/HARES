@@ -303,6 +303,8 @@ fn minimal_building() -> hares_input::Building {
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
         doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     }
@@ -782,6 +784,8 @@ fn leap_year_dec31_reads_correct_weather_row() {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         }
@@ -1020,6 +1024,8 @@ fn wall_missing_azimuth_constructs_with_warning() {
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
         doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     };
@@ -1160,6 +1166,8 @@ fn roof_missing_azimuth_constructs_successfully() {
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
         doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     };
@@ -1296,6 +1304,8 @@ fn window_missing_azimuth_returns_error() {
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
         doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
         occupancy_bindings: Vec::new(),
         has_zone_manifest: false,
     };

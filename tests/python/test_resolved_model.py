@@ -158,6 +158,7 @@ def test_resolved_model_is_a_dict_of_si_floats_and_strings():
     for window in model["windows"]:
         for key in ("area_m2", "u_w_m2k", "shgc"):
             assert isinstance(window[key], float)
+    assert model["doorways"] == [], "the legacy single-zone home declares no doorways"
     infiltration = model["infiltration"]
     for key in ("ach50", "ela_m2", "constant_ach"):
         assert infiltration[key] is None or isinstance(infiltration[key], float)

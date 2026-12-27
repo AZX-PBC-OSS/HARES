@@ -369,14 +369,17 @@ every single-system golden and every OCHRE parity fixture is unchanged.
 `space_fraction <= 0.0` still resolves to `OperatingMode::Standby` with
 zero draw and delivery.
 
-Fraction-aware autosizing (`crates/hares-core/src/dwelling/autosize.rs`)
-scales the raw zone design heating, cooling, and backup loads by the axis
-fraction before the ACCA Manual S oversizing factors and the
-`<AutosizingLimits>` clamps, matching OpenStudio-HPXML
-(`hvac_sizing.rb:1694-1711`). A partial system is therefore sized once to
-`f * Q_design` and delivers up to its whole autosized nameplate, with no
-`f^2` starvation; a resolved fraction of `0.0` skips the design-day solve
-and keeps the positive-capacity floor while runtime stays in `Standby`.
+Legacy single-zone autosizing
+(`crates/hares-core/src/dwelling/autosize.rs`) scales the raw zone design
+heating, cooling, and backup loads by the axis fraction before the ACCA
+Manual S oversizing factors and the `<AutosizingLimits>` clamps, matching
+OpenStudio-HPXML (`hvac_sizing.rb:1694-1711`). A partial single-zone system
+is therefore sized once to `f * Q_design` and delivers up to its whole
+autosized nameplate, with no `f^2` starvation. Simultaneous multi-zone
+autosizing keeps the raw zone load unscaled and leaves the fraction to the
+runtime delivery plan. On either path, a resolved fraction of `0.0` skips
+the design-day solve and keeps the positive-capacity floor while runtime
+stays in `Standby`.
 
 ## A declared assembly R-value sets the resistance of the LUT layers
 

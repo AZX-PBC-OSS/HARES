@@ -1411,6 +1411,25 @@ fn build_doorway_configs(
                 doorway.connection_id
             )));
         }
+        let sizing_open_fraction = match (doorway.sizing_open_fraction, doorway.permanent_opening) {
+            (Some(fraction), _) => fraction,
+            (None, true) => match &doorway.opening {
+                hares_input::hpxml::DoorwayOpening::Constant(fraction) => *fraction,
+                _ => {
+                    return Err(HaresError::Dwelling(format!(
+                        "doorway '{}': a permanent opening needs a constant open_fraction or an explicit sizing_open_fraction for design-day sizing",
+                        doorway.connection_id
+                    )));
+                }
+            },
+            (None, false) => 0.0,
+        };
+        if !sizing_open_fraction.is_finite() || !(0.0..=1.0).contains(&sizing_open_fraction) {
+            return Err(HaresError::Dwelling(format!(
+                "doorway '{}': sizing_open_fraction must be finite and in [0, 1], got {sizing_open_fraction}",
+                doorway.connection_id
+            )));
+        }
         doorways.push(DoorwayConfig {
             connection_id: doorway.connection_id.clone(),
             zone_a,
@@ -1419,6 +1438,7 @@ fn build_doorway_configs(
             height_m: doorway.height_m,
             discharge_coefficient: doorway.discharge_coefficient,
             open_fraction,
+            sizing_open_fraction,
         });
     }
     Ok(doorways)
@@ -3669,6 +3689,8 @@ mod tests {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         }
@@ -6354,6 +6376,8 @@ mod tests {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };
@@ -6616,6 +6640,8 @@ mod tests {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };
@@ -7448,6 +7474,8 @@ mod tests {
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };
@@ -7807,6 +7835,8 @@ occupancy = 1.0
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };
@@ -8153,6 +8183,8 @@ occupancy = 1.0
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };
@@ -8473,6 +8505,8 @@ occupancy = 1.0
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };
@@ -8792,6 +8826,8 @@ occupancy = 1.0
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
             doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
             occupancy_bindings: Vec::new(),
             has_zone_manifest: false,
         };

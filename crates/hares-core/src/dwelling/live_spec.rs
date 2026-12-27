@@ -40,6 +40,61 @@ use crate::resolved::ResolvedEquipment;
 use super::conversions;
 use super::{Dwelling, Result};
 
+/// Materialize a live spec's canonical zone key on the numeric payload that
+/// equipment construction and zone-capacitance setup read.
+fn bind_live_spec_zone(spec: &mut EquipmentSpec, building: &hares_input::Building) -> Result<()> {
+    let Some(zone_key) = spec.zone_key.clone() else {
+        return Ok(());
+    };
+    let zone_index = building.zone_index_by_key(&zone_key).ok_or_else(|| {
+        HaresError::Dwelling(format!(
+            "equipment '{}' references unknown zone '{}'",
+            spec.effective_instance_name(),
+            zone_key
+        ))
+    })?;
+    let zone_id = u16::try_from(zone_index + 1).map_err(|_| {
+        HaresError::Dwelling(format!("zone '{}' exceeds the u16 zone range", zone_key))
+    })?;
+    let raw_zone = spec
+        .parameters
+        .get("zone_id")
+        .map(|value| {
+            let raw = value.as_f64().filter(|raw| {
+                raw.is_finite() && raw.fract() == 0.0 && (1.0..=f64::from(u16::MAX)).contains(raw)
+            });
+            raw.map(|raw| ZoneId(raw as u16)).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "equipment '{}' has invalid zone_id {}; expected an integer in 1..={}",
+                    spec.effective_instance_name(),
+                    value,
+                    u16::MAX
+                ))
+            })
+        })
+        .transpose()?;
+    let typed_zone = spec
+        .typed_config
+        .as_ref()
+        .map(hares_equipment::EquipmentConfig::zone_id)
+        .transpose()?
+        .flatten();
+    if let Some(existing) = [raw_zone, typed_zone]
+        .into_iter()
+        .flatten()
+        .find(|existing| existing.0 != zone_id)
+    {
+        return Err(HaresError::Dwelling(format!(
+            "equipment '{}' has conflicting zone bindings: zone_key '{}' resolves to zone {}, but zone_id is {}",
+            spec.effective_instance_name(),
+            zone_key,
+            zone_id,
+            existing.0
+        )));
+    }
+    super::blueprint::bind_spec_zone(spec, zone_id, &zone_key)
+}
+
 fn wet_appliance_class(name: &str) -> Option<&'static str> {
     ["Clothes Washer", "Dishwasher"]
         .into_iter()
@@ -1236,6 +1291,8 @@ impl Dwelling {
 
         conversions::apply_spec_bag_to_typed_config(&mut spec)
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        bind_live_spec_zone(&mut spec, &bp.building)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
         if spec.zip_params.is_none()
             && spec
                 .typed_config
@@ -1270,7 +1327,6 @@ impl Dwelling {
                 &mut staged_warnings,
             )
         })?;
-        let indoor_zone = self.thermal_solver.config().indoor_zone_id;
         let autosize_ctx = super::autosize::AutosizeContext {
             design_conditions: bp.design_conditions,
             weather_lat: bp.site_location.latitude_deg,
@@ -1303,7 +1359,6 @@ impl Dwelling {
             thermal_for_autosize,
             &autosize_ctx,
             &bp.building,
-            indoor_zone,
             &override_root,
         )
         .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;

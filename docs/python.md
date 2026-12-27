@@ -494,7 +494,12 @@ looked up by id from the resolved model) and `Telemetry.zone()`, whose
 `ids`, `zone_types` and `is_conditioned` vectors align index-for-index
 with `names` and the per-zone `temperature_c`. A conditioned attic,
 garage or foundation merges into the conditioned zone at parse, so only
-the `Conditioned` zone type reports `is_conditioned == True`.
+the `Conditioned` zone type reports `is_conditioned == True`. Every
+configured inter-zone doorway is reported under
+`resolved_model()["doorways"]` with its `connection_id`, modelled `zone_a`
+and `zone_b` zone ids, and the resolved design-day `sizing_open_fraction`
+(`0.0` for a closeable interior door, the declared fraction for a permanent
+archway, or the explicit override).
 
 
 ## Ground-coupled foundations
@@ -3651,11 +3656,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   real unit's latent delivery followed its own coil physics and the
   virtual remainder carried no latent (the 2026-12-19 entry above adds the
   current 10 C residual condensation). A single full-fraction system keeps the
-  untouched legacy path bit for bit. Fraction-aware autosizing now scales
-  the raw zone design heating, cooling, and backup loads by the axis
-  fraction before ACCA Manual S oversizing and `<AutosizingLimits>`
-  clamps, so a partial system is sized once to `f * Q_design` and
-  delivers up to its whole nameplate with no `f^2` starvation; a resolved
+  untouched legacy path bit for bit. On that legacy single-zone path,
+  fraction-aware autosizing scales the raw zone design heating, cooling,
+  and backup loads by the axis fraction before ACCA Manual S oversizing
+  and `<AutosizingLimits>` clamps, so a partial system is sized once to
+  `f * Q_design` and delivers up to its whole nameplate with no `f^2`
+  starvation; a resolved
   fraction of `0.0` skips sizing and keeps the positive-capacity floor
   while runtime stays in `Standby`.
 
