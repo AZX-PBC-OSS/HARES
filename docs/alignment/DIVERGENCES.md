@@ -575,7 +575,7 @@ the references' differing scopes.
   6.264092 kWh of total site energy against 6.703980 kWh: 6.89 % less HVAC
   energy and 6.56 % less total site over the window, locked two-sided within
   2 % of each side's measured anchor, and the indoor temperatures agree
-  within the corpus's 0.6 °C band.
+  within the corpus's 0.6 C band.
   The corpus's other heated fixture, `cz2a_gas_furnace_ac_res_wh`, sits
   at 6.5 % on the same window shape; its unheated variants at 0.5 %.
 - **Class:** (a). The reference models the envelope as a fitted RC network
