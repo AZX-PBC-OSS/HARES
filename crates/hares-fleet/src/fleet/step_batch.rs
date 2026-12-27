@@ -7,7 +7,8 @@
 //! output buffers) are validated in one serial first phase, so a refused
 //! input leaves every dwelling, the step counter and every buffer exactly as
 //! the caller left them. Once the inputs are proven, the fleet applies them
-//! in home order, steps once through [`SteppableFleet::step_into`], and then
+//! in home order, steps once through
+//! [`SteppableFleet::step_into_with_weather`], and then
 //! fills every output's rows in parallel. An ordinary observation error
 //! NaN-fills only that failed output's row and records a failure for that
 //! output, whereas a step failure fills every output's row with NaN and an
@@ -24,10 +25,11 @@ use hares_types::panic_hook::{self, PanicHookGuard};
 use rayon::prelude::*;
 
 use super::{
-    BatchObservationPlan, FleetError, FleetObservationPlan, Result, SimError, SteppableFleet,
+    BatchObservationPlan, FleetError, FleetObservationPlan, FleetWeather, Result, SimError,
+    SteppableFleet,
 };
 
-/// One output buffer offered to [`SteppableFleet::step_batch_into`]: an
+/// One output buffer offered to a [`SteppableFleet`] batch step: an
 /// observation layout and the rows that hold its values.
 ///
 /// The buffer holds one row per dwelling of the fleet the plan was compiled
@@ -60,8 +62,8 @@ pub struct FleetBatchFailure {
     pub observation_index: Option<usize>,
 }
 
-/// The buffers [`SteppableFleet::step_batch_into`] fills, held across a
-/// stepping loop so a caller pays each per-dwelling buffer once instead of
+/// The buffers the [`SteppableFleet`] batch-stepping methods fill, held across
+/// a stepping loop so a caller pays each per-dwelling buffer once instead of
 /// every step: the per-home step results, the per-home prepared action row
 /// and its clamp count, and the last step's failures.
 ///
@@ -90,8 +92,8 @@ pub struct BatchStepScratch {
 }
 
 impl BatchStepScratch {
-    /// The failures of the most recent [`SteppableFleet::step_batch_into`]
-    /// call, in dwelling order and then output order.
+    /// The failures of the most recent batch step, in dwelling order and then
+    /// output order.
     ///
     /// A step whose inputs were refused returns `Err` and records no failure.
     /// After an `Ok` return, an empty list names a step in which every home
@@ -101,8 +103,8 @@ impl BatchStepScratch {
         &self.failures
     }
 
-    /// The per-home step results of the most recent completed
-    /// [`SteppableFleet::step_batch_into`] call, in dwelling order.
+    /// The per-home step results of the most recent completed batch step, in
+    /// dwelling order.
     ///
     /// A call refused in its pre-checks returns `Err` before stepping and
     /// leaves this slice describing the previous completed step. An `Ok`
@@ -142,6 +144,12 @@ impl SteppableFleet {
     /// failure is reported through [`BatchStepScratch::failures`], while the
     /// remaining homes complete normally.
     ///
+    /// This entry point supplies no weather tick: a fleet with an active
+    /// external-weather dwelling is refused in its Phase-1 weather preflight,
+    /// the same missing-tick refusal as [`SteppableFleet::step_with_weather`]
+    /// with [`FleetWeather::None`]. Use
+    /// [`Self::step_batch_into_with_weather`] to supply ticks.
+    ///
     /// # Errors
     ///
     /// [`FleetError::AlreadyFinished`] when every configured step has run,
@@ -160,6 +168,41 @@ impl SteppableFleet {
         actions: Option<(&ActionPlan, &[f64])>,
         scratch: &mut BatchStepScratch,
     ) -> Result<()> {
+        self.step_batch_into_with_weather(
+            FleetWeather::None,
+            outputs,
+            voltages_pu,
+            actions,
+            scratch,
+        )
+    }
+
+    /// Steps the fleet once with the supplied weather argument and writes
+    /// every dwelling's observation row into each of `outputs`.
+    ///
+    /// This is [`Self::step_batch_into`] with the one-shot weather argument
+    /// of [`SteppableFleet::step_into_with_weather`]. The weather preflight
+    /// runs in Phase 1 with the other input checks, before any voltage or
+    /// action row applies and before any step-result buffer is resized or
+    /// any dwelling mutates: a refused weather argument leaves every
+    /// dwelling, [`SteppableFleet::current_step`], every output buffer and
+    /// every already-applied input exactly as the caller left them, and
+    /// latches no `terminal_error`. A tick supplied for a failed premise
+    /// still undergoes physical validation while its timestamp check is
+    /// skipped, matching [`SteppableFleet::step_into_with_weather`].
+    ///
+    /// # Errors
+    ///
+    /// The causes [`Self::step_batch_into`] carries, plus the weather
+    /// refusal causes of [`SteppableFleet::step_with_weather`].
+    pub fn step_batch_into_with_weather(
+        &mut self,
+        weather: FleetWeather<'_>,
+        outputs: &mut [BatchOutput<'_>],
+        voltages_pu: Option<&[f64]>,
+        actions: Option<(&ActionPlan, &[f64])>,
+        scratch: &mut BatchStepScratch,
+    ) -> Result<()> {
         // The failure list belongs to this call alone: a refused call
         // reports none, so the accessor always describes the last step.
         scratch.failures.clear();
@@ -171,6 +214,7 @@ impl SteppableFleet {
                 total_steps: self.total_steps,
             });
         }
+        self.preflight_weather(weather)?;
         let n_dwellings = self.dwellings.len();
 
         for (observation_index, output) in outputs.iter().enumerate() {
@@ -292,8 +336,8 @@ impl SteppableFleet {
             }
         }
 
-        // Phase 3: the fleet's own step, unchanged.
-        self.step_into(&mut scratch.step_results)?;
+        // Phase 3: the fleet's own step with the preflighted weather.
+        self.step_into_preflighted(weather, &mut scratch.step_results)?;
 
         // Phase 4: the step's failures, then every output's rows. The
         // failure list is taken out of the scratch so the parallel

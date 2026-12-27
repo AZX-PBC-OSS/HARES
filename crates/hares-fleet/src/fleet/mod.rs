@@ -23,7 +23,7 @@ pub use batch::Fleet;
 pub use observation::{BatchObservationPlan, FleetObservationPlan};
 pub use snapshot::FleetSnapshot;
 pub use step_batch::{BatchOutput, BatchStepScratch, FleetBatchFailure};
-pub use steppable::{PreparedDwelling, SteppableFleet};
+pub use steppable::{FleetWeather, PreparedDwelling, SteppableFleet};
 
 /// The report name the fleet appends to every home's config; a home
 /// whose own config already carries it is a construction error.
@@ -285,6 +285,47 @@ pub enum FleetError {
          part-way through the batch, so the fleet refuses a batch action row"
     )]
     BatchClampedActionLimit { index: usize, bldg_id: i64 },
+    #[error(
+        "per-premise weather holds {got} ticks for {expected} dwellings: one WeatherTick per \
+         premise"
+    )]
+    BatchWeatherLength { expected: usize, got: usize },
+    #[error("broadcast weather tick rejected: {message}")]
+    InvalidBroadcastWeather { message: String },
+    #[error("dwelling {bldg_id} at index {index} refused its weather tick: {message}")]
+    InvalidWeather {
+        index: usize,
+        bldg_id: i64,
+        message: String,
+    },
+    #[error(
+        "dwelling {bldg_id} at index {index} stands at UTC epoch {dwelling_unix_s}, not the \
+         weather tick's {tick_unix_s}"
+    )]
+    WeatherTimestampMismatch {
+        index: usize,
+        bldg_id: i64,
+        tick_unix_s: i64,
+        dwelling_unix_s: i64,
+    },
+    #[error(
+        "dwelling {bldg_id} at index {index} stands at UTC epoch {timestamp_unix_s}, not the \
+         fleet's common UTC epoch {expected_unix_s}"
+    )]
+    UnalignedPremiseTimestamps {
+        index: usize,
+        bldg_id: i64,
+        expected_unix_s: i64,
+        timestamp_unix_s: i64,
+    },
+    #[error("the fleet has no active dwellings: every premise has permanently failed")]
+    NoActiveDwellings,
+    #[error(
+        "dwelling {bldg_id} at index {index} uses WeatherInput::External: Fleet::simulate runs \
+         a file-backed horizon and cannot supply per-step WeatherTick values; build a \
+         SteppableFleet and step it with step_with_weather or step_batch_into_with_weather"
+    )]
+    ExternalWeatherUnsupported { index: usize, bldg_id: i64 },
     #[error("dwelling {bldg_id} at index {index} refused the action row: {source}")]
     ActionRowRejected {
         index: usize,

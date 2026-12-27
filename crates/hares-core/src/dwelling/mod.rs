@@ -4924,6 +4924,24 @@ impl Dwelling {
         self.step_into_with_weather(None, out)
     }
 
+    /// Checks, changing nothing, that a one-shot weather argument would be
+    /// accepted for the next step: the same missing-tick rule, physical and
+    /// derived weather validation, and exact UTC epoch check
+    /// [`Self::step_with_weather`] applies before mutating state.
+    ///
+    /// A fleet's whole-fleet preflight calls this for each active dwelling so
+    /// one invalid premise rejects the call before any premise steps.
+    ///
+    /// # Errors
+    ///
+    /// The same weather causes [`Self::step_with_weather`] carries: a
+    /// missing tick in external mode, a timestamp that does not equal
+    /// [`Self::current_timestamp_unix_s`], or a tick whose fields or derived
+    /// quantities fail validation.
+    pub fn check_step_weather(&self, weather: Option<WeatherTick>) -> Result<()> {
+        self.prepare_step_weather(weather).map(|_| ())
+    }
+
     /// The exact UTC epoch second of the dwelling's current step start,
     /// independent of any civil daylight-saving display offset.
     #[must_use]

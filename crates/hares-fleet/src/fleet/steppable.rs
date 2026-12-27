@@ -5,7 +5,7 @@ use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, DwellingTelemetry, StepResult};
-use hares_input::ParsedInputs;
+use hares_input::{ParsedInputs, WeatherTick};
 use hares_types::panic_hook::{self, PanicHookGuard, record_double_panic_prevented};
 use hares_types::{ControlSignal, HaresError, PriceSignal};
 use rayon::ThreadPoolBuilder;
@@ -27,6 +27,23 @@ fn next_fleet_id() -> u64 {
     // distinct value, and the atomicity of the operation guarantees that
     // without ordering this counter against any other memory.
     NEXT_FLEET_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The weather supplied to one [`SteppableFleet`] step.
+///
+/// The argument is consumed by the step it is passed to: no tick is stored on
+/// the fleet or pending for a later step.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum FleetWeather<'a> {
+    /// No tick: file-backed dwellings read their weather file, and an active
+    /// external-weather dwelling refuses the step because it requires a tick.
+    None,
+    /// One tick broadcast to every active premise; every active premise must
+    /// share the tick's exact UTC epoch.
+    Broadcast(WeatherTick),
+    /// One tick per premise in fleet order, each matching its active
+    /// premise's exact UTC epoch.
+    PerPremise(&'a [WeatherTick]),
 }
 
 /// One home ready to build: its four parsed-input handles and the run's
@@ -269,7 +286,12 @@ impl SteppableFleet {
         ))
     }
 
-    /// Advances all dwellings exactly one timestep in parallel.
+    /// Advances all dwellings exactly one timestep in parallel, reading
+    /// file-backed dwellings' weather files.
+    ///
+    /// This is [`Self::step_with_weather`] with [`FleetWeather::None`]: an
+    /// active external-weather dwelling refuses the call before any premise
+    /// steps because it requires a tick.
     ///
     /// A step past the fleet's configured end is one fleet-level error,
     /// [`FleetError::AlreadyFinished`] naming the finished step count: the
@@ -284,20 +306,57 @@ impl SteppableFleet {
     /// # Errors
     ///
     /// [`FleetError::AlreadyFinished`] when every configured step has
-    /// already run.
+    /// already run, and the weather refusal causes of
+    /// [`Self::step_with_weather`].
     pub fn step(&mut self) -> Result<Vec<std::result::Result<StepResult, SimError>>> {
+        self.step_with_weather(FleetWeather::None)
+    }
+
+    /// Advances all dwellings exactly one timestep in parallel with the
+    /// supplied weather argument.
+    ///
+    /// Every active (non-failed) premise validates the supplied weather
+    /// before any dwelling mutates: [`FleetWeather::PerPremise`] must hold one
+    /// tick per dwelling, every supplied tick must pass physical validation,
+    /// every active external-weather dwelling must have a tick, and every
+    /// active premise's tick must carry its exact UTC epoch. One invalid
+    /// premise rejects the whole call with zero partial mutation and without
+    /// latching `terminal_error` on any dwelling. Already-failed dwellings are
+    /// skipped without blocking ticks for the active premises; a tick supplied
+    /// for a failed premise still undergoes physical validation.
+    ///
+    /// The per-dwelling results are built fresh per call (the by-value
+    /// form, unchanged for every external caller); a caller that steps in
+    /// a loop and holds its results buffer steps through the reused form
+    /// ([`Self::step_into_with_weather`]) instead.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::AlreadyFinished`] when every configured step has
+    /// already run, [`FleetError::CorruptedFleet`] when a prior restore
+    /// poisoned the fleet, [`FleetError::BatchWeatherLength`] when a
+    /// per-premise slice does not hold one tick per dwelling,
+    /// [`FleetError::InvalidWeather`] or
+    /// [`FleetError::InvalidBroadcastWeather`] when a tick fails validation
+    /// or an active external-weather dwelling has no tick,
+    /// [`FleetError::WeatherTimestampMismatch`] when a tick's UTC epoch does
+    /// not equal its active premise's current UTC epoch.
+    pub fn step_with_weather(
+        &mut self,
+        weather: FleetWeather<'_>,
+    ) -> Result<Vec<std::result::Result<StepResult, SimError>>> {
         let mut results = Vec::new();
-        self.step_into(&mut results)?;
+        self.step_into_with_weather(weather, &mut results)?;
         Ok(results)
     }
 
-    /// The by-value [`Self::step`]'s body, writing the per-dwelling
-    /// results in place into `results`: the fleet's per-dwelling step
-    /// loop steps through the caller's reused results, so a caller that
-    /// holds the buffer across steps (the Python fleet binding) pays the
-    /// zone-temperature allocation once, at the first step, and the
-    /// loop's steady state allocates nothing for the results. `step()`
-    /// keeps its by-value signature for every external caller.
+    /// The reused-results form of [`Self::step_with_weather`], writing the
+    /// per-dwelling results in place into `results`: the fleet's
+    /// per-dwelling step loop steps through the caller's reused results, so
+    /// a caller that holds the buffer across steps (the Python fleet
+    /// binding) pays the zone-temperature allocation once, at the first
+    /// step, and the loop's steady state allocates nothing for the results.
+    /// `step()` keeps its by-value signature for every external caller.
     ///
     /// The reuse cannot carry a stale result across a mid-episode
     /// mutation: the fleet's roster is fixed at construction (the
@@ -308,16 +367,20 @@ impl SteppableFleet {
     /// fully overwritten before any read on the success path while a
     /// failed step leaves the slot carrying the error instead.
     ///
+    /// The weather argument is validated in full before `results` is
+    /// resized or any dwelling mutates, so a refused call leaves the
+    /// caller's buffer and every dwelling exactly as they were.
+    ///
     /// `results` is resized to the dwelling count: entries beyond the
     /// count are dropped, missing entries are seeded fresh (their first
     /// fill pays the buffer), and entries already in place are reused.
     ///
     /// # Errors
     ///
-    /// [`FleetError::AlreadyFinished`] when every configured step has
-    /// already run.
-    pub fn step_into(
+    /// The same causes [`Self::step_with_weather`] carries.
+    pub fn step_into_with_weather(
         &mut self,
+        weather: FleetWeather<'_>,
         results: &mut Vec<std::result::Result<StepResult, SimError>>,
     ) -> Result<()> {
         self.check_not_poisoned()?;
@@ -326,7 +389,129 @@ impl SteppableFleet {
                 total_steps: self.total_steps,
             });
         }
+        self.preflight_weather(weather)?;
+        self.step_into_preflighted(weather, results)
+    }
 
+    /// The by-value [`Self::step`]'s body, writing the step result in place:
+    /// the reused-results form with [`FleetWeather::None`].
+    ///
+    /// # Errors
+    ///
+    /// The same causes [`Self::step_with_weather`] carries.
+    pub fn step_into(
+        &mut self,
+        results: &mut Vec<std::result::Result<StepResult, SimError>>,
+    ) -> Result<()> {
+        self.step_into_with_weather(FleetWeather::None, results)
+    }
+
+    /// Validates the whole fleet's weather argument before any premise
+    /// mutates: per-premise length, every supplied tick's physical bounds
+    /// (failed premises included), presence of a tick for every active
+    /// external-weather dwelling, derived weather validity, and exact UTC
+    /// epoch equality for every active premise.
+    ///
+    /// # Errors
+    ///
+    /// The weather refusal variants on [`Self::step_with_weather`].
+    pub(super) fn preflight_weather(&self, weather: FleetWeather<'_>) -> Result<()> {
+        match weather {
+            FleetWeather::None => {
+                for (index, dwelling) in self.dwellings.iter().enumerate() {
+                    if dwelling.failed {
+                        continue;
+                    }
+                    if let Err(err) = dwelling.check_step_weather(None) {
+                        return Err(FleetError::InvalidWeather {
+                            index,
+                            bldg_id: dwelling.bldg_id,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            FleetWeather::Broadcast(tick) => {
+                if let Err(err) = tick.validate() {
+                    return Err(FleetError::InvalidBroadcastWeather {
+                        message: err.to_string(),
+                    });
+                }
+                for (index, dwelling) in self.dwellings.iter().enumerate() {
+                    if dwelling.failed {
+                        continue;
+                    }
+                    let dwelling_unix_s = dwelling.current_timestamp_unix_s();
+                    if tick.timestamp_unix_s != dwelling_unix_s {
+                        return Err(FleetError::WeatherTimestampMismatch {
+                            index,
+                            bldg_id: dwelling.bldg_id,
+                            tick_unix_s: tick.timestamp_unix_s,
+                            dwelling_unix_s,
+                        });
+                    }
+                    if let Err(err) = dwelling.check_step_weather(Some(tick)) {
+                        return Err(FleetError::InvalidWeather {
+                            index,
+                            bldg_id: dwelling.bldg_id,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+            FleetWeather::PerPremise(ticks) => {
+                let expected = self.dwellings.len();
+                if ticks.len() != expected {
+                    return Err(FleetError::BatchWeatherLength {
+                        expected,
+                        got: ticks.len(),
+                    });
+                }
+                for (index, (dwelling, tick)) in self.dwellings.iter().zip(ticks).enumerate() {
+                    if let Err(err) = tick.validate() {
+                        return Err(FleetError::InvalidWeather {
+                            index,
+                            bldg_id: dwelling.bldg_id,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                for (index, (dwelling, tick)) in self.dwellings.iter().zip(ticks).enumerate() {
+                    if dwelling.failed {
+                        continue;
+                    }
+                    let dwelling_unix_s = dwelling.current_timestamp_unix_s();
+                    if tick.timestamp_unix_s != dwelling_unix_s {
+                        return Err(FleetError::WeatherTimestampMismatch {
+                            index,
+                            bldg_id: dwelling.bldg_id,
+                            tick_unix_s: tick.timestamp_unix_s,
+                            dwelling_unix_s,
+                        });
+                    }
+                    if let Err(err) = dwelling.check_step_weather(Some(*tick)) {
+                        return Err(FleetError::InvalidWeather {
+                            index,
+                            bldg_id: dwelling.bldg_id,
+                            message: err.to_string(),
+                        });
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The step itself after [`Self::preflight_weather`] and the finished and
+    /// poisoned checks have passed: resizes the results and runs every
+    /// dwelling with its preflighted weather.
+    pub(super) fn step_into_preflighted(
+        &mut self,
+        weather: FleetWeather<'_>,
+        results: &mut Vec<std::result::Result<StepResult, SimError>>,
+    ) -> Result<()> {
         // The results' shape follows the fleet's fixed dwelling count:
         // already-present entries keep their buffers (the reuse), the
         // missing tail is seeded fresh.
@@ -338,17 +523,17 @@ impl SteppableFleet {
         // Invariant: no dwelling that was ALREADY failed before this step had
         // step() called on it.  Capture pre-step failed state so that dwellings
         // that become failed during this step (via a panic caught in
-        // step_dwellings_parallel) are not asserted — they were not failed when
+        // step_dwellings_parallel) are not asserted; they were not failed when
         // step() was called, and a Panic result is valid for them.
         #[cfg(debug_assertions)]
         let was_already_failed: Vec<bool> = self.dwellings.iter().map(|d| d.failed).collect();
 
         if let Some(pool) = &self.step_pool {
             pool.install(|| {
-                step_dwellings_parallel_into(&mut self.dwellings, results);
+                step_dwellings_parallel_into(&mut self.dwellings, results, weather);
             });
         } else {
-            step_dwellings_parallel_into(&mut self.dwellings, results);
+            step_dwellings_parallel_into(&mut self.dwellings, results, weather);
         }
 
         #[cfg(debug_assertions)]
@@ -367,6 +552,60 @@ impl SteppableFleet {
 
         self.current_step = self.current_step.saturating_add(1);
         Ok(())
+    }
+
+    /// The exact UTC epoch second of one dwelling's current step start,
+    /// independent of any civil daylight-saving display offset.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and length when the index
+    /// is out of range.
+    pub fn current_timestamp_unix_s(&self, dwelling_index: usize) -> Result<i64> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        Ok(dwelling.current_timestamp_unix_s())
+    }
+
+    /// The common exact UTC epoch second of the fleet's active (non-failed)
+    /// dwellings: the instant a [`FleetWeather::Broadcast`] tick must carry.
+    /// A failed dwelling whose clock stopped at an earlier step does not
+    /// block the query, matching the broadcast preflight.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoActiveDwellings`] when every dwelling has permanently
+    /// failed, and [`FleetError::UnalignedPremiseTimestamps`] naming the
+    /// first active dwelling whose instant differs from the first active
+    /// dwelling's.
+    pub fn aligned_current_timestamp_unix_s(&self) -> Result<i64> {
+        let mut active = self
+            .dwellings
+            .iter()
+            .enumerate()
+            .filter(|(_, dwelling)| !dwelling.failed);
+        let Some((_, first)) = active.next() else {
+            return Err(FleetError::NoActiveDwellings);
+        };
+        let expected_unix_s = first.current_timestamp_unix_s();
+        for (index, dwelling) in active {
+            let timestamp_unix_s = dwelling.current_timestamp_unix_s();
+            if timestamp_unix_s != expected_unix_s {
+                return Err(FleetError::UnalignedPremiseTimestamps {
+                    index,
+                    bldg_id: dwelling.bldg_id,
+                    expected_unix_s,
+                    timestamp_unix_s,
+                });
+            }
+        }
+        Ok(expected_unix_s)
     }
 
     /// Applies a grid voltage override to one dwelling.
@@ -768,12 +1007,18 @@ pub(super) fn fleet_step_handoff_site() -> u64 {
 /// (the `run_timestep_into` contract), and a slot that does not step
 /// successfully carries the error instead, so no mutation point can
 /// leak a stale result: the slots are write-only within a step and
-/// re-derived before every read.
+/// re-derived before every read. `weather` was preflighted for the whole
+/// fleet before any dwelling stepped, so the per-dwelling tick lookup is
+/// a plain slice index or copy with no allocation.
 fn step_dwellings_parallel_into(
     dwellings: &mut [Dwelling],
     results: &mut [std::result::Result<StepResult, SimError>],
+    weather: FleetWeather<'_>,
 ) {
     debug_assert_eq!(dwellings.len(), results.len());
+    if let FleetWeather::PerPremise(ticks) = weather {
+        debug_assert_eq!(dwellings.len(), ticks.len());
+    }
     let _guard = PanicHookGuard::new();
     #[cfg(debug_assertions)]
     #[cfg(feature = "profiling")]
@@ -787,7 +1032,8 @@ fn step_dwellings_parallel_into(
     dwellings
         .par_iter_mut()
         .zip(results.par_iter_mut())
-        .for_each(|(dwelling, slot)| {
+        .enumerate()
+        .for_each(|(index, (dwelling, slot))| {
             if dwelling.failed {
                 *slot = Err(SimError::Skipped {
                     bldg_id: dwelling.bldg_id,
@@ -795,6 +1041,11 @@ fn step_dwellings_parallel_into(
                 });
                 return;
             }
+            let tick = match weather {
+                FleetWeather::None => None,
+                FleetWeather::Broadcast(tick) => Some(tick),
+                FleetWeather::PerPremise(ticks) => Some(ticks[index]),
+            };
             #[cfg(test)]
             let site_before = hares_types::alloc_count::thread_allocations();
             let stepped = panic::catch_unwind(AssertUnwindSafe(|| {
@@ -804,11 +1055,11 @@ fn step_dwellings_parallel_into(
                 // reuse; the slot is re-seeded fresh and the new
                 // buffer's first fill is that recovery's own cost.
                 match slot {
-                    Ok(step_result) => dwelling.step_into(step_result),
+                    Ok(step_result) => dwelling.step_into_with_weather(tick, step_result),
                     Err(_) => {
                         *slot = Ok(StepResult::default());
                         match slot {
-                            Ok(step_result) => dwelling.step_into(step_result),
+                            Ok(step_result) => dwelling.step_into_with_weather(tick, step_result),
                             Err(_) => unreachable!("the slot was just re-seeded as Ok"),
                         }
                     }

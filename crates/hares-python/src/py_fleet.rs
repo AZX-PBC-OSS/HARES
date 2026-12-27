@@ -600,7 +600,8 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::AlreadyFinished { .. }
         | FleetError::SnapshotFailedDwelling { .. }
         | FleetError::SnapshotCapture { .. }
-        | FleetError::CorruptedFleet { .. } => HaresSimulationError::new_err(err.to_string()),
+        | FleetError::CorruptedFleet { .. }
+        | FleetError::NoActiveDwellings => HaresSimulationError::new_err(err.to_string()),
         FleetError::EmptySnapshotSelection
         | FleetError::DuplicateSnapshotSelection { .. }
         | FleetError::MalformedSnapshot { .. }
@@ -617,6 +618,12 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::BatchOutputLength { .. }
         | FleetError::BatchClampedActionLimit { .. }
         | FleetError::ActionRowRejected { .. }
+        | FleetError::BatchWeatherLength { .. }
+        | FleetError::InvalidBroadcastWeather { .. }
+        | FleetError::InvalidWeather { .. }
+        | FleetError::WeatherTimestampMismatch { .. }
+        | FleetError::UnalignedPremiseTimestamps { .. }
+        | FleetError::ExternalWeatherUnsupported { .. }
         // Batch/construction-only variants: not returned by SteppableFleet
         // runtime methods, listed explicitly so any new FleetError variant
         // forces a deliberate Python classification at compile time.
