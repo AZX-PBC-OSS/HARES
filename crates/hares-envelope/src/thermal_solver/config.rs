@@ -284,8 +284,7 @@ impl Default for InfiltrationMethod {
 /// Distinct from the equipment-level `VentilationConfig` in `hares-equipment`, which owns
 /// the full ERV/HRV specification. This struct holds only the parameters the infiltration
 /// solver needs: flow distribution per zone, whether the system is balanced, recovery
-/// efficiencies, and the config-only mechanical direction the live duct step context
-/// carries.
+/// efficiencies, and the mechanical direction the live duct step context carries.
 ///
 /// # Default recovery efficiencies
 ///
@@ -320,9 +319,9 @@ pub struct MechanicalVentilationParams {
     /// Unbalanced fans use quadrature combination with infiltration.
     pub balanced: bool,
     /// Direction classification of the mechanical ventilation system,
-    /// derived from configuration at assembly. Config-only and never
-    /// checkpointed: a restored solver keeps its configuration, and each
-    /// prepare captures the live context afresh.
+    /// derived from configuration at assembly and updated by live roster
+    /// replacement. The thermal snapshot carries it so restore resumes the
+    /// written roster rather than the rebuilding solver's configuration.
     pub mechanical_direction: MechanicalVentilationDirection,
     /// Sensible heat recovery efficiency [0.0–1.0].
     /// Reduces the sensible ventilation load for balanced systems.
@@ -332,24 +331,25 @@ pub struct MechanicalVentilationParams {
     pub latent_recovery_efficiency: f64,
     /// Discretized model variants for the scheduled flow's distinct values,
     /// built by the solver builder when the configuration declares a
-    /// `flow_schedule_m3_s` column. Each variant's continuous matrices carry
-    /// that flow's sensible conductance on the zone air node before
-    /// discretization, so the step's within-step dynamics move the surface
-    /// nodes against the fan-pinned zone air; the per-step full-column
-    /// Woodbury coupling then carries only the residual. A live recovery or
-    /// balance change re-discretizes every variant and refreshes the derived
-    /// exchange, buoyancy, skin-damping, and Kiva interface caches. Empty
-    /// (the default) on the constants' path, where the whole airflow
-    /// conductance rides the per-step coupling.
+    /// `flow_schedule_m3_s` column. Each variant bakes the recovery-independent
+    /// `unrecovered_conductance_w_k` into its continuous matrices on the zone
+    /// air node before discretization, so the step's within-step dynamics
+    /// move the surface nodes against the fan-pinned zone air; the per-step
+    /// full-column Woodbury coupling carries the recovery offset and every
+    /// operating-density/infiltration/natural-ventilation residual. A live
+    /// recovery or balance change updates the affected couplings in place
+    /// without re-discretizing the variants. Empty (the default) on the
+    /// constants' path, where the whole airflow conductance rides the
+    /// per-step coupling.
     pub flow_models: Vec<VentilationFlowModel>,
 }
 
 impl MechanicalVentilationParams {
     /// The sensible effectiveness factor multiplying the scheduled airflow
     /// conductance: `1 - sensible_recovery_efficiency` for a balanced system
-    /// with recovery, `1` for an unbalanced system. This one factor drives
-    /// both the construction-time scheduled-flow discretization and its live
-    /// recovery/balance refresh so the two cannot drift.
+    /// with recovery, `1` for an unbalanced system. The scheduled-flow
+    /// variants stay on the recovery-independent conductance; this factor
+    /// scales the net airflow coupling that carries the recovery offset.
     #[must_use]
     pub fn forced_sensible_factor(&self) -> f64 {
         Self::forced_sensible_factor_for(self.balanced, self.sensible_recovery_efficiency)
@@ -1839,16 +1839,11 @@ pub enum ThermalSolverError {
     #[error("invalid thermal state vector: {0}")]
     InvalidStateVector(String),
     /// One zone was requested to hit two different ideal-capacity targets.
-    #[error(
-        "conflicting ideal-capacity targets for zone {zone:?}: ({first_target_c}, {first_cooling_c:?}) \
-         and ({second_target_c}, {second_cooling_c:?})"
-    )]
+    #[error("conflicting ideal-capacity targets for zone {zone:?}: {first:?} and {second:?}")]
     ConflictingIdealCapacityTargets {
         zone: ZoneId,
-        first_target_c: f64,
-        first_cooling_c: Option<f64>,
-        second_target_c: f64,
-        second_cooling_c: Option<f64>,
+        first: super::ideal_multi_zone::IdealCapacityTarget,
+        second: super::ideal_multi_zone::IdealCapacityTarget,
     },
     /// A comfort band's cooling bound does not exceed its heating bound.
     #[error(
@@ -2041,7 +2036,8 @@ pub struct EnvelopeComponentGains {
     pub interior_lwr_by_zone: Vec<(ZoneId, f64)>,
     /// Per-zone envelope component gains, sorted by zone id. The legacy
     /// fields mirrored by these records remain indoor aliases on single-zone
-    /// models and become dwelling sums on multi-zone models.
+    /// models and sum only the conditioned zones on multi-zone models when
+    /// the solver was built with a conditioned-zone list.
     pub by_zone: Vec<(ZoneId, ZoneEnvelopeGains)>,
     /// Net sensible heat delivered from wall-boundary interior surfaces to
     /// zone air (W) -- the inside-face convection term (EnergyPlus ERM 26.1 --

@@ -17,7 +17,7 @@
 //! Green's function makes the combination simultaneous with zero
 //! infiltration-versus-doorway splitting error.
 
-use hares_types::{DomainUpdate, EnvironmentState, HaresError, InterzoneExchange};
+use hares_types::{DomainUpdate, EnvironmentState, HaresError, InterzoneExchange, ZoneId};
 
 use super::ThermalSolver;
 use crate::interzone_mixing::{InterzoneMixingRecord, brown_solvason_doorway_flow};
@@ -28,6 +28,16 @@ impl ThermalSolver {
     #[must_use]
     pub fn is_multi_zone(&self) -> bool {
         self.config.multi_zone_active()
+    }
+
+    /// Whether `zone` participates in the legacy aggregate envelope sums:
+    /// every modelled zone when no conditioned-zone filter was registered
+    /// (direct [`Self::new`] callers), else only the registered conditioned
+    /// zones.
+    pub(super) fn is_legacy_aggregate_zone(&self, zone: ZoneId) -> bool {
+        self.aggregate_conditioned_zones
+            .as_ref()
+            .is_none_or(|zones| zones.binary_search(&zone).is_ok())
     }
 
     /// Whether the most recent step has any configured doorway with a

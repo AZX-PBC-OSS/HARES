@@ -86,7 +86,9 @@ use crate::state_space::{ColumnCoupling, MAX_STACK_COUPLINGS, ZERO_GAIN_EPSILON}
 /// rebuilt deterministically on restore, so a direct post-restore
 /// simultaneous ideal solve reproduces the continuous run, and a secondary
 /// zone's scheduled or bypassed effective flow resumes the written run's
-/// value instead of the construction-time rated flow.
+/// value instead of the construction-time rated flow. The shared balance and
+/// direction also travel with the snapshot because live roster replacement
+/// can change them after construction.
 pub const THERMAL_SNAPSHOT_SCHEMA_VERSION: u32 = 11;
 
 /// The lifecycle phase of the solver's step inputs (`last_u`, the prepared
@@ -181,6 +183,10 @@ pub struct ThermalSnapshot {
     /// The next step's ideal-capacity solve runs before the envelope
     /// re-selects the variant, so this is the model that solve reads.
     pub active_flow_model: Option<usize>,
+    /// Whether the live ventilation roster is balanced.
+    pub ventilation_balanced: bool,
+    /// Direction classification of the live ventilation roster.
+    pub ventilation_direction: hares_physics::duct_model::MechanicalVentilationDirection,
     /// Mechanical ventilation sensible recovery effectiveness the next step
     /// reads, as last set by [`ThermalSolver::set_ventilation_recovery`].
     pub sensible_recovery_efficiency: f64,
@@ -189,8 +195,8 @@ pub struct ThermalSnapshot {
     /// Mechanical ventilation forced flow (m³/s) the next step's coupling
     /// reads, as last set by [`ThermalSolver::set_ventilation_flow`].
     pub ventilation_flow_m3_s: f64,
-    /// Per-zone mechanical ventilation forced flows (m^3/s) for non-primary
-    /// zones, sorted by zone, as last set by
+    /// Per-zone mechanical ventilation forced flows (m^3/s) for every zone
+    /// carrying an explicit per-zone flow, sorted by zone, as last set by
     /// [`ThermalSolver::set_ventilation_flow_for_zone`].
     #[serde(default)]
     pub zone_ventilation_flow_m3_s: Vec<(ZoneId, f64)>,
@@ -346,6 +352,8 @@ impl ThermalSolver {
             last_coupling: self.last_coupling.clone(),
             last_diag_coupling: self.last_diag_coupling.clone(),
             active_flow_model: self.active_flow_model,
+            ventilation_balanced: self.config.ventilation.balanced,
+            ventilation_direction: self.config.ventilation.mechanical_direction,
             sensible_recovery_efficiency: self.config.ventilation.sensible_recovery_efficiency,
             latent_recovery_efficiency: self.config.ventilation.latent_recovery_efficiency,
             ventilation_flow_m3_s: self.config.ventilation_flow_m3_s,
@@ -1084,43 +1092,11 @@ impl ThermalSolver {
     /// restored from the snapshot, so a checkpointed run resumes the ideal
     /// capacity solve bit-identically.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
-        // A snapshot's recovery effectiveness can differ from the live
-        // solver's (for example restoring an older checkpoint), and the
-        // scheduled-flow variants are discretized for that effectiveness.
-        // Prepare them off to the side first so validation and installation
-        // both see the snapshot's operator and a failed re-discretization
-        // leaves the solver untouched.
         validate_recovery_efficiencies(
             snap.sensible_recovery_efficiency,
             snap.latent_recovery_efficiency,
         )?;
-        let current_factor = self.config.ventilation.forced_sensible_factor();
-        let snapshot_factor = super::MechanicalVentilationParams::forced_sensible_factor_for(
-            self.config.ventilation.balanced,
-            snap.sensible_recovery_efficiency,
-        );
-        let prepared_ventilation = if current_factor != snapshot_factor
-            && !self.config.ventilation.flow_models.is_empty()
-        {
-            Some(
-                self.prepare_ventilation_models(
-                    self.config.ventilation.balanced,
-                    snap.sensible_recovery_efficiency,
-                )
-                .map_err(|err| invalid(err.to_string()))?,
-            )
-        } else {
-            None
-        };
-        if let Some(prepared) = &prepared_ventilation {
-            let mut probe = self.clone();
-            probe.config.ventilation.sensible_recovery_efficiency =
-                snap.sensible_recovery_efficiency;
-            probe.install_ventilation_models(prepared.clone());
-            probe.validate_snapshot(snap)?;
-        } else {
-            self.validate_snapshot(snap)?;
-        }
+        self.validate_snapshot(snap)?;
         // Restore the Kiva domains before mutating any other solver field:
         // `validate_snapshot` has already validated every domain/state vector
         // and mapping, and this keeps an unexpected restore error from
@@ -1197,11 +1173,11 @@ impl ThermalSolver {
         {
             live.copy_from_slice(saved);
         }
+        self.config.ventilation.balanced = snap.ventilation_balanced;
+        self.config.ventilation.mechanical_direction = snap.ventilation_direction;
         self.config.ventilation.sensible_recovery_efficiency = snap.sensible_recovery_efficiency;
         self.config.ventilation.latent_recovery_efficiency = snap.latent_recovery_efficiency;
-        if let Some(prepared) = prepared_ventilation {
-            self.install_ventilation_models(prepared);
-        }
+        self.last_prepared_air_density_kg_m3 = None;
         self.config.ventilation_flow_m3_s = snap.ventilation_flow_m3_s;
         self.config.ventilation.zone_flow_m3_s.clear();
         self.config

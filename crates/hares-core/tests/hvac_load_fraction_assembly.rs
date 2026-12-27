@@ -2403,8 +2403,8 @@ fn partial_cooling_residual_conserves_moisture_in_both_humidity_solver_branches(
 
 /// The residual reads psychrometric state and writes moisture by `ZoneId`,
 /// not by positional coincidence between the environment and port vectors.
-/// An attic-only thermal declaration puts Zone 2 before the conditioned zone
-/// in the port table, while the environment keeps its canonical zone order.
+/// An attic-sited water heater puts Zone 2 before the conditioned zone in the
+/// thermal port table, while the environment keeps its canonical zone order.
 #[test]
 fn cooling_residual_uses_served_zone_state_across_port_and_environment_ordering() {
     let base = std::fs::read_to_string(fixture("base.xml")).expect("base.xml reads");
@@ -2451,38 +2451,37 @@ fn cooling_residual_uses_served_zone_state_across_port_and_environment_ordering(
                 .expect("the original equipment leaves the blueprint")
         })
         .collect::<Vec<_>>();
-    let furnace = specs
+    let water_heater = specs
         .iter()
-        .position(|spec| spec.effective_instance_name() == "Gas Furnace")
-        .expect("the host furnace is present");
-    let mut attic = specs[furnace].clone();
-    attic.name = "Electric Baseboard".to_string();
-    attic.instance_name = Some("Attic Baseboard".to_string());
+        .position(|spec| spec.name == "Electric Resistance Water Heater")
+        .expect("the water heater is present");
+    let mut attic = specs[water_heater].clone();
+    attic.system_id = None;
+    attic.instance_name = Some("Attic Water Heater".to_string());
     attic.parameters.clear();
     attic.typed_overrides.clear();
     attic.zip_params = None;
     attic.distribution_system_idref = None;
     attic.primary_role = None;
     attic.hvac_sequence_rank = None;
-    attic.heating_setpoint_source = None;
+    attic.zone_key = None;
+    let mut wh_config = attic
+        .typed_config
+        .as_ref()
+        .expect("the water heater carries a typed config")
+        .typed::<hares_equipment::ElectricResistanceWaterHeaterConfig>()
+        .expect("the water heater typed config reads");
+    wh_config.zone_id = Some(2);
+    // Keep the ordering probe thermally neutral: a tiny positive jacket UA is
+    // accepted by init and contributes no meaningful heat to Zone 2.
+    wh_config.ua_w_per_k = Some(1.0e-12);
     attic.typed_config = Some(
         EquipmentConfig::from_typed(
-            "Attic Baseboard".to_string(),
-            "Electric Baseboard".to_string(),
-            ElectricBaseboardConfig {
-                zone_id: Some(2),
-                capacity_w: 5_000.0,
-                eir: 1.0,
-                fraction_load_served: Some(0.0),
-                setpoint: HvacSetpointConfig {
-                    heating_setpoint_c: Some(5.0),
-                    cooling_setpoint_c: Some(35.0),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
+            "Attic Water Heater".to_string(),
+            "Electric Resistance Water Heater".to_string(),
+            wh_config,
         )
-        .expect("the attic baseboard config builds"),
+        .expect("the attic water heater config builds"),
     );
 
     // Zone 2 is declared first and has no humidity port. Zone 1 therefore has

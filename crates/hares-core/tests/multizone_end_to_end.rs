@@ -687,3 +687,205 @@ fn multizone_checkpoint_restore_preserves_frames_exchanges_ground_and_ideal_solv
         "restored metrics keep every modelled zone"
     );
 }
+
+#[test]
+fn multizone_separate_heating_and_cooling_units_on_one_zone_step_through_summer() {
+    use common::{cz2a_config, project_root};
+    use hares_input::{InputSource, SimulationConfig};
+    use std::sync::Arc;
+
+    let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    let xml = std::fs::read_to_string(fixture.join("building.xml"))
+        .expect("fixture xml reads")
+        .replace(
+            "<SystemIdentifier id='WholeVentilationFan'/>",
+            "<SystemIdentifier id='WholeVentilationFan'/><AttachedToZone idref=\"living\"/>",
+        );
+    let mut config = cz2a_config(72 * 3600, 900, None);
+    let mut sim: SimulationConfig =
+        serde_json::from_value(serde_json::to_value(&config.settings.sim_config).unwrap()).unwrap();
+    sim.start_time =
+        chrono::DateTime::parse_from_rfc3339("2023-07-15T00:00:00-07:00").expect("valid timestamp");
+    config.settings.sim_config = sim;
+    config.hpxml = InputSource::Text(Arc::from(xml));
+    config.zone_manifest = Some(InputSource::Text(Arc::from(
+        r#"
+schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 74.322432
+volume_m3 = 181.227817
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 37.161216
+volume_m3 = 90.613909
+
+[[partitions]]
+id = "living-sunroom-partition"
+zone_a = "living"
+zone_b = "sunroom"
+area_m2 = 12.0
+r_value_m2_k_w = 0.65
+
+[[doorways]]
+connection_id = "living-sunroom-door"
+zone_a = "living"
+zone_b = "sunroom"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 1.0
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "CoolingSystem1"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.7
+
+[[occupancy]]
+zone_key = "sunroom"
+share = 0.3
+"#,
+    )));
+    let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    for step in 0..96 {
+        dwelling
+            .step()
+            .unwrap_or_else(|err| panic!("summer step {step} must succeed: {err}"));
+    }
+}
+
+#[test]
+fn legacy_indoor_envelope_totals_exclude_floating_unconditioned_zones() {
+    let mut dwelling = multizone_dwelling(8, true, vec![frame_report(6)]);
+    let living = zone_id(&dwelling, "living");
+    let bedroom = zone_id(&dwelling, "bedroom");
+    let sunroom = zone_id(&dwelling, "sunroom");
+
+    let mut step_result = StepResult::default();
+    for _ in 0..4 {
+        dwelling.step_into(&mut step_result).expect("step succeeds");
+    }
+
+    let gains = dwelling.thermal_solver().component_gains();
+    let by_zone = |id: ZoneId| {
+        gains
+            .by_zone
+            .iter()
+            .find(|(zone, _)| *zone == id)
+            .unwrap_or_else(|| panic!("zone {id:?} gains present"))
+            .1
+    };
+    let living_gains = by_zone(living);
+    let bedroom_gains = by_zone(bedroom);
+    let sunroom_gains = by_zone(sunroom);
+
+    // Precondition: the floating sunroom carries active internal-mass and
+    // internal-gain transfers so an all-zone sum differs from a
+    // conditioned-only sum.
+    assert!(
+        sunroom_gains.internal_gain_w.abs() > 1.0
+            && sunroom_gains.internal_mass_heat_gain_w.abs() > 1.0,
+        "floating sunroom must carry active envelope gains to test exclusion: {sunroom_gains:?}"
+    );
+
+    let conditioned_internal_mass =
+        living_gains.internal_mass_heat_gain_w + bedroom_gains.internal_mass_heat_gain_w;
+    let conditioned_internal_gain = living_gains.internal_gain_w + bedroom_gains.internal_gain_w;
+    let conditioned_wall = living_gains.wall_heat_gain_w + bedroom_gains.wall_heat_gain_w;
+    let conditioned_infiltration = living_gains.infiltration_w + bedroom_gains.infiltration_w;
+    let conditioned_floor = living_gains.floor_heat_gain_w + bedroom_gains.floor_heat_gain_w;
+    let conditioned_roof = living_gains.roof_heat_gain_w + bedroom_gains.roof_heat_gain_w;
+    let conditioned_window = living_gains.window_heat_gain_w + bedroom_gains.window_heat_gain_w;
+
+    assert!(
+        (gains.internal_gain_w - conditioned_internal_gain).abs() < 1e-9,
+        "legacy internal gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.internal_gain_w,
+        conditioned_internal_gain,
+        sunroom_gains.internal_gain_w
+    );
+    assert!(
+        (gains.internal_mass_heat_gain_w - conditioned_internal_mass).abs() < 1e-9,
+        "legacy internal mass gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.internal_mass_heat_gain_w,
+        conditioned_internal_mass,
+        sunroom_gains.internal_mass_heat_gain_w
+    );
+    assert!(
+        (gains.wall_heat_gain_w - conditioned_wall).abs() < 1e-9,
+        "legacy wall gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.wall_heat_gain_w,
+        conditioned_wall,
+        sunroom_gains.wall_heat_gain_w
+    );
+    assert!(
+        (gains.infiltration_w - conditioned_infiltration).abs() < 1e-9,
+        "legacy infiltration gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.infiltration_w,
+        conditioned_infiltration,
+        sunroom_gains.infiltration_w
+    );
+    assert!(
+        (gains.floor_heat_gain_w - conditioned_floor).abs() < 1e-9,
+        "legacy floor gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.floor_heat_gain_w,
+        conditioned_floor,
+        sunroom_gains.floor_heat_gain_w
+    );
+    assert!(
+        (gains.roof_heat_gain_w - conditioned_roof).abs() < 1e-9,
+        "legacy roof gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.roof_heat_gain_w,
+        conditioned_roof,
+        sunroom_gains.roof_heat_gain_w
+    );
+    assert!(
+        (gains.window_heat_gain_w - conditioned_window).abs() < 1e-9,
+        "legacy window gain must sum conditioned zones only: aggregate={} vs conditioned={} (sunroom={})",
+        gains.window_heat_gain_w,
+        conditioned_window,
+        sunroom_gains.window_heat_gain_w
+    );
+
+    let result = dwelling.finish().expect("dwelling finishes");
+    let metrics = result.metrics.as_ref().expect("metrics present");
+    let aggregate_env = metrics
+        .envelope_loads_kwh
+        .as_ref()
+        .expect("aggregate envelope loads present");
+    let living_env = metrics
+        .zone_metrics
+        .get("living")
+        .and_then(|z| z.envelope_loads_kwh.as_ref())
+        .expect("living envelope loads");
+    let bedroom_env = metrics
+        .zone_metrics
+        .get("bedroom")
+        .and_then(|z| z.envelope_loads_kwh.as_ref())
+        .expect("bedroom envelope loads");
+    let conditioned_internal_gains_kwh =
+        living_env.internal_gains_kwh + bedroom_env.internal_gains_kwh;
+    assert!(
+        (aggregate_env.internal_gains_kwh - conditioned_internal_gains_kwh).abs() < 1e-9,
+        "aggregate RunMetrics.envelope_loads_kwh must exclude floating unconditioned zones: \
+         aggregate={} kWh vs conditioned={} kWh",
+        aggregate_env.internal_gains_kwh,
+        conditioned_internal_gains_kwh
+    );
+}

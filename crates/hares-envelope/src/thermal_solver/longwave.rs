@@ -304,18 +304,6 @@ impl PreparedExteriorSurface {
         }
     }
 
-    /// Refreshes the elimination-skin damping gate after a ventilation
-    /// flow-model variant's `B_eff` changed, preserving the surface's static
-    /// geometry and clearing any memo keyed on the old operator.
-    pub(super) fn update_skin_damping_bound(
-        &mut self,
-        info: &super::config::ExteriorSurfaceInfo,
-        max_b_eff: f64,
-    ) {
-        self.can_damp_skin = can_damp_skin(info, max_b_eff);
-        self.clear_memo();
-    }
-
     /// Pre-resolved irradiance slot index, if present in the weather vector.
     #[inline(always)]
     pub(super) fn irr_slot(&self) -> Option<usize> {

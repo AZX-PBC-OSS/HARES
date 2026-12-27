@@ -34,22 +34,24 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   programmatic `Floor` boundaries and BESTEST keep the legacy driver.
   `THERMAL_SNAPSHOT_SCHEMA_VERSION` moves from `10` to `11` and
   `CHECKPOINT_VERSION` from `41` to `42` to persist sorted doorway mixing
-  records, per-zone mechanical ventilation flows, and the per-zone metrics
-  plan and accumulators, with the pinned schema digest re-pinned and fuzz
-  checkpoint seeds refreshed;
+  records, per-zone mechanical ventilation flows, the live ventilation
+  roster's shared balance and direction, and the per-zone metrics plan and
+  accumulators, with the pinned schema digest re-pinned and fuzz checkpoint
+  seeds refreshed.
   Multi-zone ventilation fans obey one fan per zone, one shared
   balance/direction/recovery configuration, and at most one heat-recovery fan
   at assembly and on live equipment add or replacement (the evicted fan is
   excluded from the surviving roster). Live fan additions, removals, and
   replacements atomically reconcile per-zone flow and shared recovery state,
-  re-discretizing scheduled-flow variants and their derived operator caches
-  when the recovery or balance factor changes. Variants retain their
-  unrecovered conductance basis, including under full initial recovery, so
-  later bypass or defrost derating restores the correct airflow dynamics.
+  updating the affected full-column couplings in place without
+  re-discretizing the recovery-independent scheduled-flow variants. Variants
+  bake the unrecovered conductance basis once, and recovery effectiveness
+  rides the coupling, so live bypass or defrost derating stays consistent
+  with a freshly constructed solver and with snapshot restore.
   `HARESFS\0 ENVELOPE_VERSION` stays `3` and no additional per-equipment
-  checkpoint version changes for multi-zone state. Single-zone inputs execute
-  the untouched single-zone solver path bit for bit; their Python step keys
-  follow the label migration recorded below.
+  checkpoint version changes for multi-zone state. Single-zone inputs keep
+  the legacy scalar solver path; their Python step keys follow the label
+  migration recorded below.
 
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default

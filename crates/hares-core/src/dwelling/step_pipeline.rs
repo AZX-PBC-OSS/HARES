@@ -2216,7 +2216,10 @@ impl StepPipeline {
                 if q_residual_latent_w != 0.0
                     && let Some(hum_slot) = d.ports.humidity.iter_mut().find(|acc| acc.zone == zone)
                 {
-                    hum_slot.add(q_residual_latent_w / LATENT_HEAT_VAPORISATION_0C_J_KG);
+                    hum_slot.add_paired(
+                        q_residual_latent_w / LATENT_HEAT_VAPORISATION_0C_J_KG,
+                        q_residual_latent_w,
+                    );
                 }
                 // The residual is a phase-level virtual contribution, not
                 // part of the next real equipment's step. Advance the

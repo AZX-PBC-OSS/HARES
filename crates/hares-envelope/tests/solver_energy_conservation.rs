@@ -906,11 +906,10 @@ fn negative_scheduled_flow_residual_preserves_dc_and_improves_dynamics() {
 }
 
 /// Full runtime heat recovery reduces the current sensible airflow to zero.
-/// The live recovery change re-discretizes the scheduled-flow variant with
-/// zero baked conductance, so the step runs the fan-free operator with no
-/// negative residual needed to cancel a stale construction-time share.
+/// The variant keeps its recovery-independent discretization and the step
+/// carries the cancelling negative residual coupling.
 #[test]
-fn zero_sensible_airflow_rederives_scheduled_variant_without_baked_conductance() {
+fn zero_sensible_airflow_cancels_the_scheduled_variant_conductance() {
     let flow_m3_s = 0.4731;
     let mut env = one_zone_env(22.0, 2.0);
     env.domains.schedule.payload_mut().push(flow_m3_s);
@@ -924,7 +923,10 @@ fn zero_sensible_airflow_rederives_scheduled_variant_without_baked_conductance()
         ..ThermalSolverConfig::new(ZONE)
     };
     let mut solver = build_airflow_solver_at(&env, 22.0, DT_S, config, true, Some(flow_m3_s));
-    let construction_variant = solver.config().ventilation.flow_models[0].model.clone();
+    let construction_n_mat = solver.config().ventilation.flow_models[0]
+        .model
+        .n_mat()
+        .clone();
     let previous = DVector::from_vec(solver.state_vector().to_vec());
     solver.set_ventilation_recovery(1.0, 0.0).unwrap();
 
@@ -935,26 +937,33 @@ fn zero_sensible_airflow_rederives_scheduled_variant_without_baked_conductance()
     let snapshot = solver.snapshot_state();
     assert_eq!(snapshot.active_flow_model, Some(0));
     let forced = solver.config().ventilation.flow_models[0].forced_conductance_w_k;
-    assert_eq!(
-        forced, 0.0,
-        "full sensible recovery leaves no scheduled-flow conductance to bake"
-    );
-    assert_eq!(solver.component_gains().combined_airflow_sensible_w, 0.0);
+    assert!(forced > 0.0);
+    let required = hares_envelope::ColumnCoupling {
+        state_idx: 0,
+        input_col: 1,
+        conductance_w_k: -forced,
+        driving_temp_c: env.weather.outdoor_temp_c,
+    };
     assert!(
-        snapshot.last_coupling.is_empty(),
-        "no residual coupling is needed when neither the variant nor the airflow carries conductance: {:?}",
+        snapshot.last_coupling.contains(&required),
+        "zero current airflow must emit the negative residual that cancels the baked \
+         conductance; records: {:?}",
         snapshot.last_coupling
     );
+    assert_eq!(solver.component_gains().combined_airflow_sensible_w, 0.0);
 
     let active_model = &solver.config().ventilation.flow_models[0].model;
-    assert_ne!(
+    assert_eq!(
         active_model.n_mat(),
-        construction_variant.n_mat(),
-        "the variant must be re-discretized away from its construction-time fan conductance"
+        &construction_n_mat,
+        "the recovery update must leave the scheduled variant discretization invariant"
     );
     let input = DVector::from_vec(solver.last_u_debug().to_vec());
     let mut expected = DVector::zeros(previous.len());
-    active_model.step_into(&previous, &input, &mut expected);
+    let mut scratch = hares_envelope::WoodburyScratch::new(previous.len(), 1);
+    active_model
+        .step_with_column_coupling_into(&previous, &input, &[required], &mut scratch, &mut expected)
+        .expect("the cancelling residual defines a finite coupled step");
     assert_eq!(solver.state_vector(), expected.as_slice());
     assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
 }

@@ -7,7 +7,8 @@ use nalgebra::{Complex, DMatrix, DVector, Dyn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub(crate) const RCOND_THRESHOLD: f64 = 1.0e-12;
+pub(crate) use crate::flat_lu::RCOND_THRESHOLD;
+use crate::flat_lu::{self, FlatLuError};
 pub const ZERO_GAIN_EPSILON: f64 = 1.0e-12;
 
 /// Discrete eigenvalue magnitude threshold for near-unity stability warning.
@@ -168,13 +169,13 @@ pub struct OutputMapping {
 /// the zone air node before ZOH discretization, so the step's within-step
 /// dynamics move the surface nodes against the fan-pinned zone air (the exact
 /// zero-order hold of the linear airflow coupling). `forced_conductance_w_k`
-/// is that conductance at the construction-time operating density; the
-/// per-step full-column coupling subtracts it from the step's total airflow
-/// conductance so only the residual (the density's ratio and the infiltration
-/// and natural-ventilation shares) rides that correction. A live ventilation
-/// recovery or balance change re-discretizes the variant from the base
-/// continuous matrices with the same operating-density flow basis and updates
-/// this field alongside its derived balance and coupling caches.
+/// is that conductance at the construction-time operating density, equal to
+/// the recovery-independent `unrecovered_conductance_w_k`. The per-step
+/// full-column coupling subtracts it from the step's recovery-scaled airflow
+/// conductance so the residual (the recovery offset, the density's ratio,
+/// and the infiltration and natural-ventilation shares) rides that
+/// correction. A live ventilation recovery or balance change updates the
+/// coupling in place and leaves this discretization invariant.
 ///
 /// Precedent: OCHRE `Envelope.py add_infiltration_resistances` (the
 /// `linearize_infiltration` mode) puts the linearized infiltration and
@@ -185,14 +186,15 @@ pub struct VentilationFlowModel {
     /// The scheduled flow [m³/s] this variant discretizes. The per-step
     /// schedule read selects a variant by exact bit equality with this value.
     pub flow_m3_s: f64,
-    /// The flow's sensible conductance at the construction-time operating
-    /// density [W/K]: `ρ_nom · flow · cp` (times the balanced-recovery's
-    /// sensible factor when one is configured).
+    /// The flow's recovery-independent sensible conductance at the
+    /// construction-time operating density [W/K]: `rho_nom * flow * cp`.
+    /// Construction, live recovery updates, and snapshot restore share this
+    /// one discretization; recovery effectiveness rides the full-column
+    /// Woodbury coupling instead of being baked into the variant.
     pub forced_conductance_w_k: f64,
     /// The same operating-density conductance before heat recovery [W/K]:
-    /// `rho_nom * flow * cp`. Keeping this basis independently is necessary
-    /// when full initial recovery makes `forced_conductance_w_k` zero and a
-    /// later bypass or defrost restores part of the airflow conductance.
+    /// `rho_nom * flow * cp`. Always equal to `forced_conductance_w_k` on a
+    /// normalized variant; kept as the explicit recovery-independent basis.
     pub unrecovered_conductance_w_k: f64,
     /// The discretized model: the same state/input/output dimensions as the
     /// base model, with the conductance folded into the zone air row.
@@ -3245,58 +3247,21 @@ fn coalesce_column_couplings_impl<const VALIDATE: bool>(
 }
 
 fn factor_lu_in_place(m: usize, lu: &mut [f64], pivots: &mut [usize], scale: f64) -> Result<()> {
-    for k in 0..m {
-        let mut pivot_row = k;
-        let mut pivot_abs = lu[k * m + k].abs();
-        for row in (k + 1)..m {
-            let candidate = lu[row * m + k].abs();
-            if candidate > pivot_abs {
-                pivot_abs = candidate;
-                pivot_row = row;
-            }
+    flat_lu::factor_in_place(m, lu, pivots, scale).map_err(|err| match err {
+        FlatLuError::NonFinite { row, col, value } => {
+            StateSpaceError::NonFiniteCouplingMatrix { row, col, value }
         }
-        let pivot = lu[pivot_row * m + k];
-        if !pivot.is_finite() {
-            return Err(StateSpaceError::NonFiniteCouplingMatrix {
-                row: pivot_row,
-                col: k,
-                value: pivot,
-            });
-        }
-        if pivot_abs <= RCOND_THRESHOLD * scale {
-            return Err(StateSpaceError::SingularCouplingMatrix { pivot, scale });
-        }
-        pivots[k] = pivot_row;
-        if pivot_row != k {
-            for col in 0..m {
-                lu.swap(k * m + col, pivot_row * m + col);
-            }
-        }
-        let diagonal = lu[k * m + k];
-        for row in (k + 1)..m {
-            let factor = lu[row * m + k] / diagonal;
-            if !factor.is_finite() {
-                return Err(StateSpaceError::NonFiniteCouplingMatrix {
-                    row,
-                    col: k,
-                    value: factor,
-                });
-            }
-            lu[row * m + k] = factor;
-            for col in (k + 1)..m {
-                let updated = lu[row * m + col] - factor * lu[k * m + col];
-                if !updated.is_finite() {
-                    return Err(StateSpaceError::NonFiniteCouplingMatrix {
-                        row,
-                        col,
-                        value: updated,
-                    });
-                }
-                lu[row * m + col] = updated;
-            }
-        }
-    }
-    Ok(())
+        FlatLuError::Singular {
+            pivot_value, scale, ..
+        } => StateSpaceError::SingularCouplingMatrix {
+            pivot: pivot_value,
+            scale,
+        },
+        FlatLuError::ZeroDiagonal { pivot_value, .. } => StateSpaceError::SingularCouplingMatrix {
+            pivot: pivot_value,
+            scale,
+        },
+    })
 }
 
 fn solve_factored_into(
@@ -3355,34 +3320,29 @@ fn solve_factored_into(
         }
         CouplingFactorization::Lu => {
             out[..m].copy_from_slice(&rhs[..m]);
-            for (k, &pivot_row) in pivots.iter().enumerate().take(m) {
-                if pivot_row != k {
-                    out.swap(k, pivot_row);
-                }
-            }
-            for i in 0..m {
-                let mut value = out[i];
-                for j in 0..i {
-                    value -= lu[i * m + j] * out[j];
-                }
-                out[i] = value;
-            }
-            for i in (0..m).rev() {
-                let mut value = out[i];
-                for j in (i + 1)..m {
-                    value -= lu[i * m + j] * out[j];
-                }
-                value /= lu[i * m + i];
-                if !value.is_finite() {
-                    return Err(StateSpaceError::NonFiniteCouplingValue {
+            flat_lu::solve_in_place(m, lu, pivots, &mut out[..m]).map_err(|err| match err {
+                FlatLuError::NonFinite { row, value, .. } => {
+                    StateSpaceError::NonFiniteCouplingValue {
                         stage,
-                        index: i,
+                        index: row,
                         value,
-                    });
+                    }
                 }
-                out[i] = value;
-            }
-            Ok(())
+                FlatLuError::Singular {
+                    pivot, pivot_value, ..
+                } => StateSpaceError::NonFiniteCouplingValue {
+                    stage,
+                    index: pivot,
+                    value: pivot_value,
+                },
+                FlatLuError::ZeroDiagonal { pivot, pivot_value } => {
+                    StateSpaceError::NonFiniteCouplingValue {
+                        stage,
+                        index: pivot,
+                        value: pivot_value,
+                    }
+                }
+            })
         }
     }
 }

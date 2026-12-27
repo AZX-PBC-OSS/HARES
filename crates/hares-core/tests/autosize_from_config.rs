@@ -1415,6 +1415,135 @@ fn from_config_autosizes_each_conditioned_zone_and_floats_unconditioned_room() {
     assert!(step.net_electric_power_w.is_finite());
 }
 
+/// An explicitly sized unit supplies its zone's design setpoint to another
+/// zone's autosized equipment during initial assembly and live replacement.
+#[test]
+fn mixed_sized_and_autosized_zones_use_each_bound_control_profile() {
+    let mut config = cz2a_multi_zone_autosize_config();
+    let InputSource::Text(xml) = &config.hpxml else {
+        panic!("the multi-zone fixture carries inline HPXML")
+    };
+    let mut mixed_xml = xml.replace(
+        "<SystemIdentifier id='HeatingSystem2'/>",
+        "<SystemIdentifier id='HeatingSystem2'/><HeatingCapacity>60000.0</HeatingCapacity>",
+    );
+    let control_start = mixed_xml.find("<HVACControl>").expect("control opens");
+    let control_end =
+        mixed_xml.find("</HVACControl>").expect("control closes") + "</HVACControl>".len();
+    let control = &mixed_xml[control_start..control_end];
+    let living_control = control
+        .replace(
+            "<SystemIdentifier id='HVACControl'/>",
+            "<SystemIdentifier id='LivingControl'/><AttachedToZone idref=\"living\"/>",
+        )
+        .replace("65.0", "64.4")
+        .replace("71.0", "71.6");
+    let bedroom_control = control
+        .replace(
+            "<SystemIdentifier id='HVACControl'/>",
+            "<SystemIdentifier id='BedroomControl'/><AttachedToZone idref=\"bedroom\"/>",
+        )
+        .replace("65.0", "50.0")
+        .replace("71.0", "50.0");
+    mixed_xml.replace_range(
+        control_start..control_end,
+        &format!("{living_control}{bedroom_control}"),
+    );
+    config.hpxml = InputSource::Text(std::sync::Arc::from(mixed_xml));
+    let Some(InputSource::Text(manifest)) = &config.zone_manifest else {
+        panic!("the multi-zone fixture carries an inline manifest")
+    };
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        manifest
+            .replace("heating_setpoint_c = 18.0\n", "")
+            .replace("cooling_setpoint_c = 22.0\n", "")
+            .replace("heating_setpoint_c = 24.0\n", "")
+            .replace("cooling_setpoint_c = 27.0\n", ""),
+    )));
+
+    let mut dwelling = Dwelling::from_config(config).expect("the mixed-size dwelling builds");
+    let living_id = zone_id_for_key(&dwelling, "living");
+    let bedroom_id = zone_id_for_key(&dwelling, "bedroom");
+    let design = dwelling
+        .blueprint()
+        .inputs()
+        .weather
+        .series()
+        .design_conditions
+        .expect("the EPW supplies design conditions");
+    let heating_loads = dwelling
+        .thermal_solver()
+        .autosize_design_day_heating_multizone(
+            &[
+                (hares_types::ZoneId(living_id), 18.0),
+                (hares_types::ZoneId(bedroom_id), 10.0),
+            ],
+            design.heating_design_db_c,
+        )
+        .expect("the bound bedroom control supplies its 10 C design target");
+    let living_load = heating_loads
+        .iter()
+        .find(|(zone, _)| zone.0 == living_id)
+        .map(|(_, load)| *load)
+        .expect("the living design load is present");
+    let actual = equipment_capacity_on_zone(&dwelling, "Gas Furnace", living_id);
+    let expected = living_load * 1.4;
+    assert!(
+        (actual - expected).abs() <= expected * 1e-9,
+        "the autosized living unit must use the explicitly sized bedroom unit's bound control: \
+         actual={actual} W, expected={expected} W"
+    );
+
+    let wrong_loads = dwelling
+        .thermal_solver()
+        .autosize_design_day_heating_multizone(
+            &[
+                (hares_types::ZoneId(living_id), 18.0),
+                (hares_types::ZoneId(bedroom_id), 24.0),
+            ],
+            design.heating_design_db_c,
+        )
+        .expect("the fallback comparison solve runs");
+    let wrong_living_load = wrong_loads
+        .iter()
+        .find(|(zone, _)| zone.0 == living_id)
+        .map(|(_, load)| *load)
+        .expect("the comparison living design load is present");
+    assert!(
+        (living_load - wrong_living_load).abs() > 1e-6,
+        "the fixture must distinguish the bound control from the bedroom fallback"
+    );
+
+    let target = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| {
+            equipment.descriptor().equipment_type.as_ref() == "Gas Furnace"
+                && equipment.descriptor().zone == Some(hares_types::ZoneId(living_id))
+        })
+        .map(|equipment| equipment.descriptor().name.clone())
+        .expect("the autosized living furnace is present");
+    let mut replacement =
+        common::autosized_equipment_spec("Gas Furnace", &target, &["autosize_heating"]);
+    replacement.zone_key = Some(hares_types::ZoneKey::from("living"));
+    replacement
+        .parameters
+        .insert("zone_id".to_string(), serde_json::json!(living_id));
+    replacement.parameters.insert(
+        "fraction_heating_load_served".to_string(),
+        serde_json::json!(1.0),
+    );
+    dwelling
+        .replace_equipment_spec(&target, replacement)
+        .expect("live replacement uses the same mixed-control design inputs");
+    let live_capacity = equipment_capacity_on_zone(&dwelling, "Gas Furnace", living_id);
+    assert!(
+        (live_capacity - actual).abs() <= actual * 1e-9,
+        "live autosizing must retain the explicitly sized bedroom unit's bound control: \
+         live={live_capacity} W, initial={actual} W"
+    );
+}
+
 /// Live insertion uses the new unit's explicit zone binding and the same
 /// simultaneous multi-zone design-day load as the initial assembly.
 #[test]

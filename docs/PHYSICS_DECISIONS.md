@@ -3631,18 +3631,23 @@ variant whose continuous matrices carry that rate's sensible conductance on
 the indoor zone's air row (and its outdoor driving column) before the
 zero-order-hold discretization. The step selects the variant by exact bit
 match with the schedule's per-step read; the per-step full-column Woodbury
-airflow coupling keeps only the residual (the operating density's ratio and the
-infiltration and natural-ventilation shares). The constants' ventilation
+airflow coupling keeps only the residual (the recovery offset, the operating
+density's ratio, and the infiltration and natural-ventilation shares). The
+constants' ventilation
 path (no declared schedule column) keeps the same split: its whole
 conductance rides the per-step coupling as before, now through the
 full-column Woodbury operator rather than the legacy diagonal blend.
-A live ventilation recovery or balance change (live fan roster update or
-per-step HRV bypass/defrost effectiveness) re-discretizes every variant from
-the base continuous matrices with the construction-time operating-density
-flow made unrecovered and the new sensible factor applied, then refreshes
-the zone-exchange rows, floor-buoyancy variant responses, exterior
-skin-damping gate, and Kiva per-variant interface weights without replacing
-the live thermal or ground-domain state.
+Every variant is discretized at the recovery-independent unrecovered
+operating-density conductance, so construction, live recovery updates, and
+snapshot restore all share the same variant matrices. Recovery effectiveness
+(`-eta * g_vent`) rides the full-column Woodbury coupling: a live ventilation
+recovery or balance change (live fan roster update or per-step HRV
+bypass/defrost effectiveness) updates the affected couplings in place from
+the retained airflow density without re-discretizing the variants or
+replacing the live thermal or ground-domain state. The thermal snapshot
+carries the live roster's shared balance and direction as well as its flows
+and recovery efficiencies, so restoring after a live roster change resumes
+the written configuration rather than the rebuilding solver's defaults.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +
@@ -6706,8 +6711,9 @@ heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
 rejected at load with a version-mismatch error and no migration path. The
 global versions advanced to 11 and 42 to persist sorted step-start doorway
-mixing records, per-zone metrics plan/accumulators, and per-zone mechanical
-ventilation flows, with the operator factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
+mixing records, per-zone metrics plan/accumulators, per-zone mechanical
+ventilation flows, and the live ventilation roster's shared balance and
+direction, with the operator factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
 hot-loop allocation, and the fail-closed snapshot validation are pinned in
 `crates/hares-core/tests/checkpoint_resume.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,
@@ -6977,7 +6983,7 @@ total area, while indoor-area growth or total-area loss beyond one percent
 fails closed. One-zone
 HPXML `<Zones>`, sidecar, and synthetic declarations normalize to the legacy
 `"conditioned"` identity together with their building and resolved bindings, so
-an equivalent one-zone input executes the single-zone path bit for bit. A
+an equivalent one-zone input executes the legacy single-zone path. A
 one-zone overlay derives volume from an explicitly declared height and height
 from an explicitly declared volume before inheriting geometry, and rescales an
 inherited height by a changed floor area so the resolved dimensions stay
@@ -7003,14 +7009,13 @@ replacement atomically reconcile the solver's shared recovery model and
 per-zone effective flows, so a removed fan leaves no stale ventilation load;
 removing the last fan restores the construction-time fan-free mechanical
 direction baseline instead of leaving the removed fan's direction in place.
-When a scheduled ventilation flow is configured, a live recovery or balance
-change re-discretizes every scheduled-flow variant from the base continuous
-matrices with the retained unrecovered operating-density flow basis and
-refreshes the derived zone-exchange, floor-buoyancy, exterior-skin-damping,
-and Kiva interface weights while preserving the live thermal state and
-ground-domain state. Full initial recovery is valid: its baked conductance
-is zero, but the retained basis still supports later bypass or defrost
-derating.
+When a scheduled ventilation flow is configured, the variants stay on their
+recovery-independent unrecovered operating-density discretization and a live
+recovery or balance change updates the affected couplings in place while
+preserving the live thermal state and ground-domain state. Full initial
+recovery is valid: the recovery offset cancels the fused conductance through
+the full-column coupling without changing the variant matrices, so later
+bypass or defrost derating stays consistent.
 A manifest may bypass HPXML controls only when it
 supplies heating and cooling setpoints for every conditioned indoor zone. The
 append-only deterministic
@@ -7039,9 +7044,10 @@ Manual J sensible internal gain.
 Multi-zone equipment receives the raw zone design load without scaling by its
 runtime load-served fraction: the fraction remains a runtime sequential
 delivery share, not a nameplate multiplier. Legacy single-zone autosizing keeps
-its untouched scalar loop, scaling the design load by the axis fraction before
-the ACCA Manual S oversizing factors and `<AutosizingLimits>` clamps, so
-single-zone capacities stay bit identical. A zero axis fraction skips the
+its scalar loop and axis-fraction scaling before the ACCA Manual S oversizing
+factors and `<AutosizingLimits>` clamps. Parsed space- and building-level
+Manual J internal gains now feed that loop; other single-zone inputs stay bit
+identical. A zero axis fraction skips the
 design-day solve on both paths and leaves the positive capacity floor while the
 runtime holds the unit in `Standby`. Space-level HPXML `<ManualJInputs>` must
 declare sensible, latent, and occupant values consistently across conditioned
@@ -7059,8 +7065,9 @@ Pinning tests: `crates/hares-core/src/dwelling/autosize.rs`,
 `ThermalSnapshot` schema version `11` persists the sorted step-start doorway
 mixing records (connection identity, endpoints, frozen sensible conductance,
 dry-air mass flow, volumetric flow, and open fraction), the sorted per-zone
-mechanical ventilation forced flows, and the solver-owned Kiva ground domain
-states beside the existing coupling and input-phase state. Restore validates
+mechanical ventilation forced flows, the live roster's shared balance and
+direction, and the solver-owned Kiva ground domain states beside the existing
+coupling and input-phase state. Restore validates
 the records and flows before mutating state and rebuilds the doorway operator
 factorization deterministically, so the first post-restore simultaneous
 ideal-HVAC solve reproduces the continuous run bit for bit.

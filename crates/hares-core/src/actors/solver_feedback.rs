@@ -10,7 +10,7 @@
 //! `decide()` clones cached `DispatchTarget`s (cheap Arc refcount bump).
 
 use hares_control::{DispatchRequest, DispatchTarget, PriorityTier};
-use hares_envelope::{IdealCapacityRequest, ThermalSolver};
+use hares_envelope::{IdealCapacityRequest, IdealCapacityTarget, ThermalSolver};
 use hares_equipment::Equipment;
 use hares_types::{ControlSignal, EnvironmentState, HaresError, TelemetryField};
 
@@ -109,18 +109,20 @@ impl SolverFeedbackActor {
         self.solved_capacities.clear();
         for (idx, eq) in equipment.iter().enumerate() {
             if let Some((zone, heating_c, cooling_c)) = eq.ideal_band_targets() {
-                self.requests.push(IdealCapacityRequest {
-                    zone,
-                    target_c: heating_c,
-                    cooling_band_c: Some(cooling_c),
-                });
+                self.requests
+                    .push(IdealCapacityRequest::band(zone, heating_c, cooling_c));
                 self.request_equipment.push(idx);
             } else if let Some((zone, target_c)) = eq.ideal_target() {
-                self.requests.push(IdealCapacityRequest {
-                    zone,
-                    target_c,
-                    cooling_band_c: None,
-                });
+                let target = match eq.thermostat_axes() {
+                    Some(hares_types::ThermostatAxes::One(
+                        hares_types::ThermostatAxis::Heating,
+                    )) => IdealCapacityTarget::Heating(target_c),
+                    Some(hares_types::ThermostatAxes::One(
+                        hares_types::ThermostatAxis::Cooling,
+                    )) => IdealCapacityTarget::Cooling(target_c),
+                    _ => IdealCapacityTarget::Fixed(target_c),
+                };
+                self.requests.push(IdealCapacityRequest { zone, target });
                 self.request_equipment.push(idx);
             }
         }
@@ -183,9 +185,12 @@ impl SolverFeedbackActor {
                 )));
             };
             let solved_capacity_w = *solved_capacity_w;
-            let target_c = match request.cooling_band_c {
-                Some(cooling_c) if solved_capacity_w < 0.0 => cooling_c,
-                _ => request.target_c,
+            let target_c = match request.target {
+                IdealCapacityTarget::Heating(heating_c) => heating_c,
+                IdealCapacityTarget::Cooling(cooling_c) => cooling_c,
+                IdealCapacityTarget::Band { cooling_c, .. } if solved_capacity_w < 0.0 => cooling_c,
+                IdealCapacityTarget::Band { heating_c, .. } => heating_c,
+                IdealCapacityTarget::Fixed(target_c) => target_c,
             };
             // A sequential group member is evaluated against its own
             // active-axis share of the real load, not the whole solved

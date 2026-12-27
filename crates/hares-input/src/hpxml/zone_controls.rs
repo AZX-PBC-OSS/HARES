@@ -328,7 +328,12 @@ pub(super) fn collect_zone_hvac_controls(
     details: &XmlNode,
 ) -> std::result::Result<Option<ZoneHvacControlProfiles>, HpxmlError> {
     let controls = super::xml_helpers::all_hvac_controls(details);
-    if controls.is_empty() || (!building.is_multi_zone() && controls.len() <= 1) {
+    if controls.is_empty()
+        || (!building.is_multi_zone()
+            && controls.len() == 1
+            && controls[0].child(&ATTACHED_TO_ZONE).is_none()
+            && !(building.has_zone_manifest && manifest_replaces_zone_controls(building)))
+    {
         return Ok(None);
     }
     let mut profiles = std::collections::HashMap::new();
@@ -357,6 +362,24 @@ pub(super) fn collect_zone_hvac_controls(
             .map(String::as_str)
             .ok_or_else(|| HpxmlError::Parse("HVACControl/AttachedToZone has no idref".into()))?;
         let key = ZoneKey::from(idref);
+        let key = if building.zone_by_key(&key).is_some() {
+            key
+        } else {
+            let native_one_zone_match = !building.is_multi_zone()
+                && building.details_xml.child(&ZONES).is_some_and(|zones| {
+                    zones
+                        .children_named(&ZONE)
+                        .any(|zone| element_id(zone).as_deref() == Some(idref))
+                });
+            if native_one_zone_match && let Ok(Some(index)) = building.conditioned_zone_index() {
+                building.zones[index].key.clone()
+            } else {
+                return Err(HpxmlError::Parse(
+                    format!("HVACControl AttachedToZone idref '{idref}' matches no declared zone")
+                        .into(),
+                ));
+            }
+        };
         let zone = building.zone_by_key(&key).ok_or_else(|| {
             HpxmlError::Parse(
                 format!("HVACControl AttachedToZone idref '{idref}' matches no declared zone")
@@ -591,9 +614,7 @@ pub fn apply_zone_hvac_control_profile(
     building: &Building,
     spec: &mut EquipmentSpec,
 ) -> std::result::Result<(), HpxmlError> {
-    if !building.is_multi_zone()
-        || !is_heating_equipment(&spec.name) && !is_cooling_equipment(&spec.name)
-    {
+    if !is_heating_equipment(&spec.name) && !is_cooling_equipment(&spec.name) {
         return Ok(());
     }
     let Some(profiles) = collect_zone_hvac_controls(building, &building.details_xml)? else {

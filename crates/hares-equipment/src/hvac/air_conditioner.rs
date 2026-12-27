@@ -2796,6 +2796,7 @@ impl CoolingCore {
                             ports.accumulate(&PortContribution::Humidity {
                                 zone,
                                 moisture_mass_flow_kg_s: moisture_mass_flow_kg_s * fraction,
+                                paired_latent_gain_w: -served_latent_w * fraction,
                             })?;
                         }
                     }
@@ -2809,6 +2810,7 @@ impl CoolingCore {
                         ports.accumulate(&PortContribution::Humidity {
                             zone: duct_zone,
                             moisture_mass_flow_kg_s: moisture_mass_flow_kg_s * *duct_loss_fraction,
+                            paired_latent_gain_w: -served_latent_w * *duct_loss_fraction,
                         })?;
                     }
                 }

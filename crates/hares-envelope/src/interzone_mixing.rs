@@ -35,9 +35,7 @@ use hares_physics::constants::{CELSIUS_TO_KELVIN, CP_DRY_AIR_J_KG_K, GRAVITY_STA
 use hares_types::ZoneId;
 use thiserror::Error;
 
-/// Pivot threshold relative to the matrix scale, matching the state-space
-/// coupling factorization's conditioning gate.
-const RCOND_THRESHOLD: f64 = 1.0e-12;
+use crate::flat_lu::{self, FlatLuError};
 
 /// Failure modes of the flat linear solvers and doorway flow evaluation.
 #[derive(Debug, Clone, PartialEq, Error)]
@@ -402,6 +400,7 @@ impl InlineCholesky {
                 rhs.len()
             )));
         }
+        let rhs = &mut rhs[..dim];
         for row in 0..dim {
             let mut value = rhs[row];
             for (col, &column_value) in rhs.iter().enumerate().take(row) {
@@ -534,61 +533,28 @@ impl PivotedLu {
                 scale,
             });
         }
-        for k in 0..dim {
-            let mut pivot_row = k;
-            let mut pivot_abs = lu[k * dim + k].abs();
-            for row in (k + 1)..dim {
-                let candidate = lu[row * dim + k].abs();
-                if candidate > pivot_abs {
-                    pivot_abs = candidate;
-                    pivot_row = row;
+        flat_lu::factor_in_place(dim, &mut self.lu[..len], &mut self.pivots[..dim], scale)
+            .map_err(|err| match err {
+                FlatLuError::NonFinite { row, col, value } => {
+                    InterzoneMixingError::NonFinite { row, col, value }
                 }
-            }
-            if !pivot_abs.is_finite() || pivot_abs <= RCOND_THRESHOLD * scale {
-                let value = lu[pivot_row * dim + k];
-                return Err(InterzoneMixingError::Singular {
-                    pivot: k,
-                    pivot_value: value,
+                FlatLuError::Singular {
+                    pivot,
+                    pivot_value,
                     scale,
-                });
-            }
-            self.pivots[k] = pivot_row;
-            if pivot_row != k {
-                for col in 0..dim {
-                    lu.swap(k * dim + col, pivot_row * dim + col);
-                }
-            }
-            let diagonal = lu[k * dim + k];
-            if diagonal.abs() <= RCOND_THRESHOLD * scale {
-                return Err(InterzoneMixingError::Singular {
-                    pivot: k,
-                    pivot_value: diagonal,
+                } => InterzoneMixingError::Singular {
+                    pivot,
+                    pivot_value,
                     scale,
-                });
-            }
-            for row in (k + 1)..dim {
-                let factor = lu[row * dim + k] / diagonal;
-                if !factor.is_finite() {
-                    return Err(InterzoneMixingError::NonFinite {
-                        row,
-                        col: k,
-                        value: factor,
-                    });
-                }
-                lu[row * dim + k] = factor;
-                for col in (k + 1)..dim {
-                    let updated = lu[row * dim + col] - factor * lu[k * dim + col];
-                    if !updated.is_finite() {
-                        return Err(InterzoneMixingError::NonFinite {
-                            row,
-                            col,
-                            value: updated,
-                        });
+                },
+                FlatLuError::ZeroDiagonal { pivot, pivot_value } => {
+                    InterzoneMixingError::Singular {
+                        pivot,
+                        pivot_value,
+                        scale,
                     }
-                    lu[row * dim + col] = updated;
                 }
-            }
-        }
+            })?;
         self.scale = scale;
         Ok(())
     }
@@ -614,45 +580,29 @@ impl PivotedLu {
             )));
         }
         let lu = &self.lu[..dim * dim];
-        for (k, &pivot_row) in self.pivots[..dim].iter().enumerate() {
-            if pivot_row != k {
-                rhs.swap(k, pivot_row);
+        flat_lu::solve_in_place(dim, lu, &self.pivots[..dim], &mut rhs[..dim]).map_err(|err| {
+            match err {
+                FlatLuError::NonFinite { row, col, value } => {
+                    InterzoneMixingError::NonFinite { row, col, value }
+                }
+                FlatLuError::Singular {
+                    pivot,
+                    pivot_value,
+                    scale,
+                } => InterzoneMixingError::Singular {
+                    pivot,
+                    pivot_value,
+                    scale: if scale == 0.0 { self.scale } else { scale },
+                },
+                FlatLuError::ZeroDiagonal { pivot, pivot_value } => {
+                    InterzoneMixingError::Singular {
+                        pivot,
+                        pivot_value,
+                        scale: self.scale,
+                    }
+                }
             }
-        }
-        for row in 0..dim {
-            let mut value = rhs[row];
-            for col in 0..row {
-                value -= lu[row * dim + col] * rhs[col];
-            }
-            if !value.is_finite() {
-                return Err(InterzoneMixingError::NonFinite { row, col: 0, value });
-            }
-            rhs[row] = value;
-        }
-        for row in (0..dim).rev() {
-            let mut value = rhs[row];
-            for col in (row + 1)..dim {
-                value -= lu[row * dim + col] * rhs[col];
-            }
-            let diagonal = lu[row * dim + row];
-            if !(diagonal.is_finite() && diagonal != 0.0) {
-                return Err(InterzoneMixingError::Singular {
-                    pivot: row,
-                    pivot_value: diagonal,
-                    scale: self.scale,
-                });
-            }
-            let solved = value / diagonal;
-            if !solved.is_finite() {
-                return Err(InterzoneMixingError::NonFinite {
-                    row,
-                    col: 0,
-                    value: solved,
-                });
-            }
-            rhs[row] = solved;
-        }
-        Ok(())
+        })
     }
 }
 
@@ -767,6 +717,19 @@ mod tests {
         // Exact solution: x = (23/13, 17/13) = (1.76923, 1.30769).
         assert!((rhs[0] - 23.0 / 13.0).abs() < 1e-12);
         assert!((rhs[1] - 17.0 / 13.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn inline_cholesky_solve_ignores_trailing_elements_in_oversized_rhs() {
+        let matrix = [6.0, -2.0, -2.0, 5.0];
+        let mut rhs = [8.0, 3.0, 999.0, -42.0];
+        let mut chol = InlineCholesky::new(2);
+        chol.factor(2, &matrix).unwrap();
+        chol.solve(2, &mut rhs).unwrap();
+        assert!((rhs[0] - 23.0 / 13.0).abs() < 1e-12);
+        assert!((rhs[1] - 17.0 / 13.0).abs() < 1e-12);
+        assert_eq!(rhs[2], 999.0);
+        assert_eq!(rhs[3], -42.0);
     }
 
     #[test]

@@ -5630,3 +5630,160 @@ fn building_manual_j_inputs_parse_native_power_units() {
     );
     assert_eq!(inputs.occupants, Some(5.0));
 }
+
+fn conditioned_space_duct() -> &'static str {
+    r#"
+        <HVACDistribution>
+          <SystemIdentifier id="Dist1"/>
+          <DistributionSystemType>
+            <AirDistribution>
+              <Ducts>
+                <SystemIdentifier id="Duct1"/>
+                <DuctType>supply</DuctType>
+                <DuctLocation>conditioned space</DuctLocation>
+                <FractionDuctArea>1.0</FractionDuctArea>
+              </Ducts>
+            </AirDistribution>
+          </DistributionSystemType>
+        </HVACDistribution>
+    "#
+}
+
+#[test]
+fn declared_v42_zones_with_conditioned_space_ducts_parse() {
+    let xml = zones_spaces_v42_xml().replacen(
+        "</HVAC>",
+        &format!("{}</HVAC>", conditioned_space_duct()),
+        1,
+    );
+    let building = hares_input::hpxml::parse_hpxml_str(&xml).unwrap_or_else(|err| {
+        panic!("valid v4.2 declared-zones document with conditioned-space ducts must parse: {err}")
+    });
+    let living = building
+        .zones
+        .iter()
+        .find(|zone| zone.key.as_str() == "living")
+        .expect("the declared living zone is present");
+    assert_eq!(living.duct_systems.len(), 1);
+    assert_eq!(
+        living.duct_systems[0].location,
+        DuctLocation::InsideConditionedSpace
+    );
+    assert!(
+        building
+            .zones
+            .iter()
+            .filter(|zone| zone.key.as_str() != "living")
+            .all(|zone| zone.duct_systems.is_empty()),
+        "the conditioned-space duct must attach only to the unique conditioned zone"
+    );
+}
+
+#[test]
+fn conditioned_duct_location_ignores_same_named_unconditioned_zone() {
+    let xml = zones_spaces_v42_xml()
+        .replace(
+            r#"<SystemIdentifier id="sunroom"/>"#,
+            r#"<SystemIdentifier id="conditioned"/>"#,
+        )
+        .replace(r#"idref="sunroom""#, r#"idref="conditioned""#)
+        .replacen(
+            "</HVAC>",
+            &format!("{}</HVAC>", conditioned_space_duct()),
+            1,
+        );
+    let building = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect("a same-named unconditioned zone must not capture the conditioned duct");
+    let living = building
+        .zones
+        .iter()
+        .find(|zone| zone.key.as_str() == "living")
+        .expect("the conditioned living zone is present");
+    assert_eq!(living.duct_systems.len(), 1);
+    let unconditioned = building
+        .zones
+        .iter()
+        .find(|zone| zone.key.as_str() == "conditioned")
+        .expect("the same-named unconditioned zone is present");
+    assert!(unconditioned.duct_systems.is_empty());
+}
+
+#[test]
+fn declared_v42_conditioned_duct_location_rejects_multiple_candidate_zones() {
+    let xml = zones_spaces_v42_xml()
+        .replace(
+            "<ZoneType>unconditioned</ZoneType>",
+            "<ZoneType>conditioned</ZoneType>",
+        )
+        .replace(
+            r#"<ConditionedFloorArea units="m2">40</ConditionedFloorArea>"#,
+            r#"<ConditionedFloorArea units="m2">60</ConditionedFloorArea>"#,
+        )
+        .replacen(
+            "</HVAC>",
+            &format!("{}</HVAC>", conditioned_space_duct()),
+            1,
+        );
+    let err = hares_input::hpxml::parse_hpxml_str(&xml)
+        .expect_err("an unqualified conditioned-space duct cannot choose between two zones");
+    assert!(
+        err.to_string()
+            .contains("multiple modelled zones (living, sunroom)"),
+        "the error must name both candidate zones: {err}"
+    );
+}
+
+#[test]
+fn single_zone_manual_j_inputs_follow_legacy_zone_key_normalization() {
+    let mut xml = zones_spaces_v42_xml();
+    let second_zone = xml
+        .match_indices("<Zone>")
+        .nth(1)
+        .expect("the fixture has a second zone")
+        .0;
+    let zones_end = xml.find("</Zones>").expect("the zone list closes");
+    xml.replace_range(second_zone..zones_end, "");
+    xml = xml.replace(
+        r#"          <Wall>
+            <SystemIdentifier id="WallSunroom"/>
+            <AttachedToSpace idref="SpaceSunroom"/>
+            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
+            <Area units="m2">20</Area>
+            <Azimuth>90</Azimuth>
+          </Wall>"#,
+        "",
+    );
+
+    let building = hares_input::hpxml::parse_hpxml_str(&living_space_with_manual_j_inputs(xml))
+        .expect("the one-zone Manual J declaration parses");
+    assert_eq!(building.zones.len(), 1);
+    assert_eq!(building.zones[0].key.as_str(), "conditioned");
+    assert_eq!(
+        building
+            .space_manual_j_inputs
+            .first()
+            .map(|(key, _)| key.as_str()),
+        Some("conditioned"),
+        "single-zone normalization must remap the Manual J key with the zone key"
+    );
+}
+
+#[test]
+fn declared_zone_key_colliding_with_legacy_auxiliary_key_fails_closed() {
+    let xml = zones_spaces_v42_xml()
+        .replace(
+            r#"<SystemIdentifier id="living"/>"#,
+            r#"<SystemIdentifier id="attic"/>"#,
+        )
+        .replace(
+            r#"<AttachedToZone idref="living"/>"#,
+            r#"<AttachedToZone idref="attic"/>"#,
+        );
+    let attics = r#"<Attics><Attic><SystemIdentifier id="Attic1"/><AtticType><Attic><Vented>true</Vented></Attic></AtticType></Attic></Attics>"#;
+    let xml = xml.replacen("<Roofs>", &format!("{attics}<Roofs>"), 1);
+    let result = hares_input::hpxml::parse_hpxml_str(&xml);
+    assert!(
+        result.is_err(),
+        "declared zone key colliding with the legacy auxiliary namespace must fail closed"
+    );
+}

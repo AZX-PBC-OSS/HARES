@@ -754,14 +754,7 @@ class TestSeasonalCopGuards:
 
 
 class TestMultiZoneMetrics:
-    def test_zone_metrics_and_worst_zone_expose_per_zone_records(self) -> None:
-        """A multi-zone run exposes every modelled zone's metrics keyed by
-        canonical zone key: eligible conditioned zones carry band metrics,
-        floating and attic zones report ``None`` bands, the dwelling summary
-        matches the single eligible zone, and the worst-zone summary is its
-        unmet-load hours."""
-        from hares import ZoneMetrics
-
+    def _simulate_multi_zone(self) -> tuple[RunResult, dict[str, Any]]:
         dw = Dwelling.from_hpxml(
             multizone_hpxml(),
             SCHEDULE,
@@ -780,7 +773,18 @@ class TestMultiZoneMetrics:
         )
         zones_by_key = {zone["key"]: zone for zone in dw.zones}
         dw.initialize()
-        metrics = _run_metrics(dw.simulate())
+        return dw.simulate(), zones_by_key
+
+    def test_zone_metrics_and_worst_zone_expose_per_zone_records(self) -> None:
+        """A multi-zone run exposes every modelled zone's metrics keyed by
+        canonical zone key: eligible conditioned zones carry band metrics,
+        floating and attic zones report ``None`` bands, the dwelling summary
+        matches the single eligible zone, and the worst-zone summary is its
+        unmet-load hours."""
+        from hares import ZoneEnvelopeLoadsKwh, ZoneMetrics
+
+        run, zones_by_key = self._simulate_multi_zone()
+        metrics = _run_metrics(run)
         assert_type(metrics.zone_metrics, dict[str, ZoneMetrics])
         assert_type(metrics.worst_zone_unmet_load_hours, float | None)
 
@@ -791,9 +795,17 @@ class TestMultiZoneMetrics:
             assert zone.display_name == zones_by_key[key]["display_name"]
             assert zone.floor_area_m2 == zones_by_key[key]["floor_area_m2"]
             assert zone.is_conditioned == (zones_by_key[key]["conditioning"] == "conditioned")
-            assert math.isfinite(zone.mean_temp_c)
-            assert zone.min_temp_c <= zone.mean_temp_c <= zone.max_temp_c
-            assert zone.envelope_loads_kwh is not None
+            assert zone.mean_temp_c is not None and math.isfinite(zone.mean_temp_c)
+            assert (
+                zone.min_temp_c is not None
+                and zone.mean_temp_c is not None
+                and zone.max_temp_c is not None
+                and zone.min_temp_c <= zone.mean_temp_c <= zone.max_temp_c
+            )
+            assert isinstance(zone.envelope_loads_kwh, ZoneEnvelopeLoadsKwh)
+            assert math.isfinite(zone.envelope_loads_kwh.interzone_partition_kwh)
+            assert math.isfinite(zone.envelope_loads_kwh.interzone_sensible_kwh)
+            assert not hasattr(zone.envelope_loads_kwh, "duct_loss_kwh")
 
         living = metrics.zone_metrics["living"]
         assert living.is_conditioned is True
@@ -818,3 +830,21 @@ class TestMultiZoneMetrics:
         assert attic.unmet_load_hours is None
         assert metrics.zone_metrics["living"] == metrics.zone_metrics["living"]
         assert metrics.zone_metrics["living"] != metrics.zone_metrics["sunroom"]
+
+    def test_zone_temperatures_are_none_when_every_sample_is_null(self) -> None:
+        import polars as pl
+
+        run, _ = self._simulate_multi_zone()
+        frame = run.reports[0].table().with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("Temperature - Living (C)"),
+            pl.lit(25.0, dtype=pl.Float64).alias("Temperature - Sunroom (C)"),
+            pl.lit(10.0, dtype=pl.Float64).alias("Temperature - attic (C)"),
+            pl.lit(20.0, dtype=pl.Float64).alias("Scheduled Heating Setpoint - Living (C)"),
+            pl.lit(27.0, dtype=pl.Float64).alias("Scheduled Cooling Setpoint - Living (C)"),
+        )
+        metrics = metrics_from_table(frame, run.catalogue, 3600)
+        living = metrics.zone_metrics["living"]
+        assert living.mean_temp_c is None
+        assert living.min_temp_c is None
+        assert living.max_temp_c is None
+        assert "mean_temp_c=None" in repr(living)

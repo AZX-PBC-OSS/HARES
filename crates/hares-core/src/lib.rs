@@ -76,6 +76,7 @@ pub use hares_equipment::{
 pub use hares_input::HvacStageTable;
 pub use hares_input::SimulationConfig;
 pub use hares_input::{InputRecord, InputRecordSource, InputRecords};
+pub use hares_output::metrics::ZoneEnvelopeLoadsKwh;
 pub use hares_types::{
     DuctDistributionMode, DuctSealingUpdate, HvacControllerConnectivity, HvacControllerMetadata,
     HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, OccupancyAssignment,

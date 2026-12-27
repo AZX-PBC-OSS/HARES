@@ -1898,3 +1898,90 @@ conditioning = "conditioned"
     assert_eq!(height, original_height);
     assert_eq!(volume, original_volume);
 }
+
+#[test]
+fn zone_manifest_rejects_inconsistent_area_height_volume_triple() {
+    let manifest = r#"
+schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = 100.0
+height_m = 2.5
+volume_m3 = 500.0
+"#;
+    let result = hares_input::parse_zone_manifest_str(manifest, "manifest");
+    assert!(
+        result.is_err(),
+        "inconsistent floor_area/height/volume triple must fail validation: {result:?}"
+    );
+}
+
+#[test]
+fn zone_manifest_rejects_implausible_setpoints_at_every_surface() {
+    let manifest = |extra_zone: &str, binding: &str| {
+        format!(
+            r#"
+schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = 100.0
+volume_m3 = 250.0
+{extra_zone}
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "living"
+{binding}
+"#
+        )
+    };
+    for (surface, text) in [
+        ("flat", manifest("heating_setpoint_c = 70.0", "")),
+        (
+            "nested",
+            manifest("[zones.setpoints]\nheating_c = 70.0", ""),
+        ),
+        ("binding", manifest("", "cooling_setpoint_c = -40.0")),
+    ] {
+        let err = hares_input::parse_zone_manifest_str(&text, surface)
+            .expect_err("an implausible Fahrenheit-scale setpoint must fail closed");
+        assert!(
+            err.to_string().contains("plausible setpoint band"),
+            "{surface}: error must name the plausibility failure: {err}"
+        );
+    }
+    let disabled = manifest(
+        &format!(
+            "heating_setpoint_c = {}\ncooling_setpoint_c = {}",
+            hares_physics::constants::HEATING_DISABLED_SETPOINT_C,
+            hares_physics::constants::COOLING_DISABLED_SETPOINT_C
+        ),
+        "",
+    );
+    hares_input::parse_zone_manifest_str(&disabled, "disabled")
+        .expect("per-axis disabled sentinels are admitted");
+}
+
+#[test]
+fn zone_manifest_rejects_blank_display_name() {
+    let manifest = r#"
+schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+display_name = "   "
+floor_area_m2 = 100.0
+volume_m3 = 250.0
+"#;
+    let err = hares_input::parse_zone_manifest_str(manifest, "blank-display")
+        .expect_err("a whitespace-only display_name must fail validation");
+    assert!(
+        err.to_string().contains("display_name"),
+        "the error must name the blank display name: {err}"
+    );
+}

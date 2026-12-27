@@ -446,9 +446,15 @@ fn zone_role_map(building: &hares_input::Building) -> Result<ZoneMap> {
 /// An explicit zone binding takes precedence over the unique Indoor role.
 fn equipment_zone_capacitance_j_per_k(
     config: &EquipmentConfig,
+    end_use: &hares_types::EndUse,
     zone_map: &ZoneMap,
     zone_capacitances: &HashMap<ZoneId, f64>,
 ) -> Result<Option<f64>> {
+    if *end_use != hares_types::EndUse::HVAC_HEATING
+        && *end_use != hares_types::EndUse::HVAC_COOLING
+    {
+        return Ok(None);
+    }
     let zone_id = match config.zone_id()? {
         Some(zone) => Some(zone),
         None => match zone_map.require(ZoneRole::Indoor, "equipment zone capacitance") {
@@ -3933,9 +3939,12 @@ fn assemble_from_blueprint_with_seed(
             merged_cfg.rng_stream = Some(rng_stream);
         }
         // Only HVAC's equivalent battery model reads the capacitance.
-        if let Some(cap) =
-            equipment_zone_capacitance_j_per_k(&merged_cfg, &zone_map, &zone_cap_j_per_k)?
-        {
+        if let Some(cap) = equipment_zone_capacitance_j_per_k(
+            &merged_cfg,
+            &eq.descriptor().end_use,
+            &zone_map,
+            &zone_cap_j_per_k,
+        )? {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
         let init_result =
@@ -8443,18 +8452,30 @@ impl Dwelling {
 
             // Independently tracked moisture sources and sinks from equipment ports.
             // The thermal port's latent_gain_w is the primary moisture accounting
-            // channel: all equipment that moves moisture (dehumidifiers, ACs with
-            // latent cooling, ideal HVAC) writes its moisture effect as a signed
-            // latent gain in the thermal port. The humidity port is a supplementary
-            // channel used by the solver to bypass the h_fg round-trip, not an
-            // additional independent source/sink. Subtracting both would cancel
-            // equipment contributions from the independent physical mass.
+            // channel. Dual-port equipment also writes its mass flow and records
+            // the already-paired latent power on the humidity port; a direct-only
+            // humidity source carries no paired latent and is an independent
+            // source/sink. The balance below counts each contribution exactly once.
             let independent_latent_w: f64 = self
                 .ports
                 .thermal
                 .iter()
                 .filter(|e| e.zone == zone.id)
                 .map(|e| e.latent_gain_w)
+                .sum();
+            let moisture_port_mass_flow_kg_s: f64 = self
+                .ports
+                .humidity
+                .iter()
+                .filter(|e| e.zone == zone.id)
+                .map(|e| e.moisture_mass_flow_kg_s)
+                .sum();
+            let paired_latent_gain_w: f64 = self
+                .ports
+                .humidity
+                .iter()
+                .filter(|e| e.zone == zone.id)
+                .map(|e| e.paired_latent_gain_w)
                 .sum();
             let h_fg = hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 
@@ -8472,7 +8493,8 @@ impl Dwelling {
 
             // Compute independent physical net moisture mass (without buffering multiplier).
             // All equipment moisture effects are tracked through the thermal port's
-            // latent_gain_w, converted to mass via h_fg.
+            // latent_gain_w, converted to mass via h_fg, plus any explicit humidity-port
+            // mass flow whose paired thermal latent is excluded from the thermal remainder.
             //
             // For semi-implicit infiltration, the solver's unclamped humidity change is:
             //   w_raw - w_old = dt * L / (h_fg * rho * V * M * (1 + alpha))
@@ -8487,18 +8509,35 @@ impl Dwelling {
             // For the explicit case (alpha = 0), this simplifies to:
             //   independent_physical_kg = dt * L / h_fg
             //   expected_balance_kg = dt * L / (h_fg * M)
-            let total_latent = independent_latent_w + latent_from_infiltration;
-            let independent_physical_kg = if m_dot_inf > 0.0 {
-                // Semi-implicit infiltration: the (1+alpha) denominator from the solver's
-                // implicit coupling. Without it, the explicit approximation diverges from
-                // the solver output — especially when condensation reduces w_new below w_sat
-                // and the explicit m_dot*(w_outdoor - w_new)*dt expression differs from
-                // the solver's implicit w_{n+1} usage.
-                let alpha = m_dot_inf * dt_s / (rho_air * zone.volume_m3 * moisture_mult);
-                total_latent * dt_s / (h_fg * (1.0 + alpha))
+            let alpha = if m_dot_inf > 0.0 {
+                m_dot_inf * dt_s / (rho_air * zone.volume_m3 * moisture_mult)
             } else {
-                // Explicit (no significant infiltration coupling).
-                total_latent * dt_s / h_fg
+                0.0
+            };
+            let total_latent = independent_latent_w + latent_from_infiltration;
+            let independent_physical_kg = if moisture_port_mass_flow_kg_s == 0.0
+                && paired_latent_gain_w == 0.0
+            {
+                if m_dot_inf > 0.0 {
+                    // Semi-implicit infiltration: the (1+alpha) denominator from the solver's
+                    // implicit coupling. Without it, the explicit approximation diverges from
+                    // the solver output -- especially when condensation reduces w_new below w_sat
+                    // and the explicit m_dot*(w_outdoor - w_new)*dt expression differs from
+                    // the solver's implicit w_{n+1} usage.
+                    total_latent * dt_s / (h_fg * (1.0 + alpha))
+                } else {
+                    // Explicit (no significant infiltration coupling).
+                    total_latent * dt_s / h_fg
+                }
+            } else {
+                let unpaired_latent_w =
+                    independent_latent_w - paired_latent_gain_w + latent_from_infiltration;
+                let source_mass_rate_kg_s = moisture_port_mass_flow_kg_s + unpaired_latent_w / h_fg;
+                if m_dot_inf > 0.0 {
+                    source_mass_rate_kg_s * dt_s / (1.0 + alpha)
+                } else {
+                    source_mass_rate_kg_s * dt_s
+                }
             };
 
             // Expected balanced moisture mass: the independent physical mass with
@@ -8506,11 +8545,6 @@ impl Dwelling {
             // formula: actual_dW = total_moisture_effect / (rho * V * M).
             // For the semi-implicit case the relationship still holds because all
             // moisture effect terms go through the same effective mass denominator.
-            let alpha = if m_dot_inf > 0.0 {
-                m_dot_inf * dt_s / (rho_air * zone.volume_m3 * moisture_mult)
-            } else {
-                0.0
-            };
             let expected_balance_kg = independent_physical_kg / moisture_mult
                 + dt_s * interzone_net_rate / (moisture_mult * (1.0 + alpha));
 
@@ -27449,8 +27483,13 @@ destination = "memory"
             EquipmentConfig::raw("Bedroom HVAC".to_string(), "Ideal HVAC".to_string(), raw);
         let capacitances = HashMap::from([(ZoneId(1), 1_000_000.0), (ZoneId(2), 500_000.0)]);
         assert_eq!(
-            super::equipment_zone_capacitance_j_per_k(&config, &zone_map, &capacitances)
-                .expect("an explicit zone needs no Indoor role fallback"),
+            super::equipment_zone_capacitance_j_per_k(
+                &config,
+                &hares_types::EndUse::HVAC_HEATING,
+                &zone_map,
+                &capacitances
+            )
+            .expect("an explicit zone needs no Indoor role fallback"),
             Some(500_000.0)
         );
 
@@ -27459,9 +27498,24 @@ destination = "memory"
             "Ideal HVAC".to_string(),
             HashMap::new(),
         );
-        let err = super::equipment_zone_capacitance_j_per_k(&unbound, &zone_map, &capacitances)
-            .expect_err("an unbound unit still fails closed on the ambiguous role");
+        let err = super::equipment_zone_capacitance_j_per_k(
+            &unbound,
+            &hares_types::EndUse::HVAC_HEATING,
+            &zone_map,
+            &capacitances,
+        )
+        .expect_err("an unbound HVAC unit still fails closed on the ambiguous role");
         assert!(err.to_string().contains("ambiguous zone role Indoor"));
+        assert_eq!(
+            super::equipment_zone_capacitance_j_per_k(
+                &unbound,
+                &hares_types::EndUse::WATER_HEATING,
+                &zone_map,
+                &capacitances,
+            )
+            .expect("a non-HVAC unit never needs the zone capacitance"),
+            None
+        );
     }
 
     #[test]

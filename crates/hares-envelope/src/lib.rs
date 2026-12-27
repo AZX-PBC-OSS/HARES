@@ -12,6 +12,7 @@ pub use hares_physics::kiva_2d::FoundationFace;
 
 pub mod boundary_rc;
 pub mod electrical_solver;
+mod flat_lu;
 pub mod fluid_solver;
 pub mod humidity_solver;
 pub mod interzone_mixing;
@@ -61,7 +62,7 @@ pub use thermal_solver::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
     DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, FilmCoefficientModel,
     FloorBuoyancySurface, GroundDomainInitialization, GroundDomainSnapshot, GroundInterface,
-    GroundInterfaceReconstruction, IdealCapacityRequest, InfiltrationMethod,
+    GroundInterfaceReconstruction, IdealCapacityRequest, IdealCapacityTarget, InfiltrationMethod,
     InteriorConvectionInjection, InteriorLwrZoneConfig, InteriorSolarSurfaceInfo,
     InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
     MechanicalVentilationParams, MixingSnapshotRecord, NaturalVentilationConfig,

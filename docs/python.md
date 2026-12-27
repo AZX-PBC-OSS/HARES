@@ -537,15 +537,28 @@ assembled `volume_m3`, and the primary legacy routing `legacy_alias` where
 one applies (`None` for a floating unconditioned indoor zone).
 `RunMetrics.zone_metrics` maps canonical zone key to `ZoneMetrics` records
 (mean/min/max temperature, floor area, conditioning and HVAC service flags,
-per-axis comfort and unmet hours, and per-zone envelope loads);
+per-axis comfort and unmet hours, and per-zone envelope loads); join a
+`Dwelling.zones` entry to its `RunMetrics.zone_metrics` record by the shared
+canonical `key` (its `ZoneInfoDict.key` is the metrics mapping key, and the
+record carries the same `zone_key`). Mean, minimum, and maximum zone
+temperatures are `None` when the zone recorded no finite temperature sample
+rather than a fabricated `0.0 C`. Per-zone envelope loads use
+`ZoneEnvelopeLoadsKwh`, which integrates each zone's envelope columns
+including the inter-zone partition and doorway sensible columns and carries
+no per-zone `duct_loss_kwh` field (building-level duct loss lives on
+`RunMetrics.envelope_loads_kwh.duct_loss_kwh`).
 `RunMetrics.worst_zone_unmet_load_hours` is the largest eligible
 conditioned zone's unmet-load hours. Floating unconditioned indoor zones and
 attic/garage/foundation spaces without setpoints report `None` band metrics
-and are excluded from the dwelling summaries. `FleetResult.zone_metrics`
-nests the same per-zone records by building id and zone key for homes that
-requested metrics, without changing the `homes`, `aggregate`, or
-`covered_weight` tables. Reading it with duplicate building ids carrying
-metrics raises `ValueError` rather than silently dropping one home's records.
+and are excluded from the dwelling summaries; the top-level
+`RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours` are the
+conditioned-floor-area weighted mean over eligible conditioned zones (those
+with finite setpoint data), matching the eligible-zone rule above.
+`FleetResult.zone_metrics` nests the same per-zone records by building id
+and zone key for homes that requested metrics, without changing the `homes`,
+`aggregate`, or `covered_weight` tables. Reading it with duplicate building
+ids carrying metrics raises `ValueError` rather than silently dropping one
+home's records.
 
 
 ## Ground-coupled foundations
@@ -680,9 +693,9 @@ Every typed equipment config class can enter a roster from Python:
   surviving roster when a replacement evicts a fan. Fan additions, removals,
   and replacements also update the solver's per-zone flows, shared recovery
   model, and fan-free mechanical baseline atomically; when a scheduled
-  ventilation flow is configured, the scheduled-flow variants and their
-  derived operator caches are re-discretized for the new recovery/balance
-  factor. Passing `transfer_state=True` preserves supported
+  ventilation flow is configured, the affected full-column couplings are
+  updated in place while the recovery-independent scheduled-flow variants
+  stay invariant. Passing `transfer_state=True` preserves supported
   first-law continuity from the evicted unit before the roster commits: a
   storage water heater replacement carries the volume-weighted mean tank
   temperature and draw-schedule positions, a battery carries its stored energy
@@ -2284,7 +2297,8 @@ Maturin builds against the Python in the active virtualenv. Verify with
   mass flow in a simultaneous SPD M-matrix solve, and the joint `K x K`
   ideal-HVAC solve reuses the step factorization. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
   advances from `10` to `11` to persist sorted step-start doorway mixing
-  records and per-zone mechanical ventilation flows, and `CHECKPOINT_VERSION`
+  records, per-zone mechanical ventilation flows, and the live ventilation
+  roster's shared balance and direction, and `CHECKPOINT_VERSION`
   from `41` to `42` to persist the per-zone metrics plan and accumulators,
   with the pinned schema digest re-pinned and the fuzz checkpoint seeds
   refreshed; `HARESFS\0 ENVELOPE_VERSION` stays `3`
@@ -2298,9 +2312,10 @@ Maturin builds against the Python in the active virtualenv. Verify with
   `RunMetrics.zone_metrics`, `RunMetrics.worst_zone_unmet_load_hours`, and
   `FleetResult.zone_metrics` expose the same canonical identity, and
   `zone_manifest` is accepted on `DwellingConfig`, `Dwelling.from_hpxml`, and
-  `DwellingBlueprint.from_hpxml`. Single-zone inputs keep the existing
-  bit-identical single-zone solver and Rust output columns; Python step
-  dictionaries adopt the canonical single-zone keys described above.
+  `DwellingBlueprint.from_hpxml`. Single-zone inputs keep the legacy scalar
+  solver path and Rust output columns, with parsed Manual J design gains now
+  feeding cooling autosizing; Python step dictionaries adopt the canonical
+  single-zone keys described above.
 
 - 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve
   committed golden manifests were re-captured cleanly from the clean committed

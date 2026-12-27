@@ -141,7 +141,19 @@ pub fn apply_zone_manifest(
                     mz.key
                 ))
             })?;
+        if !volume.is_finite() || volume <= 0.0 {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest zone '{}': derived volume_m3 {volume} must be finite and positive",
+                mz.key
+            )));
+        }
         let height = height.unwrap_or(volume / floor_area);
+        if !height.is_finite() || height <= 0.0 {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest zone '{}': derived height_m {height} must be finite and positive",
+                mz.key
+            )));
+        }
         new_zones.push(Zone {
             key: mz.key.clone(),
             kind: mz.kind,

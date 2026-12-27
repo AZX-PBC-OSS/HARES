@@ -789,6 +789,14 @@ impl Building {
                 binding.zone_key = legacy.clone();
             }
         }
+        for (key, _) in &mut self.space_manual_j_inputs {
+            // Native one-zone HPXML is normalized before `Building` is
+            // assembled, so `old_key` may already be the legacy key while
+            // these inputs still carry the declared zone's original key.
+            // Normalization guarantees one conditioned zone owns every
+            // per-space Manual J entry.
+            *key = legacy.clone();
+        }
         if self.occupancy_bindings.len() == 1 {
             let binding = &self.occupancy_bindings[0];
             let default_column = matches!(
@@ -1942,7 +1950,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         declared_zones.as_ref(),
     )?;
     let conditioned_garage_merged = declared_conditioned_garage || has_conditioned_garage_surface;
-    ensure_referenced_zones_exist(&boundaries, &mut zones);
+    ensure_referenced_zones_exist(&boundaries, &mut zones)?;
     // A space exists where an enclosure surface is adjacent to it: OS-HPXML
     // creates spaces only for the locations surfaces name (geometry.rb:1738,
     // `create_or_get_space`), and OCHRE builds no foundation zone for a
@@ -4532,6 +4540,23 @@ fn build_zone_map(
     let has_declared_zones = declared_zones.is_some();
     if let Some(declared) = declared_zones {
         for zone in &declared.zones {
+            if zone.kind == hares_types::SpaceKind::Indoor
+                && matches!(
+                    zone.key.0.as_str(),
+                    LEGACY_ATTIC_ZONE_KEY | LEGACY_GARAGE_ZONE_KEY | LEGACY_FOUNDATION_ZONE_KEY
+                )
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "Zones/Zone/SystemIdentifier",
+                    system_kind: "Zone",
+                    system_id: zone.key.0.clone(),
+                    value_received: zone.key.0.clone(),
+                    reason: std::borrow::Cow::Owned(format!(
+                        "declared indoor zone key '{}' collides with the legacy auxiliary zone namespace",
+                        zone.key.0
+                    )),
+                });
+            }
             zones.insert(zone.key.0.clone(), zone.clone());
         }
     }
@@ -4961,7 +4986,10 @@ fn report_empty_declared_zones(
     }
 }
 
-fn ensure_referenced_zones_exist(boundaries: &[Boundary], zones: &mut HashMap<String, Zone>) {
+fn ensure_referenced_zones_exist(
+    boundaries: &[Boundary],
+    zones: &mut HashMap<String, Zone>,
+) -> Result<(), HpxmlError> {
     for boundary in boundaries {
         for zone_ref in [&boundary.interior, &boundary.exterior] {
             let ZoneRef::Modelled(key) = zone_ref else {
@@ -4973,6 +5001,21 @@ fn ensure_referenced_zones_exist(boundaries: &[Boundary], zones: &mut HashMap<St
                 LEGACY_FOUNDATION_ZONE_KEY => ZoneType::Foundation,
                 _ => continue,
             };
+            if let Some(existing) = zones.get(&key.0)
+                && !zone_matches_legacy_type(existing, &legacy_type)
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "Enclosure/Boundaries/Boundary/InteriorAdjacentTo",
+                    system_kind: "Zone",
+                    system_id: key.0.clone(),
+                    value_received: key.0.clone(),
+                    reason: std::borrow::Cow::Owned(format!(
+                        "zone key '{}' is referenced as {} but is declared as another zone kind",
+                        key.0,
+                        legacy_type.label()
+                    )),
+                });
+            }
             let vented = matches!(legacy_type, ZoneType::Attic);
             let Some((zone_key, kind, conditioning)) = legacy_zone_identity(&legacy_type) else {
                 continue;
@@ -5007,6 +5050,7 @@ fn ensure_referenced_zones_exist(boundaries: &[Boundary], zones: &mut HashMap<St
             });
         }
     }
+    Ok(())
 }
 
 fn assign_walls_to_zones(boundaries: &[Boundary], zones: &mut HashMap<String, Zone>) {
@@ -5284,9 +5328,50 @@ fn parse_duct_systems(
                 continue;
             }
 
-            // A modeled location must name a zone the building declares; a
-            // missing zone fails closed with the location and key named.
+            // A modeled location resolves its legacy canonical key first;
+            // otherwise it matches exactly one declared zone of the
+            // classified zone type, failing closed on zero or multiple
+            // candidates.
             let key = zone_key(&duct.classified.zone_type);
+            let key = if zones
+                .get(&key)
+                .is_some_and(|zone| zone_matches_legacy_type(zone, &duct.classified.zone_type))
+            {
+                key
+            } else {
+                let mut candidates: Vec<String> = zones
+                    .iter()
+                    .filter(|(_, zone)| zone_matches_legacy_type(zone, &duct.classified.zone_type))
+                    .map(|(candidate, _)| candidate.clone())
+                    .collect();
+                candidates.sort();
+                match candidates.len() {
+                    0 => {
+                        return Err(HpxmlError::InvalidField {
+                            path: "Ducts/DuctLocation",
+                            system_kind: "Ducts",
+                            system_id: duct.id.clone(),
+                            value_received: duct.raw_location.clone(),
+                            reason: std::borrow::Cow::Owned(format!(
+                                "the building models no '{key}' thermal zone for this duct location"
+                            )),
+                        });
+                    }
+                    1 => candidates.remove(0),
+                    _ => {
+                        return Err(HpxmlError::InvalidField {
+                            path: "Ducts/DuctLocation",
+                            system_kind: "Ducts",
+                            system_id: duct.id.clone(),
+                            value_received: duct.raw_location.clone(),
+                            reason: std::borrow::Cow::Owned(format!(
+                                "the duct location matches multiple modelled zones ({}) and is ambiguous",
+                                candidates.join(", ")
+                            )),
+                        });
+                    }
+                }
+            };
             let Some(zone) = zones.get_mut(&key) else {
                 return Err(HpxmlError::InvalidField {
                     path: "Ducts/DuctLocation",
@@ -6589,6 +6674,18 @@ fn classify_duct_location(text: &str) -> Option<ClassifiedDuctLocation> {
     })
 }
 
+fn zone_matches_legacy_type(zone: &Zone, zone_type: &ZoneType) -> bool {
+    match zone_type {
+        ZoneType::Conditioned => {
+            zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned()
+        }
+        ZoneType::Attic => zone.kind == hares_types::SpaceKind::Attic,
+        ZoneType::Garage => zone.kind == hares_types::SpaceKind::Garage,
+        ZoneType::Foundation => zone.kind == hares_types::SpaceKind::Foundation,
+        _ => false,
+    }
+}
+
 pub(crate) fn zone_key(zone_type: &ZoneType) -> String {
     match zone_type {
         ZoneType::Conditioned => "conditioned".to_string(),
@@ -6873,20 +6970,11 @@ mod tests {
         BoundaryType, Building, DefrostModelType, DstWindow, DuctLocation, DuctType, HpxmlError,
         WindowHeight, ZoneType, assembly_framing_factor, check_foundation_zone_invariant,
         is_living_space_label, parse_building, parse_xml_document, parse_zone_label, read_site_str,
+        zone_matches_legacy_type,
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
     use hares_types::{SpaceKind, ZoneRef};
-
-    fn zone_matches_legacy_type(zone: &super::Zone, zone_type: &ZoneType) -> bool {
-        match zone_type {
-            ZoneType::Conditioned => zone.kind == SpaceKind::Indoor && zone.is_conditioned(),
-            ZoneType::Attic => zone.kind == SpaceKind::Attic,
-            ZoneType::Garage => zone.kind == SpaceKind::Garage,
-            ZoneType::Foundation => zone.kind == SpaceKind::Foundation,
-            _ => false,
-        }
-    }
 
     /// Every `ZoneType` variant owns its canonical label, and a custom
     /// zone keeps the raw HPXML location string unchanged.

@@ -941,10 +941,11 @@ fn multizone_benchmark(c: &mut Criterion) {
         let env = multizone_env(n, dt_s);
         let ports = multizone_ports(n);
         let requests: Vec<IdealCapacityRequest> = (0..n)
-            .map(|i| IdealCapacityRequest {
-                zone: ZoneId(i as u16 + 1),
-                target_c: if i % 2 == 0 { 22.0 } else { 20.0 },
-                cooling_band_c: None,
+            .map(|i| {
+                IdealCapacityRequest::fixed(
+                    ZoneId(i as u16 + 1),
+                    if i % 2 == 0 { 22.0 } else { 20.0 },
+                )
             })
             .collect();
         let state_count = n;

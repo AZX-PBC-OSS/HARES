@@ -7,8 +7,11 @@
 //! the synthetic builder both validate through [`ZoneManifest::validate`] so
 //! no input surface can acquire a different physics definition.
 
+use hares_physics::constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C};
 use hares_types::{Conditioning, HaresError, SpaceKind, ZoneKey};
 use serde::{Deserialize, Serialize};
+
+use crate::schedule_resolve::setpoint_value_is_implausible;
 
 pub const ZONE_MANIFEST_SCHEMA_VERSION: u32 = 1;
 /// Tolerance for occupancy shares summing to one, matching the runtime rule.
@@ -16,6 +19,9 @@ pub const OCCUPANCY_SHARE_TOLERANCE: f64 = 1e-6;
 /// Tolerance for declared conditioned zone floor areas against the building's
 /// conditioned floor area, as a fraction of the building total.
 pub const CONDITIONED_AREA_TOLERANCE: f64 = 0.01;
+/// Relative tolerance for a zone's declared `volume_m3` against
+/// `floor_area_m2 * height_m`.
+pub const GEOMETRY_CONSISTENCY_TOLERANCE: f64 = 1e-3;
 pub const DEFAULT_DOORWAY_DISCHARGE_COEFF: f64 =
     hares_physics::constants::DEFAULT_DOORWAY_DISCHARGE_COEFF;
 
@@ -260,6 +266,16 @@ impl ZoneManifest {
                     zone.key
                 )));
             }
+            if zone
+                .display_name
+                .as_deref()
+                .is_some_and(|name| name.trim().is_empty())
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "zone '{}': display_name must not be blank",
+                    zone.key
+                )));
+            }
             if zone.kind != SpaceKind::Indoor {
                 let kind = match zone.kind {
                     SpaceKind::Indoor => "indoor",
@@ -304,6 +320,20 @@ impl ZoneManifest {
                     )));
                 }
             }
+            if let (Some(area), Some(height), Some(volume)) =
+                (zone.floor_area_m2, zone.height_m, zone.volume_m3)
+            {
+                let expected = area * height;
+                if !expected.is_finite()
+                    || (volume - expected).abs()
+                        > GEOMETRY_CONSISTENCY_TOLERANCE * expected.max(volume)
+                {
+                    return Err(HaresError::Dwelling(format!(
+                        "zone '{}': volume_m3 {volume} is inconsistent with floor_area_m2 {area} * height_m {height} = {expected}",
+                        zone.key
+                    )));
+                }
+            }
             for (field, value) in [
                 (
                     "residual_partition_mass_area_m2",
@@ -321,27 +351,37 @@ impl ZoneManifest {
                     )));
                 }
             }
-            for (field, value) in [
-                ("heating_setpoint_c", zone.heating_setpoint_c),
-                ("cooling_setpoint_c", zone.cooling_setpoint_c),
+            for (field, value, disabled_setpoint_c) in [
+                (
+                    "heating_setpoint_c",
+                    zone.heating_setpoint_c,
+                    HEATING_DISABLED_SETPOINT_C,
+                ),
+                (
+                    "cooling_setpoint_c",
+                    zone.cooling_setpoint_c,
+                    COOLING_DISABLED_SETPOINT_C,
+                ),
                 (
                     "setpoints.heating_c",
                     zone.setpoints
                         .as_ref()
                         .and_then(|setpoints| setpoints.heating_c),
+                    HEATING_DISABLED_SETPOINT_C,
                 ),
                 (
                     "setpoints.cooling_c",
                     zone.setpoints
                         .as_ref()
                         .and_then(|setpoints| setpoints.cooling_c),
+                    COOLING_DISABLED_SETPOINT_C,
                 ),
             ] {
                 if let Some(value) = value
-                    && !value.is_finite()
+                    && setpoint_value_is_implausible(value, disabled_setpoint_c)
                 {
                     return Err(HaresError::Dwelling(format!(
-                        "zone '{}': {field} must be finite, got {value}",
+                        "zone '{}': {field} {value} is outside the plausible setpoint band",
                         zone.key
                     )));
                 }
@@ -642,15 +682,23 @@ impl ZoneManifest {
                 )));
             }
             self.require_zone(&binding.zone_key, "hvac binding")?;
-            for (field, value) in [
-                ("heating_setpoint_c", binding.heating_setpoint_c),
-                ("cooling_setpoint_c", binding.cooling_setpoint_c),
+            for (field, value, disabled_setpoint_c) in [
+                (
+                    "heating_setpoint_c",
+                    binding.heating_setpoint_c,
+                    HEATING_DISABLED_SETPOINT_C,
+                ),
+                (
+                    "cooling_setpoint_c",
+                    binding.cooling_setpoint_c,
+                    COOLING_DISABLED_SETPOINT_C,
+                ),
             ] {
                 if let Some(value) = value
-                    && !value.is_finite()
+                    && setpoint_value_is_implausible(value, disabled_setpoint_c)
                 {
                     return Err(HaresError::Dwelling(format!(
-                        "hvac_bindings equipment '{}': {field} must be finite, got {value}",
+                        "hvac_bindings equipment '{}': {field} {value} is outside the plausible setpoint band",
                         binding.equipment
                     )));
                 }

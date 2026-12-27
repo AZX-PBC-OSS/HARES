@@ -120,16 +120,8 @@ impl ZoneLabelCache {
     }
 }
 
-/// The legacy single-zone label rule: the primary indoor zone is `"Indoor"`,
-/// an attic is `"Attic"`, every other zone is `"Zone_N"`.
 fn legacy_label(record: &ZoneRecord, indoor_zone: ZoneId) -> String {
-    if record.id == indoor_zone {
-        "Indoor".to_string()
-    } else if record.kind == SpaceKind::Attic {
-        "Attic".to_string()
-    } else {
-        format!("Zone_{}", record.id.0)
-    }
+    hares_output::recording::legacy_zone_label(record.id, indoor_zone, Some(record.kind))
 }
 
 /// The multi-zone label rule: a declared display name wins only when it is
@@ -137,11 +129,19 @@ fn legacy_label(record: &ZoneRecord, indoor_zone: ZoneId) -> String {
 /// another zone's canonical key. Otherwise the canonical key is used; if
 /// that is also taken, a deterministic `(zone N)` suffix disambiguates it.
 fn multi_zone_labels(records: &[&ZoneRecord]) -> Vec<String> {
+    let displays: Vec<Option<&str>> = records
+        .iter()
+        .map(|record| {
+            record
+                .display_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|display| !display.is_empty())
+        })
+        .collect();
     let mut display_counts: HashMap<&str, usize> = HashMap::new();
-    for record in records {
-        if let Some(display) = record.display_name.as_deref() {
-            *display_counts.entry(display).or_default() += 1;
-        }
+    for display in displays.iter().flatten() {
+        *display_counts.entry(display).or_default() += 1;
     }
     let zone_keys: HashSet<&str> = records.iter().map(|record| record.key.as_str()).collect();
     // The aggregate Indoor and weather Ground columns are always present,
@@ -149,9 +149,10 @@ fn multi_zone_labels(records: &[&ZoneRecord]) -> Vec<String> {
     let mut used: HashSet<String> = HashSet::from(["Indoor".to_string(), "Ground".to_string()]);
     records
         .iter()
-        .map(|record| {
+        .zip(displays)
+        .map(|(record, display)| {
             let key = record.key.as_str();
-            let display = record.display_name.as_deref().filter(|display| {
+            let display = display.filter(|display| {
                 display_counts.get(display) == Some(&1)
                     && *display != "Indoor"
                     && *display != "Ground"
@@ -327,5 +328,28 @@ mod tests {
             vec!["Living", "sunroom", "bedroom", "Indoor (zone 4)"],
             "a unique display name wins, a duplicated one falls back to the key, and a reserved zone key is suffixed"
         );
+    }
+
+    #[test]
+    fn multi_zone_labels_trim_display_names_and_fall_back_when_blank() {
+        let zone_map = map(vec![
+            record(
+                1,
+                "living",
+                SpaceKind::Indoor,
+                Conditioning::Conditioned,
+                Some("  Living  "),
+            ),
+            record(
+                2,
+                "sunroom",
+                SpaceKind::Indoor,
+                Conditioning::Unconditioned,
+                Some("   "),
+            ),
+        ]);
+        let cache = ZoneLabelCache::from_zone_map(&zone_map, ZoneId(1), true);
+        let labels: Vec<&str> = cache.entries().iter().map(|e| e.label.as_str()).collect();
+        assert_eq!(labels, vec!["Living", "sunroom"]);
     }
 }

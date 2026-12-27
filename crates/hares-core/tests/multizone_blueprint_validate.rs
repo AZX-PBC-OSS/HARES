@@ -254,8 +254,80 @@ zone_key = "living"
         .map(|eq| eq.name.clone())
         .collect::<Vec<_>>();
     assert_eq!(second.len(), 2);
+    let exterior: Vec<_> = dwelling
+        .equipment()
+        .iter()
+        .filter(|eq| eq.descriptor().name == "Exterior Lighting")
+        .collect();
+    assert_eq!(exterior.len(), 1, "exterior lighting is never split");
+    assert_eq!(
+        exterior[0].descriptor().zone,
+        None,
+        "exterior lighting stays zoneless instead of becoming an indoor gain"
+    );
     let step = dwelling.step().expect("the apportioned dwelling steps");
     assert_eq!(step.zone_temperatures_c.len(), 3);
+}
+
+#[test]
+fn two_conditioned_zoneless_exterior_loads_skip_hvac_capacitance() {
+    use hares_core::Dwelling;
+    let mut config = cz2a_config(4 * 3600, 900, None);
+    let mut xml = cz2a_xml_text();
+    let water_heater_start = xml
+        .find("<WaterHeatingSystem>")
+        .expect("the fixture's water heater opens");
+    let water_heater_end = xml
+        .find("</WaterHeatingSystem>")
+        .expect("the fixture's water heater closes")
+        + "</WaterHeatingSystem>".len();
+    xml.replace_range(water_heater_start..water_heater_end, "");
+    config.hpxml = InputSource::Text(std::sync::Arc::from(xml));
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        two_conditioned_manifest(
+            r#"
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.4
+"#,
+        )
+        .replace(
+            "schema_version = 1",
+            "schema_version = 1\napportion_by_floor_area = true",
+        ),
+    )));
+
+    let mut dwelling = Dwelling::from_config(config)
+        .expect("two conditioned zones do not make exterior lighting request HVAC capacitance");
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .find(|eq| eq.descriptor().name == "Exterior Lighting")
+            .is_some_and(|eq| eq.descriptor().zone.is_none()),
+        "the assembled exterior light remains zoneless"
+    );
+
+    let mut spec = common::sample_equipment_spec(
+        "Exterior Lighting",
+        "Live Exterior Lighting",
+        serde_json::json!({"annual_electric_j": 1_000_000.0}),
+    );
+    spec.parameters.remove("zone_id");
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("the live zoneless exterior load also skips HVAC capacitance");
+    let added = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().name == "Live Exterior Lighting")
+        .expect("the live exterior load joins the roster");
+    assert_eq!(added.descriptor().zone, None);
+    dwelling.step().expect("the enlarged roster steps");
 }
 
 /// Add a second whole-building fan to the two-zone HPXML fixture.
@@ -2540,9 +2612,23 @@ fn live_fan_changes_reconcile_scheduled_flow_and_direction() {
         synthetic_two_zone_toml(TWO_ZONE_MANIFEST_ZONES, &ventilation, ""),
     )
     .expect("write scheduled ventilation toml");
-    let mut dwelling = Dwelling::from_toml_config(&path).expect("scheduled dwelling builds");
+    let ventilation_conductance = |dwelling: &mut Dwelling| -> f64 {
+        dwelling.step().expect("the scheduled step runs");
+        let gains = dwelling.thermal_solver().component_gains();
+        let zone_temp = dwelling
+            .latest_env()
+            .zones
+            .iter()
+            .find(|zone| zone.id == ZoneId(1))
+            .expect("the living zone is present")
+            .temperature_c;
+        let delta_t = dwelling.latest_env().weather.outdoor_temp_c - zone_temp;
+        gains.ventilation_w / delta_t
+    };
+
+    let mut fan_free = Dwelling::from_toml_config(&path).expect("scheduled dwelling builds");
     assert_eq!(
-        dwelling
+        fan_free
             .thermal_solver()
             .config()
             .ventilation
@@ -2550,34 +2636,64 @@ fn live_fan_changes_reconcile_scheduled_flow_and_direction() {
         hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
         "a nonzero scheduled flow starts with no declared mechanical direction"
     );
-    let fan_free_conductance =
-        dwelling.thermal_solver().config().ventilation.flow_models[0].forced_conductance_w_k;
+    let fan_free_conductance = ventilation_conductance(&mut fan_free);
+    assert!(fan_free_conductance > 0.0);
+
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("scheduled dwelling builds");
     let fan = live_ventilation_fan(&dwelling, "LivingFan", ZoneId(1), "hrv", Some(0.75));
     dwelling
         .add_equipment(fan)
         .expect("the HRV joins the live roster");
-    let ventilation = &dwelling.thermal_solver().config().ventilation;
     assert_eq!(
-        ventilation.mechanical_direction,
+        dwelling
+            .thermal_solver()
+            .config()
+            .ventilation
+            .mechanical_direction,
         hares_physics::duct_model::MechanicalVentilationDirection::Balanced
     );
+    let live_conductance = ventilation_conductance(&mut dwelling);
     assert!(
-        (ventilation.flow_models[0].forced_conductance_w_k - 0.25 * fan_free_conductance).abs()
-            < 1e-12,
-        "the scheduled flow's discretized dynamics must use the live HRV recovery"
+        (live_conductance - 0.25 * fan_free_conductance).abs() <= 1e-9 * fan_free_conductance,
+        "a 0.75-recovery HRV must leave 25% of the fan-free sensible ventilation conductance: \
+         {live_conductance} vs {}",
+        0.25 * fan_free_conductance
     );
-    dwelling
+
+    let mut fresh = Dwelling::from_toml_config(&path).expect("fresh scheduled dwelling builds");
+    let fresh_fan = live_ventilation_fan(&fresh, "LivingFan", ZoneId(1), "hrv", Some(0.75));
+    fresh
+        .add_equipment(fresh_fan)
+        .expect("the fresh HRV joins the roster");
+    let fresh_conductance = ventilation_conductance(&mut fresh);
+    assert_eq!(
+        live_conductance.to_bits(),
+        fresh_conductance.to_bits(),
+        "the live HRV addition must match a freshly built HRV dwelling"
+    );
+
+    let mut removed = Dwelling::from_toml_config(&path).expect("scheduled dwelling builds");
+    let removed_fan = live_ventilation_fan(&removed, "LivingFan", ZoneId(1), "hrv", Some(0.75));
+    removed
+        .add_equipment(removed_fan)
+        .expect("the removable HRV joins the roster");
+    removed
         .remove_equipment("LivingFan")
         .expect("the live fan leaves the roster");
-    let ventilation = &dwelling.thermal_solver().config().ventilation;
     assert_eq!(
-        ventilation.mechanical_direction,
+        removed
+            .thermal_solver()
+            .config()
+            .ventilation
+            .mechanical_direction,
         hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
         "removing the last fan restores the scheduled-flow unknown baseline"
     );
-    assert!(
-        (ventilation.flow_models[0].forced_conductance_w_k - fan_free_conductance).abs() < 1e-12,
-        "removing the HRV restores the scheduled flow's fan-free conductance"
+    let removed_conductance = ventilation_conductance(&mut removed);
+    assert_eq!(
+        removed_conductance.to_bits(),
+        fan_free_conductance.to_bits(),
+        "removing the HRV restores 100% of the fan-free sensible ventilation conductance"
     );
 }
 
@@ -2692,5 +2808,109 @@ fn numeric_zone_bindings_join_per_zone_primary_validation() {
     assert!(
         message.contains("PrimaryHeatingSystem") && message.contains("primary"),
         "the error names the missing primary designation: {message}"
+    );
+}
+
+fn single_indoor_auxiliary_manifest() -> &'static str {
+    r#"
+schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 271.84176
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "parking"
+kind = "garage"
+conditioning = "unconditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 100.0
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "parking"
+"#
+}
+
+#[test]
+fn manifest_hvac_binding_to_auxiliary_zone_fails_closed_for_single_indoor_zone() {
+    use hares_core::DwellingBlueprintBuilder;
+
+    let mut config = cz2a_config(3600, 900, None);
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        single_indoor_auxiliary_manifest(),
+    )));
+    let result = DwellingBlueprintBuilder::from_config(config).map(|_| ());
+    match result {
+        Err(err)
+            if err.to_string().contains("non-indoor")
+                || err.to_string().contains("conditioned zone") => {}
+        Err(err) => panic!("unexpected error: {err}"),
+        Ok(_) => panic!("hvac_bindings targeting a garage zone was accepted"),
+    }
+}
+
+#[test]
+fn single_indoor_auxiliary_building_applies_attached_hpxml_control() {
+    use hares_core::DwellingBlueprintBuilder;
+
+    let mut config = cz2a_config(3600, 900, None);
+    config.hpxml = InputSource::Text(std::sync::Arc::from(cz2a_xml_text().replace(
+        "<SystemIdentifier id='HVACControl'/>",
+        "<SystemIdentifier id='HVACControl'/><AttachedToZone idref=\"living\"/>",
+    )));
+    let manifest = single_indoor_auxiliary_manifest()
+        .replace("zone_key = \"parking\"", "zone_key = \"living\"")
+        .replace("heating_setpoint_c = 20.0\n", "")
+        .replace("cooling_setpoint_c = 27.0\n", "");
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(manifest)));
+
+    let mut builder = DwellingBlueprintBuilder::from_config(config)
+        .expect("the attached control remains valid with one indoor and one auxiliary zone");
+    let furnace = builder
+        .remove_equipment("Gas Furnace")
+        .expect("the resolved furnace spec is present");
+    let source = furnace
+        .parameters
+        .get("heating_setpoint_source")
+        .expect("the attached control supplies a heating profile")
+        .clone();
+    let source: hares_types::ScheduleSourceConfig =
+        serde_json::from_value(source).expect("the heating profile deserializes");
+    let hares_types::ScheduleSourceConfig::DailyProfile { weekday, .. } = source else {
+        panic!("the attached HPXML control must produce a daily profile");
+    };
+    assert!(
+        (weekday[0] - (65.0 - 32.0) * 5.0 / 9.0).abs() < 1e-9,
+        "the furnace must use the living zone's attached HPXML control"
+    );
+}
+
+#[test]
+fn single_indoor_auxiliary_building_rejects_control_attached_to_auxiliary_zone() {
+    use hares_core::DwellingBlueprintBuilder;
+
+    let mut config = cz2a_config(3600, 900, None);
+    config.hpxml = InputSource::Text(std::sync::Arc::from(cz2a_xml_text().replace(
+        "<SystemIdentifier id='HVACControl'/>",
+        "<SystemIdentifier id='HVACControl'/><AttachedToZone idref=\"parking\"/>",
+    )));
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        single_indoor_auxiliary_manifest()
+            .replace("zone_key = \"parking\"", "zone_key = \"living\""),
+    )));
+
+    let err = DwellingBlueprintBuilder::from_config(config)
+        .err()
+        .expect("an HVACControl attached to the garage must fail closed");
+    assert!(
+        err.to_string()
+            .contains("controls bind to a conditioned indoor zone"),
+        "the error names the control's invalid target: {err}"
     );
 }

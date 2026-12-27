@@ -1354,14 +1354,39 @@ impl Dwelling {
             None
         };
         let thermal_for_autosize = state_reset_thermal.as_ref().unwrap_or(&self.thermal_solver);
+        // The simultaneous design-day solve needs every zone-bound HVAC
+        // spec, including explicitly sized survivors whose control profiles
+        // determine their zones' design targets. Only the incoming spec is
+        // autosized: surviving specs already had their autosize flags
+        // consumed during assembly. Keep roster order and exclude the
+        // replacement target, matching a fresh blueprint composition.
+        let mut autosize_specs = if super::autosize::needs_hvac_autosize(&spec) {
+            self.equipment
+                .iter()
+                .filter(|equipment| {
+                    replace_name.is_none_or(|target| target != equipment.descriptor().name)
+                })
+                .filter_map(|equipment| {
+                    self.live_equipment_specs
+                        .get(&equipment.descriptor().name)
+                        .cloned()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        autosize_specs.push(spec);
         super::autosize::autosize_equipment_capacities(
-            std::slice::from_mut(&mut spec),
+            &mut autosize_specs,
             thermal_for_autosize,
             &autosize_ctx,
             &bp.building,
             &override_root,
         )
         .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        spec = autosize_specs
+            .pop()
+            .expect("the incoming equipment spec is appended before autosizing");
 
         let n_bedrooms =
             hares_input::hpxml::extract_bedroom_count(&bp.building, bp.settings.patches.as_ref())
@@ -1626,9 +1651,13 @@ impl Dwelling {
             }
             merged_cfg.rng_stream = Some(stream);
         }
-        let zone_capacitance =
-            super::equipment_zone_capacitance_j_per_k(&merged_cfg, &zone_map, &zone_capacitances)
-                .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?;
+        let zone_capacitance = super::equipment_zone_capacitance_j_per_k(
+            &merged_cfg,
+            &eq.descriptor().end_use,
+            &zone_map,
+            &zone_capacitances,
+        )
+        .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?;
         if let Some(cap) = zone_capacitance {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }

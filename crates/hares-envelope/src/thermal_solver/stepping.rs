@@ -1348,8 +1348,9 @@ impl ThermalSolver {
         // The scheduled flow's share of the indoor zone's airflow conductance
         // rides the active variant's discretized matrices (the conductance is
         // folded into the continuous matrices before discretization); the
-        // coupling carries only the residual: the operating density's ratio
-        // and the infiltration and natural-ventilation shares. Without an
+        // coupling carries only the residual: the recovery offset, the
+        // operating density's ratio, and the infiltration and natural-ventilation
+        // shares. Without an
         // active variant the whole conductance rides the coupling.
         let indoor_forced_conductance_w_k = self.active_forced_conductance_w_k();
         let indoor_zone = self.config.indoor_zone_id;
@@ -3650,7 +3651,10 @@ impl ThermalSolver {
         let mut hvac_heating = 0.0;
         let mut hvac_cooling = 0.0;
         let mut residual = 0.0;
-        for (_, gains) in &self.component_gains.by_zone {
+        for (zone, gains) in &self.component_gains.by_zone {
+            if !self.is_legacy_aggregate_zone(*zone) {
+                continue;
+            }
             window_solar += gains.window_injected_w;
             window_through_glass += gains.window_solar_w;
             wall += gains.wall_heat_gain_w;
@@ -3670,6 +3674,7 @@ impl ThermalSolver {
         let combined_airflow_sensible_w = self
             .infiltration_buf
             .iter()
+            .filter(|coupling| self.is_legacy_aggregate_zone(coupling.zone))
             .map(|coupling| coupling.q_sensible_diagnostic_w)
             .sum();
         let gains = &mut self.component_gains;
@@ -4303,11 +4308,7 @@ impl ThermalSolver {
         let mut raw_state = DVector::zeros(n_states);
         let requests: Vec<super::IdealCapacityRequest> = zone_targets
             .iter()
-            .map(|&(zone, target_c)| super::IdealCapacityRequest {
-                zone,
-                target_c,
-                cooling_band_c: None,
-            })
+            .map(|&(zone, target_c)| super::IdealCapacityRequest::fixed(zone, target_c))
             .collect();
         let mut capacities = Vec::with_capacity(target_count);
         // The design day must size against the runtime's base coupled

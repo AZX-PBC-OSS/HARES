@@ -876,6 +876,7 @@ impl PyStepPorts {
                 PortContribution::Humidity {
                     zone,
                     moisture_mass_flow_kg_s,
+                    ..
                 } if !explicit_latent_zones.contains(zone) => Some(PortContribution::Thermal {
                     zone: *zone,
                     sensible_gain_w: 0.0,
@@ -1049,6 +1050,8 @@ impl PyStepPorts {
         state.contributions.push(PortContribution::Humidity {
             zone: zone_id,
             moisture_mass_flow_kg_s,
+            paired_latent_gain_w: moisture_mass_flow_kg_s
+                * hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG,
         });
         Ok(())
     }

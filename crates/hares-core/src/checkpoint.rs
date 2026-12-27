@@ -1843,6 +1843,9 @@ mod tests {
             last_coupling: vec![],
             last_diag_coupling: None,
             active_flow_model: None,
+            ventilation_balanced: false,
+            ventilation_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
             sensible_recovery_efficiency: 0.0,
             latent_recovery_efficiency: 0.0,
             ventilation_flow_m3_s: 0.0,
@@ -1911,6 +1914,9 @@ mod tests {
                 ],
                 last_diag_coupling: Some(vec![(0, 0.5, 1.25), (1, 0.0, -0.5)]),
                 active_flow_model: Some(1),
+                ventilation_balanced: true,
+                ventilation_direction:
+                    hares_physics::duct_model::MechanicalVentilationDirection::Supply,
                 sensible_recovery_efficiency: 0.34,
                 latent_recovery_efficiency: 0.12,
                 ventilation_flow_m3_s: 0.0175,
@@ -2125,7 +2131,7 @@ mod tests {
     /// traced before the root so every variant is recorded.
     const PINNED_VERSION: u32 = 42;
     const PINNED_SCHEMA_SHA256: &str =
-        "24c97d138fbb443f7eed4b69544288c029cfd1a1072f3cae75e1b4913dc5fb3b";
+        "cf795616134e9061c4c16b2816bc3ec5c47bffd753ea8fc91646e7eb0b778168";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -2168,6 +2174,9 @@ mod tests {
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<hares_physics::kiva_2d::FoundationFace>()
+                .map(|_| ())?;
+            tracer
+                .trace_simple_type::<hares_physics::duct_model::MechanicalVentilationDirection>()
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<DwellingCheckpoint>()

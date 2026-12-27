@@ -12,17 +12,223 @@ use hares_types::ZoneId;
 use super::ThermalSolver;
 use super::{ActiveModelToken, ThermalInputPhase, ThermalSolverError};
 
+/// The target axis of one ideal-HVAC capacity request.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum IdealCapacityTarget {
+    /// Exact bidirectional hold at the temperature.
+    Fixed(f64),
+    /// One-sided lower bound: active only when the coupled temperature falls
+    /// below the bound (`q > 0`), inactive when the zone floats above it.
+    Heating(f64),
+    /// One-sided upper bound: active only when the coupled temperature rises
+    /// above the bound (`q < 0`), inactive when the zone floats below it.
+    Cooling(f64),
+    /// Two-sided comfort band (`heating_c < cooling_c`).
+    Band { heating_c: f64, cooling_c: f64 },
+}
+
 /// One ideal-HVAC request for a zone.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct IdealCapacityRequest {
     /// Zone whose temperature is controlled.
     pub zone: ZoneId,
-    /// Fixed target temperature `[C]`, or the heating bound when
-    /// `cooling_band_c` is `Some`.
-    pub target_c: f64,
-    /// Cooling bound for a non-degenerate comfort band. `None` requests a
-    /// fixed target with no band.
-    pub cooling_band_c: Option<f64>,
+    /// Target axis and temperature bound(s).
+    pub target: IdealCapacityTarget,
+}
+
+impl IdealCapacityRequest {
+    /// Requests an exact bidirectional hold at `target_c`.
+    #[must_use]
+    pub fn fixed(zone: ZoneId, target_c: f64) -> Self {
+        Self {
+            zone,
+            target: IdealCapacityTarget::Fixed(target_c),
+        }
+    }
+
+    /// Requests a one-sided heating lower bound at `target_c`.
+    #[must_use]
+    pub fn heating(zone: ZoneId, target_c: f64) -> Self {
+        Self {
+            zone,
+            target: IdealCapacityTarget::Heating(target_c),
+        }
+    }
+
+    /// Requests a one-sided cooling upper bound at `target_c`.
+    #[must_use]
+    pub fn cooling(zone: ZoneId, target_c: f64) -> Self {
+        Self {
+            zone,
+            target: IdealCapacityTarget::Cooling(target_c),
+        }
+    }
+
+    /// Requests a two-sided comfort band.
+    #[must_use]
+    pub fn band(zone: ZoneId, heating_c: f64, cooling_c: f64) -> Self {
+        Self {
+            zone,
+            target: IdealCapacityTarget::Band {
+                heating_c,
+                cooling_c,
+            },
+        }
+    }
+}
+
+const TARGET_KIND_HEATING: u8 = 0;
+const TARGET_KIND_FIXED: u8 = 1;
+const TARGET_KIND_BAND: u8 = 2;
+const TARGET_KIND_COOLING: u8 = 3;
+
+fn decompose_target(target: IdealCapacityTarget) -> (u8, f64, f64) {
+    match target {
+        IdealCapacityTarget::Fixed(value) => (TARGET_KIND_FIXED, value, value),
+        IdealCapacityTarget::Heating(value) => (TARGET_KIND_HEATING, value, value),
+        IdealCapacityTarget::Cooling(value) => (TARGET_KIND_COOLING, value, value),
+        IdealCapacityTarget::Band {
+            heating_c,
+            cooling_c,
+        } => (TARGET_KIND_BAND, heating_c, cooling_c),
+    }
+}
+
+fn stored_target(kind: u8, heating_c: f64, cooling_c: f64) -> IdealCapacityTarget {
+    match kind {
+        TARGET_KIND_FIXED => IdealCapacityTarget::Fixed(heating_c),
+        TARGET_KIND_HEATING => IdealCapacityTarget::Heating(heating_c),
+        TARGET_KIND_COOLING => IdealCapacityTarget::Cooling(cooling_c),
+        _ => IdealCapacityTarget::Band {
+            heating_c,
+            cooling_c,
+        },
+    }
+}
+
+enum MergeError {
+    Conflict,
+    InvalidBand { heating_c: f64, cooling_c: f64 },
+}
+
+fn merge_ideal_target(
+    existing: IdealCapacityTarget,
+    incoming: IdealCapacityTarget,
+) -> Result<IdealCapacityTarget, MergeError> {
+    use IdealCapacityTarget::{Band, Cooling, Fixed, Heating};
+    match (existing, incoming) {
+        (Fixed(a), Fixed(b)) if a.to_bits() == b.to_bits() => Ok(Fixed(a)),
+        (Fixed(_), _) | (_, Fixed(_)) => Err(MergeError::Conflict),
+        (Heating(a), Heating(b)) if a.to_bits() == b.to_bits() => Ok(Heating(a)),
+        (Heating(_), Heating(_)) => Err(MergeError::Conflict),
+        (Cooling(a), Cooling(b)) if a.to_bits() == b.to_bits() => Ok(Cooling(a)),
+        (Cooling(_), Cooling(_)) => Err(MergeError::Conflict),
+        (Heating(heating_c), Cooling(cooling_c)) | (Cooling(cooling_c), Heating(heating_c)) => {
+            if heating_c < cooling_c {
+                Ok(Band {
+                    heating_c,
+                    cooling_c,
+                })
+            } else if heating_c == cooling_c {
+                Ok(Fixed(heating_c))
+            } else {
+                Err(MergeError::InvalidBand {
+                    heating_c,
+                    cooling_c,
+                })
+            }
+        }
+        (
+            Band {
+                heating_c: h1,
+                cooling_c: c1,
+            },
+            Band {
+                heating_c: h2,
+                cooling_c: c2,
+            },
+        ) if h1.to_bits() == h2.to_bits() && c1.to_bits() == c2.to_bits() => Ok(Band {
+            heating_c: h1,
+            cooling_c: c1,
+        }),
+        (
+            Band {
+                heating_c,
+                cooling_c,
+            },
+            Heating(h),
+        )
+        | (
+            Heating(h),
+            Band {
+                heating_c,
+                cooling_c,
+            },
+        ) if heating_c.to_bits() == h.to_bits() => Ok(Band {
+            heating_c,
+            cooling_c,
+        }),
+        (
+            Band {
+                heating_c,
+                cooling_c,
+            },
+            Cooling(c),
+        )
+        | (
+            Cooling(c),
+            Band {
+                heating_c,
+                cooling_c,
+            },
+        ) if cooling_c.to_bits() == c.to_bits() => Ok(Band {
+            heating_c,
+            cooling_c,
+        }),
+        _ => Err(MergeError::Conflict),
+    }
+}
+
+fn validate_ideal_target(
+    zone: ZoneId,
+    target: IdealCapacityTarget,
+) -> Result<(), ThermalSolverError> {
+    match target {
+        IdealCapacityTarget::Fixed(value)
+        | IdealCapacityTarget::Heating(value)
+        | IdealCapacityTarget::Cooling(value) => {
+            if !value.is_finite() {
+                return Err(ThermalSolverError::IdealCapacitySolveFailed {
+                    detail: format!(
+                        "zone {:?} has a non-finite ideal-capacity target ({value})",
+                        zone
+                    ),
+                });
+            }
+            Ok(())
+        }
+        IdealCapacityTarget::Band {
+            heating_c,
+            cooling_c,
+        } => {
+            if !heating_c.is_finite() || !cooling_c.is_finite() {
+                return Err(ThermalSolverError::IdealCapacitySolveFailed {
+                    detail: format!(
+                        "zone {:?} has a non-finite ideal-capacity band ({heating_c}, {cooling_c})",
+                        zone
+                    ),
+                });
+            }
+            if cooling_c <= heating_c {
+                return Err(ThermalSolverError::InvalidIdealCapacityBand {
+                    zone,
+                    heating_c,
+                    cooling_c,
+                });
+            }
+            Ok(())
+        }
+    }
 }
 
 impl ThermalSolver {
@@ -30,11 +236,14 @@ impl ThermalSolver {
     /// `(zone, capacity_w)` result per unique requested zone in first-seen
     /// request order.
     ///
-    /// Identical duplicate requests on one zone are deduplicated; conflicting
-    /// targets on the same zone fail closed with
-    /// [`ThermalSolverError::ConflictingIdealCapacityTargets`]. A comfort
-    /// band resolves to its heating bound when heating is required, its
-    /// cooling bound when cooling is required, and zero capacity when the
+    /// Identical duplicate requests on one zone are deduplicated. Complementary
+    /// `Heating` and `Cooling` requests merge into a `Band` (or a `Fixed`
+    /// target when their bounds are equal), and a single bound equal to an
+    /// existing band bound deduplicates. Other conflicting targets fail closed
+    /// with [`ThermalSolverError::ConflictingIdealCapacityTargets`]. One-sided
+    /// targets deliver only their permitted direction and float otherwise. A
+    /// comfort band resolves to its heating bound when heating is required,
+    /// its cooling bound when cooling is required, and zero capacity when the
     /// coupled free response already sits inside the band. A singular or
     /// ill-conditioned sensitivity system fails closed with
     /// [`ThermalSolverError::IdealCapacitySolveFailed`].
@@ -67,54 +276,42 @@ impl ThermalSolver {
         self.ideal_active.clear();
 
         for request in requests {
-            if !request.target_c.is_finite()
-                || request
-                    .cooling_band_c
-                    .is_some_and(|cooling| !cooling.is_finite())
-            {
-                return Err(ThermalSolverError::IdealCapacitySolveFailed {
-                    detail: format!(
-                        "zone {:?} has a non-finite ideal-capacity target ({}, {:?})",
-                        request.zone, request.target_c, request.cooling_band_c
-                    ),
-                });
-            }
-            if let Some(cooling_c) = request.cooling_band_c
-                && cooling_c <= request.target_c
-            {
-                return Err(ThermalSolverError::InvalidIdealCapacityBand {
-                    zone: request.zone,
-                    heating_c: request.target_c,
-                    cooling_c,
-                });
-            }
+            validate_ideal_target(request.zone, request.target)?;
             if let Some(pos) = self
                 .ideal_request_zones
                 .iter()
                 .position(|zone| *zone == request.zone)
             {
-                let same = self.ideal_targets[pos].to_bits() == request.target_c.to_bits()
-                    && match (self.ideal_target_kind[pos], request.cooling_band_c) {
-                        (1, None) => true,
-                        (2, Some(cooling)) => {
-                            self.ideal_cool_bounds[pos].to_bits() == cooling.to_bits()
-                        }
-                        _ => false,
-                    };
-                if !same {
-                    let first_cooling = if self.ideal_target_kind[pos] == 2 {
-                        Some(self.ideal_cool_bounds[pos])
-                    } else {
-                        None
-                    };
-                    return Err(ThermalSolverError::ConflictingIdealCapacityTargets {
-                        zone: request.zone,
-                        first_target_c: self.ideal_targets[pos],
-                        first_cooling_c: first_cooling,
-                        second_target_c: request.target_c,
-                        second_cooling_c: request.cooling_band_c,
-                    });
-                }
+                let existing = stored_target(
+                    self.ideal_target_kind[pos],
+                    self.ideal_heat_bounds[pos],
+                    self.ideal_cool_bounds[pos],
+                );
+                let merged = match merge_ideal_target(existing, request.target) {
+                    Ok(merged) => merged,
+                    Err(MergeError::Conflict) => {
+                        return Err(ThermalSolverError::ConflictingIdealCapacityTargets {
+                            zone: request.zone,
+                            first: existing,
+                            second: request.target,
+                        });
+                    }
+                    Err(MergeError::InvalidBand {
+                        heating_c,
+                        cooling_c,
+                    }) => {
+                        return Err(ThermalSolverError::InvalidIdealCapacityBand {
+                            zone: request.zone,
+                            heating_c,
+                            cooling_c,
+                        });
+                    }
+                };
+                let (kind, heating_c, cooling_c) = decompose_target(merged);
+                self.ideal_target_kind[pos] = kind;
+                self.ideal_targets[pos] = heating_c;
+                self.ideal_heat_bounds[pos] = heating_c;
+                self.ideal_cool_bounds[pos] = cooling_c;
                 continue;
             }
             let Some(zone_index) = self
@@ -126,18 +323,13 @@ impl ThermalSolver {
                     zone: request.zone,
                 });
             };
+            let (kind, heating_c, cooling_c) = decompose_target(request.target);
             self.ideal_request_zones.push(request.zone);
             self.ideal_order.push(zone_index);
-            self.ideal_target_kind
-                .push(if request.cooling_band_c.is_some() {
-                    2
-                } else {
-                    1
-                });
-            self.ideal_targets.push(request.target_c);
-            self.ideal_heat_bounds.push(request.target_c);
-            self.ideal_cool_bounds
-                .push(request.cooling_band_c.unwrap_or(request.target_c));
+            self.ideal_target_kind.push(kind);
+            self.ideal_targets.push(heating_c);
+            self.ideal_heat_bounds.push(heating_c);
+            self.ideal_cool_bounds.push(cooling_c);
             self.ideal_active.push(false);
             self.ideal_base_temps.push(0.0);
             self.ideal_final_temps.push(0.0);
@@ -151,17 +343,29 @@ impl ThermalSolver {
             // two-call resolution. Multi-zone targets always use the typed
             // fail-closed solve, even when only one zone is requested.
             let zone = self.ideal_request_zones[0];
-            let capacity = if self.ideal_target_kind[0] == 2 {
-                let q_heat = self.solve_ideal_capacity_for_target(zone, self.ideal_targets[0]);
-                if q_heat > 0.0 {
-                    q_heat
-                } else {
+            let capacity = match self.ideal_target_kind[0] {
+                TARGET_KIND_BAND => {
+                    let q_heat =
+                        self.solve_ideal_capacity_for_target(zone, self.ideal_heat_bounds[0]);
+                    if q_heat > 0.0 {
+                        q_heat
+                    } else {
+                        let q_cool =
+                            self.solve_ideal_capacity_for_target(zone, self.ideal_cool_bounds[0]);
+                        if q_cool < 0.0 { q_cool } else { 0.0 }
+                    }
+                }
+                TARGET_KIND_HEATING => {
+                    let q_heat =
+                        self.solve_ideal_capacity_for_target(zone, self.ideal_heat_bounds[0]);
+                    if q_heat > 0.0 { q_heat } else { 0.0 }
+                }
+                TARGET_KIND_COOLING => {
                     let q_cool =
                         self.solve_ideal_capacity_for_target(zone, self.ideal_cool_bounds[0]);
                     if q_cool < 0.0 { q_cool } else { 0.0 }
                 }
-            } else {
-                self.solve_ideal_capacity_for_target(zone, self.ideal_targets[0])
+                _ => self.solve_ideal_capacity_for_target(zone, self.ideal_heat_bounds[0]),
             };
             out.push((zone, capacity));
             return Ok(());
@@ -400,8 +604,13 @@ impl ThermalSolver {
         }
 
         for pos in 0..request_count {
-            self.ideal_active[pos] = self.ideal_target_kind[pos] == 1;
-            self.ideal_targets[pos] = self.ideal_heat_bounds[pos];
+            let kind = self.ideal_target_kind[pos];
+            self.ideal_active[pos] = kind == TARGET_KIND_FIXED;
+            self.ideal_targets[pos] = if kind == TARGET_KIND_COOLING {
+                self.ideal_cool_bounds[pos]
+            } else {
+                self.ideal_heat_bounds[pos]
+            };
         }
 
         let max_iterations = 2 * request_count + 4 + if floor_count > 0 { 36 } else { 0 };
@@ -410,28 +619,57 @@ impl ThermalSolver {
             self.evaluate_joint_final_temps(request_count);
             let mut band_changed = false;
             for pos in 0..request_count {
-                if self.ideal_target_kind[pos] != 2 {
-                    continue;
-                }
+                let kind = self.ideal_target_kind[pos];
                 let heat = self.ideal_heat_bounds[pos];
                 let cool = self.ideal_cool_bounds[pos];
                 let final_temp = self.ideal_final_temps[pos];
-                if self.ideal_active[pos] {
-                    let share = self.ideal_capacities[pos] - self.ideal_neutral_buf[pos];
-                    let on_heat = self.ideal_targets[pos].to_bits() == heat.to_bits();
-                    if (on_heat && share <= 0.0) || (!on_heat && share >= 0.0) {
-                        self.ideal_active[pos] = false;
-                        self.ideal_targets[pos] = heat;
-                        band_changed = true;
+                match kind {
+                    TARGET_KIND_HEATING => {
+                        if self.ideal_active[pos] {
+                            let share = self.ideal_capacities[pos] - self.ideal_neutral_buf[pos];
+                            if share <= 0.0 {
+                                self.ideal_active[pos] = false;
+                                band_changed = true;
+                            }
+                        } else if final_temp < heat {
+                            self.ideal_active[pos] = true;
+                            self.ideal_targets[pos] = heat;
+                            band_changed = true;
+                        }
                     }
-                } else if final_temp < heat {
-                    self.ideal_active[pos] = true;
-                    self.ideal_targets[pos] = heat;
-                    band_changed = true;
-                } else if final_temp > cool {
-                    self.ideal_active[pos] = true;
-                    self.ideal_targets[pos] = cool;
-                    band_changed = true;
+                    TARGET_KIND_COOLING => {
+                        if self.ideal_active[pos] {
+                            let share = self.ideal_capacities[pos] - self.ideal_neutral_buf[pos];
+                            if share >= 0.0 {
+                                self.ideal_active[pos] = false;
+                                band_changed = true;
+                            }
+                        } else if final_temp > cool {
+                            self.ideal_active[pos] = true;
+                            self.ideal_targets[pos] = cool;
+                            band_changed = true;
+                        }
+                    }
+                    TARGET_KIND_BAND => {
+                        if self.ideal_active[pos] {
+                            let share = self.ideal_capacities[pos] - self.ideal_neutral_buf[pos];
+                            let on_heat = self.ideal_targets[pos].to_bits() == heat.to_bits();
+                            if (on_heat && share <= 0.0) || (!on_heat && share >= 0.0) {
+                                self.ideal_active[pos] = false;
+                                self.ideal_targets[pos] = heat;
+                                band_changed = true;
+                            }
+                        } else if final_temp < heat {
+                            self.ideal_active[pos] = true;
+                            self.ideal_targets[pos] = heat;
+                            band_changed = true;
+                        } else if final_temp > cool {
+                            self.ideal_active[pos] = true;
+                            self.ideal_targets[pos] = cool;
+                            band_changed = true;
+                        }
+                    }
+                    _ => {}
                 }
             }
             let floor_changed = if floor_count > 0 {
@@ -442,7 +680,9 @@ impl ThermalSolver {
             if !band_changed && !floor_changed {
                 for pos in 0..request_count {
                     let zone = self.ideal_request_zones[pos];
-                    let hvac_share = if self.ideal_active[pos] || self.ideal_target_kind[pos] == 1 {
+                    let hvac_share = if self.ideal_active[pos]
+                        || self.ideal_target_kind[pos] == TARGET_KIND_FIXED
+                    {
                         self.ideal_capacities[pos] - self.ideal_neutral_buf[pos]
                     } else {
                         0.0
@@ -656,11 +896,7 @@ impl ThermalSolver {
         zone: ZoneId,
         target_c: f64,
     ) -> Result<f64, ThermalSolverError> {
-        let request = [IdealCapacityRequest {
-            zone,
-            target_c,
-            cooling_band_c: None,
-        }];
+        let request = [IdealCapacityRequest::fixed(zone, target_c)];
         let mut out = std::mem::take(&mut self.ideal_single_out_buf);
         let result = self.solve_ideal_capacities_for_targets(&request, &mut out);
         let capacity = result.map(|()| out.first().map_or(0.0, |(_, capacity)| *capacity));

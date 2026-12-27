@@ -139,6 +139,22 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
     fn map(m: &BTreeMap<String, f64>) -> BTreeMap<String, u64> {
         m.iter().map(|(k, v)| (k.clone(), bits(*v))).collect()
     }
+    fn zone_envelope_bits(loads: &hares_output::metrics::ZoneEnvelopeLoadsKwh) -> [u64; 12] {
+        [
+            bits(loads.window_solar_kwh),
+            bits(loads.window_conduction_kwh),
+            bits(loads.opaque_conduction_kwh),
+            bits(loads.interior_lwr_kwh),
+            bits(loads.infiltration_kwh),
+            bits(loads.ventilation_kwh),
+            bits(loads.hvac_heating_kwh),
+            bits(loads.hvac_cooling_kwh),
+            bits(loads.internal_gains_kwh),
+            bits(loads.internal_mass_kwh),
+            bits(loads.interzone_partition_kwh),
+            bits(loads.interzone_sensible_kwh),
+        ]
+    }
     fn envelope_bits(loads: &hares_output::metrics::EnvelopeComponentLoadsKwh) -> [u64; 11] {
         [
             bits(loads.window_solar_kwh),
@@ -345,7 +361,7 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
             (x.min_temp_c, y.min_temp_c),
             (x.max_temp_c, y.max_temp_c),
         ] {
-            assert_eq!(bits(left), bits(right), "{context}: zone temperature");
+            assert_eq!(opt(left), opt(right), "{context}: zone temperature");
         }
         for (left, right) in [
             (x.comfort_hours, y.comfort_hours),
@@ -358,8 +374,8 @@ fn assert_run_metrics_bitwise_equal(a: &RunMetrics, b: &RunMetrics, context: &st
         match (&x.envelope_loads_kwh, &y.envelope_loads_kwh) {
             (None, None) => {}
             (Some(left), Some(right)) => assert_eq!(
-                envelope_bits(left),
-                envelope_bits(right),
+                zone_envelope_bits(left),
+                zone_envelope_bits(right),
                 "{context}: zone envelope loads"
             ),
             _ => panic!("{context}: zone envelope loads present on one side only"),

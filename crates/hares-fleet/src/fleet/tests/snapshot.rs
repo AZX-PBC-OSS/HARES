@@ -1844,6 +1844,9 @@ fn fleet_envelope_and_sidecar_schema() -> String {
     payload_tracer
         .trace_simple_type::<hares_envelope::FoundationFace>()
         .expect("trace FoundationFace");
+    payload_tracer
+        .trace_simple_type::<hares_physics::duct_model::MechanicalVentilationDirection>()
+        .expect("trace MechanicalVentilationDirection");
     trace_runtime_sidecar_enums(&mut payload_tracer).expect("trace runtime sidecar enums");
     payload_tracer
         .trace_simple_type::<crate::fleet::snapshot::FleetDwellingPayload>()

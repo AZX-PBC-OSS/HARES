@@ -46,6 +46,9 @@ pub(crate) struct InfiltrationCoupling {
     pub h_natural_w_k: f64,
     /// Outdoor temperature driving the sensible forcing [°C].
     pub t_forcing_c: f64,
+    /// Zone air temperature at the airflow solve [C], retained so the
+    /// recovery-dependent sensible diagnostics can be recomputed in place.
+    pub zone_temp_c: f64,
     /// Diagnostic sensible gain [W] = h_inf * (T_out - T_zone) for reporting.
     /// Accessed in thermal_solver/mod.rs for component_gains.
     pub q_sensible_diagnostic_w: f64,
@@ -98,6 +101,62 @@ pub(crate) struct InfiltrationCoupling {
     /// Whether the HVAC interlock forced the windows closed this step.
     #[cfg(feature = "observe")]
     pub nv_hvac_interlocked: bool,
+}
+
+/// Recomputes the recovery-dependent sensible airflow conductances and
+/// diagnostics of one coupling in place from its immutable flow components.
+///
+/// This is the single source of truth for the balanced / unbalanced
+/// infiltration + mechanical-ventilation combination shared with
+/// [`apply_infiltration_and_ventilation_with_zone_flows`].
+pub(crate) fn recompute_sensible_airflow_conductances(
+    inf: &mut InfiltrationCoupling,
+    rho: f64,
+    balanced: bool,
+    sensible_recovery_efficiency: f64,
+) {
+    let total_nat_flow = inf.raw_inf_m3_s + inf.nat_flow_m3_s;
+    let forced_flow_m3_s = inf.forced_flow_m3_s;
+    let (sensible_flow_m3_s, scaled_inf_m3_s, scaled_nat_m3_s, scaled_forced_m3_s) = if balanced {
+        (
+            total_nat_flow + forced_flow_m3_s * (1.0 - sensible_recovery_efficiency),
+            inf.raw_inf_m3_s,
+            inf.nat_flow_m3_s,
+            forced_flow_m3_s,
+        )
+    } else {
+        let combined =
+            (total_nat_flow * total_nat_flow + forced_flow_m3_s * forced_flow_m3_s).sqrt();
+        let nat_flow_ratio = if total_nat_flow > 0.0 {
+            (combined - forced_flow_m3_s) / total_nat_flow
+        } else {
+            1.0
+        };
+        (
+            combined,
+            inf.raw_inf_m3_s * nat_flow_ratio,
+            inf.nat_flow_m3_s * nat_flow_ratio,
+            forced_flow_m3_s,
+        )
+    };
+    let forced_sens_eff = super::config::MechanicalVentilationParams::forced_sensible_factor_for(
+        balanced,
+        sensible_recovery_efficiency,
+    );
+    let h_inf_w_k = rho * sensible_flow_m3_s * CP_DRY_AIR_J_KG_K;
+    let h_infiltration_w_k = rho * scaled_inf_m3_s * CP_DRY_AIR_J_KG_K;
+    let h_natural_w_k = rho * scaled_nat_m3_s * CP_DRY_AIR_J_KG_K;
+    let h_forced_sensible_w_k = rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K;
+    let dt_c = inf.t_forcing_c - inf.zone_temp_c;
+    inf.h_inf_w_k = h_inf_w_k;
+    inf.h_infiltration_w_k = h_infiltration_w_k;
+    inf.h_forced_sensible_w_k = h_forced_sensible_w_k;
+    inf.h_natural_w_k = h_natural_w_k;
+    inf.q_sensible_diagnostic_w = h_inf_w_k * dt_c;
+    inf.q_infiltration_w = h_infiltration_w_k * dt_c;
+    inf.q_forced_vent_w = h_forced_sensible_w_k * dt_c;
+    inf.q_natural_vent_w = h_natural_w_k * dt_c;
+    inf.combined_flow_m3_s = sensible_flow_m3_s;
 }
 
 /// Reject a negative scheduled ventilation rate before it becomes a coupling.
@@ -416,84 +475,25 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
         };
 
         // Combine infiltration + natural ventilation + forced ventilation.
-        // OCHRE Envelope.py:59-87:
-        //   total_nat_flow = infiltration + natural_ventilation
-        //   balanced:   sensible_flow = total_nat + forced * (1 - sens_recovery_eff)
-        //               latent_flow   = total_nat + forced * (1 - lat_recovery_eff)
-        //   unbalanced: flow = sqrt(total_nat² + forced²)  (quadrature combination)
+        // OCHRE Envelope.py:59-87: the sensible combination (balanced or
+        // quadrature) is owned by `recompute_sensible_airflow_conductances`;
+        // the latent flow uses the same shape with the latent recovery
+        // effectiveness.
         let total_nat_flow = q_inf_m3_s + q_nat_m3_s;
-        let (
-            sensible_flow_m3_s,
-            latent_flow_m3_s,
-            scaled_q_inf_m3_s,
-            scaled_q_nat_m3_s,
-            scaled_forced_m3_s,
-        ) = if config.ventilation.balanced {
-            (
-                total_nat_flow
-                    + forced_flow_m3_s * (1.0 - config.ventilation.sensible_recovery_efficiency),
-                total_nat_flow
-                    + forced_flow_m3_s * (1.0 - config.ventilation.latent_recovery_efficiency),
-                q_inf_m3_s,
-                q_nat_m3_s,
-                forced_flow_m3_s,
-            )
-        } else {
-            let combined =
-                (total_nat_flow * total_nat_flow + forced_flow_m3_s * forced_flow_m3_s).sqrt();
-            // OCHRE Envelope.py:78-81: For unbalanced ventilation, scale individual
-            // flow components proportionally to maintain mass balance.
-            let nat_flow_ratio = if total_nat_flow > 0.0 {
-                (combined - forced_flow_m3_s) / total_nat_flow
-            } else {
-                1.0
-            };
-            (
-                combined,
-                combined,
-                q_inf_m3_s * nat_flow_ratio,
-                q_nat_m3_s * nat_flow_ratio,
-                forced_flow_m3_s, // Forced flow is not scaled in OCHRE
-            )
-        };
-
-        // Combined flow drives sensible/latent loads against outdoor conditions.
-        // Recovery efficiency already accounts for HRV/ERV heat exchange by
-        // reducing the effective flow rate (OCHRE model).
-        let m_dot_sens = rho * sensible_flow_m3_s;
-        let m_dot_lat = rho * latent_flow_m3_s;
-        let h_inf = m_dot_sens * CP_DRY_AIR_J_KG_K;
-        let dt_c = t_out - zone.temperature_c;
-        let q_sensible_diagnostic = h_inf * dt_c;
-        let q_latent = m_dot_lat * H_FG_J_PER_KG * (w_out - zone.humidity_ratio);
-
-        // Recompute diagnostic gains using scaled flows (for OCHRE parity in reporting).
-        // OCHRE reports the scaled infiltration component, not the raw AIM-2 flow.
-        // Each component's conductance is stored so the diagnostic can be
-        // re-evaluated at the committed post-step temperature without re-running
-        // the airflow solve; the scaled flows partition the combined sensible
-        // flow, so the three conductances sum to `h_inf_w_k`.
-        let forced_sens_eff = config.ventilation.forced_sensible_factor();
-        let h_infiltration_w_k = rho * scaled_q_inf_m3_s * CP_DRY_AIR_J_KG_K;
-        let h_natural_w_k = rho * scaled_q_nat_m3_s * CP_DRY_AIR_J_KG_K;
-        let h_forced_sensible_w_k = rho * scaled_forced_m3_s * forced_sens_eff * CP_DRY_AIR_J_KG_K;
-        let q_infiltration_w_scaled = h_infiltration_w_k * dt_c;
-        let q_natural_vent_w_scaled = h_natural_w_k * dt_c;
-        let q_forced_vent_w_scaled = h_forced_sensible_w_k * dt_c;
-
-        couplings.push(InfiltrationCoupling {
+        let mut coupling = InfiltrationCoupling {
             zone: zone.id,
-            h_inf_w_k: h_inf,
-            h_infiltration_w_k,
-            h_forced_sensible_w_k,
-            h_natural_w_k,
+            h_inf_w_k: 0.0,
+            h_infiltration_w_k: 0.0,
+            h_forced_sensible_w_k: 0.0,
+            h_natural_w_k: 0.0,
             t_forcing_c: t_out,
-            q_sensible_diagnostic_w: q_sensible_diagnostic,
-            q_infiltration_w: q_infiltration_w_scaled,
-            q_forced_vent_w: q_forced_vent_w_scaled,
-            q_natural_vent_w: q_natural_vent_w_scaled,
-            combined_flow_m3_s: sensible_flow_m3_s,
-            m_dot_lat_kg_s: m_dot_lat,
+            zone_temp_c: zone.temperature_c,
+            q_sensible_diagnostic_w: 0.0,
+            q_infiltration_w: 0.0,
+            q_forced_vent_w: 0.0,
+            q_natural_vent_w: 0.0,
+            combined_flow_m3_s: 0.0,
+            m_dot_lat_kg_s: 0.0,
             w_outdoor: w_out,
             raw_inf_m3_s: q_inf_m3_s,
             forced_flow_m3_s,
@@ -516,7 +516,22 @@ pub(crate) fn apply_infiltration_and_ventilation_with_zone_flows(
             nv_effective_open_fraction,
             #[cfg(feature = "observe")]
             nv_hvac_interlocked,
-        });
+        };
+        recompute_sensible_airflow_conductances(
+            &mut coupling,
+            rho,
+            config.ventilation.balanced,
+            config.ventilation.sensible_recovery_efficiency,
+        );
+        let latent_flow_m3_s = if config.ventilation.balanced {
+            total_nat_flow
+                + forced_flow_m3_s * (1.0 - config.ventilation.latent_recovery_efficiency)
+        } else {
+            coupling.combined_flow_m3_s
+        };
+        coupling.m_dot_lat_kg_s = rho * latent_flow_m3_s;
+        let q_latent = coupling.m_dot_lat_kg_s * H_FG_J_PER_KG * (w_out - zone.humidity_ratio);
+        couplings.push(coupling);
         if let Some((_, val)) = latent_out.iter_mut().find(|(id, _)| *id == zone.id) {
             *val += q_latent;
         } else {

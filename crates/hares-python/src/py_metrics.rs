@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 
 use hares_core::RunMetrics;
 use hares_output::metrics::{
-    EnvelopeComponentLoadsKwh, GasEnergyMetrics, Reliability, SimulationCoverage, ZoneMetrics,
+    EnvelopeComponentLoadsKwh, GasEnergyMetrics, Reliability, SimulationCoverage,
+    ZoneEnvelopeLoadsKwh, ZoneMetrics,
 };
 use pyo3::prelude::*;
 use pyo3::types::PyDict;
@@ -213,6 +214,82 @@ impl PyEnvelopeComponentLoadsKwh {
     }
 }
 
+/// One zone's envelope component loads on a multi-zone run.
+#[pyclass(frozen, name = "ZoneEnvelopeLoadsKwh")]
+pub struct PyZoneEnvelopeLoadsKwh {
+    pub(crate) inner: ZoneEnvelopeLoadsKwh,
+}
+
+#[pymethods]
+impl PyZoneEnvelopeLoadsKwh {
+    #[getter]
+    fn window_solar_kwh(&self) -> f64 {
+        self.inner.window_solar_kwh
+    }
+
+    #[getter]
+    fn window_conduction_kwh(&self) -> f64 {
+        self.inner.window_conduction_kwh
+    }
+
+    #[getter]
+    fn opaque_conduction_kwh(&self) -> f64 {
+        self.inner.opaque_conduction_kwh
+    }
+
+    #[getter]
+    fn interior_lwr_kwh(&self) -> f64 {
+        self.inner.interior_lwr_kwh
+    }
+
+    #[getter]
+    fn infiltration_kwh(&self) -> f64 {
+        self.inner.infiltration_kwh
+    }
+
+    #[getter]
+    fn ventilation_kwh(&self) -> f64 {
+        self.inner.ventilation_kwh
+    }
+
+    #[getter]
+    fn hvac_heating_kwh(&self) -> f64 {
+        self.inner.hvac_heating_kwh
+    }
+
+    #[getter]
+    fn hvac_cooling_kwh(&self) -> f64 {
+        self.inner.hvac_cooling_kwh
+    }
+
+    #[getter]
+    fn internal_gains_kwh(&self) -> f64 {
+        self.inner.internal_gains_kwh
+    }
+
+    #[getter]
+    fn internal_mass_kwh(&self) -> f64 {
+        self.inner.internal_mass_kwh
+    }
+
+    #[getter]
+    fn interzone_partition_kwh(&self) -> f64 {
+        self.inner.interzone_partition_kwh
+    }
+
+    #[getter]
+    fn interzone_sensible_kwh(&self) -> f64 {
+        self.inner.interzone_sensible_kwh
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "ZoneEnvelopeLoadsKwh(window_solar={:.2}, hvac_heating={:.2}, hvac_cooling={:.2} kWh)",
+            self.inner.window_solar_kwh, self.inner.hvac_heating_kwh, self.inner.hvac_cooling_kwh
+        )
+    }
+}
+
 #[pyclass(frozen, name = "EfficiencyMetrics")]
 pub struct PyEfficiencyMetrics {
     pub(crate) inner: hares_output::metrics::EfficiencyMetrics,
@@ -336,17 +413,17 @@ impl PyZoneMetrics {
     }
 
     #[getter]
-    fn mean_temp_c(&self) -> f64 {
+    fn mean_temp_c(&self) -> Option<f64> {
         self.inner.mean_temp_c
     }
 
     #[getter]
-    fn min_temp_c(&self) -> f64 {
+    fn min_temp_c(&self) -> Option<f64> {
         self.inner.min_temp_c
     }
 
     #[getter]
-    fn max_temp_c(&self) -> f64 {
+    fn max_temp_c(&self) -> Option<f64> {
         self.inner.max_temp_c
     }
 
@@ -371,19 +448,23 @@ impl PyZoneMetrics {
     }
 
     #[getter]
-    fn envelope_loads_kwh(&self) -> Option<PyEnvelopeComponentLoadsKwh> {
+    fn envelope_loads_kwh(&self) -> Option<PyZoneEnvelopeLoadsKwh> {
         self.inner
             .envelope_loads_kwh
             .as_ref()
-            .map(|e| PyEnvelopeComponentLoadsKwh { inner: e.clone() })
+            .map(|e| PyZoneEnvelopeLoadsKwh { inner: e.clone() })
     }
 
     fn __repr__(&self) -> String {
+        let mean = match self.inner.mean_temp_c {
+            Some(value) => format!("{value:.2}"),
+            None => "None".to_string(),
+        };
         format!(
-            "ZoneMetrics(zone_key='{}', display_name='{}', mean_temp_c={:.2}, comfort_hours={:?}, unmet_load_hours={:?})",
+            "ZoneMetrics(zone_key='{}', display_name='{}', mean_temp_c={}, comfort_hours={:?}, unmet_load_hours={:?})",
             self.inner.zone_key,
             self.inner.display_name,
-            self.inner.mean_temp_c,
+            mean,
             self.inner.comfort_hours,
             self.inner.unmet_load_hours,
         )

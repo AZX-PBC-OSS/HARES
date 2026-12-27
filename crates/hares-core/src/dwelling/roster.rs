@@ -1427,42 +1427,49 @@ impl Dwelling {
     ) -> Result<()> {
         let env_zone_ids: HashSet<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
         validate_equipment_zones(eq.ports(), &env_zone_ids)?;
-        if self.thermal_solver.is_multi_zone() {
+        {
             let descriptor = eq.descriptor();
             let fan_physics = eq.ventilation_roster_physics();
             let is_ventilation_fan = fan_physics.is_some();
             let is_conditioning_equipment = descriptor.end_use.is_hvac() || is_ventilation_fan;
+            let multi_zone = self.thermal_solver.is_multi_zone();
             if is_conditioning_equipment {
-                let zone = descriptor.zone.ok_or_else(|| {
-                    HaresError::Equipment(format!(
-                        "equipment '{}' has no explicit zone binding in a multi-zone building",
-                        descriptor.name
-                    ))
-                })?;
-                super::blueprint::validate_conditioning_equipment_zone(
-                    &self.blueprint.building,
-                    &descriptor.name,
-                    zone,
-                    is_ventilation_fan,
-                )?;
-                if let Some(physics) = fan_physics {
-                    let mut fans: Vec<super::ventilation_roster::FanRosterEntry> = self
-                        .equipment
-                        .iter()
-                        .filter_map(|existing| {
-                            let descriptor = existing.descriptor();
-                            if replaced_name == Some(descriptor.name.as_str()) {
-                                return None;
-                            }
-                            existing.ventilation_roster_physics().and_then(|physics| {
-                                descriptor
-                                    .zone
-                                    .map(|zone| (descriptor.name.clone(), zone, physics))
+                let zone = match descriptor.zone {
+                    Some(zone) => Some(zone),
+                    None if multi_zone => {
+                        return Err(HaresError::Equipment(format!(
+                            "equipment '{}' has no explicit zone binding in a multi-zone building",
+                            descriptor.name
+                        )));
+                    }
+                    None => None,
+                };
+                if let Some(zone) = zone {
+                    super::blueprint::validate_conditioning_equipment_zone(
+                        &self.blueprint.building,
+                        &descriptor.name,
+                        zone,
+                        is_ventilation_fan,
+                    )?;
+                    if let Some(physics) = fan_physics {
+                        let mut fans: Vec<super::ventilation_roster::FanRosterEntry> = self
+                            .equipment
+                            .iter()
+                            .filter_map(|existing| {
+                                let descriptor = existing.descriptor();
+                                if replaced_name == Some(descriptor.name.as_str()) {
+                                    return None;
+                                }
+                                existing.ventilation_roster_physics().and_then(|physics| {
+                                    descriptor
+                                        .zone
+                                        .map(|zone| (descriptor.name.clone(), zone, physics))
+                                })
                             })
-                        })
-                        .collect();
-                    fans.push((descriptor.name.clone(), zone, physics));
-                    super::ventilation_roster::validate_fan_roster(&fans)?;
+                            .collect();
+                        fans.push((descriptor.name.clone(), zone, physics));
+                        super::ventilation_roster::validate_fan_roster(&fans)?;
+                    }
                 }
             }
         }

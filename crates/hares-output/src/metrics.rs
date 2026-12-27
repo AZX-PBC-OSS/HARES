@@ -220,6 +220,44 @@ pub struct EnvelopeComponentLoadsKwh {
     pub internal_mass_kwh: f64,
 }
 
+/// Per-zone envelope component loads (kWh) over the simulation period.
+///
+/// Mirrors [`EnvelopeComponentLoadsKwh`] for one zone and adds the two
+/// inter-zone transfer columns the per-zone surface emits. Per-zone duct
+/// loss is not emitted as a per-zone column (building-level duct loss lives
+/// on [`EnvelopeComponentLoadsKwh::duct_loss_kwh`]), so this struct carries no
+/// `duct_loss_kwh` field rather than presenting unavailable duct loss as a
+/// measured `0.0 kWh`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ZoneEnvelopeLoadsKwh {
+    /// Window transmitted (through-glass) solar gain only.
+    pub window_solar_kwh: f64,
+    /// Window conduction into the zone.
+    pub window_conduction_kwh: f64,
+    /// Net conduction from the opaque envelope (wall + floor + roof).
+    pub opaque_conduction_kwh: f64,
+    /// Interior longwave radiation exchange activity (gross metric).
+    pub interior_lwr_kwh: f64,
+    /// Infiltration sensible load.
+    pub infiltration_kwh: f64,
+    /// Ventilation sensible load (forced plus natural).
+    pub ventilation_kwh: f64,
+    /// HVAC heating delivered to the zone.
+    pub hvac_heating_kwh: f64,
+    /// HVAC cooling delivered to the zone.
+    pub hvac_cooling_kwh: f64,
+    /// Internal gains (occupants, equipment, lighting).
+    pub internal_gains_kwh: f64,
+    /// Net convection from internal-mass surfaces to zone air.
+    pub internal_mass_kwh: f64,
+    /// Inter-zone partition heat transfer integrated from the zone's
+    /// `Interzone Partition Heat Gain` column.
+    pub interzone_partition_kwh: f64,
+    /// Inter-zone doorway sensible transfer integrated from the zone's
+    /// `Interzone Sensible Heat Gain` column.
+    pub interzone_sensible_kwh: f64,
+}
+
 /// Seasonal HVAC COP guard thresholds: the low-load and minimum-runtime
 /// gates a seasonal COP must clear before it is reported. A run whose HVAC
 /// operated for fewer than [`Self::min_runtime_fraction`] of its steps, or
@@ -347,12 +385,15 @@ pub struct ZoneMetrics {
     pub is_conditioned: bool,
     /// Whether a space-conditioning unit serves this zone.
     pub served_by_hvac: bool,
-    /// Mean zone air temperature in degrees Celsius over the run.
-    pub mean_temp_c: f64,
-    /// Minimum zone air temperature in degrees Celsius over the run.
-    pub min_temp_c: f64,
-    /// Maximum zone air temperature in degrees Celsius over the run.
-    pub max_temp_c: f64,
+    /// Mean zone air temperature in degrees Celsius over the run. `None`
+    /// when no finite temperature sample was recorded for the zone.
+    pub mean_temp_c: Option<f64>,
+    /// Minimum zone air temperature in degrees Celsius over the run. `None`
+    /// when no finite temperature sample was recorded for the zone.
+    pub min_temp_c: Option<f64>,
+    /// Maximum zone air temperature in degrees Celsius over the run. `None`
+    /// when no finite temperature sample was recorded for the zone.
+    pub max_temp_c: Option<f64>,
     /// Hours inside the zone's setpoint band. `None` for floating
     /// unconditioned zones and zones without finite setpoint data.
     pub comfort_hours: Option<f64>,
@@ -363,7 +404,7 @@ pub struct ZoneMetrics {
     /// Hours above the zone's cooling bound.
     pub unmet_cooling_hours: Option<f64>,
     /// Per-zone envelope component loads, when the per-zone columns exist.
-    pub envelope_loads_kwh: Option<EnvelopeComponentLoadsKwh>,
+    pub envelope_loads_kwh: Option<ZoneEnvelopeLoadsKwh>,
 }
 
 /// Input metadata for one multi-zone metrics entry, supplied by the dwelling
@@ -398,6 +439,12 @@ pub struct ZoneEnvelopeSlots {
     pub internal_gains: Option<usize>,
     pub hvac_heating: Option<usize>,
     pub hvac_cooling: Option<usize>,
+    /// Per-zone `Interzone Partition Heat Gain` column.
+    #[serde(default)]
+    pub interzone_partition: Option<usize>,
+    /// Per-zone `Interzone Sensible Heat Gain` column.
+    #[serde(default)]
+    pub interzone_sensible: Option<usize>,
 }
 
 /// Resolved per-zone metrics inputs, frozen at roster freeze.
@@ -443,6 +490,10 @@ pub struct ZoneMetricAccumulatorSnapshot {
     pub envelope_internal_gains_j: f64,
     pub envelope_hvac_heating_j: f64,
     pub envelope_hvac_cooling_j: f64,
+    #[serde(default)]
+    pub envelope_interzone_partition_j: f64,
+    #[serde(default)]
+    pub envelope_interzone_sensible_j: f64,
 }
 
 /// Final simulation metrics.
@@ -450,14 +501,16 @@ pub struct ZoneMetricAccumulatorSnapshot {
 pub struct SimulationMetrics {
     pub total_energy_kwh: TotalEnergyKwh,
     pub peak_power_kw: PeakPowerKw,
-    /// Hours the indoor temperature stayed inside every active setpoint
-    /// band. `None` until the run writes a finite setpoint value (a
-    /// free-floating home with no HVAC never does); `Some(0.0)` when every
-    /// setpoint axis is disabled.
+    /// Hours inside the active setpoint band, as a conditioned-floor-area
+    /// weighted mean across the eligible population: conditioned zones whose
+    /// setpoint columns carry at least one finite value. `None` when no zone
+    /// is eligible (a free-floating home with no HVAC never writes one), and
+    /// `Some(0.0)` when every setpoint axis is disabled.
     pub comfort_hours: Option<f64>,
-    /// Hours the indoor temperature sat outside an active setpoint band.
-    /// `None` under the same rule as [`Self::comfort_hours`]; the band
-    /// evaluation carries no capacity, power, or delivery gate.
+    /// Hours the indoor temperature sat outside an active setpoint band,
+    /// using the same conditioned-floor-area weighted mean and eligible
+    /// population as [`Self::comfort_hours`]; the band evaluation carries no
+    /// capacity, power, or delivery gate.
     pub unmet_load_hours: Option<f64>,
     /// Fraction of the gross load (consumption behind the meter) covered by
     /// PV generation. Can exceed 1.0 when generation exceeds load (net-positive
@@ -1408,6 +1461,14 @@ impl MetricsSnapshot {
                 ("envelope_internal_gains_j", zone.envelope_internal_gains_j),
                 ("envelope_hvac_heating_j", zone.envelope_hvac_heating_j),
                 ("envelope_hvac_cooling_j", zone.envelope_hvac_cooling_j),
+                (
+                    "envelope_interzone_partition_j",
+                    zone.envelope_interzone_partition_j,
+                ),
+                (
+                    "envelope_interzone_sensible_j",
+                    zone.envelope_interzone_sensible_j,
+                ),
             ] {
                 if !value.is_finite() {
                     return Err(MetricsError::Snapshot(format!(
@@ -2355,6 +2416,14 @@ impl MetricsCalculator {
                 envelope.hvac_cooling,
                 &mut accumulator.envelope_hvac_cooling_j,
             );
+            accumulate_slot(
+                envelope.interzone_partition,
+                &mut accumulator.envelope_interzone_partition_j,
+            );
+            accumulate_slot(
+                envelope.interzone_sensible,
+                &mut accumulator.envelope_interzone_sensible_j,
+            );
         }
 
         // Envelope component loads [W → J over the step].
@@ -2727,13 +2796,16 @@ impl MetricsCalculator {
             let mut eligible_zones = 0usize;
             let mut worst: Option<f64> = None;
             for (zone, accumulator) in self.plan.zone_inputs.iter().zip(&self.zone_accumulators) {
-                let mean_temp_c = if accumulator.temp_count > 0 {
-                    accumulator.sum_temp_c / accumulator.temp_count as f64
+                let (mean_temp_c, min_temp_c, max_temp_c) = if accumulator.temp_count > 0 {
+                    let mean = accumulator.sum_temp_c / accumulator.temp_count as f64;
+                    (
+                        Some(mean),
+                        Some(accumulator.min_temp_c.unwrap_or(mean)),
+                        Some(accumulator.max_temp_c.unwrap_or(mean)),
+                    )
                 } else {
-                    0.0
+                    (None, None, None)
                 };
-                let min_temp_c = accumulator.min_temp_c.unwrap_or(mean_temp_c);
-                let max_temp_c = accumulator.max_temp_c.unwrap_or(mean_temp_c);
                 let has_setpoint_columns = zone.heating.scheduled_slot.is_some()
                     || zone.heating.runtime_slot.is_some()
                     || zone.cooling.scheduled_slot.is_some()
@@ -2762,11 +2834,13 @@ impl MetricsCalculator {
                     zone.envelope.internal_gains,
                     zone.envelope.hvac_heating,
                     zone.envelope.hvac_cooling,
+                    zone.envelope.interzone_partition,
+                    zone.envelope.interzone_sensible,
                 ]
                 .iter()
                 .any(Option::is_some);
                 let kwh = |j: f64| Energy::new::<joule_marker>(j).get::<kilowatt_hour_marker>();
-                let envelope_loads_kwh = has_envelope_columns.then(|| EnvelopeComponentLoadsKwh {
+                let envelope_loads_kwh = has_envelope_columns.then(|| ZoneEnvelopeLoadsKwh {
                     window_solar_kwh: kwh(accumulator.envelope_window_solar_j),
                     window_conduction_kwh: kwh(accumulator.envelope_window_j),
                     opaque_conduction_kwh: kwh(accumulator.envelope_wall_j
@@ -2778,8 +2852,9 @@ impl MetricsCalculator {
                     hvac_heating_kwh: kwh(accumulator.envelope_hvac_heating_j),
                     hvac_cooling_kwh: kwh(accumulator.envelope_hvac_cooling_j),
                     internal_gains_kwh: kwh(accumulator.envelope_internal_gains_j),
-                    duct_loss_kwh: 0.0,
                     internal_mass_kwh: kwh(accumulator.envelope_internal_mass_j),
+                    interzone_partition_kwh: kwh(accumulator.envelope_interzone_partition_j),
+                    interzone_sensible_kwh: kwh(accumulator.envelope_interzone_sensible_j),
                 });
                 if zone.is_conditioned && comfort_hours.is_some() && unmet_load_hours.is_some() {
                     if !zone.floor_area_m2.is_finite() || zone.floor_area_m2 < 0.0 {
@@ -3354,6 +3429,14 @@ fn build_zone_metric_inputs(
             hvac_cooling: optional_slot(
                 available,
                 &[&format!("HVAC Cooling Delivered - {label} (W)")],
+            )?,
+            interzone_partition: optional_slot(
+                available,
+                &[&format!("Interzone Partition Heat Gain - {label} (W)")],
+            )?,
+            interzone_sensible: optional_slot(
+                available,
+                &[&format!("Interzone Sensible Heat Gain - {label} (W)")],
             )?,
         };
         // Each declared axis is required independently. Accepting whichever
@@ -7214,9 +7297,9 @@ mod tests {
         assert_eq!(living.unmet_load_hours, Some(2.0));
         assert_eq!(living.unmet_heating_hours, Some(0.0));
         assert_eq!(living.unmet_cooling_hours, Some(2.0));
-        assert_eq!(living.mean_temp_c, 24.5);
-        assert_eq!(living.min_temp_c, 21.0);
-        assert_eq!(living.max_temp_c, 30.0);
+        assert_eq!(living.mean_temp_c, Some(24.5));
+        assert_eq!(living.min_temp_c, Some(21.0));
+        assert_eq!(living.max_temp_c, Some(30.0));
         let living_envelope = living
             .envelope_loads_kwh
             .as_ref()
@@ -7403,5 +7486,73 @@ mod tests {
                 "a rejected zone metrics restore leaves the calculator unchanged"
             );
         }
+    }
+    #[test]
+    fn zone_envelope_loads_integrate_interzone_transfer_columns() {
+        let specs = zone_metric_test_specs();
+        let mut available: Vec<String> = zone_metric_test_columns()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        available.push("Interzone Partition Heat Gain - Living (W)".to_string());
+        available.push("Interzone Sensible Heat Gain - Living (W)".to_string());
+        let plan =
+            MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                .expect("plan builds with interzone columns");
+        let mut calculator =
+            MetricsCalculator::new(plan, 3600, &test_config(Some(0.0))).expect("calculator builds");
+        for _ in 0..2 {
+            let row = vec![
+                0.0,
+                21.0,
+                18.0,
+                50.0,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+                400.0,
+                -100.0,
+            ];
+            calculator.accumulate_row(&row).expect("row accumulates");
+        }
+        let metrics = calculator.finish().expect("metrics finish");
+        let living = metrics
+            .zone_metrics
+            .get("living")
+            .and_then(|zone| zone.envelope_loads_kwh.as_ref())
+            .expect("living per-zone envelope loads");
+        assert!((living.interzone_partition_kwh - 0.8).abs() < 1e-12);
+        assert!((living.interzone_sensible_kwh + 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zone_metrics_report_none_temperature_when_no_sample_is_finite() {
+        let specs = zone_metric_test_specs();
+        let mut calculator = zone_metric_calculator(&specs);
+        for _ in 0..2 {
+            let row = vec![
+                0.0,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+            ];
+            calculator.accumulate_row(&row).expect("row accumulates");
+        }
+        let metrics = calculator.finish().expect("metrics finish");
+        let living = metrics.zone_metrics.get("living").expect("living entry");
+        assert_eq!(living.mean_temp_c, None);
+        assert_eq!(living.min_temp_c, None);
+        assert_eq!(living.max_temp_c, None);
     }
 }

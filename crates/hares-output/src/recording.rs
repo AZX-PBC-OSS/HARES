@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use arrow::datatypes::Schema;
 use hares_equipment::Equipment;
 use hares_types::{
-    EndUse, HaresError, Sampling, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId,
+    EndUse, HaresError, Sampling, SpaceKind, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId,
     telemetry_keys as tk,
 };
 
@@ -1266,11 +1266,6 @@ impl ZoneColumnCaches {
     pub fn relative_humidity_column(&self, zone: ZoneId) -> Option<usize> {
         lookup_zone_column(&self.relative_humidity_columns, zone).copied()
     }
-
-    /// The per-zone envelope gain columns of `zone`.
-    pub fn envelope_columns(&self, zone: ZoneId) -> Option<&ZoneEnvelopeColumns> {
-        lookup_zone_column(&self.envelope_columns, zone)
-    }
 }
 
 /// Binary-searches a `(zone, value)` table sorted by zone id.
@@ -1281,17 +1276,13 @@ fn lookup_zone_column<T>(table: &[(ZoneId, T)], zone: ZoneId) -> Option<&T> {
         .map(|index| &table[index].1)
 }
 
-/// The zone's output column label: the indoor zone by its role, an attic
-/// by its typed zone type, every other zone by its id. The zone-column
-/// builders' single naming site, shared with the schema builders.
-pub fn zone_display_name(
-    zone: ZoneId,
-    indoor_zone: ZoneId,
-    zone_type: Option<&hares_input::hpxml::ZoneType>,
-) -> String {
+/// The legacy single-zone label rule: the primary indoor zone is `"Indoor"`,
+/// an attic is `"Attic"`, every other zone is `"Zone_N"`. This is the single
+/// implementation of the legacy naming rule.
+pub fn legacy_zone_label(zone: ZoneId, indoor_zone: ZoneId, kind: Option<SpaceKind>) -> String {
     if zone == indoor_zone {
         "Indoor".to_string()
-    } else if matches!(zone_type, Some(hares_input::hpxml::ZoneType::Attic)) {
+    } else if kind == Some(SpaceKind::Attic) {
         "Attic".to_string()
     } else {
         format!("Zone_{}", zone.0)
@@ -1310,7 +1301,8 @@ pub struct ZoneColumnMeta {
     pub cooling_setpoint_c: Option<f64>,
 }
 
-pub fn build_zone_column_caches(
+#[cfg(test)]
+fn build_zone_column_caches(
     zones: &[hares_types::ZoneState],
     zone_types: &[hares_input::hpxml::ZoneType],
     indoor_zone: ZoneId,
@@ -1321,7 +1313,15 @@ pub fn build_zone_column_caches(
         .enumerate()
         .map(|(idx, zone)| ZoneColumnMeta {
             zone_id: zone.id,
-            label: zone_display_name(zone.id, indoor_zone, zone_types.get(idx)),
+            label: legacy_zone_label(
+                zone.id,
+                indoor_zone,
+                matches!(
+                    zone_types.get(idx),
+                    Some(hares_input::hpxml::ZoneType::Attic)
+                )
+                .then_some(SpaceKind::Attic),
+            ),
             conditioned_floor_area_m2: 0.0,
             heating_setpoint_c: None,
             cooling_setpoint_c: None,

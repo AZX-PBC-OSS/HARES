@@ -48,7 +48,7 @@ mod snapshot;
 mod solar;
 mod stepping;
 
-pub use ideal_multi_zone::IdealCapacityRequest;
+pub use ideal_multi_zone::{IdealCapacityRequest, IdealCapacityTarget};
 pub use snapshot::{
     GroundDomainSnapshot, MixingSnapshotRecord, THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase,
     ThermalSnapshot,
@@ -246,15 +246,97 @@ struct FloorBuoyancyResponse {
     d_variants: Vec<DVector<f64>>,
 }
 
-/// Solver-derived state that depends on the scheduled ventilation flow-model
-/// discretization. Built off to the side and installed atomically when a live
-/// recovery/balance change re-discretizes the variants.
-#[derive(Debug, Clone)]
-struct PreparedVentilationModels {
-    flow_models: Vec<VentilationFlowModel>,
-    zone_exchange_rows: Arc<Vec<Vec<(ZoneId, ZoneExchangeRow)>>>,
-    floor_buoyancy_variant_responses: Vec<Vec<DVector<f64>>>,
-    ground_variant_weights: ground::GroundVariantWeights,
+/// Normalizes every configured scheduled-flow variant to the
+/// recovery-independent `unrecovered_conductance_w_k` once at construction.
+fn normalize_ventilation_flow_models(
+    model: &StateSpaceModel,
+    wiring: &StateSpaceWiring,
+    config: &mut ThermalSolverConfig,
+    dt_s: f64,
+) -> Result<()> {
+    for (i, variant) in config.ventilation.flow_models.iter().enumerate() {
+        if !variant.forced_conductance_w_k.is_finite() || variant.forced_conductance_w_k < 0.0 {
+            return Err(ThermalSolverError::Configuration(format!(
+                "ventilation flow model variant {i}: forced conductance must be finite and non-negative, got {}",
+                variant.forced_conductance_w_k
+            )));
+        }
+        if variant.model.state_dim() != model.state_dim()
+            || variant.model.input_dim() != model.input_dim()
+            || variant.model.output_dim() != model.output_dim()
+        {
+            return Err(ThermalSolverError::Configuration(format!(
+                "ventilation flow model variant {i}: model dimensions (state {}, input {}, output {}) do not match the base model's (state {}, input {}, output {})",
+                variant.model.state_dim(),
+                variant.model.input_dim(),
+                variant.model.output_dim(),
+                model.state_dim(),
+                model.input_dim(),
+                model.output_dim()
+            )));
+        }
+    }
+    let needs_normalization = config.ventilation.flow_models.iter().any(|variant| {
+        variant.unrecovered_conductance_w_k.is_finite()
+            && variant.unrecovered_conductance_w_k > 0.0
+            && (variant.forced_conductance_w_k - variant.unrecovered_conductance_w_k).abs()
+                > 1e-12 * variant.unrecovered_conductance_w_k
+    });
+    if !needs_normalization {
+        return Ok(());
+    }
+    let base_a = model.a_c().ok_or_else(|| {
+        ThermalSolverError::Configuration(
+            "ventilation flow model normalization requires a continuous-time base model"
+                .to_string(),
+        )
+    })?;
+    let base_b = model.b_c().ok_or_else(|| {
+        ThermalSolverError::Configuration(
+            "ventilation flow model normalization requires a continuous-time base input matrix"
+                .to_string(),
+        )
+    })?;
+    let indoor_zone = config.indoor_zone_id;
+    let zone_row = *wiring.zone_state_indices.get(&indoor_zone).ok_or_else(|| {
+        ThermalSolverError::Configuration(format!(
+            "ventilation flow model normalization: indoor zone {indoor_zone:?} has no state row"
+        ))
+    })?;
+    let c_zone = *wiring.c_zone_j_k.get(&indoor_zone).ok_or_else(|| {
+        ThermalSolverError::Configuration(format!(
+            "ventilation flow model normalization: indoor zone {indoor_zone:?} has no air-node capacitance"
+        ))
+    })?;
+    let outdoor_col = *wiring.outdoor_temp_input_indices.first().ok_or_else(|| {
+        ThermalSolverError::Configuration(
+            "ventilation flow model normalization: the configuration has no outdoor \
+                 driving input column"
+                .to_string(),
+        )
+    })?;
+    for variant in &mut config.ventilation.flow_models {
+        let unrecovered = variant.unrecovered_conductance_w_k;
+        if !unrecovered.is_finite() || unrecovered <= 0.0 {
+            continue;
+        }
+        if (variant.forced_conductance_w_k - unrecovered).abs() <= 1e-12 * unrecovered {
+            variant.forced_conductance_w_k = unrecovered;
+            continue;
+        }
+        let mut a_c = base_a.clone();
+        let mut b_c = base_b.clone();
+        a_c[(zone_row, zone_row)] -= unrecovered / c_zone;
+        b_c[(zone_row, outdoor_col)] += unrecovered / c_zone;
+        variant.model = model.rederive_continuous(&a_c, &b_c, dt_s).map_err(|err| {
+            ThermalSolverError::Configuration(format!(
+                "ventilation flow variant {} m3/s normalization failed: {err}",
+                variant.flow_m3_s
+            ))
+        })?;
+        variant.forced_conductance_w_k = unrecovered;
+    }
+    Ok(())
 }
 
 fn floor_buoyancy_response_vector(
@@ -675,6 +757,10 @@ pub struct ThermalSolver {
     /// (was a per-step `Vec` clone).
     ext_temps_save_buf: Vec<f64>,
     /// Last-step component gains for output/diagnostics.
+    /// Sorted conditioned-zone ids whose per-zone gains roll up into the
+    /// legacy aggregate envelope totals. `None` means every modelled zone;
+    /// `Some([])` is an explicitly empty conditioned set.
+    aggregate_conditioned_zones: Option<Vec<ZoneId>>,
     component_gains: EnvelopeComponentGains,
     /// Reusable buffer for interior surface temperatures in LWR calculation.
     /// Avoids per-zone per-timestep allocation in apply_interior_longwave_inputs.
@@ -694,6 +780,10 @@ pub struct ThermalSolver {
     interior_surface_prev_temps_save_buf: Vec<Vec<f64>>,
     /// Pre-allocated buffer for infiltration couplings returned by build_input_vector.
     infiltration_buf: Vec<InfiltrationCoupling>,
+    /// Air density (kg_da/m3) of the most recent airflow solve, retained so a
+    /// live ventilation recovery update can recompute the sensible
+    /// conductances in place without re-running the airflow solve.
+    last_prepared_air_density_kg_m3: Option<f64>,
     /// Reused per-zone scheduled ventilation flows, shared by the cache
     /// identity and the solve so a step neither reallocates nor rereads them.
     zone_scheduled_flows_buf: CloneScratch<Vec<(ZoneId, f64)>>,
@@ -1598,6 +1688,7 @@ impl ThermalSolver {
         self.window_diagnostic_residual_w.fill(0.0);
         self.skin_damping_buf.clear();
         self.infiltration_buf.clear();
+        self.last_prepared_air_density_kg_m3 = None;
         self.active_flow_model = None;
         self.coupling_is_inert = false;
         self.coupling_inputs_reusable = false;
@@ -1787,162 +1878,10 @@ impl ThermalSolver {
         Ok(())
     }
 
-    /// Builds the candidate scheduled-flow models and every derived cache for
-    /// a candidate balance/recovery pair without mutating `self`. The
-    /// construction-time unrecovered conductance of each variant is the flow
-    /// basis; the current effectiveness factor scales it exactly as the
-    /// solver builder did at construction.
-    fn prepare_ventilation_models(
-        &self,
-        balanced: bool,
-        sensible: f64,
-    ) -> Result<PreparedVentilationModels> {
-        let factor = MechanicalVentilationParams::forced_sensible_factor_for(balanced, sensible);
-        let base_a = self.model.a_c().ok_or_else(|| {
-            ThermalSolverError::Configuration(
-                "ventilation flow model re-discretization requires a continuous-time base model"
-                    .to_string(),
-            )
-        })?;
-        let base_b = self.model.b_c().ok_or_else(|| {
-            ThermalSolverError::Configuration(
-                "ventilation flow model re-discretization requires a continuous-time base input matrix"
-                    .to_string(),
-            )
-        })?;
-        let indoor_zone = self.config.indoor_zone_id;
-        let zone_row = *self
-            .wiring
-            .zone_state_indices
-            .get(&indoor_zone)
-            .ok_or_else(|| {
-                ThermalSolverError::Configuration(format!(
-                    "ventilation flow model re-discretization: indoor zone {indoor_zone:?} has no state row"
-                ))
-            })?;
-        let c_zone = *self.wiring.c_zone_j_k.get(&indoor_zone).ok_or_else(|| {
-            ThermalSolverError::Configuration(format!(
-                "ventilation flow model re-discretization: indoor zone {indoor_zone:?} has no air-node capacitance"
-            ))
-        })?;
-        let outdoor_col = *self
-            .wiring
-            .outdoor_temp_input_indices
-            .first()
-            .ok_or_else(|| {
-                ThermalSolverError::Configuration(
-                    "ventilation flow model re-discretization: the configuration has no outdoor \
-                 driving input column"
-                        .to_string(),
-                )
-            })?;
-        let mut flow_models = Vec::with_capacity(self.config.ventilation.flow_models.len());
-        for variant in &self.config.ventilation.flow_models {
-            let forced_conductance_w_k = variant.unrecovered_conductance_w_k * factor;
-            let mut a_c = base_a.clone();
-            let mut b_c = base_b.clone();
-            a_c[(zone_row, zone_row)] -= forced_conductance_w_k / c_zone;
-            b_c[(zone_row, outdoor_col)] += forced_conductance_w_k / c_zone;
-            let model = self
-                .model
-                .rederive_continuous(&a_c, &b_c, self.dt_s)
-                .map_err(|err| {
-                    ThermalSolverError::Configuration(format!(
-                        "ventilation flow variant {} m3/s re-discretization failed: {err}",
-                        variant.flow_m3_s
-                    ))
-                })?;
-            flow_models.push(VentilationFlowModel {
-                flow_m3_s: variant.flow_m3_s,
-                forced_conductance_w_k,
-                unrecovered_conductance_w_k: variant.unrecovered_conductance_w_k,
-                model,
-            });
-        }
-        let zone_exchange_rows = {
-            let mut zone_ids: Vec<ZoneId> = self
-                .zone_energy_balance_specs
-                .iter()
-                .map(|(zone, _, _, _)| *zone)
-                .collect();
-            zone_ids.sort_unstable();
-            zone_ids.dedup();
-            Arc::new(zone_exchange_rows_for(
-                &self.model,
-                &flow_models,
-                &zone_ids,
-                &self.wiring,
-                self.dt_s,
-            ))
-        };
-        let floor_buoyancy_variant_responses = self
-            .config
-            .floor_buoyancy_surfaces
-            .iter()
-            .map(|surface| {
-                flow_models
-                    .iter()
-                    .map(|variant| floor_buoyancy_response_vector(surface, &variant.model))
-                    .collect()
-            })
-            .collect();
-        let variant_refs: Vec<&StateSpaceModel> =
-            flow_models.iter().map(|variant| &variant.model).collect();
-        let ground_variant_weights = ground::compute_model_variant_interface_weights(
-            &self.model,
-            &variant_refs,
-            &self.config.ground_interfaces,
-            self.dt_s,
-        )?;
-        Ok(PreparedVentilationModels {
-            flow_models,
-            zone_exchange_rows,
-            floor_buoyancy_variant_responses,
-            ground_variant_weights,
-        })
-    }
-
-    /// Installs prepared scheduled-flow models and refreshes every derived
-    /// cache without touching the live state vector or Kiva soil domains.
-    fn install_ventilation_models(&mut self, prepared: PreparedVentilationModels) {
-        self.config.ventilation.flow_models = prepared.flow_models;
-        self.zone_exchange_rows = prepared.zone_exchange_rows;
-        for (response, d_variants) in self
-            .floor_buoyancy_responses
-            .iter_mut()
-            .zip(prepared.floor_buoyancy_variant_responses)
-        {
-            response.d_variants = d_variants;
-        }
-        self.ground_system
-            .install_variant_interface_weights(prepared.ground_variant_weights);
-        let max_b_effs: Vec<f64> = self
-            .config
-            .exterior_surfaces
-            .iter()
-            .map(|info| {
-                std::iter::once(&self.model)
-                    .chain(self.config.ventilation.flow_models.iter().map(|v| &v.model))
-                    .map(|candidate| candidate.b_eff()[(info.state_index, info.input_index)])
-                    .fold(0.0_f64, f64::max)
-            })
-            .collect();
-        for ((prep, info), max_b_eff) in self
-            .prepared_exterior_surfaces
-            .iter_mut()
-            .zip(&self.config.exterior_surfaces)
-            .zip(max_b_effs)
-        {
-            prep.update_skin_damping_bound(info, max_b_eff);
-        }
-        self.invalidate_shared_prefix();
-        self.invalidate_woodbury_factorization();
-        self.airflow_cache.invalidate();
-    }
-
-    /// Atomically installs a candidate ventilation physics tuple, rebuilding
-    /// the scheduled-flow variants only when the sensible conductance factor
-    /// actually changes.
+    /// Atomically installs a candidate ventilation physics tuple. The
+    /// scheduled-flow variants stay on their recovery-independent
+    /// discretization; the affected couplings are rebuilt in place from the
+    /// retained airflow density with zero steady-state allocation.
     fn set_ventilation_physics(
         &mut self,
         balanced: bool,
@@ -1953,40 +1892,60 @@ impl ThermalSolver {
         snapshot::validate_recovery_efficiencies(sensible, latent)?;
         let unchanged = self.config.ventilation.balanced == balanced
             && self.config.ventilation.mechanical_direction == direction
-            && self.config.ventilation.sensible_recovery_efficiency == sensible
-            && self.config.ventilation.latent_recovery_efficiency == latent;
+            && self
+                .config
+                .ventilation
+                .sensible_recovery_efficiency
+                .to_bits()
+                == sensible.to_bits()
+            && self.config.ventilation.latent_recovery_efficiency.to_bits() == latent.to_bits();
         if unchanged {
             return Ok(());
         }
-        let old_factor = self.config.ventilation.forced_sensible_factor();
-        let new_factor =
-            MechanicalVentilationParams::forced_sensible_factor_for(balanced, sensible);
-        let prepared =
-            if old_factor != new_factor && !self.config.ventilation.flow_models.is_empty() {
-                Some(self.prepare_ventilation_models(balanced, sensible)?)
-            } else {
-                None
-            };
         let old_balanced = self.config.ventilation.balanced;
+        let old_direction = self.config.ventilation.mechanical_direction;
+        let old_sensible = self.config.ventilation.sensible_recovery_efficiency;
+        let old_latent = self.config.ventilation.latent_recovery_efficiency;
         self.config.ventilation.balanced = balanced;
         self.config.ventilation.mechanical_direction = direction;
         self.config.ventilation.sensible_recovery_efficiency = sensible;
         self.config.ventilation.latent_recovery_efficiency = latent;
-        if let Some(prepared) = prepared {
-            self.install_ventilation_models(prepared);
-        } else if old_balanced != balanced {
-            // The airflow cache identity keys on balanced; invalidating here
-            // keeps the live roster's balance flip from reusing a stale solve
-            // even before the next step's key comparison.
-            self.airflow_cache.invalidate();
+        if !self.infiltration_buf.is_empty()
+            && let Some(rho) = self.last_prepared_air_density_kg_m3
+        {
+            for inf in &mut self.infiltration_buf {
+                infiltration::recompute_sensible_airflow_conductances(inf, rho, balanced, sensible);
+            }
+            if let Err(err) = self.build_coupling() {
+                self.config.ventilation.balanced = old_balanced;
+                self.config.ventilation.mechanical_direction = old_direction;
+                self.config.ventilation.sensible_recovery_efficiency = old_sensible;
+                self.config.ventilation.latent_recovery_efficiency = old_latent;
+                for inf in &mut self.infiltration_buf {
+                    infiltration::recompute_sensible_airflow_conductances(
+                        inf,
+                        rho,
+                        old_balanced,
+                        old_sensible,
+                    );
+                }
+                self.coupling_buf.clone_from(&self.last_coupling);
+                return Err(ThermalSolverError::Configuration(format!(
+                    "ventilation recovery update coupling rebuild failed: {err}"
+                )));
+            }
+            self.last_coupling.clone_from(&self.coupling_buf);
         }
+        self.invalidate_shared_prefix();
+        self.invalidate_doorway_operator();
+        self.airflow_cache.invalidate();
         Ok(())
     }
 
     /// Sets the mechanical ventilation recovery effectiveness the next step
     /// reads (the ventilation equipment's effective values after bypass and
-    /// defrost). Scheduled-flow model variants and every cache derived from
-    /// their operators are re-discretized when the sensible factor changes;
+    /// defrost). Scheduled-flow variants stay on their recovery-independent
+    /// discretization and the recovery offset rides the full-column coupling;
     /// this is part of [`ThermalSnapshot`].
     pub fn set_ventilation_recovery(&mut self, sensible: f64, latent: f64) -> Result<()> {
         let balanced = self.config.ventilation.balanced;
@@ -2449,22 +2408,24 @@ impl ThermalSolver {
         env: &EnvironmentState,
         indoor_temp_c: f64,
     ) -> Result<Self> {
-        let primary = config.indoor_zone_id;
-        Self::new_with_conditioned_zones(
+        Self::new_with_conditioned_zone_filter(
             model,
             wiring,
             config,
             dt_s,
             env,
             indoor_temp_c,
-            &[primary],
+            None,
         )
     }
 
     /// Constructs the solver while pinning every conditioned zone in
     /// `conditioned_zone_ids` to its own initial environment temperature in
-    /// the steady-state initial solve. [`Self::new`] is the single-zone
-    /// wrapper that pins only the legacy primary zone.
+    /// the steady-state initial solve, and restricting the legacy aggregate
+    /// envelope sums to those conditioned zones. An empty slice excludes
+    /// every zone from the legacy aggregate sums for an all-floating model.
+    /// [`Self::new`] is the single-zone wrapper that pins only the legacy
+    /// primary zone and keeps all-zone aggregate sums.
     pub fn new_with_conditioned_zones(
         model: StateSpaceModel,
         wiring: StateSpaceWiring,
@@ -2474,12 +2435,58 @@ impl ThermalSolver {
         indoor_temp_c: f64,
         conditioned_zone_ids: &[ZoneId],
     ) -> Result<Self> {
+        Self::new_with_conditioned_zone_filter(
+            model,
+            wiring,
+            config,
+            dt_s,
+            env,
+            indoor_temp_c,
+            Some(conditioned_zone_ids),
+        )
+    }
+
+    fn new_with_conditioned_zone_filter(
+        model: StateSpaceModel,
+        wiring: StateSpaceWiring,
+        mut config: ThermalSolverConfig,
+        dt_s: f64,
+        env: &EnvironmentState,
+        indoor_temp_c: f64,
+        conditioned_zone_ids: Option<&[ZoneId]>,
+    ) -> Result<Self> {
+        let aggregate_conditioned_zones = match conditioned_zone_ids {
+            Some(ids) => {
+                let mut seen = HashSet::with_capacity(ids.len());
+                for &zone_id in ids {
+                    if !seen.insert(zone_id) {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "conditioned zone {} is listed more than once",
+                            zone_id.0
+                        )));
+                    }
+                    if !wiring.zone_state_indices.contains_key(&zone_id)
+                        || !env.zones.iter().any(|zone| zone.id == zone_id)
+                    {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "conditioned zone {} has no modelled zone state in the solver wiring or environment",
+                            zone_id.0
+                        )));
+                    }
+                }
+                let mut sorted = ids.to_vec();
+                sorted.sort_unstable();
+                Some(sorted)
+            }
+            None => None,
+        };
         // Structural wiring contract: fails fast with the offending surface
         // named (out-of-range indices, non-physical coupling parameters,
         // duplicate surface registration) instead of silently mis-wiring.
         config
             .validate(model.state_dim(), model.input_dim())
             .map_err(ThermalSolverError::Configuration)?;
+        normalize_ventilation_flow_models(&model, &wiring, &mut config, dt_s)?;
         if config.multi_zone_active() {
             // Per-zone solar attribution and the aggregate sums both need an
             // owning zone input. Accepting an unmapped window would simulate
@@ -3068,10 +3075,9 @@ impl ThermalSolver {
             }
         }
         let window_diagnostic_residual_w = vec![0.0; config.boundary_diagnostics.len()];
-        let pinned_zones: Vec<ZoneId> = if conditioned_zone_ids.is_empty() {
-            vec![config.indoor_zone_id]
-        } else {
-            conditioned_zone_ids.to_vec()
+        let pinned_zones: Vec<ZoneId> = match conditioned_zone_ids {
+            Some(ids) if !ids.is_empty() => ids.to_vec(),
+            _ => vec![config.indoor_zone_id],
         };
         let (x, initial_u) = initialize_steady_state(
             &model,
@@ -3658,6 +3664,7 @@ impl ThermalSolver {
             doorway_mixing: last_mixing.clone(),
         };
         Ok(Self {
+            aggregate_conditioned_zones,
             model,
             wiring,
             config,
@@ -3818,6 +3825,7 @@ impl ThermalSolver {
             interior_surface_temps,
             interior_surface_prev_temps,
             infiltration_buf: Vec::with_capacity(env.zones.len()),
+            last_prepared_air_density_kg_m3: None,
             zone_scheduled_flows_buf: CloneScratch::from(Vec::with_capacity(
                 n_zone_scheduled_flows,
             )),
@@ -4494,6 +4502,9 @@ impl ThermalSolver {
             ports.thermal.iter().fold(
                 hares_types::ZoneHeat::default(),
                 |mut total, accumulator| {
+                    if !self.is_legacy_aggregate_zone(accumulator.zone) {
+                        return total;
+                    }
                     let heat = accumulator.heat();
                     total.convective_w += heat.convective_w;
                     total.radiant_w += heat.radiant_w;
@@ -4622,9 +4633,18 @@ impl ThermalSolver {
         // deposited into the host equipment zone's accumulator, which may be
         // a non-indoor zone (e.g. garage, basement). Preserve both the
         // all-zone diagnostic and the indoor-only zone-balance term.
-        let indoor_jacket_loss_w = indoor_acc
-            .map(|a| a.sensible_for_category(ThermalCategory::JacketLoss))
-            .unwrap_or(0.0);
+        let indoor_jacket_loss_w = if multi_zone {
+            ports
+                .thermal
+                .iter()
+                .filter(|a| self.is_legacy_aggregate_zone(a.zone))
+                .map(|a| a.sensible_for_category(ThermalCategory::JacketLoss))
+                .sum()
+        } else {
+            indoor_acc
+                .map(|a| a.sensible_for_category(ThermalCategory::JacketLoss))
+                .unwrap_or(0.0)
+        };
         let jacket_loss_w: f64 = ports
             .thermal
             .iter()
@@ -4652,6 +4672,7 @@ impl ThermalSolver {
             ports
                 .thermal
                 .iter()
+                .filter(|a| self.is_legacy_aggregate_zone(a.zone))
                 .map(|a| a.sensible_for_category(ThermalCategory::HvacDehumidification))
                 .sum()
         } else {
@@ -4663,6 +4684,7 @@ impl ThermalSolver {
             ports
                 .thermal
                 .iter()
+                .filter(|a| self.is_legacy_aggregate_zone(a.zone))
                 .map(|a| a.sensible_for_category(ThermalCategory::ResidualIdealHvac))
                 .sum()
         } else {
@@ -5084,9 +5106,10 @@ impl ThermalSolver {
     /// A schedule read error is a miss, not an early return: the solve below
     /// re-reads the column and returns the error only after its air-density
     /// screen, preserving the original error order. The recovery/flow and
-    /// open-fraction-override setters deliberately do not invalidate the cache;
-    /// the identity catches a real value change, so a per-step write of an
-    /// unchanged value still hits.
+    /// open-fraction-override setters rely on the identity to catch real value
+    /// changes; a changed recovery/balance tuple also invalidates eagerly so
+    /// direct ideal solves cannot reuse a stale operator, while a per-step
+    /// write of an unchanged value still hits.
     fn apply_airflow(
         &mut self,
         env: &EnvironmentState,
@@ -5125,8 +5148,11 @@ impl ThermalSolver {
                 .extend_from_slice(self.airflow_cache.couplings());
             latent_by_zone.clear();
             latent_by_zone.extend(self.airflow_cache.latent_by_zone().iter().copied());
-            return Ok((self.airflow_cache.rho(), true));
+            let rho = self.airflow_cache.rho();
+            self.last_prepared_air_density_kg_m3 = Some(rho);
+            return Ok((rho, true));
         }
+        self.last_prepared_air_density_kg_m3 = None;
         let rho = if zone_scheduled_flows.is_ok() {
             apply_infiltration_and_ventilation_with_zone_flows(
                 &self.config,
@@ -5152,6 +5178,7 @@ impl ThermalSolver {
                 &mut self.infiltration_buf,
             )?
         };
+        self.last_prepared_air_density_kg_m3 = Some(rho);
         #[cfg(test)]
         {
             self.airflow_computations += 1;
@@ -5896,132 +5923,281 @@ mod tests {
         );
     }
 
-    /// A live recovery change must re-discretize every scheduled-flow variant
-    /// and refresh its precomputed zone exchange row, not only update the
-    /// scalar recovery field.
+    /// A live recovery change updates the net sensible airflow conductance
+    /// and coupling in place without re-discretizing the scheduled variants,
+    /// matching a freshly built solver at each recovery.
     #[test]
-    fn set_ventilation_recovery_rederives_scheduled_variants_and_derived_rows() {
+    fn set_ventilation_recovery_updates_coupling_without_rederiving_variants() {
         let flow_m3_s = 0.4731_f64;
         let mut env = env_for_temp(30.0, 10.0);
         env.domains.schedule.payload_mut().push(flow_m3_s);
-        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
-        let initial_conductance = solver.config.ventilation.flow_models[0].forced_conductance_w_k;
-        let initial_n = solver.config.ventilation.flow_models[0]
-            .model
-            .n_mat()
-            .clone();
-        let initial_row = solver.zone_exchange_rows[1][0].1.row_w.clone();
-
-        solver.set_ventilation_recovery(0.25, 0.0).unwrap();
-        let ventilation = &solver.config.ventilation;
-        let conductance = ventilation.flow_models[0].forced_conductance_w_k;
-        assert!(
-            (conductance - initial_conductance * 3.0).abs() <= 1e-12 * initial_conductance,
-            "recovery 0.75 -> 0.25 must triple the scheduled flow conductance: {conductance} vs {}",
-            initial_conductance
-        );
-        assert_ne!(
-            ventilation.flow_models[0].model.n_mat(),
-            &initial_n,
-            "the variant's discretized state matrix must be rebuilt for the new recovery"
-        );
-        let expected_row = crate::thermal_solver::precompute_zone_exchange_row(
-            &ventilation.flow_models[0].model,
-            &solver.wiring,
-            solver.config.indoor_zone_id,
-            solver.dt_s,
-        );
-        assert_eq!(
-            solver.zone_exchange_rows[1][0].1.row_w, expected_row.row_w,
-            "the active variant's zone exchange row must follow the rebuilt model"
-        );
-        assert_ne!(
-            solver.zone_exchange_rows[1][0].1.row_w, initial_row,
-            "the variant's exchange row must change with the rebuilt operator"
-        );
-
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator::new(ZoneId(1))],
             ..Default::default()
         };
+        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        let initial_n = solver.config.ventilation.flow_models[0]
+            .model
+            .n_mat()
+            .clone();
         solver.x[0] = 30.0;
         solver.x[1] = 30.0;
         solver
             .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
             .unwrap();
-        assert_eq!(
-            solver.active_flow_model,
-            Some(0),
-            "the scheduled flow must run the rebuilt variant"
+        let conductance_at_075 = solver.infiltration_buf[0].h_inf_w_k;
+        assert!(
+            conductance_at_075 > 0.0,
+            "the fixture must carry a nonzero net sensible ventilation conductance"
         );
+
+        solver.set_ventilation_recovery(0.25, 0.0).unwrap();
+        assert_eq!(
+            solver.config.ventilation.flow_models[0].model.n_mat(),
+            &initial_n,
+            "a live recovery change must not re-discretize the scheduled variant"
+        );
+        let expected_025 = conductance_at_075 * 3.0;
+        let actual_025 = solver.infiltration_buf[0].h_inf_w_k;
+        assert!(
+            (actual_025 - expected_025).abs() <= 1e-12 * expected_025,
+            "recovery 0.75 -> 0.25 must triple the net sensible conductance: {actual_025} vs {expected_025}"
+        );
+        let mut fresh_025 = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.25);
+        fresh_025
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            actual_025.to_bits(),
+            fresh_025.infiltration_buf[0].h_inf_w_k.to_bits(),
+            "the live-updated conductance must match a freshly built solver at the same recovery"
+        );
+
+        solver
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
         let residual = solver.component_gains().zone_air_balance_residual_w;
         assert!(
             residual.abs() <= 1e-8,
-            "the rebuilt variant must close the zone air balance with its coupling: {residual} W"
+            "the updated coupling must close the zone air balance: {residual} W"
         );
 
         solver.set_ventilation_recovery(0.0, 0.0).unwrap();
-        let fan_free_conductance = solver.config.ventilation.flow_models[0].forced_conductance_w_k;
+        let expected_000 = conductance_at_075 * 4.0;
+        let actual_000 = solver.infiltration_buf[0].h_inf_w_k;
         assert!(
-            (fan_free_conductance - initial_conductance / 0.25).abs()
-                <= 1e-12 * initial_conductance
+            (actual_000 - expected_000).abs() <= 1e-12 * expected_000,
+            "recovery 0.75 -> 0.0 must quadruple the net sensible conductance: {actual_000} vs {expected_000}"
         );
     }
 
-    /// Full recovery at construction must not erase the unrecovered flow
-    /// basis needed when bypass or defrost later reduces effectiveness.
+    /// Full initial recovery keeps the recovery-independent variant
+    /// discretization; later derating restores the unrecovered flow basis.
     #[test]
     fn full_initial_recovery_retains_the_basis_for_later_derating() {
         let flow_m3_s = 0.4731_f64;
-        let env = env_for_temp(30.0, 10.0);
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
         let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 1.0);
+        let unrecovered = solver.config.ventilation.flow_models[0].unrecovered_conductance_w_k;
         assert_eq!(
-            solver.config.ventilation.flow_models[0].forced_conductance_w_k,
-            0.0
+            solver.config.ventilation.flow_models[0].forced_conductance_w_k, unrecovered,
+            "the variant bakes the unrecovered conductance even at full recovery"
+        );
+        solver.prepare_inputs(&ports, &env).unwrap();
+        assert_eq!(
+            solver.infiltration_buf[0].h_inf_w_k, 0.0,
+            "full recovery leaves zero net sensible ventilation conductance"
         );
 
         solver.set_ventilation_recovery(0.25, 0.0).unwrap();
 
-        let density = hares_physics::air_properties::moist_air_density_kg_m3(
-            101_325.0,
-            env.weather.outdoor_temp_c,
-            env.weather.outdoor_humidity_ratio,
-        );
-        let expected = 0.75 * density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
-        let actual = solver.config.ventilation.flow_models[0].forced_conductance_w_k;
+        let expected = 0.75 * unrecovered;
+        let actual = solver.infiltration_buf[0].h_inf_w_k;
         assert!(
             (actual - expected).abs() <= 1e-12 * expected,
             "derating full initial recovery must restore 75% of the flow conductance: {actual} vs {expected}"
         );
     }
 
-    /// Snapshot restore re-discretizes scheduled-flow variants for the
-    /// snapshot's recovery before installing the restored state.
     #[test]
-    fn restore_state_rederives_scheduled_variants_for_snapshot_recovery() {
+    fn balanced_to_unbalanced_roster_update_matches_a_fresh_solver() {
         let flow_m3_s = 0.4731_f64;
-        let env = env_for_temp(30.0, 10.0);
-        let source = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut live = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        live.x[0] = 30.0;
+        live.x[1] = 30.0;
+        live.resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        live.replace_ventilation_roster(
+            false,
+            hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+            0.75,
+            0.0,
+            0.0,
+            &std::collections::BTreeMap::new(),
+        )
+        .expect("the balance change succeeds");
+
+        live.x[0] = 30.0;
+        live.x[1] = 30.0;
+        live.invalidate_shared_prefix();
+        let mut fresh = flow_variant_solver_with_physics(&env, &[flow_m3_s], false, 0.75);
+        fresh.x[0] = 30.0;
+        fresh.x[1] = 30.0;
+        fresh.invalidate_shared_prefix();
+        let expected = fresh
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        let actual = live
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            actual.zone_temperatures_c[0].1.to_bits(),
+            expected.zone_temperatures_c[0].1.to_bits(),
+            "the live balanced-to-unbalanced update must match a fresh unbalanced solver: \
+             live={} C, fresh={} C, live conductance={} W/K, fresh conductance={} W/K",
+            actual.zone_temperatures_c[0].1,
+            expected.zone_temperatures_c[0].1,
+            live.infiltration_buf[0].h_inf_w_k,
+            fresh.infiltration_buf[0].h_inf_w_k,
+        );
+    }
+
+    #[test]
+    fn restore_state_restores_roster_balance_and_direction() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let direction = hares_physics::duct_model::MechanicalVentilationDirection::Exhaust;
+        let mut source = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        source.x[0] = 30.0;
+        source.x[1] = 30.0;
+        source
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        source
+            .replace_ventilation_roster(
+                false,
+                direction,
+                0.75,
+                0.0,
+                0.0,
+                &std::collections::BTreeMap::new(),
+            )
+            .expect("the live roster becomes unbalanced exhaust ventilation");
         let snapshot = source.snapshot_state();
 
+        let mut restored = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        restored.restore_state(&snapshot).unwrap();
+
+        source.x[0] = 30.0;
+        source.x[1] = 30.0;
+        source.invalidate_shared_prefix();
+        restored.x[0] = 30.0;
+        restored.x[1] = 30.0;
+        restored.invalidate_shared_prefix();
+        let expected = source
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        let actual = restored
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        assert_eq!(
+            actual.zone_temperatures_c[0].1.to_bits(),
+            expected.zone_temperatures_c[0].1.to_bits(),
+            "the restored roster physics must reproduce the source step"
+        );
+        assert!(!restored.config.ventilation.balanced);
+        assert_eq!(restored.config.ventilation.mechanical_direction, direction);
+    }
+
+    /// Snapshot restore carries the snapshot's recovery and coupling while the
+    /// recovery-independent scheduled variant discretization stays invariant.
+    #[test]
+    fn restore_state_restores_recovery_and_coupling_with_invariant_scheduled_variants() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut source = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        source.x[0] = 30.0;
+        source.x[1] = 30.0;
+        source
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        let snapshot = source.snapshot_state();
+        assert!(
+            !snapshot.last_coupling.is_empty(),
+            "the 0.75-recovery step must hold a non-trivial recovery-adjusted coupling"
+        );
+
         let mut target = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.0);
+        assert_ne!(
+            target
+                .config
+                .ventilation
+                .sensible_recovery_efficiency
+                .to_bits(),
+            0.75_f64.to_bits()
+        );
+        assert_ne!(target.last_coupling, source.last_coupling);
+        let shared_n_mat = target.config.ventilation.flow_models[0]
+            .model
+            .n_mat()
+            .clone();
+        assert_eq!(
+            &shared_n_mat,
+            source.config.ventilation.flow_models[0].model.n_mat(),
+            "both solvers share the recovery-independent variant discretization before restore"
+        );
+
         target.restore_state(&snapshot).unwrap();
         assert_eq!(
-            target.config.ventilation.flow_models[0]
-                .forced_conductance_w_k
+            target
+                .config
+                .ventilation
+                .sensible_recovery_efficiency
                 .to_bits(),
-            source.config.ventilation.flow_models[0]
-                .forced_conductance_w_k
-                .to_bits()
+            0.75_f64.to_bits(),
+            "restore must restore the snapshot's sensible recovery"
+        );
+        assert_eq!(
+            target.last_coupling, source.last_coupling,
+            "restore must install the snapshot's recovery-adjusted coupling"
         );
         assert_eq!(
             target.config.ventilation.flow_models[0].model.n_mat(),
-            source.config.ventilation.flow_models[0].model.n_mat(),
-            "the restored scheduled variant must be discretized for the snapshot recovery"
+            &shared_n_mat,
+            "restore must leave the recovery-independent variant discretization invariant"
         );
+
+        let source_update = source
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        let target_update = target
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
         assert_eq!(
-            target.zone_exchange_rows[1][0].1.row_w,
-            source.zone_exchange_rows[1][0].1.row_w
+            source_update.zone_temperatures_c[0].1.to_bits(),
+            target_update.zone_temperatures_c[0].1.to_bits(),
+            "the restored solver must step bit-identically to the source"
         );
     }
 
@@ -14044,7 +14220,7 @@ mod tests {
         let mut target = build(0.0);
         assert!(target.model.a_c().is_none(), "the target is discrete-only");
         target.restore_state(&snapshot).expect(
-            "a discrete solver without scheduled variants needs no continuous re-discretization",
+            "a discrete solver without scheduled variants needs no variant re-discretization",
         );
         assert_eq!(
             target.config().ventilation.sensible_recovery_efficiency,

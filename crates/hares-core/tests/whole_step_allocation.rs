@@ -1913,3 +1913,92 @@ fn the_multizone_open_doorway_step_allocates_nothing_in_steady_state() {
         "the asserted window must carry live open-doorway mixing on every step"
     );
 }
+
+#[test]
+fn synthetic_flow_schedule_with_defrost_varying_hrv_allocates_nothing_in_steady_state() {
+    use hares_equipment::config::ConfigPayload;
+    use hares_equipment::ventilation::Ventilation;
+    use hares_equipment::{Equipment, EquipmentConfig};
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let epw = root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw");
+    let schedule = (0..24)
+        .map(|h| if h < 12 { "0.05" } else { "0.08" })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let toml = format!(
+        r#"building_id = 650
+
+[simulation]
+start_time = "2023-01-15T00:00:00-07:00"
+time_res = 900
+duration = 86400
+output_chunk_size = 1000
+master_seed = 0
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+epw_path = "{}"
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+
+[ventilation]
+flow_schedule_m3_s = [{schedule}]
+"#,
+        epw.to_str().expect("utf8 path")
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("hrv_flow_schedule.toml");
+    std::fs::write(&path, toml).expect("write synthetic toml");
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("dwelling builds");
+
+    let data = serde_json::json!({
+        "zone_id": 1,
+        "flow_rate_m3_s": 0.035,
+        "fan_power_w": 50.0,
+        "ventilation_type": "hrv",
+        "balanced": true,
+        "sensible_effectiveness": 0.70,
+        "latent_effectiveness": 0.0,
+        "defrost_temp_c": 12.0
+    });
+    let config = EquipmentConfig::with_payload(
+        "HRV Fan".to_string(),
+        "HRV Fan".to_string(),
+        ConfigPayload::Typed {
+            type_name: "Ventilation".to_string(),
+            version: 1,
+            data,
+        },
+    );
+    let env = dwelling.latest_env().clone();
+    let mut fan = Ventilation::new(config.clone());
+    fan.init(&config, &env).expect("fan init");
+    dwelling.add_equipment(Box::new(fan)).expect("add fan");
+
+    let mut result = StepResult::default();
+    step_n(&mut dwelling, &mut result, 2, "hrv flow-schedule warm-in");
+
+    let before = thread_allocations().expect("counting allocator");
+    step_n(&mut dwelling, &mut result, 24, "hrv flow-schedule asserted");
+    let allocations = thread_allocations().expect("counting allocator") - before;
+    assert_eq!(
+        allocations, 0,
+        "scheduled-flow dwelling with defrost-varying HRV must allocate nothing in steady state; \
+         allocated {allocations} times over 24 steps"
+    );
+}

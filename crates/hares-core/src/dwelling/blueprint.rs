@@ -458,6 +458,8 @@ fn spec_allows_zone_apportionment(spec: &EquipmentSpec) -> bool {
         || name.contains("battery")
         || name.contains("generator")
         || name.contains("electric vehicle")
+        || name.contains("exterior")
+        || name.contains("outdoor")
     {
         return false;
     }
@@ -649,9 +651,6 @@ fn validate_multi_zone_equipment_bindings(
     building: &hares_input::Building,
     specs: &[EquipmentSpec],
 ) -> Result<(), HaresError> {
-    if !building.is_multi_zone() {
-        return Ok(());
-    }
     for spec in specs {
         let is_conditioning_equipment = hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name)
             || matches!(spec.name.as_str(), "Dehumidifier" | "Ventilation Fan");
@@ -717,12 +716,16 @@ fn validate_multi_zone_equipment_bindings(
                 numeric.0
             )));
         }
-        let zone_id = key_zone_id.or(numeric_zone_id).ok_or_else(|| {
-            HaresError::Dwelling(format!(
-                "equipment '{}' has no explicit zone binding in a multi-zone building; bind it with HPXML AttachedToZone or a manifest hvac_bindings entry",
-                spec.effective_instance_name()
-            ))
-        })?;
+        let zone_id = match key_zone_id.or(numeric_zone_id) {
+            Some(zone_id) => zone_id,
+            None if building.is_multi_zone() => {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}' has no explicit zone binding in a multi-zone building; bind it with HPXML AttachedToZone or a manifest hvac_bindings entry",
+                    spec.effective_instance_name()
+                )));
+            }
+            None => continue,
+        };
         validate_conditioning_equipment_zone(
             building,
             spec.effective_instance_name(),
@@ -2797,5 +2800,50 @@ mod tests {
             histogram,
             BTreeMap::from([(100, 10), (125, 4), (200, 5), (300, 1)])
         );
+    }
+    #[test]
+    fn numeric_hvac_binding_to_auxiliary_zone_fails_closed_with_one_indoor_zone() {
+        let mut building = (*builder().building).clone();
+        let mut garage = building.zones[0].clone();
+        garage.key = hares_types::ZoneKey::from("parking");
+        garage.kind = hares_types::SpaceKind::Garage;
+        garage.conditioning = hares_types::Conditioning::Unconditioned;
+        building.zones.push(garage);
+        assert!(!building.is_multi_zone());
+        let garage_id = building.zones.len();
+        let mut spec = dx_spec("Gas Furnace", "Auxiliary furnace", Map::new());
+        spec.parameters
+            .insert("zone_id".to_string(), json!(garage_id));
+
+        let err = validate_multi_zone_equipment_bindings(&building, &[spec])
+            .expect_err("a numeric binding to the garage must fail closed");
+        assert!(
+            err.to_string().contains("non-indoor zone 'parking'"),
+            "the error names the auxiliary target: {err}"
+        );
+    }
+
+    #[test]
+    fn exterior_and_outdoor_loads_stay_out_of_floor_area_apportionment() {
+        let load_params = || {
+            let mut params = Map::new();
+            params.insert("annual_electric_j".to_string(), json!(1000.0));
+            params
+        };
+        assert!(spec_allows_zone_apportionment(&dx_spec(
+            "TV",
+            "TV1",
+            load_params()
+        )));
+        assert!(!spec_allows_zone_apportionment(&dx_spec(
+            "Exterior Lighting",
+            "ExtLight1",
+            load_params()
+        )));
+        assert!(!spec_allows_zone_apportionment(&dx_spec(
+            "Outdoor Plug Load",
+            "OutdoorPlug1",
+            load_params()
+        )));
     }
 }

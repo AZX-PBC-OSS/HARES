@@ -3126,7 +3126,6 @@ pub(crate) fn build_default_solvers(
             let zone_row = zone_state_rows[zone_idx];
             let c_zone_j_k =
                 zone_capacitances[zone_idx].max(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
-            let forced_sens_eff = thermal_cfg.ventilation.forced_sensible_factor();
             let rho_nominal_kg_m3 = hares_physics::air_properties::moist_air_density_kg_m3(
                 site_pressure_pa,
                 weather_avgs.avg_ambient_c,
@@ -3146,7 +3145,7 @@ pub(crate) fn build_default_solvers(
             })?;
             for &flow_m3_s in &building.ventilation_flow_schedule_values {
                 let unrecovered_conductance_w_k = rho_nominal_kg_m3 * flow_m3_s * CP_DRY_AIR_J_KG_K;
-                let forced_conductance_w_k = unrecovered_conductance_w_k * forced_sens_eff;
+                let forced_conductance_w_k = unrecovered_conductance_w_k;
                 let mut a_c_with_flow = a_c.clone();
                 let mut b_c_with_flow = b_c.clone();
                 a_c_with_flow[(zone_row, zone_row)] -= forced_conductance_w_k / c_zone_j_k;

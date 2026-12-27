@@ -224,6 +224,40 @@ fn two_zone_ports() -> PortSlots {
 // ---------------------------------------------------------------------------
 
 #[test]
+fn empty_conditioned_zone_filter_excludes_every_legacy_aggregate_gain() {
+    let env = two_zone_env(20.0, 20.0, 10.0);
+    let (model, wiring) = zero_zone2_gain_model();
+    let config = ThermalSolverConfig {
+        multi_zone: true,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver =
+        ThermalSolver::new_with_conditioned_zones(model, wiring, config, 60.0, &env, 20.0, &[])
+            .expect("an explicitly empty conditioned-zone set is valid for a floating model");
+    let mut zone1_gain = ThermalAccumulator::new(ZONE1);
+    zone1_gain.add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
+    let ports = PortSlots {
+        thermal: vec![zone1_gain, ThermalAccumulator::new(ZONE2)],
+        ..Default::default()
+    };
+
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .expect("the floating model steps");
+
+    let gains = solver.component_gains();
+    assert!(
+        gains.by_zone.iter().any(|(zone, zone_gains)| *zone == ZONE1
+            && (zone_gains.internal_gain_w - 100.0).abs() < 1e-9),
+        "the per-zone diagnostic must retain the floating zone's gain"
+    );
+    assert_eq!(
+        gains.internal_gain_w, 0.0,
+        "no zone belongs in the legacy conditioned aggregate when the conditioned set is empty"
+    );
+}
+
+#[test]
 fn natural_ventilation_rejects_a_non_primary_zone_configuration() {
     let env = two_zone_env(20.0, 26.0, 10.0);
     let (model, wiring) = zero_zone2_gain_model();
@@ -1685,16 +1719,8 @@ fn simultaneous_ideal_targets_hit_distinct_coupled_zone_targets() {
     let ports = two_zone_ports();
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
     ];
     let mut capacities = Vec::new();
     solver

@@ -37,8 +37,8 @@ pub(super) struct GroundVariantWeights {
 }
 
 /// Compute the per-model interface integral weights in base-then-variant
-/// order. Shared by construction and live scheduled-flow re-discretization so
-/// both always use the same exact integral formula.
+/// order at construction, the single exact-integral formula for every
+/// scheduled-flow variant.
 pub(super) fn compute_model_variant_interface_weights(
     base_model: &StateSpaceModel,
     variant_models: &[&StateSpaceModel],
@@ -329,26 +329,6 @@ impl GroundSystem {
 
     pub(crate) fn is_empty(&self) -> bool {
         self.domains.is_empty()
-    }
-
-    /// Replaces every interface's per-model integral weights with freshly
-    /// prepared ones, preserving committed soil states and domain geometry.
-    pub(super) fn install_variant_interface_weights(&mut self, weights: GroundVariantWeights) {
-        let shared = Arc::make_mut(&mut self.shared);
-        debug_assert!(
-            weights
-                .per_variant
-                .iter()
-                .all(|per_interface| per_interface.len() == shared.interfaces.len()),
-            "prepared ground interface weights must align with the ground system interfaces"
-        );
-        for (interface_idx, interface) in shared.interfaces.iter_mut().enumerate() {
-            interface.variant_weights = weights
-                .per_variant
-                .iter()
-                .map(|weights| weights[interface_idx].clone())
-                .collect();
-        }
     }
 
     pub(crate) fn domains(&self) -> &[GroundDomain2D] {

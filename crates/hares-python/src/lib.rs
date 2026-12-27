@@ -104,7 +104,8 @@ use py_fleet::{
 };
 use py_metrics::{
     PyEfficiencyMetrics, PyEnvelopeComponentLoadsKwh, PyGasEnergyMetrics, PyGridInteractionMetrics,
-    PyPeakPowerKw, PyRollingPeakKw, PyRunMetrics, PyTotalEnergyKwh, PyZoneMetrics,
+    PyPeakPowerKw, PyRollingPeakKw, PyRunMetrics, PyTotalEnergyKwh, PyZoneEnvelopeLoadsKwh,
+    PyZoneMetrics,
 };
 use py_pv_sizing::{PyPvCandidate, PyPvSizingResult, PyRoofPlane, PyRoofShape, PyUsableRoofArea};
 use py_report::{PyDestination, PyFrequency, PyReportSpec, PySelection};
@@ -257,6 +258,7 @@ fn _hares(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRollingPeakKw>()?;
     m.add_class::<PyGridInteractionMetrics>()?;
     m.add_class::<PyEnvelopeComponentLoadsKwh>()?;
+    m.add_class::<PyZoneEnvelopeLoadsKwh>()?;
     m.add_class::<PyEfficiencyMetrics>()?;
     m.add_class::<PyGasEnergyMetrics>()?;
     m.add_class::<PyWeatherTimeSeries>()?;

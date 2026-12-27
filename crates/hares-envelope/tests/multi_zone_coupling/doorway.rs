@@ -333,16 +333,8 @@ fn doorway_mixing_couples_simultaneously_with_per_step_tarp_diagonal() {
     let ports = n_zone_ports(2);
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZoneId(1),
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZoneId(2),
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZoneId(1), 24.0),
+        IdealCapacityRequest::fixed(ZoneId(2), 22.0),
     ];
     let mut capacities = Vec::new();
     solver
@@ -414,16 +406,8 @@ fn conductively_coupled_zones_hit_distinct_targets_in_one_simultaneous_solve() {
     let mut ports = two_zone_ports();
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
     ];
     let mut capacities = Vec::new();
     solver
@@ -462,16 +446,8 @@ fn conflicting_same_zone_ideal_targets_fail_closed_and_dedup_identical_targets()
     let ports = two_zone_ports();
     solver.prepare_inputs(&ports, &env).unwrap();
     let conflicting = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE1, 24.0),
     ];
     let mut capacities = Vec::new();
     let err = solver
@@ -482,21 +458,9 @@ fn conflicting_same_zone_ideal_targets_fail_closed_and_dedup_identical_targets()
         "unexpected error: {err}"
     );
     let duplicates = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
     ];
     solver
         .solve_ideal_capacities_for_targets(&duplicates, &mut capacities)
@@ -521,16 +485,8 @@ fn singular_ideal_capacity_sensitivity_fails_closed() {
     let ports = two_zone_ports();
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
     ];
     let mut capacities = Vec::new();
     let err = solver
@@ -541,11 +497,7 @@ fn singular_ideal_capacity_sensitivity_fails_closed() {
         "unexpected error: {err}"
     );
 
-    let one_target = [IdealCapacityRequest {
-        zone: ZONE2,
-        target_c: 24.0,
-        cooling_band_c: None,
-    }];
+    let one_target = [IdealCapacityRequest::fixed(ZONE2, 24.0)];
     let err = solver
         .solve_ideal_capacities_for_targets(&one_target, &mut capacities)
         .expect_err("a multi-zone single-target zero gain must also fail closed");
@@ -591,16 +543,8 @@ fn simultaneous_ideal_solve_nets_non_hvac_gains_once_per_zone() {
     ports.thermal[1].add(250.0, 0.0, 0.0, ThermalCategory::InternalGain);
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
     ];
     let mut capacities = Vec::new();
     solver
@@ -646,16 +590,8 @@ fn integrated_joint_ideal_solve_does_not_subtract_prior_hvac_as_non_hvac() {
     ports.thermal[1].add(200.0, 0.0, 0.0, ThermalCategory::InternalGain);
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
     ];
     let mut expected = Vec::new();
     solver
@@ -713,16 +649,8 @@ fn simultaneous_comfort_bands_resolve_heating_cooling_and_in_band_zones_together
     let mut ports = two_zone_ports();
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZONE1,
-            target_c: 20.0,
-            cooling_band_c: Some(26.0),
-        },
-        IdealCapacityRequest {
-            zone: ZONE2,
-            target_c: 20.0,
-            cooling_band_c: Some(26.0),
-        },
+        IdealCapacityRequest::band(ZONE1, 20.0, 26.0),
+        IdealCapacityRequest::band(ZONE2, 20.0, 26.0),
     ];
     let mut capacities = Vec::new();
     solver
@@ -850,16 +778,8 @@ fn coupled_doorway_thermal_hot_loop_allocates_nothing_in_steady_state() {
     let mut solver = n_zone_doorway_solver(&env, dt_s, &caps, 20.0, Some(0.5), chain_doorways(2));
     let ports = n_zone_ports(2);
     let requests = [
-        IdealCapacityRequest {
-            zone: ZoneId(1),
-            target_c: 22.0,
-            cooling_band_c: Some(26.0),
-        },
-        IdealCapacityRequest {
-            zone: ZoneId(2),
-            target_c: 20.0,
-            cooling_band_c: Some(25.0),
-        },
+        IdealCapacityRequest::band(ZoneId(1), 22.0, 26.0),
+        IdealCapacityRequest::band(ZoneId(2), 20.0, 25.0),
     ];
     let mut capacities = Vec::with_capacity(2);
     let mut out = DomainUpdate::empty(hares_types::THERMAL);
@@ -1029,16 +949,8 @@ fn simultaneous_ideal_targets_include_multi_zone_floor_buoyancy_projection() {
     let mut ports = n_zone_ports(2);
     solver.prepare_inputs(&ports, &env).unwrap();
     let requests = [
-        IdealCapacityRequest {
-            zone: ZoneId(1),
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZoneId(2),
-            target_c: 24.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZoneId(1), 22.0),
+        IdealCapacityRequest::fixed(ZoneId(2), 24.0),
     ];
     let mut capacities = Vec::new();
     solver
@@ -1110,21 +1022,9 @@ fn doorway_snapshot_round_trips_mixing_and_rebuilds_operator_for_direct_ideal_so
     assert_eq!(restored.snapshot_state(), snapshot);
 
     let requests = [
-        IdealCapacityRequest {
-            zone: ZoneId(1),
-            target_c: 22.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZoneId(2),
-            target_c: 20.0,
-            cooling_band_c: None,
-        },
-        IdealCapacityRequest {
-            zone: ZoneId(3),
-            target_c: 21.0,
-            cooling_band_c: None,
-        },
+        IdealCapacityRequest::fixed(ZoneId(1), 22.0),
+        IdealCapacityRequest::fixed(ZoneId(2), 20.0),
+        IdealCapacityRequest::fixed(ZoneId(3), 21.0),
     ];
     let mut continuous_caps = Vec::new();
     let mut restored_caps = Vec::new();
@@ -1209,6 +1109,360 @@ fn doorway_snapshot_rejects_malformed_mixing_atomically() {
             solver.snapshot_state(),
             before,
             "a rejected doorway restore must leave the solver unchanged"
+        );
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the doorway fixture takes the solver geometry, weather, recovery, and topology as independent test inputs"
+)]
+fn scheduled_ventilation_doorway_solver(
+    env: &EnvironmentState,
+    dt_s: f64,
+    capacitances: &[f64],
+    ua_ext_w_k: f64,
+    infiltration_ach: f64,
+    flow_m3_s: f64,
+    recovery: f64,
+    multi_zone: bool,
+    initial_temp_c: f64,
+) -> ThermalSolver {
+    use hares_envelope::VentilationFlowModel;
+    use hares_envelope::thermal_solver::MechanicalVentilationParams;
+
+    let n = capacitances.len();
+    let mut a_c = DMatrix::zeros(n, n);
+    let mut b_c = DMatrix::zeros(n, n + 1);
+    for (i, &c) in capacitances.iter().enumerate() {
+        a_c[(i, i)] = -ua_ext_w_k / c;
+        b_c[(i, 0)] = ua_ext_w_k / c;
+        b_c[(i, i + 1)] = 1.0 / c;
+    }
+    let mapping = OutputMapping {
+        output_count: n,
+        node_to_output: (0..n).map(|i| (i, i, 1.0)).collect(),
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, dt_s, &mapping)
+        .expect("base model must be stable");
+
+    let density = hares_physics::air_properties::moist_air_density_kg_m3(
+        101_325.0,
+        env.weather.outdoor_temp_c,
+        env.weather.outdoor_humidity_ratio,
+    );
+    let factor = MechanicalVentilationParams::forced_sensible_factor_for(true, recovery);
+    let unrecovered = density * flow_m3_s * hares_physics::constants::CP_DRY_AIR_J_KG_K;
+    let g_fan = unrecovered * factor;
+    let mut a_v = a_c.clone();
+    a_v[(0, 0)] -= g_fan / capacitances[0];
+    let mut b_v = b_c.clone();
+    b_v[(0, 0)] += g_fan / capacitances[0];
+    let flow_models = vec![VentilationFlowModel {
+        flow_m3_s,
+        forced_conductance_w_k: g_fan,
+        unrecovered_conductance_w_k: unrecovered,
+        model: StateSpaceModel::from_continuous(&a_v, &b_v, dt_s, &mapping)
+            .expect("scheduled flow variant must be stable"),
+    }];
+    let wiring = StateSpaceWiring {
+        zone_state_indices: (0..n).map(|i| (ZoneId(i as u16 + 1), i)).collect(),
+        zone_output_indices: (0..n).map(|i| (ZoneId(i as u16 + 1), i)).collect(),
+        zone_sensible_input_indices: (0..n).map(|i| (ZoneId(i as u16 + 1), i + 1)).collect(),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: (0..n)
+            .map(|i| (ZoneId(i as u16 + 1), capacitances[i]))
+            .collect(),
+        node_capacitances: (0..n)
+            .map(|i| (hares_envelope::NodeId(i as u32), capacitances[i]))
+            .collect(),
+        node_index: (0..n)
+            .map(|i| (hares_envelope::NodeId(i as u32), i))
+            .collect(),
+        ..Default::default()
+    };
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZoneId(1),
+        infiltration: (0..n)
+            .map(|i| {
+                (
+                    ZoneId(i as u16 + 1),
+                    InfiltrationMethod::Ach {
+                        ach: infiltration_ach,
+                    },
+                )
+            })
+            .collect(),
+        ventilation: MechanicalVentilationParams {
+            flow_schedule_col: Some(0),
+            flow_models,
+            balanced: true,
+            sensible_recovery_efficiency: recovery,
+            ..MechanicalVentilationParams::default()
+        },
+        doorways: chain_doorways(n),
+        multi_zone,
+        ..ThermalSolverConfig::new(ZoneId(1))
+    };
+    ThermalSolver::new(model, wiring, config, dt_s, env, initial_temp_c)
+        .expect("scheduled ventilation doorway solver constructs")
+}
+
+#[test]
+fn ventilation_recovery_update_invalidates_doorway_operator_for_direct_ideal_solve() {
+    let dt_s = 900.0;
+    let flow_m3_s = 0.2;
+    let mut env = two_zone_env(26.0, 18.0, 0.0);
+    env.time_res = chrono::Duration::seconds(900);
+    env.domains.schedule.payload_mut().push(flow_m3_s);
+    let ports = n_zone_ports(2);
+    let caps = [547_000.0, 547_000.0];
+    let requests = [
+        IdealCapacityRequest::fixed(ZoneId(1), 22.0),
+        IdealCapacityRequest::fixed(ZoneId(2), 20.0),
+    ];
+
+    let mut reference = scheduled_ventilation_doorway_solver(
+        &env, dt_s, &caps, 43.0, 0.5, flow_m3_s, 0.6, true, 24.0,
+    );
+    reference
+        .prepare_inputs(&ports, &env)
+        .expect("reference prepare");
+    let mut reference_caps = Vec::new();
+    reference
+        .solve_ideal_capacities_for_targets(&requests, &mut reference_caps)
+        .expect("reference ideal solve");
+
+    let mut live = scheduled_ventilation_doorway_solver(
+        &env, dt_s, &caps, 43.0, 0.5, flow_m3_s, 0.0, true, 24.0,
+    );
+    live.prepare_inputs(&ports, &env).expect("live prepare");
+    let mut first_caps = Vec::new();
+    live.solve_ideal_capacities_for_targets(&requests, &mut first_caps)
+        .expect("initial ideal solve");
+    live.set_ventilation_recovery(0.6, 0.0)
+        .expect("recovery update");
+    let mut live_caps = Vec::new();
+    live.solve_ideal_capacities_for_targets(&requests, &mut live_caps)
+        .expect("post-update ideal solve");
+
+    let max_diff = reference_caps
+        .iter()
+        .zip(&live_caps)
+        .map(|((_, a), (_, b))| (a - b).abs())
+        .fold(0.0_f64, f64::max);
+    assert!(
+        max_diff <= 1e-6,
+        "ventilation recovery update must invalidate the cached doorway operator: \
+         {live_caps:?} vs {reference_caps:?} (max diff {max_diff} W)"
+    );
+}
+
+#[test]
+fn doorway_snapshot_restore_with_changed_recovery_reproduces_direct_ideal_solve() {
+    let dt_s = 60.0;
+    let flow_m3_s = 0.4731;
+    let mut env = zone_chain_env(3, &[24.0, 10.0, 10.0], dt_s, &[0.008; 3]);
+    env.domains.schedule.payload_mut().push(flow_m3_s);
+    let ports = n_zone_ports(3);
+    let caps = [129_262.0; 3];
+
+    let mut source = scheduled_ventilation_doorway_solver(
+        &env, dt_s, &caps, 43.0, 0.0, flow_m3_s, 0.75, false, 21.0,
+    );
+    source.prepare_inputs(&ports, &env).expect("source prepare");
+    let snapshot = source.snapshot_state();
+    assert_eq!(snapshot.active_flow_model, Some(0), "fan variant selected");
+    assert!(
+        snapshot
+            .last_mixing
+            .iter()
+            .any(|record| record.h_mix_w_k > 0.0),
+        "fixture must carry active doorway mixing"
+    );
+
+    let mut target = scheduled_ventilation_doorway_solver(
+        &env, dt_s, &caps, 43.0, 0.0, flow_m3_s, 0.0, false, 21.0,
+    );
+    target.restore_state(&snapshot).expect("restore succeeds");
+
+    let requests = [
+        IdealCapacityRequest::fixed(ZoneId(1), 22.0),
+        IdealCapacityRequest::fixed(ZoneId(2), 20.0),
+        IdealCapacityRequest::fixed(ZoneId(3), 21.0),
+    ];
+    let mut source_caps = Vec::new();
+    let mut target_caps = Vec::new();
+    source
+        .solve_ideal_capacities_for_targets(&requests, &mut source_caps)
+        .expect("source ideal solve");
+    target
+        .solve_ideal_capacities_for_targets(&requests, &mut target_caps)
+        .expect("target ideal solve");
+
+    for ((zone_a, cap_a), (zone_b, cap_b)) in target_caps.iter().zip(&source_caps) {
+        assert_eq!(zone_a, zone_b);
+        assert_eq!(
+            cap_a.to_bits(),
+            cap_b.to_bits(),
+            "restored direct ideal solve differs for {zone_a:?}: {cap_a} vs {cap_b}"
+        );
+    }
+}
+
+#[test]
+fn complementary_heating_and_cooling_targets_merge_into_a_comfort_band() {
+    let env = two_zone_env(20.0, 26.0, 10.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let prepare = || {
+        let mut solver = build_two_zone_solver(&env, 20.0, config.clone());
+        solver
+            .prepare_inputs(&two_zone_ports(), &env)
+            .expect("prepare succeeds");
+        solver
+    };
+
+    let mut split = prepare();
+    let split_requests = [
+        IdealCapacityRequest::heating(ZONE1, 22.0),
+        IdealCapacityRequest::cooling(ZONE1, 26.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
+    ];
+    let mut split_caps = Vec::new();
+    split
+        .solve_ideal_capacities_for_targets(&split_requests, &mut split_caps)
+        .expect("complementary targets merge");
+
+    let mut band = prepare();
+    let band_requests = [
+        IdealCapacityRequest::band(ZONE1, 22.0, 26.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
+    ];
+    let mut band_caps = Vec::new();
+    band.solve_ideal_capacities_for_targets(&band_requests, &mut band_caps)
+        .expect("explicit band solves");
+    assert_eq!(split_caps.len(), 2);
+    for ((split_zone, split_capacity), (band_zone, band_capacity)) in
+        split_caps.iter().zip(&band_caps)
+    {
+        assert_eq!(split_zone, band_zone);
+        assert!(
+            (split_capacity - band_capacity).abs() < 1e-9,
+            "merged heating+cooling band must match the explicit band: {split_caps:?} vs {band_caps:?}"
+        );
+    }
+
+    let mut dedup = prepare();
+    let duplicate_requests = [
+        IdealCapacityRequest::band(ZONE1, 22.0, 26.0),
+        IdealCapacityRequest::heating(ZONE1, 22.0),
+        IdealCapacityRequest::cooling(ZONE1, 26.0),
+    ];
+    let mut caps = Vec::new();
+    dedup
+        .solve_ideal_capacities_for_targets(&duplicate_requests, &mut caps)
+        .expect("single bounds equal to band bounds dedupe");
+    assert_eq!(caps.len(), 1);
+}
+
+#[test]
+fn conflicting_or_inverted_ideal_targets_fail_closed() {
+    let env = two_zone_env(20.0, 26.0, 10.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, 20.0, config);
+    solver
+        .prepare_inputs(&two_zone_ports(), &env)
+        .expect("prepare succeeds");
+    let mut caps = Vec::new();
+
+    let same_axis = [
+        IdealCapacityRequest::heating(ZONE1, 22.0),
+        IdealCapacityRequest::heating(ZONE1, 24.0),
+    ];
+    let err = solver
+        .solve_ideal_capacities_for_targets(&same_axis, &mut caps)
+        .expect_err("two different heating targets must fail closed");
+    assert!(
+        matches!(err, ThermalSolverError::ConflictingIdealCapacityTargets { zone, .. } if zone == ZONE1),
+        "unexpected error: {err}"
+    );
+
+    let inverted = [
+        IdealCapacityRequest::heating(ZONE1, 26.0),
+        IdealCapacityRequest::cooling(ZONE1, 22.0),
+    ];
+    let err = solver
+        .solve_ideal_capacities_for_targets(&inverted, &mut caps)
+        .expect_err("an inverted complementary band must fail closed");
+    assert!(
+        matches!(err, ThermalSolverError::InvalidIdealCapacityBand { zone, heating_c, cooling_c } if zone == ZONE1 && heating_c == 26.0 && cooling_c == 22.0),
+        "unexpected error: {err}"
+    );
+
+    let fixed_conflict = [
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::heating(ZONE1, 22.0),
+    ];
+    let err = solver
+        .solve_ideal_capacities_for_targets(&fixed_conflict, &mut caps)
+        .expect_err("a fixed target conflicting with a single bound must fail closed");
+    assert!(
+        matches!(err, ThermalSolverError::ConflictingIdealCapacityTargets { zone, .. } if zone == ZONE1),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn one_sided_targets_float_without_artificial_cooling_or_heating() {
+    let env = two_zone_env(25.0, 25.0, 10.0);
+    let ports = two_zone_ports();
+    let joint_config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut joint = build_two_zone_solver(&env, 25.0, joint_config);
+    joint.prepare_inputs(&ports, &env).expect("prepare");
+    for request in [
+        IdealCapacityRequest::heating(ZONE1, 22.0),
+        IdealCapacityRequest::cooling(ZONE1, 26.0),
+    ] {
+        let mut caps = Vec::new();
+        joint
+            .solve_ideal_capacities_for_targets(&[request], &mut caps)
+            .expect("one-sided solve succeeds");
+        assert_eq!(
+            caps[0].1, 0.0,
+            "{request:?} must stay inactive above/below its bound"
+        );
+    }
+
+    let single_config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut single = build_two_zone_solver(&env, 25.0, single_config);
+    single.prepare_inputs(&ports, &env).expect("prepare");
+    for request in [
+        IdealCapacityRequest::heating(ZONE1, 22.0),
+        IdealCapacityRequest::cooling(ZONE1, 26.0),
+    ] {
+        let mut caps = Vec::new();
+        single
+            .solve_ideal_capacities_for_targets(&[request], &mut caps)
+            .expect("single-zone one-sided solve succeeds");
+        assert_eq!(
+            caps[0].1, 0.0,
+            "{request:?} must clamp the wrong-direction scalar capacity to zero"
         );
     }
 }

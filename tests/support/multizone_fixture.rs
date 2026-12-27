@@ -156,7 +156,7 @@ zone_key = "living"
 
 [[zone_loads]]
 load = "Electric Resistance Water Heater"
-zone_key = "living"
+zone_key = "bedroom"
 
 [[occupancy]]
 zone_key = "living"

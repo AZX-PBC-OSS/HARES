@@ -265,20 +265,19 @@ variant per distinct non-zero rate in the schedule's table, built with that
 rate's sensible conductance folded into the continuous matrices on the zone
 air row (and its outdoor driving column) before discretization. The step
 selects the variant by the schedule's per-step read and the full-column
-Woodbury coupling carries only the residual (the operating density's ratio
-and the infiltration and natural-ventilation shares); without the variant the
+Woodbury coupling carries only the residual (the recovery offset, the
+operating density's ratio, and the infiltration and natural-ventilation
+shares); without the variant the
 surface nodes' within-step dynamics would integrate against a fan-free air
 node and the mass's night-purge discharge would be lost (BESTEST 950's
-documented failure mode). A live ventilation recovery or balance change
-re-discretizes every variant from the base continuous matrices using the
-retained unrecovered flow conductance basis (construction-time operating
-density times flow and heat capacity) times the current sensible factor. The
-basis remains available when full initial recovery makes the baked
-conductance zero and later bypass or defrost restores part of it. The update
-refreshes the precomputed zone exchange rows, floor
-buoyancy variant responses, exterior skin-damping gate, and Kiva interface
-weights without replacing the live state or ground-domain soil state. See
-`docs/PHYSICS_DECISIONS.md`, "The scheduled
+documented failure mode). Every variant is discretized once at the
+recovery-independent unrecovered conductance (construction-time operating
+density times flow and heat capacity), so construction, live recovery
+updates, and snapshot restore share the same variant matrices. Recovery
+effectiveness (`-eta * g_vent`) rides the full-column Woodbury coupling,
+which a live recovery or balance change updates in place without
+re-discretizing the variants or replacing the live state or ground-domain
+soil state. See `docs/PHYSICS_DECISIONS.md`, "The scheduled
 ventilation flow's conductance joins the discretized RC model".
 
 ### Input Application Order
@@ -690,8 +689,8 @@ allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
 prepare port input vector, late-arrival delta, non-port environmental
 zone-column injection, input phase, sorted step-start doorway mixing records,
-and sorted per-zone mechanical ventilation flows all travel in
-`ThermalSnapshot` schema `11`, so a restored
+sorted per-zone mechanical ventilation flows, and the live roster's shared
+balance and direction all travel in `ThermalSnapshot` schema `11`, so a restored
 `Prepared` or `Integrated` snapshot solves bit-identically to the live run
 without a fresh prepare; the doorway operator factorization is rebuilt on
 restore rather than serialized.
@@ -711,8 +710,10 @@ not committed thermal state.
 
 `autosize_design_day_heating` and `autosize_design_day_cooling` run a
 two-warmup-day plus one-recording-day simulation on a scratch copy of the
-solver. Single-zone dwellings take the untouched scalar loop and return the
-same capacity bit-for-bit. Multi-zone dwellings call
+solver. Single-zone dwellings keep the scalar loop and axis-fraction
+scaling. Parsed space- and building-level Manual J internal gains now feed
+cooling sizing; other single-zone inputs return the same capacity bit-for-bit.
+Multi-zone dwellings call
 `autosize_design_day_heating_multizone` / `autosize_design_day_cooling_multizone`
 with every conditioned zone target: the coupled `K x K` ideal-capacity solve
 holds all targets at their design setpoints simultaneously while unrequested
@@ -743,14 +744,14 @@ Populated by tracking u-vector sums before/after each application phase:
 | `port_shortwave_w`     | Sum of equipment port short-wave contributions |
 | `hvac_heating_w`       | HvacHeating category from thermal accumulator |
 | `hvac_cooling_w`       | HvacCooling category from thermal accumulator |
-| `residual_ideal_hvac_w` | Signed ResidualIdealHvac category from the indoor-zone accumulator, excluded from physical HVAC delivery |
+| `residual_ideal_hvac_w` | Signed ResidualIdealHvac category from the indoor-zone accumulator on single-zone, or conditioned-zone accumulators on multi-zone, excluded from physical HVAC delivery |
 | `internal_gain_w`      | InternalGain category from thermal accumulator: convective, radiant and short-wave |
 | `jacket_loss_w`        | JacketLoss category summed across all zone accumulators |
-| `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator |
+| `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator on single-zone, or conditioned-zone accumulators on multi-zone |
 | `duct_loss_w`          | Active-direction DuctLoss diagnostic summed per zone, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling) |
 | `infiltration_by_zone` | Per-zone infiltration sensible at `T_z^{n+1}` |
 | `interior_lwr_by_zone` | Per-zone interior LWR from accumulation       |
-| `by_zone` | Sorted per-zone wall/floor/roof/window/internal-mass/interzone, infiltration, ventilation, interior-LWR, internal-gain, HVAC, and air-balance-residual records; the legacy fields mirrored by these records are single-zone indoor aliases or multi-zone sums |
+| `by_zone` | Sorted per-zone wall/floor/roof/window/internal-mass/interzone, infiltration, ventilation, interior-LWR, internal-gain, HVAC, and air-balance-residual records; the legacy fields mirrored by these records are single-zone indoor aliases, or multi-zone sums over the conditioned zones only when the solver was built with a conditioned-zone list |
 
 Accessible via `solver.component_gains()`.
 

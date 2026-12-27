@@ -510,6 +510,7 @@ impl Equipment for IdentityFixtureEquipment {
             ports.accumulate(&hares_types::PortContribution::Humidity {
                 zone,
                 moisture_mass_flow_kg_s: 1.0e-4,
+                paired_latent_gain_w: 0.0,
             })?;
         }
         if self.electric_load_kw > 0.0 {

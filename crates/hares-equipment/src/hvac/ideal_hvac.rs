@@ -717,6 +717,7 @@ impl IdealHvac {
                 ports.accumulate(&PortContribution::Humidity {
                     zone,
                     moisture_mass_flow_kg_s,
+                    paired_latent_gain_w: latent_w,
                 })?;
             }
         }
