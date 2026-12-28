@@ -64,8 +64,8 @@ fn run_single_case(case: &BestestCase) {
             Some(pinned) => failures.push(format!(
                 "case={} metric={} moved off its explicit-material zero-ULP pin: \
                  expected 0x{pinned:016x} ({}), got 0x{bits:016x} ({}). \
-                 Re-measure the pin deliberately only when exterior or ground \
-                 physics change.",
+                 Re-measure the pin deliberately only with a measured solver or physics \
+                 change.",
                 case.id,
                 metric,
                 f64::from_bits(pinned),
@@ -141,74 +141,76 @@ fn run_single_case(case: &BestestCase) {
 /// Cases 195 and 395 carry no active column coupling, so they are structural
 /// zero-column-coupling controls. The current pins are measured after the
 /// unified two-sided StarMesh Schur/Norton interior TARP convection
-/// projection and the Section 7 BESTEST conformance corrections (raised floor
+/// projection, the Section 7 BESTEST conformance corrections (raised floor
 /// exposed to outdoor air with zero underside solar and wind, non-leap 2023
 /// 8760-step year, underfloor insulation 0/0, Rough roof/wall/floor texture,
-/// and Table A1-1 site metadata 1650 m / 39.833 / -104.6509). Re-measure a
-/// pin only with a measured cause.
+/// and Table A1-1 site metadata 1650 m / 39.833 / -104.6509), and the
+/// exact-T^4 interior longwave with dynamic ISO 15099 window interior
+/// convection projection and cache-independent replay-miss solves.
+/// Re-measure a pin only with a measured cause.
 fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
         // Case 600
-        ("600", AnnualHeatingLoadKwh) => 0x40b1a2aee5ebbe50,
-        ("600", AnnualCoolingLoadKwh) => 0x40b74b244670fbf8,
-        ("600", AnnualHeatingEnergyKwh) => 0x40b1a2aee5ebbe50,
-        ("600", PeakZoneTempC) => 0x403b000000019bb8,
-        ("600", MinZoneTempC) => 0x4033fffffffe6979,
+        ("600", AnnualHeatingLoadKwh) => 0x40b15245a047497c,
+        ("600", AnnualCoolingLoadKwh) => 0x40b7345a63209ea8,
+        ("600", AnnualHeatingEnergyKwh) => 0x40b15245a047497c,
+        ("600", PeakZoneTempC) => 0x403b000000004207,
+        ("600", MinZoneTempC) => 0x4033fffffffe9e96,
         // Case 900
-        ("900", AnnualHeatingLoadKwh) => 0x409c83e257707b92,
-        ("900", AnnualCoolingLoadKwh) => 0x40a2ead0e5978c0a,
-        ("900", AnnualHeatingEnergyKwh) => 0x409c83e257707b92,
-        ("900", PeakZoneTempC) => 0x403b000000014573,
-        ("900", MinZoneTempC) => 0x4033fffffffeb911,
+        ("900", AnnualHeatingLoadKwh) => 0x409ba04ef93ae0a8,
+        ("900", AnnualCoolingLoadKwh) => 0x40a30f102882f760,
+        ("900", AnnualHeatingEnergyKwh) => 0x409ba04ef93ae0a8,
+        ("900", PeakZoneTempC) => 0x403b000000043060,
+        ("900", MinZoneTempC) => 0x4033fffffffd2485,
         // Case 600FF
         ("600FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("600FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("600FF", PeakZoneTempC) => 0x4050d4a6ec480f86,
-        ("600FF", MinZoneTempC) => 0xc02ac64cab4c4c24,
+        ("600FF", PeakZoneTempC) => 0x4050c133c126a7a3,
+        ("600FF", MinZoneTempC) => 0xc02a2b9599acaef4,
         // Case 900FF
         ("900FF", AnnualHeatingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualCoolingLoadKwh) => 0x0000000000000000,
         ("900FF", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("900FF", PeakZoneTempC) => 0x404669d39248ed13,
-        ("900FF", MinZoneTempC) => 0x3fdb570275223618,
+        ("900FF", PeakZoneTempC) => 0x4046696a12750667,
+        ("900FF", MinZoneTempC) => 0x3fe8bd4dbb35c6b7,
         // Case 640
-        ("640", AnnualHeatingLoadKwh) => 0x40a5fd1bc58fc6fb,
-        ("640", AnnualCoolingLoadKwh) => 0x40b65a1da7e1b75c,
-        ("640", AnnualHeatingEnergyKwh) => 0x40a5fd1bc58fc6fb,
-        ("640", PeakZoneTempC) => 0x403b000000019ab4,
-        ("640", MinZoneTempC) => 0x4023fffffffcd034,
+        ("640", AnnualHeatingLoadKwh) => 0x40a5768c25a1a316,
+        ("640", AnnualCoolingLoadKwh) => 0x40b646f61f612d4f,
+        ("640", AnnualHeatingEnergyKwh) => 0x40a5768c25a1a316,
+        ("640", PeakZoneTempC) => 0x403b000000008c97,
+        ("640", MinZoneTempC) => 0x4023ffffffffb253,
         // Case 650
         ("650", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("650", AnnualCoolingLoadKwh) => 0x40b30bbf1446897c,
+        ("650", AnnualCoolingLoadKwh) => 0x40b2faded26a2aec,
         ("650", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("650", PeakZoneTempC) => 0x4041d2a4b4f1be22,
-        ("650", MinZoneTempC) => 0xc032338ad9c42394,
+        ("650", PeakZoneTempC) => 0x4041d3836763f927,
+        ("650", MinZoneTempC) => 0xc0322a41357ee4e1,
         // Case 950
         ("950", AnnualHeatingLoadKwh) => 0x0000000000000000,
-        ("950", AnnualCoolingLoadKwh) => 0x4086017a64a5093a,
+        ("950", AnnualCoolingLoadKwh) => 0x4085c4ee0db5f83e,
         ("950", AnnualHeatingEnergyKwh) => 0x0000000000000000,
-        ("950", PeakZoneTempC) => 0x40412bc5314c0953,
-        ("950", MinZoneTempC) => 0xc02b34fa2d7051d9,
+        ("950", PeakZoneTempC) => 0x40412c7ee26ee3b5,
+        ("950", MinZoneTempC) => 0xc02b2e3ca907ef16,
         // Case 195
-        ("195", AnnualHeatingLoadKwh) => 0x40afcb216b120f4e,
-        ("195", AnnualCoolingLoadKwh) => 0x4082c01e80dcbe87,
-        ("195", AnnualHeatingEnergyKwh) => 0x40afcb216b120f4e,
-        ("195", PeakZoneTempC) => 0x403400000001c51a,
-        ("195", MinZoneTempC) => 0x4033fffffffe34f4,
+        ("195", AnnualHeatingLoadKwh) => 0x40afca6d0d9c10a8,
+        ("195", AnnualCoolingLoadKwh) => 0x4082c0a6a287db8b,
+        ("195", AnnualHeatingEnergyKwh) => 0x40afca6d0d9c10a8,
+        ("195", PeakZoneTempC) => 0x4034000000005c78,
+        ("195", MinZoneTempC) => 0x4033fffffffe51a9,
         // Case 395
-        ("395", AnnualHeatingLoadKwh) => 0x40b21de6490d3c62,
-        ("395", AnnualCoolingLoadKwh) => 0x402569f085ae4e51,
-        ("395", AnnualHeatingEnergyKwh) => 0x40b21de6490d3c62,
-        ("395", PeakZoneTempC) => 0x403b00000001a5fe,
-        ("395", MinZoneTempC) => 0x4033fffffffe47c9,
+        ("395", AnnualHeatingLoadKwh) => 0x40b21d55cb7a8bea,
+        ("395", AnnualCoolingLoadKwh) => 0x402575a96be5050b,
+        ("395", AnnualHeatingEnergyKwh) => 0x40b21d55cb7a8bea,
+        ("395", PeakZoneTempC) => 0x403b000000002c31,
+        ("395", MinZoneTempC) => 0x4033ffffffffbfa0,
         // Case 920
-        ("920", AnnualHeatingLoadKwh) => 0x40ab58fc18f801b0,
-        ("920", AnnualCoolingLoadKwh) => 0x40a5d0a51987906f,
-        ("920", AnnualHeatingEnergyKwh) => 0x40ab58fc18f801b0,
-        ("920", PeakZoneTempC) => 0x403b00000001412c,
-        ("920", MinZoneTempC) => 0x4033fffffffeb978,
+        ("920", AnnualHeatingLoadKwh) => 0x40aaa79a54c708ae,
+        ("920", AnnualCoolingLoadKwh) => 0x40a5d2a1f7e0011f,
+        ("920", AnnualHeatingEnergyKwh) => 0x40aaa79a54c708ae,
+        ("920", PeakZoneTempC) => 0x403b0000000217ad,
+        ("920", MinZoneTempC) => 0x4033fffffffc1875,
         _ => return None,
     })
 }
@@ -217,33 +219,18 @@ fn zero_ulp_pin(case_id: &str, metric: BestestMetric) -> Option<u64> {
 /// here and locked to its measured value within +/-1 percent; in-band metrics
 /// are enforced strictly by their ASHRAE 140 bands.
 ///
-/// Re-measured after the Section 7 BESTEST conformance corrections: Case 600
-/// heating 4514.68 is above the 4504 ceiling, Case 640 heating energy 2814.55
-/// above the 2682 ceiling, Case 900 heating 1824.97 above the 1814 ceiling,
-/// and Case 900FF minimum 0.42719 below the 0.6 floor. Case 195 cooling
-/// 600.01 kWh and Case 950 cooling 704.18 kWh moved inside their B8 bands and
-/// carry no drift baseline. No band, tolerance, or assertion was widened.
+/// Re-measured after the exact-T^4 interior longwave with dynamic ISO 15099
+/// window interior convection projection: only Case 640 heating energy
+/// 2747.27 sits above the 2682 ceiling; Case 600 heating 4434.27 and Case
+/// 900 heating 1768.08 moved inside their B8 bands, and Case 900FF minimum
+/// 0.77311 moved inside [0.6, 2.2]. No band, tolerance, or assertion was
+/// widened.
 fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
     use BestestMetric::*;
     Some(match (case_id, metric) {
-        // 600: heating 4514.68 vs band [3993, 4504], over the ceiling after
-        // the Section 7 conformance corrections (Rough roof, raised floor,
-        // full 8760-step year, site 1650 m pressure, underfloor 0/0 mass).
-        ("600", AnnualHeatingLoadKwh) => 4514.683195814097,
-        // 640: heating energy 2814.55 vs band [2403, 2682], over the ceiling;
-        // cooling 5722.12 has no B8 cooling band.
-        ("640", AnnualHeatingEnergyKwh) => 2814.554241650619,
-        // 900: heating 1824.97 vs band [1379, 1814], over the ceiling after
-        // the same Section 7 conformance corrections.
-        ("900", AnnualHeatingLoadKwh) => 1824.971036679785,
-        // 900FF: minimum 0.427 vs band [0.6, 2.2], below the floor after the
-        // Section 7 conformance corpus: the raised floor and underfloor 0/0
-        // mass with their interaction moved the minimum from 0.639857 to
-        // 0.427186 C, with small Rough-roof and Table A1-1 site offsets; the
-        // 2023 non-leap 8760-step horizon has 0.000000 K effect on it (the
-        // minimum falls at 2023-02-09T06:00, and the peak difference is
-        // horizon/start-year related).
-        ("900FF", MinZoneTempC) => 0.42718564452010943,
+        // 640: heating energy 2747.27 vs band [2403, 2682], over the ceiling;
+        // cooling 5702.96 has no B8 cooling band.
+        ("640", AnnualHeatingEnergyKwh) => 2747.2737246047573,
         _ => return None,
     })
 }
@@ -306,12 +293,10 @@ fn annex_a3_acceptance_contract_is_selected() {
 // 140-2023 Annex B8 Table B8-1), annual cooling load [5432, 6162] kWh
 // (Table B8-2).
 //
-// Annual cooling sits inside its band; annual heating (4514.68 kWh) sits
-// just above the 4504 ceiling on the conformant fixture and is locked to the
-// measured drift baseline.
+// Both annual rows sit inside their bands on zero-ULP pins: cooling
+// 5940.35 kWh and heating 4434.27 kWh.
 #[test]
-// Drift lock: band deviations are locked at measured baselines
-// (±1%), see `drift_baseline`.
+// Zero-ULP pin: see `zero_ulp_pin`.
 fn bestest_case_600() {
     let case = core_cases().into_iter().find(|c| c.id == "600").unwrap();
     run_single_case(&case);
@@ -327,11 +312,10 @@ fn bestest_case_600() {
 // Reference bands from ASHRAE 140-2023 Annex B8: annual heating load
 // [1379, 1814] kWh (Table B8-1), annual cooling load [2267, 2714] kWh
 // (Table B8-2). ASHRAE 140 bands are published oracles and must NOT be
-// widened; annual cooling sits inside its band and annual heating
-// (1824.97 kWh) sits just above the 1814 ceiling on the conformant fixture,
-// locked to the measured drift baseline.
+// widened; both annual rows sit inside their bands on zero-ULP pins:
+// heating 1768.08 kWh and cooling 2439.53 kWh.
 #[test]
-// Drift lock: see `drift_baseline`.
+// Zero-ULP pin: see `zero_ulp_pin`.
 fn bestest_case_900() {
     let case = core_cases().into_iter().find(|c| c.id == "900").unwrap();
     run_single_case(&case);
@@ -350,10 +334,10 @@ fn bestest_case_900() {
 // temperature [62.4, 68.4]°C, minimum zone temperature [-13.8, -9.9]°C
 // (ASHRAE 140-2023 Annex B8 Table B8-5).
 //
-// Peak 67.32 C and minimum -13.39 C both sit inside their bands on zero-ULP
+// Peak 67.02 C and minimum -13.09 C both sit inside their bands on zero-ULP
 // pins.
 #[test]
-// Drift lock: see `drift_baseline`.
+// Zero-ULP pin: see `zero_ulp_pin`.
 fn bestest_case_600ff() {
     let case = core_cases().into_iter().find(|c| c.id == "600FF").unwrap();
     run_single_case(&case);
@@ -378,16 +362,13 @@ fn bestest_case_600ff() {
 // internal gains use the standard's radiant fraction (ASHRAE 140-2017
 // Addendum a Section 5.2.1.7: 60% radiative, 40% convective), glazed walls
 // assemble their material layers at net opaque area, and outdoor windows
-// use the live site exterior convection and longwave balance. Peak 44.83 C
-// sits inside its B8 band on its zero-ULP pin; the minimum 0.427 C sits below
-// the 0.6 floor after the conformant Section 7 corpus (raised floor and
-// underfloor 0/0 mass with their interaction, plus small Rough-roof and
-// Table A1-1 site offsets; the 2023 non-leap 8760-step horizon has 0.000000 K
-// effect on the minimum, which falls at 2023-02-09T06:00, while the peak
-// difference is horizon/start-year related) and is locked to the measured
-// drift baseline.
+// use the live site exterior convection and longwave balance. Peak 44.82 C
+// and minimum 0.773 C both sit inside their B8 bands on zero-ULP pins after
+// the exact-T^4 interior longwave and dynamic ISO 15099 window interior
+// convection projection raised the minimum by 0.346 K from the 0.427 C
+// Section 7 conformant floor.
 #[test]
-// Drift lock: see `drift_baseline`.
+// Zero-ULP pin: see `zero_ulp_pin`.
 fn bestest_case_900ff() {
     let case = core_cases().into_iter().find(|c| c.id == "900FF").unwrap();
     run_single_case(&case);
@@ -408,8 +389,9 @@ fn bestest_case_900ff() {
 // response during recovery. Metric: annual heating energy [2403, 2682] kWh
 // (ASHRAE 140-2023 Annex B8 Table B8-1).
 //
-// Drift lock: the full-column airflow correction moved annual heating energy
-// above the band ceiling; see `drift_baseline`.
+// Drift lock: the exact-T^4 longwave and dynamic window convection projection
+// lowered annual heating energy to 2747.27 kWh, still above the 2682 ceiling;
+// see `drift_baseline`.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_640() {
@@ -419,9 +401,9 @@ fn bestest_case_640() {
 
 // Cases 920, 195 and 395: the fixtures and their ASHRAE 140-2023 Annex B8
 // bands are committed (`cases.rs`, `reference_bands.rs`), and the annual
-// band tests below run. Case 195 (heating 4069.565270, cooling 600.014894),
-// Case 395 (heating 4637.899552, cooling 10.706913) and Case 920 (heating
-// 3500.492378, cooling 2792.322460) all have both rows in band on their
+// band tests below run. Case 195 (heating 4069.212994, cooling 600.081365),
+// Case 395 (heating 4637.335136, cooling 10.729808) and Case 920 (heating
+// 3411.801428, cooling 2793.316344) all have both rows in band on their
 // zero-ULP pins. Both 195 and 395 are structural zero-column-coupling
 // controls. No band widened.
 
@@ -544,7 +526,7 @@ fn ideal_controller_holds_the_declared_heating_bound() {
 // Case 950: the fixture is committed, build-tracked (below), and the annual
 // band test runs. The scheduled-ventilation surface lands (Case 650 runs
 // against its bands, the surface's proof), and Case 950 (Case 650 with the
-// high-mass materials) runs its annual cooling load at 704.18 kWh inside
+// high-mass materials) runs its annual cooling load at 696.62 kWh inside
 // [586, 707] (ASHRAE 140-2023 Annex B8 Table B8-2), with the heating load
 // exactly zero. The case's divergence was the engine's airflow coupling
 // form: the mechanical ventilation's conductance rode only the zone air
@@ -936,10 +918,10 @@ fn case_600ff_zone_air_balance_residual_bounded() {
 
 /// ASHRAE 140-2023 Annex B8 Table B8-5 gives Case 900FF free-float zone
 /// temperature extremes [43.3, 46.0] C (peak) and [0.6, 2.2] C (minimum).
-/// The peak sits inside its band; the minimum sits below its band on the
-/// conformant raised-floor 8760-step fixture (0.427 C, locked to the measured
-/// drift baseline) and is the attribution study's residual. Both bands remain
-/// the unchanged published oracles.
+/// Both sit inside their unchanged bands on the exact-T^4 interior longwave
+/// and dynamic ISO 15099 window interior convection projection (peak
+/// 44.823550 C, minimum 0.773108 C). Both bands remain the unchanged
+/// published oracles.
 #[test]
 fn case_900ff_free_float_extremes_match_b8_bands_or_measured_baselines() {
     let case = core_cases()

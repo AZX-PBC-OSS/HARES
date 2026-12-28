@@ -7702,11 +7702,100 @@ differences rather than weakening a physics assertion:
   overnight mean 0.4315 -> 0.4523 C; the OCHRE side and window solar
   records are unchanged.
 
-The remaining out-of-band BESTEST rows stay on their unchanged measured
-drift baselines: Case 600 heating, Case 640 heating energy, Case 900
-heating, and Case 900FF minimum (0.427 C against the 0.6 floor; the
-conformant raised floor, underfloor 0/0 mass, and their interaction moved
-it from 0.639857 to 0.427186 C, with small Rough-roof and Table A1-1 site
-offsets, and the 2023 non-leap 8760-step horizon has 0.000000 K effect on
-the minimum at 2023-02-09T06:00; the accepted residual is an owned
-model-physics difference visible in the strict selection and drift lock).
+At that point the remaining out-of-band BESTEST rows stayed on their
+unchanged measured drift baselines: Case 600 heating, Case 640 heating
+energy, Case 900 heating, and Case 900FF minimum. The exact-T^4 interior
+longwave and dynamic ISO 15099 window convection decision below
+subsequently moved Case 600 heating, Case 900 heating, and Case 900FF
+minimum inside their bands; only Case 640 heating energy remains outside
+its band on the measured drift baseline.
+
+
+## The interior exchange projection uses exact-T^4 StarMesh longwave and dynamic ISO 15099 window convection
+
+The StarMesh A-matrix bakes interior radiation conductances linearised at
+293.15 K and the simple-window decomposition bakes one static interior
+film into each glass node. The production solver now reconstructs every
+conditioned interior RC surface and conditioned exterior window glass node
+from its construction-time floating-surface Schur map and injects the
+nonlinear delta per step in two ordered projections:
+
+- **Exact-T^4 interior longwave (L):** for each zone's area-and-emissivity
+  weighted StarMesh radiation enclosure (`InteriorRadiationEnclosure`),
+  the exact T^4 radiosity net flux `q_i = w_i sum_j(ea_j T_j^4) - ea_i
+  T_i^4` is evaluated at the reconstructed surface temperatures and
+  injected as the delta from the baked 293.15 K linearised flux. The
+  enclosure preserves the existing area-weighted topology and the
+  `EMISSIVITY_WINDOW = 0.84` glass edge; no uniform `T_ref` or `h_rad`
+  scaling and no ScriptF outdoor-driving-temperature arm is used. The
+  correction is solved to its fixed point with guarded Anderson(1) vector
+  acceleration and a 1e-9 W residual tolerance; invalid shapes or non-finite
+  temperatures fail closed or reject the construction metadata.
+- **Dynamic ISO 15099 window interior convection (W):** each conditioned
+  exterior window glass node receives one dedicated input column
+  (Norton weights from its floating-surface Schur map), and each step
+  evaluates the ISO 15099 section 8.3.2.2 interior natural-convection
+  coefficient at the reconstructed glass and zone-air temperatures, the
+  site pressure, the solved zone humidity ratio, the existing moist-air
+  density helper, and the dry-air/water-vapour specific-heat mixture. The
+  film uses the general window height (an explicit fixture height when
+  present, otherwise `NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M =
+  1.2192 m`; no BESTEST-only 2.0 m special) and applies the equal-and-
+  opposite delta from the static decomposition film. Window emissivity is
+  the unified 0.84 policy on both the U-factor decomposition and the
+  StarMesh edge.
+- **Combined ideal-capacity fold:** the conditioned-zone ideal capacity is
+  solved against the exact combined L+W and unified two-sided TARP
+  response so a delivered capacity lands the zone on the declared
+  thermostat bound. The opaque TARP reconstruction includes the window
+  glass-node sibling sources, so its backward-Euler flux closes at the
+  fully reconstructed final state on both uncoupled and Woodbury-coupled
+  paths. Design-day sizing uses the same fold against its scratch solver.
+  The pipeline defers the nonlinear projection from the pre-dispatch
+  prepare vector to the post-dispatch integrate phase. The capacity result
+  is cached for exact-key integrate replay; a replay miss invalidates that
+  result and solves cold, so a capacity solve's cache history cannot change
+  the delivered state. The hot path remains allocation-free. Restore
+  invalidates those result and warm caches before adopting the checkpoint's
+  thermal state, and a failed prepare or integrate restores the committed
+  pressure and humidity capture with the other rolled-back inputs. The
+  environment-aware restore seam
+  (`ThermalSolver::restore_state_with_environment`, used
+  by both dwelling checkpoint restore paths) rejects missing zones and
+  non-finite film inputs before mutation, then captures the staged
+  checkpoint site pressure and solved zone humidity before any
+  post-restore ideal-capacity solve, so dynamic window-film continuation
+  stays bitwise identical; a snapshot-only `restore_state` leaves those
+  environment inputs at construction-time values.
+- **Performance constraints:** all response columns, sensitivities,
+  geometry, enclosure coefficients, and scratch buffers are preallocated
+  at construction; the per-step path performs no heap allocation, no
+  schema or version change (`THERMAL_SNAPSHOT_SCHEMA_VERSION` 10,
+  `CHECKPOINT_VERSION` 41, `ENVELOPE_VERSION` 3), and the checkpoint
+  restore path stays bitwise identical.
+
+Measured on the ten active BESTEST fixtures (8760 hourly steps, exact annual
+values rounded here):
+
+| Case | Annual heating (kWh) | B8 band | Annual cooling (kWh) | B8 band | Peak/min (C) |
+| --- | ---: | --- | ---: | --- | --- |
+| 195 | 4069.212994 | [3951, 4217] in | 600.081365 | [592, 712] in | 20.00 / 20.00 |
+| 395 | 4637.335136 | [4565, 5145] in | 10.729808 | [4, 21] in | 27.00 / 20.00 |
+| 600 | 4434.271977 | [3993, 4504] in | 5940.353075 | [5432, 6162] in | 27.00 / 20.00 |
+| 600FF | 0 | [0, 0] in | 0 | [0, 0] in | 67.02 / -13.09 |
+| 640 | 2747.273725 (energy) | [2403, 2682] +65.27 over | 5702.961416 | no B8 cooling band | 27.00 / 10.00 |
+| 650 | 0 | [0, 0] in | 4858.870398 | [4186, 4945] in | 35.65 / -18.17 |
+| 900 | 1768.077123 | [1379, 1814] in | 2439.531559 | [2267, 2714] in | 27.00 / 20.00 |
+| 900FF | 0 | [0, 0] in | 0 | [0, 0] in | 44.82 / 0.77 |
+| 920 | 3411.801428 | [2956, 3607] in | 2793.316344 | [2549, 3128] in | 27.00 / 20.00 |
+| 950 | 0 | [0, 0] in | 696.616237 | [586, 707] in | 34.35 / -13.59 |
+
+Case 900FF minimum enters [0.6, 2.2] C at 0.773108 C (+0.173108 K margin);
+Case 600 heating and Case 900 heating enter their B8 bands; Case 640
+heating energy is the only remaining B8 residual (2747.274 kWh, +65.274
+over 2682) and keeps the heating disposition open. All 15 evaluated A3 rows are WITHIN, both A3 groups remain REFUSED only for the unchanged
+incomplete fixture set, 900C 2439.532 is inside [2350, 2600], 950C
+696.616 <= 707, R900 0.0760 < 0.0967, R600 0.0797 < 0.1921, and every
+default timestep-sweep metric stays within the unchanged 5 percent bound.
+The annual provenance sweep reports `1 passed`. No BESTEST band, drift
+tolerance, fixture U/SHGC, schema, or golden file was changed.

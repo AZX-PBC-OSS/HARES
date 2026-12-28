@@ -4209,3 +4209,64 @@ the references' differing scopes.
   `crates/hares-core/tests/multi_head_runtime.rs`,
   `crates/hares-core/tests/whole_step_allocation.rs`, and
   `crates/hares-core/src/dwelling/autosize.rs`.
+
+---
+
+## D-071: Interior longwave radiation is exact-T^4 on the StarMesh enclosure and window interior convection is dynamic ISO 15099
+
+- **Quantity:** how interior surface longwave exchange and conditioned
+  exterior window interior convection are evaluated per step.
+- **Reference behavior:** OCHRE uses an area-weighted linearised interior
+  radiation conductance and a frozen interior window film; the pre-change
+  HARES StarMesh baked its interior radiation conductances at 293.15 K and
+  its simple-window decomposition baked a static interior film into each
+  glass node. EnergyPlus uses the full surface T^4 radiosity balance and
+  selects the ISO 15099 section 8.3.2.2 interior natural-convection
+  correlation for glazing under TARP.
+- **HARES behavior (since this change):** each conditioned StarMesh zone
+  reconstructs its radiating surface temperatures from the existing
+  floating-surface Schur maps, evaluates the exact area-weighted T^4
+  radiosity flux, and injects the delta from the baked 293.15 K
+  linearised flux. Each conditioned exterior window glass node has one
+  dedicated Norton input column and evaluates the dynamic ISO 15099
+  interior coefficient from the solved glass and zone-air temperatures,
+  site pressure, solved zone humidity ratio, moist-air density helper,
+  and dry-air/water-vapour `cp` mixture, using the general window height
+  default (`1.2192 m`) unless the fixture declares one. The unified 0.84
+  window emissivity is kept on both the decomposition film and the
+  StarMesh edge. The combined nonlinear response is folded into the ideal
+  capacity solve; all scratch is construction-sized and the pipeline
+  defers projection from prepare to integrate. No BESTEST-only branch,
+  fixture U/SHGC change, schema change, or mixed-emissivity path exists.
+- **Justification:** class (b) physics fidelity with a class (a) modelling
+  choice. The exact T^4 radiosity and ISO 15099 glazing correlation are
+  the EnergyPlus-side formulations, and the StarMesh Schur topology
+  already supplies the exact surface temperature reconstruction they
+  need; the remaining detailed double-pane cavity and glass-absorbed
+  shortwave warming stay deferred as Stage 2.
+- **Measured impact:** Case 900FF minimum moves from 0.427186 C to
+  0.773108 C (inside [0.6, 2.2] C with 0.173108 K margin), peak 44.826769
+  to 44.823550 C, 600FF peak 67.322688 to 67.018784 C; Case 600 heating
+  4514.683196 to 4434.271977 kWh, Case 900 heating 1824.971037 to
+  1768.077123 kWh, Case 920 heating 3500.492378 to 3411.801428 kWh, Case
+  640 heating energy 2814.554242 to 2747.273725 kWh (still over 2682,
+  the heating disposition remains open), Case 950 cooling 704.184762 to 696.616237 kWh. All
+  evaluated A3 rows stay WITHIN and the default timestep sweep stays
+  within 5 percent. All non-golden BESTEST pins, strict residual controls,
+  and checkpoint capacity tiers are re-measured with the measured cause.
+- **Pinning tests:** `crates/hares-physics/src/window_convection.rs`
+  (ISO 15099 branches, humidity/pressure response, low-limit clamps),
+  `crates/hares-envelope/src/thermal_solver/interior_exchange/`
+  (T^4 correction reference, isothermal zero, energy conservation,
+  monotonicity, exact hand calculation, window film closure),
+  `crates/hares-envelope/tests/interior_exchange.rs` (isothermal,
+  humidity sensitivity, determinism, checkpoint bitwise, free-float
+  balance closure, capacity target landing),
+  `crates/hares-envelope/tests/radiant_gain_weights_zero_alloc.rs`
+  (zero-allocation steady state),
+  `tests/bestest/material_check.rs` (assembled fixture wiring, unified
+  0.84 window emissivity, default/explicit window height),
+  `tests/bestest/mod.rs`, `tests/bestest_strict_b8.rs`,
+  `tests/bestest_strict_b8/residual_arms.rs`,
+  `crates/hares-core/tests/checkpoint_restore_alloc.rs`, and
+  `crates/hares-core/tests/whole_step_allocation.rs`.

@@ -14,22 +14,18 @@
 //! The selection never replaces or weakens the drift locks or the general
 //! regression harness: those targets are untouched and keep running.
 //!
-//! Re-measured after the Section 7 BESTEST conformance corrections (raised
-//! floor exposed to outdoor air with zero underside solar and wind, non-leap
-//! 2023 8760-step year, underfloor insulation 0/0, Rough roof/wall/floor
-//! texture, Table A1-1 site metadata 1650 m / 39.833 / -104.6509): Case 195
-//! annual cooling 600.014894 sits inside [592, 712] and is retained as a
-//! passing witness. The passing witnesses are Case 195 heating 4069.565270
-//! in [3951, 4217], Case 600 cooling 5963.141700 in [5432, 6162], Case 650
-//! cooling 4875.746403 in [4186, 4945], Case 920 heating 3500.492378 in
-//! [2956, 3607], Case 950 cooling 704.184762 in [586, 707], Case 600FF
-//! peak 67.322688 in [62.4, 68.4], and Case 900FF peak 44.826769 in
-//! [43.3, 46.0]. Four residuals remain outside their unchanged bands on the
-//! conformant tree: Case 600 heating 4514.683196 against the 4504 ceiling,
-//! Case 640 heating energy 2814.554242 against the 2682 ceiling, Case 900
-//! heating 1824.971037 against the 1814 ceiling, and Case 900FF minimum
-//! 0.427186 against the 0.6 floor. The bands are unchanged; each residual
-//! is the attribution study's object.
+//! Re-measured after the exact-T^4 interior longwave with dynamic ISO 15099
+//! window interior convection projection: Case 195 annual cooling 600.081365
+//! sits inside [592, 712], Case 195 heating 4069.212994 in [3951, 4217],
+//! Case 600 heating 4434.271977 in [3993, 4504], Case 600 cooling 5940.353075
+//! in [5432, 6162], Case 650 cooling 4858.870398 in [4186, 4945], Case 900
+//! heating 1768.077123 in [1379, 1814], Case 920 heating 3411.801428 in
+//! [2956, 3607], Case 950 cooling 696.616237 in [586, 707], Case 600FF peak
+//! 67.018784 in [62.4, 68.4], and Case 900FF peak 44.823550 and minimum
+//! 0.773108 in [43.3, 46.0] and [0.6, 2.2]. One residual remains outside its
+//! unchanged band on the conformant tree: Case 640 heating energy 2747.273725
+//! against the 2682 ceiling. The bands are unchanged; the residual is the
+//! attribution study's object.
 //!
 //! Band provenance is the standard's, unchanged: ANSI/ASHRAE 140-2023
 //! Annex B8 Tables B8-1, B8-2 and B8-5 (the rows pinned in
@@ -221,9 +217,8 @@ fn assert_strict(check: &StrictCheck) {
     );
 }
 
-#[ignore = "the strict Annex B8 band selection: this row sits outside its unchanged \
-     band on the conformant BESTEST inputs and is the residual-attribution study's \
-     measured object; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residual; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_600_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[0]);
@@ -244,9 +239,8 @@ fn strict_b8_case_640_annual_heating_energy_is_in_band() {
     assert_strict(&strict_checks()[2]);
 }
 
-#[ignore = "the strict Annex B8 band selection: this row sits outside its unchanged \
-     band on the conformant BESTEST inputs and is the residual-attribution study's \
-     measured object; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residual; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_900_annual_heating_load_is_in_band() {
     assert_strict(&strict_checks()[3]);
@@ -294,9 +288,8 @@ fn strict_b8_case_900ff_peak_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[9]);
 }
 
-#[ignore = "the strict Annex B8 band selection: this row sits outside its unchanged \
-     band on the conformant BESTEST inputs and is the residual-attribution study's \
-     measured object; select with --run-ignored only"]
+#[ignore = "the passing strict Annex B8 witness stays in the explicit selection \
+     alongside the remaining residual; select with --run-ignored only"]
 #[test]
 fn strict_b8_case_900ff_min_zone_temp_is_in_band() {
     assert_strict(&strict_checks()[10]);

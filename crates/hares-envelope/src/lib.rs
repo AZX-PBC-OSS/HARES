@@ -28,7 +28,7 @@ pub use boundary_rc::{
     MAX_UNIQUE_GROUND_DRIVERS, PlannedMaterialLayer, PlannedMaterialStack, PrecomputedRCLayer,
     RCPath, SkinCoupling, SurfaceLayerInfo, ZoneInput, assemble_building_rc,
     assemble_building_rc_with_schur_targets, derive_zone_capacitances, parallel_path_conductivity,
-    plan_material_layers, skin_rad_coupling,
+    plan_material_layers, skin_rad_coupling, star_mesh_window_interior_convection_w_m2_k,
 };
 pub use electrical_solver::{
     BusElectricalState, ElectricalSolver, ElectricalSolverConfig, ElectricalSolverError,
@@ -65,11 +65,13 @@ pub use thermal_solver::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
     DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, GroundDomainInitialization,
     GroundDomainSnapshot, GroundInterface, GroundInterfaceReconstruction, IdealCapacityRequest,
-    IdealCapacityTarget, InfiltrationMethod, InteriorConvectionSurface, InteriorLwrZoneConfig,
+    IdealCapacityTarget, InfiltrationMethod, InteriorConvectionSurface, InteriorExchangeConfig,
+    InteriorLwrZoneConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
     InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo, KivaGroundDomainConfig,
     MechanicalVentilationParams, MixingSnapshotRecord, NaturalVentilationConfig,
     NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
     THERMAL_SNAPSHOT_SCHEMA_VERSION, ThermalInputPhase, ThermalSnapshot, ThermalSolver,
-    ThermalSolverConfig, ThermalSolverError, VentilationRosterUpdate, WindowSolarProperties,
-    ZoneEnvelopeGains, ZoneSensibleBreakdown,
+    ThermalSolverConfig, ThermalSolverError, VentilationRosterUpdate,
+    WindowInteriorConvectionSurface, WindowSolarProperties, ZoneEnvelopeGains,
+    ZoneSensibleBreakdown,
 };

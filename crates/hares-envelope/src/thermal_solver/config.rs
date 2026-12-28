@@ -209,6 +209,95 @@ pub struct InteriorConvectionSurface {
     pub cross_surface_inputs: Vec<(usize, f64)>,
 }
 
+/// Per-surface metadata for exact-T^4 interior longwave radiation in StarMesh
+/// mode.
+///
+/// The surface temperature is reconstructed from the reduced state through
+/// the floating-node Schur map captured at construction; the exact
+/// area-weighted T^4 enclosure flux replaces the baked 293.15 K linearisation
+/// for this surface.
+#[derive(Debug, Clone)]
+pub struct InteriorRadiationSurface {
+    /// Input column carrying the surface-node source (solar, radiant, and
+    /// short-wave gain absorbed by the surface, or the window glass node).
+    pub input_col: usize,
+    /// Surface area (`m^2`).
+    pub area_m2: f64,
+    /// Interior longwave emissivity [-].
+    pub emissivity: f64,
+    /// Self Thevenin resistance of the surface node (`K/W`), `G_FF^-1[s, s]`.
+    pub r_th_k_w: f64,
+    /// `(state_row, M_FI[s, i])` pairs reconstructing the surface temperature
+    /// from the reduced states.
+    pub temp_from_state: Vec<(usize, f64)>,
+    /// `(external_col, M_FE[s, e])` pairs reconstructing the surface
+    /// temperature from the fixed external driving temperatures.
+    pub temp_from_ext: Vec<(usize, f64)>,
+    /// `(sibling_surface_input_col, G_FF^-1[s, s'])` cross terms to the other
+    /// mapped surface nodes sharing the radiation enclosure.
+    pub cross_surface_inputs: Vec<(usize, f64)>,
+}
+
+/// Contiguous range of one zone's StarMesh radiation enclosure in
+/// [`InteriorExchangeConfig::radiation_surfaces`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct InteriorRadiationEnclosure {
+    /// First surface index in the flat surface list.
+    pub surface_start: usize,
+    /// Number of surfaces in the enclosure.
+    pub surface_len: usize,
+}
+
+/// Dynamic ISO 15099 interior-convection metadata for one conditioned
+/// exterior window glass node.
+#[derive(Debug, Clone)]
+pub struct WindowInteriorConvectionSurface {
+    /// Zone whose air temperature and humidity drive the interior film.
+    pub zone_id: ZoneId,
+    /// State-vector row of that zone's air node.
+    pub zone_state_row: usize,
+    /// Input column of that zone's sensible heat injection.
+    pub zone_input_col: usize,
+    /// Input column of the conditioned exterior window's glass node.
+    pub surface_input_col: usize,
+    /// Index of the window's entry in
+    /// [`InteriorExchangeConfig::radiation_surfaces`].
+    pub radiation_surface_index: usize,
+    /// Window area (`m^2`).
+    pub area_m2: f64,
+    /// Interior-face tilt from horizontal [degrees], HPXML convention.
+    pub tilt_deg: f64,
+    /// Window height (`m`) driving the ISO 15099 Rayleigh number.
+    pub height_m: f64,
+    /// Static interior convection coefficient the A-matrix bakes into the
+    /// window's glass-node-to-air film (`W/(m^2*K)`).
+    pub h_static_w_m2_k: f64,
+}
+
+/// Nonlinear interior surface-exchange metadata shared by the exact-T^4
+/// longwave and dynamic ISO 15099 window-convection projections.
+///
+/// Empty (the default) disables both mechanisms, leaving the baked StarMesh
+/// linearisation and static window film as constructed.
+#[derive(Debug, Clone, Default)]
+pub struct InteriorExchangeConfig {
+    /// Flat radiating surfaces; each enclosure references a contiguous range.
+    pub radiation_surfaces: Vec<InteriorRadiationSurface>,
+    /// Per-zone StarMesh radiation enclosures partitioning `radiation_surfaces`.
+    pub radiation_enclosures: Vec<InteriorRadiationEnclosure>,
+    /// Conditioned exterior windows with dynamic interior convection.
+    pub window_surfaces: Vec<WindowInteriorConvectionSurface>,
+}
+
+impl InteriorExchangeConfig {
+    /// Whether either nonlinear interior-exchange mechanism has any surface
+    /// to act on.
+    #[must_use]
+    pub fn is_active(&self) -> bool {
+        !self.radiation_surfaces.is_empty() || !self.window_surfaces.is_empty()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum InfiltrationMethod {
     AshraeWindStack {
@@ -1249,6 +1338,9 @@ pub struct ThermalSolverConfig {
     /// entirely; each entry names a Schur-wired surface and its exact
     /// surface-temperature reconstruction map.
     pub interior_convection_surfaces: Vec<InteriorConvectionSurface>,
+    /// Exact-T^4 interior longwave and dynamic ISO 15099 window-convection
+    /// metadata. Empty (the default) disables both mechanisms.
+    pub interior_exchange: InteriorExchangeConfig,
     /// Maximum number of consecutive solver non-convergence events before the
     /// solver falls back to the last-good capacity value for a zone.
     ///
@@ -1491,6 +1583,7 @@ impl ThermalSolverConfig {
                 }
             }
         }
+        self.validate_interior_exchange(n_states, n_inputs)?;
         for (idx, interface) in self.ground_interfaces.iter().enumerate() {
             let label = format!("ground interface {idx}");
             if !matches!(interface.driver, GroundDriver::KivaInterface { .. }) {
@@ -1651,6 +1744,188 @@ impl ThermalSolverConfig {
         self.natural_ventilation_for(self.indoor_zone_id)
     }
 
+    /// Whether either nonlinear interior-exchange projection has configured
+    /// surfaces (exact-T^4 longwave or dynamic window convection). The
+    /// pre-projection input background and its checkpoint field are needed
+    /// whenever any nonlinear interior exchange is active.
+    #[must_use]
+    pub fn has_nonlinear_interior_exchange(&self) -> bool {
+        !self.interior_convection_surfaces.is_empty() || self.interior_exchange.is_active()
+    }
+
+    /// Structural validation of the interior-exchange wiring: reconstruction
+    /// indices in range, physical area/emissivity/geometry, enclosures forming
+    /// a contiguous partition of the radiation surfaces, and window entries
+    /// coherent with the radiation surface they name.
+    fn validate_interior_exchange(
+        &self,
+        n_states: usize,
+        n_inputs: usize,
+    ) -> std::result::Result<(), String> {
+        let exchange = &self.interior_exchange;
+        for (idx, surface) in exchange.radiation_surfaces.iter().enumerate() {
+            let label = format!("interior radiation surface {idx}");
+            if surface.input_col >= n_inputs {
+                return Err(format!(
+                    "{label}: input_col {} out of range (model has {n_inputs} inputs)",
+                    surface.input_col
+                ));
+            }
+            if !surface.area_m2.is_finite() || surface.area_m2 <= 0.0 {
+                return Err(format!(
+                    "{label}: area must be finite and positive, got {}",
+                    surface.area_m2
+                ));
+            }
+            if !(surface.emissivity.is_finite()
+                && surface.emissivity > 0.0
+                && surface.emissivity <= 1.0)
+            {
+                return Err(format!(
+                    "{label}: emissivity must be in (0, 1], got {}",
+                    surface.emissivity
+                ));
+            }
+            if !surface.r_th_k_w.is_finite() || surface.r_th_k_w <= 0.0 {
+                return Err(format!(
+                    "{label}: r_th must be finite and positive, got {}",
+                    surface.r_th_k_w
+                ));
+            }
+            for &(_, weight) in surface
+                .temp_from_state
+                .iter()
+                .chain(&surface.temp_from_ext)
+                .chain(&surface.cross_surface_inputs)
+            {
+                if !weight.is_finite() {
+                    return Err(format!(
+                        "{label}: reconstruction weight {weight} is not finite"
+                    ));
+                }
+            }
+            for &(row, _) in &surface.temp_from_state {
+                if row >= n_states {
+                    return Err(format!(
+                        "{label}: temp_from_state row {row} out of range (model has {n_states} states)"
+                    ));
+                }
+            }
+            for &(col, _) in surface
+                .temp_from_ext
+                .iter()
+                .chain(&surface.cross_surface_inputs)
+            {
+                if col >= n_inputs {
+                    return Err(format!(
+                        "{label}: reconstruction input col {col} out of range (model has {n_inputs} inputs)"
+                    ));
+                }
+            }
+        }
+        let mut next_start = 0_usize;
+        for (idx, enclosure) in exchange.radiation_enclosures.iter().enumerate() {
+            if enclosure.surface_len == 0 {
+                return Err(format!(
+                    "interior radiation enclosure {idx}: surface_len must be positive"
+                ));
+            }
+            if enclosure.surface_start != next_start {
+                return Err(format!(
+                    "interior radiation enclosure {idx}: surface_start {} does not follow the previous range ending at {next_start}",
+                    enclosure.surface_start
+                ));
+            }
+            let end = enclosure
+                .surface_start
+                .checked_add(enclosure.surface_len)
+                .ok_or_else(|| format!("interior radiation enclosure {idx}: range overflows"))?;
+            if end > exchange.radiation_surfaces.len() {
+                return Err(format!(
+                    "interior radiation enclosure {idx}: range {}..{end} exceeds {} surfaces",
+                    enclosure.surface_start,
+                    exchange.radiation_surfaces.len()
+                ));
+            }
+            next_start = end;
+        }
+        if next_start != exchange.radiation_surfaces.len() {
+            return Err(format!(
+                "interior radiation enclosures cover {next_start} of {} surfaces",
+                exchange.radiation_surfaces.len()
+            ));
+        }
+        let mut seen_window_cols = std::collections::HashSet::new();
+        for (idx, window) in exchange.window_surfaces.iter().enumerate() {
+            let label = format!("window interior convection surface {idx}");
+            if window.zone_state_row >= n_states {
+                return Err(format!(
+                    "{label}: zone_state_row {} out of range (model has {n_states} states)",
+                    window.zone_state_row
+                ));
+            }
+            if window.zone_input_col >= n_inputs {
+                return Err(format!(
+                    "{label}: zone_input_col {} out of range (model has {n_inputs} inputs)",
+                    window.zone_input_col
+                ));
+            }
+            if window.surface_input_col >= n_inputs {
+                return Err(format!(
+                    "{label}: surface_input_col {} out of range (model has {n_inputs} inputs)",
+                    window.surface_input_col
+                ));
+            }
+            if !seen_window_cols.insert(window.surface_input_col) {
+                return Err(format!(
+                    "{label}: surface_input_col {} is shared by multiple windows",
+                    window.surface_input_col
+                ));
+            }
+            if !window.area_m2.is_finite() || window.area_m2 <= 0.0 {
+                return Err(format!(
+                    "{label}: area must be finite and positive, got {}",
+                    window.area_m2
+                ));
+            }
+            if !window.tilt_deg.is_finite() {
+                return Err(format!(
+                    "{label}: tilt_deg must be finite, got {}",
+                    window.tilt_deg
+                ));
+            }
+            if !(window.height_m.is_finite() && window.height_m > 0.0) {
+                return Err(format!(
+                    "{label}: height_m must be finite and positive, got {}",
+                    window.height_m
+                ));
+            }
+            if !window.h_static_w_m2_k.is_finite() || window.h_static_w_m2_k < 0.0 {
+                return Err(format!(
+                    "{label}: h_static must be finite and non-negative, got {}",
+                    window.h_static_w_m2_k
+                ));
+            }
+            let surface = exchange
+                .radiation_surfaces
+                .get(window.radiation_surface_index)
+                .ok_or_else(|| {
+                    format!(
+                        "{label}: radiation_surface_index {} out of range ({} surfaces)",
+                        window.radiation_surface_index,
+                        exchange.radiation_surfaces.len()
+                    )
+                })?;
+            if surface.input_col != window.surface_input_col {
+                return Err(format!(
+                    "{label}: surface_input_col {} differs from its radiation surface's input_col {}",
+                    window.surface_input_col, surface.input_col
+                ));
+            }
+        }
+        Ok(())
+    }
+
     /// A solver configuration around `indoor_zone_id`, the conditioned
     /// zone, with no surfaces, infiltration or ventilation registered yet.
     #[must_use]
@@ -1674,6 +1949,7 @@ impl ThermalSolverConfig {
             boundary_diagnostics: Vec::new(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: InteriorExchangeConfig::default(),
             ideal_capacity_degraded_threshold: 3,
             soil_diffusivity_m2_per_day: hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
             ground_domains: Vec::new(),

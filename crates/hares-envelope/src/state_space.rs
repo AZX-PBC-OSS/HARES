@@ -923,6 +923,87 @@ impl WoodburyScratch {
         self.coupling_generation
     }
 
+    /// Number of active column couplings in the current factorization.
+    #[inline]
+    #[must_use]
+    pub(crate) fn coupling_count(&self) -> usize {
+        self.m
+    }
+
+    /// Coupling state rows of the current factorization, in coupling order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn coupling_state_indices(&self) -> &[usize] {
+        &self.state_indices[..self.m]
+    }
+
+    /// Coupling input columns of the current factorization, in coupling order.
+    #[inline]
+    #[must_use]
+    pub(crate) fn coupling_input_cols(&self) -> &[usize] {
+        &self.input_cols[..self.m]
+    }
+
+    /// Solves the coupling response `dq = -M^{-1} H v[I]` for a raw vector's
+    /// values at the active coupling state rows, writing `dq` into `out`.
+    #[inline]
+    pub(crate) fn solve_coupling_response_into(
+        &mut self,
+        raw_at_states: &[f64],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let m = self.m;
+        if raw_at_states.len() < m || out.len() < m {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "coupling response buffers {} / {} are shorter than {m} couplings",
+                raw_at_states.len(),
+                out.len()
+            )));
+        }
+        for (k, (&value, (slot, &conductance))) in raw_at_states
+            .iter()
+            .zip(self.rhs.iter_mut().zip(self.conductances.iter()))
+            .enumerate()
+            .take(m)
+        {
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "coupling_rhs",
+                    index: k,
+                    value,
+                });
+            }
+            *slot = -conductance * value;
+        }
+        self.solve_rhs_into_dq()?;
+        out[..m].copy_from_slice(&self.dq[..m]);
+        Ok(())
+    }
+
+    /// Structural fingerprint of the active coupling operator (indices and
+    /// conductances; driving temperatures do not alter linear responses).
+    /// Returns None until the operator is factorized.
+    #[must_use]
+    pub(crate) fn coupling_operator_signature(&self) -> Option<u64> {
+        if matches!(self.factorization, CouplingFactorization::Unfactored) || self.m == 0 {
+            return None;
+        }
+        let mut hash = 0xcbf2_9ce4_8422_2325_u64;
+        hash ^= self.m as u64;
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+        for i in 0..self.m {
+            for word in [
+                self.state_indices[i] as u64,
+                self.input_cols[i] as u64,
+                self.conductances[i].to_bits(),
+            ] {
+                hash ^= word;
+                hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        Some(hash)
+    }
+
     /// Whether this scratch holds a valid factorization for `couplings`'
     /// operator identity, refreshing its RHS driving temperatures to the
     /// current couplings when it does. The factorized matrix depends only on
@@ -993,6 +1074,7 @@ impl WoodburyScratch {
         solve_factored_into(*factorization, m, lu, pivots, &rhs[..m], &mut q[..m], "q")
     }
 
+    #[inline]
     fn solve_rhs_into_dq(&mut self) -> Result<()> {
         let m = self.m;
         let WoodburyScratch {
@@ -1723,6 +1805,142 @@ impl StateSpaceModel {
         scratch.prefix_input_dim = None;
     }
 
+    /// Row-projected uncoupled advance from an already-computed `n_x`:
+    /// writes only the requested state rows of `n_x + B_eff u` in `rows`
+    /// order without materializing the full state vector.
+    pub(crate) fn step_rows_from_nx_into(
+        &self,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        rows: &[usize],
+        out: &mut [f64],
+    ) -> Result<()> {
+        let n = self.state_dim();
+        if n_x.len() != n {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "n_x length {} does not match state dimension {n}",
+                n_x.len()
+            )));
+        }
+        if u.len() != self.input_dim() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "input length {} does not match input dimension {}",
+                u.len(),
+                self.input_dim()
+            )));
+        }
+        if out.len() < rows.len() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "row output length {} is smaller than {} rows",
+                out.len(),
+                rows.len()
+            )));
+        }
+        let u_slice = u.as_slice();
+        let n_x_slice = n_x.as_slice();
+        for (slot, &row) in out.iter_mut().zip(rows.iter()) {
+            if row >= n {
+                return Err(StateSpaceError::DimensionMismatch(format!(
+                    "state row {row} is out of range for {n} states"
+                )));
+            }
+            let mut value = n_x_slice[row];
+            for (&b, &u_value) in self.b_eff.row(row).iter().zip(u_slice.iter()) {
+                value += b * u_value;
+            }
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_next",
+                    index: row,
+                    value,
+                });
+            }
+            *slot = value;
+        }
+        Ok(())
+    }
+
+    /// Row-projected coupled advance from an already-computed `n_x` and
+    /// active coupling factorization, writing only the requested state rows
+    /// of `x_raw + U q` in `rows` order.
+    pub(crate) fn step_rows_with_column_coupling_from_nx_into(
+        &self,
+        n_x: &DVector<f64>,
+        u: &DVector<f64>,
+        rows: &[usize],
+        out: &mut [f64],
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        self.validate_coupling_scratch(scratch)?;
+        let n = self.state_dim();
+        if n_x.len() != n {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "n_x length {} does not match state dimension {n}",
+                n_x.len()
+            )));
+        }
+        if u.len() != self.input_dim() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "input length {} does not match input dimension {}",
+                u.len(),
+                self.input_dim()
+            )));
+        }
+        if out.len() < rows.len() {
+            return Err(StateSpaceError::DimensionMismatch(format!(
+                "row output length {} is smaller than {} rows",
+                out.len(),
+                rows.len()
+            )));
+        }
+        for &row in rows.iter() {
+            if row >= n {
+                return Err(StateSpaceError::DimensionMismatch(format!(
+                    "state row {row} is out of range for {n} states"
+                )));
+            }
+        }
+        let m = scratch.m;
+        let u_slice = u.as_slice();
+        let n_x_slice = n_x.as_slice();
+        for k in 0..m {
+            let state_idx = scratch.state_indices[k];
+            let conductance = scratch.conductances[k];
+            let driving_temp = scratch.driving_temps[k];
+            let mut raw = n_x_slice[state_idx];
+            for (&b, &u_value) in self.b_eff.row(state_idx).iter().zip(u_slice.iter()) {
+                raw += b * u_value;
+            }
+            if !raw.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_raw",
+                    index: state_idx,
+                    value: raw,
+                });
+            }
+            scratch.rhs[k] = conductance * (driving_temp - raw);
+        }
+        scratch.solve_rhs_into_q()?;
+        for (slot, &row) in out.iter_mut().zip(rows.iter()) {
+            let mut value = n_x_slice[row];
+            for (&b, &u_value) in self.b_eff.row(row).iter().zip(u_slice.iter()) {
+                value += b * u_value;
+            }
+            for k in 0..m {
+                value += scratch.q[k] * self.b_eff[(row, scratch.input_cols[k])];
+            }
+            if !value.is_finite() {
+                return Err(StateSpaceError::NonFiniteCouplingValue {
+                    stage: "x_next",
+                    index: row,
+                    value,
+                });
+            }
+            *slot = value;
+        }
+        Ok(())
+    }
+
     /// Coupled discrete step with per-step diagonal coupling (closed-form O(n) solve).
     ///
     /// `(I + D)·x = b` ⇒ `x[i] = b[i]` for uncoupled rows,
@@ -2398,6 +2616,82 @@ impl StateSpaceModel {
         }
         ensure_vector_finite(&scratch.x_raw, "x_raw")?;
         self.finish_column_coupled_step_into(out, scratch)
+    }
+
+    /// Row-projected variant of [`Self::column_coupling_responses_flat_into`]:
+    /// validates the input vectors as the full helper does and writes only the
+    /// requested state rows per response, in `rows` order, preserving operation
+    /// and summation order.
+    /// Row-projected coupled response for input vectors already validated at
+    /// construction (model transfer responses).
+    pub(crate) fn column_coupling_responses_rows_prevalidated_into(
+        &self,
+        raws: &[DVector<f64>],
+        rows: &[usize],
+        out: &mut [f64],
+        scratch: &mut WoodburyScratch,
+    ) -> Result<()> {
+        let nrows = self.state_dim();
+        let row_count = rows.len();
+        let b_slice = self.b_eff().as_slice();
+        let m = scratch.m;
+        if m == 0 {
+            for (j, raw) in raws.iter().enumerate() {
+                let raw_slice = raw.as_slice();
+                let dest = &mut out[j * row_count..(j + 1) * row_count];
+                for (slot, &row) in dest.iter_mut().zip(rows.iter()) {
+                    *slot = raw_slice[row];
+                }
+            }
+            return Ok(());
+        }
+        if m == 1 {
+            let state_idx = scratch.state_indices[0];
+            let conductance = scratch.conductances[0];
+            let input_base = scratch.input_cols[0] * nrows;
+            for (j, raw) in raws.iter().enumerate() {
+                let raw_slice = raw.as_slice();
+                scratch.rhs[0] = -conductance * raw_slice[state_idx];
+                scratch.solve_rhs_into_dq()?;
+                let dq = scratch.dq[0];
+                let dest = &mut out[j * row_count..(j + 1) * row_count];
+                for (slot, &row) in dest.iter_mut().zip(rows.iter()) {
+                    let value = raw_slice[row] + dq * b_slice[input_base + row];
+                    if !value.is_finite() {
+                        return Err(StateSpaceError::NonFiniteCouplingValue {
+                            stage: "coupled_response",
+                            index: row,
+                            value,
+                        });
+                    }
+                    *slot = value;
+                }
+            }
+            return Ok(());
+        }
+        for (j, raw) in raws.iter().enumerate() {
+            let raw_slice = raw.as_slice();
+            for k in 0..m {
+                scratch.rhs[k] = -scratch.conductances[k] * raw_slice[scratch.state_indices[k]];
+            }
+            scratch.solve_rhs_into_dq()?;
+            let dest = &mut out[j * row_count..(j + 1) * row_count];
+            for (slot, &row) in dest.iter_mut().zip(rows.iter()) {
+                let mut value = raw_slice[row];
+                for k in 0..m {
+                    value += scratch.dq[k] * b_slice[scratch.input_cols[k] * nrows + row];
+                }
+                if !value.is_finite() {
+                    return Err(StateSpaceError::NonFiniteCouplingValue {
+                        stage: "coupled_response",
+                        index: row,
+                        value,
+                    });
+                }
+                *slot = value;
+            }
+        }
+        Ok(())
     }
 
     /// Applies the unified coupled linear response

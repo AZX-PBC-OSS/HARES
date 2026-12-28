@@ -273,6 +273,7 @@ fn make_solver(
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
         interior_convection_surfaces: Vec::new(),
+        interior_exchange: Default::default(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),
@@ -448,6 +449,7 @@ fn make_daytime_solver(env: &EnvironmentState) -> ThermalSolver {
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
         interior_convection_surfaces: Vec::new(),
+        interior_exchange: Default::default(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),
@@ -510,6 +512,7 @@ fn make_ground_airflow_solver(
         interior_solar_zones: Vec::new(),
         boundary_diagnostics: Vec::new(),
         interior_convection_surfaces: Vec::new(),
+        interior_exchange: Default::default(),
         ideal_capacity_degraded_threshold: 3,
         ground_domains: Vec::new(),
         ground_interfaces: Vec::new(),
@@ -995,5 +998,49 @@ fn floor_buoyancy_projection_step_allocation_free() {
         step_allocs, 0,
         "the buoyancy projection and its ideal-capacity fold allocated \
          {step_allocs} times over 100 steps after the first; expected zero."
+    );
+}
+
+/// The combined exact-T^4 longwave, dynamic ISO 15099 window-convection, and
+/// TARP projection plus its ideal-capacity fold run allocation-free in steady
+/// state: every scratch buffer is construction-sized, the capacity root solve
+/// is stack-only, and the fixed-point iterates reuse the solver's vectors.
+#[test]
+fn interior_exchange_projection_and_capacity_fold_allocate_nothing_in_steady_state() {
+    let (mut solver, env, _fixture) =
+        common::interior_exchange_solver(900.0, 24.0, 0.0, true, true);
+    let ports = common::convective_ports(400.0);
+    let mut out = DomainUpdate::empty(hares_types::THERMAL);
+
+    for _ in 0..6 {
+        solver.prepare_inputs(&ports, &env).expect("warmup prepare");
+        let capacity = solver.solve_ideal_capacity_for_target(common::ZONE, 22.0);
+        std::hint::black_box(capacity);
+        solver
+            .integrate(&ports, &env, &mut out)
+            .expect("warmup integrate");
+        out.clear();
+    }
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    for _ in 0..10 {
+        solver
+            .prepare_inputs(&ports, &env)
+            .expect("steady-state prepare");
+        for _ in 0..3 {
+            let capacity = solver.solve_ideal_capacity_for_target(common::ZONE, 22.0);
+            std::hint::black_box(capacity);
+        }
+        solver
+            .integrate(&ports, &env, &mut out)
+            .expect("steady-state integrate");
+        out.clear();
+    }
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let allocations = after - before;
+    assert_eq!(
+        allocations, 0,
+        "the interior-exchange projection and ideal-capacity fold allocated {allocations} times \
+         across 10 steady-state steps; expected zero"
     );
 }

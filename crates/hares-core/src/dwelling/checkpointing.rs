@@ -468,8 +468,9 @@ impl Dwelling {
     /// derived island imbalance, the humidity ratios, the metrics calculator
     /// and the recorders, the tariff and billing state, the roster-filtered
     /// equipment snapshots, the rebuilt runtime sidecar, and the run
-    /// bookkeeping. The thermal solver is restored exactly once; the
-    /// environment's zone temperatures are read from that one restore. The
+    /// bookkeeping. The thermal solver is restored exactly once with the
+    /// staged checkpoint environment; the environment's zone temperatures are
+    /// read from the checkpointed state vector through the solver wiring. The
     /// between-steps public views (the grid, price and electrical summary)
     /// are the sidecar's published ones.
     ///
@@ -543,20 +544,22 @@ impl Dwelling {
         } else {
             StagedEnvironmentWeather::Declared
         };
-        // The restored thermal solver is built once; the environment's zone
-        // temperatures come from it, and it commits as-is.
-        let thermal_solver = self.restored_thermal_solver(cp)?;
         // The occupancy multiplier's validation ran in `validate_for_json`;
         // canonicalize signed zero so a hand-built checkpoint cannot seed
         // `-0.0` into the restored dwelling.
         let occupancy_multiplier = hares_types::canonicalize_signed_zero(cp.occupancy_multiplier);
+        let thermal_temperatures = self.checkpoint_thermal_temperatures(cp);
         let mut env = self.staged_environment(
             cp,
-            &thermal_solver.zone_temperatures_c(),
+            &thermal_temperatures,
             restore_step,
             use_initial_environment_zones,
             staged_weather,
         )?;
+        // The restored thermal solver is built once with the staged
+        // checkpoint environment so an immediate ideal-capacity solve uses
+        // the checkpoint's site pressure and solved window-zone humidity.
+        let thermal_solver = self.restored_thermal_solver(cp, &env)?;
         // The between-steps public views are the source's published grid,
         // price and electrical summary, not the override-composed grid and
         // cleared price and summary the environment update stamps: the
@@ -1120,17 +1123,13 @@ impl Dwelling {
         // this snapshot before the first step. Recompute it at the segment's
         // start from the transferred zones, before mutating the dwelling, so
         // a failure still leaves the restore target unchanged. The thermal
-        // solver restores once, and the environment's zones read that one
-        // restore.
-        let mut thermal_solver = self.restored_thermal_solver(cp)?;
-        thermal_solver
-            .apply_ventilation_roster_ref(&self.declared_ventilation_roster)
-            .map_err(|err| {
-                HaresError::Envelope(format!("restore fresh ventilation roster failed: {err}"))
-            })?;
+        // solver restores once with the staged checkpoint environment so an
+        // immediate ideal-capacity solve sees the checkpoint pressure and
+        // solved window-zone humidity.
+        let thermal_temperatures = self.checkpoint_thermal_temperatures(cp);
         let mut env = self.staged_environment(
             cp,
-            &thermal_solver.zone_temperatures_c(),
+            &thermal_temperatures,
             0,
             false,
             StagedEnvironmentWeather::Initial,
@@ -1141,6 +1140,12 @@ impl Dwelling {
         // declared service alone). The price view stays cleared, as the
         // environment update left it.
         env.grid = self.override_composed_grid();
+        let mut thermal_solver = self.restored_thermal_solver(cp, &env)?;
+        thermal_solver
+            .apply_ventilation_roster_ref(&self.declared_ventilation_roster)
+            .map_err(|err| {
+                HaresError::Envelope(format!("restore fresh ventilation roster failed: {err}"))
+            })?;
         self.apply_building_state(cp)?;
         self.thermal_solver = thermal_solver;
         self.latest_env = env;
@@ -1177,15 +1182,30 @@ impl Dwelling {
         Ok(())
     }
 
+    /// Zone temperatures represented by the checkpointed thermal state vector.
+    /// The snapshot has already been validated by
+    /// [`Self::validate_building_state`], so this is the same reading the
+    /// restored solver exposes and lets the staged environment be built before
+    /// the one thermal restore.
+    fn checkpoint_thermal_temperatures(&self, cp: &DwellingCheckpoint) -> Vec<(ZoneId, f64)> {
+        self.thermal_solver
+            .zone_temperatures_from_state(&cp.thermal.x)
+    }
+
     /// Restores the thermal solver from `cp` on a clone, leaving the live
     /// solver untouched: the checkpoint's thermal snapshot has already been
     /// validated by [`Self::validate_building_state`], so this is the one
-    /// `restore_state` call a restore makes, and a failure leaves the
-    /// dwelling's solver as it was.
-    fn restored_thermal_solver(&self, cp: &DwellingCheckpoint) -> Result<ThermalSolver> {
+    /// restore call a restore makes, and a failure leaves the dwelling's
+    /// solver as it was. The staged checkpoint environment supplies the
+    /// pressure and solved zone humidity the dynamic window film reads.
+    fn restored_thermal_solver(
+        &self,
+        cp: &DwellingCheckpoint,
+        env: &EnvironmentState,
+    ) -> Result<ThermalSolver> {
         let mut restored = self.thermal_solver.clone();
         restored
-            .restore_state(&cp.thermal)
+            .restore_state_with_environment(&cp.thermal, env)
             .map_err(|err| HaresError::Envelope(format!("restore thermal state failed: {err}")))?;
         Ok(restored)
     }
@@ -1203,8 +1223,8 @@ impl Dwelling {
     /// grid and cleared price and electrical summary, which a full restore
     /// replaces with the source's published views and a prior-segment
     /// restore replaces with its own override-composed grid.
-    /// `thermal_temperatures` are the restored
-    /// thermal solver's zone temperatures; `use_initial_environment_zones`
+    /// `thermal_temperatures` are the checkpointed thermal state's zone
+    /// temperatures; `use_initial_environment_zones`
     /// is true only for a full no-warm-up step-0 restore, whose published
     /// unconditioned-zone defaults predate the thermal solver's steady-state
     /// initialization.

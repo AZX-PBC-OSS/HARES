@@ -41,6 +41,7 @@ mod infiltration;
 mod initialization;
 mod input_cache;
 mod interior_convection;
+mod interior_exchange;
 mod longwave;
 mod natural_ventilation_control;
 mod ports;
@@ -61,11 +62,12 @@ pub use config::{
     AirflowControl, BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction,
     DrivingTemp, EnvelopeComponentGains, ExteriorSurfaceInfo, GroundDomainInitialization,
     GroundInterface, GroundInterfaceReconstruction, InfiltrationMethod, InteriorConvectionSurface,
-    InteriorLwrZoneConfig, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
+    InteriorExchangeConfig, InteriorLwrZoneConfig, InteriorRadiationEnclosure,
+    InteriorRadiationSurface, InteriorSolarSurfaceInfo, InteriorSolarZoneConfig, InteriorSurfaceInfo,
     KivaGroundDomainConfig, MechanicalVentilationParams, NaturalVentilationConfig,
     NaturalVentilationPolicy, ScheduledVentilationCombination, StateSpaceWiring,
-    ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowSolarProperties,
-    ZoneEnvelopeGains,
+    ThermalSolverConfig, ThermalSolverError, WindowDiffuseShare, WindowInteriorConvectionSurface,
+    WindowSolarProperties, ZoneEnvelopeGains,
 };
 use hares_physics::natural_ventilation::NaturalVentilationModel;
 
@@ -255,6 +257,16 @@ fn precompute_zone_exchange_row(
 /// Precomputed per-surface response vectors and port interaction resistances
 /// for the two-sided StarMesh interior TARP convection projection.
 ///
+/// Exact bit-pattern slice equality for input-memo validation.
+#[inline]
+pub(super) fn exact_bits_eq(left: &[f64], right: &[f64]) -> bool {
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right.iter())
+            .all(|(a, b)| a.to_bits() == b.to_bits())
+}
+
 /// For a model variant, `d[i] = B_d[:, zone_col_i] - B_d[:, surface_col_i]` is
 /// the next-state response to a unit equal-and-opposite surface-to-zone input
 /// transfer, and `r_port[i * n + j] = -d(T_surface_i - T_zone_i) / dq_j` is the
@@ -991,24 +1003,33 @@ pub struct ThermalSolver {
     /// (`b_eff[:, zone_col] / (1 + d_agg)`), the gain in the affine relation
     /// above.
     interior_convection_zone_gain: Vec<f64>,
-    /// Scratch next-state response of one equal-and-opposite surface-to-zone
-    /// transfer under the active coupling factorization.
-    interior_convection_response_buf: DVector<f64>,
     /// Flat active-model unit transfer responses for every surface
     /// (`surface_idx * n_states + row`), filled when coupled responses are
     /// evaluated for `R_port` and reused by the ideal-capacity fold.
     interior_convection_coupled_responses: Vec<f64>,
-    /// Whether `interior_convection_coupled_responses` and
-    /// `interior_convection_r_port_buf` hold the coupled operator's responses
-    /// for the token below.
-    interior_convection_coupled_r_port_token: Option<ActiveModelToken>,
+    /// Model token and coupling generation the active TARP response matrix was
+    /// built for.
+    interior_convection_r_port_valid_model: Option<ActiveModelToken>,
+    interior_convection_r_port_valid_generation: u64,
+    interior_convection_r_port_valid_coupled: bool,
+    interior_convection_r_port_validated: bool,
     /// Working `n_surface x n_surface` port response matrix for the active
     /// step: copied from the precomputed uncoupled variant or filled from the
     /// coupled transfer responses.
     interior_convection_r_port_buf: Vec<f64>,
+    /// Precomputed port-pair input-weight constants for the row-projected
+    /// `R_port` update, indexed `surface * n + port`.
+    interior_convection_r_port_const: Vec<f64>,
     /// Per-surface unaugmented next-step surface-air differences for the
     /// active projection solve.
     interior_convection_x0_buf: Vec<f64>,
+    /// Dense Newton scratch for the coupled multi-surface TARP balance,
+    /// parallel to `config.interior_convection_surfaces`.
+    interior_convection_newton_x_buf: Vec<f64>,
+    interior_convection_newton_dq_dx_buf: Vec<f64>,
+    interior_convection_newton_jac_buf: Vec<f64>,
+    interior_convection_newton_rhs_buf: Vec<f64>,
+    interior_convection_newton_prev_x0_buf: Vec<f64>,
     /// Whether the single-surface fixed-point coefficients below are cached
     /// for the current step and gain target key.
     interior_convection_single_fold_valid: bool,
@@ -1024,6 +1045,9 @@ pub struct ThermalSolver {
     /// (cache misses).
     #[cfg(test)]
     interior_convection_single_fold_misses: usize,
+    /// Self-contained exact-T^4 interior longwave and dynamic ISO 15099
+    /// window-convection metadata and scratch.
+    interior_exchange_state: interior_exchange::InteriorExchangeState,
     /// Prior-step zone-air temperatures [°C] used to emit telemetry about the
     /// LWR zone temperature lag (the last committed value from a completed step).
     prev_zone_temps_c: HashMap<ZoneId, f64>,
@@ -1706,6 +1730,15 @@ impl ThermalSolver {
             .clone_from(&self.initial_prev_zone_temps_c);
         self.last_u.fill(0.0);
         self.interior_convection_pre_u.fill(0.0);
+        self.invalidate_interior_convection_solve_cache();
+        self.interior_convection_flux_buf.fill(0.0);
+        self.interior_convection_base_next.fill(0.0);
+        self.interior_convection_newton_x_buf.fill(0.0);
+        self.interior_convection_newton_dq_dx_buf.fill(0.0);
+        self.interior_convection_newton_jac_buf.fill(0.0);
+        self.interior_convection_newton_rhs_buf.fill(0.0);
+        self.interior_convection_newton_prev_x0_buf.fill(0.0);
+        self.interior_exchange_state.reset();
         self.raw_coupling_buf.clear();
         self.coupling_buf.clear();
         self.last_coupling.clear();
@@ -1798,21 +1831,28 @@ impl ThermalSolver {
             .copied()
     }
 
-    /// Returns current zone temperatures [°C] derived from the state vector,
-    /// using the `zone_state_indices` wiring (zone air is a state node).
-    pub fn zone_temperatures_c(&self) -> Vec<(ZoneId, f64)> {
+    /// Returns zone temperatures [°C] derived from `state` using the
+    /// `zone_state_indices` wiring (zone air is a state node), with an
+    /// out-of-range index reported as `NaN`.
+    pub fn zone_temperatures_from_state(&self, state: &[f64]) -> Vec<(ZoneId, f64)> {
         self.wiring
             .zone_state_indices
             .iter()
             .map(|(&zone_id, &state_idx)| {
-                let temp = if state_idx < self.x.len() {
-                    self.x[state_idx]
+                let temp = if state_idx < state.len() {
+                    state[state_idx]
                 } else {
                     f64::NAN
                 };
                 (zone_id, temp)
             })
             .collect()
+    }
+
+    /// Returns current zone temperatures [°C] derived from the state vector,
+    /// using the `zone_state_indices` wiring (zone air is a state node).
+    pub fn zone_temperatures_c(&self) -> Vec<(ZoneId, f64)> {
+        self.zone_temperatures_from_state(self.x.as_slice())
     }
 
     pub fn config(&self) -> &ThermalSolverConfig {
@@ -3236,7 +3276,38 @@ impl ThermalSolver {
                 .map(|variant| build_model_response(&variant.model))
                 .collect(),
         };
+        let zone_state_rows: Vec<usize> = wiring.zone_state_indices.values().copied().collect();
+        let mut interior_exchange_state = interior_exchange::InteriorExchangeState::new(
+            &config,
+            env,
+            n_states,
+            n_inputs,
+            &zone_state_rows,
+        )?;
+        if config.interior_exchange.is_active() {
+            let mut exchange_model_bases =
+                Vec::with_capacity(1 + config.ventilation.flow_models.len());
+            exchange_model_bases.push(interior_exchange::build_exchange_model_basis(
+                &config,
+                &interior_exchange_state,
+                &model,
+                &interior_convection_responses.base.d,
+            ));
+            for (idx, variant) in config.ventilation.flow_models.iter().enumerate() {
+                exchange_model_bases.push(interior_exchange::build_exchange_model_basis(
+                    &config,
+                    &interior_exchange_state,
+                    &variant.model,
+                    &interior_convection_responses.variants[idx].d,
+                ));
+            }
+            interior_exchange_state.set_model_bases(exchange_model_bases);
+        }
         let n_interior_convection_surfaces = config.interior_convection_surfaces.len();
+        let interior_convection_r_port_const =
+            interior_convection::build_interior_convection_r_port_constants(
+                &config.interior_convection_surfaces,
+            );
         let mut interior_convection_by_diagnostic = vec![None; config.boundary_diagnostics.len()];
         for (surface_idx, surface) in config.interior_convection_surfaces.iter().enumerate() {
             if let Some(diagnostic_index) = surface.diagnostic_index {
@@ -3981,18 +4052,30 @@ impl ThermalSolver {
             interior_convection_trial_u: DVector::zeros(n_inputs),
             interior_convection_base_next_ref: DVector::zeros(n_states),
             interior_convection_zone_gain: vec![0.0f64; n_states],
-            interior_convection_response_buf: DVector::zeros(n_states),
             interior_convection_coupled_responses: vec![
                 0.0f64;
                 n_interior_convection_surfaces * n_states
             ],
-            interior_convection_coupled_r_port_token: None,
+            interior_convection_r_port_valid_model: None,
+            interior_convection_r_port_valid_generation: 0,
+            interior_convection_r_port_valid_coupled: false,
+            interior_convection_r_port_validated: false,
             interior_convection_r_port_buf: vec![
                 0.0f64;
                 n_interior_convection_surfaces
                     * n_interior_convection_surfaces
             ],
+            interior_convection_r_port_const,
             interior_convection_x0_buf: vec![0.0f64; n_interior_convection_surfaces],
+            interior_convection_newton_x_buf: vec![0.0f64; n_interior_convection_surfaces],
+            interior_convection_newton_dq_dx_buf: vec![0.0f64; n_interior_convection_surfaces],
+            interior_convection_newton_jac_buf: vec![
+                0.0f64;
+                n_interior_convection_surfaces
+                    * n_interior_convection_surfaces
+            ],
+            interior_convection_newton_rhs_buf: vec![0.0f64; n_interior_convection_surfaces],
+            interior_convection_newton_prev_x0_buf: vec![0.0f64; n_interior_convection_surfaces],
             interior_convection_single_fold_valid: false,
             interior_convection_single_fold_zone_row: 0,
             interior_convection_single_fold_zone_col: 0,
@@ -4001,6 +4084,7 @@ impl ThermalSolver {
             interior_convection_single_fold_r_eff: 0.0,
             #[cfg(test)]
             interior_convection_single_fold_misses: 0,
+            interior_exchange_state,
             prev_zone_temps_c: env.zones.iter().map(|z| (z.id, z.temperature_c)).collect(),
             radiant_weights_buf: Vec::with_capacity(max_radiant_surfaces),
             prepared_solar_zones,
@@ -4207,7 +4291,6 @@ impl ThermalSolver {
         self.shared_prefix_valid = false;
         self.n_x_valid = false;
         self.solve_scratch.invalidate_prefix();
-        self.invalidate_interior_convection_solve_cache();
     }
 
     /// Clears only the `u`-dependent ideal-capacity solve prefix, keeping the
@@ -4218,7 +4301,6 @@ impl ThermalSolver {
     fn invalidate_solve_prefix(&mut self) {
         self.shared_prefix_valid = false;
         self.solve_scratch.invalidate_prefix();
-        self.invalidate_interior_convection_solve_cache();
     }
 
     /// Clears the cached `N·x` after the step's state swap: the next step's
@@ -4240,9 +4322,23 @@ impl ThermalSolver {
     /// coefficients whenever the active model, state, or coupling operator
     /// can change.
     fn invalidate_interior_convection_solve_cache(&mut self) {
-        self.interior_convection_coupled_r_port_token = None;
+        // The R_port response operator is keyed by active model and coupling
+        // structural signature in `prepare_interior_convection_r_port`, so a
+        // Woodbury refactor of the same operator does not require rebuilding
+        // it. Only the gain-keyed single-surface fold cache is invalidated.
         self.interior_convection_single_fold_valid = false;
         self.interior_convection_single_fold_gain_key = None;
+    }
+
+    /// Structural signature of the active Woodbury operator when it belongs
+    /// to the active model variant; matching signatures may reuse derived
+    /// response operators across steps and phases.
+    #[must_use]
+    fn active_woodbury_operator_signature(&self) -> Option<u64> {
+        if self.woodbury_factorized_model != Some(ActiveModelToken(self.active_flow_model)) {
+            return None;
+        }
+        self.woodbury_scratch.coupling_operator_signature()
     }
 
     /// Factors `coupling_buf` or `last_coupling` into the Woodbury scratch
@@ -4525,7 +4621,6 @@ impl ThermalSolver {
         reserve(&mut self.interior_convection_x0_buf, n_convection);
         self.interior_convection_base_next = nalgebra::DVector::zeros(n_states).into();
         self.interior_convection_base_next_ref = nalgebra::DVector::zeros(n_states).into();
-        self.interior_convection_response_buf = nalgebra::DVector::zeros(n_states).into();
         self.interior_convection_trial_u = nalgebra::DVector::zeros(n_inputs).into();
         self.zone_scheduled_flows_buf = CloneScratch::from(Vec::with_capacity(
             self.config.ventilation.zone_flow_schedule_cols.len(),
@@ -5525,16 +5620,40 @@ impl ThermalSolver {
         control: AirflowControl,
         duct_flow_m3_s: Option<f64>,
     ) -> std::result::Result<(), HaresError> {
-        Self::validate_duct_flow_preview(duct_flow_m3_s)?;
-        self.prepare_inputs_with_control(ports, env, control)?;
-        if self.config.ventilation.flow_schedule_col.is_none()
-            && let Some(flow) = duct_flow_m3_s
-        {
-            let raw_infiltration_m3_s = self.last_prepared_duct_step_context.raw_infiltration_m3_s;
-            self.last_prepared_duct_step_context =
-                self.duct_context_from_flows(raw_infiltration_m3_s, flow);
-        }
-        Ok(())
+        self.prepare_inputs_with_control_and_duct_flow_mode(
+            ports,
+            env,
+            control,
+            duct_flow_m3_s,
+            false,
+        )
+    }
+
+    /// Prepares the pipeline step's inputs while deferring the nonlinear
+    /// interior-exchange projection to the step's integrate phase.
+    ///
+    /// The dwelling pipeline rebuilds the full input vector after equipment
+    /// dispatch, so the early projection of the pre-dispatch vector would be
+    /// discarded. Deferring it leaves `last_u` as the raw prepared vector and
+    /// keeps the projection inputs for the integrate phase unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Same as [`Self::prepare_inputs_with_control_and_duct_flow`].
+    pub fn prepare_inputs_with_control_and_duct_flow_deferring_projection(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+        duct_flow_m3_s: Option<f64>,
+    ) -> std::result::Result<(), HaresError> {
+        self.prepare_inputs_with_control_and_duct_flow_mode(
+            ports,
+            env,
+            control,
+            duct_flow_m3_s,
+            true,
+        )
     }
 
     /// Computes the indoor zone's live duct airflow context without running a
@@ -5624,6 +5743,42 @@ impl ThermalSolver {
             return Err(HaresError::Envelope(
                 ThermalSolverError::InvalidVentilationFlow { value: flow }.to_string(),
             ));
+        }
+        Ok(())
+    }
+
+    fn prepare_inputs_with_control_and_duct_flow_mode(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+        duct_flow_m3_s: Option<f64>,
+        defer_interior_projection: bool,
+    ) -> std::result::Result<(), HaresError> {
+        if let Some(flow) = duct_flow_m3_s
+            && (!flow.is_finite() || flow < 0.0)
+        {
+            return Err(HaresError::Envelope(
+                ThermalSolverError::InvalidVentilationFlow { value: flow }.to_string(),
+            ));
+        }
+        debug_assert!(
+            (env.time_step_secs() - self.dt_s).abs() < 1e-6,
+            "ThermalSolver: runtime dt ({:.3}s) != configured dt ({:.3}s); re-discretize or use constant timestep",
+            env.time_step_secs(),
+            self.dt_s
+        );
+        if defer_interior_projection {
+            self.prepare_inputs_inner_deferring_projection(ports, env, control)?;
+        } else {
+            self.prepare_inputs_inner(ports, env, control)?;
+        }
+        if self.config.ventilation.flow_schedule_col.is_none()
+            && let Some(flow) = duct_flow_m3_s
+        {
+            let raw_infiltration_m3_s = self.last_prepared_duct_step_context.raw_infiltration_m3_s;
+            self.last_prepared_duct_step_context =
+                self.duct_context_from_flows(raw_infiltration_m3_s, flow);
         }
         Ok(())
     }
@@ -6131,6 +6286,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7088,6 +7244,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7199,6 +7356,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7257,6 +7415,7 @@ mod tests {
             }],
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7405,6 +7564,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -7508,6 +7668,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8008,6 +8169,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8067,6 +8229,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8428,6 +8591,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8507,6 +8671,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8568,6 +8733,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8633,6 +8799,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8720,6 +8887,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8788,6 +8956,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8866,6 +9035,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -8947,6 +9117,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -9033,6 +9204,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -9190,6 +9362,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -9368,6 +9541,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -9558,6 +9732,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -9936,6 +10111,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10065,6 +10241,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -10161,6 +10338,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -10272,6 +10450,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10447,6 +10626,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10620,6 +10800,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
@@ -10743,6 +10924,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -10895,6 +11077,7 @@ mod tests {
                     interior_solar_zones: Vec::new(),
                     boundary_diagnostics: Vec::new(),
                     interior_convection_surfaces: Vec::new(),
+                    interior_exchange: Default::default(),
                     ideal_capacity_degraded_threshold: 3,
                     ground_domains: Vec::new(),
                     ground_interfaces: Vec::new(),
@@ -11255,6 +11438,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -11330,6 +11514,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -12220,6 +12405,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -12403,6 +12589,7 @@ mod tests {
                 interior_solar_zones: Vec::new(),
                 boundary_diagnostics: Vec::new(),
                 interior_convection_surfaces: Vec::new(),
+                interior_exchange: Default::default(),
                 interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
                 ideal_capacity_degraded_threshold: 3,
                 ground_domains: Vec::new(),
@@ -12891,6 +13078,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13040,6 +13228,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13315,6 +13504,7 @@ mod tests {
             interior_solar_zones: vec![solar_zone],
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13460,6 +13650,7 @@ mod tests {
                 category: BoundaryCategory::Wall,
             }],
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13642,6 +13833,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13852,6 +14044,7 @@ mod tests {
             interior_solar_zones: Vec::new(),
             boundary_diagnostics: Vec::new(),
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),
@@ -13976,6 +14169,7 @@ mod tests {
             return_duct_leakage_m3_s: 0.0,
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             interior_convection_surfaces: Vec::new(),
+            interior_exchange: Default::default(),
             boundary_diagnostics: Vec::new(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
@@ -20235,6 +20429,7 @@ mod tests {
                 temp_from_ext: vec![(0, 1.0)],
                 cross_surface_inputs: vec![],
             }],
+            interior_exchange: Default::default(),
             ideal_capacity_degraded_threshold: 3,
             ground_domains: Vec::new(),
             ground_interfaces: Vec::new(),

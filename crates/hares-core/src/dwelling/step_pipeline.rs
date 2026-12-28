@@ -128,7 +128,7 @@ fn prepare_thermal_inputs_and_sync_ducts(
     control: AirflowControl,
 ) -> Result<()> {
     let duct_flow_m3_s = preview_ventilation_flow(equipment_models, env)?;
-    thermal_solver.prepare_inputs_with_control_and_duct_flow(
+    thermal_solver.prepare_inputs_with_control_and_duct_flow_deferring_projection(
         ports,
         env,
         control,

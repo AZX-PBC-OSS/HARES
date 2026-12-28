@@ -630,8 +630,9 @@ fn commit_prepared_restore_with_kiva_ground_domains_allocates_nothing() {
 }
 
 /// Representative two-step OCHRE dwelling checkpoints: the compact
-/// conditioned-basement `base.xml` at 19 KiB, the fixtures that cross that
-/// floor, and the large multi-equipment homes. Each codec must reserve its
+/// conditioned-basement `base.xml` at 19 KiB with the multi-zone, weather-tick,
+/// window glass-node input, and interior-exchange fields, the fixtures that
+/// cross that floor, and the large multi-equipment homes. Each codec must reserve its
 /// payload-proportional capacity tier once instead of growing through doubling
 /// reallocations, with 512-byte JSON tiers above the floor and 2 KiB postcard
 /// tiers above its 10 KiB floor.
@@ -640,14 +641,18 @@ const KIVA_NO_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
     ("base-appliances-dehumidifier.xml", 20 * 1024, 10 * 1024),
     ("base-pv.xml", 22 * 1024 - 512, 12 * 1024),
     ("base-dhw-multiple.xml", 23 * 1024, 12 * 1024),
-    ("base-enclosure-garage.xml", 23 * 1024, 12 * 1024),
-    ("base-foundation-basement-garage.xml", 23 * 1024, 12 * 1024),
+    ("base-enclosure-garage.xml", 23 * 1024 + 512, 12 * 1024),
+    (
+        "base-foundation-basement-garage.xml",
+        23 * 1024 + 512,
+        12 * 1024,
+    ),
     (
         "base-misc-loads-large-uncommon.xml",
         29 * 1024 + 512,
         14 * 1024,
     ),
-    ("base-hvac-multiple.xml", 47 * 1024 + 512, 28 * 1024),
+    ("base-hvac-multiple.xml", 48 * 1024, 28 * 1024),
 ];
 
 #[test]
@@ -840,12 +845,14 @@ fn tick_checkpoint_serialization_allocates_only_output_buffers() {
 /// Report-carrying checkpoints add row streams whose size varies with the
 /// dwelling's report columns as well as its equipment; the same capacity tiers
 /// must cover both codecs in one allocation. The tiers are measured on the
-/// live tree after the two-sided StarMesh interior TARP projection.
+/// live tree after the two-sided StarMesh interior TARP projection and the
+/// exact-T^4 interior longwave with dynamic ISO 15099 window convection
+/// glass-node input columns.
 const KIVA_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
     ("base.xml", 20 * 1024, 10 * 1024),
-    ("base-pv.xml", 22 * 1024 + 512, 12 * 1024),
+    ("base-pv.xml", 23 * 1024, 12 * 1024),
     ("base-misc-loads-large-uncommon.xml", 32 * 1024, 16 * 1024),
-    ("base-hvac-multiple.xml", 49 * 1024, 28 * 1024),
+    ("base-hvac-multiple.xml", 49 * 1024, 30 * 1024),
 ];
 
 const BASE_KIVA_REPORT_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\

@@ -195,7 +195,7 @@ impl ThermalSolver {
             // and re-solve the coupled Kiva driver columns before committing,
             // so a rejected cross-source input leaves the committed background
             // and recorded sources untouched.
-            if self.config.interior_convection_surfaces.is_empty() {
+            if !self.config.has_nonlinear_interior_exchange() {
                 self.ideal_background_buf.copy_from(&self.last_u);
             } else {
                 self.ideal_background_buf
@@ -210,13 +210,13 @@ impl ThermalSolver {
                 &mut self.ideal_background_buf,
                 &mut self.kiva_temperatures_buf,
             )?;
-            if self.config.interior_convection_surfaces.is_empty() {
+            if !self.config.has_nonlinear_interior_exchange() {
                 self.last_u.copy_from(&self.ideal_background_buf);
             } else {
                 self.interior_convection_pre_u
                     .copy_from(&self.ideal_background_buf);
             }
-        } else if self.config.interior_convection_surfaces.is_empty() {
+        } else if !self.config.has_nonlinear_interior_exchange() {
             for i in 0..self.last_u.len() {
                 self.last_u[i] += self.non_hvac_port_input_buf[i] - self.non_hvac_port_input_w[i];
             }

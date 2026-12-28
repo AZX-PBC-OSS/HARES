@@ -650,3 +650,138 @@ fn active_fixtures_assemble_the_standard_roof_resistance_and_capacitance() {
         );
     }
 }
+
+/// Every active fixture's production solver builder wires the exact-T^4
+/// StarMesh longwave enclosure and the dynamic ISO 15099 window-convection
+/// surfaces from the same floating-node Schur maps and unified 0.84 glass
+/// emissivity. Windowless in-depth controls wire no window surfaces, and
+/// windows never enter the opaque TARP convection list.
+#[test]
+fn star_mesh_wires_exact_longwave_and_unified_window_interior_convection() {
+    for case in ACTIVE_CASES {
+        let path = fixture_root().join(format!("{case}.toml"));
+        let text = std::fs::read_to_string(&path)
+            .unwrap_or_else(|err| panic!("failed to read fixture {case}: {err}"));
+        let fixture: FixtureConfig = toml::from_str(&text)
+            .unwrap_or_else(|err| panic!("failed to parse {case}.toml: {err}"));
+        let fixture_windows = fixture.windows.map(|windows| windows.len()).unwrap_or(0);
+        let dwelling = hares_core::Dwelling::from_toml_config(&path)
+            .unwrap_or_else(|err| panic!("{case}: assembles: {err}"));
+        let cfg = dwelling.thermal_solver().config();
+        let exchange = &cfg.interior_exchange;
+
+        assert!(
+            exchange.is_active(),
+            "{case}: the StarMesh conditioned enclosure must configure interior exchange surfaces"
+        );
+        let covered: usize = exchange
+            .radiation_enclosures
+            .iter()
+            .map(|enclosure| enclosure.surface_len)
+            .sum();
+        assert_eq!(
+            covered,
+            exchange.radiation_surfaces.len(),
+            "{case}: enclosures must partition the radiation surface list"
+        );
+        assert!(
+            cfg.interior_lwr_zones.is_empty(),
+            "{case}: StarMesh mode must not also register the legacy ScriptF zone path"
+        );
+        assert_eq!(
+            exchange.window_surfaces.len(),
+            fixture_windows,
+            "{case}: every conditioned exterior window must register a window exchange surface"
+        );
+        let mut window_cols = std::collections::HashSet::new();
+        for window in &exchange.window_surfaces {
+            let radiation = &exchange.radiation_surfaces[window.radiation_surface_index];
+            assert_eq!(
+                radiation.input_col, window.surface_input_col,
+                "{case}: the window entry must name the same glass-node input column as its \
+                 radiation surface"
+            );
+            assert_eq!(
+                radiation.emissivity,
+                hares_envelope::EMISSIVITY_WINDOW,
+                "{case}: the window radiation surface must keep the unified 0.84 emissivity"
+            );
+            assert_eq!(window.zone_id, cfg.indoor_zone_id);
+            assert_eq!(window.tilt_deg, 90.0, "{case}: vertical window tilt");
+            assert_eq!(
+                window.height_m,
+                hares_envelope::NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M,
+                "{case}: a fixture without an explicit window height takes the general default"
+            );
+            assert!(
+                window.h_static_w_m2_k > 0.0,
+                "{case}: the window static convection film must be positive"
+            );
+            assert!(
+                window_cols.insert(window.surface_input_col),
+                "{case}: each window glass node carries its own input column"
+            );
+            assert!(
+                cfg.interior_convection_surfaces
+                    .iter()
+                    .all(|surface| surface.surface_input_col != window.surface_input_col),
+                "{case}: glazing must not register in the opaque TARP convection list"
+            );
+        }
+        for surface in &cfg.interior_convection_surfaces {
+            for &window_col in &window_cols {
+                assert!(
+                    surface
+                        .cross_surface_inputs
+                        .iter()
+                        .any(|(col, _)| *col == window_col),
+                    "{case}: opaque TARP surface {} must see window glass-node column \
+                     {window_col} in its backward-Euler reconstruction",
+                    surface.surface_input_col
+                );
+            }
+        }
+    }
+}
+
+/// A configured window height replaces the general 1.2192 m default in the
+/// ISO 15099 metadata, while an undeclared sibling window keeps the default.
+#[test]
+fn configured_window_height_reaches_the_window_exchange_metadata() {
+    let source =
+        std::fs::read_to_string(fixture_root().join("600.toml")).expect("read Case 600 fixture");
+    let epw = fixture_root()
+        .join("../../../data/examples/USA_CO_Denver.epw")
+        .canonicalize()
+        .expect("canonicalize Denver EPW");
+    let patched = source
+        .replacen(
+            "[[windows]]\nid = \"south-window-1\"\n",
+            "[[windows]]\nid = \"south-window-1\"\nheight_m = 2.0\n",
+            1,
+        )
+        .replace(
+            "epw_path = \"../../../data/examples/USA_CO_Denver.epw\"",
+            &format!("epw_path = \"{}\"", epw.display()),
+        );
+    assert_ne!(
+        patched, source,
+        "the fixture text must carry the window block and EPW path"
+    );
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("600-window-height.toml");
+    std::fs::write(&path, patched).expect("write patched fixture");
+    let dwelling = hares_core::Dwelling::from_toml_config(&path)
+        .unwrap_or_else(|err| panic!("height fixture assembles: {err}"));
+    let windows = &dwelling
+        .thermal_solver()
+        .config()
+        .interior_exchange
+        .window_surfaces;
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].height_m, 2.0);
+    assert_eq!(
+        windows[1].height_m,
+        hares_envelope::NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M
+    );
+}

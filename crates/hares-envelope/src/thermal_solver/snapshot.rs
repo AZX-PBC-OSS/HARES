@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use hares_physics::kiva_2d::{FoundationFace, GroundDomainState};
-use hares_types::ZoneId;
+use hares_types::{EnvironmentState, ZoneId};
 use serde::{Deserialize, Serialize};
 
 use super::config::{Result, ThermalSolverError};
@@ -147,11 +147,13 @@ pub struct MixingSnapshotRecord {
     pub open_fraction: f64,
 }
 
-/// Captured thermal state for checkpoint save/restore: every piece of
-/// mutable solver state that a step's or an ideal-capacity solve's result
-/// depends on. The solver's remaining mutable state is per-step scratch
-/// rebuilt before it is read, or log throttling and the per-solve degraded
-/// flags, which [`ThermalSolver::restore_state`] resets.
+/// Captured solver-owned thermal state for checkpoint save/restore. The
+/// solver's remaining mutable state is per-step scratch rebuilt before it is
+/// read, log throttling and per-solve degraded flags, which
+/// [`ThermalSolver::restore_state`] resets, or the dynamic-window pressure
+/// and zone-humidity inputs supplied out of band by
+/// [`ThermalSolver::restore_state_with_environment`] when an immediate
+/// ideal-capacity solve needs them.
 ///
 /// Its serialized form is part of the dwelling checkpoint schema
 /// (`hares_core::checkpoint::DwellingCheckpoint`): a layout change bumps
@@ -346,7 +348,7 @@ impl ThermalSolver {
             schema_version: THERMAL_SNAPSHOT_SCHEMA_VERSION,
             x: self.x.iter().copied().collect(),
             last_u: self.last_u.iter().copied().collect(),
-            floor_buoyancy_pre_u: if self.config.interior_convection_surfaces.is_empty() {
+            floor_buoyancy_pre_u: if !self.config.has_nonlinear_interior_exchange() {
                 Vec::new()
             } else {
                 self.interior_convection_pre_u.iter().copied().collect()
@@ -442,7 +444,7 @@ impl ThermalSolver {
         // The pre-projection background is either absent (no convection
         // surfaces) or the full input vector. Its length is validated so a mismatch fails
         // before any mutation, and its entries so the fold cannot read NaN.
-        let expected_pre_u = if self.config.interior_convection_surfaces.is_empty() {
+        let expected_pre_u = if !self.config.has_nonlinear_interior_exchange() {
             0
         } else {
             self.last_u.len()
@@ -926,6 +928,30 @@ impl ThermalSolver {
         Ok(())
     }
 
+    /// Restores the solver's snapshot together with the environment pressure
+    /// and solved zone humidity ratios that the dynamic window interior
+    /// convection correlation reads.
+    ///
+    /// The thermal snapshot schema carries no environment fields, so plain
+    /// [`Self::restore_state`] leaves these two inputs at their
+    /// construction-time values. A restore followed immediately by an
+    /// ideal-capacity solve before the next prepare must use this method to
+    /// reproduce the checkpoint's window film bit-identically. The environment
+    /// and its finite pressure and window-zone humidity values are validated
+    /// before any solver mutation, preserving restore atomicity.
+    pub fn restore_state_with_environment(
+        &mut self,
+        snap: &ThermalSnapshot,
+        env: &EnvironmentState,
+    ) -> Result<()> {
+        self.validate_interior_exchange_environment(env)
+            .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
+        self.restore_state(snap)?;
+        self.capture_interior_exchange_environment(env)
+            .map_err(|err| ThermalSolverError::Configuration(err.to_string()))?;
+        Ok(())
+    }
+
     /// Restores the solver's checkpointable state from `snap`.
     ///
     /// [`Self::validate_snapshot`] runs before any mutation, so the solver
@@ -937,8 +963,11 @@ impl ThermalSolver {
     ///
     /// The non-port environmental zone-column injection, the prepare non-HVAC
     /// port input vector, the late-arrival delta, and the input phase are all
-    /// restored from the snapshot, so a checkpointed run resumes the ideal
-    /// capacity solve bit-identically.
+    /// restored from the snapshot. The pressure and zone-humidity inputs of
+    /// the dynamic window correlation are not part of the snapshot and reset
+    /// to their construction-time values; callers that solve ideal capacity
+    /// before the next prepare restore through
+    /// [`Self::restore_state_with_environment`] instead.
     pub fn restore_state(&mut self, snap: &ThermalSnapshot) -> Result<()> {
         validate_recovery_efficiencies(
             snap.sensible_recovery_efficiency,
@@ -995,6 +1024,10 @@ impl ThermalSolver {
             self.ensure_doorway_operator()
                 .map_err(|err| invalid(err.to_string()))?;
         }
+        // Capacity replay and fixed-point memos are valid only for the thermal
+        // state that produced them. The snapshot carries that state, not the
+        // target's pre-restore cache history.
+        self.interior_exchange_state.reset();
         self.exterior_surface_temps
             .copy_from_slice(&snap.lwr_t_prev_c);
         for (live, saved) in self

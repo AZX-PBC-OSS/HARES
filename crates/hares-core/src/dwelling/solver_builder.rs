@@ -9,12 +9,14 @@ use hares_envelope::{
     EnvelopeDiagnostics, ExteriorSurfaceInfo, ExteriorTarget, FloatingSurfaceSchurMap,
     GroundDriver, GroundInterface, GroundInterfaceReconstruction, HumiditySolver,
     HumiditySolverConfig, INTERIOR_SOLAR_ABSORPTANCE_DEFAULT, InteriorConvectionSurface,
+    InteriorExchangeConfig, InteriorRadiationEnclosure, InteriorRadiationSurface,
     InteriorSolarSurfaceInfo,
     InteriorSolarZoneConfig, NaturalVentilationConfig, NaturalVentilationPolicy, NodeId,
     SOLAR_ABSORPTANCE_DEFAULT, SOLAR_ABSORPTANCE_RADIANT_BARRIER, StateSpaceWiring,
     SurfaceLayerInfo, ThermalSolver, ThermalSolverConfig, VentilationFlowModel,
-    WindowSolarProperties, assemble_building_rc_with_schur_targets, derive_zone_capacitances,
-    skin_rad_coupling,
+    WindowInteriorConvectionSurface, WindowSolarProperties,
+    assemble_building_rc_with_schur_targets, derive_zone_capacitances, skin_rad_coupling,
+    star_mesh_window_interior_convection_w_m2_k,
 };
 use hares_input::{
     Building, DefaultsStore, EquipmentSpec, ExternalWeatherConfig, SimulationConfig,
@@ -1789,9 +1791,11 @@ pub(crate) fn build_default_solvers(
     // residual-attribution study's experimental construction names the
     // variant it studies.
     // Every conditioned interior RC surface consumes a StarMesh
-    // floating-surface Schur map below. Requesting the reduction only for
-    // those boundaries avoids factoring floating blocks for unconditioned
-    // non-ground zones, outdoor-only non-slab surfaces, and massless fenestration.
+    // floating-surface Schur map below, and every positive-area fenestration
+    // needs its glass-node map for the dynamic ISO 15099 window projection.
+    // Requesting the reduction only for those boundaries avoids factoring
+    // floating blocks for unconditioned non-ground opaque zones and
+    // outdoor-only non-slab opaque surfaces.
     let interior_convection_boundary_indices: Vec<usize> = building
         .boundaries
         .iter()
@@ -1803,7 +1807,13 @@ pub(crate) fn build_default_solvers(
                 .is_some_and(|zone| zone.kind == hares_types::SpaceKind::Indoor);
             let is_ground = boundary_inputs[*idx].exterior == ExteriorTarget::Ground;
             let is_slab = b.boundary_type == hares_input::hpxml::BoundaryType::Slab;
-            boundary_inputs[*idx].area_m2 > 0.0 && (is_indoor || is_ground || is_slab)
+            let is_fenestration = matches!(
+                b.boundary_type,
+                hares_input::hpxml::BoundaryType::Window
+                    | hares_input::hpxml::BoundaryType::Skylight
+            );
+            boundary_inputs[*idx].area_m2 > 0.0
+                && (is_indoor || is_ground || is_slab || is_fenestration)
         })
         .map(|(idx, _)| idx)
         .collect();
@@ -1882,8 +1892,53 @@ pub(crate) fn build_default_solvers(
         })
         .collect();
 
-    // Augment B_c: [B_ext | ext-surface columns | int-surface columns | zone sensible heat].
-    let n_total_inputs = n_ext + n_ext_surface_inputs + n_int_surface_inputs + n_zones;
+    // Conditioned exterior windows carry one dedicated glass-node input
+    // column (Norton weights from the floating-surface map) for the dynamic
+    // ISO 15099 interior convection transfer and the exact-T^4 longwave
+    // source. Column layout extends the existing interior-surface columns.
+    // ScriptF mode has no floating-surface maps and keeps its legacy ScriptF
+    // radiation and static window film untouched.
+    let window_boundary_indices: Vec<usize> =
+        if interior_lwr_method == hares_envelope::InteriorLwrMethod::StarMesh {
+            solver_boundaries
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, sb)| {
+                    (sb.is_indoor_interior
+                        && sb.is_exterior
+                        && sb.boundary_category == Some(BoundaryCategory::Window)
+                        && sb.area_m2 > 0.0)
+                        .then_some(idx)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+    for &window_idx in &window_boundary_indices {
+        let sb = &solver_boundaries[window_idx];
+        if !surface_schur_maps.contains_key(&sb.surface_idx) {
+            return Err(HaresError::Envelope(format!(
+                "window boundary {} has no floating-surface Schur map; the fenestration \
+                 Schur target reduction did not produce it",
+                sb.surface_idx
+            )));
+        }
+    }
+    let n_window_inputs = window_boundary_indices.len();
+    let window_input_col_by_surface: HashMap<usize, usize> = window_boundary_indices
+        .iter()
+        .enumerate()
+        .map(|(slot, &sb_idx)| {
+            (
+                solver_boundaries[sb_idx].surface_idx,
+                n_ext + n_ext_surface_inputs + n_int_surface_inputs + slot,
+            )
+        })
+        .collect();
+
+    // Augment B_c: [B_ext | ext-surface columns | int-surface columns | window glass-node columns | zone sensible heat].
+    let n_total_inputs =
+        n_ext + n_ext_surface_inputs + n_int_surface_inputs + n_window_inputs + n_zones;
     let mut b_c = DMatrix::<f64>::zeros(n_states, n_total_inputs);
 
     // Copy B_ext columns.
@@ -1949,8 +2004,35 @@ pub(crate) fn build_default_solvers(
         }
     }
 
+    // Window glass-node Norton injection columns, from each window's
+    // floating-surface Schur map.
+    if !window_input_col_by_surface.is_empty() {
+        let mut c_by_row = vec![0.0_f64; n_states];
+        for (&node, &row) in &node_index {
+            c_by_row[row] = node_capacitances
+                .get(&node)
+                .copied()
+                .unwrap_or(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K)
+                .max(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
+        }
+        for &window_idx in &window_boundary_indices {
+            let sb = &solver_boundaries[window_idx];
+            let col = window_input_col_by_surface[&sb.surface_idx];
+            let map = surface_schur_maps.get(&sb.surface_idx).ok_or_else(|| {
+                HaresError::Envelope(format!(
+                    "window boundary {} has no floating-surface Schur map",
+                    sb.surface_idx
+                ))
+            })?;
+            b_c.column_mut(col).fill(0.0);
+            for &(row, weight) in &map.state_weights {
+                b_c[(row, col)] = weight / c_by_row[row];
+            }
+        }
+    }
+
     // Zone sensible heat columns.
-    let zone_input_offset = n_ext + n_ext_surface_inputs + n_int_surface_inputs;
+    let zone_input_offset = n_ext + n_ext_surface_inputs + n_int_surface_inputs + n_window_inputs;
     for (zone_idx, &state_row) in zone_state_rows.iter().enumerate() {
         b_c[(state_row, zone_input_offset + zone_idx)] =
             1.0 / zone_capacitances[zone_idx].max(hares_envelope::boundary_rc::MIN_CAPACITANCE_J_K);
@@ -2661,6 +2743,11 @@ pub(crate) fn build_default_solvers(
                 schur_surfaces
                     .get(&sibling_bd)
                     .map(|sibling| (sibling.input_col, weight))
+                    .or_else(|| {
+                        window_input_col_by_surface
+                            .get(&sibling_bd)
+                            .map(|&col| (col, weight))
+                    })
             })
             .collect();
         let diagnostic_index = thermal_cfg
@@ -2688,6 +2775,132 @@ pub(crate) fn build_default_solvers(
                 cross_surface_inputs,
             });
     }
+
+    // -- Exact-T^4 interior longwave and dynamic ISO 15099 window exchange ----
+    // Every conditioned interior RC surface and every conditioned exterior
+    // window glass node carries a floating-surface Schur map and an input
+    // column. Group them into one radiation enclosure per zone (contiguous
+    // ranges in the flat surface list) and record each window's dynamic
+    // convection metadata against its own glass node.
+    let mut radiating_input_col_by_surface: HashMap<usize, usize> = HashMap::new();
+    for sb in &solver_boundaries {
+        if let Some(schur) = schur_surfaces.get(&sb.surface_idx) {
+            radiating_input_col_by_surface.insert(sb.surface_idx, schur.input_col);
+        }
+    }
+    for (&surface_idx, &col) in &window_input_col_by_surface {
+        radiating_input_col_by_surface.insert(surface_idx, col);
+    }
+    let mut radiation_by_zone: BTreeMap<ZoneId, Vec<(usize, InteriorRadiationSurface)>> =
+        BTreeMap::new();
+    let mut radiation_surface_count = 0_usize;
+    for sb in &solver_boundaries {
+        let Some(&input_col) = radiating_input_col_by_surface.get(&sb.surface_idx) else {
+            continue;
+        };
+        let Some(map) = surface_schur_maps.get(&sb.surface_idx) else {
+            return Err(HaresError::Envelope(format!(
+                "interior radiation surface {} has no floating-surface Schur map",
+                sb.surface_idx
+            )));
+        };
+        let cross_surface_inputs = map
+            .cross_r_th_k_w
+            .iter()
+            .filter_map(|&(sibling_bd, weight)| {
+                radiating_input_col_by_surface
+                    .get(&sibling_bd)
+                    .map(|&col| (col, weight))
+            })
+            .collect();
+        radiation_surface_count += 1;
+        radiation_by_zone.entry(sb.zone_id).or_default().push((
+            sb.surface_idx,
+            InteriorRadiationSurface {
+                input_col,
+                area_m2: sb.area_m2,
+                emissivity: boundary_inputs[sb.surface_idx].interior_emissivity,
+                r_th_k_w: map.r_th_k_w,
+                temp_from_state: map.state_weights.clone(),
+                temp_from_ext: map.ext_weights.clone(),
+                cross_surface_inputs,
+            },
+        ));
+    }
+    let mut radiation_surfaces: Vec<InteriorRadiationSurface> =
+        Vec::with_capacity(radiation_surface_count);
+    let mut radiation_enclosures: Vec<InteriorRadiationEnclosure> = Vec::new();
+    let mut radiation_surface_index_by_boundary: HashMap<usize, usize> = HashMap::new();
+    for entries in radiation_by_zone.into_values() {
+        let surface_start = radiation_surfaces.len();
+        for (surface_idx, surface) in entries {
+            radiation_surface_index_by_boundary.insert(surface_idx, radiation_surfaces.len());
+            radiation_surfaces.push(surface);
+        }
+        radiation_enclosures.push(InteriorRadiationEnclosure {
+            surface_start,
+            surface_len: radiation_surfaces.len() - surface_start,
+        });
+    }
+    let mut window_surfaces = Vec::with_capacity(window_boundary_indices.len());
+    for &window_idx in &window_boundary_indices {
+        let sb = &solver_boundaries[window_idx];
+        let radiation_surface_index = *radiation_surface_index_by_boundary
+            .get(&sb.surface_idx)
+            .ok_or_else(|| {
+                HaresError::Envelope(format!(
+                    "window boundary {} is missing from the interior radiation surfaces",
+                    sb.surface_idx
+                ))
+            })?;
+        let zone_state_row = *wiring.zone_state_indices.get(&sb.zone_id).ok_or_else(|| {
+            HaresError::Dwelling(format!(
+                "window zone {:?} has no zone state row",
+                sb.zone_id
+            ))
+        })?;
+        let zone_input_col = *wiring
+            .zone_sensible_input_indices
+            .get(&sb.zone_id)
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "window zone {:?} has no zone sensible input column",
+                    sb.zone_id
+                ))
+            })?;
+        let surface_input_col = *window_input_col_by_surface
+            .get(&sb.surface_idx)
+            .ok_or_else(|| {
+                HaresError::Envelope(format!(
+                    "window boundary {} has no dedicated glass-node input column",
+                    sb.surface_idx
+                ))
+            })?;
+        let boundary = &building.boundaries[sb.surface_idx];
+        let height_m = building
+            .fenestration(&boundary.boundary_type, &boundary.id)
+            .and_then(|window| window.height)
+            .map(|height| height.metres())
+            .unwrap_or(NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M);
+        let h_static_w_m2_k =
+            star_mesh_window_interior_convection_w_m2_k(1.0 / sb.r_film_int_m2_k_w);
+        window_surfaces.push(WindowInteriorConvectionSurface {
+            zone_id: sb.zone_id,
+            zone_state_row,
+            zone_input_col,
+            surface_input_col,
+            radiation_surface_index,
+            area_m2: sb.area_m2,
+            tilt_deg: sb.tilt_deg,
+            height_m,
+            h_static_w_m2_k,
+        });
+    }
+    thermal_cfg.interior_exchange = InteriorExchangeConfig {
+        radiation_surfaces,
+        radiation_enclosures,
+        window_surfaces,
+    };
 
     // Group surfaces_by_zone into interior_lwr_zones.
     // Only populate when using ScriptF mode — StarMesh bakes radiation

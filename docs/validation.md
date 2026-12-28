@@ -249,58 +249,54 @@ the B8 example bands beside them:
 
 | Range case | HARES value | A3 range | B8 example band |
 |------------|-------------|----------|-----------------|
-| Case 600 heating | +4,514.683 kWh | [3,750, 4,980] | [3,993, 4,504] (+10.68 over the ceiling, drift-locked) |
-| Case 600 cooling | +5,963.142 kWh | [5,000, 6,830] | [5,432, 6,162] |
-| Case 640 - Case 600 heating | -1,700.129 kWh | [-2,170, -1,220] | - |
-| Case 640 - Case 600 cooling | -241.026 kWh | [-560, 30] | - |
-| Case 650 - Case 600 cooling | -1,087.395 kWh | [-1,540, -950] | - |
-| Case 900 heating | +1,824.971 kWh | [1,040, 2,280] | [1,379, 1,814] (+10.97 over the ceiling, drift-locked) |
-| Case 900 cooling | +2,421.408 kWh | [2,350, 2,600] | [2,267, 2,714] |
-| Case 920 - Case 900 heating | +1,675.521 kWh | [1,510, 1,920] | - |
-| Case 920 - Case 900 cooling | +370.914 kWh | [80, 480] | - |
-| Case 950 - Case 900 cooling | -1,717.223 kWh | [-2,000, -1,560] | - |
-| Case 600 February 1 | r 0.9994, RMSE 0.1468 kWh | r > 0.879, RMSE < 0.4194 | - |
-| Case 600 July 14 | r 0.9970, RMSE 0.0829 kWh | r > 0.879, RMSE < 0.1921 | - |
-| Case 640 February 1 | r 0.9951, RMSE 0.2639 kWh | r > 0.879, RMSE < 0.6559 | - |
-| Case 900 February 1 | r 0.9912, RMSE 0.1086 kWh | r > 0.879, RMSE < 0.3716 | - |
-| Case 900 July 14 | r 0.9888, RMSE 0.0862 kWh | r > 0.879, RMSE < 0.0967 | - |
+| Case 600 heating | +4,434.272 kWh | [3,750, 4,980] | [3,993, 4,504] |
+| Case 600 cooling | +5,940.353 kWh | [5,000, 6,830] | [5,432, 6,162] |
+| Case 640 - Case 600 heating | -1,686.998 kWh | [-2,170, -1,220] | - |
+| Case 640 - Case 600 cooling | -237.392 kWh | [-560, 30] | - |
+| Case 650 - Case 600 cooling | -1,081.483 kWh | [-1,540, -950] | - |
+| Case 900 heating | +1,768.077 kWh | [1,040, 2,280] | [1,379, 1,814] |
+| Case 900 cooling | +2,439.532 kWh | [2,350, 2,600] | [2,267, 2,714] |
+| Case 920 - Case 900 heating | +1,643.724 kWh | [1,510, 1,920] | - |
+| Case 920 - Case 900 cooling | +353.785 kWh | [80, 480] | - |
+| Case 950 - Case 900 cooling | -1,742.915 kWh | [-2,000, -1,560] | - |
+| Case 600 February 1 | r 0.9994, RMSE 0.1400 kWh | r > 0.879, RMSE < 0.4194 | - |
+| Case 600 July 14 | r 0.9970, RMSE 0.0797 kWh | r > 0.879, RMSE < 0.1921 | - |
+| Case 640 February 1 | r 0.9951, RMSE 0.2584 kWh | r > 0.879, RMSE < 0.6559 | - |
+| Case 900 February 1 | r 0.9906, RMSE 0.1014 kWh | r > 0.879, RMSE < 0.3716 | - |
+| Case 900 July 14 | r 0.9905, RMSE 0.0760 kWh | r > 0.879, RMSE < 0.0967 | - |
 
 The measurement-gated absorbed-zone solar split is skipped on this live
-record: Case 950 annual cooling is 704.185 kWh (at or below the 707 kWh
-ceiling) and Case 900 July 14 RMSE is 0.0862 kWh (below the 0.0967 limit),
-with Case 900 cooling 2,421.408 kWh inside the A3 [2,350, 2,600] hard
-guard. The five heating rows are: Case 600 4,514.683 kWh (over its 4,504
-ceiling), Case 640 2,814.554 kWh energy (over 2,682), Case 900 1,824.971
-kWh (over 1,814), Case 920 3,500.492 kWh (inside [2,956, 3,607]), and
-Case 195 4,069.565 kWh (inside [3,951, 4,217]). Because three rows remain
-outside B8, the heating
-disposition stays open with these measurements and no constant is tuned.
+record: Case 950 annual cooling is 696.616 kWh (at or below the 707 kWh
+ceiling) and Case 900 July 14 RMSE is 0.0760 kWh (below the 0.0967 limit),
+with Case 900 cooling 2,439.532 kWh inside the A3 [2,350, 2,600] hard
+guard. The five heating rows are: Case 600 4,434.272 kWh (inside [3,993,
+4,504]), Case 640 2,747.274 kWh energy (over 2,682 by +65.274), Case 900
+1,768.077 kWh (inside [1,379, 1,814]), Case 920 3,411.801 kWh (inside
+[2,956, 3,607]), and Case 195 4,069.213 kWh (inside [3,951, 4,217]).
+Case 640 remains outside B8, so the heating disposition stays open with
+these measurements and no constant is tuned.
 
-The annual 3,600/900/300 s sweep converges on the conformant tree:
-Case 600 heating 4,514.683 -> 4,513.223 -> 4,520.508 kWh and cooling
-5,963.142 -> 5,989.603 -> 6,012.622 kWh; Case 900 heating 1,824.971 ->
-1,799.168 -> 1,796.192 kWh and cooling 2,421.408 -> 2,413.398 -> 2,420.838
-kWh; Case 650 cooling 4,875.746 -> 4,852.602 -> 4,863.375 kWh; Case 950
-cooling 704.185 -> 693.764 -> 694.150 kWh; Case 600FF peak 67.323 -> 66.666
--> 66.550 C; and Case 900FF peak 44.827 -> 44.573 -> 44.520 C, every
-refinement within the unchanged 5 percent bound.
+The annual 3,600/900/300 s sweep converges on the tree with the
+exact-T^4 interior longwave and dynamic ISO 15099 window convection
+projection: Case 600 heating 4,434.272 -> 4,432.824 -> 4,440.207 kWh and
+cooling 5,940.353 -> 5,971.162 -> 5,994.438 kWh; Case 900 heating
+1,768.077 -> 1,742.574 -> 1,739.977 kWh and cooling 2,439.532 -> 2,432.252
+-> 2,437.815 kWh; Case 650 cooling 4,858.870 -> 4,839.471 -> 4,850.355
+kWh; Case 950 cooling 696.616 -> 685.830 -> 685.028 kWh; Case 600FF peak
+67.019 -> 66.310 -> 66.192 C; and Case 900FF peak 44.824 -> 44.560 ->
+44.504 C, every refinement within the unchanged 5 percent bound.
 
-**Case 900FF minimum attribution:** the free-float minimum moved from
-0.639857 to 0.427186 C on the conformant corpus. The measured contributors
-are:
-
-| Change | Effect on minimum (K) |
-|--------|-----------------------|
-| Raised-floor boundary, underfloor `0/0` mass, and their interaction | -0.22248 |
-| Rough roof | +0.00637 |
-| Table A1-1 site metadata | +0.00344 |
-| 2023 non-leap 8760-step horizon (minimum at 2023-02-09T06:00) | 0.000000 |
-
-The horizon change moves the peak rather than the minimum. EnergyPlus 25.1
-on the same conformant case reports a minimum of 1.242417 C (1.25 C in the
-Better Building report) and a peak of 44.2922 C. The remaining HARES minimum
-gap is an owned model-physics difference rather than a conformance-input
-effect, and follow-up physics work is tracked in the issue context.
+**Case 900FF minimum attribution and follow-up:** the conformant Section 7
+corpus moved the free-float minimum from 0.639857 to 0.427186 C through the
+raised-floor boundary, underfloor `0/0` mass, Rough roof, and Table A1-1
+site offsets (the 2023 non-leap 8760-step horizon moves the peak, not the
+minimum). The exact-T^4 interior longwave with dynamic ISO 15099 window
+interior convection projection then raises the minimum by 0.345923 K to
+0.773108 C, inside [0.6, 2.2] C with 0.173108 K margin, and lowers the peak
+to 44.823550 C. EnergyPlus 25.1 on the same conformant case reports a
+minimum of 1.242417 C (1.25 C in the Better Building report) and a peak of
+44.2922 C; the remaining gap is a known Stage 2 detailed double-pane cavity
+and glass-absorbed shortwave difference, not a conformance-input effect.
 
 The Section 7 cases without annual fixtures (610, 620, 630, 660, 670,
 680, 685, 695, 910, 930, 940, 960, 980, 985, 995) are the named open
@@ -316,12 +312,17 @@ assembled solver boundary: `clock.total_steps() == 8760` on the non-leap
 zero local wind factor in both the live and static exterior films, `Rough`
 exterior texture, and tilt-180 longwave exchange to ground at ambient air
 temperature; separate interior floor absorptance `0.6`; `0/0` underfloor
-insulation; and resolved site metadata `1650 m / 39.833 / -104.6509`. Case
+insulation; and resolved site metadata `1650 m / 39.833 / -104.6509`. The
+assembled StarMesh solver also pins the exact-T^4 interior longwave
+enclosure and unified 0.84 dynamic ISO 15099 window interior convection
+metadata (general 1.2192 m window height default; solved zone humidity and
+site pressure at evaluation). Case
 195 annual cooling sits inside its Annex B8 band and is a passing strict
-witness; Case 600 heating, Case 640 heating energy, Case 900 heating, and
-Case 900FF minimum remain outside their unchanged bands on measured drift
-baselines (`docs/PHYSICS_DECISIONS.md`). `ground_temp_c` combined with an
-EPW path now replaces the EPW ground series instead of being ignored.
+witness; Case 640 heating energy remains outside its unchanged band on its
+measured drift baseline (`docs/PHYSICS_DECISIONS.md`); Case 600 heating,
+Case 900 heating, and Case 900FF minimum have moved inside their bands.
+`ground_temp_c` combined with an EPW path now replaces the EPW ground
+series instead of being ignored.
 
 ### Running BESTEST
 

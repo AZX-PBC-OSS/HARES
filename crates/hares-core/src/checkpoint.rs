@@ -1213,10 +1213,11 @@ impl DwellingCheckpoint {
 
     /// Minimum JSON initial capacity. The compact benchmark-shape `base.xml`
     /// conditioned-basement no-report checkpoint measures ~18.5 KiB with the
-    /// multi-zone and weather-tick checkpoint fields, so this 19 KiB floor
-    /// covers the base dwelling in one allocation while leaving only a small
-    /// slack margin instead of over-reserving the retained fleet snapshot
-    /// batches. Larger checkpoints use the tight payload-proportional tiers in
+    /// multi-zone, weather-tick, window glass-node input, and interior-exchange
+    /// fields, so this 19 KiB floor covers the base dwelling in one allocation
+    /// while leaving only a small slack margin instead of over-reserving the
+    /// retained fleet snapshot batches. Larger checkpoints use the tight
+    /// payload-proportional tiers in
     /// [`Self::json_initial_capacity`].
     const CHECKPOINT_JSON_MIN_INITIAL_CAPACITY: usize = 19 * 1024;
 

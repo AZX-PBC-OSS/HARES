@@ -443,10 +443,11 @@ fn baseboard_checkpoint_resume_is_bit_identical_and_pins_its_version() {
 }
 
 /// A two-stage HPXML heat pump dwelling whose cooling load crosses the ideal
-/// bracket at the 900 s step.
+/// bracket at the 900 s step. The 5000 Btu/h unit keeps a daytime step inside
+/// the low-to-high bracket under the exact interior-exchange physics.
 fn two_stage_checkpoint_dwelling() -> (tempfile::TempDir, Dwelling) {
     hvac_assembled::build_at(
-        &hvac_assembled::two_stage_air_source_heat_pump(6000.0),
+        &hvac_assembled::two_stage_air_source_heat_pump(5000.0),
         40.0,
         chrono::Duration::seconds(900),
     )

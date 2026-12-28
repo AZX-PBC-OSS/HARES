@@ -394,6 +394,8 @@ impl ThermalSolver {
         work.skin_damping_buf.clear();
         work.infiltration_buf.clear();
         work.active_flow_model = None;
+        work.interior_exchange_state
+            .restore_initial_window_humidity();
         work.invalidate_woodbury_factorization();
         work.reset_doorway_mixing_state();
         work.invalidate_shared_prefix();
@@ -1311,7 +1313,7 @@ impl ThermalSolver {
         // surfaces it is `last_u`.
         let mut late_delta_applied = false;
         {
-            let base_background = if self.config.interior_convection_surfaces.is_empty() {
+            let base_background = if !self.config.has_nonlinear_interior_exchange() {
                 &self.last_u
             } else {
                 &self.interior_convection_pre_u
@@ -1474,16 +1476,16 @@ impl ThermalSolver {
                 // port-only vector plus the previous integrate's full-column
                 // late-arrival delta, which also covers late radiant and
                 // shortwave surface injections in the solve background.
-                let folded = if self.config.interior_convection_surfaces.is_empty() {
-                    Ok(capacity)
-                } else {
-                    self.interior_convection_capacity_share(
+                let folded = if self.config.has_nonlinear_interior_exchange() {
+                    self.interior_exchange_capacity_share(
                         zone,
+                        target_c,
                         capacity,
                         projection.coupled,
                     )
                     .map(|(zone_input, _fluxes_ready)| zone_input)
-                    .map_err(|err| HaresError::Envelope(err.to_string()))
+                } else {
+                    Ok(capacity)
                 };
                 match folded {
                     Ok(zone_input) => {
@@ -1917,16 +1919,43 @@ impl ThermalSolver {
         env: &EnvironmentState,
         control: AirflowControl,
     ) -> Result<(), HaresError> {
+        self.prepare_inputs_inner_with_mode(ports, env, control, false)
+    }
+
+    /// Prepares a pipeline step while deferring the nonlinear interior
+    /// projection to the upcoming integrate phase: the pipeline reconstructs
+    /// the full step inputs after equipment dispatch, so an early projection
+    /// of the pre-dispatch vector is immediately replaced.
+    pub(super) fn prepare_inputs_inner_deferring_projection(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+    ) -> Result<(), HaresError> {
+        self.prepare_inputs_inner_with_mode(ports, env, control, true)
+    }
+
+    fn prepare_inputs_inner_with_mode(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        control: AirflowControl,
+        defer_interior_projection: bool,
+    ) -> Result<(), HaresError> {
         let previous_active_flow_model = self.active_flow_model;
         self.save_lwr_warm_starts();
         if !self.doorway_connections.is_empty() {
             self.save_doorway_mixing();
         }
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.interior_exchange.is_active() {
+            self.interior_exchange_state.save_environment();
+        }
+        if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_trial_u
                 .copy_from(&self.interior_convection_pre_u);
         }
-        let result = self.prepare_inputs_inner_commit(ports, env, control);
+        let result =
+            self.prepare_inputs_inner_commit(ports, env, control, defer_interior_projection);
         if result.is_err() {
             self.restore_failed_prepare(previous_active_flow_model);
         } else {
@@ -1945,7 +1974,10 @@ impl ThermalSolver {
         self.active_flow_model = previous_active_flow_model;
         self.restore_lwr_warm_starts();
         self.restore_doorway_mixing();
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.interior_exchange.is_active() {
+            self.interior_exchange_state.restore_saved_environment();
+        }
+        if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_pre_u
                 .copy_from(&self.interior_convection_trial_u);
         }
@@ -1961,6 +1993,7 @@ impl ThermalSolver {
         ports: &PortSlots,
         env: &EnvironmentState,
         control: AirflowControl,
+        defer_interior_projection: bool,
     ) -> Result<(), HaresError> {
         // Clear per-step degradation tracking: a new step starts fresh.
         self.ideal_capacity_degraded_zones.clear();
@@ -1983,7 +2016,7 @@ impl ThermalSolver {
         // twice. The raw vector is cached separately from the corrected
         // `last_u` and travels in the checkpoint, so a solve before the next
         // prepare reads the same background the written run did.
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_pre_u.copy_from(&u);
             // Fill the shared ideal-capacity prefix (`N*x`, `B_eff*u`, `rhs`)
             // once from the pre-projection input vector so both the base step
@@ -1998,8 +2031,18 @@ impl ThermalSolver {
             self.n_x_valid = true;
             self.n_x_model = token;
             // Identical projection in both phases, after the coupling setup so
-            // the effective resistance sees the same active coupling operator.
-            self.apply_interior_convection_forcing(&mut u)?;
+            // the effective resistance sees the same active coupling operator:
+            // exact-T^4 longwave, dynamic window convection, then TARP. The
+            // step pipeline defers this projection to its integrate phase,
+            // which rebuilds the full input vector after equipment dispatch.
+            if defer_interior_projection {
+                // The pipeline's deferred projection still needs this step's
+                // site pressure and solved zone humidity for its ideal
+                // capacity fold before the integrate phase runs.
+                self.capture_interior_exchange_environment(env)?;
+            } else {
+                self.apply_interior_exchange_forcing(&mut u, env)?;
+            }
             // The projection rewrites the sibling source columns used by a
             // massless Kiva reconstruction. Refresh only the corrected vector;
             // the separate pre-projection background remains the ideal solve's
@@ -2136,7 +2179,10 @@ impl ThermalSolver {
         if !self.doorway_connections.is_empty() {
             self.save_doorway_mixing();
         }
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.interior_exchange.is_active() {
+            self.interior_exchange_state.save_environment();
+        }
+        if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_pre_u_save_buf
                 .copy_from(&self.interior_convection_pre_u);
         }
@@ -2180,7 +2226,10 @@ impl ThermalSolver {
         self.input_phase = previous_input_phase;
         self.restore_lwr_warm_starts();
         self.restore_doorway_mixing();
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.interior_exchange.is_active() {
+            self.interior_exchange_state.restore_saved_environment();
+        }
+        if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_pre_u
                 .copy_from(&self.interior_convection_pre_u_save_buf);
         }
@@ -2255,19 +2304,16 @@ impl ThermalSolver {
         // token guards a schedule-driven switch), otherwise refill once.
         self.ensure_n_x(true);
 
-        let interior_convection_base_next_valid =
-            if self.config.interior_convection_surfaces.is_empty() {
-                false
-            } else {
-                self.apply_integrate_interior_convection(&mut u)?
-            };
-        // The integrate-time interior convection projection can change the
-        // same sibling sources as the prepare-time projection. Keep the
-        // committed ground driver and the exact soil-energy integral on the
-        // corrected vector.
-        if !self.config.interior_convection_surfaces.is_empty()
-            && self.ground_system.has_cross_surface_sources()
-        {
+        let has_interior_exchange = self.config.has_nonlinear_interior_exchange();
+        let interior_convection_base_next_valid = if !has_interior_exchange {
+            false
+        } else {
+            self.apply_integrate_interior_convection(&mut u, env)?
+        };
+        // The integrate-time interior projection can change the same sibling
+        // sources as the prepare-time projection. Keep the committed ground
+        // driver and the exact soil-energy integral on the corrected vector.
+        if has_interior_exchange && self.ground_system.has_cross_surface_sources() {
             self.refresh_kiva_ground_temperatures(&mut u)?;
         }
 
@@ -2293,7 +2339,7 @@ impl ThermalSolver {
                 self.apply_port_shortwave_inputs(&mut u_port, ports, receipt_is_winter);
             receipt_shortwave_glazing_out_w = shortwave_glazing_out_w;
 
-            if !self.config.interior_convection_surfaces.is_empty() {
+            if self.config.has_nonlinear_interior_exchange() {
                 let mut full_flux = std::mem::take(&mut self.port_receipt_buoyancy_flux_buf);
                 full_flux.copy_from_slice(&self.interior_convection_flux_buf);
                 let mut u_env = std::mem::take(&mut self.interior_convection_trial_u);
@@ -2302,16 +2348,13 @@ impl ThermalSolver {
                 for (env, port) in u_env.iter_mut().zip(&u_port) {
                     *env -= port;
                 }
-
-                let env_result = self.interior_convection_fluxes(&u_env);
+                // The corrected port vector is the full corrected input minus
+                // the environment-only corrected input: the raw port injection
+                // plus every nonlinear interior transfer the ports induce.
+                let env_result = self.apply_interior_exchange_forcing_at(&mut u_env);
                 if env_result.is_ok() {
-                    for (i, surface) in self.config.interior_convection_surfaces.iter().enumerate()
-                    {
-                        let q_port = full_flux[i] - self.interior_convection_flux_buf[i];
-                        if q_port != 0.0 {
-                            u_port[surface.surface_input_col] -= q_port;
-                            u_port[surface.zone_input_col] += q_port;
-                        }
+                    for (port, (full, env)) in u_port.iter_mut().zip(u.iter().zip(u_env.iter())) {
+                        *port = full - env;
                     }
                 }
                 self.interior_convection_flux_buf
@@ -2322,7 +2365,7 @@ impl ThermalSolver {
                     self.port_receipt_u_buf = u_port;
                     self.exterior_surface_temps
                         .copy_from_slice(&self.ext_temps_save_buf);
-                    return Err(err.into());
+                    return Err(err);
                 }
             }
             u_port
@@ -2948,14 +2991,20 @@ impl ThermalSolver {
     fn apply_integrate_interior_convection(
         &mut self,
         u: &mut DVector<f64>,
+        env: &EnvironmentState,
     ) -> Result<bool, HaresError> {
         self.interior_convection_pre_u.copy_from(u);
-        if let Err(err) = self.apply_interior_convection_forcing(u) {
+        if let Err(err) = self.apply_interior_exchange_forcing(u, env) {
             self.exterior_surface_temps
                 .copy_from_slice(&self.ext_temps_save_buf);
             return Err(err);
         }
-        if self.interior_convection_flux_buf.iter().all(|&q| q == 0.0) {
+        if self.config.interior_convection_surfaces.is_empty() {
+            return Ok(false);
+        }
+        if self.interior_convection_flux_buf.iter().all(|&q| q == 0.0)
+            && !self.config.interior_exchange.is_active()
+        {
             // Zero convection transfer leaves `u` unchanged, so
             // `interior_convection_base_next` already holds the exact next
             // state for this `(x, u, coupling_buf)`. Stage it into `rhs_buf`
@@ -3013,15 +3062,18 @@ impl ThermalSolver {
                             // transfer the state step used. The legacy two-path
                             // divider omits both.
                             let surface = &self.config.interior_convection_surfaces[surface_idx];
-                            let mut reconstructed = surface.r_th_k_w * u[surface.surface_input_col];
+                            let x_slice = self.x.as_slice();
+                            let u_slice = u.as_slice();
+                            let mut reconstructed =
+                                surface.r_th_k_w * u_slice[surface.surface_input_col];
                             for &(row, weight) in &surface.temp_from_state {
-                                reconstructed += weight * self.x[row];
+                                reconstructed += weight * x_slice[row];
                             }
                             for &(col, weight) in &surface.temp_from_ext {
-                                reconstructed += weight * u[col];
+                                reconstructed += weight * u_slice[col];
                             }
                             for &(col, weight) in &surface.cross_surface_inputs {
-                                reconstructed += weight * u[col];
+                                reconstructed += weight * u_slice[col];
                             }
                             reconstructed
                         } else {
@@ -3254,7 +3306,7 @@ impl ThermalSolver {
                 &mut self.ideal_capacity_degraded_zones,
             );
         }
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.has_nonlinear_interior_exchange() {
             self.capture_interior_convection_resolve_backup();
         }
         if !self.interior_surface_temps.is_empty() || !self.interior_surface_prev_temps.is_empty() {
@@ -3323,7 +3375,7 @@ impl ThermalSolver {
             &mut backup.ideal_capacity_degraded_zones,
             &mut self.ideal_capacity_degraded_zones,
         );
-        if !self.config.interior_convection_surfaces.is_empty() {
+        if self.config.has_nonlinear_interior_exchange() {
             self.interior_convection_pre_u
                 .copy_from(&backup.interior_convection_pre_u);
         }
@@ -3911,7 +3963,10 @@ impl ThermalSolver {
             Vec::with_capacity(timesteps_per_day),
         );
 
-        let has_interior_convection = !work.config.interior_convection_surfaces.is_empty();
+        work.interior_exchange_state.set_pressure_pa(
+            hares_physics::air_properties::standard_pressure_pa(site_elevation_m),
+        );
+        let has_interior_exchange = work.config.has_nonlinear_interior_exchange();
         for t in 0..total_timesteps {
             let timestep_in_day = t % timesteps_per_day;
             // Hour of day at the midpoint of the timestep
@@ -3974,7 +4029,7 @@ impl ThermalSolver {
             if scalar_legacy {
                 // The untouched single-zone scalar loop.
                 let zone_non_hvac_w = u[input_idx];
-                if has_interior_convection {
+                if has_interior_exchange {
                     work.ideal_background_buf.copy_from(&u);
                 }
                 let total_result = if coupled {
@@ -4014,16 +4069,18 @@ impl ThermalSolver {
                 };
                 work.n_x_valid = true;
                 work.n_x_model = ActiveModelToken(None);
-                let (hvac_input, convection_fluxes_ready) = match total {
+                let (hvac_input, _fluxes_ready) = match total {
                     Some(total) => {
-                        if !has_interior_convection {
+                        if !has_interior_exchange {
                             (total - zone_non_hvac_w, true)
                         } else {
                             let (required, fluxes_ready) = work
-                                .interior_convection_capacity_share(zone, total, coupled)
+                                .interior_exchange_capacity_share(
+                                    zone, target_c, total, coupled,
+                                )
                                 .map_err(|err| {
                                     ThermalSolverError::Configuration(format!(
-                                        "design-day interior convection capacity fold failed at \
+                                        "design-day interior exchange capacity fold failed at \
                                          timestep {t}: {err}"
                                     ))
                                 })?;
@@ -4034,10 +4091,16 @@ impl ThermalSolver {
                 };
                 hvac_inputs[0] = hvac_input;
                 u[input_idx] += hvac_input;
-                if has_interior_convection {
-                    if convection_fluxes_ready {
-                        work.apply_interior_convection_flux_buf(&mut u);
-                    } else {
+                if has_interior_exchange {
+                    if super::interior_exchange::interior_exchange_target_is_physical(target_c) {
+                        work.apply_interior_exchange_forcing_at(&mut u)
+                            .map_err(|err| {
+                                ThermalSolverError::Configuration(format!(
+                                    "design-day interior exchange projection failed at timestep \
+                                     {t}: {err}"
+                                ))
+                            })?;
+                    } else if !work.config.interior_convection_surfaces.is_empty() {
                         work.apply_interior_convection_forcing(&mut u)
                             .map_err(|err| {
                                 ThermalSolverError::Configuration(format!(
@@ -4094,7 +4157,7 @@ impl ThermalSolver {
                 work.non_port_zone_input_w.clear();
                 work.non_hvac_port_input_w.fill(0.0);
                 work.last_u.copy_from(&u);
-                if has_interior_convection {
+                if has_interior_exchange {
                     work.interior_convection_pre_u.copy_from(&u);
                 }
                 work.solve_ideal_capacities_for_targets(&requests, &mut capacities)
@@ -4124,8 +4187,28 @@ impl ThermalSolver {
                     hvac_inputs[pos] = capacity - background_zone_w[pos];
                     u[input_indices[pos]] = capacity;
                 }
-                if has_interior_convection {
-                    work.apply_interior_convection_flux_buf(&mut u);
+                if has_interior_exchange {
+                    for pos in 0..target_count {
+                        let target_c = zone_targets[pos].1;
+                        if super::interior_exchange::interior_exchange_target_is_physical(target_c)
+                        {
+                            work.apply_interior_exchange_forcing_at(&mut u)
+                                .map_err(|err| {
+                                    ThermalSolverError::Configuration(format!(
+                                        "design-day interior exchange projection failed at \
+                                         timestep {t}: {err}"
+                                    ))
+                                })?;
+                        } else if !work.config.interior_convection_surfaces.is_empty() {
+                            work.apply_interior_convection_forcing(&mut u)
+                                .map_err(|err| {
+                                    ThermalSolverError::Configuration(format!(
+                                        "design-day interior convection projection failed at \
+                                         timestep {t}: {err}"
+                                    ))
+                                })?;
+                        }
+                    }
                     if work.ground_system.has_cross_surface_sources() {
                         work.refresh_kiva_ground_temperatures(&mut u)
                             .map_err(|err| {

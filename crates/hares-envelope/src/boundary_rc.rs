@@ -1451,6 +1451,26 @@ pub struct FloatingSurfaceSchurMap {
 /// deliberately omitted so the compiler enforces this. A future change to add
 /// a third variant (e.g. an exact `ExactMatrix` method) cannot silently switch
 /// behaviour at any callsite.
+/// Static interior convection coefficient the StarMesh window decomposition
+/// bakes into the glass-node-to-air film [W/(m^2*K)].
+///
+/// The simple-window interior film `h_si = 1 / r_film_interior` includes the
+/// radiative component at the NFRC glass emissivity 0.84 and the 293.15 K
+/// linearisation reference, so subtracting that component leaves the
+/// convection-only film the floating window node carries. The low limit
+/// matches EnergyPlus `LowHConvLimit`. Shared by the RC assembly and the
+/// dynamic ISO 15099 window projection so its static baseline is the exact
+/// film the A-matrix carries.
+#[must_use]
+pub fn star_mesh_window_interior_convection_w_m2_k(h_si: f64) -> f64 {
+    const T_REF_K: f64 = 293.15;
+    let h_rad = hares_physics::constants::linearised_h_rad(
+        crate::longwave_radiation::EMISSIVITY_WINDOW,
+        T_REF_K,
+    );
+    (h_si - h_rad).max(0.1)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InteriorLwrMethod {
     /// Star-mesh linearized radiation: floating "radiation star" node per zone,
@@ -2158,7 +2178,7 @@ pub fn assemble_building_rc_with_schur_targets(
 
                 if h_si > h_rad_glass {
                     // Film includes h_rad (window case): decompose into conv + rad.
-                    let h_conv = (h_si - h_rad_glass).max(0.1);
+                    let h_conv = star_mesh_window_interior_convection_w_m2_k(h_si);
                     let r_film_conv = 1.0 / h_conv;
 
                     // Create floating window node for radiation topology.
