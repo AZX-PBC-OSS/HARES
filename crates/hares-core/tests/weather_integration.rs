@@ -1546,6 +1546,7 @@ fn external_dwelling_config(
         weather: WeatherInput::External(external),
         defaults: DefaultsSource::directory(project_root_path().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     }
 }
 
@@ -2085,6 +2086,7 @@ fn file_backed_step_with_weather_overrides_exactly_one_step() {
         weather,
         defaults: DefaultsSource::directory(project_root_path().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config.clone(), None, 1, None),
+        zone_manifest: None,
     };
     let mut file_dwelling = Dwelling::from_config(config(WeatherInput::Path(weather_path.clone())))
         .expect("the file-backed dwelling builds");
@@ -2312,6 +2314,7 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
             weather: WeatherInput::Path(weather_path.clone()),
             defaults: DefaultsSource::directory(project_root_path().join("python/hares/defaults")),
             settings: DwellingSettings::new(sim_config.clone(), None, 1, None),
+            zone_manifest: None,
         })
         .expect("the file-backed dwelling builds");
         let mut external_dwelling = Dwelling::from_config(external_dwelling_config(
@@ -2447,6 +2450,7 @@ fn external_ticks_match_elevation_derived_file_pressure() {
         weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(project_root_path().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config.clone(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("the file-backed dwelling builds");
     let mut external_dwelling = Dwelling::from_config(external_dwelling_config(

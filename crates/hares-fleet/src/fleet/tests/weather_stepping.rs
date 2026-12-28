@@ -71,6 +71,7 @@ fn external_home_config(dir: &Path, bldg_id: i64, utc_offset_h: f64) -> Dwelling
         weather,
         defaults: DefaultsSource::directory(repo_defaults_path()),
         settings: DwellingSettings::new(sim_config, None, bldg_id, None),
+        zone_manifest: None,
     }
 }
 

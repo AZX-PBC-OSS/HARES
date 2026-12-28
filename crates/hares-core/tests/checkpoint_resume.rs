@@ -1317,7 +1317,7 @@ fn kiva_full_year_rejects_a_v41_checkpoint_at_the_version_gate() {
     let message = err.to_string();
     assert!(
         message.contains("version mismatch")
-            && message.contains("file=40")
+            && message.contains("file=41")
             && message.contains("expected=42"),
         "the refusal names both versions: {message}"
     );
@@ -1336,7 +1336,7 @@ fn kiva_full_year_rejects_a_v41_checkpoint_at_the_version_gate() {
     let message = err.to_string();
     assert!(
         message.contains("version mismatch")
-            && message.contains("file=40")
+            && message.contains("file=41")
             && message.contains("expected=42"),
         "the JSON gate names both versions: {message}"
     );

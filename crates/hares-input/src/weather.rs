@@ -2114,7 +2114,7 @@ impl WeatherTimeSeries {
                     )));
                 }
 
-                // Instantaneous fields → mean.
+                // Instantaneous fields -> mean.
                 let dry_bulb_c = mean_downsample(&self.dry_bulb_c, ratio);
                 let dew_point_c = mean_downsample(&self.dew_point_c, ratio);
                 let rel_humidity_pct = mean_downsample(&self.rel_humidity_pct, ratio);
@@ -2157,15 +2157,15 @@ impl WeatherTimeSeries {
                     opaque_sky_cover,
                     wind_speed_m_s: mean_downsample(&self.wind_speed_m_s, ratio),
                     wind_dir_deg: mean_downsample(&self.wind_dir_deg, ratio),
-                    // Solar fields → mean (average irradiance preserves energy).
+                    // Solar fields -> mean (average irradiance preserves energy).
                     ghi_w_m2: mean_downsample(&self.ghi_w_m2, ratio),
                     dni_w_m2: mean_downsample(&self.dni_w_m2, ratio),
                     dhi_w_m2: mean_downsample(&self.dhi_w_m2, ratio),
-                    // Accumulated depth → sum.
+                    // Accumulated depth -> sum.
                     liquid_precip_m: sum_downsample(&self.liquid_precip_m, ratio),
-                    // Surface property → mean. Mean is acceptable for downsampling albedo
-                    // because reflected solar is linear in albedo: mean(albedo) × GHI equals
-                    // mean(albedo × GHI) when GHI is constant within the block.
+                    // Surface property -> mean. Mean is acceptable for downsampling albedo
+                    // because reflected solar is linear in albedo: mean(albedo) * GHI equals
+                    // mean(albedo * GHI) when GHI is constant within the block.
                     surface_albedo: self
                         .surface_albedo
                         .as_ref()

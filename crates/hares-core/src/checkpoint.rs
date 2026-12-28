@@ -274,8 +274,6 @@ use serde::{Deserialize, Serialize};
 ///
 /// v42: the checkpoint carries `last_external_weather`, the raw weather tick
 /// that drove the most recently completed step when that step was tick-driven
-/// v42: the checkpoint carries `last_external_weather`, the raw weather tick
-/// that drove the most recently completed step when that step was tick-driven
 /// or read an external-weather source, and `weather_tick_override`, the
 /// sticky record that any accepted one-shot tick drove a completed step of
 /// the run. A restore re-evaluates the recorded tick to rebuild `latest_env`
@@ -1188,13 +1186,13 @@ impl DwellingCheckpoint {
     }
 
     /// Minimum JSON initial capacity. The compact benchmark-shape `base.xml`
-    /// conditioned-basement no-report checkpoint measures ~18.65-18.73 KiB
-    /// (estimate ~18.8 KiB), so this 18.5 KiB floor covers the base dwelling in
-    /// one allocation while leaving only a small slack margin instead of
-    /// over-reserving the retained fleet snapshot batches. Larger checkpoints
-    /// use the tight payload-proportional tiers in
+    /// conditioned-basement no-report checkpoint measures ~18.5 KiB with the
+    /// multi-zone and weather-tick checkpoint fields, so this 19 KiB floor
+    /// covers the base dwelling in one allocation while leaving only a small
+    /// slack margin instead of over-reserving the retained fleet snapshot
+    /// batches. Larger checkpoints use the tight payload-proportional tiers in
     /// [`Self::json_initial_capacity`].
-    const CHECKPOINT_JSON_MIN_INITIAL_CAPACITY: usize = 18 * 1024 + 512;
+    const CHECKPOINT_JSON_MIN_INITIAL_CAPACITY: usize = 19 * 1024;
 
     /// JSON capacity tier granularity above the floor. 512-byte steps keep
     /// larger checkpoints close to their payload while the 256-byte allowance
@@ -2252,7 +2250,7 @@ mod tests {
     /// traced before the root so every variant is recorded.
     const PINNED_VERSION: u32 = 42;
     const PINNED_SCHEMA_SHA256: &str =
-        "cf795616134e9061c4c16b2816bc3ec5c47bffd753ea8fc91646e7eb0b778168";
+        "7059843ac68732a158a1df80ed4c63b687e26b1fb77cc64771a3cc922561da86";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the

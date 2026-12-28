@@ -6057,7 +6057,7 @@ mod tests {
     /// Weather addressing: a simulation starting on 1 January reads the
     /// calendar slot its local standard time falls in. Starting at 02:00 LST
     /// reads the hourly row covering 02:00-03:00 (calendar slot 2, temp =
-    /// 20°C); the retired midpoint shift would read slot 1 (5°C).
+    /// 20 C); the retired midpoint shift would read slot 1 (5 C).
     #[test]
     fn weather_calendar_boundary_start_reads_the_calendar_slot_for_its_local_standard_time() {
         // Build 4-row hourly weather: temps = [-10, 5, 20, 35]
@@ -6078,9 +6078,9 @@ mod tests {
         weather.liquid_precip_m = vec![0.0; 4];
         weather.surface_albedo = None;
 
-        // Simulation starts at 02:00 LST: 7200 / 3600 == slot 2 (20°C),
+        // Simulation starts at 02:00 LST: 7200 / 3600 == slot 2 (20 C),
         // whereas subtracting the retired 1800-second midpoint gives slot 1
-        // (5°C).
+        // (5 C).
         let start = utc_offset().with_ymd_and_hms(2024, 1, 1, 2, 0, 0).unwrap();
         let mut manager = EnvironmentManager::new(
             weather,
@@ -6096,7 +6096,7 @@ mod tests {
         let env = manager.update(&clock, &[]).unwrap();
         assert!(
             (env.weather.outdoor_temp_c - 20.0).abs() < 1e-6,
-            "step 0 at 02:00 LST should read calendar slot 2 (20°C), got {}",
+            "step 0 at 02:00 LST should read calendar slot 2 (20 C), got {}",
             env.weather.outdoor_temp_c
         );
     }
@@ -6458,7 +6458,7 @@ mod tests {
     #[test]
     fn weather_offset_winter_vs_summer() {
         // 8760-row annual weather: index i has temp = -20 + i * (50/8760)
-        // So index 0 = -20°C (Jan), index 4380 ≈ 5°C (Jul)
+        // So index 0 = -20 C (Jan), index 4380 ~ 5 C (Jul)
         let n = 8760;
         let mut weather = weather_series();
         weather.dry_bulb_c = (0..n)
@@ -6479,7 +6479,7 @@ mod tests {
         weather.liquid_precip_m = vec![0.0; n];
         weather.surface_albedo = None;
 
-        // Start Jan 1 00:00 → offset 0 → temp ≈ -20°C
+        // Start Jan 1 00:00 -> offset 0 -> temp ~ -20 C
         let jan_start = utc_offset().with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
         let mut mgr = EnvironmentManager::new(
             weather.clone(),
@@ -6596,7 +6596,7 @@ mod tests {
             "mains_temp_c must be finite, got {}",
             env.weather.mains_temp_c
         );
-        // For a moderate US-like climate the annual average is ~5°C, so mains in
+        // For a moderate US-like climate the annual average is ~5 C, so mains in
         // winter (January) will be well below the 10°C fallback default.
         assert!(
             env.weather.mains_temp_c < 10.0,
@@ -7470,8 +7470,8 @@ mod tests {
     /// records, the fallback must derive the amplitude from whatever monthly means are
     /// available, NOT from the instantaneous min/max of the raw hourly series.
     ///
-    /// Fixture: 48-hour series (2 days) where values alternate between -20°C and
-    /// +20°C, giving an instantaneous range of 40°C.  No full calendar month can be
+    /// Fixture: 48-hour series (2 days) where values alternate between -20 C and
+    /// +20 C, giving an instantaneous range of 40 C.  No full calendar month can be
     /// assembled (31 days minimum), so the correct behaviour is to return amplitude = 0.0
     /// (constant ground temperature equal to annual mean, the physically conservative
     /// choice per Kusuda & Achenbach 1965).
@@ -7480,7 +7480,7 @@ mod tests {
         let step_secs = 3600u32;
         let n = 48usize; // 2 days — far less than one full calendar month
 
-        // Alternating -20°C / +20°C: instantaneous range = 40°C.
+        // Alternating -20 C / +20 C: instantaneous range = 40 C.
         let dry_bulb_c: Vec<f64> = (0..n)
             .map(|i| if i % 2 == 0 { -20.0 } else { 20.0 })
             .collect();
@@ -7543,7 +7543,7 @@ mod tests {
     ///
     /// Fixture: 1416-hour series (31 + 28 = 59 days, non-leap 2 months).
     /// January alternates −10°C / +10°C (mean = 0°C, hourly extremes −10..+10).
-    /// February alternates +20°C / +40°C (mean = 30°C, hourly extremes +20..+40).
+    /// February alternates +20 C / +40 C (mean = 30 C, hourly extremes +20..+40).
     /// Old Defect-2 code: `simple_range(&temps)` = 40 − (−10) = 50°C.
     /// Correct code: `simple_range(&month_means)` = 30 − 0 = 30°C.
     #[test]

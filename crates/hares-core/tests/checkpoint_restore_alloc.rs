@@ -629,13 +629,13 @@ fn commit_prepared_restore_with_kiva_ground_domains_allocates_nothing() {
 }
 
 /// Representative two-step OCHRE dwelling checkpoints: the compact
-/// conditioned-basement `base.xml` at 18.5 KiB, the fixtures that cross that
+/// conditioned-basement `base.xml` at 19 KiB, the fixtures that cross that
 /// floor, and the large multi-equipment homes. Each codec must reserve its
 /// payload-proportional capacity tier once instead of growing through doubling
 /// reallocations, with 512-byte JSON tiers above the floor and 2 KiB postcard
 /// tiers above its 10 KiB floor.
 const KIVA_NO_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
-    ("base.xml", 18 * 1024 + 512, 10 * 1024),
+    ("base.xml", 19 * 1024, 10 * 1024),
     ("base-appliances-dehumidifier.xml", 20 * 1024, 10 * 1024),
     ("base-pv.xml", 22 * 1024 - 512, 12 * 1024),
     ("base-dhw-multiple.xml", 23 * 1024, 12 * 1024),
@@ -695,7 +695,7 @@ fn to_json_bytes_and_postcard_payload_size_representative_kiva_checkpoints_witho
 }
 
 /// The benchmark-shape `base.xml` dwelling (1 day at 900 s steps, no reports)
-/// stays in the compact 18.5 KiB JSON floor tier in one allocation.
+/// stays in the compact 19 KiB JSON floor tier in one allocation.
 #[test]
 fn benchmark_shape_base_checkpoint_stays_in_compact_json_capacity() {
     const BENCHMARK_SIM_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\
@@ -721,15 +721,15 @@ fn benchmark_shape_base_checkpoint_stays_in_compact_json_capacity() {
         .to_json_bytes()
         .expect("serialize benchmark checkpoint to JSON bytes");
     assert!(
-        json.len() <= 18 * 1024 + 512,
+        json.len() <= 19 * 1024,
         "benchmark-shape JSON checkpoint ({} bytes) must fit the compact tier",
         json.len()
     );
     assert_eq!(
         json.capacity(),
-        18 * 1024 + 512,
+        19 * 1024,
         "benchmark-shape JSON checkpoint reserved {} bytes for {} bytes; expected the compact \
-         18.5 KiB floor without realloc",
+         19 KiB floor without realloc",
         json.capacity(),
         json.len()
     );

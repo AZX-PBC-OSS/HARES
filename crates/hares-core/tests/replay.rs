@@ -1765,6 +1765,7 @@ warmup = "disabled"
         weather: WeatherInput::External(external),
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the external dwelling builds");
     dwelling.record_script("external-study", [9u8; 32]);

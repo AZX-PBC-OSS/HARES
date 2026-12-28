@@ -2393,6 +2393,7 @@ fn the_external_weather_step_allocates_nothing_in_steady_state() {
         weather: WeatherInput::External(external),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the external dwelling builds");
     let mut step_result = StepResult::default();

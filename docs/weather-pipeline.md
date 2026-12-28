@@ -486,7 +486,7 @@ partial mutation and without latching `terminal_error`, so a retry with valid
 ticks succeeds. Mixed-offset fleets require per-premise ticks (each matched
 against its own premise's UTC epoch), and a broadcast tick fails closed
 atomically when active premises are at different UTC instants. Inactive
-dwellings—already failed by a panic or ended by a latched `terminal_error`—are
+dwellings, already failed by a panic or ended by a latched `terminal_error`, are
 skipped without blocking ticks for active premises, while any tick supplied
 for an inactive premise still undergoes physical validation.
 

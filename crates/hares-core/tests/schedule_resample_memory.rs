@@ -439,6 +439,7 @@ fn full_year_one_second_build_is_compact_lazy_and_bounded() {
         weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(repo.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     };
     let blueprint = DwellingBlueprint::from_config(config).expect("the full-year blueprint builds");
     assert!(

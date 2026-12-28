@@ -28,7 +28,7 @@ FIXED_STEP_RESULT_FLOAT_KEYS = (
     "hvac_cooling_w",
     "gas_power_w",
 )
-_ZONE_TEMPERATURE_KEY = re.compile(r"Temperature - (?:Indoor|Zone_\d+) \(C\)")
+_ZONE_TEMPERATURE_KEY = re.compile(r"Temperature - (?:Indoor|Attic|Zone_\d+) \(C\)")
 
 
 def step_result_bits(
