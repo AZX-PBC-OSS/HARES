@@ -997,14 +997,15 @@ pub(super) fn fleet_step_handoff_site() -> u64 {
 }
 
 /// Whether a dwelling no longer participates in fleet weather preflight,
-/// timestamp alignment, or stepping: permanently failed after a panic, or
-/// ended by a latched `terminal_error` (a non-panic run-ending failure).
+/// timestamp alignment, batch input application, or stepping: permanently
+/// failed after a panic, or ended by a latched `terminal_error` (a non-panic
+/// run-ending failure).
 ///
 /// The two states stay distinct in [`step_dwellings_parallel_into`]: a
 /// panicked dwelling returns [`SimError::Skipped`], while an ended one
 /// short-circuits inside `Dwelling::step_into_with_weather` with
 /// [`SimError::Engine`].
-fn is_dwelling_inactive(dwelling: &Dwelling) -> bool {
+pub(super) fn is_dwelling_inactive(dwelling: &Dwelling) -> bool {
     dwelling.failed || dwelling.has_terminal_error()
 }
 

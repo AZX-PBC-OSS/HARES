@@ -1428,12 +1428,13 @@ impl Dwelling {
     }
 
     /// Validates the checkpoint's recorded historical tick against this
-    /// dwelling before anything changes: presence matches the source and
-    /// checkpoint state, the tick satisfies the parser bounds and resolves
-    /// through this site's elevation and sky model, and its timestamp is
-    /// exactly the restored environment step's UTC epoch. A run-start
-    /// checkpoint with warm-up disabled predates any committed step and must
-    /// carry no tick.
+    /// dwelling before anything changes: a recorded tick satisfies the parser
+    /// bounds, resolves through this site's elevation and sky model, and
+    /// carries exactly the restored environment step's UTC epoch; a missing
+    /// tick is refused for a non-run-start external-weather restore. A
+    /// recorded tick is accepted for file-backed override history and
+    /// cross-source restore alike, while a run-start checkpoint with warm-up
+    /// disabled predates any committed step and must carry no tick.
     fn validate_last_external_weather(&self, cp: &DwellingCheckpoint) -> Result<()> {
         let restore_step = self.checkpoint_restored_step(cp)?;
         let run_start_without_warmup =

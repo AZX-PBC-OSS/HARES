@@ -1768,24 +1768,22 @@ the references' differing scopes.
   row, on both the generated and the CSV path (`compute_schedule_idx`).
 - **Reference behavior:** none; OCHRE drives schedules from Python datetime
   objects and has no table-addressing convention to diverge from. The
-  convention at issue is HARES's own, inherited from the weather path.
+  convention at issue is HARES's own schedule-table convention, independent of
+  the weather path's local-standard-time calendar-slot addressing.
 - **HARES behavior:** the address is CYCLIC. The address past the table's span
   wraps modulo `table_len` to the cycle's opening rows, relative to the
   addressing origin the table declares (`ScheduleTimestampOrigin`): the annual
   calendar's Jan 1 for a `SyntheticAnnual` table (index-only or generated,
   `(365-day ordinal seconds) / step`), the first timestamp's UTC instant for
   an `ExplicitOffsetAware` CSV, and the first timestamp's local standard-time
-  wall clock for an `ExplicitLocalNaive` CSV. The wrap is the same modular
-  indexing the weather path documents ("Weather wraps annually via modular
-  indexing ... Schedule offset uses the same pattern without the midpoint
-  shift", docs/weather-pipeline.md) and the schedule-backed sources' own
-  `BoundaryPolicy::Wrap` policy offers at the equipment layer. An explicitly
-  timestamped table that cannot cover the run's span is reported once at
-  initialization by the structured `"schedule"` coverage warning
-  (`ScheduleTimeSeries::coverage_warning`), which names the table's covered
-  range and the run's needed range and conditionally adds leap-year drift and
-  offset-mismatch diagnostics; the cyclic wrap remains the addressing rule
-  the warning accompanies, not a replacement for it.
+  wall clock for an `ExplicitLocalNaive` CSV. The schedule-backed sources'
+  own `BoundaryPolicy::Wrap` policy offers the same cyclic read at the
+  equipment layer. An explicitly timestamped table that cannot cover the
+  run's span is reported once at initialization by the structured `"schedule"`
+  coverage warning (`ScheduleTimeSeries::coverage_warning`), which names the
+  table's covered range and the run's needed range and conditionally adds
+  leap-year drift and offset-mismatch diagnostics; the cyclic wrap remains the
+  addressing rule the warning accompanies, not a replacement for it.
 - **Justification:** the wrap is the pinned convention, not an accident:
   `schedule_index_wraps_after_schedule_length` and
   `schedule_value_is_loaded_each_timestep` pin the modulo read past the
@@ -1793,10 +1791,9 @@ the references' differing scopes.
   CSV path ships (8760 rows) never reach the wrap inside a year. The
   alternative (clamping an out-of-span address to the table's LAST row,
   "a schedule holds its end state") was assessed against the edge below
-  and rejected: it breaks the two pinned periodic-read tests, breaks
-  the weather path's documented shared pattern for no schedule-side
-  benefit (the annual CSVs the fixtures ship never leave the span), and
-  would make the weather and schedule conventions disagree.
+  and rejected: it breaks the two pinned periodic-read tests for no
+  schedule-side benefit (the annual CSVs the fixtures ship never leave the
+  span).
 - **The edge, as the convention's example:** a five-day March run at 900 s
   over America/Denver's 2024 spring-forward
   (`start_time = "2024-03-09T00:00:00-07:00"`, `civil_timezone =
@@ -1809,10 +1806,10 @@ the references' differing scopes.
   crossing (a Dec 31 run's Jan 1 step reading the Jan 1 profile) is the
   same cyclic convention in span and is pinned separately
   (`generated_schedule_dec31_wraps_to_the_jan1_profile`).
-- **Class:** (c). Architecture/convention: the read past the span is the
-  cycle's continuation, taken deliberately and shared with the weather
-  path; any re-alignment to a hold-the-end read must move the convention,
-  both paths, on the record.
+- **Class:** (c). Architecture/convention: the schedule read past the span is
+  the cycle's continuation, taken deliberately as the schedule-table
+  convention; any re-alignment to a hold-the-end read must move the
+  convention, on the record.
 - **Measured impact:** none on the shipped fixtures (annual tables, runs
   inside the span, the year-boundary case in span by the ordinal reset);
   the DST tail edge affects only a run whose civil clock overflows a

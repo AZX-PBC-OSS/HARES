@@ -2280,6 +2280,10 @@ pub struct Dwelling {
     /// historical tick and rebuild `latest_env` at the previous step; it is
     /// never reused as the next step's runtime input.
     last_external_weather: Option<WeatherTick>,
+    /// Whether any accepted one-shot weather tick drove a step. Unlike
+    /// `last_external_weather`, this stays set after a later file-driven step
+    /// so replay export cannot mistake the run for a manifest-replayable one.
+    weather_tick_override: bool,
     /// The finished run's result, `Some` from the first `finish()` on:
     /// every later `finish()` returns the same Arc, and a step past it is
     /// a typed error.
@@ -4352,6 +4356,7 @@ fn assemble_from_blueprint_with_seed(
         initial_mains_temp_c,
         latest_env: initial_env,
         last_external_weather: None,
+        weather_tick_override: false,
         run_result: None,
         tariff_record: None,
         script: None,
@@ -4712,6 +4717,8 @@ impl Dwelling {
             tariff: self.tariff_record.clone(),
             script: self.script.clone(),
             replay_blockers: self.replay_blockers.clone(),
+            weather_tick_override: self.weather_tick_override
+                || self.last_external_weather.is_some(),
         }
     }
 
@@ -8065,6 +8072,7 @@ impl Dwelling {
         // succeeds cleanly.
         let prepared_weather = self.prepare_step_weather(weather)?;
         if weather.is_some() {
+            self.weather_tick_override = true;
             self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         }
         // The run's start (the production run's first step, warm-up

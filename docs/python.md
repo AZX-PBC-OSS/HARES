@@ -586,7 +586,9 @@ Fail-closed entry points: `Dwelling.simulate` (and `Dwelling::simulate`),
 `SimulationEngine::run`/`run_dwelling`, caller-driven warm-up,
 `Fleet.simulate`/`Fleet::simulate`, `resample_weather`, and non-disabled
 warm-up refuse an external-weather input before any mutation. Tick-stepped
-external runs finalize with `finish()`.
+external runs finalize with `finish()`. A run that used any `WeatherTick`,
+including a one-step file-backed override, is not replayable from an export,
+even with a recorded script, because the manifest carries no tick history.
 
 ## Equipment zones
 

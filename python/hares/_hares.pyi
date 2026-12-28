@@ -5032,7 +5032,10 @@ class RunResult:
         applied is the only blocker: the export names the script. It is
         not a self-contained replay, so ``hares.replay`` refuses it with
         ``HaresConfigError`` naming the script; re-running the script
-        against the export's configuration is its exact replay."""
+        against the export's configuration is its exact replay. A run that
+        used any ``WeatherTick``, including a one-step file-backed override,
+        is the exception: it is never exported, even with a recorded script,
+        because the manifest carries no tick history."""
     def __repr__(self) -> str: ...
 
 class RunHealth:

@@ -21,6 +21,7 @@ from steppable_fleet_helpers import (
     DENVER_EPW,
     PACKAGED_DEFAULTS,
     entry_key,
+    step_result_bits,
 )
 
 from hares import (
@@ -47,7 +48,6 @@ from hares import (
     resample_weather,
 )
 from hares._hares import HaresConfigError, HaresSimulationError
-from hares._hares_types import StepResult
 
 START_TIME = "2023-01-01T00:00:00-07:00"
 START_UNIX_S = int(datetime.fromisoformat(START_TIME).timestamp())
@@ -60,7 +60,11 @@ BASE_HPXML_SITE = SiteLocation(40.01, -105.27, 1650.0, -7.0)
 # 5 C and 2 m/s at every resolution; the file-backed mains range clamps to
 # its 1 C floor, so the half-swing is 0.5 C.
 EXTERNAL_CLIMATE = AnnualClimateSummary(5.0, 0.5, 2.0)
-WEATHER_FIELDS = (
+# The scalar WeatherState fields a file-backed and an external-weather step
+# genuinely share: every tick-supplied field plus the climate-summary ground
+# constants and the step's solar projection. Mirrors
+# `assert_weather_tick_driven_bitwise_equal` in hares-core's test support.
+TICK_DRIVEN_WEATHER_FIELDS = (
     "outdoor_temp_c",
     "outdoor_humidity_ratio",
     "outdoor_wet_bulb_c",
@@ -74,8 +78,20 @@ WEATHER_FIELDS = (
     "solar_altitude_deg",
     "solar_azimuth_deg",
     "mains_temp_c",
+    "ground_t_mean_c",
+    "ground_t_amplitude_c",
+    "ground_phase_day",
     "day_of_year",
 )
+# The four scalar fields external weather synthesizes from its documented
+# baseline rather than from the tick; compared only between same-source runs.
+NON_TICK_WEATHER_FIELDS = (
+    "wind_dir_deg",
+    "ground_temp_c",
+    "rainfall_m",
+    "ground_albedo",
+)
+ALL_WEATHER_FIELDS = (*TICK_DRIVEN_WEATHER_FIELDS, *NON_TICK_WEATHER_FIELDS)
 
 
 def _write_constant_epw(path: Path) -> Path:
@@ -157,7 +173,7 @@ def _tick(
     dhi: float = 0.0,
     wind: float = 2.0,
     pressure_kpa: float = 101.325,
-    sky_temp_c: float = -30.0,
+    sky_temp_c: float | None = -30.0,
     opaque_sky_cover: float = 0.0,
 ) -> WeatherTick:
     return WeatherTick(
@@ -208,19 +224,15 @@ def _bits(value: float) -> bytes:
     return struct.pack("<d", value)
 
 
-def _weather_bits(env: dict[str, Any]) -> tuple[bytes, ...]:
-    return tuple(_bits(float(env[key])) for key in WEATHER_FIELDS)
-
-
-def _result_bits(result: StepResult) -> tuple[Any, ...]:
-    floats = tuple(
-        sorted(
-            (key, _bits(value))
-            for key, value in result.items()
-            if isinstance(value, float)
+def _weather_bits(env: dict[str, Any], fields: tuple[str, ...]) -> tuple[bytes, ...]:
+    bits: list[bytes] = []
+    for field in fields:
+        value = env[field]
+        assert isinstance(value, float), (
+            f"latest_env[{field!r}] must be a float, got {value!r}"
         )
-    )
-    return (result["timestamp"], floats)
+        bits.append(_bits(value))
+    return tuple(bits)
 
 
 def _weather_columns(
@@ -316,6 +328,7 @@ def _external_fleet(
     n_homes: int = 2,
     offsets: tuple[float, ...] | None = None,
     n_threads: int = 0,
+    start_time: str = START_TIME,
 ) -> SteppableFleet:
     configs: list[DwellingConfig] = []
     for index in range(n_homes):
@@ -327,7 +340,7 @@ def _external_fleet(
                 hpxml=str(BASE_HPXML),
                 schedule=str(BEOPT_SCHEDULE),
                 weather=external,
-                config=_sim_config(time_res_s, steps),
+                config=_sim_config(time_res_s, steps, start_time=start_time),
                 defaults=str(PACKAGED_DEFAULTS),
                 bldg_id=index + 1,
             )
@@ -648,8 +661,10 @@ class TestExternalWeatherParity:
             assert external_dwelling.current_timestamp_unix_s() == tick.timestamp_unix_s
             file_dwelling.step()
             external_dwelling.step(weather=tick)
-            assert _weather_bits(file_dwelling.latest_env()) == _weather_bits(
-                external_dwelling.latest_env()
+            assert _weather_bits(
+                file_dwelling.latest_env(), TICK_DRIVEN_WEATHER_FIELDS
+            ) == _weather_bits(
+                external_dwelling.latest_env(), TICK_DRIVEN_WEATHER_FIELDS
             ), f"weather differs at {time_res_s} s step {tick.timestamp_unix_s}"
 
     def test_file_backed_one_step_override_matches_and_next_step_reverts(
@@ -663,11 +678,60 @@ class TestExternalWeatherParity:
         overridden.initialize()
         plain_first = plain.step(weather=ticks[0])
         overridden_first = overridden.step(weather=ticks[0])
-        assert _weather_bits(plain.latest_env()) == _weather_bits(
-            overridden.latest_env()
+        assert _weather_bits(plain.latest_env(), ALL_WEATHER_FIELDS) == _weather_bits(
+            overridden.latest_env(), ALL_WEATHER_FIELDS
         )
-        assert _result_bits(plain_first) == _result_bits(overridden_first)
-        assert _result_bits(plain.step()) == _result_bits(overridden.step())
+        assert step_result_bits(plain_first) == step_result_bits(overridden_first)
+        assert step_result_bits(plain.step()) == step_result_bits(overridden.step())
+
+    def test_latest_env_exposes_complete_weather_projection_and_matches_bitwise(
+        self, constant_epw: Path
+    ) -> None:
+        config = _sim_config(900, 2)
+        ticks = _step_ticks(constant_epw, config, START_UNIX_S)
+        file_a = _file_dwelling(constant_epw, config)
+        file_b = _file_dwelling(constant_epw, config)
+        external = _external_dwelling(
+            config,
+            ExternalWeatherConfig(
+                BASE_HPXML_SITE, EXTERNAL_CLIMATE, initial_weather=ticks[0]
+            ),
+        )
+        file_a.initialize()
+        file_b.initialize()
+        external.initialize()
+        file_a.step()
+        file_b.step()
+        external.step(weather=ticks[0])
+
+        env_file_a = file_a.latest_env()
+        env_file_b = file_b.latest_env()
+        env_external = external.latest_env()
+
+        for label, env in (("file", env_file_a), ("external", env_external)):
+            missing = [
+                field for field in ALL_WEATHER_FIELDS if field not in env
+            ]
+            assert not missing, f"{label} latest_env omits weather fields: {missing}"
+            for field in ALL_WEATHER_FIELDS:
+                value = env[field]
+                assert isinstance(value, float) and math.isfinite(value), (
+                    f"{label} latest_env[{field!r}] must be a finite float, got {value!r}"
+                )
+
+        assert env_file_a["wind_dir_deg"] == 180.0
+        assert env_file_a["rainfall_m"] == 0.0
+        assert env_file_a["ground_albedo"] == 0.2
+        assert env_external["ground_t_mean_c"] == 5.0
+        assert env_external["ground_t_amplitude_c"] == 0.5
+        assert env_external["ground_phase_day"] == 35.0
+
+        assert _weather_bits(env_file_a, ALL_WEATHER_FIELDS) == _weather_bits(
+            env_file_b, ALL_WEATHER_FIELDS
+        )
+        assert _weather_bits(
+            env_file_a, TICK_DRIVEN_WEATHER_FIELDS
+        ) == _weather_bits(env_external, TICK_DRIVEN_WEATHER_FIELDS)
 
     def test_external_missing_tick_fails_closed_and_retries(self) -> None:
         config = _sim_config(900, 2)
@@ -721,6 +785,29 @@ class TestExternalWeatherParity:
         dwelling.step(weather=_tick(START_UNIX_S))
         assert dwelling.current_timestamp_unix_s() == START_UNIX_S + 900
 
+    def test_external_tick_run_finishes_with_every_step_reported(self) -> None:
+        steps = 2
+        config = _sim_config(
+            900,
+            steps,
+            reports=[ReportSpec("frame", Selection.verbosity(2), Destination.memory())],
+        )
+        dwelling = _external_dwelling(config)
+        dwelling.initialize()
+        served = []
+        for _ in range(steps):
+            ts = dwelling.current_timestamp_unix_s()
+            served.append(dwelling.step(weather=_tick(ts)))
+        result = dwelling.finish()
+        assert len(result.reports) == 1
+        frame = result.reports[0].table()
+        assert frame.height == steps, (
+            f"one verbosity-2 row per step: expected {steps}, got {frame.height}"
+        )
+        assert [row["Time"] for row in frame.to_dicts()] == [
+            step["timestamp"] for step in served
+        ]
+
 
 class TestWeatherBatch:
     def test_dwelling_and_fleet_batch_steps_match_tick_steps_bitwise(
@@ -737,7 +824,7 @@ class TestWeatherBatch:
         assert len(single_batch) == 1
         assert single_batch.timestamp_unix_s == START_UNIX_S
         assert tick_dwelling.current_timestamp_unix_s() == START_UNIX_S
-        assert _result_bits(tick_dwelling.step(weather=ticks[0])) == _result_bits(
+        assert step_result_bits(tick_dwelling.step(weather=ticks[0])) == step_result_bits(
             batch_dwelling.step(weather=single_batch)
         )
         with pytest.raises(ValueError, match="exactly one tick"):
@@ -775,6 +862,89 @@ class TestWeatherBatch:
                 trajectory.append([entry_key(entry) for entry in entries])
             forms.append(trajectory)
         assert forms[0] == forms[1] == forms[2]
+
+    def test_batch_solar_channels_and_opaque_sky_cover_match_ticks_bitwise(
+        self,
+    ) -> None:
+        start_time = "2023-06-21T12:00:00-07:00"
+        start_unix_s = int(datetime.fromisoformat(start_time).timestamp())
+        config = _sim_config(900, 1, start_time=start_time)
+        # Two premises with distinct nonzero solar channels and opposite sky
+        # cover (clear vs overcast), both omitting sky_temp_c so the step
+        # derives it from opaque_sky_cover rather than an override.
+        solar = ((100.0, 200.0, 50.0), (300.0, 400.0, 150.0))
+        covers = (0.0, 8.0)
+        ticks = tuple(
+            _tick(
+                start_unix_s,
+                ghi=ghi,
+                dni=dni,
+                dhi=dhi,
+                opaque_sky_cover=cover,
+                sky_temp_c=None,
+            )
+            for (ghi, dni, dhi), cover in zip(solar, covers, strict=True)
+        )
+
+        def column(
+            values: tuple[float, ...],
+        ) -> np.ndarray[Any, np.dtype[np.float64]]:
+            return np.array(values, dtype=np.float64)
+
+        def batch_for(indices: tuple[int, ...]) -> WeatherBatch:
+            return WeatherBatch(
+                start_unix_s,
+                column(tuple(ticks[i].outdoor_drybulb_c for i in indices)),
+                column(tuple(ticks[i].outdoor_rh_frac for i in indices)),
+                column(tuple(ticks[i].ghi_w_m2 for i in indices)),
+                column(tuple(ticks[i].dni_w_m2 for i in indices)),
+                column(tuple(ticks[i].dhi_w_m2 for i in indices)),
+                column(tuple(ticks[i].wind_speed_m_s for i in indices)),
+                pressure_kpa=column(tuple(101.325 for _ in indices)),
+                dew_point_c=column(tuple(-5.0 for _ in indices)),
+                opaque_sky_cover=column(tuple(covers[i] for i in indices)),
+            )
+
+        batch_envs: list[dict[str, Any]] = []
+        for index, tick in enumerate(ticks):
+            tick_dwelling = _external_dwelling(config)
+            batch_dwelling = _external_dwelling(config)
+            tick_dwelling.initialize()
+            batch_dwelling.initialize()
+            assert step_result_bits(
+                tick_dwelling.step(weather=tick)
+            ) == step_result_bits(
+                batch_dwelling.step(weather=batch_for((index,)))
+            )
+            assert _weather_bits(
+                tick_dwelling.latest_env(), ALL_WEATHER_FIELDS
+            ) == _weather_bits(batch_dwelling.latest_env(), ALL_WEATHER_FIELDS)
+            env = batch_dwelling.latest_env()
+            assert (
+                env["ghi_w_m2"],
+                env["dni_w_m2"],
+                env["dhi_w_m2"],
+            ) == solar[index]
+            batch_envs.append(env)
+        clear_sky = batch_envs[0]["sky_temp_c"]
+        overcast_sky = batch_envs[1]["sky_temp_c"]
+        assert isinstance(clear_sky, float) and isinstance(overcast_sky, float)
+        assert overcast_sky > clear_sky, (
+            "overcast sky cover must warm the derived sky temperature: "
+            f"clear {clear_sky}, overcast {overcast_sky}"
+        )
+
+        batch_fleet = _external_fleet(
+            900, steps=1, n_homes=2, start_time=start_time
+        )
+        tick_fleet = _external_fleet(
+            900, steps=1, n_homes=2, start_time=start_time
+        )
+        batch_entries = batch_fleet.step(weather=batch_for((0, 1)))
+        tick_entries = tick_fleet.step(weather=list(ticks))
+        assert [entry_key(entry) for entry in batch_entries] == [
+            entry_key(entry) for entry in tick_entries
+        ]
 
     def test_batch_step_into_buffers_matches_ticks_and_refusal_preserves_output(
         self,
@@ -1259,8 +1429,8 @@ class TestExternalContinuity:
             continuous.step(weather=_batch_for_ticks([tick]))
         checkpoint = bytes(continuous.save_checkpoint())
         forward = [
-            _result_bits(continuous.step(weather=_batch_for_ticks([ticks[2]]))),
-            _result_bits(continuous.step(weather=_batch_for_ticks([ticks[3]]))),
+            step_result_bits(continuous.step(weather=_batch_for_ticks([ticks[2]]))),
+            step_result_bits(continuous.step(weather=_batch_for_ticks([ticks[3]]))),
         ]
 
         restored = _external_dwelling(config)
@@ -1271,8 +1441,8 @@ class TestExternalContinuity:
             restored.step()
         assert restored.current_timestamp_unix_s() == ticks[2].timestamp_unix_s
         replay = [
-            _result_bits(restored.step(weather=_batch_for_ticks([ticks[2]]))),
-            _result_bits(restored.step(weather=_batch_for_ticks([ticks[3]]))),
+            step_result_bits(restored.step(weather=_batch_for_ticks([ticks[2]]))),
+            step_result_bits(restored.step(weather=_batch_for_ticks([ticks[3]]))),
         ]
         assert replay == forward
 
@@ -1293,9 +1463,9 @@ class TestExternalContinuity:
         assert restored.current_timestamp_unix_s() == START_UNIX_S + 900
         with pytest.raises(HaresSimulationError, match="requires a WeatherTick"):
             restored.step()
-        assert _result_bits(restored.step(weather=_tick(START_UNIX_S + 900))) == _result_bits(
-            continuous.step(weather=_tick(START_UNIX_S + 900))
-        )
+        assert step_result_bits(
+            restored.step(weather=_tick(START_UNIX_S + 900))
+        ) == step_result_bits(continuous.step(weather=_tick(START_UNIX_S + 900)))
 
     def test_file_backed_tick_override_checkpoint_resumes_the_file(
         self, constant_epw: Path
@@ -1306,12 +1476,12 @@ class TestExternalContinuity:
         continuous.initialize()
         continuous.step(weather=ticks[0])
         checkpoint = bytes(continuous.save_checkpoint())
-        forward = [_result_bits(continuous.step()), _result_bits(continuous.step())]
+        forward = [step_result_bits(continuous.step()), step_result_bits(continuous.step())]
 
         restored = _file_dwelling(constant_epw, config)
         restored.initialize()
         restored.load_state(checkpoint)
-        replay = [_result_bits(restored.step()), _result_bits(restored.step())]
+        replay = [step_result_bits(restored.step()), step_result_bits(restored.step())]
         assert replay == forward
 
     def test_fleet_external_snapshot_restore_rolls_back_counterfactually(

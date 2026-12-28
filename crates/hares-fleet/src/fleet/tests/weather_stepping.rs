@@ -106,28 +106,78 @@ fn tick_at(timestamp_unix_s: i64, dry_bulb_c: f64) -> WeatherTick {
     WeatherTick::new(timestamp_unix_s, dry_bulb_c, 0.5, 0.0, 0.0, 0.0, 2.0)
 }
 
-/// Asserts two step results match field for field, floats on bits.
+/// The weather tick that reproduces the shared fixture EPW row's physical
+/// state: the constant row `build_epw_8760` writes (20 C dry bulb, 10 C dew
+/// point, 100/200/50 W/m2 GHI/DNI/DHI, 3.5 m/s wind, 4 tenths opaque sky
+/// cover). The effective pressure and infrared-derived sky temperature come
+/// from the plain file-backed step's own environment, so a site override or
+/// the infrared sky-temperature derivation cannot drift between the
+/// compared fleets.
+fn epw_matching_tick(timestamp_unix_s: i64, pressure_kpa: f64, sky_temp_c: f64) -> WeatherTick {
+    WeatherTick::new(timestamp_unix_s, 20.0, 0.5, 100.0, 200.0, 50.0, 3.5)
+        .with_pressure_kpa(pressure_kpa)
+        .with_dew_point_c(10.0)
+        .with_sky_temp_c(sky_temp_c)
+        .with_opaque_sky_cover(4.0)
+}
+
+/// The plain fixture fleet's configs with file-free external weather whose
+/// constant climate summary matches the shared fixture row: 20 C annual mean
+/// dry bulb, the mains range's clamped 1 C half-swing, and 3.5 m/s mean wind.
+fn external_constant_climate_configs(dir: &Path, count: usize) -> Vec<DwellingConfig> {
+    let climate = AnnualClimateSummary::new(20.0, 0.5, 3.5).with_ashrae_622_wsf(0.35);
+    build_valid_configs(dir, count)
+        .into_iter()
+        .map(|mut config| {
+            config.weather =
+                WeatherInput::External(ExternalWeatherConfig::new(external_site(-7.0), climate));
+            config
+        })
+        .collect()
+}
+
+/// Runs `step` and returns the calling thread's allocation count for it.
+fn timed_step(step: impl FnOnce()) -> u64 {
+    let before = hares_types::alloc_count::thread_allocations()
+        .expect("the fleet test binary installs the counting allocator");
+    step();
+    hares_types::alloc_count::thread_allocations().expect("the counting allocator is installed")
+        - before
+}
+
+/// Asserts two step results match field for field, floats on bits. The
+/// exhaustive destructuring fails compilation when `StepResult` grows a field
+/// until this comparator covers it.
 fn assert_step_bitwise_equal(left: &StepResult, right: &StepResult, label: &str) {
-    assert_eq!(left.timestamp, right.timestamp, "{label}: timestamp");
-    for (name, a, b) in [
-        (
-            "net electric power",
-            left.net_electric_power_w,
-            right.net_electric_power_w,
-        ),
-        ("hvac heating", left.hvac_heating_w, right.hvac_heating_w),
-        ("hvac cooling", left.hvac_cooling_w, right.hvac_cooling_w),
-        ("gas power", left.gas_power_w, right.gas_power_w),
-    ] {
-        assert_eq!(a.to_bits(), b.to_bits(), "{label}: {name}");
+    let StepResult {
+        timestamp,
+        net_electric_power_w,
+        zone_temperatures_c,
+        hvac_heating_w,
+        hvac_cooling_w,
+        gas_power_w,
+    } = left;
+    assert_eq!(timestamp, &right.timestamp, "{label}: timestamp");
+    macro_rules! same_bits {
+        ($field:ident) => {
+            assert_eq!(
+                $field.to_bits(),
+                right.$field.to_bits(),
+                "{label}: {} differs on bits",
+                stringify!($field)
+            );
+        };
     }
+    same_bits!(net_electric_power_w);
+    same_bits!(hvac_heating_w);
+    same_bits!(hvac_cooling_w);
+    same_bits!(gas_power_w);
     assert_eq!(
-        left.zone_temperatures_c.len(),
+        zone_temperatures_c.len(),
         right.zone_temperatures_c.len(),
         "{label}: zone count"
     );
-    for (slot, ((left_zone, left_temp), (right_zone, right_temp))) in left
-        .zone_temperatures_c
+    for (slot, ((left_zone, left_temp), (right_zone, right_temp))) in zone_temperatures_c
         .iter()
         .zip(&right.zone_temperatures_c)
         .enumerate()
@@ -1128,6 +1178,175 @@ fn terminal_error_dwelling_does_not_block_active_weather_and_its_tick_is_validat
     assert!(matches!(err, FleetError::NoActiveDwellings), "got: {err:?}");
 }
 
+/// A dwelling that latched a `terminal_error` without panicking (`failed == false`)
+/// is skipped by both Phase 2 loops of `step_batch_into_with_weather`: validated
+/// grid voltages and action rows still apply to active peers while leaving the
+/// ended home's grid override, control queue, clamped-action counter, replay
+/// blockers, and runtime state untouched, and supplied ticks for the ended home
+/// still undergo physical validation atomically.
+#[test]
+fn terminal_error_dwelling_is_not_mutated_by_batch_voltages_or_actions() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+
+    let mut configs = vec![
+        external_home_config(dir.path(), 1, -7.0),
+        external_home_config(dir.path(), 2, -7.0),
+    ];
+    configs[1].settings.sim_config.reports[0].destination = Destination::Callback;
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(configs, 2).expect("the fleet builds");
+    assert!(build_errors.is_empty(), "build errors: {build_errors:?}");
+
+    let fields = observation_fields();
+    let observation = fleet
+        .observation_plan(&fields)
+        .expect("the output layout compiles");
+    let width = observation.batch().n_fields();
+    let action_plan = ActionPlan::compile(
+        &[("MELs".to_string(), "fraction".to_string())],
+        &HashMap::from([("MELs".to_string(), "LoadFraction".to_string())]),
+        &[(0.0, 1.0)],
+    )
+    .expect("the MELs load-fraction plan compiles");
+    let mut rows = vec![f64::NAN; fleet.len() * width];
+    let mut scratch = BatchStepScratch::default();
+
+    let ts0 = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("both premises start aligned");
+    fleet
+        .step_batch_into_with_weather(
+            FleetWeather::Broadcast(tick_at(ts0, 5.0)),
+            &mut [BatchOutput {
+                plan: &observation,
+                out: &mut rows,
+            }],
+            None,
+            None,
+            &mut scratch,
+        )
+        .expect("step 0 executes");
+    assert!(fleet.dwellings[1].has_terminal_error());
+    assert!(!fleet.dwellings[1].failed);
+    assert_eq!(scratch.failures().len(), 1, "{:?}", scratch.failures());
+    assert_eq!(scratch.failures()[0].dwelling_index, 1);
+    assert!(!scratch.failures()[0].skipped);
+
+    let ended_runtime_before = fleet.dwellings[1].save_runtime_state();
+    let ended_health_before = fleet.dwellings[1].health().clone();
+    let ended_witness_before = fleet_witness(&fleet).dwellings.remove(1);
+
+    let active_ts = fleet.dwellings[0].current_timestamp_unix_s();
+    let stopped_ts = fleet.dwellings[1].current_timestamp_unix_s();
+    let voltages = [0.95, 1.05];
+    let actions = [0.25, 2.0];
+    let ticks = [tick_at(active_ts, 8.0), tick_at(stopped_ts, 6.0)];
+    let mut rows = vec![0.5; fleet.len() * width];
+    fleet
+        .step_batch_into_with_weather(
+            FleetWeather::PerPremise(&ticks),
+            &mut [BatchOutput {
+                plan: &observation,
+                out: &mut rows,
+            }],
+            Some(&voltages),
+            Some((&action_plan, &actions)),
+            &mut scratch,
+        )
+        .expect("step 1 runs for the active premise past the terminal_error peer");
+
+    assert_eq!(scratch.failures().len(), 1, "{:?}", scratch.failures());
+    assert_eq!(scratch.failures()[0].dwelling_index, 1);
+    assert!(!scratch.failures()[0].skipped);
+    assert_eq!(scratch.failures()[0].observation_index, None);
+    assert!(rows[..width].iter().all(|v| v.is_finite()));
+    assert!(rows[width..2 * width].iter().all(|v| v.is_nan()));
+    assert_eq!(
+        fleet.dwellings[0]
+            .save_runtime_state()
+            .grid_voltage_override_pu,
+        Some(0.95),
+        "active premise receives its batch voltage override"
+    );
+
+    let ended_runtime_after = fleet.dwellings[1].save_runtime_state();
+    assert_eq!(
+        ended_runtime_after.grid_voltage_override_pu, ended_runtime_before.grid_voltage_override_pu,
+        "batch grid voltage must not mutate a terminal_error dwelling"
+    );
+    assert_eq!(
+        ended_runtime_after.pending_dispatch, ended_runtime_before.pending_dispatch,
+        "batch action row must not queue controls on a terminal_error dwelling"
+    );
+    assert_eq!(
+        ended_runtime_after.replay_blockers, ended_runtime_before.replay_blockers,
+        "batch inputs must not mutate replay blockers on a terminal_error dwelling"
+    );
+    assert_eq!(
+        ended_runtime_after, ended_runtime_before,
+        "batch inputs must leave a terminal_error dwelling's runtime state unchanged"
+    );
+    assert_eq!(
+        fleet.dwellings[1].health(),
+        &ended_health_before,
+        "batch clamped actions must not mutate a terminal_error dwelling's health counters"
+    );
+    assert_eq!(
+        fleet_witness(&fleet).dwellings[1],
+        ended_witness_before,
+        "batch inputs must leave a terminal_error dwelling's witness unchanged"
+    );
+
+    // An invalid tick for the ended premise still fails closed in Phase 1
+    // before any voltage, action, or output buffer is mutated.
+    let active_ts = fleet.dwellings[0].current_timestamp_unix_s();
+    let bad_ticks = [
+        tick_at(active_ts, 7.0),
+        WeatherTick::new(stopped_ts, f64::NAN, 0.5, 0.0, 0.0, 0.0, 2.0),
+    ];
+    let step_before = fleet.current_step();
+    let witness_before = fleet_witness(&fleet);
+    let runtime_before: Vec<_> = fleet
+        .dwellings
+        .iter()
+        .map(Dwelling::save_runtime_state)
+        .collect();
+    let sentinel = 0.125;
+    let mut rows = vec![sentinel; fleet.len() * width];
+    let err = fleet
+        .step_batch_into_with_weather(
+            FleetWeather::PerPremise(&bad_ticks),
+            &mut [BatchOutput {
+                plan: &observation,
+                out: &mut rows,
+            }],
+            Some(&[0.98, 1.02]),
+            Some((&action_plan, &[0.5, 1.5])),
+            &mut scratch,
+        )
+        .expect_err("invalid tick on a terminal_error premise must still fail closed");
+    assert!(
+        matches!(
+            err,
+            FleetError::InvalidWeather {
+                index: 1,
+                bldg_id: 2,
+                ..
+            }
+        ),
+        "got: {err:?}"
+    );
+    assert_refusal_untouched(&fleet, &witness_before, step_before, "invalid ended tick");
+    let runtime_after: Vec<_> = fleet
+        .dwellings
+        .iter()
+        .map(Dwelling::save_runtime_state)
+        .collect();
+    assert_eq!(runtime_after, runtime_before);
+    assert!(rows.iter().all(|v| v.to_bits() == sentinel.to_bits()));
+}
+
 /// A mixed-offset fleet steps with per-premise ticks matched against each
 /// premise's own UTC instant; broadcast fails closed atomically when the
 /// active premises stand at different instants.
@@ -1298,7 +1517,10 @@ fn batch_weather_stepping_matches_single_dwellings_across_thread_counts() {
 
 /// Steady-state `step_into_with_weather` and `step_batch_into_with_weather`
 /// allocate exactly what `step_into` and `step_batch_into` already allocate
-/// over identical fleets and step indices.
+/// over identical fleets and step indices carrying the same physical weather
+/// as the shared fixture EPW row. Both `Broadcast` and `PerPremise` ticks are
+/// measured, and every weather step's results and output rows are asserted
+/// bitwise-identical to the plain arm so the compared trajectories match.
 #[test]
 fn weather_stepping_adds_no_steady_state_allocation() {
     let _exclusive = exclusive();
@@ -1307,46 +1529,70 @@ fn weather_stepping_adds_no_steady_state_allocation() {
     let width = fields.len();
     let measured_steps = 3usize;
 
-    let mut plain_step = SteppableFleet::from_configs(build_valid_configs(dir.path(), 2), 0)
-        .expect("the plain step fleet builds")
-        .0;
-    let mut weather_step = SteppableFleet::from_configs(build_valid_configs(dir.path(), 2), 0)
-        .expect("the weather step fleet builds")
-        .0;
-    let mut plain_batch = SteppableFleet::from_configs(build_valid_configs(dir.path(), 2), 0)
-        .expect("the plain batch fleet builds")
-        .0;
-    let mut weather_batch = SteppableFleet::from_configs(build_valid_configs(dir.path(), 2), 0)
-        .expect("the weather batch fleet builds")
-        .0;
+    // Arm 0 broadcasts one tick to every premise; arm 1 sends one per premise.
+    const BROADCAST: usize = 0;
+    const PER_PREMISE: usize = 1;
+
+    let build_fleet = |configs: Vec<DwellingConfig>| -> SteppableFleet {
+        let (fleet, build_errors) =
+            SteppableFleet::from_configs(configs, 0).expect("the measured fleet builds");
+        assert!(build_errors.is_empty(), "build errors: {build_errors:?}");
+        fleet
+    };
+    let file_configs = || build_valid_configs(dir.path(), 2);
+
+    let mut plain_step = build_fleet(file_configs());
+    let mut weather_step: [SteppableFleet; 2] =
+        std::array::from_fn(|_| build_fleet(file_configs()));
+    let mut plain_batch = build_fleet(file_configs());
+    let mut weather_batch: [SteppableFleet; 2] =
+        std::array::from_fn(|_| build_fleet(file_configs()));
     let plain_observation = plain_batch
         .observation_plan(&fields)
         .expect("the plain layout compiles");
-    let weather_observation = weather_batch
-        .observation_plan(&fields)
-        .expect("the weather layout compiles");
+    let weather_observations: [FleetObservationPlan; 2] = std::array::from_fn(|arm| {
+        weather_batch[arm]
+            .observation_plan(&fields)
+            .expect("the weather layout compiles")
+    });
     let mut plain_rows = vec![f64::NAN; plain_batch.len() * width];
-    let mut weather_rows = vec![f64::NAN; weather_batch.len() * width];
+    let mut weather_rows: [Vec<f64>; 2] =
+        std::array::from_fn(|arm| vec![f64::NAN; weather_batch[arm].len() * width]);
     let mut plain_scratch = BatchStepScratch::default();
-    let mut weather_scratch = BatchStepScratch::default();
+    let mut weather_scratches: [BatchStepScratch; 2] =
+        std::array::from_fn(|_| BatchStepScratch::default());
     let mut plain_results: Vec<std::result::Result<StepResult, SimError>> = Vec::new();
-    let mut weather_results: Vec<std::result::Result<StepResult, SimError>> = Vec::new();
+    let mut weather_results: [Vec<std::result::Result<StepResult, SimError>>; 2] =
+        std::array::from_fn(|_| Vec::new());
 
     let measurement_pool = rayon::ThreadPoolBuilder::new()
         .num_threads(1)
         .build()
         .expect("the one-worker measurement pool builds");
     measurement_pool.install(|| {
-        let ts = plain_step
+        let warm_ts = plain_step
             .aligned_current_timestamp_unix_s()
             .expect("the plain fleet is aligned");
-        let warm_ticks = [tick_at(ts, 5.0), tick_at(ts, 5.0)];
+        let step_seconds = plain_step.time_res_s() as i64;
         plain_step
             .step_into(&mut plain_results)
             .expect("the plain warm step");
-        weather_step
-            .step_into_with_weather(FleetWeather::PerPremise(&warm_ticks), &mut weather_results)
-            .expect("the weather warm step");
+        let warm_weather = &plain_step.dwellings[0].latest_env().weather;
+        let (pressure_kpa, sky_temp_c) = (warm_weather.pressure_kpa, warm_weather.sky_temp_c);
+        let warm_tick = epw_matching_tick(warm_ts, pressure_kpa, sky_temp_c);
+        let warm_pair = [warm_tick, warm_tick];
+        weather_step[BROADCAST]
+            .step_into_with_weather(
+                FleetWeather::Broadcast(warm_tick),
+                &mut weather_results[BROADCAST],
+            )
+            .expect("the broadcast weather warm step");
+        weather_step[PER_PREMISE]
+            .step_into_with_weather(
+                FleetWeather::PerPremise(&warm_pair),
+                &mut weather_results[PER_PREMISE],
+            )
+            .expect("the per-premise weather warm step");
         plain_batch
             .step_batch_into(
                 &mut [BatchOutput {
@@ -1358,103 +1604,364 @@ fn weather_stepping_adds_no_steady_state_allocation() {
                 &mut plain_scratch,
             )
             .expect("the plain batch warm step");
-        weather_batch
+        weather_batch[BROADCAST]
             .step_batch_into_with_weather(
-                FleetWeather::PerPremise(&warm_ticks),
+                FleetWeather::Broadcast(warm_tick),
                 &mut [BatchOutput {
-                    plan: &weather_observation,
-                    out: &mut weather_rows,
+                    plan: &weather_observations[BROADCAST],
+                    out: &mut weather_rows[BROADCAST],
                 }],
                 None,
                 None,
-                &mut weather_scratch,
+                &mut weather_scratches[BROADCAST],
             )
-            .expect("the weather batch warm step");
+            .expect("the broadcast weather batch warm step");
+        weather_batch[PER_PREMISE]
+            .step_batch_into_with_weather(
+                FleetWeather::PerPremise(&warm_pair),
+                &mut [BatchOutput {
+                    plan: &weather_observations[PER_PREMISE],
+                    out: &mut weather_rows[PER_PREMISE],
+                }],
+                None,
+                None,
+                &mut weather_scratches[PER_PREMISE],
+            )
+            .expect("the per-premise weather batch warm step");
 
         let base_ts = plain_step
             .aligned_current_timestamp_unix_s()
             .expect("the plain fleet is aligned");
-        let step_seconds = plain_step.time_res_s() as i64;
 
-        let before = hares_types::alloc_count::thread_allocations()
-            .expect("the fleet test binary installs the counting allocator");
-        for _ in 0..measured_steps {
-            plain_step
-                .step_into(&mut plain_results)
-                .expect("the plain step runs");
-        }
-        let after_plain_step = hares_types::alloc_count::thread_allocations()
-            .expect("the counting allocator is installed");
-
+        let mut plain_step_allocations = 0u64;
+        let mut weather_step_allocations = [0u64; 2];
+        let mut plain_batch_allocations = 0u64;
+        let mut weather_batch_allocations = [0u64; 2];
         for step in 0..measured_steps {
             let ts = base_ts + step as i64 * step_seconds;
-            let ticks = [tick_at(ts, 5.0), tick_at(ts, 5.0)];
-            weather_step
-                .step_into_with_weather(FleetWeather::PerPremise(&ticks), &mut weather_results)
-                .expect("the weather step runs");
-        }
-        let after_weather_step = hares_types::alloc_count::thread_allocations()
-            .expect("the counting allocator is installed");
+            let tick = epw_matching_tick(ts, pressure_kpa, sky_temp_c);
+            let pair = [tick, tick];
 
-        let before_batch = hares_types::alloc_count::thread_allocations()
-            .expect("the counting allocator is installed");
-        for _ in 0..measured_steps {
-            plain_batch
-                .step_batch_into(
-                    &mut [BatchOutput {
-                        plan: &plain_observation,
-                        out: &mut plain_rows,
-                    }],
-                    None,
-                    None,
-                    &mut plain_scratch,
-                )
-                .expect("the plain batch step runs");
-        }
-        let after_plain_batch = hares_types::alloc_count::thread_allocations()
-            .expect("the counting allocator is installed");
+            plain_step_allocations += timed_step(|| {
+                plain_step
+                    .step_into(&mut plain_results)
+                    .expect("the plain step runs");
+            });
+            weather_step_allocations[BROADCAST] += timed_step(|| {
+                weather_step[BROADCAST]
+                    .step_into_with_weather(
+                        FleetWeather::Broadcast(tick),
+                        &mut weather_results[BROADCAST],
+                    )
+                    .expect("the broadcast weather step runs");
+            });
+            weather_step_allocations[PER_PREMISE] += timed_step(|| {
+                weather_step[PER_PREMISE]
+                    .step_into_with_weather(
+                        FleetWeather::PerPremise(&pair),
+                        &mut weather_results[PER_PREMISE],
+                    )
+                    .expect("the per-premise weather step runs");
+            });
 
-        for step in 0..measured_steps {
-            let ts = base_ts + step as i64 * step_seconds;
-            let ticks = [tick_at(ts, 5.0), tick_at(ts, 5.0)];
-            weather_batch
-                .step_batch_into_with_weather(
-                    FleetWeather::PerPremise(&ticks),
-                    &mut [BatchOutput {
-                        plan: &weather_observation,
-                        out: &mut weather_rows,
-                    }],
-                    None,
-                    None,
-                    &mut weather_scratch,
-                )
-                .expect("the weather batch step runs");
-        }
-        let after_weather_batch = hares_types::alloc_count::thread_allocations()
-            .expect("the counting allocator is installed");
+            plain_batch_allocations += timed_step(|| {
+                plain_batch
+                    .step_batch_into(
+                        &mut [BatchOutput {
+                            plan: &plain_observation,
+                            out: &mut plain_rows,
+                        }],
+                        None,
+                        None,
+                        &mut plain_scratch,
+                    )
+                    .expect("the plain batch step runs");
+            });
+            weather_batch_allocations[BROADCAST] += timed_step(|| {
+                weather_batch[BROADCAST]
+                    .step_batch_into_with_weather(
+                        FleetWeather::Broadcast(tick),
+                        &mut [BatchOutput {
+                            plan: &weather_observations[BROADCAST],
+                            out: &mut weather_rows[BROADCAST],
+                        }],
+                        None,
+                        None,
+                        &mut weather_scratches[BROADCAST],
+                    )
+                    .expect("the broadcast weather batch step runs");
+            });
+            weather_batch_allocations[PER_PREMISE] += timed_step(|| {
+                weather_batch[PER_PREMISE]
+                    .step_batch_into_with_weather(
+                        FleetWeather::PerPremise(&pair),
+                        &mut [BatchOutput {
+                            plan: &weather_observations[PER_PREMISE],
+                            out: &mut weather_rows[PER_PREMISE],
+                        }],
+                        None,
+                        None,
+                        &mut weather_scratches[PER_PREMISE],
+                    )
+                    .expect("the per-premise weather batch step runs");
+            });
 
-        let plain_step_allocations = after_plain_step - before;
-        let weather_step_allocations = after_weather_step - after_plain_step;
+            for arm in [BROADCAST, PER_PREMISE] {
+                for index in 0..plain_step.len() {
+                    assert_step_bitwise_equal(
+                        weather_results[arm][index]
+                            .as_ref()
+                            .expect("the weather step succeeds"),
+                        plain_results[index]
+                            .as_ref()
+                            .expect("the plain step succeeds"),
+                        "file-backed step vs matching weather",
+                    );
+                    assert_step_bitwise_equal(
+                        weather_scratches[arm].step_results()[index]
+                            .as_ref()
+                            .expect("the weather batch step succeeds"),
+                        plain_scratch.step_results()[index]
+                            .as_ref()
+                            .expect("the plain batch step succeeds"),
+                        "file-backed batch step vs matching weather",
+                    );
+                }
+                assert_eq!(weather_rows[arm].len(), plain_rows.len());
+                for (weather_value, plain_value) in weather_rows[arm].iter().zip(&plain_rows) {
+                    assert_eq!(
+                        weather_value.to_bits(),
+                        plain_value.to_bits(),
+                        "file-backed batch observation row differs on bits"
+                    );
+                }
+            }
+        }
+
         assert!(
             plain_step_allocations > 0,
             "the plain step window must see the step path's own allocations"
         );
-        assert_eq!(
-            weather_step_allocations, plain_step_allocations,
-            "step_into_with_weather allocated {weather_step_allocations} times against \
-             step_into's {plain_step_allocations}"
-        );
-        let plain_batch_allocations = after_plain_batch - before_batch;
-        let weather_batch_allocations = after_weather_batch - after_plain_batch;
+        for arm in [BROADCAST, PER_PREMISE] {
+            assert_eq!(
+                weather_step_allocations[arm], plain_step_allocations,
+                "step_into_with_weather allocated {} times against step_into's \
+                 {plain_step_allocations}",
+                weather_step_allocations[arm]
+            );
+        }
         assert!(
             plain_batch_allocations > 0,
             "the plain batch window must see the batch path's own allocations"
         );
-        assert_eq!(
-            weather_batch_allocations, plain_batch_allocations,
-            "step_batch_into_with_weather allocated {weather_batch_allocations} times \
-             against step_batch_into's {plain_batch_allocations}"
-        );
+        for arm in [BROADCAST, PER_PREMISE] {
+            assert_eq!(
+                weather_batch_allocations[arm], plain_batch_allocations,
+                "step_batch_into_with_weather allocated {} times against \
+                 step_batch_into's {plain_batch_allocations}",
+                weather_batch_allocations[arm]
+            );
+        }
+    });
+}
+
+/// External-weather `step_into_with_weather` and
+/// `step_batch_into_with_weather` allocate a constant amount per step with no
+/// growth across consecutive steady-state steps, and `Broadcast` and
+/// `PerPremise` ticks follow the same bitwise trajectory at the same cost.
+/// External-weather dwellings reject `FleetWeather::None`, so there is no
+/// plain arm to compare against.
+#[test]
+fn external_weather_stepping_adds_no_steady_state_allocation() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fields = observation_fields();
+    let width = fields.len();
+    let measured_steps = 3usize;
+
+    let build_fleet = |configs: Vec<DwellingConfig>| -> SteppableFleet {
+        let (fleet, build_errors) =
+            SteppableFleet::from_configs(configs, 0).expect("the measured fleet builds");
+        assert!(build_errors.is_empty(), "build errors: {build_errors:?}");
+        fleet
+    };
+    let external_configs = || external_constant_climate_configs(dir.path(), 2);
+    // One file-backed fleet supplies the fixture EPW row's effective pressure
+    // and infrared-derived sky temperature for the matching tick.
+    let mut reference = build_fleet(build_valid_configs(dir.path(), 2));
+    let mut reference_results: Vec<std::result::Result<StepResult, SimError>> = Vec::new();
+    let mut step_broadcast = build_fleet(external_configs());
+    let mut step_per_premise = build_fleet(external_configs());
+    let mut batch_broadcast = build_fleet(external_configs());
+    let mut batch_per_premise = build_fleet(external_configs());
+    let broadcast_observation = batch_broadcast
+        .observation_plan(&fields)
+        .expect("the broadcast layout compiles");
+    let per_premise_observation = batch_per_premise
+        .observation_plan(&fields)
+        .expect("the per-premise layout compiles");
+    let mut broadcast_rows = vec![f64::NAN; batch_broadcast.len() * width];
+    let mut per_premise_rows = vec![f64::NAN; batch_per_premise.len() * width];
+    let mut broadcast_scratch = BatchStepScratch::default();
+    let mut per_premise_scratch = BatchStepScratch::default();
+    let mut step_broadcast_results: Vec<std::result::Result<StepResult, SimError>> = Vec::new();
+    let mut step_per_premise_results: Vec<std::result::Result<StepResult, SimError>> = Vec::new();
+
+    let measurement_pool = rayon::ThreadPoolBuilder::new()
+        .num_threads(1)
+        .build()
+        .expect("the one-worker measurement pool builds");
+    measurement_pool.install(|| {
+        let warm_ts = reference
+            .aligned_current_timestamp_unix_s()
+            .expect("the reference fleet is aligned");
+        let step_seconds = reference.time_res_s() as i64;
+        reference
+            .step_into(&mut reference_results)
+            .expect("the reference warm step");
+        let warm_weather = &reference.dwellings[0].latest_env().weather;
+        let (pressure_kpa, sky_temp_c) = (warm_weather.pressure_kpa, warm_weather.sky_temp_c);
+        // Two warm steps: the first seeds the external-weather run's step
+        // results and buffers, the second absorbs its one-time post-startup
+        // growth, so the measured window observes the steady state.
+        for warm in 0..2u64 {
+            let ts = warm_ts + warm as i64 * step_seconds;
+            let tick = epw_matching_tick(ts, pressure_kpa, sky_temp_c);
+            let pair = [tick, tick];
+            step_broadcast
+                .step_into_with_weather(FleetWeather::Broadcast(tick), &mut step_broadcast_results)
+                .expect("the broadcast weather warm step");
+            step_per_premise
+                .step_into_with_weather(
+                    FleetWeather::PerPremise(&pair),
+                    &mut step_per_premise_results,
+                )
+                .expect("the per-premise weather warm step");
+            batch_broadcast
+                .step_batch_into_with_weather(
+                    FleetWeather::Broadcast(tick),
+                    &mut [BatchOutput {
+                        plan: &broadcast_observation,
+                        out: &mut broadcast_rows,
+                    }],
+                    None,
+                    None,
+                    &mut broadcast_scratch,
+                )
+                .expect("the broadcast weather batch warm step");
+            batch_per_premise
+                .step_batch_into_with_weather(
+                    FleetWeather::PerPremise(&pair),
+                    &mut [BatchOutput {
+                        plan: &per_premise_observation,
+                        out: &mut per_premise_rows,
+                    }],
+                    None,
+                    None,
+                    &mut per_premise_scratch,
+                )
+                .expect("the per-premise weather batch warm step");
+        }
+
+        let base_ts = step_broadcast
+            .aligned_current_timestamp_unix_s()
+            .expect("the weather fleet is aligned");
+        let mut step_deltas = [[0u64; 3]; 2];
+        let mut batch_deltas = [[0u64; 3]; 2];
+        for step in 0..measured_steps {
+            let ts = base_ts + step as i64 * step_seconds;
+            let tick = epw_matching_tick(ts, pressure_kpa, sky_temp_c);
+            let pair = [tick, tick];
+            step_deltas[0][step] = timed_step(|| {
+                step_broadcast
+                    .step_into_with_weather(
+                        FleetWeather::Broadcast(tick),
+                        &mut step_broadcast_results,
+                    )
+                    .expect("the broadcast weather step runs");
+            });
+            step_deltas[1][step] = timed_step(|| {
+                step_per_premise
+                    .step_into_with_weather(
+                        FleetWeather::PerPremise(&pair),
+                        &mut step_per_premise_results,
+                    )
+                    .expect("the per-premise weather step runs");
+            });
+            batch_deltas[0][step] = timed_step(|| {
+                batch_broadcast
+                    .step_batch_into_with_weather(
+                        FleetWeather::Broadcast(tick),
+                        &mut [BatchOutput {
+                            plan: &broadcast_observation,
+                            out: &mut broadcast_rows,
+                        }],
+                        None,
+                        None,
+                        &mut broadcast_scratch,
+                    )
+                    .expect("the broadcast weather batch step runs");
+            });
+            batch_deltas[1][step] = timed_step(|| {
+                batch_per_premise
+                    .step_batch_into_with_weather(
+                        FleetWeather::PerPremise(&pair),
+                        &mut [BatchOutput {
+                            plan: &per_premise_observation,
+                            out: &mut per_premise_rows,
+                        }],
+                        None,
+                        None,
+                        &mut per_premise_scratch,
+                    )
+                    .expect("the per-premise weather batch step runs");
+            });
+            for index in 0..step_broadcast.len() {
+                assert_step_bitwise_equal(
+                    step_per_premise_results[index]
+                        .as_ref()
+                        .expect("the per-premise step succeeds"),
+                    step_broadcast_results[index]
+                        .as_ref()
+                        .expect("the broadcast step succeeds"),
+                    "external broadcast vs per-premise step",
+                );
+                assert_step_bitwise_equal(
+                    per_premise_scratch.step_results()[index]
+                        .as_ref()
+                        .expect("the per-premise batch step succeeds"),
+                    broadcast_scratch.step_results()[index]
+                        .as_ref()
+                        .expect("the broadcast batch step succeeds"),
+                    "external broadcast vs per-premise batch step",
+                );
+            }
+            assert_eq!(per_premise_rows.len(), broadcast_rows.len());
+            for (per_premise_value, broadcast_value) in per_premise_rows.iter().zip(&broadcast_rows)
+            {
+                assert_eq!(
+                    per_premise_value.to_bits(),
+                    broadcast_value.to_bits(),
+                    "external broadcast vs per-premise observation row differs on bits"
+                );
+            }
+        }
+
+        for (label, deltas) in [("step", step_deltas), ("batch", batch_deltas)] {
+            assert_eq!(
+                deltas[0], deltas[1],
+                "external {label}: broadcast and per-premise allocation counts differ"
+            );
+            assert!(
+                deltas[0].windows(2).all(|window| window[0] == window[1]),
+                "external {label}: consecutive steady-state steps grew allocations: {:?}",
+                deltas[0]
+            );
+            assert!(
+                deltas[0].iter().sum::<u64>() > 0,
+                "external {label}: the measured window must see the path's own allocations"
+            );
+        }
     });
 }
 

@@ -105,6 +105,16 @@ fn external_weather_checkpoint_resumes_bitwise_and_requires_a_fresh_tick() {
         &start_target.latest_env().weather,
         "external run-start restore uses the assembly initial weather",
     );
+    assert_zones_bitwise_equal(
+        &continuous.latest_env().zones,
+        &start_target.latest_env().zones,
+        "external run-start restore keeps the assembly zones bitwise",
+    );
+    assert_eq!(
+        start_target.latest_env().current_time,
+        continuous.latest_env().current_time,
+        "external run-start restore keeps the assembly ambient time",
+    );
     assert_eq!(start_target.current_timestamp_unix_s(), start_ts);
 
     for step in 0..case.checkpoint_step {

@@ -400,10 +400,10 @@ fn resample_weather_rejects_unphysical_site_coordinates_and_utc_offset() {
     }
 }
 
-/// The explicit eager `resample_weather` escape hatch fails closed before
-/// allocating an over-64-MiB weather grid.
+/// A full-year one-second request resolves to lazy hourly blocks, but its
+/// output batch exceeds 64 MiB and is refused before allocation.
 #[test]
-fn resample_weather_rejects_an_eager_grid_over_64_mib() {
+fn resample_weather_rejects_a_full_year_one_second_output_batch_over_64_mib() {
     let site = resolved_site();
     let mut cfg = config(1);
     cfg.duration = Duration::days(365);
@@ -412,10 +412,10 @@ fn resample_weather_rejects_an_eager_grid_over_64_mib() {
         &site,
         &cfg,
     )
-    .expect_err("a full-year 1 s eager grid exceeds 64 MiB");
+    .expect_err("a full-year 1 s output batch exceeds 64 MiB");
     assert!(
         error.to_string().contains("64 MiB"),
-        "the error names the eager limit: {error}"
+        "the error names the output limit: {error}"
     );
 }
 

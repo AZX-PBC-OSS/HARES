@@ -17,9 +17,8 @@ A header that normalizes into the parser's time-like vocabulary without being an
 How a simulation time addresses a row depends on where the table's timestamps
 came from (`ScheduleTimestampOrigin`, `crates/hares-input/src/schedule.rs`).
 Every origin addresses the table cyclically: an address past the table's span
-(rows times step) wraps modulo the span to the cycle's opening rows, the same
-modular indexing the weather path uses (see D-034 in
-[alignment/DIVERGENCES.md](alignment/DIVERGENCES.md)).
+(rows times step) wraps modulo the span to the cycle's opening rows (see
+D-034 in [alignment/DIVERGENCES.md](alignment/DIVERGENCES.md)).
 
 - **Synthetic annual** (`SyntheticAnnual`): an index-only CSV (no time column)
   or the generated default schedule. Both use 365-day calendar addressing.

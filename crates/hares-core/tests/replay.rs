@@ -215,6 +215,49 @@ fn replay_export_carries_the_driving_script() {
     );
 }
 
+/// A file-backed weather tick is no more present in the manifest than an
+/// external-weather tick. A script tag covers the script's own setter inputs,
+/// not a caller's one-shot weather override, so the export must refuse rather
+/// than silently dropping that override from the replay.
+#[test]
+fn replay_export_refuses_a_file_backed_weather_tick_even_with_a_script() {
+    let inputs = tempfile::tempdir().expect("the inputs directory");
+    let config = consumer_shape_config(inputs.path(), 4 * 3600, false);
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    dwelling.record_script("grid-event-study", [7u8; 32]);
+    let tick = WeatherTick::new(
+        dwelling.current_timestamp_unix_s(),
+        5.0,
+        0.5,
+        0.0,
+        0.0,
+        0.0,
+        2.0,
+    );
+    dwelling
+        .step_with_weather(Some(tick))
+        .expect("the tick-driven step");
+    dwelling.step().expect("the following file-driven step");
+    let result = dwelling.finish().expect("the run finishes");
+    let export = tempfile::tempdir().expect("the export directory");
+
+    match result.export_replay(export.path()) {
+        Err(HaresError::NotReplayable { blockers }) => {
+            assert_eq!(blockers, vec![ReplayBlocker::ExternalInput]);
+        }
+        other => panic!("a file-backed weather tick must refuse export: {other:?}"),
+    }
+    assert!(
+        export
+            .path()
+            .read_dir()
+            .expect("read export dir")
+            .next()
+            .is_none(),
+        "a refused weather-tick export writes no manifest or inputs"
+    );
+}
+
 /// The export's admission is not a self-contained replay: the manifest
 /// names the driving script, and the script's external inputs are not
 /// stored, so a load must refuse by name rather than silently replay the

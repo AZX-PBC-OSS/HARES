@@ -24,6 +24,7 @@ use hares_core::{ActionPlan, ActionTargetCache, Dwelling, PreparedActionRow, Ste
 use hares_types::panic_hook::{self, PanicHookGuard};
 use rayon::prelude::*;
 
+use super::steppable::is_dwelling_inactive;
 use super::{
     BatchObservationPlan, FleetError, FleetObservationPlan, FleetWeather, Result, SimError,
     SteppableFleet,
@@ -310,7 +311,7 @@ impl SteppableFleet {
         // already ended.
         if let Some(voltages_pu) = voltages_pu {
             for (index, &voltage_pu) in voltages_pu.iter().enumerate() {
-                if self.dwellings[index].failed {
+                if is_dwelling_inactive(&self.dwellings[index]) {
                     continue;
                 }
                 self.set_grid_voltage(index, voltage_pu)?;
@@ -320,7 +321,7 @@ impl SteppableFleet {
             && plan.n_columns() > 0
         {
             for (index, dwelling) in self.dwellings.iter_mut().enumerate() {
-                if dwelling.failed {
+                if is_dwelling_inactive(dwelling) {
                     continue;
                 }
                 plan.apply_row_cached(

@@ -423,15 +423,18 @@ more than the 1e-9 C rounding allowance that preserves accepted ResStock rows.
 The tolerance does not snap or round the supplied value.
 
 When `dew_point_c` is supplied it is the single authoritative moisture input:
-the humidity ratio derives from it through `humidity_ratio_from_tdp`, it is
-preserved verbatim, and it feeds derived sky temperature when `sky_temp_c` is
-omitted. `outdoor_rh_frac` remains required and is reported as observed, but
-it is never reconciled against the supplied dew point. When `dew_point_c` is
-omitted, humidity ratio and dew point derive from `outdoor_rh_frac` through
-the exact ASHRAE HOF 2021 saturation curve and its ice branch. Omitted
-`pressure_kpa` derives from the site's ISA pressure, omitted `sky_temp_c`
-derives through the configured sky model and opaque sky cover, and POA
-irradiance projects through the allocation-free Perez step sky.
+the humidity ratio derives from it through `humidity_ratio_from_tdp`, and it
+is preserved verbatim. `outdoor_rh_frac` remains required and is reported as
+observed, but it is never reconciled against the supplied dew point. When
+`dew_point_c` is omitted, humidity ratio and dew point derive from
+`outdoor_rh_frac` through the exact ASHRAE HOF 2021 saturation curve and its
+ice branch. Omitted `pressure_kpa` derives from the site's ISA pressure,
+omitted `sky_temp_c` derives through the configured sky model and opaque sky
+cover, and POA irradiance projects through the allocation-free Perez step
+sky. When `sky_temp_c` is derived, the dew-point clear-sky models
+(Clark-Allen and Berdahl-Martin) read the supplied `dew_point_c` (or the dew
+point derived from `outdoor_rh_frac`), while the relative-humidity models
+(Brunt and Idso) read the observed `outdoor_rh_frac`.
 
 A tick's `timestamp_unix_s` is compared with zero skew against the dwelling's
 exact current UTC epoch (`Dwelling::current_timestamp_unix_s`, independent of
@@ -440,9 +443,11 @@ to: there is no sticky or pending setter. An external-weather dwelling
 requires a fresh valid tick matching the current epoch on every step. On a
 file-backed dwelling a supplied tick overrides exactly one step, the next
 step reads the file again, and every applied tick records
-`ReplayBlocker::ExternalInput`. Missing, physically invalid, stale, or future
-ticks fail closed before any state mutation without latching
-`terminal_error`, so a later valid tick is accepted.
+`ReplayBlocker::ExternalInput`. A run that used any tick is not replayable
+from an export, including a file-backed override and even with a recorded
+script, because the manifest carries no tick history. Missing, physically
+invalid, stale, or future ticks fail closed before any state mutation without
+latching `terminal_error`, so a later valid tick is accepted.
 
 Exact file-row parity requires the row's dew point plus the effective pressure
 and sky temperature where applicable: build the tick with the row's

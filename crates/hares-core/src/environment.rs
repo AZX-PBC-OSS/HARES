@@ -2121,10 +2121,10 @@ impl EnvironmentManager {
     ///   `WeatherMeta` `0.0` placeholder offset.
     ///
     /// Every path addresses the table cyclically: an address past the table's
-    /// span wraps to the cycle's start (the shared annual modular indexing;
-    /// see docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic past
-    /// the table's span"). An explicitly timestamped table that cannot cover
-    /// the run is reported once by [`ScheduleTimeSeries::coverage_warning`]
+    /// span wraps to the cycle's start (the schedule-table convention; see
+    /// docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic past the
+    /// table's span"). An explicitly timestamped table that cannot cover the
+    /// run is reported once by [`ScheduleTimeSeries::coverage_warning`]
     /// during assembly.
     ///
     /// The returned index is the sim grid's per-step row: the published
@@ -6054,11 +6054,11 @@ mod tests {
         assert!(h > 0.0, "enthalpy must be positive at 10°C");
     }
 
-    /// Weather offset: simulation starting mid-year reads the correct row.
-    /// With the EPW 30-min midpoint shift, starting at 02:30 LST aligns with
-    /// the EPW row covering 02:00–03:00 (index 2, temp = 20°C).
+    /// Weather addressing: a simulation starting mid-year reads the calendar
+    /// slot its local standard time falls in. Starting at 02:30 LST reads the
+    /// hourly row covering 02:00-03:00 (slot 2, temp = 20°C).
     #[test]
-    fn weather_offset_reads_correct_row_for_midyear_start() {
+    fn weather_midyear_start_reads_the_calendar_slot_for_its_local_standard_time() {
         // Build 4-row hourly weather: temps = [-10, 5, 20, 35]
         let mut weather = weather_series();
         weather.dry_bulb_c = vec![-10.0, 5.0, 20.0, 35.0];
@@ -6077,8 +6077,7 @@ mod tests {
         weather.liquid_precip_m = vec![0.0; 4];
         weather.surface_albedo = None;
 
-        // Simulation starts at 02:30 LST: midpoint shift places this at row 2 (20°C).
-        // seconds_into_year = 9000, shifted = 9000 - 1800 = 7200, 7200/3600 = 2.
+        // Simulation starts at 02:30 LST: 02:30 / 3600 == slot 2 (20°C).
         let start = utc_offset().with_ymd_and_hms(2024, 1, 1, 2, 30, 0).unwrap();
         let mut manager = EnvironmentManager::new(
             weather,
@@ -6094,7 +6093,7 @@ mod tests {
         let env = manager.update(&clock, &[]).unwrap();
         assert!(
             (env.weather.outdoor_temp_c - 20.0).abs() < 1e-6,
-            "step 0 with offset 2 should read row 2 (20°C), got {}",
+            "step 0 at 02:30 LST should read calendar slot 2 (20°C), got {}",
             env.weather.outdoor_temp_c
         );
     }
@@ -8017,15 +8016,13 @@ mod tests {
         /// the spring-forward the civil clock runs up to 3600 s past the
         /// table's end, and the run's last four steps' civil addresses
         /// fall past the span. The addressing is CYCLIC past the span
-        /// (the weather path's annual modular indexing, the shared
-        /// convention; see docs/alignment/DIVERGENCES.md, "Schedule
-        /// addressing is cyclic past the table's span"): the tail reads
-        /// the cycle's opening rows, the January rows. A hold-the-end
-        /// clamp was assessed and rejected against this convention: it
-        /// would break the pinned periodic-read tests
-        /// (`schedule_index_wraps_after_schedule_length`,
-        /// `schedule_value_is_loaded_each_timestep`) and the weather
-        /// path's documented shared pattern.
+        /// (the schedule-table convention; see
+        /// docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic
+        /// past the table's span"): the tail reads the cycle's opening
+        /// rows, the January rows. A hold-the-end clamp was assessed and
+        /// rejected against this convention: it would break the pinned
+        /// periodic-read tests (`schedule_index_wraps_after_schedule_length`,
+        /// `schedule_value_is_loaded_each_timestep`).
         #[test]
         fn dst_run_tail_past_the_generated_tables_span_wraps_per_the_cyclic_convention() {
             let start = FixedOffset::west_opt(7 * 3600)

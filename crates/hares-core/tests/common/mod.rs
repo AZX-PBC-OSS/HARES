@@ -400,38 +400,35 @@ pub fn assert_step_bitwise(
     expected: &hares_core::StepResult,
     context: &str,
 ) {
-    assert_eq!(actual.timestamp, expected.timestamp, "{context}: timestamp");
-    for (field, actual, expected) in [
-        (
-            "net_electric_power_w",
-            actual.net_electric_power_w,
-            expected.net_electric_power_w,
-        ),
-        (
-            "hvac_heating_w",
-            actual.hvac_heating_w,
-            expected.hvac_heating_w,
-        ),
-        (
-            "hvac_cooling_w",
-            actual.hvac_cooling_w,
-            expected.hvac_cooling_w,
-        ),
-        ("gas_power_w", actual.gas_power_w, expected.gas_power_w),
-    ] {
-        assert_eq!(
-            actual.to_bits(),
-            expected.to_bits(),
-            "{context}: {field} differs on bits"
-        );
+    let hares_core::StepResult {
+        timestamp,
+        net_electric_power_w,
+        zone_temperatures_c,
+        hvac_heating_w,
+        hvac_cooling_w,
+        gas_power_w,
+    } = actual;
+    assert_eq!(timestamp, &expected.timestamp, "{context}: timestamp");
+    macro_rules! same_bits {
+        ($field:ident) => {
+            assert_eq!(
+                $field.to_bits(),
+                expected.$field.to_bits(),
+                "{context}: {} differs on bits",
+                stringify!($field)
+            );
+        };
     }
+    same_bits!(net_electric_power_w);
+    same_bits!(hvac_heating_w);
+    same_bits!(hvac_cooling_w);
+    same_bits!(gas_power_w);
     assert_eq!(
-        actual.zone_temperatures_c.len(),
+        zone_temperatures_c.len(),
         expected.zone_temperatures_c.len(),
         "{context}: zone count differs"
     );
-    for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in actual
-        .zone_temperatures_c
+    for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in zone_temperatures_c
         .iter()
         .zip(&expected.zone_temperatures_c)
     {
@@ -757,24 +754,30 @@ pub fn assert_zones_bitwise_equal(actual: &[ZoneState], expected: &[ZoneState], 
         "{context}: zone counts differ"
     );
     for (actual, expected) in actual.iter().zip(expected) {
-        assert_eq!(actual.id, expected.id, "{context}: zone ids differ");
+        let ZoneState {
+            id,
+            temperature_c,
+            humidity_ratio,
+            volume_m3,
+        } = actual;
+        assert_eq!(id, &expected.id, "{context}: zone ids differ");
         assert_eq!(
-            actual.temperature_c.to_bits(),
+            temperature_c.to_bits(),
             expected.temperature_c.to_bits(),
             "{context}: zone {} temperature bits differ",
-            actual.id.0
+            id.0
         );
         assert_eq!(
-            actual.humidity_ratio.to_bits(),
+            humidity_ratio.to_bits(),
             expected.humidity_ratio.to_bits(),
             "{context}: zone {} humidity bits differ",
-            actual.id.0
+            id.0
         );
         assert_eq!(
-            actual.volume_m3.to_bits(),
+            volume_m3.to_bits(),
             expected.volume_m3.to_bits(),
             "{context}: zone {} volume bits differ",
-            actual.id.0
+            id.0
         );
     }
 }

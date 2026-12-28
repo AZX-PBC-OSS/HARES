@@ -44,10 +44,12 @@ const GROUND_PHASE_MAX_DAY: f64 = 366.0;
 /// pressure, `dew_point_c` and humidity from the exact ASHRAE HOF 2021
 /// saturation curve, and `sky_temp_c` from the configured sky model with the
 /// opaque sky cover). A supplied `dew_point_c` is the single authoritative
-/// moisture input: it preserves its bits, derives the humidity ratio through
-/// `humidity_ratio_from_tdp`, and feeds the sky model when `sky_temp_c` is
-/// omitted. Construction outside this crate uses [`Self::new`] and the
-/// `with_*` builders.
+/// moisture input: it preserves its bits and derives the humidity ratio
+/// through `humidity_ratio_from_tdp`. When `sky_temp_c` is omitted, the
+/// dew-point clear-sky models (Clark-Allen and Berdahl-Martin) read that dew
+/// point, while the relative-humidity models (Brunt and Idso) read the
+/// observed `outdoor_rh_frac`. Construction outside this crate uses
+/// [`Self::new`] and the `with_*` builders.
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WeatherTick {

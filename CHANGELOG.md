@@ -98,9 +98,11 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   v41 checkpoints are rejected) so tick-driven restores rebuild `latest_env`
   bitwise without reusing the historical tick as the next step's input;
   the thermal snapshot schema is 11 and `HARESFS` envelope version
-  stays 3. Exact file-row parity requires the row's dew point plus effective
-  pressure and sky temperature where applicable; non-tick channels remain
-  external defaults and climate models.
+  stays 3. Any one-shot weather tick, including a file-backed override,
+  refuses replay export even with a recorded script because the manifest
+  carries no tick history. Exact file-row parity requires the row's dew point
+  plus effective pressure and sky temperature where applicable; non-tick
+  channels remain external defaults and climate models.
 
 - Added: bounded lazy sub-minute weather and forcing evaluation supporting
   `dt = 1 s`. Hourly-to-sub-hour weather uses shared lazy hourly blocks (four
@@ -116,9 +118,9 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `FleetWeather::{None, Broadcast, PerPremise}` across `step_with_weather`,
   `step_into_with_weather`, and `step_batch_into_with_weather`, including
   failed-dwelling isolation, mixed-offset per-premise support, atomic
-  preflight rejection without latching `terminal_error`, allocation-free
-  steady-state stepping, and a fail-closed refused external-weather
-  `Fleet::simulate`.
+  preflight rejection without latching `terminal_error`, no added steady-state
+  allocations over the existing step paths, and a fail-closed refused
+  external-weather `Fleet::simulate`.
 
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default

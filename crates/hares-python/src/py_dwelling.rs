@@ -3392,26 +3392,62 @@ impl PyDwelling {
             .map_err(to_py_err)
     }
 
-    /// Returns a snapshot of the current environment state.
+    /// Returns a snapshot of the current environment state: every scalar
+    /// `WeatherState` field (all of them except the per-surface
+    /// `solar_irradiance` vector), the schedule row, grid and price state,
+    /// and the resolved zones. The weather destructuring is exhaustive so a
+    /// new scalar `WeatherState` field fails compilation here until it is
+    /// projected.
     pub fn latest_env(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let dwelling = self.acquire()?;
         let env = dwelling.latest_env();
+        let hares_types::WeatherState {
+            outdoor_temp_c,
+            outdoor_humidity_ratio,
+            outdoor_wet_bulb_c,
+            outdoor_enthalpy_j_kg,
+            wind_speed_m_s,
+            wind_dir_deg,
+            ground_temp_c,
+            sky_temp_c,
+            pressure_kpa,
+            solar_irradiance: _,
+            ghi_w_m2,
+            dni_w_m2,
+            dhi_w_m2,
+            solar_altitude_deg,
+            solar_azimuth_deg,
+            mains_temp_c,
+            rainfall_m,
+            ground_albedo,
+            ground_t_mean_c,
+            ground_t_amplitude_c,
+            ground_phase_day,
+            day_of_year,
+        } = &env.weather;
         let dict = PyDict::new(py);
-        dict.set_item("outdoor_temp_c", env.weather.outdoor_temp_c)?;
-        dict.set_item("outdoor_humidity_ratio", env.weather.outdoor_humidity_ratio)?;
+        dict.set_item("outdoor_temp_c", *outdoor_temp_c)?;
+        dict.set_item("outdoor_humidity_ratio", *outdoor_humidity_ratio)?;
         dict.set_item("schedule_row", env.schedule_row)?;
-        dict.set_item("ghi_w_m2", env.weather.ghi_w_m2)?;
-        dict.set_item("dni_w_m2", env.weather.dni_w_m2)?;
-        dict.set_item("dhi_w_m2", env.weather.dhi_w_m2)?;
-        dict.set_item("pressure_kpa", env.weather.pressure_kpa)?;
-        dict.set_item("wind_speed_m_s", env.weather.wind_speed_m_s)?;
-        dict.set_item("mains_temp_c", env.weather.mains_temp_c)?;
-        dict.set_item("outdoor_wet_bulb_c", env.weather.outdoor_wet_bulb_c)?;
-        dict.set_item("outdoor_enthalpy_j_kg", env.weather.outdoor_enthalpy_j_kg)?;
-        dict.set_item("sky_temp_c", env.weather.sky_temp_c)?;
-        dict.set_item("solar_altitude_deg", env.weather.solar_altitude_deg)?;
-        dict.set_item("solar_azimuth_deg", env.weather.solar_azimuth_deg)?;
-        dict.set_item("day_of_year", env.weather.day_of_year)?;
+        dict.set_item("outdoor_wet_bulb_c", *outdoor_wet_bulb_c)?;
+        dict.set_item("outdoor_enthalpy_j_kg", *outdoor_enthalpy_j_kg)?;
+        dict.set_item("wind_speed_m_s", *wind_speed_m_s)?;
+        dict.set_item("wind_dir_deg", *wind_dir_deg)?;
+        dict.set_item("ground_temp_c", *ground_temp_c)?;
+        dict.set_item("sky_temp_c", *sky_temp_c)?;
+        dict.set_item("pressure_kpa", *pressure_kpa)?;
+        dict.set_item("ghi_w_m2", *ghi_w_m2)?;
+        dict.set_item("dni_w_m2", *dni_w_m2)?;
+        dict.set_item("dhi_w_m2", *dhi_w_m2)?;
+        dict.set_item("solar_altitude_deg", *solar_altitude_deg)?;
+        dict.set_item("solar_azimuth_deg", *solar_azimuth_deg)?;
+        dict.set_item("mains_temp_c", *mains_temp_c)?;
+        dict.set_item("rainfall_m", *rainfall_m)?;
+        dict.set_item("ground_albedo", *ground_albedo)?;
+        dict.set_item("ground_t_mean_c", *ground_t_mean_c)?;
+        dict.set_item("ground_t_amplitude_c", *ground_t_amplitude_c)?;
+        dict.set_item("ground_phase_day", *ground_phase_day)?;
+        dict.set_item("day_of_year", *day_of_year)?;
         dict.set_item("grid_voltage_pu", env.grid.voltage_pu)?;
         dict.set_item("grid_frequency_hz", env.grid.frequency_hz)?;
         dict.set_item("nominal_frequency_hz", env.grid.nominal_frequency_hz)?;

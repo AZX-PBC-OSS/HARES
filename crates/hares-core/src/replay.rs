@@ -15,9 +15,9 @@
 //! [`load`] refuses such an export by name rather than replaying a
 //! different scenario; re-running the script against the reconstructed
 //! configuration is its exact replay. A script whose run applied no
-//! external input is replayable from the export and loads. File-free
-//! external weather is never exported because its per-step ticks are not
-//! carried by the manifest, even when a script is recorded.
+//! external input is replayable from the export and loads. No one-shot
+//! weather tick is exported because per-step ticks are not carried by the
+//! manifest, even when a script is recorded.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -373,15 +373,15 @@ pub(crate) fn export(result: &RunResult, dir: &Path) -> Result<(), HaresError> {
         && blockers
             .iter()
             .all(|b| matches!(b, hares_types::ReplayBlocker::ExternalInput));
-    // File-free external weather is never replayable from an export: the
-    // per-step ticks are caller-supplied inputs no manifest carries, even
-    // when a script tag backs the run's other external inputs.
+    // No one-shot weather tick is replayable from an export: the per-step
+    // values are caller-supplied inputs no manifest carries, whether the
+    // declared source was file-free or a file-backed step was overridden.
     let external_weather = result
         .provenance
         .inputs
         .as_ref()
         .is_some_and(|inputs| inputs.weather_format == WeatherFormat::External);
-    if external_weather {
+    if external_weather || result.provenance.weather_tick_override {
         let mut blockers = blockers.clone();
         if !blockers.contains(&hares_types::ReplayBlocker::ExternalInput) {
             blockers.push(hares_types::ReplayBlocker::ExternalInput);
