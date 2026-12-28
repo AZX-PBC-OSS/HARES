@@ -2594,25 +2594,38 @@ fn sixty_second_ideal_capacity_delivery_governs_window_closure() {
     let mut active_step = None;
     for step_index in 0..16 {
         let step = dwelling.step().expect("the 60 s interlock step succeeds");
-        if step.hvac_heating_w > 0.0 {
-            active_step = Some((step_index, step.hvac_heating_w));
+        if step.hvac_heating_w <= 0.0 {
+            continue;
+        }
+        assert_eq!(
+            dwelling
+                .thermal_solver()
+                .last_prepared_natural_vent_flow_m3_s(),
+            0.0,
+            "step {step_index}: a delivering ideal request must close the windows"
+        );
+        let duct_infiltration = ashp_heater_telemetry(&dwelling, tk::DUCT_INFILTRATION_W);
+        let duct_loss = ashp_heater_telemetry(&dwelling, tk::DUCT_LOSS_W);
+        // A full-defrost step delivers fan heat only (zero coil capacity and
+        // zero duct loss); keep stepping until a delivering coil step proves
+        // the dynamic duct path.
+        if duct_infiltration.abs() > 1e-9 || duct_loss.abs() > 1e-9 {
+            active_step = Some((
+                step_index,
+                step.hvac_heating_w,
+                duct_infiltration,
+                duct_loss,
+            ));
             break;
         }
     }
-    let (active_index, active_w) = active_step.expect("the 60 s heating call must deliver");
+    let (active_index, active_w, duct_infiltration, duct_loss) = active_step.expect(
+        "the cz4a 60 s run must produce a delivering step that exercises the dynamic duct path",
+    );
     assert!(
         active_w > 0.0,
         "step {active_index}: the positive request must deliver heat"
     );
-    assert_eq!(
-        dwelling
-            .thermal_solver()
-            .last_prepared_natural_vent_flow_m3_s(),
-        0.0,
-        "step {active_index}: a delivering ideal request must close the windows"
-    );
-    let duct_infiltration = ashp_heater_telemetry(&dwelling, tk::DUCT_INFILTRATION_W);
-    let duct_loss = ashp_heater_telemetry(&dwelling, tk::DUCT_LOSS_W);
     assert!(
         duct_infiltration.abs() > 1e-9 || duct_loss.abs() > 1e-9,
         "the cz4a 60 s run must exercise the dynamic duct path: \

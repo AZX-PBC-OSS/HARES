@@ -820,11 +820,13 @@ class TestTwoStageMultiResolution:
     # July design peak so the two-stage cooler reaches its high stage and lands
     # its low stage mid-bracket at every resolution.
     COOLING_START = "2019-07-15T16:00:00"
-    # The unified two-sided StarMesh TARP interior convection lowered the
-    # design loads; the stage capacities are calibrated to the current physics
-    # so the high stage is still exercised across all three resolutions.
+    # The unified two-sided StarMesh TARP interior convection and the
+    # exact-T^4 interior longwave with dynamic ISO 15099 window convection
+    # lowered the design loads; the stage capacities are calibrated to the
+    # current physics so the high stage is still exercised across all three
+    # resolutions.
     HEATING_STAGE_CAPACITIES_W = [5_500.0, 9_000.0]
-    COOLING_STAGE_CAPACITIES_W = [1_200.0, 2_000.0]
+    COOLING_STAGE_CAPACITIES_W = [800.0, 1_400.0]
 
     @pytest.mark.parametrize(
         "time_res_s", [60, 900, 3600], ids=["60s", "900s", "3600s"]

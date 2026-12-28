@@ -571,12 +571,13 @@ the references' differing scopes.
   10.551 kW, the HPXML's 36000 W; OCHRE 10.944 kW, the element plus its
   0.39 kW blower), and the ducted ElectricResistance resolves through the
   Electric Furnace path with its supply fan and duct distribution. Under
-  the unified two-sided StarMesh TARP interior convection HARES delivers
-  5.296926 kWh of HVAC energy against OCHRE's 6.383620 kWh and
-  5.617285 kWh of total site energy against 6.703980 kWh: 17.02 % less HVAC
-  energy and 16.21 % less total site over the window, locked two-sided within
-  2 % of each side's measured anchor, and the indoor temperatures agree
-  within the corpus's 0.6 C band.
+  the unified two-sided StarMesh TARP interior convection, the exact-T^4
+  interior longwave, and dynamic ISO 15099 window interior convection
+  (D-070), HARES delivers 5.289248 kWh of HVAC energy against OCHRE's
+  6.383620 kWh and 5.609608 kWh of total site energy against 6.703980 kWh:
+  17.14 % less HVAC energy and 16.32 % less total site over the window,
+  locked two-sided within 2 % of each side's measured anchor, and the indoor
+  temperatures agree within the corpus's 0.6 C band.
   The corpus's other heated fixture, `cz2a_gas_furnace_ac_res_wh`, sits
   at 17.0 % on the same window shape; its unheated variants at 0.5 %.
 - **Class:** (a). The reference models the envelope as a fitted RC network
@@ -586,10 +587,10 @@ the references' differing scopes.
   is made toward OCHRE's numbers.
 - **Documented bound:** the fixture's bands in `tests/parity/metrics.rs`
   (`fixture_rule`) lock each side within 2 % of its measured anchor through a
-  two-sided `RecordedDivergence`: 5.296925517022125 kWh actual against
-  6.383620372011027 kWh reference for HVAC energy, and 5.617285308550224 kWh
+  two-sided `RecordedDivergence`: 5.289248369527674 kWh actual against
+  6.383620372011027 kWh reference for HVAC energy, and 5.609608161055773 kWh
   against 6.703980163539126 kWh for total site (measured divergences of about
-  17.02 % and 16.21 %).
+  17.14 % and 16.32 %).
 - **Pinning tests:** the corpus's drift lock
   (`parity::parity_outputs_against_reference_corpus`, which fails when
   the residual leaves the documented bound),
@@ -4056,7 +4057,10 @@ the references' differing scopes.
   compact-Kiva floor-coupling difference (total heating-mean delta 543 W),
   then to 800 W for the unified two-sided StarMesh TARP interior convection
   (measured winter heating mean 1823.97 W against OCHRE's 2543.78 W, delta
-  719.8 W).
+  719.8 W), and the exact-T^4 interior longwave with dynamic ISO 15099
+  window interior convection re-measures it at 1807.45 W against OCHRE's
+  2543.78 W (delta 736.3 W; floor heat gain -278.4 W against -724.8 W, a
+  446.4 W delta), inside the unchanged 800 W bound.
   Factorial attribution comparing physical HPXML
   soil with the cached `in.idf` soil density times specific heat
   (771371.0 J/(m^3*K)) moves `bldg0000644` from -21.06 to +6.65 percent

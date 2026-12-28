@@ -1180,12 +1180,13 @@ mod tests {
         // simplified/older here: it freezes the interior and exterior films
         // whereas HARES uses the documented live DOE-2 exterior window film
         // (D-023/D-026/D-064), the unified two-sided StarMesh TARP interior
-        // convection, and the compact 2D Kiva floor coupling (D-069). The
-        // measured winter-48 h heating mean is 1823.97 W against OCHRE's
-        // 2543.78 W (Delta 719.8 W; the compact-Kiva floor heat gain is
-        // -276.4 W against OCHRE's -724.8 W, a 448.5 W delta, with the
-        // remainder from the live window solar and film plus interior TARP
-        // differences). Percentage
+        // convection, the exact-T^4 interior longwave with dynamic ISO 15099
+        // window interior convection (D-070), and the compact 2D Kiva floor
+        // coupling (D-069). The measured winter-48 h heating mean is 1807.45 W
+        // against OCHRE's 2543.78 W (Delta 736.3 W; the compact-Kiva floor
+        // heat gain is -278.4 W against OCHRE's -724.8 W, a 446.4 W delta,
+        // with the remainder from the live window solar and film plus
+        // interior exchange differences). Percentage
         // comparison on small baselines (OCHRE cooling = 150 W) is fragile, so
         // the 800 W absolute bound remains a gross-regression check with the
         // measured known-difference margin.

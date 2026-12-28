@@ -615,7 +615,7 @@ fn january_config(hpxml: &Path) -> DwellingConfig {
     // UTC-7, the offset the Denver fixtures' weather is written in.
     let start_time = chrono::FixedOffset::west_opt(7 * 3600)
         .expect("UTC-7 offset")
-        .with_ymd_and_hms(2023, 1, 15, 5, 0, 0)
+        .with_ymd_and_hms(2023, 1, 18, 5, 0, 0)
         .single()
         .expect("valid start time");
     DwellingConfig {

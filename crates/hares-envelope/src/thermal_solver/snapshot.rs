@@ -169,7 +169,11 @@ pub struct ThermalSnapshot {
     /// Pre-projection (raw) input vector of the last prepare or integrate
     /// phase, the background the next ideal-capacity solve folds the interior
     /// convection transfer against. Field name retained for schema v10 wire
-    /// compatibility. Empty when no interior convection surface is configured.
+    /// compatibility. Empty when no interior convection surface is configured,
+    /// or in a legacy v10 payload whose model had no floor-buoyancy surface;
+    /// restore reads the legacy raw background from `last_u` in that case.
+    /// Payloads from before dedicated window-glass columns are zero-filled at
+    /// the old zone-input offset during restore.
     pub floor_buoyancy_pre_u: Vec<f64>,
     pub lwr_t_prev_c: Vec<f64>,
     pub interior_surface_temps: Vec<Vec<f64>>,
@@ -407,6 +411,54 @@ impl ThermalSolver {
         records
     }
 
+    /// Migrates the v10 input layout used before dedicated window-glass input
+    /// columns. Those columns were inserted immediately before the zone
+    /// sensible inputs, so legacy vectors need zero-filled slots and legacy
+    /// zone coupling indices need the corresponding shift. Returns `None` for
+    /// the current layout and for malformed shapes that must fail validation
+    /// rather than be mistaken for a legacy payload.
+    fn migrate_legacy_window_inputs(&self, snap: &ThermalSnapshot) -> Option<ThermalSnapshot> {
+        let window_count = self.config.interior_exchange.window_surfaces.len();
+        let zone_count = self.wiring.zone_sensible_input_indices.len();
+        let current_inputs = self.last_u.len();
+        let legacy_inputs = current_inputs.checked_sub(window_count)?;
+        let legacy_zone_offset = legacy_inputs.checked_sub(zone_count)?;
+        if window_count == 0
+            || snap.last_u.len() != legacy_inputs
+            || snap.non_hvac_port_input_w.len() != legacy_inputs
+            || snap.late_non_hvac_port_input_delta.len() != legacy_inputs
+            || !(snap.floor_buoyancy_pre_u.is_empty()
+                || snap.floor_buoyancy_pre_u.len() == legacy_inputs)
+        {
+            return None;
+        }
+        let migrate_vector = |values: &[f64]| {
+            let mut migrated = Vec::with_capacity(current_inputs);
+            migrated.extend_from_slice(&values[..legacy_zone_offset]);
+            migrated.resize(legacy_zone_offset + window_count, 0.0);
+            migrated.extend_from_slice(&values[legacy_zone_offset..]);
+            migrated
+        };
+        let mut last_coupling = snap.last_coupling.clone();
+        for coupling in &mut last_coupling {
+            if coupling.input_col >= legacy_zone_offset {
+                coupling.input_col = coupling.input_col.saturating_add(window_count);
+            }
+        }
+        Some(ThermalSnapshot {
+            last_u: migrate_vector(&snap.last_u),
+            floor_buoyancy_pre_u: if snap.floor_buoyancy_pre_u.is_empty() {
+                Vec::new()
+            } else {
+                migrate_vector(&snap.floor_buoyancy_pre_u)
+            },
+            non_hvac_port_input_w: migrate_vector(&snap.non_hvac_port_input_w),
+            late_non_hvac_port_input_delta: migrate_vector(&snap.late_non_hvac_port_input_delta),
+            last_coupling,
+            ..snap.clone()
+        })
+    }
+
     /// Checks that `snap` describes a state this solver can hold: its
     /// `schema_version` is this build's, every vector has this solver's
     /// dimensions and finite entries, every coupling keeps the coupled solve
@@ -417,8 +469,12 @@ impl ThermalSolver {
     /// and optional open-fraction override are in `[0, 1]`, the active flow
     /// variant names one of this solver's configured variants, and the fallback
     /// state names only zones
-    /// this solver solves, in zone order. Reads the solver only.
+    /// this solver solves, in zone order. Legacy pre-window-column payloads
+    /// are migrated before the same checks. Reads the solver only.
     pub fn validate_snapshot(&self, snap: &ThermalSnapshot) -> Result<()> {
+        if let Some(migrated) = self.migrate_legacy_window_inputs(snap) {
+            return self.validate_snapshot(&migrated);
+        }
         if snap.schema_version != THERMAL_SNAPSHOT_SCHEMA_VERSION {
             return Err(invalid(format!(
                 "schema version: got {}, expected {}",
@@ -442,9 +498,15 @@ impl ThermalSolver {
         check_len("last_u", snap.last_u.len(), self.last_u.len())?;
         check_finite("last_u", &snap.last_u)?;
         // The pre-projection background is either absent (no convection
-        // surfaces) or the full input vector. Its length is validated so a mismatch fails
-        // before any mutation, and its entries so the fold cannot read NaN.
-        let expected_pre_u = if !self.config.has_nonlinear_interior_exchange() {
+        // surfaces) or the full input vector. A v10 snapshot from before the
+        // unified projection may carry an empty vector when the old model had
+        // no floor-buoyancy surface; its `last_u` is already the raw
+        // background because that model applied no projection. Any non-empty
+        // vector must be full-length and finite so a mismatch fails before
+        // mutation.
+        let expected_pre_u = if !self.config.has_nonlinear_interior_exchange()
+            || snap.floor_buoyancy_pre_u.is_empty()
+        {
             0
         } else {
             self.last_u.len()
@@ -963,7 +1025,9 @@ impl ThermalSolver {
     ///
     /// The non-port environmental zone-column injection, the prepare non-HVAC
     /// port input vector, the late-arrival delta, and the input phase are all
-    /// restored from the snapshot. The pressure and zone-humidity inputs of
+    /// restored from the snapshot. A pre-window-column v10 payload is migrated
+    /// by zero-filling those new input slots and shifting later zone coupling
+    /// indices before validation. The pressure and zone-humidity inputs of
     /// the dynamic window correlation are not part of the snapshot and reset
     /// to their construction-time values; callers that solve ideal capacity
     /// before the next prepare restore through
@@ -973,6 +1037,8 @@ impl ThermalSolver {
             snap.sensible_recovery_efficiency,
             snap.latent_recovery_efficiency,
         )?;
+        let migrated = self.migrate_legacy_window_inputs(snap);
+        let snap = migrated.as_ref().unwrap_or(snap);
         self.validate_snapshot(snap)?;
         // Restore the Kiva domains before mutating any other solver field:
         // `validate_snapshot` has already validated every domain/state vector
@@ -1004,6 +1070,11 @@ impl ThermalSolver {
         if !snap.floor_buoyancy_pre_u.is_empty() {
             self.interior_convection_pre_u
                 .copy_from_slice(&snap.floor_buoyancy_pre_u);
+        } else if self.config.has_nonlinear_interior_exchange() {
+            // Legacy v10 payloads with no floor-buoyancy surface stored no
+            // separate background and applied no projection, so `last_u` is
+            // the raw input the unified fold needs before the next prepare.
+            self.interior_convection_pre_u.copy_from_slice(&snap.last_u);
         }
         self.last_coupling.clone_from(&snap.last_coupling);
         // The interior convection projection aggregates the coupled operator

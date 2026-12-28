@@ -64,14 +64,16 @@ const RESSTOCK_WH_RECORDED_REFERENCE_KWH: f64 = 4.084_585_877_656_337;
 /// OCHRE credits duct thermal regain a second time while HARES's dynamic duct
 /// model moves the physical conductor and leakage heat through the crawlspace
 /// duct zone (D-065); the crawlspace and foundation also couple to the 2D
-/// Kiva ground domain, and the unified two-sided StarMesh TARP interior
-/// convection lowers HARES's heating demand. Over the 24 h window HARES
-/// delivers 44.226861 kWh against OCHRE's 49.498260 kWh (10.65 % less) and
-/// peaks at 0.920563 kW against 0.182514 kW. The lock catches a drift of
-/// either side independently rather than pretending they agree.
-const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 44.226_860_682_220_995;
+/// Kiva ground domain, the unified two-sided StarMesh TARP interior
+/// convection lowers HARES's heating demand, and the exact-T^4 interior
+/// longwave with dynamic ISO 15099 window interior convection (D-070) moves
+/// it further. Over the 24 h window HARES delivers 43.435737 kWh against
+/// OCHRE's 49.498260 kWh (12.25 % less) and peaks at 0.920610 kW against
+/// 0.182514 kW. The lock catches a drift of either side independently rather
+/// than pretending they agree.
+const RESSTOCK_HVAC_RECORDED_ACTUAL_KWH: f64 = 43.435_736_805_141_396;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_KWH: f64 = 49.498_259_690_609_18;
-const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_562_881_726_426;
+const RESSTOCK_HVAC_RECORDED_ACTUAL_PEAK_KW: f64 = 0.920_609_974_420_933;
 const RESSTOCK_HVAC_RECORDED_REFERENCE_PEAK_KW: f64 = 0.182_513_712_155_606_05;
 
 /// One instance's side of the reconciliation, from the dwelling's own
@@ -203,35 +205,36 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // uses its fixed ground-temperature schedule while HARES couples the
         // slab to the 2D Kiva soil domain, the unified two-sided StarMesh TARP
         // interior convection lowers the peak heating demand at the cold start,
-        // and the one-hour window ends mid-cycle: HARES delivers 5.296926 kWh
-        // against OCHRE's 6.383620 kWh (17.02 % less HVAC energy), and
-        // 5.617285 kWh against 6.703980 kWh total site (16.21 % less). The
-        // indoor temperatures remain inside the 0.6 C band. The two-sided
-        // recorded locks hold each side within 2 % of its measured anchor
-        // instead of widening a one-sided band.
+        // the exact-T^4 interior longwave with dynamic ISO 15099 window
+        // interior convection (D-070) moves it further, and the one-hour
+        // window ends mid-cycle: HARES delivers 5.289248 kWh against OCHRE's
+        // 6.383620 kWh (17.14 % less HVAC energy), and 5.609608 kWh against
+        // 6.703980 kWh total site (16.32 % less). The indoor temperatures
+        // remain inside the 0.6 C band. The two-sided recorded locks hold
+        // each side within 2 % of its measured anchor instead of widening a
+        // one-sided band.
         ("cz6b_resistance_res_wh", ParityMetric::ShortWindowHvacEnergy) => {
             Some(ToleranceBand::RecordedDivergence {
-                recorded_actual: 5.296_925_517_022_125,
+                recorded_actual: 5.289_248_369_527_674,
                 recorded_reference: 6.383_620_372_011_027,
                 max_drift_percent: 2.0,
             })
         }
         ("cz6b_resistance_res_wh", ParityMetric::ShortWindowTotalSiteEnergy) => {
             Some(ToleranceBand::RecordedDivergence {
-                recorded_actual: 5.617_285_308_550_224,
+                recorded_actual: 5.609_608_161_055_773,
                 recorded_reference: 6.703_980_163_539_126,
                 max_drift_percent: 2.0,
             })
         }
         // cz4a_ashp_hpwh_active: the fixture is the only one whose
         // unconditioned metric runs (verbosity 7), and its attic sits near
-        // -14.7 C mean (-15.072 to -14.345 C) over the window. HARES
-        // linearizes interior and inter-zone longwave exchange at
-        // T_ref = 293.15 K (the OCHRE/TRNSYS/ESP-r operating point,
-        // Envelope.py:1052-1054), so the attic floor's attic-facing star
-        // edge is over-coupled relative to OCHRE's full T^4 radiation
-        // (4*e*s*T_ref^3 overstates the true coefficient near 258.4 K by
-        // ~46-47%). Restoring the inter-zone exterior edge moved the attic
+        // -14.7 C mean (-15.072 to -14.345 C) over the window. HARES's
+        // former fixed 293.15 K interior and inter-zone longwave
+        // linearization over-coupled the attic floor's attic-facing star
+        // edge relative to OCHRE's full T^4 radiation near 258.4 K; the
+        // current exact-T^4 path removes that approximation. Restoring the
+        // inter-zone exterior edge moved the attic
         // residual from 0.489 C to 1.037 C, live DOE-2 exterior convection
         // on the attic roof and walls (D-064) moved it to 1.251 C, and the
         // corrected static duct fallback splitting the duct zone with
@@ -240,30 +243,32 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // 1.541979 C; regenerating the reference with OCHRE HVAC on its ideal
         // load-to-setpoint path re-measured it at 1.619794 C, the Kiva
         // annual-mean baseline with its full seasonal lead-in measured it at
-        // 1.654315 C, and the unified two-sided StarMesh TARP interior
-        // convection on the conditioned ceiling face re-measured it at
-        // 1.749376 C. A two-sided residual lock holds the intentional
-        // divergence within 2 percent in either direction instead of widening
-        // a one-sided band, and the conditioned zone stays inside its 0.6 C
-        // band.
+        // 1.654315 C, the unified two-sided StarMesh TARP interior convection
+        // on the conditioned ceiling face re-measured it at 1.749376 C, and
+        // the exact-T^4 interior longwave with dynamic ISO 15099 window
+        // interior convection (D-070) re-measured it at 1.750248 C. A
+        // two-sided residual lock holds the intentional divergence within 2
+        // percent in either direction instead of widening a one-sided band,
+        // and the conditioned zone stays inside its 0.6 C band.
         ("cz4a_ashp_hpwh_active", ParityMetric::ZoneTempUnconditioned { .. }) => {
             Some(ToleranceBand::RecordedAbsoluteMae {
-                recorded_mae: 1.749_375_905_302_56,
+                recorded_mae: 1.750_248_007_202_502,
                 max_drift_percent: 2.0,
             })
         }
         // cz5a_minisplit_gas_wh peak HVAC power: the one-hour cold-start
         // window cycles the mini-split heat pump near its design point; the
         // unified two-sided StarMesh TARP interior convection lowers the
-        // peak heating demand on the HARES side, leaving a measured pair of
-        // 11.733300 kW against OCHRE's 14.809399 kW (a 20.77 % raw
-        // deviation, just past the default 20 % one-sided band). The
-        // two-sided lock keeps both sides within 2 % of their measured
-        // anchors and keeps the divergence visible instead of widening the
-        // relative band.
+        // peak heating demand on the HARES side, and the exact-T^4 interior
+        // longwave with dynamic ISO 15099 window interior convection (D-070)
+        // moves it further, leaving a measured pair of 11.731578 kW against
+        // OCHRE's 14.809399 kW (a 20.78 % raw deviation, just past the
+        // default 20 % one-sided band). The two-sided lock keeps both sides
+        // within 2 % of their measured anchors and keeps the divergence
+        // visible instead of widening the relative band.
         ("cz5a_minisplit_gas_wh", ParityMetric::PeakHvacPower) => {
             Some(ToleranceBand::RecordedDivergence {
-                recorded_actual: 11.733_299_821_890_766,
+                recorded_actual: 11.731_578_109_463_069,
                 recorded_reference: 14.809_398_647_054_89,
                 max_drift_percent: 2.0,
             })
@@ -276,10 +281,12 @@ fn fixture_rule(fixture_id: &str, metric: ParityMetric) -> Option<ToleranceBand>
         // the exterior heat balance (D-064), OCHRE double-counts duct
         // thermal regain while the dynamic duct model moves the physical heat
         // through the crawlspace duct zone (D-065), the crawlspace slab and
-        // foundation walls couple to the 2D Kiva ground domain, and the
-        // unified two-sided StarMesh TARP interior convection lowers the
-        // heating demand. The two-sided locks hold each side within 2 % of
-        // its recorded value independently, so a drift of either side fails
+        // foundation walls couple to the 2D Kiva ground domain, the unified
+        // two-sided StarMesh TARP interior convection lowers the heating
+        // demand, and the exact-T^4 interior longwave with dynamic ISO 15099
+        // window interior convection (D-070) moves it further. The two-sided
+        // locks hold each side within 2 % of its recorded value independently,
+        // so a drift of either side fails
         // even as the raw divergence moves.
         ("resstock_bldg0112631_24h", ParityMetric::ShortWindowHvacEnergy) => {
             Some(ToleranceBand::RecordedDivergence {
@@ -1676,7 +1683,7 @@ mod parity_metric_contract_tests {
                 Some(ToleranceBand::RecordedAbsoluteMae {
                     recorded_mae,
                     max_drift_percent: 2.0,
-                }) if (recorded_mae - 1.749_375_905_302_56).abs() < 1e-12
+                }) if (recorded_mae - 1.750_248_007_202_502).abs() < 1e-12
             ),
             "the active fixture's attic MAE must be locked in both directions: {rule:?}"
         );

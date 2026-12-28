@@ -422,7 +422,7 @@ def test_parity_records(
 #   40.6 C delivery temperature is 8.1 kWh of delivered enthalpy, plus the
 #   tank's standby and the appliances' draws (whose daily volumes follow
 #   OpenStudio-HPXML's cycles rule, not OCHRE's older equations).
-# - HVAC Heating: HARES 22.046 kWh against OCHRE's 30.997 kWh (-28.9%).
+# - HVAC Heating: HARES 22.171 kWh against OCHRE's 30.997 kWh (-28.5%).
 #   HARES resolves the single-speed HSPF to its 47 F gross rated compressor
 #   COP through the OpenStudio-HPXML regression, while OCHRE 0.9.2 keeps the
 #   seasonal HSPF/3.412141633 conversion, so HARES's compressor COP is
@@ -542,19 +542,22 @@ def test_parity_records(
 # two-sided StarMesh TARP interior convection: the warmer interior surfaces
 # lower the 24 h heating draw 24.0117 to 22.3728 kWh and the total 45.4191 to
 # 43.7803 kWh (the OCHRE side and the water heating, cooling, and other end
-# uses are unchanged).
+# uses are unchanged). Re-captured for the exact-T^4 interior longwave with
+# dynamic ISO 15099 window interior convection: they lower the 24 h heating
+# draw 22.3728 to 22.1711 kWh and the total 43.7803 to 43.5786 kWh (the OCHRE
+# side and the water heating, cooling, and other end uses are unchanged).
 PARITY_24H_HEATING_OCHRE_KWH = 30.9974
-PARITY_24H_HEATING_HARES_KWH = 22.3728
+PARITY_24H_HEATING_HARES_KWH = 22.1711
 PARITY_24H_COOLING_OCHRE_KWH = 0.9500
 PARITY_24H_COOLING_HARES_KWH = 0.0000
 PARITY_24H_WATER_HEATING_OCHRE_KWH = 1.0083
 PARITY_24H_WATER_HEATING_HARES_KWH = 11.3668
 PARITY_24H_TOTAL_OCHRE_KWH = 43.0500
-PARITY_24H_TOTAL_HARES_KWH = 43.7803
+PARITY_24H_TOTAL_HARES_KWH = 43.5786
 
 PARITY_24H_XFAILS: dict[str, str] = {
     "HVAC Heating Electric Power (kW)": (
-        "OCHRE 30.997 kWh against HARES 22.373 kWh over 24 h (-27.8%): HARES "
+        "OCHRE 30.997 kWh against HARES 22.171 kWh over 24 h (-28.5%): HARES "
         "runs load-to-setpoint control holding the heating setpoint at 60 s "
         "while OCHRE's discrete bang-bang lets the zone drift to the turn-on "
         "edge; HARES converts the single-speed HSPF to its 47 F gross rated compressor COP "
@@ -564,7 +567,9 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "defrost policy and unified DefrostEIRFT evaluation, the defrost "
         "consolidation, the two envelope models' capacitance placement "
         "(DIVERGENCES D-012's class), the unified two-sided StarMesh TARP "
-        "interior convection, OCHRE's double-counted duct thermal "
+        "interior convection, the exact-T^4 interior longwave with dynamic "
+        "ISO 15099 window interior convection (DIVERGENCES D-070), "
+        "OCHRE's double-counted duct thermal "
         "regain (DIVERGENCES D-065), the slab floor's compact 2D Kiva ground "
         "domain (DIVERGENCES D-069), live DOE-2 exterior convection and "
         "full-column infiltration coupling (DIVERGENCES D-064), and the cubic "
@@ -590,7 +595,7 @@ PARITY_24H_XFAILS: dict[str, str] = {
         "adjusted bedroom count"
     ),
     "Total Electric Power (kW)": (
-        "OCHRE 43.050 kWh against HARES 43.780 kWh over 24 h: the sum of the "
+        "OCHRE 43.050 kWh against HARES 43.578 kWh over 24 h: the sum of the "
         "four declared end-use divergences above"
     ),
 }

@@ -82,6 +82,9 @@ fn config_at_res(
     cfg
 }
 
+/// Heating-window fixtures use the pre-dawn or evening hours (0, 5, 20)
+/// where January heating demand stays live under the exact interior-exchange
+/// physics; the mid-morning hour's solar gain can satisfy the zone alone.
 fn config(
     hpxml: &Path,
     month: u32,
@@ -165,7 +168,7 @@ fn two_baseboard_dwelling_with_fractions(
     secondary_fraction: f64,
 ) -> Dwelling {
     let (_dir, path) = home_with_heating_fraction("0.0");
-    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("the January dwelling builds");
     let registry = EquipmentRegistry::new();
     for (name, fraction, capacity_w, target_c) in [
@@ -921,9 +924,9 @@ fn partial_hpxml_heating_fraction_scales_the_assembled_heater() {
     let (_full_dir, full_path) = home_with_heating_fraction("1.0");
     let (_partial_dir, partial_path) = home_with_heating_fraction("0.4");
 
-    let mut full = Dwelling::from_config(config(&full_path, 1, 15, 10, 1, None))
+    let mut full = Dwelling::from_config(config(&full_path, 1, 15, 5, 1, None))
         .expect("the full-fraction dwelling builds");
-    let mut partial = Dwelling::from_config(config(&partial_path, 1, 15, 10, 1, None))
+    let mut partial = Dwelling::from_config(config(&partial_path, 1, 15, 5, 1, None))
         .expect("the partial-fraction dwelling builds");
     full.step().expect("the full-fraction dwelling steps");
     partial.step().expect("the partial-fraction dwelling steps");
@@ -977,7 +980,7 @@ fn partial_hpxml_heating_fraction_scales_the_assembled_heater() {
 fn residual_is_not_attributed_to_the_next_equipment_observation() {
     let build = |fraction: &str| {
         let (_dir, path) = home_with_heating_fraction(fraction);
-        let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
             .expect("the observed dwelling builds");
         dwelling.enable_observer(1);
         dwelling.step().expect("the observed dwelling steps");
@@ -1017,7 +1020,7 @@ fn residual_is_not_attributed_to_the_next_equipment_observation() {
 #[test]
 fn tiny_real_heating_share_does_not_suppress_the_residual() {
     let (_dir, path) = home_with_heating_fraction("0.00001");
-    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("the tiny-fraction dwelling builds");
 
     dwelling.step().expect("the tiny-fraction dwelling steps");
@@ -1090,7 +1093,7 @@ fn separate_heat_pump_backup_does_not_overserve_the_heating_axis() {
     let path = dir.path().join("home.xml");
     std::fs::write(&path, edited).expect("the edited HPXML writes");
 
-    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("a heat pump and its separate backup form a valid dwelling");
     assert!(
         dwelling
@@ -1123,9 +1126,9 @@ fn separate_heat_pump_backup_does_not_overserve_the_heating_axis() {
 fn an_outage_suppresses_the_sequential_residual() {
     let (_partial_dir, partial_path) = home_with_heating_fraction("0.4");
     let (_full_dir, full_path) = home_with_heating_fraction("1.0");
-    let mut partial = Dwelling::from_config(config(&partial_path, 1, 15, 10, 1, None))
+    let mut partial = Dwelling::from_config(config(&partial_path, 1, 15, 5, 1, None))
         .expect("the partial-fraction dwelling builds");
-    let mut full = Dwelling::from_config(config(&full_path, 1, 15, 10, 1, None))
+    let mut full = Dwelling::from_config(config(&full_path, 1, 15, 5, 1, None))
         .expect("the full-fraction dwelling builds");
     partial
         .set_grid_voltage(0.0)
@@ -1251,15 +1254,15 @@ fn unavailable_heating_suppresses_the_sequential_residual() {
           <ColumnName>No Space Heating</ColumnName>
           <BeginMonth>1</BeginMonth>
           <BeginDayOfMonth>15</BeginDayOfMonth>
-          <BeginHourOfDay>10</BeginHourOfDay>
+          <BeginHourOfDay>5</BeginHourOfDay>
           <EndMonth>1</EndMonth>
           <EndDayOfMonth>15</EndDayOfMonth>
-          <EndHourOfDay>11</EndHourOfDay>
+          <EndHourOfDay>6</EndHourOfDay>
         </UnavailablePeriod>
       </UnavailablePeriods>"#;
     let edited = xml.replacen("</extension>", &format!("{period}</extension>"), 1);
     std::fs::write(&path, edited).expect("the unavailable-period HPXML writes");
-    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("the unavailable-period dwelling builds");
 
     dwelling
@@ -1288,7 +1291,7 @@ fn unavailable_heating_suppresses_the_sequential_residual() {
 fn assembled_hvac_sequence_follows_the_hpxml_source_order() {
     let hpxml = fixture("base-hvac-multiple.xml");
     let dwelling =
-        Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, None)).expect("the dwelling builds");
+        Dwelling::from_config(config(&hpxml, 1, 15, 5, 1, None)).expect("the dwelling builds");
     let rank = |name: &str| {
         dwelling
             .equipment()
@@ -1383,7 +1386,7 @@ fn three_furnace_home(fractions: [&str; 3]) -> (tempfile::TempDir, PathBuf) {
 #[test]
 fn a_1_01_heating_aggregate_is_accepted_without_clamping() {
     let (_dir, path) = three_furnace_home(["0.33", "0.33", "0.35"]);
-    let dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("a 1.01 heating aggregate must build");
     for (name, expected) in [
         ("Gas Furnace #1", 0),
@@ -1406,7 +1409,7 @@ fn a_1_01_heating_aggregate_is_accepted_without_clamping() {
 #[test]
 fn a_heating_aggregate_above_1_01_fails_the_build() {
     let (_dir, path) = three_furnace_home(["0.33", "0.33", "0.36"]);
-    let err = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let err = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .err()
         .expect("a 1.02 heating aggregate must fail the build");
     let message = err.to_string();
@@ -1428,9 +1431,9 @@ fn sequential_group_checkpoint_round_trip_matches_the_continuous_run() {
     // A fine timestep: at 3600 s the auto-ideal path would mask a lost
     // sequential mode, so the restore's re-application must be exercised at a
     // timestep where the mode is load-bearing.
-    let mut continuous = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 3, None, 60))
+    let mut continuous = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 5, 3, None, 60))
         .expect("the dwelling builds");
-    let mut resumed = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 3, None, 60))
+    let mut resumed = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 5, 3, None, 60))
         .expect("the dwelling builds");
 
     continuous.step().expect("the continuous run steps");
@@ -1463,9 +1466,9 @@ fn sequential_group_checkpoint_round_trip_matches_the_continuous_run() {
 #[test]
 fn rejected_checkpoint_restore_preserves_sequential_mode() {
     let hpxml = fixture("base-hvac-multiple.xml");
-    let mut offered = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 2, None, 60))
+    let mut offered = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 5, 2, None, 60))
         .expect("the offered dwelling builds");
-    let mut untouched = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 10, 2, None, 60))
+    let mut untouched = Dwelling::from_config(config_at_res(&hpxml, 1, 15, 5, 2, None, 60))
         .expect("the untouched dwelling builds");
     offered.step().expect("the offered dwelling steps");
     untouched.step().expect("the untouched dwelling steps");
@@ -1505,7 +1508,7 @@ fn auto_ideal_hvac_sequential_mode_restores_bitwise_at_60s() {
 
     fn build(mode: IdealCapacityModeConfig) -> Dwelling {
         let (_dir, path) = home_with_both_fractions("0.0");
-        let mut dwelling = Dwelling::from_config(config_at_res(&path, 1, 15, 10, 2, None, 60))
+        let mut dwelling = Dwelling::from_config(config_at_res(&path, 1, 15, 5, 2, None, 60))
             .expect("the host dwelling builds");
         let config = EquipmentConfig::from_typed(
             "Ideal Heater".to_string(),
@@ -1603,9 +1606,9 @@ fn auto_ideal_hvac_sequential_mode_restores_bitwise_at_60s() {
 #[test]
 fn sequential_partial_fraction_matches_the_coordinated_pipeline() {
     let (_dir, path) = home_with_heating_fraction("0.4");
-    let mut legacy = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let mut legacy = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("the legacy dwelling builds");
-    let mut coordinated_config = config(&path, 1, 15, 10, 1, None);
+    let mut coordinated_config = config(&path, 1, 15, 5, 1, None);
     coordinated_config
         .settings
         .sim_config
@@ -1662,7 +1665,7 @@ fn sequential_delivery_is_stable_across_fine_timesteps() {
     std::fs::write(&path, edited).expect("the edited HPXML writes");
 
     for res in [60i64, 300, 900] {
-        let mut dwelling = Dwelling::from_config(config_at_res(&path, 1, 15, 10, 3, None, res))
+        let mut dwelling = Dwelling::from_config(config_at_res(&path, 1, 15, 5, 3, None, res))
             .expect("the multi-system dwelling builds");
         let ramp_steps = (3600 / res) as usize;
         let mut delivered_every_step = true;
@@ -1693,7 +1696,7 @@ fn sequential_delivery_is_stable_across_fine_timesteps() {
 #[test]
 fn forced_off_suppresses_the_sequential_residual() {
     let (_dir, path) = home_with_heating_fraction("0.4");
-    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+    let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
         .expect("the partial-fraction dwelling builds");
     dwelling.apply_control(
         "Gas Furnace",
@@ -1881,7 +1884,7 @@ fn partial_ideal_hvac_receives_its_sequential_share_and_residual() {
         // Both host fractions are zero: the ideal unit serves both axes, so a
         // non-zero host fraction on either would over-declare that axis.
         let (_dir, path) = home_with_both_fractions("0.0");
-        let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        let mut dwelling = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
             .expect("the host dwelling builds");
         let config = EquipmentConfig::from_typed(
             "Ideal Heater".to_string(),
@@ -1996,13 +1999,13 @@ fn dual_axis_unit_with_one_bypassed_axis_still_serves_that_axis() {
 /// override end of the same path the HPXML document drives.
 #[test]
 fn fraction_load_served_override_scales_the_assembled_heater() {
-    let mut baseline = Dwelling::from_config(config(&fixture("base.xml"), 1, 15, 10, 1, None))
+    let mut baseline = Dwelling::from_config(config(&fixture("base.xml"), 1, 15, 5, 1, None))
         .expect("the baseline dwelling builds");
     let mut overridden = Dwelling::from_config(config(
         &fixture("base.xml"),
         1,
         15,
-        10,
+        5,
         1,
         Some(serde_json::json!({"Gas Furnace": {"fraction_load_served": 0.4}})),
     ))
@@ -2611,9 +2614,9 @@ fn cooling_residual_uses_served_zone_state_across_port_and_environment_ordering(
 #[test]
 fn partial_fraction_heat_pump_heating_conserves_served_heat() {
     let hpxml = fixture("base-hvac-multiple.xml");
-    let mut low = Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, asph_only_overrides(0.2)))
+    let mut low = Dwelling::from_config(config(&hpxml, 1, 15, 20, 1, asph_only_overrides(0.2)))
         .expect("the low-fraction dwelling builds");
-    let mut high = Dwelling::from_config(config(&hpxml, 1, 15, 10, 1, asph_only_overrides(0.4)))
+    let mut high = Dwelling::from_config(config(&hpxml, 1, 15, 20, 1, asph_only_overrides(0.4)))
         .expect("the high-fraction dwelling builds");
     low.step().expect("the low-fraction dwelling steps");
     high.step().expect("the high-fraction dwelling steps");
@@ -2952,7 +2955,7 @@ fn pre_step_load_fraction_scales_the_assembled_heat_pump() {
         &hpxml,
         1,
         15,
-        10,
+        20,
         1,
         compressor_only_ashp_overrides(),
     ))
@@ -2961,7 +2964,7 @@ fn pre_step_load_fraction_scales_the_assembled_heat_pump() {
         &hpxml,
         1,
         15,
-        10,
+        20,
         1,
         compressor_only_ashp_overrides(),
     ))
@@ -2990,7 +2993,7 @@ fn pre_step_load_fraction_scales_the_assembled_heat_pump() {
 fn out_of_range_hpxml_heating_fraction_fails_the_build() {
     for bad in ["1.5", "-0.1", "NaN", "inf"] {
         let (_dir, path) = home_with_heating_fraction(bad);
-        let err = Dwelling::from_config(config(&path, 1, 15, 10, 1, None))
+        let err = Dwelling::from_config(config(&path, 1, 15, 5, 1, None))
             .err()
             .unwrap_or_else(|| panic!("the fraction {bad} must fail the build"));
         assert!(
@@ -3041,7 +3044,7 @@ fn zero_share_tiny_fraction_heat_pump_delivers_nothing_behind_full_fraction_lead
         serde_json::json!({"fraction_heating_load_served": 0.0}),
     );
 
-    let mut cfg = config(&hpxml, 1, 15, 10, 24, Some(serde_json::Value::Object(map)));
+    let mut cfg = config(&hpxml, 1, 15, 5, 24, Some(serde_json::Value::Object(map)));
     cfg.settings.sim_config.setpoint_deadband_c = Some(2.0);
     let mut dwelling = Dwelling::from_config(cfg).expect("dwelling builds");
     let mut max_gshp = 0.0_f64;
@@ -3090,7 +3093,7 @@ fn zero_fraction_heat_pump_delivers_nothing_alongside_primary_furnace() {
         );
     }
 
-    let mut cfg = config(&hpxml, 1, 15, 10, 24, Some(serde_json::Value::Object(map)));
+    let mut cfg = config(&hpxml, 1, 15, 5, 24, Some(serde_json::Value::Object(map)));
     cfg.settings.sim_config.setpoint_deadband_c = Some(2.0);
     let mut dwelling = Dwelling::from_config(cfg).expect("dwelling builds");
     let mut max_ashp = 0.0_f64;

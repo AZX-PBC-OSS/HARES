@@ -190,7 +190,7 @@ the weather file ASHRAE publishes for the Section 7 tests
 the engine runs.
 
 Reconciliation evidence: the engine's Case 600 cooling result
-(5,882.8 kWh) sits inside the current band (5,432-6,162) while outside
+(5,940.353 kWh) sits inside the current band (5,432-6,162) while outside
 the previously pinned 140-2017 band (6,137-7,964). All nine previously
 pinned bands differed from the current edition's; none is shared.
 
@@ -269,7 +269,8 @@ The measurement-gated absorbed-zone solar split is skipped on this live
 record: Case 950 annual cooling is 696.616 kWh (at or below the 707 kWh
 ceiling) and Case 900 July 14 RMSE is 0.0760 kWh (below the 0.0967 limit),
 with Case 900 cooling 2,439.532 kWh inside the A3 [2,350, 2,600] hard
-guard. The five heating rows are: Case 600 4,434.272 kWh (inside [3,993,
+guard; `crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged.
+The five heating rows are: Case 600 4,434.272 kWh (inside [3,993,
 4,504]), Case 640 2,747.274 kWh energy (over 2,682 by +65.274), Case 900
 1,768.077 kWh (inside [1,379, 1,814]), Case 920 3,411.801 kWh (inside
 [2,956, 3,607]), and Case 195 4,069.213 kWh (inside [3,951, 4,217]).

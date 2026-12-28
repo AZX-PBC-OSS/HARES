@@ -508,6 +508,72 @@ fn environment_restore_rejects_invalid_window_film_inputs_without_mutation() {
 }
 
 #[test]
+fn legacy_window_column_layout_restores_raw_capacity_and_couplings() {
+    let (mut source, env, _) =
+        common::interior_exchange_solver_with_ach(DT_S, 25.0, 0.0, true, true, Some(0.5));
+    let ports = gain_ports(300.0);
+    source
+        .prepare_inputs(&ports, &env)
+        .expect("prepare the source step");
+    let expected = source.solve_ideal_capacity_for_target(ZONE, 21.0);
+    let window_col = source.config().interior_exchange.window_surfaces[0].surface_input_col;
+
+    for empty_pre_u in [false, true] {
+        let mut legacy = source.snapshot_state();
+        // The old layout had no dedicated window-glass input column and no
+        // unified projection. Remove that column from every input vector and
+        // shift the zone coupling back to its old index.
+        legacy.last_u.clone_from(&legacy.floor_buoyancy_pre_u);
+        for values in [
+            &mut legacy.last_u,
+            &mut legacy.non_hvac_port_input_w,
+            &mut legacy.late_non_hvac_port_input_delta,
+        ] {
+            values.remove(window_col);
+        }
+        for coupling in &mut legacy.last_coupling {
+            if coupling.input_col >= window_col {
+                coupling.input_col -= 1;
+            }
+        }
+        if empty_pre_u {
+            legacy.floor_buoyancy_pre_u.clear();
+        } else {
+            legacy.floor_buoyancy_pre_u.remove(window_col);
+        }
+
+        let mut restored = source.clone();
+        restored
+            .validate_snapshot(&legacy)
+            .expect("the legacy layout validates after migration");
+        restored
+            .restore_state(&legacy)
+            .expect("the legacy layout restores after migration");
+        let actual = restored.solve_ideal_capacity_for_target(ZONE, 21.0);
+
+        assert_eq!(
+            actual.to_bits(),
+            expected.to_bits(),
+            "empty_pre_u={empty_pre_u}: the first capacity solve must use the legacy raw \
+             background and remapped coupling: restored={actual}, source={expected}"
+        );
+        let migrated = restored.snapshot_state();
+        let current = source.snapshot_state();
+        assert_eq!(migrated.floor_buoyancy_pre_u, current.floor_buoyancy_pre_u);
+        assert_eq!(
+            migrated.non_hvac_port_input_w,
+            current.non_hvac_port_input_w
+        );
+        assert_eq!(
+            migrated.late_non_hvac_port_input_delta,
+            current.late_non_hvac_port_input_delta
+        );
+        assert_eq!(migrated.last_coupling, current.last_coupling);
+        assert_eq!(migrated.x, current.x);
+    }
+}
+
+#[test]
 fn combined_ideal_capacity_fold_lands_on_target_with_interior_exchange() {
     for (initial_c, target_c, label) in [(26.0, 21.0, "cooling"), (16.0, 23.0, "heating")] {
         let (mut solver, env, fixture) =

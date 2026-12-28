@@ -26075,9 +26075,9 @@ occupancy = 1.0
 
     /// An uncoupled StarMesh dwelling propagates a NaN sensible gain into the
     /// zone temperature during warm-up and fails closed at the interior
-    /// convection projection before the invalid state can be integrated.
+    /// exchange prediction before the invalid state can be integrated.
     #[test]
-    fn nan_sensible_gain_during_warmup_fails_interior_convection_projection() {
+    fn nan_sensible_gain_during_warmup_fails_interior_exchange_projection() {
         let mut dwelling = Dwelling::from_toml_config_with_reports(
             &bestest_fixture_path("195.toml"),
             Some(Vec::new()),
@@ -26097,8 +26097,8 @@ occupancy = 1.0
             .expect_err("a NaN zone temperature during warm-up must fail the run");
 
         assert!(
-            matches!(&err, HaresError::Envelope(message) if message.contains("interior convection projection")),
-            "the interior convection projection must reject the non-finite state: {err:?}"
+            matches!(&err, HaresError::Envelope(message) if message.contains("interior exchange prediction") && message.contains("non-finite")),
+            "the interior exchange prediction must reject the non-finite state: {err:?}"
         );
     }
 

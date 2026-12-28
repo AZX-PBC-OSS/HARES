@@ -7799,3 +7799,56 @@ incomplete fixture set, 900C 2439.532 is inside [2350, 2600], 950C
 default timestep-sweep metric stays within the unchanged 5 percent bound.
 The annual provenance sweep reports `1 passed`. No BESTEST band, drift
 tolerance, fixture U/SHGC, schema, or golden file was changed.
+
+The measurement-gated absorbed-zone solar split is skipped on this final
+live record: Case 950 annual cooling 696.616 kWh is at or below the 707 kWh
+ceiling, Case 900 July 14 RMSE 0.0760 kWh is below the 0.0967 limit, and
+Case 900 annual cooling 2439.532 kWh is inside the A3 [2350, 2600] hard
+guard; `crates/hares-envelope/src/thermal_solver/solar.rs` is unchanged.
+All five heating rows are recorded: Case 600 4434.272 kWh inside [3993,
+4504], Case 640 2747.274 kWh energy over 2682, Case 900 1768.077 kWh inside
+[1379, 1814], Case 920 3411.801 kWh inside [2956, 3607], and Case 195
+4069.213 kWh inside [3951, 4217]; Case 640 alone remains outside B8, so the
+heating disposition stays open with no constant tuned.
+
+The exact-T^4 and window physics also moves the non-BESTEST recorded pins,
+each re-measured on this tree and locked without weakening a band:
+`tests/parity/metrics.rs` `cz6b_resistance_res_wh` HVAC actual
+5.296925517 -> 5.289248370 kWh and total site actual 5.617285309 ->
+5.609608161 kWh (reference sides and raw divergences 17.14 % / 16.32 %);
+`cz4a_ashp_hpwh_active` attic MAE 1.749375905 -> 1.750248007 C;
+`cz5a_minisplit_gas_wh` peak HVAC actual 11.733299822 -> 11.731578109 kW
+against unchanged 14.809398647 kW (20.78 % raw); `resstock_bldg0112631_24h`
+HVAC actual 44.226860682 -> 43.435736805 kWh (raw divergence 12.25 %), peak
+0.920562882 -> 0.920609974 kW, water-heating actual unchanged at
+12.484825831 kWh; Python 24 h OCHRE parity HARES heating 22.3728 ->
+22.1711 kWh and total 43.7803 -> 43.5786 kWh; and the 48 h thermal trace
+HARES heating 22.8180 -> 22.4908 kWh, worst-6 h 2.2069 -> 2.2277 C, 48 h
+mean 0.4503 -> 0.4542 C, overnight worst 1.1569 -> 1.1581 C, and overnight
+mean 0.4523 -> 0.4572 C. The two-stage HVAC curve test's cooling stage
+capacities move from [1200, 2000] W to [800, 1400] W so the high stage is
+still exercised at 60/900/3600 s under the lower design loads; the heating
+capacities and every stage-control assertion are unchanged. The
+`alignment_oracles_regressions` cold-start activity centres move from step
+6 to step 20 (ASHP) and step 8 to step 22 (mini-split) under the same
+physics, and the warm-up non-finite regression now matches the live
+interior-exchange `Envelope` error message. The observe-build conditioned
+ideal winter oracle's heating mean is 1807.45 W against OCHRE's 2543.78 W
+(delta 736.3 W; compact-Kiva floor heat-gain delta 446.4 W), inside the
+unchanged 800 W bound.
+
+The remaining fixture pins that depended on the old load level are
+recalibrated without weakening an assertion: the cz4a diagnostics snapshot
+re-captures from the live run; the autosizing clamp fixture moves to a
+colder pre-dawn January window (January 18 at 05:00) so the clamped
+nameplate stays above the ASHRAE 152 duct validity floor; the two-stage
+HPXML heating fixture nameplate moves from 4000 to 3000 Btu/h so the
+above-top load still reaches the top stage and backup at every resolution;
+the ER lockout fixtures seed the cold-start zone with a 4 C setpoint
+deadband so the backup element runs before the setpoint raise while the
+heat pump alone still lifts the zone during lockout; the heating
+load-fraction fixtures use the colder pre-dawn or evening hours where
+heating demand is live; the humid-summer mini-split latent share re-pins to
+19-21% at the measured 20.37% (central AC 26.35%); and the natural-vent
+60 s window-closure test skips the full-defrost fan-only step when checking
+dynamic-duct exercise.
