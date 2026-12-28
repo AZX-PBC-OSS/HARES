@@ -627,7 +627,9 @@ pub struct ThermalSolver {
     /// Test-visible instrumentation: number of times the Woodbury coupling
     /// system was actually factored (`factor_column_couplings` called on a
     /// cache miss). An unchanged coupled step reuses its factorization across
-    /// `prepare_inputs`, every ideal-capacity solve, and `integrate`.
+    /// `prepare_inputs`, every ideal-capacity solve, and `integrate`, and a
+    /// forcing-only change reuses it because the driving temperatures enter
+    /// only the RHS.
     #[cfg(test)]
     woodbury_factorizations: usize,
     /// Test-visible instrumentation: number of times the infiltration/
@@ -4244,9 +4246,11 @@ impl ThermalSolver {
 
     /// Factors `coupling_buf` or `last_coupling` into the Woodbury scratch
     /// when the cached factorization does not already match the active model
-    /// variant and coupling list. Zero allocation, fail-closed: the cache
-    /// token is cleared before every factor attempt so a failed factorization
-    /// cannot leave stale validity behind.
+    /// variant and coupling operator. On an operator match the cached factors
+    /// are reused and the scratch's RHS driving temperatures are refreshed to
+    /// the current couplings. Zero allocation, fail-closed: the cache token is
+    /// cleared before every factor attempt so a failed factorization cannot
+    /// leave stale validity behind.
     #[inline(always)]
     fn factor_woodbury_couplings(
         &mut self,
@@ -4262,7 +4266,9 @@ impl ThermalSolver {
                 &self.coupling_buf
             };
             if self.woodbury_factorized_model == Some(token)
-                && self.woodbury_scratch.matches_couplings(couplings)
+                && self
+                    .woodbury_scratch
+                    .reuse_factorization_for_couplings(couplings)
             {
                 return Ok(());
             }
@@ -16265,8 +16271,9 @@ mod tests {
              solves, and integrate"
         );
 
-        // A changed outdoor temperature changes the infiltration coupling's
-        // driving-temperature bits, so the cached factorization is stale.
+        // A changed outdoor temperature changes the air-density-scaled
+        // infiltration conductance (and its driving temperature), so the
+        // Woodbury operator changes and the cached factorization is stale.
         let cold_env = env_for_temp(20.0, -10.0);
         solver.prepare_inputs(&ports, &cold_env).unwrap();
         assert_eq!(
@@ -16292,6 +16299,156 @@ mod tests {
         assert_eq!(
             scheduled.woodbury_factorizations, 2,
             "switching the active flow-model variant must refactor the Woodbury system"
+        );
+    }
+
+    /// One-state solver whose only column coupling is a linearised exterior
+    /// LWR surface on the zone column, so changing sky temperature alone
+    /// changes the coupling driving temperature while its conductance stays
+    /// fixed.
+    fn linearised_exterior_lwr_solver(env: &EnvironmentState) -> ThermalSolver {
+        let r = 2.0;
+        let c = 50_000.0;
+        let a_c = DMatrix::from_row_slice(1, 1, &[-1.0 / (r * c)]);
+        let b_c = DMatrix::from_row_slice(1, 2, &[1.0 / (r * c), 1.0 / c]);
+        let mapping = OutputMapping {
+            output_count: 1,
+            node_to_output: vec![(0, 0, 1.0)],
+            input_to_output: vec![],
+        };
+        let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1)]),
+            outdoor_temp_input_indices: vec![0],
+            ..StateSpaceWiring::default()
+        };
+        let config = ThermalSolverConfig {
+            exterior_surfaces: vec![ExteriorSurfaceInfo {
+                surface_id: 200,
+                state_index: 0,
+                input_index: 1,
+                area_m2: 20.0,
+                emissivity: 0.9,
+                tilt_deg: 90.0,
+                azimuth_deg: 180.0,
+                rad_frac: 0.0,
+                rad_res_k_w: 0.0,
+                local_wind_factor: 1.0,
+                roughness_factor: 1.67,
+                baseline_conductance_w_k: 100.0,
+                absorptance: 0.0,
+                boundary_category: Some(BoundaryCategory::Wall),
+                u_factor_w_m2_k: 0.0,
+                h_out_w_m2_k: 5.0,
+                sky_dome_factor: 1.0,
+            }],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver =
+            ThermalSolver::new(model, wiring, config, 60.0, env, env.zones[0].temperature_c)
+                .unwrap();
+        solver.x[0] = env.zones[0].temperature_c;
+        solver
+    }
+
+    /// A sky-temperature-only change alters the linearised LWR driving
+    /// temperature without changing the coupling operator. The cached
+    /// factorization and solve gains must survive, and the resulting step
+    /// must match a solver that factors the new coupling fresh bit for bit.
+    #[test]
+    fn woodbury_factorization_is_reused_across_forcing_only_sky_change() {
+        let env_a = env_for_temp(24.0, 5.0);
+        let mut env_b = env_a.clone();
+        env_b.weather.sky_temp_c -= 20.0;
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+
+        let mut reused = linearised_exterior_lwr_solver(&env_a);
+        reused.woodbury_factorizations = 0;
+        reused.prepare_inputs(&ports, &env_a).unwrap();
+        let couplings_a = reused.last_coupling.clone();
+        assert!(
+            !couplings_a.is_empty(),
+            "the fixture must carry the linearised exterior LWR coupling"
+        );
+        assert_eq!(
+            reused.woodbury_factorizations, 1,
+            "the first coupled prepare must factor once"
+        );
+
+        reused.prepare_inputs(&ports, &env_b).unwrap();
+        let couplings_b = reused.last_coupling.clone();
+        assert_eq!(couplings_b.len(), couplings_a.len());
+        for (a, b) in couplings_a.iter().zip(&couplings_b) {
+            assert_eq!(a.state_idx, b.state_idx);
+            assert_eq!(a.input_col, b.input_col);
+            assert_eq!(
+                a.conductance_w_k.to_bits(),
+                b.conductance_w_k.to_bits(),
+                "the sky-temperature change must leave the coupling operator unchanged"
+            );
+        }
+        assert!(
+            couplings_a
+                .iter()
+                .zip(&couplings_b)
+                .any(|(a, b)| a.driving_temp_c.to_bits() != b.driving_temp_c.to_bits()),
+            "the fixture must change the coupling driving temperature"
+        );
+        assert_eq!(
+            reused.woodbury_factorizations, 1,
+            "a forcing-only change must reuse the cached Woodbury factorization"
+        );
+
+        let mut fresh = linearised_exterior_lwr_solver(&env_b);
+        fresh.woodbury_factorizations = 0;
+        fresh.prepare_inputs(&ports, &env_b).unwrap();
+        assert_eq!(fresh.woodbury_factorizations, 1);
+
+        let mut reused_out = DomainUpdate::empty(hares_types::THERMAL);
+        let mut fresh_out = DomainUpdate::empty(hares_types::THERMAL);
+        reused.integrate(&ports, &env_b, &mut reused_out).unwrap();
+        fresh.integrate(&ports, &env_b, &mut fresh_out).unwrap();
+        assert_eq!(
+            reused.woodbury_factorizations, 1,
+            "the integrate phase must keep the reused factorization"
+        );
+        assert_eq!(fresh.woodbury_factorizations, 1);
+        assert_state_bits_equal(
+            &reused.x,
+            &fresh.x,
+            "forcing-only reuse: state matches a fresh factorization",
+        );
+        let reused_q = reused.woodbury_scratch.committed_q();
+        let fresh_q = fresh.woodbury_scratch.committed_q();
+        assert_eq!(reused_q.len(), fresh_q.len());
+        for (k, (&reused_value, &fresh_value)) in reused_q.iter().zip(fresh_q).enumerate() {
+            assert_eq!(
+                reused_value.to_bits(),
+                fresh_value.to_bits(),
+                "forcing-only reuse: committed q[{k}] differs from a fresh factorization"
+            );
+        }
+        let (reused_gains, _, reused_loss) = reused.thermal_balance_terms();
+        let (fresh_gains, _, fresh_loss) = fresh.thermal_balance_terms();
+        assert_eq!(reused_gains.len(), fresh_gains.len());
+        for (i, (&reused_gain, &fresh_gain)) in
+            reused_gains.iter().zip(fresh_gains.iter()).enumerate()
+        {
+            assert_eq!(
+                reused_gain.to_bits(),
+                fresh_gain.to_bits(),
+                "forcing-only reuse: thermal balance gain {i} differs from a fresh factorization"
+            );
+        }
+        assert_eq!(
+            reused_loss.to_bits(),
+            fresh_loss.to_bits(),
+            "forcing-only reuse: thermal balance loss differs from a fresh factorization"
         );
     }
 

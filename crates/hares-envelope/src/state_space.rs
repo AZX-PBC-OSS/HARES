@@ -802,36 +802,53 @@ impl WoodburyScratch {
         self.coupling_generation
     }
 
-    /// Whether this scratch holds a valid factorization for exactly
-    /// `couplings`: the active factorization is not `Unfactored` and every
-    /// coupling's indices, conductance bits, and driving-temperature bits
-    /// match the metadata copied at factorization time.
+    /// Whether this scratch holds a valid factorization for `couplings`'
+    /// operator identity, refreshing its RHS driving temperatures to the
+    /// current couplings when it does. The factorized matrix depends only on
+    /// the state indices, input columns, and conductance bits; driving
+    /// temperatures enter only the RHS `q = H (T_drive - x_raw[I])`, so a
+    /// forcing-only change reuses the factorization while solving against the
+    /// current driving temperatures. Returns `false` when the scratch is
+    /// unfactored, the operator differs, or a driving temperature is
+    /// non-finite.
     #[inline]
-    pub(crate) fn matches_couplings(&self, couplings: &[ColumnCoupling]) -> bool {
+    pub(crate) fn reuse_factorization_for_couplings(
+        &mut self,
+        couplings: &[ColumnCoupling],
+    ) -> bool {
         if self.factorization == CouplingFactorization::Unfactored || self.m != couplings.len() {
             return false;
         }
         if self.m == 1 {
             let coupling = &couplings[0];
-            return self.state_indices[0] == coupling.state_idx
-                && self.input_cols[0] == coupling.input_col
-                && self.conductances[0].to_bits() == coupling.conductance_w_k.to_bits()
-                && self.driving_temps[0].to_bits() == coupling.driving_temp_c.to_bits();
+            if self.state_indices[0] != coupling.state_idx
+                || self.input_cols[0] != coupling.input_col
+                || self.conductances[0].to_bits() != coupling.conductance_w_k.to_bits()
+                || !coupling.driving_temp_c.is_finite()
+            {
+                return false;
+            }
+            self.driving_temps[0] = coupling.driving_temp_c;
+            return true;
         }
-        self.state_indices[..self.m]
+        let operator_matches = self.state_indices[..self.m]
             .iter()
             .zip(&self.input_cols[..self.m])
             .zip(&self.conductances[..self.m])
-            .zip(&self.driving_temps[..self.m])
             .zip(couplings)
-            .all(
-                |((((&state_idx, &input_col), &conductance), &driving_temp), coupling)| {
-                    state_idx == coupling.state_idx
-                        && input_col == coupling.input_col
-                        && conductance.to_bits() == coupling.conductance_w_k.to_bits()
-                        && driving_temp.to_bits() == coupling.driving_temp_c.to_bits()
-                },
-            )
+            .all(|(((&state_idx, &input_col), &conductance), coupling)| {
+                state_idx == coupling.state_idx
+                    && input_col == coupling.input_col
+                    && conductance.to_bits() == coupling.conductance_w_k.to_bits()
+                    && coupling.driving_temp_c.is_finite()
+            });
+        if !operator_matches {
+            return false;
+        }
+        for (slot, coupling) in self.driving_temps[..self.m].iter_mut().zip(couplings) {
+            *slot = coupling.driving_temp_c;
+        }
+        true
     }
 
     /// Invalidates the active factorization and clears its coupling metadata so
@@ -6449,6 +6466,119 @@ mod tests {
             model.step_with_column_coupling_from_nx_into(&n_x, &u, &mut out, &mut reused),
             Err(StateSpaceError::CouplingFactorizationRequired)
         ));
+    }
+
+    /// Reusing a factorization across a driving-temperature-only change must
+    /// refresh the RHS metadata without refactoring and produce the same bits
+    /// as a fresh factorization for every factorization path (scalar,
+    /// closed-form two-coupling, and general LU).
+    #[test]
+    fn woodbury_scratch_reuses_factorization_across_driving_temperature_change() {
+        let model = column_coupling_test_model();
+        let all = test_column_couplings();
+        let x = DVector::from_row_slice(&[21.0, 18.0, 24.0, 16.0]);
+        let u = DVector::from_row_slice(&[0.5, -1.0, 2.0, 0.25]);
+        let n_x = model.n_mat() * &x;
+        for m in [1usize, 2, 4] {
+            let base = &all[..m];
+            let changed: Vec<ColumnCoupling> = base
+                .iter()
+                .enumerate()
+                .map(|(k, coupling)| ColumnCoupling {
+                    driving_temp_c: coupling.driving_temp_c + 7.0 + k as f64 * 0.5,
+                    ..*coupling
+                })
+                .collect();
+            assert!(
+                changed
+                    .iter()
+                    .zip(base)
+                    .all(|(changed, base)| changed.driving_temp_c.to_bits()
+                        != base.driving_temp_c.to_bits()),
+                "m={m}: the fixture must change the driving temperatures"
+            );
+
+            let mut reused = WoodburyScratch::new(model.state_dim(), all.len());
+            model
+                .factor_column_couplings(base, &mut reused)
+                .expect("base factorization succeeds");
+            let generation = reused.coupling_generation();
+            assert!(
+                reused.reuse_factorization_for_couplings(&changed),
+                "m={m}: a driving-temperature-only change must reuse the factorization"
+            );
+            assert_eq!(
+                reused.coupling_generation(),
+                generation,
+                "m={m}: reuse must not advance the coupling generation"
+            );
+
+            let mut fresh = WoodburyScratch::new(model.state_dim(), all.len());
+            model
+                .factor_column_couplings(&changed, &mut fresh)
+                .expect("fresh factorization succeeds");
+            let mut reused_out = DVector::zeros(model.state_dim());
+            let mut fresh_out = DVector::zeros(model.state_dim());
+            model
+                .step_with_column_coupling_from_nx_into(&n_x, &u, &mut reused_out, &mut reused)
+                .expect("reused coupled step succeeds");
+            model
+                .step_with_column_coupling_from_nx_into(&n_x, &u, &mut fresh_out, &mut fresh)
+                .expect("fresh coupled step succeeds");
+            for row in 0..model.state_dim() {
+                assert_eq!(
+                    reused_out[row].to_bits(),
+                    fresh_out[row].to_bits(),
+                    "m={m}: reused step row {row} differs from a fresh factorization"
+                );
+            }
+            for (k, (&reused_q, &fresh_q)) in reused.q().iter().zip(fresh.q()).enumerate() {
+                assert_eq!(
+                    reused_q.to_bits(),
+                    fresh_q.to_bits(),
+                    "m={m}: reused q[{k}] differs from a fresh factorization"
+                );
+            }
+
+            let mut reused_gain = DVector::zeros(model.state_dim());
+            let mut fresh_gain = DVector::zeros(model.state_dim());
+            let reused_gain_value = model
+                .column_coupled_effective_gain(2, 2, &mut reused_gain, &mut reused)
+                .expect("reused effective gain succeeds");
+            let fresh_gain_value = model
+                .column_coupled_effective_gain(2, 2, &mut fresh_gain, &mut fresh)
+                .expect("fresh effective gain succeeds");
+            assert_eq!(
+                reused_gain_value.to_bits(),
+                fresh_gain_value.to_bits(),
+                "m={m}: reused effective gain differs from a fresh factorization"
+            );
+            for row in 0..model.state_dim() {
+                assert_eq!(
+                    reused_gain[row].to_bits(),
+                    fresh_gain[row].to_bits(),
+                    "m={m}: reused gain column row {row} differs from a fresh factorization"
+                );
+            }
+
+            let mut changed_operator = changed.clone();
+            changed_operator[0].conductance_w_k += 0.125;
+            assert!(
+                !reused.reuse_factorization_for_couplings(&changed_operator),
+                "m={m}: a conductance change must refactor"
+            );
+            let mut non_finite_temp = changed.clone();
+            non_finite_temp[0].driving_temp_c = f64::NAN;
+            assert!(
+                !reused.reuse_factorization_for_couplings(&non_finite_temp),
+                "m={m}: a non-finite driving temperature must refactor"
+            );
+            reused.invalidate_factorization();
+            assert!(
+                !reused.reuse_factorization_for_couplings(&changed),
+                "m={m}: an invalidated scratch must not reuse its factorization"
+            );
+        }
     }
 
     /// A scalar response column with one nonzero state row must reproduce the
