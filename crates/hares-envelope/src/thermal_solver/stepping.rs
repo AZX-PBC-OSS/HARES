@@ -1013,19 +1013,23 @@ impl ThermalSolver {
         else {
             return 0.0;
         };
+        let prior_failure_count = self
+            .ideal_capacity_failure_counts
+            .get(&zone)
+            .copied()
+            .unwrap_or(0);
+        let prior_warned = self.ideal_capacity_warned_zones.contains(&zone);
+        let prior_degraded_warned = self.ideal_capacity_degraded_warned_zones.contains(&zone);
         if self.doorway_mixing_active() {
             return match self.solve_ideal_capacity_doorway_coupled(zone, target_c) {
-                Ok(capacity) => capacity,
-                Err(err) => {
-                    tracing::warn!(
-                        zone_id = zone.0,
-                        target_c,
-                        error = %err,
-                        "solve_ideal_capacity_for_target: doorway-coupled joint solve failed, \
-                         returning 0"
-                    );
-                    0.0
-                }
+                Ok(capacity) => self.record_scalar_ideal_capacity_success(
+                    zone,
+                    capacity,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                ),
+                Err(err) => self.record_scalar_ideal_capacity_failure(zone, target_c, &err),
             };
         }
 
@@ -1217,99 +1221,127 @@ impl ThermalSolver {
                         .copied()
                         .unwrap_or(0.0);
                 let hvac_share = zone_input - non_port_w - non_hvac_w;
-                self.last_good_capacity_w.insert(zone, hvac_share);
-                let prethreshold = self.ideal_capacity_warned_zones.remove(&zone);
-                let degraded = self.ideal_capacity_degraded_warned_zones.remove(&zone);
-                if prethreshold || degraded {
-                    let count = self
-                        .ideal_capacity_failure_counts
-                        .remove(&zone)
-                        .unwrap_or(0);
-                    tracing::info!(
-                        zone_id = zone.0,
-                        consecutive_failures = count,
-                        degraded_fallback = degraded,
-                        "solve_ideal_capacity_for_target: recovered after {count} \
-                         consecutive failures"
-                    );
-                } else if !self.ideal_capacity_failure_counts.is_empty() {
-                    self.ideal_capacity_failure_counts.remove(&zone);
-                }
-                hvac_share
+                self.record_scalar_ideal_capacity_success(
+                    zone,
+                    hvac_share,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                )
             }
-            Err(e) => {
-                let t_zone = self
-                    .wiring
-                    .zone_state_indices
-                    .get(&zone)
-                    .map(|&idx| self.x[idx])
-                    .unwrap_or(f64::NAN);
-                let t_out = self
-                    .wiring
-                    .outdoor_temp_input_indices
-                    .first()
-                    .map(|&idx| self.last_u[idx])
-                    .unwrap_or(f64::NAN);
-                let count = self
-                    .ideal_capacity_failure_counts
-                    .entry(zone)
-                    .and_modify(|c| *c += 1)
-                    .or_insert(1);
-
-                let threshold = self.config.ideal_capacity_degraded_threshold;
-                if *count >= threshold
-                    && let Some(&last_good) = self.last_good_capacity_w.get(&zone)
-                {
-                    self.ideal_capacity_degraded_zones.insert(zone);
-                    if self.ideal_capacity_degraded_warned_zones.insert(zone) {
-                        tracing::error!(
-                            zone_id = zone.0,
-                            target_c,
-                            t_zone_c = t_zone,
-                            oat_c = t_out,
-                            consecutive_failures = count,
-                            last_good_capacity_w = last_good,
-                            error = %e,
-                            "solve_ideal_capacity_for_target: threshold {threshold} exceeded, \
-                                 falling back to last-good capacity {last_good:.0} W"
-                        );
-                    } else {
-                        tracing::debug!(
-                            zone_id = zone.0,
-                            target_c,
-                            consecutive_failures = count,
-                            last_good_capacity_w = last_good,
-                            "solve_ideal_capacity_for_target: degraded fallback \
-                                 (suppressed), using last-good {last_good:.0} W"
-                        );
-                    }
-                    return last_good;
-                }
-
-                if self.ideal_capacity_warned_zones.insert(zone) {
-                    tracing::warn!(
-                        zone_id = zone.0,
-                        target_c,
-                        t_zone_c = t_zone,
-                        oat_c = t_out,
-                        consecutive_failures = count,
-                        threshold,
-                        error = %e,
-                        "solve_ideal_capacity_for_target failed, returning 0"
-                    );
-                } else {
-                    tracing::debug!(
-                        zone_id = zone.0,
-                        target_c,
-                        consecutive_failures = count,
-                        threshold,
-                        error = %e,
-                        "solve_ideal_capacity_for_target failed (suppressed), returning 0"
-                    );
-                }
-                0.0
-            }
+            Err(e) => self.record_scalar_ideal_capacity_failure(zone, target_c, &e),
         }
+    }
+
+    /// Scalar ideal-capacity success accounting: records the zone's last-good
+    /// capacity and clears its failure, warning and degraded-warning state,
+    /// logging recovery when the captured prior state shows a warning or
+    /// degraded fallback. The step-scoped active degraded set is left to
+    /// `prepare_inputs`.
+    fn record_scalar_ideal_capacity_success(
+        &mut self,
+        zone: ZoneId,
+        hvac_share: f64,
+        prior_failure_count: usize,
+        prior_warned: bool,
+        prior_degraded_warned: bool,
+    ) -> f64 {
+        self.last_good_capacity_w.insert(zone, hvac_share);
+        let prethreshold = self.ideal_capacity_warned_zones.remove(&zone) || prior_warned;
+        let degraded =
+            self.ideal_capacity_degraded_warned_zones.remove(&zone) || prior_degraded_warned;
+        self.ideal_capacity_failure_counts.remove(&zone);
+        if prethreshold || degraded {
+            tracing::info!(
+                zone_id = zone.0,
+                consecutive_failures = prior_failure_count,
+                degraded_fallback = degraded,
+                "solve_ideal_capacity_for_target: recovered after {prior_failure_count} \
+                 consecutive failures"
+            );
+        }
+        hvac_share
+    }
+
+    /// Scalar ideal-capacity failure accounting: increments the zone's
+    /// consecutive failure count, degrades to its last-good capacity at the
+    /// configured threshold, and logs each state transition once.
+    fn record_scalar_ideal_capacity_failure(
+        &mut self,
+        zone: ZoneId,
+        target_c: f64,
+        error: &dyn std::fmt::Display,
+    ) -> f64 {
+        let t_zone = self
+            .wiring
+            .zone_state_indices
+            .get(&zone)
+            .map(|&idx| self.x[idx])
+            .unwrap_or(f64::NAN);
+        let t_out = self
+            .wiring
+            .outdoor_temp_input_indices
+            .first()
+            .map(|&idx| self.last_u[idx])
+            .unwrap_or(f64::NAN);
+        let count = self
+            .ideal_capacity_failure_counts
+            .entry(zone)
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
+
+        let threshold = self.config.ideal_capacity_degraded_threshold;
+        if *count >= threshold
+            && let Some(&last_good) = self.last_good_capacity_w.get(&zone)
+        {
+            self.ideal_capacity_degraded_zones.insert(zone);
+            if self.ideal_capacity_degraded_warned_zones.insert(zone) {
+                tracing::error!(
+                    zone_id = zone.0,
+                    target_c,
+                    t_zone_c = t_zone,
+                    oat_c = t_out,
+                    consecutive_failures = count,
+                    last_good_capacity_w = last_good,
+                    error = %error,
+                    "solve_ideal_capacity_for_target: threshold {threshold} exceeded, \
+                         falling back to last-good capacity {last_good:.0} W"
+                );
+            } else {
+                tracing::debug!(
+                    zone_id = zone.0,
+                    target_c,
+                    consecutive_failures = count,
+                    last_good_capacity_w = last_good,
+                    "solve_ideal_capacity_for_target: degraded fallback \
+                         (suppressed), using last-good {last_good:.0} W"
+                );
+            }
+            return last_good;
+        }
+
+        if self.ideal_capacity_warned_zones.insert(zone) {
+            tracing::warn!(
+                zone_id = zone.0,
+                target_c,
+                t_zone_c = t_zone,
+                oat_c = t_out,
+                consecutive_failures = count,
+                threshold,
+                error = %error,
+                "solve_ideal_capacity_for_target failed, returning 0"
+            );
+        } else {
+            tracing::debug!(
+                zone_id = zone.0,
+                target_c,
+                consecutive_failures = count,
+                threshold,
+                error = %error,
+                "solve_ideal_capacity_for_target failed (suppressed), returning 0"
+            );
+        }
+        0.0
     }
 
     pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
@@ -3619,9 +3651,7 @@ impl ThermalSolver {
                     }
                 }
                 super::config::BoundaryCategory::InterzonePartition => {
-                    self.component_gains.internal_mass_heat_gain_w += q;
                     if let Some(gains) = zone_entry {
-                        gains.internal_mass_heat_gain_w += q;
                         gains.interzone_partition_heat_gain_w += q;
                     }
                 }

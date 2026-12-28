@@ -6961,7 +6961,8 @@ keys from `SystemIdentifier`, optional `ZoneName` display names, strict
 conditioned/unconditioned `ZoneType`, per-space `FloorArea`, `Volume`, and
 `CeilingHeight`, and surface ownership through `AttachedToSpace`; HVAC,
 dehumidifiers, loads, and per-zone `HVACControl` profiles bind through
-`AttachedToZone`. Malformed declarations, duplicate zone or space identities,
+`AttachedToZone`, which the schema declares at the HVAC, HVACControl,
+Appliance, and VentilationFan positions the parser reads. Malformed declarations, duplicate zone or space identities,
 ambiguous `living space` adjacency with multiple conditioned zones, and
 floating unconditioned zones without geometry fail closed. A space's explicit
 `Volume` must agree with `FloorArea * CeilingHeight` within the shared geometry
@@ -6999,7 +7000,24 @@ inherited height by a changed floor area so the resolved dimensions stay
 consistent; the final resolved area/height/volume triple is revalidated
 within the same geometry tolerance, so an inconsistent inherited override
 fails closed before the building is mutated; an overlay with no geometry
-override preserves the inherited dimensions exactly.
+override preserves the inherited dimensions exactly. Zone setpoints
+(`heating_setpoint_c`, `cooling_setpoint_c`, or the nested `setpoints` block)
+are accepted only on conditioned indoor zones; declaring any of them on a
+non-indoor or unconditioned indoor zone fails closed, and a non-empty manifest
+must declare at least one indoor zone. The overlay is atomic: a staged clone
+carries every mutation and fallible check (duplicate explicit non-empty
+partition ids, boundary-id collisions, doorway door links, partition wall-mass
+overdraw, occupancy resolution), and the building is replaced only after all of
+them succeed, so a rejected overlay leaves it untouched. On every successful
+non-empty overlay the building conditioned totals are derived from the
+resolved `SpaceKind::Indoor && Conditioning::Conditioned` zones:
+`conditioned_volume_m3` is the sum of their volumes and `ceiling_height_m` is
+that volume over their summed floor area, failing closed before commit when no
+conditioned indoor zone exists or the derived totals are non-finite or
+non-positive. Infiltration weighting, AIM-2/CFM50 normalization, duct
+DSE volume, autosizing floor area, and the infiltration and surface height
+estimates therefore read the same conditioned geometry the manifest declared,
+including when a former indoor zone is reclassified as unconditioned.
 
 `apportion_by_floor_area` is an opt-in expansion helper for a single-zone HPXML
 source split by a sidecar: it derives occupancy shares by floor area, splits
@@ -7023,7 +7041,17 @@ direction baseline instead of leaving the removed fan's direction in place.
 When a scheduled ventilation flow is configured, the variants stay on their
 recovery-independent unrecovered operating-density discretization and a live
 recovery or balance change updates the affected couplings in place while
-preserving the live thermal state and ground-domain state. Full initial
+preserving the live thermal state and ground-domain state. The dwelling keeps
+the target's current declared ventilation roster beside the live solver
+configuration: assembly captures the construction configuration, and a live
+roster change moves its declaration update in place and applies it by
+reference, taking each fan's declared rated flow rather than its last-step
+effective flow. `restore_building_state` on a started or finished target
+reinstalls that target's current declared roster (rated flows and declared
+shared physics, including live equipment changes) instead of the prior run's
+last-step dynamic flows, while `load_checkpoint` and
+`prepare_checkpoint_restore` keep restoring the checkpoint's dynamic live
+roster. Full initial
 recovery is valid: the recovery offset cancels the fused conductance through
 the full-column coupling without changing the variant matrices, so later
 bypass or defrost derating stays consistent.
@@ -7094,6 +7122,17 @@ floating unconditioned indoor zones out of comfort and unmet accounting, score
 unserved conditioned zones with zero available capacity, and report
 `worst_zone_unmet_load_hours` as the maximum eligible conditioned zone's
 unmet-load hours.
+
+On a multi-zone report the legacy building-wide `Scheduled/Runtime
+{Heating,Cooling} Setpoint (C)` and `Unmet HVAC Load (C)` columns are present
+but null: mixing a single unit's setpoint with the conditioned-floor-area
+weighted mean `Temperature - Indoor (C)` across conditioned indoor zones would
+hide other zones' unmet loads. The per-zone setpoint columns (verbosity 7) and
+per-zone metrics are the multi-zone surface, and `Temperature - Indoor (C)`
+remains the conditioned-floor-area weighted mean of the conditioned indoor
+zones only. Partial-setpoint scoring on a multi-zone run counts conditioned
+zones with declared setpoint columns only and ignores the legacy building-level
+chain; single-zone runs keep scoring the building-level chain unchanged.
 
 The Python step dictionaries previously special-cased `zone_id.0 == 0` in both
 `py_dwelling.rs` and `py_fleet.rs`, emitting `Temperature - Zone_1 (C)` for the

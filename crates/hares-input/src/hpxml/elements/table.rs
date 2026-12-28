@@ -3521,9 +3521,9 @@ pub static ATTACHED_TO_SPACE: HpxmlElement = HpxmlElement {
 /// the `<AttachedToZone>` element the parser reads under its parent
 pub static ATTACHED_TO_ZONE: HpxmlElement = HpxmlElement {
     name: "AttachedToZone",
-    context: "BuildingDetails/Systems/HVAC/*/AttachedToZone | BuildingDetails/Systems/HVAC/HVACControl/AttachedToZone",
+    context: "BuildingDetails/Systems/HVAC/*/AttachedToZone | BuildingDetails/Systems/HVAC/HVACControl/AttachedToZone | BuildingDetails/Appliances/*/AttachedToZone | BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/AttachedToZone",
     unit: None,
-    description: "the zone that owns an HVAC system or control, referenced by the zone's SystemIdentifier",
+    description: "the zone that owns an HVAC system or control, an appliance/load, or a ventilation fan, referenced by the zone's SystemIdentifier",
 };
 
 /// the `<CeilingHeight>` element the parser reads under its parent

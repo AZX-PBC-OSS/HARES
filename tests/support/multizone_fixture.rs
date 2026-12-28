@@ -18,16 +18,9 @@ use hares_input::{
     WeatherInput,
 };
 
-/// Canonical cz2a geometry shared by the Rust and Python multi-zone fixtures.
-pub const CZ2A_CEILING_HEIGHT_M: f64 = 2.4384;
-pub const CZ2A_LIVING_AREA_M2: f64 = 74.322432;
-pub const CZ2A_LIVING_VOLUME_M3: f64 = 181.227817;
-pub const CZ2A_BEDROOM_AREA_M2: f64 = 37.161216;
-pub const CZ2A_BEDROOM_VOLUME_M3: f64 = 90.613909;
-pub const CZ2A_PARTITION_AREA_M2: f64 = 12.0;
-pub const CZ2A_PARTITION_R_VALUE_M2_K_W: f64 = 0.65;
-pub const CZ2A_DOORWAY_WIDTH_M: f64 = 0.9;
-pub const CZ2A_DOORWAY_HEIGHT_M: f64 = 2.1;
+#[path = "cz2a_geometry.rs"]
+mod cz2a_geometry;
+pub use cz2a_geometry::*;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
@@ -76,8 +69,9 @@ fn two_zone_ideal_xml() -> String {
         .replacen(&cooling_block, "", 1)
 }
 
-const MULTIZONE_MANIFEST: &str = r#"
-schema_version = 1
+fn multizone_manifest() -> String {
+    format!(
+        r#"schema_version = 1
 apportion_by_floor_area = true
 
 [[zones]]
@@ -85,8 +79,8 @@ key = "living"
 kind = "indoor"
 conditioning = "conditioned"
 display_name = "Living"
-floor_area_m2 = 55.0
-volume_m3 = 148.5
+floor_area_m2 = {CZ2A_THREE_ZONE_LIVING_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_LIVING_VOLUME_M3}
 heating_setpoint_c = 18.0
 cooling_setpoint_c = 22.0
 
@@ -95,8 +89,8 @@ key = "bedroom"
 kind = "indoor"
 conditioning = "conditioned"
 display_name = "Bedroom"
-floor_area_m2 = 38.322432
-volume_m3 = 103.470568
+floor_area_m2 = {CZ2A_THREE_ZONE_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_BEDROOM_VOLUME_M3}
 # A degenerate 20/20 C bang-bang band keeps this partition-only zone actively
 # cooling in January while the exterior living zone heats, so the first
 # post-restore solve is a mixed-direction K x K ideal-HVAC solve.
@@ -108,8 +102,8 @@ key = "sunroom"
 kind = "indoor"
 conditioning = "unconditioned"
 display_name = "Sunroom"
-floor_area_m2 = 18.161216
-volume_m3 = 49.035283
+floor_area_m2 = {CZ2A_THREE_ZONE_SUNROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_SUNROOM_VOLUME_M3}
 
 [[partitions]]
 id = "living-bedroom-partition"
@@ -180,7 +174,9 @@ share = 0.3
 [[occupancy]]
 zone_key = "sunroom"
 share = 0.2
-"#;
+"#
+    )
+}
 
 /// The assembled multi-zone fixture's configuration: real HPXML, schedule,
 /// weather, and defaults with the canonical zone manifest sidecar.
@@ -207,7 +203,7 @@ warmup = "disabled"
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(sim_config, None, 42, None),
-        zone_manifest: Some(InputSource::Text(Arc::from(MULTIZONE_MANIFEST))),
+        zone_manifest: Some(InputSource::Text(Arc::from(multizone_manifest()))),
     }
 }
 
@@ -655,8 +651,8 @@ pub fn live_ventilation_fan_with_hours(
     equipment
 }
 
-/// The fixture's canonical geometry constants obey the manifest
-/// floor-area x ceiling-height = volume rule.
+/// The fixture's canonical geometry constants and the manifests it consumes
+/// obey the manifest floor-area x ceiling-height = volume rule.
 #[test]
 fn cz2a_canonical_geometry_is_consistent() {
     let tolerance = hares_input::zone_manifest::GEOMETRY_CONSISTENCY_TOLERANCE;
@@ -674,4 +670,54 @@ fn cz2a_canonical_geometry_is_consistent() {
             "{label}: volume {volume} must match area {area} * height {CZ2A_CEILING_HEIGHT_M} = {expected}"
         );
     }
+
+    let manifest = hares_input::parse_zone_manifest_str(&multizone_manifest(), "cz2a manifest")
+        .expect("the canonical multi-zone manifest parses");
+    assert_eq!(manifest.zones.len(), 3);
+    let total_area: f64 = manifest
+        .zones
+        .iter()
+        .filter_map(|zone| zone.floor_area_m2)
+        .sum();
+    let total_volume: f64 = manifest
+        .zones
+        .iter()
+        .filter_map(|zone| zone.volume_m3)
+        .sum();
+    assert!(
+        (total_area - CZ2A_THREE_ZONE_TOTAL_AREA_M2).abs() < 1e-6,
+        "consumed manifest indoor area {total_area} must equal {CZ2A_THREE_ZONE_TOTAL_AREA_M2}"
+    );
+    assert!(
+        (total_volume - CZ2A_THREE_ZONE_TOTAL_VOLUME_M3).abs() < 1e-6,
+        "consumed manifest indoor volume {total_volume} must equal {CZ2A_THREE_ZONE_TOTAL_VOLUME_M3}"
+    );
+    for zone in &manifest.zones {
+        let area = zone.floor_area_m2.expect("manifest zone declares an area");
+        let volume = zone.volume_m3.expect("manifest zone declares a volume");
+        let expected = area * CZ2A_CEILING_HEIGHT_M;
+        assert!(
+            (volume - expected).abs() <= tolerance * expected.max(volume),
+            "consumed zone '{}': volume {volume} must match area {area} * height {CZ2A_CEILING_HEIGHT_M} = {expected}",
+            zone.key
+        );
+    }
+
+    let split = hares_input::parse_zone_manifest_str(
+        &living_sunroom_manifest(27.0),
+        "living-sunroom manifest",
+    )
+    .expect("the living-sunroom manifest parses");
+    let living = split
+        .zones
+        .iter()
+        .find(|zone| zone.key == hares_types::ZoneKey::from("living"))
+        .expect("living zone present");
+    let area = living.floor_area_m2.expect("living area");
+    let volume = living.volume_m3.expect("living volume");
+    let expected = area * CZ2A_CEILING_HEIGHT_M;
+    assert!(
+        (volume - expected).abs() <= tolerance * expected.max(volume),
+        "living-sunroom manifest: living volume {volume} must match area {area} * height {CZ2A_CEILING_HEIGHT_M} = {expected}"
+    );
 }

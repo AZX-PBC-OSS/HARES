@@ -1914,6 +1914,22 @@ fn the_multizone_open_doorway_step_allocates_nothing_in_steady_state() {
     );
 }
 
+/// Exact allocation counts for a live ventilation roster mutation: the
+/// rebuilt solver zone-flow map, the roster name/id/dispatch maps, the
+/// rebuilt catalogue and the output cache planning. The live update moves its
+/// declaration in place and applies it by reference, so no extra roster map
+/// clone is part of the count. Debug builds also run the project's
+/// `debug_assertions`-gated checks, which account for the small debug/release
+/// delta.
+#[cfg(debug_assertions)]
+const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 7235;
+#[cfg(not(debug_assertions))]
+const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 6887;
+#[cfg(debug_assertions)]
+const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7440;
+#[cfg(not(debug_assertions))]
+const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7080;
+
 #[test]
 fn the_first_step_after_a_live_ventilation_roster_change_allocates_nothing() {
     // Verbosity 0 keeps the report active without the removed fan's
@@ -1941,8 +1957,26 @@ fn the_first_step_after_a_live_ventilation_roster_change_allocates_nothing() {
         .find(|eq| eq.ventilation_roster_physics().is_some())
         .map(|eq| eq.descriptor().name.clone())
         .expect("the fixture carries a ventilation fan");
+    let before = thread_allocations().expect("the counting allocator is installed");
     let removed = dwelling.remove_equipment(&name).expect("fan removes");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let mutation_allocations = after - before;
     drop(removed);
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.ventilation_roster_physics().is_some()),
+        "precondition: the ventilation fan was removed from the live roster"
+    );
+    assert!(
+        !dwelling.thermal_solver().config().ventilation.balanced,
+        "precondition: removing the last fan restores the balanced no-fan baseline"
+    );
+    assert_eq!(
+        mutation_allocations, LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS,
+        "remove_equipment allocated {mutation_allocations} times; expected the pinned exact count"
+    );
 
     let before = thread_allocations().expect("the counting allocator is installed");
     dwelling
@@ -1985,9 +2019,12 @@ fn the_first_step_after_a_ventilation_recovery_change_allocates_nothing() {
         "hrv",
         Some(0.75),
     );
+    let before = thread_allocations().expect("the counting allocator is installed");
     let evicted = dwelling
         .replace_equipment(&name, replacement)
         .expect("the exhaust fan becomes an HRV");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let mutation_allocations = after - before;
     drop(evicted);
     assert!(
         dwelling.thermal_solver().config().ventilation.balanced
@@ -1998,6 +2035,10 @@ fn the_first_step_after_a_ventilation_recovery_change_allocates_nothing() {
                 .sensible_recovery_efficiency
                 == 0.75,
         "the measured step must exercise changed recovery physics"
+    );
+    assert_eq!(
+        mutation_allocations, LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS,
+        "replace_equipment allocated {mutation_allocations} times; expected the pinned exact count"
     );
 
     let before = thread_allocations().expect("the counting allocator is installed");

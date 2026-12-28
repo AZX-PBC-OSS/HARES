@@ -447,6 +447,276 @@ fn restore_building_state_does_not_carry_prior_live_roster_physics() {
 }
 
 #[test]
+fn restore_building_state_on_a_started_target_installs_declared_roster_not_last_step_flow() {
+    use hares_core::Dwelling;
+    use std::sync::Arc;
+
+    let fresh_config = || {
+        let mut config = multizone_config(32, false, Vec::new());
+        let InputSource::Text(xml) = &config.hpxml else {
+            panic!("fixture carries text HPXML");
+        };
+        let updated = xml.replace(
+            "<HoursInOperation>24.0</HoursInOperation>",
+            "<HoursInOperation>8.0</HoursInOperation>",
+        );
+        assert_ne!(updated, xml.as_ref(), "the fan carries HoursInOperation");
+        config.hpxml = InputSource::Text(Arc::from(updated));
+        config
+    };
+
+    let mut source = Dwelling::from_config(fresh_config()).expect("source builds");
+    for _ in 0..3 {
+        source.step().expect("source step");
+    }
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+    let mut reference = Dwelling::from_config(fresh_config()).expect("reference builds");
+    let mut started = Dwelling::from_config(fresh_config()).expect("started builds");
+    for _ in 0..3 {
+        started.step().expect("started step");
+    }
+    let construction_flows = reference
+        .thermal_solver()
+        .config()
+        .ventilation
+        .zone_flow_m3_s
+        .clone();
+    let dynamic_flows = started
+        .thermal_solver()
+        .config()
+        .ventilation
+        .zone_flow_m3_s
+        .clone();
+    assert_ne!(
+        construction_flows, dynamic_flows,
+        "a stepped target's solver zone flows must differ from its declared construction roster"
+    );
+
+    // A donor stepped identically then given a live HRV replacement carries
+    // the same building shell state as `checkpoint` but a distinct live
+    // ventilation snapshot, so a restore that erroneously carried the
+    // checkpoint's dynamic roster would diverge from one that installs the
+    // target's declared roster.
+    let mut donor = Dwelling::from_config(fresh_config()).expect("donor builds");
+    for _ in 0..3 {
+        donor.step().expect("donor step");
+    }
+    let fan_name = donor
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.ventilation_roster_physics().is_some())
+        .map(|equipment| equipment.descriptor().name.clone())
+        .expect("the fixture carries a ventilation fan");
+    let replacement = live_ventilation_fan_with_hours(
+        &donor,
+        &fan_name,
+        hares_types::ZoneId(1),
+        "hrv",
+        Some(0.75),
+        None,
+    );
+    donor
+        .replace_equipment(&fan_name, replacement)
+        .expect("the donor fan is replaced with an HRV");
+    let donor_checkpoint = donor.save_checkpoint().expect("donor checkpoint saves");
+
+    reference
+        .restore_building_state(&checkpoint)
+        .expect("reference restores");
+    started
+        .restore_building_state(&checkpoint)
+        .expect("started restores");
+    let restored_started_flows = started
+        .thermal_solver()
+        .config()
+        .ventilation
+        .zone_flow_m3_s
+        .clone();
+    assert_eq!(
+        restored_started_flows,
+        construction_flows,
+        "restore_building_state on a started target must install the target's declared \
+         construction roster flows ({construction_flows:?}), not its last-step dynamic flows \
+         ({dynamic_flows:?}); reference restored {:?}",
+        reference
+            .thermal_solver()
+            .config()
+            .ventilation
+            .zone_flow_m3_s
+    );
+    let restored_started = started.thermal_solver().config();
+    let restored_reference = reference.thermal_solver().config();
+    assert_eq!(
+        restored_started.ventilation.balanced,
+        restored_reference.ventilation.balanced
+    );
+    assert_eq!(
+        restored_started.ventilation.mechanical_direction,
+        restored_reference.ventilation.mechanical_direction
+    );
+    assert_eq!(
+        restored_started.ventilation.sensible_recovery_efficiency,
+        restored_reference.ventilation.sensible_recovery_efficiency
+    );
+    assert_eq!(
+        restored_started.ventilation.latent_recovery_efficiency,
+        restored_reference.ventilation.latent_recovery_efficiency
+    );
+    assert_eq!(
+        restored_started.ventilation_flow_m3_s,
+        restored_reference.ventilation_flow_m3_s
+    );
+    assert_eq!(
+        restored_started.ventilation.zone_flow_m3_s,
+        restored_reference.ventilation.zone_flow_m3_s
+    );
+
+    let mut control = Dwelling::from_config(fresh_config()).expect("control builds");
+    for _ in 0..3 {
+        control.step().expect("control step");
+    }
+    control
+        .restore_building_state(&donor_checkpoint)
+        .expect("control restores");
+    let started_step = started.step().expect("started step");
+    let control_step = control.step().expect("control step after restore");
+    assert_eq!(
+        started_step, control_step,
+        "the first re-run step after restore_building_state must match an identically \
+         stepped control target restoring an equal-shell-state checkpoint whose live \
+         ventilation snapshot differs"
+    );
+}
+
+#[test]
+fn restore_building_state_installs_a_live_mutated_targets_declared_roster() {
+    use hares_core::Dwelling;
+    use hares_types::ZoneId;
+    use std::sync::Arc;
+
+    let fresh_config = || {
+        let mut config = multizone_config(32, false, Vec::new());
+        let InputSource::Text(xml) = &config.hpxml else {
+            panic!("fixture carries text HPXML");
+        };
+        let updated = xml.replace(
+            "<HoursInOperation>24.0</HoursInOperation>",
+            "<HoursInOperation>8.0</HoursInOperation>",
+        );
+        assert_ne!(updated, xml.as_ref(), "the fan carries HoursInOperation");
+        config.hpxml = InputSource::Text(Arc::from(updated));
+        config
+    };
+    let replace_fan_with_hrv = |dwelling: &mut Dwelling| {
+        let name = dwelling
+            .equipment()
+            .iter()
+            .find(|equipment| equipment.ventilation_roster_physics().is_some())
+            .map(|equipment| equipment.descriptor().name.clone())
+            .expect("the fixture carries a ventilation fan");
+        let replacement = live_ventilation_fan_with_hours(
+            dwelling,
+            &name,
+            ZoneId(1),
+            "hrv",
+            Some(0.75),
+            Some(8.0),
+        );
+        dwelling
+            .replace_equipment(&name, replacement)
+            .expect("the fan is replaced with a live HRV");
+    };
+    let assert_restored_hrv_declaration = |dwelling: &Dwelling| {
+        let config = dwelling.thermal_solver().config();
+        assert!(
+            (config.ventilation_flow_m3_s - 0.03).abs() < 1e-12,
+            "restore installs the live HRV-rated flow 0.03, not last-step dynamic flow: {}",
+            config.ventilation_flow_m3_s
+        );
+        assert!(
+            config.ventilation.zone_flow_m3_s.is_empty(),
+            "the primary-zone HRV flow lands on the primary flow, not a secondary-zone map"
+        );
+        assert!(
+            config.ventilation.balanced,
+            "the live HRV's balanced declaration survives restore"
+        );
+        assert!(
+            (config.ventilation.sensible_recovery_efficiency - 0.75).abs() < 1e-12,
+            "the live HRV's 0.75 recovery declaration survives restore: {}",
+            config.ventilation.sensible_recovery_efficiency
+        );
+    };
+
+    // An unstepped target with a live HRV replacement restores its current
+    // live declaration against a checkpoint whose own roster is the
+    // build-time exhaust fan.
+    let baseline = Dwelling::from_config(fresh_config()).expect("baseline builds");
+    let baseline_checkpoint = baseline.save_checkpoint().expect("baseline saves");
+    let mut unstepped_target = Dwelling::from_config(fresh_config()).expect("target builds");
+    replace_fan_with_hrv(&mut unstepped_target);
+    let mut unstepped_reference = Dwelling::from_config(fresh_config()).expect("reference builds");
+    replace_fan_with_hrv(&mut unstepped_reference);
+    let reference_checkpoint = unstepped_reference
+        .save_checkpoint()
+        .expect("reference checkpoint saves");
+    unstepped_target
+        .restore_building_state(&baseline_checkpoint)
+        .expect("the unstepped target restores");
+    unstepped_reference
+        .restore_building_state(&reference_checkpoint)
+        .expect("the reference restores its equal-shell-state checkpoint");
+    assert_restored_hrv_declaration(&unstepped_target);
+    assert_restored_hrv_declaration(&unstepped_reference);
+    assert_eq!(
+        unstepped_target.step().expect("target step"),
+        unstepped_reference.step().expect("reference step"),
+        "an unstepped live-mutated target's first re-run step matches a fresh reference \
+         with the same mutation history"
+    );
+
+    // A started target with the same live replacement restores its current
+    // HRV declaration, never the build-time exhaust roster or last-step
+    // hours-scaled effective flow.
+    let mut started_target = Dwelling::from_config(fresh_config()).expect("started builds");
+    for _ in 0..3 {
+        started_target.step().expect("started step");
+    }
+    replace_fan_with_hrv(&mut started_target);
+    started_target
+        .step()
+        .expect("started target post-mutation step");
+    let mut started_control = Dwelling::from_config(fresh_config()).expect("control builds");
+    for _ in 0..3 {
+        started_control.step().expect("control step");
+    }
+    replace_fan_with_hrv(&mut started_control);
+    started_control.step().expect("control post-mutation step");
+    let target_baseline = Dwelling::from_config(fresh_config()).expect("target baseline builds");
+    let target_baseline_checkpoint = target_baseline
+        .save_checkpoint()
+        .expect("target baseline saves");
+    let control_baseline = Dwelling::from_config(fresh_config()).expect("control baseline builds");
+    let control_baseline_checkpoint = control_baseline
+        .save_checkpoint()
+        .expect("control baseline saves");
+    started_target
+        .restore_building_state(&target_baseline_checkpoint)
+        .expect("the started target restores");
+    started_control
+        .restore_building_state(&control_baseline_checkpoint)
+        .expect("the started control restores");
+    assert_restored_hrv_declaration(&started_target);
+    assert_eq!(
+        started_target.step().expect("started target step"),
+        started_control.step().expect("control step after restore"),
+        "a started live-mutated target's first re-run step matches an identically stepped \
+         and mutated control restoring an equal-building-state baseline checkpoint"
+    );
+}
+
+#[test]
 fn restore_building_state_preserves_fresh_secondary_zone_roster_flow() {
     use hares_core::Dwelling;
     use hares_types::ZoneId;

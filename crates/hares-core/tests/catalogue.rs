@@ -1431,7 +1431,7 @@ occupancy = 0.0
 /// flows, while the floating sunroom is excluded from the aggregate column.
 #[test]
 fn multi_zone_run_records_per_zone_and_doorway_output_columns() {
-    use arrow::array::Float64Array;
+    use arrow::array::{Array, Float64Array};
     use arrow::record_batch::RecordBatch;
 
     let dir = tempfile::tempdir().expect("tempdir");
@@ -1605,6 +1605,18 @@ occupancy = 0.0
             (column("Scheduled Cooling Setpoint - Study (C)").value(row) - 24.0).abs() < 1e-12,
             "row {row}: the unserved conditioned zone records its declared setpoint"
         );
+        for legacy_column in [
+            "Scheduled Heating Setpoint (C)",
+            "Scheduled Cooling Setpoint (C)",
+            "Runtime Heating Setpoint (C)",
+            "Runtime Cooling Setpoint (C)",
+            "Unmet HVAC Load (C)",
+        ] {
+            assert!(
+                column(legacy_column).is_null(row),
+                "row {row}: multi-zone reports must leave legacy '{legacy_column}' null"
+            );
+        }
         assert!(
             column("Wall Heat Gain - Living (W)").value(row).is_finite(),
             "row {row}: per-zone wall gain recorded"
@@ -1632,5 +1644,155 @@ occupancy = 0.0
         assert!(mass.is_finite() && mass >= 0.0);
         assert!(sensible.is_finite());
         assert!(moisture.is_finite());
+    }
+}
+
+/// A two-zone report whose only thermostat serves the non-primary study
+/// zone still leaves every legacy building-wide setpoint and unmet column
+/// null, while the per-zone setpoint columns populate.
+#[test]
+fn multi_zone_report_leaves_legacy_setpoints_null_when_the_non_primary_unit_is_first() {
+    use arrow::array::{Array, Float64Array};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("reversed_zone_outputs.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "study"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[[occupancy]]
+zone_key = "study"
+share = 0.4
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+output_chunk_size = 64
+master_seed = 5
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 7 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 40.0
+zone_volume_m3 = 108.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 18.0
+dew_point_c = 6.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write reversed two-zone outputs TOML");
+
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("two-zone dwelling builds");
+    let thermostat_zone = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.thermostat_axes().is_some())
+        .map(|equipment| equipment.descriptor().zone)
+        .expect("the roster carries the thermostat unit");
+    assert_eq!(
+        thermostat_zone,
+        Some(ZoneId(2)),
+        "the only thermostat serves the non-primary study zone"
+    );
+    let result = dwelling.simulate().expect("two-zone run completes");
+    let batch = result.reports[0]
+        .batches()
+        .first()
+        .expect("one recorded batch");
+    let column = |name: &str| -> &Float64Array {
+        let index = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.name() == name)
+            .unwrap_or_else(|| panic!("recorded schema carries '{name}'"));
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap_or_else(|| panic!("column '{name}' is Float64"))
+    };
+    for row in 0..batch.num_rows() {
+        for legacy in [
+            "Scheduled Heating Setpoint (C)",
+            "Scheduled Cooling Setpoint (C)",
+            "Runtime Heating Setpoint (C)",
+            "Runtime Cooling Setpoint (C)",
+            "Unmet HVAC Load (C)",
+        ] {
+            assert!(
+                column(legacy).is_null(row),
+                "row {row}: multi-zone legacy '{legacy}' must stay null"
+            );
+        }
+        assert!(
+            column("Scheduled Heating Setpoint - Study (C)")
+                .value(row)
+                .is_finite(),
+            "row {row}: the served non-primary zone's per-zone setpoint populated"
+        );
+        assert!(
+            column("Scheduled Heating Setpoint - Living (C)")
+                .value(row)
+                .is_finite(),
+            "row {row}: the unserved conditioned zone's declared setpoint populated"
+        );
     }
 }

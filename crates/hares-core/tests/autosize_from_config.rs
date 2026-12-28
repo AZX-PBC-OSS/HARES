@@ -11,6 +11,10 @@ use hares_types::{ControlSignal, OperatingMode, telemetry_keys as tk};
 #[path = "../../../tests/support/fixture_start.rs"]
 mod fixture_start;
 
+#[path = "../../../tests/support/cz2a_geometry.rs"]
+mod cz2a_geometry;
+use cz2a_geometry::*;
+
 mod common;
 
 fn write_file(dir: &Path, name: &str, contents: &str) -> PathBuf {
@@ -1076,7 +1080,8 @@ warmup = "disabled"
 "#,
     )
     .expect("the multi-zone simulation config parses");
-    let manifest = r#"
+    let manifest = format!(
+        r#"
 schema_version = 1
 apportion_by_floor_area = true
 
@@ -1085,8 +1090,8 @@ key = "living"
 kind = "indoor"
 conditioning = "conditioned"
 display_name = "Living"
-floor_area_m2 = 55.0
-volume_m3 = 148.5
+floor_area_m2 = {CZ2A_THREE_ZONE_LIVING_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_LIVING_VOLUME_M3}
 heating_setpoint_c = 18.0
 cooling_setpoint_c = 22.0
 
@@ -1095,8 +1100,8 @@ key = "bedroom"
 kind = "indoor"
 conditioning = "conditioned"
 display_name = "Bedroom"
-floor_area_m2 = 38.322432
-volume_m3 = 103.470568
+floor_area_m2 = {CZ2A_THREE_ZONE_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_BEDROOM_VOLUME_M3}
 heating_setpoint_c = 24.0
 cooling_setpoint_c = 27.0
 
@@ -1105,8 +1110,8 @@ key = "sunroom"
 kind = "indoor"
 conditioning = "unconditioned"
 display_name = "Sunroom"
-floor_area_m2 = 18.161216
-volume_m3 = 49.035283
+floor_area_m2 = {CZ2A_THREE_ZONE_SUNROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_SUNROOM_VOLUME_M3}
 
 [[partitions]]
 id = "living-bedroom"
@@ -1166,7 +1171,8 @@ share = 0.3
 [[occupancy]]
 zone_key = "sunroom"
 share = 0.2
-"#;
+"#
+    );
     DwellingConfig {
         hpxml: InputSource::Text(std::sync::Arc::from(cz2a_two_system_autosize_xml())),
         schedule: Some(InputSource::Path(home.join("schedule.csv"))),

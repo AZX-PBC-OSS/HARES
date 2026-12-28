@@ -159,12 +159,24 @@ mod tests {
                 .thermal_solver()
                 .config()
                 .natural_ventilation
-                .is_none(),
+                .is_empty(),
             "fixed windows must leave natural ventilation unmodeled"
         );
-        dwelling
-            .clear_equipment()
-            .expect("clear must refresh caches");
+        // Remove every non-ventilation unit so no HVAC or internal-gain
+        // equipment influences the envelope. The whole-building ventilation
+        // fan stays: its declared rated flow and operating schedule are the
+        // HPXML mechanical-ventilation boundary this oracle validates.
+        let non_ventilation: Vec<String> = dwelling
+            .equipment()
+            .iter()
+            .filter(|eq| eq.descriptor().end_use != hares_types::EndUse::VENTILATION)
+            .map(|eq| eq.descriptor().name.clone())
+            .collect();
+        for name in non_ventilation {
+            dwelling
+                .remove_equipment(&name)
+                .expect("non-ventilation equipment removal must refresh caches");
+        }
         FreefloatRun {
             dwelling,
             n_steps,

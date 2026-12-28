@@ -1021,28 +1021,34 @@ impl Dwelling {
     /// Transfers the thermal envelope, humidity and fluid solver state and
     /// the prior electrical summary, and resets the clock to the start of
     /// the segment. The RNG, equipment and actor states are not restored:
-    /// the current equipment set was freshly built by
-    /// `DwellingBlueprint::build()` and already initialized via
-    /// `Equipment::init()`. The checkpoint's electrical service is validated
-    /// but the restoring dwelling's live service is kept, since the new
-    /// segment keeps its freshly built roster. The tariff evaluator's state
-    /// is not restored either (the clock resets to step 0; the segment
-    /// attaches its own tariff as assembly does). The checkpoint and recorder
-    /// lifecycle constraints are validated before anything changes, so on
-    /// error the dwelling is left as it was. The segment re-runs its steps
+    /// the target keeps its current equipment set and accumulated
+    /// equipment/RNG history. A freshly built target has already initialized
+    /// that equipment through `Equipment::init()`; a started or finished
+    /// target does not have that history reset. The checkpoint's electrical
+    /// service is validated but the restoring dwelling's live service is
+    /// kept, since the new segment keeps its current roster. The tariff
+    /// evaluator's state is not restored either (the clock resets to step 0;
+    /// the segment attaches its own tariff as assembly does). The checkpoint
+    /// and recorder lifecycle constraints are validated before anything
+    /// changes, so on error the dwelling is left as it was. The segment
+    /// re-runs its steps
     /// from the start, so a finished or started run's recorded result, `Memory`
     /// recorders, and metrics accumulator are reset cleanly for the rerun
     /// (already-started or published file/callback recorders fail closed
     /// without mutating dwelling state): the segment's own `finish()`
     /// finalises the re-run.
     ///
+    /// A started or finished target rerunning its segment installs its
+    /// current declared/construction ventilation roster (including live
+    /// equipment declarations installed by roster changes), not the prior
+    /// run's last-step dynamic ventilation flows.
+    ///
     /// Refused on a run that ended part way through a step: its equipment
     /// is half-stepped and this restore keeps it (`load_checkpoint` resumes
     /// such a run).
     pub fn restore_building_state(&mut self, cp: &DwellingCheckpoint) -> Result<()> {
         // The stage-rank scratch needs no invalidation here: the equipment
-        // set was freshly built by `DwellingBlueprint::build()` and is
-        // untouched by this restore, the buffer is not checkpoint state,
+        // set is untouched by this restore, the buffer is not checkpoint state,
         // and the next step's equipment phase clears it before its first
         // push (the field's doc carries the full proof).
         if let Some(ended) = &self.terminal_error {
@@ -1083,12 +1089,9 @@ impl Dwelling {
         // a failure still leaves the restore target unchanged. The thermal
         // solver restores once, and the environment's zones read that one
         // restore.
-        let fresh_roster = hares_envelope::VentilationRosterUpdate::from_solver_config(
-            self.thermal_solver.config(),
-        );
         let mut thermal_solver = self.restored_thermal_solver(cp)?;
         thermal_solver
-            .apply_ventilation_roster(fresh_roster)
+            .apply_ventilation_roster_ref(&self.declared_ventilation_roster)
             .map_err(|err| {
                 HaresError::Envelope(format!("restore fresh ventilation roster failed: {err}"))
             })?;

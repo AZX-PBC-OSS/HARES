@@ -54,7 +54,7 @@ fn manifest_multi_zone_dwelling_steps_with_live_interzone_exchange() {
 fn apportion_by_floor_area_materializes_explicit_load_and_occupancy_bindings() {
     use hares_core::Dwelling;
     let mut config = cz2a_config(4 * 3600, 900, None);
-    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(format!(
         r#"
 schema_version = 1
 apportion_by_floor_area = true
@@ -63,8 +63,8 @@ apportion_by_floor_area = true
 key = "living"
 kind = "indoor"
 conditioning = "conditioned"
-floor_area_m2 = 74.322432
-volume_m3 = 181.227817
+floor_area_m2 = {CZ2A_LIVING_AREA_M2}
+volume_m3 = {CZ2A_LIVING_VOLUME_M3}
 heating_setpoint_c = 20.0
 cooling_setpoint_c = 27.0
 
@@ -72,8 +72,8 @@ cooling_setpoint_c = 27.0
 key = "bedroom"
 kind = "indoor"
 conditioning = "conditioned"
-floor_area_m2 = 37.161216
-volume_m3 = 90.613909
+floor_area_m2 = {CZ2A_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_BEDROOM_VOLUME_M3}
 heating_setpoint_c = 20.0
 cooling_setpoint_c = 27.0
 
@@ -84,8 +84,8 @@ zone_key = "living"
 [[hvac_bindings]]
 equipment = "CoolingSystem1"
 zone_key = "living"
-"#,
-    )));
+"#
+    ))));
     let mut dwelling =
         Dwelling::from_config(config).expect("the apportioned multi-zone dwelling builds");
     let names: Vec<String> = dwelling
@@ -397,25 +397,25 @@ fn multi_zone_unbound_hvac_and_zero_exterior_basis_leakage_fail_closed() {
     use hares_core::{Dwelling, DwellingBlueprint};
     // Two conditioned zones with no manifest hvac_bindings fail closed.
     let mut unbound_hvac = cz2a_config(3600, 900, None);
-    unbound_hvac.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+    unbound_hvac.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(format!(
         r#"
 schema_version = 1
 [[zones]]
 key = "living"
 conditioning = "conditioned"
-floor_area_m2 = 74.322432
-volume_m3 = 181.227817
+floor_area_m2 = {CZ2A_LIVING_AREA_M2}
+volume_m3 = {CZ2A_LIVING_VOLUME_M3}
 heating_setpoint_c = 20.0
 cooling_setpoint_c = 27.0
 [[zones]]
 key = "bedroom"
 conditioning = "conditioned"
-floor_area_m2 = 37.161216
-volume_m3 = 90.613909
+floor_area_m2 = {CZ2A_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_BEDROOM_VOLUME_M3}
 heating_setpoint_c = 20.0
 cooling_setpoint_c = 27.0
-"#,
-    )));
+"#
+    ))));
     let err = DwellingBlueprint::from_config(unbound_hvac)
         .err()
         .expect("unbound multi-zone HVAC must fail closed");
@@ -727,7 +727,7 @@ fn apportionment_binds_single_instance_appliances_to_the_conditioned_host_regard
  {
     use hares_core::Dwelling;
     let mut config = cz2a_config(3600, 900, None);
-    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(format!(
         r#"schema_version = 1
 apportion_by_floor_area = true
 
@@ -735,15 +735,15 @@ apportion_by_floor_area = true
 key = "sunroom"
 kind = "indoor"
 conditioning = "unconditioned"
-floor_area_m2 = 37.161216
-volume_m3 = 90.613909
+floor_area_m2 = {CZ2A_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_BEDROOM_VOLUME_M3}
 
 [[zones]]
 key = "living"
 kind = "indoor"
 conditioning = "conditioned"
-floor_area_m2 = 74.322432
-volume_m3 = 181.227817
+floor_area_m2 = {CZ2A_LIVING_AREA_M2}
+volume_m3 = {CZ2A_LIVING_VOLUME_M3}
 heating_setpoint_c = 20.0
 cooling_setpoint_c = 27.0
 
@@ -760,8 +760,8 @@ zone_key = "living"
 [[hvac_bindings]]
 equipment = "CoolingSystem1"
 zone_key = "living"
-"#,
-    )));
+"#
+    ))));
     let dwelling = Dwelling::from_config(config).expect("the apportioned dwelling builds");
     let model = dwelling.resolved_model();
     let living = model
@@ -783,5 +783,177 @@ zone_key = "living"
         water_heater.descriptor().zone,
         Some(hares_types::ZoneId(1)),
         "the single-instance water heater binds to the conditioned host, not the first manifest zone"
+    );
+}
+
+#[test]
+fn manifest_geometry_overrides_reconcile_building_conditioned_totals() {
+    use hares_core::Dwelling;
+
+    // A one-zone explicit volume override reconciles the building totals and
+    // reaches the infiltration height estimate that reads the ceiling height.
+    let mut config = cz2a_config(3600, 900, None);
+    let xml = cz2a_xml_text();
+    let without_declared_height = xml.replace("<InfiltrationHeight>8.0</InfiltrationHeight>", "");
+    assert_ne!(without_declared_height, xml);
+    config.hpxml = InputSource::Text(std::sync::Arc::from(without_declared_height));
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 333.0
+"#,
+    )));
+    let dwelling = Dwelling::from_config(config).expect("the 333 m3 override dwelling builds");
+    let building = dwelling.blueprint().inputs().hpxml.building();
+    let expected_height = 333.0_f64 / 111.483648;
+    assert!((building.conditioned_volume_m3 - 333.0).abs() < 1e-6);
+    assert!((building.ceiling_height_m - expected_height).abs() < 1e-9);
+    let living = dwelling
+        .resolved_model()
+        .zones
+        .iter()
+        .find(|zone| zone.id.0 == 1)
+        .expect("zone 1 exists");
+    assert!((living.volume_m3 - 333.0).abs() < 1e-6);
+    assert_eq!(living.floor_area_m2, Some(111.483648));
+    let infiltration_height = dwelling
+        .resolved_model()
+        .infiltration
+        .height_m
+        .expect("the AIM-2 path records its infiltration height");
+    assert!(
+        (infiltration_height - expected_height).abs() < 1e-6,
+        "the infiltration height estimate reads the reconciled ceiling height: {infiltration_height}"
+    );
+
+    // Reclassifying the sunroom as unconditioned shrinks the derived
+    // conditioned totals to the living zone alone.
+    let split = Dwelling::from_config(multi_zone_manifest_config())
+        .expect("the living-sunroom split dwelling builds");
+    let split_building = split.blueprint().inputs().hpxml.building();
+    assert!((split_building.conditioned_volume_m3 - 181.227817).abs() < 1e-6);
+    assert!(
+        (split_building.ceiling_height_m - (181.227817 / 74.322432)).abs() < 1e-6,
+        "the derived ceiling height is the conditioned volume over the conditioned area"
+    );
+    assert!((split_building.ceiling_height_m - 2.4384).abs() < 1e-6);
+    let split_sunroom = split_building
+        .zones
+        .iter()
+        .find(|zone| zone.key == hares_types::ZoneKey::from("sunroom"))
+        .expect("the split carries a sunroom zone");
+    assert_eq!(
+        split_sunroom.conditioning,
+        hares_types::Conditioning::Unconditioned
+    );
+    let total_indoor_volume: f64 = split_building
+        .zones
+        .iter()
+        .filter(|zone| zone.kind == hares_types::SpaceKind::Indoor)
+        .filter_map(|zone| zone.volume_m3)
+        .sum();
+    assert!((total_indoor_volume - 271.841727).abs() < 1e-6);
+
+    // The canonical three-zone fixture derives the conditioned living and
+    // bedroom totals while the unconditioned sunroom stays out.
+    let three_zone = multizone_dwelling(1, false, Vec::new());
+    let three_building = three_zone.blueprint().inputs().hpxml.building();
+    assert!((three_building.conditioned_volume_m3 - 227.557418).abs() < 1e-6);
+    assert!((three_building.ceiling_height_m - 2.4384).abs() < 1e-6);
+    let three_indoor_volume: f64 = three_building
+        .zones
+        .iter()
+        .filter(|zone| zone.kind == hares_types::SpaceKind::Indoor)
+        .filter_map(|zone| zone.volume_m3)
+        .sum();
+    assert!((three_indoor_volume - 271.841727).abs() < 1e-6);
+}
+
+#[test]
+fn manifest_geometry_fails_closed_without_a_conditioned_indoor_zone() {
+    use hares_core::Dwelling;
+
+    let mut unconditioned_only = cz2a_config(3600, 900, None);
+    unconditioned_only.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "unconditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 271.841727
+"#,
+    )));
+    let err = Dwelling::from_config(unconditioned_only)
+        .err()
+        .expect("an unconditioned-only manifest must fail closed");
+    assert!(
+        err.to_string()
+            .contains("must declare at least one conditioned indoor zone"),
+        "the error names the missing conditioned indoor zone: {err}"
+    );
+
+    let mut no_indoor = cz2a_config(3600, 900, None);
+    no_indoor.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        r#"schema_version = 1
+
+[[zones]]
+key = "storage_attic"
+kind = "attic"
+conditioning = "unconditioned"
+floor_area_m2 = 20.0
+volume_m3 = 50.0
+"#,
+    )));
+    let err = Dwelling::from_config(no_indoor)
+        .err()
+        .expect("a non-empty manifest without an indoor zone must fail closed");
+    assert!(
+        err.to_string()
+            .contains("must declare at least one indoor zone"),
+        "the error names the missing indoor zone: {err}"
+    );
+}
+
+#[test]
+fn manifest_geometry_rejects_setpoints_on_unconditioned_indoor_zones_at_assembly() {
+    use hares_core::Dwelling;
+
+    let mut config = cz2a_config(3600, 900, None);
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 74.322432
+volume_m3 = 181.227817
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+floor_area_m2 = 37.161216
+volume_m3 = 90.613909
+heating_setpoint_c = 20.0
+"#,
+    )));
+    let err = Dwelling::from_config(config)
+        .err()
+        .expect("setpoints on an unconditioned indoor zone must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("sunroom")
+            && message.contains("heating_setpoint_c")
+            && message.contains("an unconditioned indoor zone"),
+        "the error names the zone, field, and unconditioned rule: {message}"
     );
 }

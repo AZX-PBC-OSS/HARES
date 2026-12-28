@@ -831,7 +831,7 @@ class TestMultiZoneMetrics:
         attic = metrics.zone_metrics["attic"]
         assert attic.comfort_hours is None
         assert attic.unmet_load_hours is None
-        assert metrics.zone_metrics["living"] == metrics.zone_metrics["living"]
+        assert metrics.zone_metrics["living"] != metrics.zone_metrics["attic"]
         assert metrics.zone_metrics["living"] != metrics.zone_metrics["sunroom"]
 
     def test_zone_temperatures_are_none_when_every_sample_is_null(self) -> None:
@@ -866,10 +866,37 @@ class TestMultiZoneMetrics:
         run_two, _ = self._simulate_multi_zone(verbosity=2)
         with pytest.raises(HaresSimulationError, match="verbosity 7") as excinfo:
             metrics_from_table(run_two.reports[0].arrow(), run_two.catalogue, 3600)
-        assert "zone" in str(excinfo.value)
+        message = str(excinfo.value)
+        for expected in (
+            "zone",
+            "conditioned zone 'living'",
+            "label 'Living'",
+            "heating",
+        ):
+            assert expected in message, f"the refusal names {expected!r}: {message}"
         run_seven, _ = self._simulate_multi_zone(verbosity=7)
         from_table = metrics_from_table(
             run_seven.reports[0].arrow(), run_seven.catalogue, 3600
         )
         assert from_table == run_seven.metrics
         assert "Some(" not in repr(from_table.zone_metrics["living"])
+
+    def test_multi_zone_frames_leave_the_legacy_setpoint_and_unmet_columns_null(
+        self,
+    ) -> None:
+        run, _ = self._simulate_multi_zone(verbosity=7)
+        frame = run.reports[0].table()
+        for column in (
+            "Scheduled Heating Setpoint (C)",
+            "Scheduled Cooling Setpoint (C)",
+            "Runtime Heating Setpoint (C)",
+            "Runtime Cooling Setpoint (C)",
+            "Unmet HVAC Load (C)",
+        ):
+            assert column in frame.columns, f"the frame carries the legacy {column} column"
+            assert frame[column].null_count() == frame.height, (
+                f"multi-zone frames leave the legacy {column} column null"
+            )
+        assert frame["Scheduled Heating Setpoint - Living (C)"].null_count() == 0
+        assert frame["Scheduled Cooling Setpoint - Living (C)"].null_count() == 0
+        assert frame["Temperature - Indoor (C)"].null_count() == 0

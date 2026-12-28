@@ -1250,10 +1250,30 @@ impl DwellingCheckpoint {
                     .add(pending);
             }
         }
+        let last_mixing = self
+            .thermal
+            .last_mixing
+            .iter()
+            .fold(0usize, |total, record| {
+                total.saturating_add(record.connection_id.len().saturating_add(260))
+            });
         estimate = estimate.add(
             thermal_scalar_element_count(&self.thermal)
                 .saturating_mul(17)
                 .saturating_add(self.thermal.last_coupling.len().saturating_mul(80))
+                .saturating_add(last_mixing)
+                .saturating_add(
+                    self.thermal
+                        .zone_ventilation_flow_m3_s
+                        .len()
+                        .saturating_mul(48),
+                )
+                .saturating_add(
+                    self.thermal
+                        .ideal_capacity_failure_counts
+                        .len()
+                        .saturating_mul(40),
+                )
                 .saturating_add(380),
         );
         estimate = estimate
@@ -1311,11 +1331,27 @@ impl DwellingCheckpoint {
                     .buffer
                     .len()
                     .saturating_mul(16);
+                let zone_inputs = metrics.plan.zone_inputs.iter().fold(0usize, |total, zone| {
+                    total.saturating_add(
+                        zone.zone_key
+                            .len()
+                            .saturating_add(zone.display_name.len())
+                            .saturating_add(1024),
+                    )
+                });
+                let zone_accumulators = metrics.accumulators.zone_accumulators.iter().fold(
+                    0usize,
+                    |total, accumulator| {
+                        total.saturating_add(accumulator.zone_key.len().saturating_add(1400))
+                    },
+                );
                 1300usize
                     .saturating_add(columns)
                     .saturating_add(energy)
                     .saturating_add(peaks)
                     .saturating_add(ring)
+                    .saturating_add(zone_inputs)
+                    .saturating_add(zone_accumulators)
             }
         });
         if self.reports.is_empty() {
@@ -1411,10 +1447,21 @@ impl DwellingCheckpoint {
             }
             estimate = estimate.add(1);
         }
+        let last_mixing = thermal.last_mixing.iter().fold(0usize, |total, record| {
+            total.saturating_add(record.connection_id.len().saturating_add(64))
+        });
         estimate = estimate.add(
             thermal_scalar_element_count(thermal)
                 .saturating_mul(8)
                 .saturating_add(thermal.last_coupling.len().saturating_mul(18))
+                .saturating_add(last_mixing)
+                .saturating_add(thermal.zone_ventilation_flow_m3_s.len().saturating_mul(20))
+                .saturating_add(
+                    thermal
+                        .ideal_capacity_failure_counts
+                        .len()
+                        .saturating_mul(20),
+                )
                 .saturating_add(64),
         );
         estimate = estimate
@@ -1479,11 +1526,27 @@ impl DwellingCheckpoint {
                     .buffer
                     .len()
                     .saturating_mul(8);
+                let zone_inputs = metrics.plan.zone_inputs.iter().fold(0usize, |total, zone| {
+                    total.saturating_add(
+                        zone.zone_key
+                            .len()
+                            .saturating_add(zone.display_name.len())
+                            .saturating_add(320),
+                    )
+                });
+                let zone_accumulators = metrics.accumulators.zone_accumulators.iter().fold(
+                    0usize,
+                    |total, accumulator| {
+                        total.saturating_add(accumulator.zone_key.len().saturating_add(260))
+                    },
+                );
                 200usize
                     .saturating_add(columns)
                     .saturating_add(energy)
                     .saturating_add(peaks)
                     .saturating_add(ring)
+                    .saturating_add(zone_inputs)
+                    .saturating_add(zone_accumulators)
             }
         });
         if self.reports.is_empty() {
@@ -3703,6 +3766,96 @@ occupancy = 0.0
         assert!(
             result.is_err(),
             "save() should return Err for a non-writable path, but returned Ok"
+        );
+    }
+
+    /// Both serialized-length estimates cover every multi-zone section the
+    /// checkpoint can carry, including the doorway mixing records, per-zone
+    /// ventilation flows, ideal-capacity failure counts, zone metric inputs
+    /// and zone accumulators.
+    #[test]
+    fn checkpoint_estimates_cover_every_multi_zone_section() {
+        let mut checkpoint = populated_checkpoint();
+        checkpoint.thermal.last_mixing = vec![
+            hares_envelope::MixingSnapshotRecord {
+                connection_id: "living-bedroom-arch".into(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                h_mix_w_k: 32.5,
+                mass_flow_kg_s: 0.0625,
+                volume_flow_m3_s: 0.052083333333333336,
+                open_fraction: 1.0,
+            },
+            hares_envelope::MixingSnapshotRecord {
+                connection_id: "bedroom-sunroom-door".into(),
+                from_zone: ZoneId(2),
+                to_zone: ZoneId(3),
+                h_mix_w_k: 12.0,
+                mass_flow_kg_s: 0.025,
+                volume_flow_m3_s: 0.020833333333333332,
+                open_fraction: 0.5,
+            },
+        ];
+        checkpoint.thermal.zone_ventilation_flow_m3_s =
+            vec![(ZoneId(1), 0.015625), (ZoneId(2), 0.0625)];
+        checkpoint.thermal.ideal_capacity_failure_counts = vec![(ZoneId(1), 2), (ZoneId(2), 1)];
+        let metrics = checkpoint
+            .metrics
+            .as_mut()
+            .expect("the populated checkpoint carries metrics");
+        let zone_input = |key: &str, display: &str, id: u16| hares_output::ZoneMetricInputs {
+            zone_key: key.to_string(),
+            display_name: display.to_string(),
+            zone_id: ZoneId(id),
+            floor_area_m2: 24.0,
+            is_conditioned: true,
+            served_by_hvac: true,
+            deadband_c: 0.0,
+            temperature_slot: 4,
+            heating: hares_output::AxisSetpointSnapshot {
+                scheduled_slot: Some(5),
+                runtime_slot: None,
+            },
+            cooling: hares_output::AxisSetpointSnapshot {
+                scheduled_slot: Some(6),
+                runtime_slot: None,
+            },
+            envelope: hares_output::ZoneEnvelopeSlots {
+                wall: Some(7),
+                ..hares_output::ZoneEnvelopeSlots::default()
+            },
+        };
+        metrics.plan.zone_inputs = vec![
+            zone_input("living", "Living", 1),
+            zone_input("bedroom", "Bedroom", 2),
+        ];
+        metrics.accumulators.zone_accumulators = vec![
+            hares_output::ZoneMetricAccumulatorSnapshot {
+                zone_key: "living".into(),
+                sum_temp_c: 42.5,
+                ..hares_output::ZoneMetricAccumulatorSnapshot::default()
+            },
+            hares_output::ZoneMetricAccumulatorSnapshot {
+                zone_key: "bedroom".into(),
+                sum_temp_c: 39.0,
+                ..hares_output::ZoneMetricAccumulatorSnapshot::default()
+            },
+        ];
+
+        let json = serde_json::to_vec(&checkpoint).expect("the checkpoint serializes to JSON");
+        let postcard = postcard::to_allocvec(&checkpoint)
+            .expect("the checkpoint serializes to postcard bytes");
+        assert!(
+            checkpoint.estimated_json_len() >= json.len(),
+            "JSON estimate {} must cover {} serialized bytes",
+            checkpoint.estimated_json_len(),
+            json.len()
+        );
+        assert!(
+            checkpoint.estimated_postcard_len() >= postcard.len(),
+            "postcard estimate {} must cover {} serialized bytes",
+            checkpoint.estimated_postcard_len(),
+            postcard.len()
         );
     }
 }

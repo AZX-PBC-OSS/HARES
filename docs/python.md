@@ -528,7 +528,13 @@ Mappings and inline text are validated through the same canonical
 schema versions, duplicate zones, dangling references, and non-finite
 geometry fail closed with `ValueError` (`HaresConfigError` for manifest
 parser and assembly errors); an inline or mapping manifest fails at
-construction, while a path is parsed with the dwelling's inputs.
+construction, while a path is parsed with the dwelling's inputs. Zone
+setpoints are accepted only on conditioned indoor zones, a non-empty manifest
+must declare at least one indoor zone, and the overlay is atomic so a rejected
+manifest leaves the building unchanged. On a successful overlay the building
+conditioned volume and ceiling height are derived from the conditioned indoor
+zones, so reclassifying an indoor zone as unconditioned shrinks the conditioned
+totals consumed by infiltration, autosizing, and height estimates.
 The `DwellingConfig.zone_manifest` getter reports the retained source
 (path, or `<content text>` for inline/mapping input).
 
@@ -572,12 +578,18 @@ columns are emitted from verbosity 7). Missing required columns raise a
 `HaresSimulationError` naming the zone, label, and minimum verbosity; a
 verbosity-7 report carries every required column and scores bit-identically
 to `RunResult.metrics`.
+On a multi-zone report the legacy building-wide `Scheduled Heating Setpoint
+(C)`, `Scheduled Cooling Setpoint (C)`, `Runtime Heating Setpoint (C)`,
+`Runtime Cooling Setpoint (C)`, and `Unmet HVAC Load (C)` columns are present
+but null; the per-zone setpoint columns (verbosity 7) and per-zone metrics are
+the multi-zone surface, while `Temperature - Indoor (C)` remains the
+conditioned-floor-area weighted mean of the conditioned indoor zones only.
 `RunMetrics.rows_with_partial_setpoint_data_fraction` is the fraction of
-rows where at least one scored setpoint chain/axis (the building-level chain
-or a conditioned zone's setpoint columns) carried valid but non-finite
-telemetry, counting each row once; it is `None` when no scored setpoint
-surface is configured (no building-level setpoints and no conditioned zone
-with setpoint columns).
+rows where at least one scored setpoint chain/axis carried valid but
+non-finite telemetry, counting each row once: the single-zone building-level
+chain when present, or on a multi-zone run only conditioned zones with
+declared setpoint columns (the legacy chain is ignored). It is `None` when no
+scored setpoint surface is configured.
 
 ## Ground-coupled foundations
 
@@ -1019,7 +1031,8 @@ full `save_checkpoint`/`restore_state` round trips, and a fully restored
 dwelling resumes the same trajectory as the continuous run.
 `restore_building_state` is deliberately different: it keeps the current
 equipment roster and its controller metadata instead of restoring equipment
-blobs, resets the building shell state, and clears the transient
+blobs, reinstalls the target's declared ventilation roster (rated flows, not
+last-step dynamics), resets the building shell state, and clears the transient
 non-addressable count. The six HVAC per-equipment checkpoint versions persist the controller and
 band fields; the current global `CHECKPOINT_VERSION` is `42`.
 
@@ -2011,7 +2024,10 @@ A full restore requires the same equipment roster and report/metrics layout;
 restored equipment may extend the live thermal and humidity port layout to
 match its checkpointed declarations. Reports must use memory destinations. The
 prior-segment `restore_building_state` keeps live equipment state and resets
-the clock to step 0 and is not a resume contract.
+the clock to step 0 and is not a resume contract; on a started or finished
+target it reinstalls the target's current declared ventilation roster (rated
+flows and declared shared physics, including live equipment changes), not the
+prior run's last-step dynamic flows.
 
 ## SteppableFleet
 

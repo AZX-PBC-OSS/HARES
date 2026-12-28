@@ -2083,6 +2083,12 @@ pub struct Dwelling {
     /// against this solver's geometry, so it is read through
     /// [`Self::thermal_solver`] and changed only by the dwelling.
     thermal_solver: ThermalSolver,
+    /// The target's current declared ventilation roster: initialized from the
+    /// assembled solver configuration and replaced when a live equipment
+    /// roster change installs a ventilation update. Non-serialized; steps
+    /// never mutate it, so `restore_building_state` on a started or finished
+    /// target reinstalls declared rated flows rather than last-step dynamics.
+    declared_ventilation_roster: hares_envelope::VentilationRosterUpdate,
     pub humidity_solver: HumiditySolver,
     pub electrical_solver: ElectricalSolver,
     pub fluid_solver: FluidSolver,
@@ -4237,6 +4243,8 @@ fn assemble_from_blueprint_with_seed(
         .collect();
 
     let initial_thermal_state = solvers.thermal.state_vector().to_vec();
+    let declared_ventilation_roster =
+        hares_envelope::VentilationRosterUpdate::from_solver_config(solvers.thermal.config());
     let initial_mains_temp_c = initial_env.weather.mains_temp_c;
 
     let zone_count = initial_env.zones.len();
@@ -4272,6 +4280,7 @@ fn assemble_from_blueprint_with_seed(
         equipment_id_by_name,
         next_equipment_id,
         thermal_solver: solvers.thermal,
+        declared_ventilation_roster,
         humidity_solver: solvers.humidity,
         electrical_solver: solvers.electrical,
         // The port tables, the fluid loop-type map, the recorder and the
@@ -10086,6 +10095,7 @@ destination = "memory"
             .skip(1)
             .map(|f| f.name().clone())
             .collect();
+        let multi_zone = dwelling.thermal_solver().is_multi_zone();
         dwelling.roster.recording.bindings = build_output_row_bindings(
             &bindings_schema,
             &hares_output::recording::build_output_column_index(&bindings_schema),
@@ -10094,6 +10104,7 @@ destination = "memory"
             &expected,
             dwelling.roster.bus_topology.buses(),
             dwelling.roster.bus_topology.components(),
+            multi_zone,
         )
         .expect("test helper: producer bindings must resolve against the frozen schema");
         dwelling
@@ -26450,6 +26461,7 @@ occupancy = 0.0
             .skip(1)
             .map(|f| f.name().clone())
             .collect();
+        let multi_zone = dwelling.thermal_solver().is_multi_zone();
         let bindings = build_output_row_bindings(
             &schema,
             &hares_output::recording::build_output_column_index(&schema),
@@ -26458,6 +26470,7 @@ occupancy = 0.0
             &expected,
             dwelling.roster.bus_topology.buses(),
             dwelling.roster.bus_topology.components(),
+            multi_zone,
         )
         .expect("bindings resolve");
 
@@ -26566,6 +26579,7 @@ occupancy = 0.0
             &hares_output::SchemaSurface::new(&schema),
         )
         .expect("plan builds");
+        let multi_zone = dwelling.thermal_solver().is_multi_zone();
         let bindings = build_output_row_bindings(
             &schema,
             &golden_columns,
@@ -26574,6 +26588,7 @@ occupancy = 0.0
             &golden_columns.keys().cloned().collect(),
             dwelling.roster.bus_topology.buses(),
             dwelling.roster.bus_topology.components(),
+            multi_zone,
         )
         .expect("bindings resolve");
 

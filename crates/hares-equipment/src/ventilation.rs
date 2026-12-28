@@ -1628,6 +1628,10 @@ impl Equipment for Ventilation {
         Some(self.effective_flow_rate_m3_s)
     }
 
+    fn declared_ventilation_flow_m3_s(&self) -> Option<f64> {
+        Some(self.flow_rate_m3_s)
+    }
+
     fn preview_effective_ventilation_flow_m3_s(
         &self,
         env: &EnvironmentState,
@@ -3204,6 +3208,67 @@ mod tests {
         assert!(registry.get("HRV").is_some());
         assert!(registry.get("ERV").is_some());
         assert!(registry.get("Ventilation Fan").is_some());
+    }
+
+    #[test]
+    fn declared_ventilation_flow_stays_rated_under_schedule_and_off() {
+        let e = env(0.0, 20.0);
+        let half_config = VentilationConfig {
+            hours_in_operation: Some(12.0),
+            sensible_effectiveness: Some(0.70),
+            latent_effectiveness: Some(0.0),
+            fan_power_w: Some(50.0),
+            ventilation_type: Some("hrv".to_string()),
+            balanced: None,
+            ..minimal_ventilation_config()
+        };
+        let cfg =
+            EquipmentConfig::from_typed("HRV-half".to_string(), "HRV".to_string(), half_config)
+                .unwrap();
+        let rated = 0.035_f64;
+        let mut hrv = Ventilation::new(cfg.clone());
+        hrv.init(&cfg, &e).expect("init");
+        assert_eq!(hrv.declared_ventilation_flow_m3_s(), Some(rated));
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step half");
+        let effective = hrv
+            .effective_ventilation_flow_m3_s()
+            .expect("the fan reports its effective flow");
+        assert!(
+            (effective - rated * 0.5).abs() < 1e-12,
+            "partial-hour operation halves the effective flow: {effective}"
+        );
+        assert_eq!(
+            hrv.declared_ventilation_flow_m3_s(),
+            Some(rated),
+            "the declared flow stays at the rated flow under a partial-hour schedule"
+        );
+
+        hrv.apply_control_unchecked(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        })
+        .expect("mode override off");
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step off");
+        assert_eq!(hrv.effective_ventilation_flow_m3_s(), Some(0.0));
+        assert_eq!(
+            hrv.declared_ventilation_flow_m3_s(),
+            Some(rated),
+            "the declared flow stays at the rated flow while the fan is off"
+        );
+
+        let detached = crate::DetachedEquipment::new(Box::new(hrv), Box::new(()));
+        assert_eq!(
+            detached.declared_ventilation_flow_m3_s(),
+            Some(rated),
+            "the detached roster wrapper forwards the rated declaration, not the stopped effective flow"
+        );
+        assert_eq!(detached.effective_ventilation_flow_m3_s(), Some(0.0));
     }
 
     #[test]

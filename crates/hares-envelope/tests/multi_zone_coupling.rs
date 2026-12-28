@@ -13,8 +13,8 @@ use hares_envelope::boundary_rc::{
     ZoneInput, assemble_building_rc, derive_zone_capacitances, skin_rad_coupling,
 };
 use hares_envelope::thermal_solver::{
-    BoundaryCategory, DoorwayConfig, DoorwayOpenFraction, ExteriorSurfaceInfo, InfiltrationMethod,
-    NaturalVentilationConfig,
+    BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction, DrivingTemp,
+    ExteriorSurfaceInfo, InfiltrationMethod, NaturalVentilationConfig,
 };
 use hares_envelope::{
     HumiditySolver, HumiditySolverConfig, IdealCapacityRequest, InteriorLwrMethod,
@@ -384,6 +384,80 @@ fn test_two_zone_coupled_wall_heat_direction() {
     assert!(
         t2_after < t1_init,
         "zone 2 must remain below zone 1 initial: t2={t2_after}, t1_init={t1_init}"
+    );
+}
+
+#[test]
+fn interzone_partition_convection_is_not_reported_as_internal_mass() {
+    let t1_init = 25.0;
+    let t2_init = 15.0;
+    let outdoor = 10.0;
+    let env = two_zone_env(t1_init, t2_init, outdoor);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        boundary_diagnostics: vec![
+            BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZONE1,
+                ua_w_k: 32.0,
+                driving_temp: DrivingTemp::Zone(ZONE2),
+                category: BoundaryCategory::InterzonePartition,
+                surface_id: None,
+            },
+            BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZONE2,
+                ua_w_k: 32.0,
+                driving_temp: DrivingTemp::Zone(ZONE1),
+                category: BoundaryCategory::InterzonePartition,
+                surface_id: None,
+            },
+        ],
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, t1_init, config);
+    let mut snap = solver.snapshot_state();
+    snap.x[1] = t2_init;
+    solver.restore_state(&snap).expect("restore must succeed");
+
+    let ports = two_zone_ports();
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .expect("partition-only step resolves");
+
+    let gains = solver.component_gains();
+    let zone1 = gains
+        .by_zone
+        .iter()
+        .find(|(id, _)| *id == ZONE1)
+        .map(|(_, g)| g)
+        .expect("zone 1 gains present");
+    let zone2 = gains
+        .by_zone
+        .iter()
+        .find(|(id, _)| *id == ZONE2)
+        .map(|(_, g)| g)
+        .expect("zone 2 gains present");
+    assert_eq!(
+        gains.internal_mass_heat_gain_w, 0.0,
+        "inter-zone partition flux must not be reported in aggregate internal mass heat gain"
+    );
+    assert_eq!(
+        zone1.internal_mass_heat_gain_w, 0.0,
+        "inter-zone partition flux must not be reported in zone 1 internal mass heat gain"
+    );
+    assert_eq!(
+        zone2.internal_mass_heat_gain_w, 0.0,
+        "inter-zone partition flux must not be reported in zone 2 internal mass heat gain"
+    );
+    assert!(
+        zone1.interzone_partition_heat_gain_w < 0.0,
+        "hot zone 1 must lose heat through the inter-zone partition: {}",
+        zone1.interzone_partition_heat_gain_w
+    );
+    assert!(
+        zone2.interzone_partition_heat_gain_w > 0.0,
+        "cold zone 2 must gain heat through the inter-zone partition: {}",
+        zone2.interzone_partition_heat_gain_w
     );
 }
 

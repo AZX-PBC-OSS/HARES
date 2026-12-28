@@ -524,6 +524,22 @@ def test_gshp_wrappers_validate_build_and_step(
         assert active_samples[0]["pump_power_kw"] > 0.0
 
 
+def test_multizone_fixture_manifest_geometry_matches_canonical_ceiling_height() -> None:
+    """The Python multi-zone fixture zones obey the canonical cz2a geometry."""
+    zones = multizone_manifest().get("zones")
+    assert zones, "the fixture manifest declares zones"
+    for zone in zones:
+        area = zone.get("floor_area_m2")
+        volume = zone.get("volume_m3")
+        assert area is not None and volume is not None, (
+            f"{zone['key']}: the fixture zone declares floor area and volume"
+        )
+        expected = area * 2.4384
+        assert abs(volume - expected) <= 1e-3 * max(expected, volume), (
+            f"{zone['key']}: volume {volume} must match area {area} * 2.4384 = {expected}"
+        )
+
+
 def test_blueprint_from_hpxml_zone_manifest_builds_the_same_multi_zone_home() -> None:
     """``DwellingBlueprint.from_hpxml`` accepts an inline or mapping manifest
     and its built dwelling exposes the same zone read-back and step keys."""

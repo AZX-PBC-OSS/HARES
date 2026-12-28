@@ -654,7 +654,7 @@ occupancy = 0.0
     let from_table = metrics_from_table(&batches, &catalogue, Duration::seconds(3600), None)
         .expect("the multi-zone run's own table scores");
     assert_run_metrics_bitwise_equal(
-        &RunMetrics::from(from_table),
+        &RunMetrics::from(from_table.clone()),
         in_run,
         "the table feed scores the multi-zone run's own metrics",
     );
@@ -766,7 +766,7 @@ occupancy = 0.0
             }
         })
         .collect();
-    let partial_batch = RecordBatch::try_new(batch_schema, partial_columns)
+    let partial_batch = RecordBatch::try_new(batch_schema.clone(), partial_columns)
         .expect("the partial-setpoint batch builds");
     let partial_metrics =
         metrics_from_table(&[partial_batch], &catalogue, Duration::seconds(3600), None)
@@ -774,6 +774,45 @@ occupancy = 0.0
     assert_eq!(
         partial_metrics.rows_with_partial_setpoint_data_fraction,
         Some(0.5)
+    );
+
+    // Synthetic non-null legacy setpoint/unmet columns, including a legacy
+    // NaN cell, must not affect the scored per-zone metrics or the partial
+    // row count: the multi-zone plan ignores the legacy building-level chain.
+    let rows = batch.num_rows();
+    let legacy_names = [
+        "Scheduled Heating Setpoint (C)",
+        "Scheduled Cooling Setpoint (C)",
+        "Runtime Heating Setpoint (C)",
+        "Runtime Cooling Setpoint (C)",
+        "Unmet HVAC Load (C)",
+    ];
+    let legacy_columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            let name = batch_schema.field(index).name();
+            if legacy_names.contains(&name.as_str()) {
+                let mut values = vec![999.0; rows];
+                if name == "Runtime Heating Setpoint (C)" && rows > 0 {
+                    values[0] = f64::NAN;
+                }
+                Arc::new(Float64Array::from(values)) as ArrayRef
+            } else {
+                column.clone()
+            }
+        })
+        .collect();
+    let legacy_batch = RecordBatch::try_new(batch_schema.clone(), legacy_columns)
+        .expect("the legacy-overridden batch builds");
+    let legacy_metrics =
+        metrics_from_table(&[legacy_batch], &catalogue, Duration::seconds(3600), None)
+            .expect("synthetic legacy columns are ignored on a multi-zone table");
+    assert_run_metrics_bitwise_equal(
+        &RunMetrics::from(legacy_metrics),
+        &RunMetrics::from(from_table),
+        "synthetic legacy setpoint/unmet values including NaN must not move the scored per-zone metrics",
     );
 }
 
@@ -1432,8 +1471,11 @@ occupancy = 0.0
     assert!(
         matches!(err, MetricsError::MissingRequiredColumn(_))
             && message.contains("verbosity 7")
-            && message.contains("zone"),
-        "the refusal names the zone and minimum verbosity: {message}"
+            && message.contains("zone")
+            && message.contains("conditioned zone 'living'")
+            && message.contains("label 'Living'")
+            && message.contains("heating"),
+        "the refusal names the zone key, label, axis, and minimum verbosity: {message}"
     );
 
     let (catalogue, batches, in_run) = run(7);

@@ -3134,6 +3134,7 @@ impl Dwelling {
             &expected_columns,
             topology.buses(),
             topology.components(),
+            self.thermal_solver.is_multi_zone(),
         )?;
         let envelope_columns = build_envelope_columns(&column_index);
 
@@ -3270,6 +3271,7 @@ impl Dwelling {
             &expected_columns,
             topology.buses(),
             topology.components(),
+            self.thermal_solver.is_multi_zone(),
         )?;
         let metrics_calculator = match self.metrics_calculator.as_ref() {
             Some(calculator) => {
@@ -3368,8 +3370,9 @@ impl Dwelling {
             .checked_add(1)
             .expect("roster epoch overflow is unreachable in a simulation");
         if let Some(update) = plan.ventilation_roster {
+            self.declared_ventilation_roster = update;
             self.thermal_solver
-                .apply_ventilation_roster(update)
+                .apply_ventilation_roster_ref(&self.declared_ventilation_roster)
                 .expect("roster planning preflighted the live ventilation roster update");
         }
         // Every roster change funnels here (add, remove, replace, actor

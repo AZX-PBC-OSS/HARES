@@ -46,7 +46,8 @@ pub fn apply_zone_manifest(
                 .to_string(),
         ));
     }
-    let old_indoor: Vec<Zone> = building
+    let mut staged = building.clone();
+    let old_indoor: Vec<Zone> = staged
         .zones
         .iter()
         .filter(|zone| zone.kind == SpaceKind::Indoor)
@@ -101,7 +102,7 @@ pub fn apply_zone_manifest(
     // zones before mutating the building: overwriting one would detach the
     // legacy envelope boundaries referencing that key.
     for mz in &manifest.zones {
-        if let Some(retained) = building
+        if let Some(retained) = staged
             .zones
             .iter()
             .find(|zone| zone.kind != SpaceKind::Indoor && zone.key == mz.key)
@@ -144,7 +145,7 @@ pub fn apply_zone_manifest(
             .or(inherited_height)
             .or_else(|| inherited_volume.map(|volume| volume / floor_area))
             .or_else(|| {
-                (mz.conditioning == Conditioning::Conditioned).then_some(building.ceiling_height_m)
+                (mz.conditioning == Conditioning::Conditioned).then_some(staged.ceiling_height_m)
             });
         let volume = mz
             .volume_m3
@@ -226,12 +227,12 @@ pub fn apply_zone_manifest(
     // Remap Manual J design inputs through the overlay identity mapping
     // before mutating the building; an incompatible overlay fails closed.
     let remapped_manual_j =
-        remap_manual_j_inputs(&old_indoor, &new_zones, &building.space_manual_j_inputs)?;
+        remap_manual_j_inputs(&old_indoor, &new_zones, &staged.space_manual_j_inputs)?;
 
     // Retain non-indoor zones and append the manifest's indoor zones.
-    building.zones.retain(|zone| zone.kind != SpaceKind::Indoor);
-    building.zones.extend(new_zones);
-    building.zones.sort_by(|a, b| {
+    staged.zones.retain(|zone| zone.kind != SpaceKind::Indoor);
+    staged.zones.extend(new_zones);
+    staged.zones.sort_by(|a, b| {
         zone_sort_key(a)
             .cmp(&zone_sort_key(b))
             .then_with(|| a.key.cmp(&b.key))
@@ -249,15 +250,15 @@ pub fn apply_zone_manifest(
             *key = host_key.clone();
         }
     };
-    for boundary in &mut building.boundaries {
+    for boundary in &mut staged.boundaries {
         remap(&mut boundary.interior);
         remap(&mut boundary.exterior);
     }
     // Recompute attached wall ids on the new zones from the remapped boundaries.
-    for zone in &mut building.zones {
+    for zone in &mut staged.zones {
         zone.attached_wall_ids.clear();
     }
-    for boundary in &building.boundaries {
+    for boundary in &staged.boundaries {
         if !matches!(
             boundary.boundary_type,
             BoundaryType::Wall | BoundaryType::FoundationWall
@@ -266,7 +267,7 @@ pub fn apply_zone_manifest(
         }
         for endpoint in [&boundary.interior, &boundary.exterior] {
             if let Some(key) = endpoint.as_modelled_key()
-                && let Some(zone) = building.zones.iter_mut().find(|zone| zone.key == *key)
+                && let Some(zone) = staged.zones.iter_mut().find(|zone| zone.key == *key)
                 && !zone.attached_wall_ids.iter().any(|id| id == &boundary.id)
             {
                 zone.attached_wall_ids.push(boundary.id.clone());
@@ -277,24 +278,24 @@ pub fn apply_zone_manifest(
     // Remove the auto-generated partition-mass and furniture boundaries so
     // they can be regenerated against the manifest's zones, explicit
     // partitions, and residual partition-mass areas.
-    let had_generated_partition = building
+    let had_generated_partition = staged
         .boundaries
         .iter()
         .any(is_generated_partition_mass_boundary);
-    let had_generated_furniture = building
+    let had_generated_furniture = staged
         .boundaries
         .iter()
         .any(is_generated_furniture_boundary);
-    building
+    staged
         .boundaries
         .retain(|boundary| !is_generated_partition_mass_boundary(boundary));
-    building
+    staged
         .boundaries
         .retain(|boundary| !is_generated_furniture_boundary(boundary));
 
     // Explicit inter-zone partitions become two-sided Wall boundaries.
     let mut existing_ids: std::collections::BTreeSet<String> =
-        building.boundaries.iter().map(|b| b.id.clone()).collect();
+        staged.boundaries.iter().map(|b| b.id.clone()).collect();
     for (index, partition) in manifest.partitions.iter().enumerate() {
         let id = match &partition.id {
             Some(id) if !id.trim().is_empty() => id.clone(),
@@ -338,7 +339,7 @@ pub fn apply_zone_manifest(
                 .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
                 .collect()
         };
-        building.boundaries.push(Boundary {
+        staged.boundaries.push(Boundary {
             id,
             boundary_type: BoundaryType::Wall,
             area_m2: partition.area_m2,
@@ -384,7 +385,7 @@ pub fn apply_zone_manifest(
         .zones
         .iter()
         .any(|zone| zone.residual_partition_mass_area_m2.is_some());
-    let hpxml_enclosure = building
+    let hpxml_enclosure = staged
         .details_xml
         .path(&[&crate::hpxml::elements::ENCLOSURE])
         .is_some();
@@ -392,7 +393,7 @@ pub fn apply_zone_manifest(
         || manifest_has_residual
         || (hpxml_enclosure && !manifest.partitions.is_empty())
     {
-        let conditioned_area: f64 = building
+        let conditioned_area: f64 = staged
             .zones
             .iter()
             .filter(|zone| {
@@ -402,12 +403,12 @@ pub fn apply_zone_manifest(
             .sum();
         let budget = if conditioned_area > 0.0 {
             let partition = crate::hpxml::partition_wall_mass::parse_partition_wall_mass(
-                &building.details_xml,
+                &staged.details_xml,
                 existing_indoor_area.max(conditioned_area),
             )
             .map_err(|err| HaresError::Dwelling(format!("partition wall mass: {err}")))?;
             if let Some(warning) = partition.warning {
-                building.parse_warnings.push(warning);
+                staged.parse_warnings.push(warning);
             }
             (partition.area_m2 > 0.0).then_some(crate::hpxml::thermal_mass::PartitionMassBudget {
                 area_m2: partition.area_m2,
@@ -417,15 +418,15 @@ pub fn apply_zone_manifest(
             None
         };
         let generated = crate::hpxml::thermal_mass::generate_partition_wall_mass_boundaries(
-            &building.zones,
-            &building.boundaries,
+            &staged.zones,
+            &staged.boundaries,
             budget,
         )
         .map_err(|err| HaresError::Dwelling(format!("partition wall mass: {err}")))?;
-        building.boundaries.extend(generated);
+        staged.boundaries.extend(generated);
     }
     if had_generated_furniture {
-        let furniture_fraction = building
+        let furniture_fraction = staged
             .details_xml
             .path(&[
                 &crate::hpxml::elements::ENCLOSURE,
@@ -437,15 +438,15 @@ pub fn apply_zone_manifest(
             .transpose()
             .map_err(|err| HaresError::Dwelling(format!("furniture mass: {err}")))?;
         let generated = crate::hpxml::thermal_mass::generate_furniture_boundaries(
-            &building.zones,
+            &staged.zones,
             furniture_fraction,
         );
-        building.boundaries.extend(generated);
+        staged.boundaries.extend(generated);
     }
 
     // Explicit doorways record the runtime buoyancy connections and link
     // constant-open doorways to their conductive Door boundary.
-    building.doorways.clear();
+    staged.doorways.clear();
     let mut linked_doors = std::collections::BTreeSet::new();
     for doorway in &manifest.doorways {
         if let Some(fraction) = doorway.open_fraction
@@ -457,7 +458,7 @@ pub fn apply_zone_manifest(
                     doorway.connection_id, door_id
                 )));
             }
-            let door = building
+            let door = staged
                 .boundaries
                 .iter_mut()
                 .find(|boundary| boundary.id == door_id)
@@ -512,7 +513,7 @@ pub fn apply_zone_manifest(
                 }
             }
         };
-        building.doorways.push(Doorway {
+        staged.doorways.push(Doorway {
             connection_id: doorway.connection_id.clone(),
             zone_a: doorway.zone_a.clone(),
             zone_b: doorway.zone_b.clone(),
@@ -524,9 +525,43 @@ pub fn apply_zone_manifest(
             sizing_open_fraction: doorway.sizing_open_fraction,
         });
     }
-    building.occupancy_bindings = manifest.resolved_occupancy()?;
-    building.space_manual_j_inputs = remapped_manual_j;
-    building.has_zone_manifest = true;
+    let occupancy_bindings = manifest.resolved_occupancy()?;
+    let conditioned_zones: Vec<&Zone> = staged
+        .zones
+        .iter()
+        .filter(|zone| {
+            zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+        })
+        .collect();
+    if conditioned_zones.is_empty() {
+        return Err(HaresError::Dwelling(
+            "zone manifest must declare at least one conditioned indoor zone to derive the building conditioned volume and ceiling height"
+                .to_string(),
+        ));
+    }
+    let conditioned_floor_area: f64 = conditioned_zones
+        .iter()
+        .filter_map(|zone| zone.floor_area_m2)
+        .sum();
+    let conditioned_volume: f64 = conditioned_zones
+        .iter()
+        .filter_map(|zone| zone.volume_m3)
+        .sum();
+    if !conditioned_floor_area.is_finite()
+        || conditioned_floor_area <= 0.0
+        || !conditioned_volume.is_finite()
+        || conditioned_volume <= 0.0
+    {
+        return Err(HaresError::Dwelling(format!(
+            "zone manifest derived conditioned building geometry is invalid (conditioned volume {conditioned_volume} m3, conditioned floor area {conditioned_floor_area} m2); conditioned indoor zones need finite positive geometry"
+        )));
+    }
+    staged.conditioned_volume_m3 = conditioned_volume;
+    staged.ceiling_height_m = conditioned_volume / conditioned_floor_area;
+    staged.occupancy_bindings = occupancy_bindings;
+    staged.space_manual_j_inputs = remapped_manual_j;
+    staged.has_zone_manifest = true;
+    *building = staged;
     Ok(())
 }
 

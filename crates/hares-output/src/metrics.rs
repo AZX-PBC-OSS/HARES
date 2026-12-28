@@ -537,10 +537,11 @@ pub struct SimulationMetrics {
     /// Fraction of rows that carried a valid but non-finite (NaN or
     /// infinite) setpoint value, so one axis could not be resolved and was
     /// scored on the remaining axes only. A row counts once when any scored
-    /// setpoint surface (the building-level chain or a conditioned zone's
-    /// setpoint columns) carried partial telemetry. `None` when no scored
-    /// setpoint surface is configured (no building-level setpoints and no
-    /// conditioned zone with setpoint columns).
+    /// setpoint surface carried partial telemetry: on a single-zone run the
+    /// building-level chain when present, and on a multi-zone run only
+    /// conditioned zones with declared per-zone setpoint columns (the legacy
+    /// building-level chain is ignored). `None` when no scored setpoint
+    /// surface is configured.
     pub rows_with_partial_setpoint_data_fraction: Option<f64>,
     /// Actual simulation duration in hours as computed from accumulated rows.
     pub simulation_duration_hours: f64,
@@ -1253,6 +1254,8 @@ pub struct MetricsPlanSnapshot {
     pub grid_power_slot: usize,
     pub pv_power_slot: Option<usize>,
     pub end_use_columns: Vec<(String, usize)>,
+    /// The legacy building-level setpoint chain, scored only on single-zone
+    /// runs (multi-zone runs score conditioned zones with setpoint columns).
     pub setpoints: Option<MetricsSetpointSnapshot>,
     pub window_solar_w_slot: Option<usize>,
     pub infiltration_w_slot: Option<usize>,
@@ -1333,7 +1336,9 @@ pub struct MetricsAccumulatorsSnapshot {
     pub battery_energy_out_j: f64,
     pub total_row_count: u64,
     /// Rows where at least one scored setpoint chain/axis carried partial
-    /// (valid but non-finite) telemetry; counted once per row.
+    /// (valid but non-finite) telemetry; counted once per row. Scored chains
+    /// are the single-zone building-level chain when present, or multi-zone
+    /// conditioned zones with declared setpoint columns only.
     pub setpoint_partial_row_count: u64,
     pub saw_setpoint_value: bool,
     pub nan_step_count: u64,
@@ -2286,7 +2291,9 @@ impl MetricsCalculator {
             }
         }
 
-        if let Some(inputs) = &self.plan.setpoints {
+        if self.plan.zone_inputs.is_empty()
+            && let Some(inputs) = &self.plan.setpoints
+        {
             let heating_runtime = read_axis_slot(values, inputs.heating.runtime_slot);
             let heating_scheduled = read_axis_slot(values, inputs.heating.scheduled_slot);
             let cooling_runtime = read_axis_slot(values, inputs.cooling.runtime_slot);
@@ -2623,12 +2630,14 @@ impl MetricsCalculator {
             }
         });
 
-        let has_scored_setpoint_surface = self.plan.setpoints.is_some()
-            || self
-                .plan
+        let has_scored_setpoint_surface = if self.plan.zone_inputs.is_empty() {
+            self.plan.setpoints.is_some()
+        } else {
+            self.plan
                 .zone_inputs
                 .iter()
-                .any(|zone| zone.is_conditioned && zone_has_setpoint_columns(zone));
+                .any(|zone| zone.is_conditioned && zone_has_setpoint_columns(zone))
+        };
         let rows_with_partial_setpoint_data_fraction = has_scored_setpoint_surface.then(|| {
             if self.total_row_count > 0 {
                 self.setpoint_partial_row_count as f64 / self.total_row_count as f64
@@ -2829,12 +2838,9 @@ impl MetricsCalculator {
                 } else {
                     (None, None, None)
                 };
-                let has_setpoint_columns = zone.heating.scheduled_slot.is_some()
-                    || zone.heating.runtime_slot.is_some()
-                    || zone.cooling.scheduled_slot.is_some()
-                    || zone.cooling.runtime_slot.is_some();
-                let score_comfort =
-                    zone.is_conditioned && has_setpoint_columns && accumulator.saw_setpoint_value;
+                let score_comfort = zone.is_conditioned
+                    && zone_has_setpoint_columns(zone)
+                    && accumulator.saw_setpoint_value;
                 let comfort_hours =
                     score_comfort.then_some(accumulator.comfort_step_count * self.timestep_h);
                 let unmet_load_hours =
@@ -7334,7 +7340,7 @@ mod tests {
     }
 
     #[test]
-    fn legacy_and_zone_partial_on_the_same_row_count_once() {
+    fn multi_zone_ignores_legacy_partial_rows_and_counts_zone_partial_rows() {
         let specs = zone_metric_test_specs();
         let mut available: Vec<String> = vec![
             TOTAL_ELECTRIC_POWER_KW.to_string(),
@@ -7361,7 +7367,7 @@ mod tests {
         row[7] = f64::NAN;
         row[8] = 20.0;
         row[9] = 24.0;
-        row[10] = f64::NAN;
+        row[10] = 20.0;
         row[11] = 24.0;
         calculator.accumulate_row(&row).unwrap();
         assert_eq!(
@@ -7369,11 +7375,127 @@ mod tests {
                 .snapshot()
                 .accumulators
                 .setpoint_partial_row_count,
+            0,
+            "a multi-zone plan ignores the legacy building-level chain entirely"
+        );
+
+        let mut zone_partial = vec![0.0; available.len()];
+        zone_partial[0] = 1.0;
+        zone_partial[1] = 21.0;
+        zone_partial[2] = 20.0;
+        zone_partial[3] = 24.0;
+        zone_partial[4] = 0.0;
+        zone_partial[5] = 21.0;
+        zone_partial[6] = 22.0;
+        zone_partial[7] = 20.0;
+        zone_partial[8] = 20.0;
+        zone_partial[9] = 24.0;
+        zone_partial[10] = f64::NAN;
+        zone_partial[11] = 24.0;
+        calculator.accumulate_row(&zone_partial).unwrap();
+        assert_eq!(
+            calculator
+                .snapshot()
+                .accumulators
+                .setpoint_partial_row_count,
             1,
-            "one row with partial legacy and zone axes counts once"
+            "a multi-zone row with a partial conditioned-zone axis counts once"
         );
         let metrics = calculator.finish().unwrap();
-        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(1.0));
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.5));
+    }
+
+    #[test]
+    fn zone_setpoint_column_shapes_match_finish_scoring() {
+        let shapes: [(&str, Vec<&str>, bool, bool, bool); 5] = [
+            (
+                "scheduled",
+                vec![
+                    "Scheduled Heating Setpoint - Living (C)",
+                    "Scheduled Cooling Setpoint - Living (C)",
+                ],
+                true,
+                true,
+                true,
+            ),
+            (
+                "runtime",
+                vec![
+                    "Runtime Heating Setpoint - Living (C)",
+                    "Runtime Cooling Setpoint - Living (C)",
+                ],
+                true,
+                true,
+                true,
+            ),
+            (
+                "heating-only",
+                vec!["Scheduled Heating Setpoint - Living (C)"],
+                true,
+                false,
+                true,
+            ),
+            (
+                "cooling-only",
+                vec!["Runtime Cooling Setpoint - Living (C)"],
+                false,
+                true,
+                true,
+            ),
+            ("none", Vec::new(), false, false, false),
+        ];
+        for (label, extra_columns, has_heating, has_cooling, expected) in shapes {
+            let specs = vec![ZoneMetricSpec {
+                zone_key: "living".to_string(),
+                display_name: "Living".to_string(),
+                zone_id: ZoneId(1),
+                floor_area_m2: 100.0,
+                is_conditioned: true,
+                served_by_hvac: true,
+                has_heating_setpoint: has_heating,
+                has_cooling_setpoint: has_cooling,
+            }];
+            let mut available: Vec<String> = vec![
+                TOTAL_ELECTRIC_POWER_KW.to_string(),
+                "Temperature - Living (C)".to_string(),
+            ];
+            available.extend(extra_columns.into_iter().map(str::to_string));
+            let plan =
+                MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                    .unwrap_or_else(|err| panic!("{label}: the plan builds: {err}"));
+            let zone = &plan.zone_inputs[0];
+            assert_eq!(
+                zone_has_setpoint_columns(zone),
+                expected,
+                "{label}: the shared helper reports whether the zone carries any setpoint slot"
+            );
+            let slots = (
+                zone.temperature_slot,
+                zone.heating.scheduled_slot,
+                zone.heating.runtime_slot,
+                zone.cooling.scheduled_slot,
+                zone.cooling.runtime_slot,
+            );
+            let mut calculator = MetricsCalculator::new(plan, 3600, &test_config(Some(0.0)))
+                .expect("calculator builds");
+            let mut row = vec![0.0; available.len()];
+            row[0] = 1.0;
+            row[slots.0] = 21.0;
+            if let Some(slot) = slots.1.or(slots.2) {
+                row[slot] = 20.0;
+            }
+            if let Some(slot) = slots.3.or(slots.4) {
+                row[slot] = 24.0;
+            }
+            calculator.accumulate_row(&row).expect("row accumulates");
+            let metrics = calculator.finish().expect("metrics finish");
+            let living = metrics.zone_metrics.get("living").expect("living metrics");
+            assert_eq!(
+                living.comfort_hours.is_some(),
+                expected,
+                "{label}: finish scores a conditioned zone exactly when the helper finds setpoint columns"
+            );
+        }
     }
 
     #[test]

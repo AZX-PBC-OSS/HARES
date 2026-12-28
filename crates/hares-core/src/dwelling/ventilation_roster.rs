@@ -15,8 +15,8 @@ use hares_envelope::ThermalSolverConfig;
 /// The one fan's roster identity and solver-wide ventilation physics.
 pub(super) type FanRosterEntry = (String, ZoneId, VentilationRosterPhysics);
 
-/// The live fan identity, zone, shared physics, and last effective flow used
-/// to detect roster changes and reconcile the envelope at the same commit.
+/// The live fan identity, zone, shared physics, and declared flow used to
+/// detect roster changes and reconcile the envelope at the same commit.
 pub(super) type FanRosterSignature = Vec<(String, ZoneId, VentilationRosterPhysics, f64)>;
 
 /// Validate the complete multi-zone fan roster: at most one fan per zone,
@@ -62,7 +62,9 @@ pub(super) fn signature(
         .iter()
         .filter_map(|equipment| {
             let physics = equipment.ventilation_roster_physics()?;
-            let flow = equipment.effective_ventilation_flow_m3_s()?;
+            let flow = equipment
+                .declared_ventilation_flow_m3_s()
+                .or_else(|| equipment.effective_ventilation_flow_m3_s())?;
             let descriptor = equipment.descriptor();
             Some((
                 descriptor.name.clone(),

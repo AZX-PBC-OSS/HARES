@@ -1473,6 +1473,15 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Returns the ventilation device's declared rated forced flow (m³/s),
+    /// independent of schedule fraction, bypass, and defrost derating.
+    /// Equipment families without a separate rated declaration fall back to
+    /// [`Self::effective_ventilation_flow_m3_s`]. `None` for non-ventilation
+    /// equipment.
+    fn declared_ventilation_flow_m3_s(&self) -> Option<f64> {
+        self.effective_ventilation_flow_m3_s()
+    }
+
     /// Read-only preview of the ventilation device's effective forced flow
     /// for `env` under its current control state. The dwelling reads this
     /// before preparing ideal HVAC capacity so the duct airflow context uses

@@ -331,6 +331,31 @@ impl ZoneManifest {
                         )));
                     }
                 }
+                for (field, present) in [
+                    ("heating_setpoint_c", zone.heating_setpoint_c.is_some()),
+                    ("cooling_setpoint_c", zone.cooling_setpoint_c.is_some()),
+                    ("setpoints", zone.setpoints.is_some()),
+                ] {
+                    if present {
+                        return Err(HaresError::Dwelling(format!(
+                            "zone '{}': {field} is only supported on conditioned indoor zones; a {kind} zone cannot declare it",
+                            zone.key
+                        )));
+                    }
+                }
+            } else if zone.conditioning != Conditioning::Conditioned {
+                for (field, present) in [
+                    ("heating_setpoint_c", zone.heating_setpoint_c.is_some()),
+                    ("cooling_setpoint_c", zone.cooling_setpoint_c.is_some()),
+                    ("setpoints", zone.setpoints.is_some()),
+                ] {
+                    if present {
+                        return Err(HaresError::Dwelling(format!(
+                            "zone '{}': {field} is only supported on conditioned indoor zones; an unconditioned indoor zone cannot declare it",
+                            zone.key
+                        )));
+                    }
+                }
             }
             for (field, value) in [
                 ("floor_area_m2", zone.floor_area_m2),
@@ -443,6 +468,12 @@ impl ZoneManifest {
             .iter()
             .filter(|zone| zone.kind == SpaceKind::Indoor)
             .collect();
+        if !self.zones.is_empty() && indoor_zones.is_empty() {
+            return Err(HaresError::Dwelling(
+                "zone manifest must declare at least one indoor zone; a non-empty manifest cannot contain only attic, garage, or foundation zones"
+                    .to_string(),
+            ));
+        }
         let residual_supplied = indoor_zones
             .iter()
             .filter(|zone| zone.residual_partition_mass_area_m2.is_some())
@@ -474,7 +505,16 @@ impl ZoneManifest {
                 )));
             }
         }
+        let mut partition_ids = std::collections::BTreeSet::new();
         for partition in &self.partitions {
+            if let Some(id) = partition.id.as_deref()
+                && !id.trim().is_empty()
+                && !partition_ids.insert(id)
+            {
+                return Err(HaresError::Dwelling(format!(
+                    "zone manifest declares duplicate partition id '{id}'"
+                )));
+            }
             self.require_zone(&partition.zone_a, "partition zone_a")?;
             self.require_zone(&partition.zone_b, "partition zone_b")?;
             if partition.zone_a == partition.zone_b {

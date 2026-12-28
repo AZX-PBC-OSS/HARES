@@ -2022,17 +2022,31 @@ impl ThermalSolver {
     ///
     /// [`ThermalSolverError`] from [`Self::validate_ventilation_roster`].
     pub fn apply_ventilation_roster(&mut self, update: VentilationRosterUpdate) -> Result<()> {
-        self.validate_ventilation_roster(&update)?;
+        self.apply_ventilation_roster_ref(&update)
+    }
+
+    /// Installs a borrowed ventilation roster update in place, preserving
+    /// retained scratch capacities and the last committed step coupling.
+    /// Validation runs before any mutation, so a rejection leaves the solver
+    /// unchanged. Callers holding the roster elsewhere avoid cloning its map.
+    ///
+    /// # Errors
+    ///
+    /// [`ThermalSolverError`] from [`Self::validate_ventilation_roster`].
+    pub fn apply_ventilation_roster_ref(&mut self, update: &VentilationRosterUpdate) -> Result<()> {
+        self.validate_ventilation_roster(update)?;
         self.config.ventilation.balanced = update.balanced;
         self.config.ventilation.mechanical_direction = update.direction;
         self.config.ventilation.sensible_recovery_efficiency = update.sensible_recovery_efficiency;
         self.config.ventilation.latent_recovery_efficiency = update.latent_recovery_efficiency;
         self.config.ventilation_flow_m3_s = update.primary_flow_m3_s;
         self.config.ventilation.zone_flow_m3_s.clear();
-        self.config
-            .ventilation
-            .zone_flow_m3_s
-            .extend(update.zone_flows_m3_s);
+        self.config.ventilation.zone_flow_m3_s.extend(
+            update
+                .zone_flows_m3_s
+                .iter()
+                .map(|(&zone, &flow)| (zone, flow)),
+        );
         self.airflow_cache.ensure_capacities(
             self.zone_temps_buf.len(),
             self.config.ventilation.zone_flow_m3_s.len(),
@@ -6413,6 +6427,76 @@ mod tests {
                 capacities_before
             );
         }
+    }
+
+    #[test]
+    fn apply_ventilation_roster_ref_rejects_unchanged_and_preserves_scratch() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        solver.x[0] = 30.0;
+        solver.x[1] = 30.0;
+        solver
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        let before = solver.snapshot_state();
+        let capacities_before = (
+            solver.ideal_gain_matrix.capacity(),
+            solver.ideal_request_zones.capacity(),
+            solver.zone_scheduled_flows_buf.capacity(),
+            solver.by_zone_gains_buf.capacity(),
+            solver.window_solar_by_zone_buf.capacity(),
+            solver.ideal_base_state.len(),
+            solver.doorway_raw_buf.len(),
+            solver.last_coupling.len(),
+        );
+        let last_coupling = solver.last_coupling.clone();
+
+        let invalid = VentilationRosterUpdate {
+            balanced: true,
+            direction: hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+            sensible_recovery_efficiency: 1.5,
+            latent_recovery_efficiency: 0.0,
+            primary_flow_m3_s: 0.0,
+            zone_flows_m3_s: BTreeMap::new(),
+        };
+        assert!(solver.apply_ventilation_roster_ref(&invalid).is_err());
+        assert_eq!(solver.snapshot_state(), before);
+
+        let valid = VentilationRosterUpdate {
+            balanced: false,
+            direction: hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+            sensible_recovery_efficiency: 0.0,
+            latent_recovery_efficiency: 0.0,
+            primary_flow_m3_s: 0.0,
+            zone_flows_m3_s: BTreeMap::new(),
+        };
+        solver
+            .apply_ventilation_roster_ref(&valid)
+            .expect("the borrowed roster update applies");
+        assert!(!solver.config.ventilation.balanced);
+        assert_eq!(solver.config.ventilation_flow_m3_s, 0.0);
+        assert!(solver.coupling_buf.is_empty());
+        assert!(solver.infiltration_buf.is_empty());
+        assert_eq!(solver.last_coupling, last_coupling);
+        assert_eq!(
+            (
+                solver.ideal_gain_matrix.capacity(),
+                solver.ideal_request_zones.capacity(),
+                solver.zone_scheduled_flows_buf.capacity(),
+                solver.by_zone_gains_buf.capacity(),
+                solver.window_solar_by_zone_buf.capacity(),
+                solver.ideal_base_state.len(),
+                solver.doorway_raw_buf.len(),
+                solver.last_coupling.len(),
+            ),
+            capacities_before
+        );
     }
 
     #[test]
@@ -18929,6 +19013,154 @@ mod tests {
             solver.ideal_capacity_degraded_zones.contains(&ZoneId(1)),
             "the failed refresh marks the zone degraded"
         );
+    }
+
+    #[test]
+    fn doorway_coupled_scalar_failure_degrades_and_recovers_with_accounting() {
+        let mut env = env_for_temp(20.0, 15.0);
+        env.zones.push(ZoneState {
+            id: ZoneId(2),
+            temperature_c: 15.0,
+            humidity_ratio: 0.008,
+            volume_m3: 200.0,
+        });
+        let c = 547_000.0;
+        let ua_inter = 32.0;
+        let ua_ext = 43.0;
+        let a_c = DMatrix::from_row_slice(
+            2,
+            2,
+            &[
+                -(ua_ext + ua_inter) / c,
+                ua_inter / c,
+                ua_inter / c,
+                -(ua_ext + ua_inter) / c,
+            ],
+        );
+        let b_c =
+            DMatrix::from_row_slice(2, 3, &[ua_ext / c, 1.0 / c, 0.0, ua_ext / c, 0.0, 1.0 / c]);
+        let model = StateSpaceModel::from_continuous(
+            &a_c,
+            &b_c,
+            60.0,
+            &OutputMapping {
+                output_count: 2,
+                node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+                input_to_output: Vec::new(),
+            },
+        )
+        .expect("two-zone model");
+        let wiring = StateSpaceWiring {
+            zone_state_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_output_indices: HashMap::from([(ZoneId(1), 0), (ZoneId(2), 1)]),
+            zone_sensible_input_indices: HashMap::from([(ZoneId(1), 1), (ZoneId(2), 2)]),
+            outdoor_temp_input_indices: vec![0],
+            ..Default::default()
+        };
+        let config = ThermalSolverConfig {
+            indoor_zone_id: ZoneId(1),
+            multi_zone: true,
+            ideal_capacity_degraded_threshold: 2,
+            doorways: vec![crate::DoorwayConfig::new(
+                "living_bedroom_door",
+                ZoneId(1),
+                ZoneId(2),
+                0.9,
+                2.1,
+                crate::DoorwayOpenFraction::Constant(1.0),
+            )],
+            ..ThermalSolverConfig::new(ZoneId(1))
+        };
+        let mut solver = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
+            .expect("two-zone doorway solver");
+        solver.x[0] = 20.0;
+        solver.x[1] = 15.0;
+        let ports = PortSlots {
+            thermal: vec![
+                ThermalAccumulator::new(ZoneId(1)),
+                ThermalAccumulator::new(ZoneId(2)),
+            ],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &env).expect("prepare");
+        assert!(
+            solver.doorway_mixing_active(),
+            "precondition: the open doorway activates the coupled scalar path"
+        );
+
+        let baseline = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert!(
+            baseline.is_finite() && baseline > 0.0,
+            "the baseline doorway-coupled solve is finite: {baseline}"
+        );
+        let last_good = *solver
+            .last_good_capacity_w
+            .get(&ZoneId(1))
+            .expect("the baseline solve records a last-good capacity");
+
+        // The non-finite late-port delta makes the coupled solve fail inside
+        // the doorway-coupled joint path.
+        solver.late_non_hvac_port_input_delta[1] = f64::INFINITY;
+        let first_failure = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert_eq!(
+            first_failure, 0.0,
+            "the first failure returns zero capacity"
+        );
+        assert_eq!(
+            solver.ideal_capacity_failure_counts.get(&ZoneId(1)),
+            Some(&1)
+        );
+        assert!(solver.ideal_capacity_warned_zones.contains(&ZoneId(1)));
+        assert!(!solver.ideal_capacity_degraded_zones.contains(&ZoneId(1)));
+
+        let degraded = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert_eq!(
+            degraded, last_good,
+            "reaching the threshold falls back to the last-good capacity"
+        );
+        assert_eq!(
+            solver.ideal_capacity_failure_counts.get(&ZoneId(1)),
+            Some(&2)
+        );
+        assert!(solver.ideal_capacity_degraded_zones.contains(&ZoneId(1)));
+        assert!(
+            solver
+                .ideal_capacity_degraded_warned_zones
+                .contains(&ZoneId(1))
+        );
+
+        let repeated = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert_eq!(repeated, last_good);
+        assert_eq!(
+            solver.ideal_capacity_failure_counts.get(&ZoneId(1)),
+            Some(&3)
+        );
+
+        solver.late_non_hvac_port_input_delta[1] = 0.0;
+        let recovered = solver.solve_ideal_capacity_for_target(ZoneId(1), 22.0);
+        assert!(
+            recovered.is_finite() && recovered > 0.0,
+            "a valid solve recovers a positive capacity: {recovered}"
+        );
+        assert!(
+            !solver
+                .ideal_capacity_failure_counts
+                .contains_key(&ZoneId(1))
+        );
+        assert!(!solver.ideal_capacity_warned_zones.contains(&ZoneId(1)));
+        assert!(
+            !solver
+                .ideal_capacity_degraded_warned_zones
+                .contains(&ZoneId(1))
+        );
+        assert!(
+            solver.ideal_capacity_degraded_zones.contains(&ZoneId(1)),
+            "the step-scoped degraded flag survives until prepare_inputs"
+        );
+        solver
+            .prepare_inputs(&ports, &env)
+            .expect("prepare next step");
+        assert!(!solver.zone_capacity_degraded(ZoneId(1)));
     }
 
     #[test]

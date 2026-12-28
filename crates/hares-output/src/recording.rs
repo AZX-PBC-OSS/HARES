@@ -653,8 +653,10 @@ pub struct DwellingColumns {
     /// The first equipment whose thermostat serves the heating axis: the
     /// scheduled and runtime heating setpoint columns and the heating half
     /// of the unmet-load band read this unit's typed setpoint state. `None`
-    /// when no roster unit serves heating. A water heater never binds (its
-    /// `thermostat_axes` is `None`).
+    /// when no roster unit serves heating or on a multi-zone report, where
+    /// the legacy building-wide setpoint and unmet columns are left null and
+    /// the per-zone setpoint columns are the multi-zone surface. A water
+    /// heater never binds (its `thermostat_axes` is `None`).
     pub heating_setpoint_source: Option<usize>,
     /// The cooling twin of [`Self::heating_setpoint_source`].
     pub cooling_setpoint_source: Option<usize>,
@@ -899,6 +901,10 @@ fn serves_axis(equipment: &dyn Equipment, axis: ThermostatAxis) -> bool {
 /// freeze-time resolution (the same index the dwelling-side envelope
 /// freeze resolves against); nothing downstream of this construction can
 /// look a column name up.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the freeze-time binding plan resolves every producer surface in one call; a parameter struct would have no other reader"
+)]
 pub fn build_output_row_bindings(
     schema: &Schema,
     column_index: &HashMap<String, usize>,
@@ -907,13 +913,24 @@ pub fn build_output_row_bindings(
     expected: &HashSet<String>,
     buses: &[hares_types::BusId],
     island_components: &[hares_types::BusId],
+    multi_zone: bool,
 ) -> Result<OutputRowBindings, HaresError> {
-    let heating_setpoint_source = equipment
-        .iter()
-        .position(|eq| serves_axis(*eq, ThermostatAxis::Heating));
-    let cooling_setpoint_source = equipment
-        .iter()
-        .position(|eq| serves_axis(*eq, ThermostatAxis::Cooling));
+    // Multi-zone reports leave the legacy building-wide setpoint and unmet
+    // columns null: a single unit's setpoint against the conditioned-area
+    // weighted mean indoor temperature would mix zones. The per-zone
+    // setpoint columns are the multi-zone surface.
+    let (heating_setpoint_source, cooling_setpoint_source) = if multi_zone {
+        (None, None)
+    } else {
+        (
+            equipment
+                .iter()
+                .position(|eq| serves_axis(*eq, ThermostatAxis::Heating)),
+            equipment
+                .iter()
+                .position(|eq| serves_axis(*eq, ThermostatAxis::Cooling)),
+        )
+    };
     let dwelling = build_dwelling_columns(
         column_index,
         heating_setpoint_source,
@@ -1720,6 +1737,7 @@ mod tests {
             .collect(),
             &[],
             &[],
+            false,
         )
         .expect_err("schema drift for a known equipment must be a typed error");
         assert!(
@@ -1758,6 +1776,7 @@ mod tests {
                 .collect(),
             &[],
             &[],
+            false,
         )
         .expect("reserved-aggregate shadowing must not error");
         let cols = &bindings.equipment[0];
@@ -1800,6 +1819,7 @@ mod tests {
                 &expected,
                 &[],
                 &[],
+                false,
             )
             .expect("the roster binds")
             .dwelling
@@ -1830,6 +1850,50 @@ mod tests {
         let water_heater_only = bind(vec![Box::new(TestEquipment::new("Water Heater"))]);
         assert_eq!(water_heater_only.heating_setpoint_source, None);
         assert_eq!(water_heater_only.cooling_setpoint_source, None);
+    }
+
+    /// A multi-zone report leaves both legacy building-wide setpoint sources
+    /// unbound even when the roster carries per-axis units; the single-zone
+    /// report keeps selecting the first unit serving each axis.
+    #[test]
+    fn multi_zone_bindings_leave_legacy_setpoint_sources_unbound() {
+        use std::collections::HashSet;
+
+        use ThermostatAxes::{Both, One};
+        use ThermostatAxis::Cooling;
+
+        let schema = Schema::new(vec![
+            Field::new("Time", DataType::Utf8, false),
+            Field::new("Total Electric Power (kW)", DataType::Float64, true),
+        ]);
+        let column_index = build_output_column_index(&schema);
+        let expected = HashSet::new();
+        let bind = |equipment: Vec<Box<dyn Equipment>>, multi_zone: bool| {
+            build_output_row_bindings(
+                &schema,
+                &column_index,
+                &equipment_refs(&equipment),
+                &[],
+                &expected,
+                &[],
+                &[],
+                multi_zone,
+            )
+            .expect("the roster binds")
+            .dwelling
+        };
+        let roster = || -> Vec<Box<dyn Equipment>> {
+            vec![
+                Box::new(TestEquipment::new("AC").serving(One(Cooling))),
+                Box::new(TestEquipment::new("Ideal").serving(Both)),
+            ]
+        };
+        let multi_zone = bind(roster(), true);
+        assert_eq!(multi_zone.heating_setpoint_source, None);
+        assert_eq!(multi_zone.cooling_setpoint_source, None);
+        let single_zone = bind(roster(), false);
+        assert_eq!(single_zone.heating_setpoint_source, Some(1));
+        assert_eq!(single_zone.cooling_setpoint_source, Some(0));
     }
 
     /// At verbosity 7, all per-equipment column indices for applicable equipment

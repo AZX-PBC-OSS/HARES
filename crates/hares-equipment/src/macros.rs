@@ -469,6 +469,10 @@ macro_rules! delegate_equipment_body {
             self.$inner.effective_ventilation_flow_m3_s()
         }
 
+        fn declared_ventilation_flow_m3_s(&self) -> Option<f64> {
+            self.$inner.declared_ventilation_flow_m3_s()
+        }
+
         fn expected_mean_power_w(&self) -> Option<$crate::ExpectedMeanPower> {
             self.$inner.expected_mean_power_w()
         }

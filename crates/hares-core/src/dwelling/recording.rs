@@ -1104,9 +1104,11 @@ impl RecordingLayer {
         // typed setpoint state, read once per axis per step. Each axis binds
         // the first roster unit whose thermostat serves it, so a split
         // furnace and AC home reads heating from the furnace and cooling
-        // from the AC, while a dual-axis unit serves both. A unit removed
-        // mid-run re-resolves the bindings with the roster, and a roster
-        // with no unit for an axis leaves that chain's cells null. The
+        // from the AC, while a dual-axis unit serves both. On a multi-zone
+        // report both sources are unbound and these legacy cells stay null;
+        // the per-zone setpoint columns are the multi-zone surface. A unit
+        // removed mid-run re-resolves the bindings with the roster, and a
+        // roster with no unit for an axis leaves that chain's cells null. The
         // inactive runtime tier stays unwritten (null); a valid `0.0 C`
         // override writes valid `0.0`, and a disabled schedule writes its
         // `-999.0`/`+999.0` sentinel verbatim.
@@ -1139,8 +1141,9 @@ impl RecordingLayer {
         // active band, from the shared evaluator. The indoor temperature
         // is the roster's own indoor zone (never a ground or attic
         // temperature); a step with no indoor zone, no active bound (a
-        // free-floating home or every axis disabled), or a non-finite
-        // input leaves the cell null.
+        // free-floating home or every axis disabled), a non-finite input, or
+        // a multi-zone report (both legacy setpoint sources unbound) leaves
+        // the cell null.
         if let Some(idx) = dwelling_columns.unmet_hvac_load
             && let Some(indoor_temp_c) = self
                 .zones
