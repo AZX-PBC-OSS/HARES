@@ -3287,4 +3287,106 @@ mod tests {
             v0: None,
         }
     }
+    /// An external-weather handle exposes its configuration and synthesized
+    /// site metadata, carries no file series or resample/forcing grid, and
+    /// fails the file-only accessors with a typed I/O error.
+    #[test]
+    fn external_parsed_weather_accessor_contract() {
+        use crate::external_weather::AnnualClimateSummary;
+        use crate::site_location::{FieldSource, SiteLocation};
+        use chrono::NaiveDate;
+
+        let site = SiteLocation {
+            latitude_deg: 39.74,
+            longitude_deg: -104.99,
+            elevation_m: 1609.0,
+            utc_offset_h: -7.0,
+            latitude_source: FieldSource::CallerOverride,
+            longitude_source: FieldSource::CallerOverride,
+            elevation_source: FieldSource::CallerOverride,
+            utc_offset_source: FieldSource::CallerOverride,
+        };
+        let config = ExternalWeatherConfig::new(
+            site,
+            AnnualClimateSummary::new(10.0, 12.0, 3.0).with_ashrae_622_wsf(0.4),
+        );
+        let input = WeatherInput::External(config.clone());
+        let handle = ParsedWeather::parse(&input).expect("the external config parses");
+
+        assert!(handle.is_external());
+        assert_eq!(handle.external_config(), Some(&config));
+        assert!(handle.series().is_none());
+
+        let meta = handle.meta();
+        assert_eq!(meta.latitude, site.latitude_deg);
+        assert_eq!(meta.longitude, site.longitude_deg);
+        assert_eq!(meta.elevation_m, site.elevation_m);
+        assert_eq!(meta.timezone_offset_h, site.utc_offset_h);
+        let header_meta =
+            read_weather_meta_input(&input).expect("the external header read matches");
+        assert_eq!(header_meta, *meta);
+
+        let months = handle
+            .monthly_avg_dry_bulb_c()
+            .expect("external weather synthesizes all twelve months");
+        assert_eq!(
+            months,
+            config.climate.monthly_avg_dry_bulb_c(site.latitude_deg)
+        );
+
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid time");
+        let key = ForcingKey {
+            time_res_secs: 3600,
+            local_start: start,
+            first_hour_interpolation: crate::weather::FirstHour::default(),
+            weather_year: crate::weather::WeatherYear::Typical,
+            utc_offset_secs: -7 * 3600,
+            horizon_steps: 24,
+            latitude_bits: site.latitude_deg.to_bits(),
+            longitude_bits: site.longitude_deg.to_bits(),
+            elevation_bits: site.elevation_m.to_bits(),
+        };
+
+        let err = handle
+            .resampled_grid(
+                3600,
+                crate::weather::FirstHour::default(),
+                start,
+                crate::weather::WeatherYear::Typical,
+            )
+            .expect_err("external weather has no resample grid");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = handle
+            .resampled(
+                3600,
+                crate::weather::FirstHour::default(),
+                start,
+                crate::weather::WeatherYear::Typical,
+            )
+            .expect_err("external weather has no eager series");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = handle
+            .forcing_table(&key, || {
+                Err(HaresError::InvalidState(
+                    "the build must not run for external weather".to_string(),
+                ))
+            })
+            .expect_err("external weather has no forcing table");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = handle
+            .forcing_blocks(&key, || {
+                Err(HaresError::InvalidState(
+                    "the build must not run for external weather".to_string(),
+                ))
+            })
+            .expect_err("external weather has no forcing blocks");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = input
+            .read_text()
+            .expect_err("external weather carries no document text");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+    }
 }

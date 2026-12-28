@@ -69,7 +69,8 @@ it fail-closed.
   current UTC epoch; `bool` timestamps are rejected with `TypeError`.
 - **Authoritative fields:** the seven required fields are the UTC timestamp,
   dry bulb, RH, GHI, DNI, DHI, and wind speed; the four optional fields are
-  pressure, dew point, sky temperature, and opaque sky cover. Supplied `dew_point_c` is the
+  pressure, dew point, sky temperature, and opaque sky cover (tenths, `0..=10`;
+omitted means clear sky (`0`)). Supplied `dew_point_c` is the
   authoritative moisture input (humidity ratio derives from it, it is
   preserved verbatim, and observed RH is not reconciled); omitted pressure,
   dew point, and sky temperature derive from the site ISA pressure, RH, and

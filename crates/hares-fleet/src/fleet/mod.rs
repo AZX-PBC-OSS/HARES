@@ -318,12 +318,12 @@ pub enum FleetError {
         expected_unix_s: i64,
         timestamp_unix_s: i64,
     },
-    #[error("the fleet has no active dwellings: every premise has permanently failed")]
+    #[error("the fleet has no active dwellings: every premise has ended or permanently failed")]
     NoActiveDwellings,
     #[error(
-        "dwelling {bldg_id} at index {index} uses WeatherInput::External: Fleet::simulate runs \
-         a file-backed horizon and cannot supply per-step WeatherTick values; build a \
-         SteppableFleet and step it with step_with_weather or step_batch_into_with_weather"
+        "dwelling {bldg_id} at index {index} uses ExternalWeatherConfig: batch Fleet simulation \
+         runs a file-backed horizon and cannot supply per-step WeatherTick values; build a \
+         SteppableFleet and step it with per-step weather instead"
     )]
     ExternalWeatherUnsupported { index: usize, bldg_id: i64 },
     #[error("dwelling {bldg_id} at index {index} refused the action row: {source}")]

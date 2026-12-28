@@ -71,7 +71,7 @@ impl SimulationEngine {
         if config.weather.is_external() {
             return Err(HaresError::Simulation(
                 "the simulation engine cannot run a file-free external-weather dwelling: \
-                 step it with Dwelling::step_with_weather(Some(tick))"
+                 step the dwelling with a WeatherTick on every step and call finish() when done"
                     .to_string(),
             ));
         }
@@ -132,7 +132,7 @@ impl SimulationEngine {
         if dwelling.is_external_weather() {
             return Err(HaresError::Simulation(
                 "the simulation engine cannot run a file-free external-weather dwelling: \
-                 step it with Dwelling::step_with_weather(Some(tick))"
+                 step the dwelling with a WeatherTick on every step and call finish() when done"
                     .to_string(),
             ));
         }

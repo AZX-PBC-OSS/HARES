@@ -3406,6 +3406,12 @@ impl PyDwelling {
         dict.set_item("pressure_kpa", env.weather.pressure_kpa)?;
         dict.set_item("wind_speed_m_s", env.weather.wind_speed_m_s)?;
         dict.set_item("mains_temp_c", env.weather.mains_temp_c)?;
+        dict.set_item("outdoor_wet_bulb_c", env.weather.outdoor_wet_bulb_c)?;
+        dict.set_item("outdoor_enthalpy_j_kg", env.weather.outdoor_enthalpy_j_kg)?;
+        dict.set_item("sky_temp_c", env.weather.sky_temp_c)?;
+        dict.set_item("solar_altitude_deg", env.weather.solar_altitude_deg)?;
+        dict.set_item("solar_azimuth_deg", env.weather.solar_azimuth_deg)?;
+        dict.set_item("day_of_year", env.weather.day_of_year)?;
         dict.set_item("grid_voltage_pu", env.grid.voltage_pu)?;
         dict.set_item("grid_frequency_hz", env.grid.frequency_hz)?;
         dict.set_item("nominal_frequency_hz", env.grid.nominal_frequency_hz)?;

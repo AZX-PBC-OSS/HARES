@@ -88,8 +88,8 @@ pub use natural_ventilation::{
 };
 // Re-export canonical physical constants from hares-physics (preserving public API names).
 pub use forcing::{
-    FORCING_COMPUTATIONS, FORCING_EAGER_LIMIT_BYTES, FORCING_TABLES_LIVE, ForcingGridSpec,
-    ForcingKey, ForcingRow, ForcingTable, LazyForcingBlocks, build_forcing_table,
+    FORCING_COMPUTATIONS, FORCING_EAGER_LIMIT_BYTES, FORCING_TABLES_LIVE, ForcingBlockCache,
+    ForcingGridSpec, ForcingKey, ForcingRow, ForcingTable, LazyForcingBlocks, build_forcing_table,
     estimated_forcing_table_bytes,
 };
 pub use hares_physics::constants::CELSIUS_TO_KELVIN as KELVIN_OFFSET_C;
@@ -147,8 +147,8 @@ pub use unavailable_periods::{
 pub use weather::{
     DataPeriod, FirstHour, LazyHourlyWeather, PressureSource, RecordLabel, RecordLayout,
     RecordStamp, ResampledWeather, StampConvention, WEATHER_EAGER_LIMIT_BYTES, WeatherAddressing,
-    WeatherDstDates, WeatherField, WeatherMeta, WeatherRow, WeatherTimeSeries, WeatherYear,
-    ceiling_fan_months_from_monthly_dry_bulb, mains_climate_from_dry_bulb,
+    WeatherBlockCache, WeatherDstDates, WeatherField, WeatherMeta, WeatherRow, WeatherTimeSeries,
+    WeatherYear, ceiling_fan_months_from_monthly_dry_bulb, mains_climate_from_dry_bulb,
 };
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,

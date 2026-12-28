@@ -166,12 +166,12 @@ fn fleet_witness(fleet: &SteppableFleet) -> FleetWitness {
             .dwellings
             .iter()
             .map(|dwelling| DwellingWitness {
-                checkpoint: serde_json::to_string(
-                    &dwelling
-                        .save_checkpoint()
-                        .expect("the dwelling checkpoints"),
-                )
-                .expect("the checkpoint serializes"),
+                checkpoint: match dwelling.save_checkpoint() {
+                    Ok(checkpoint) => {
+                        serde_json::to_string(&checkpoint).expect("the checkpoint serializes")
+                    }
+                    Err(err) => format!("checkpoint unavailable: {err}"),
+                },
                 timestamp_unix_s: dwelling.current_timestamp_unix_s(),
                 outdoor_temp_bits: dwelling.latest_env().weather.outdoor_temp_c.to_bits(),
                 grid_voltage_bits: dwelling.latest_env().grid.voltage_pu.to_bits(),
@@ -979,6 +979,152 @@ fn failed_dwelling_does_not_block_active_weather_and_its_tick_is_validated() {
     let err = fleet
         .aligned_current_timestamp_unix_s()
         .expect_err("a fleet with no active dwelling has no common instant");
+    assert!(matches!(err, FleetError::NoActiveDwellings), "got: {err:?}");
+}
+
+/// A dwelling that latched a `terminal_error` without panicking (`failed == false`)
+/// is inactive for weather preflight and alignment: its frozen clock does not
+/// block healthy premises' broadcast, per-premise, or file-backed `None` steps,
+/// its supplied tick still undergoes physical validation, and it keeps returning
+/// `SimError::Engine` on subsequent steps.
+#[test]
+fn terminal_error_dwelling_does_not_block_active_weather_and_its_tick_is_validated() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+
+    // Two external premises at the same offset; premise 1 uses an unattached
+    // callback report so step 0 latches `terminal_error` with `failed == false`
+    // and leaves its clock frozen at step 0 while premise 0 advances.
+    let mut configs = vec![
+        external_home_config(dir.path(), 1, -7.0),
+        external_home_config(dir.path(), 2, -7.0),
+    ];
+    configs[1].settings.sim_config.reports[0].destination = Destination::Callback;
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(configs, 2).expect("the fleet builds");
+    assert!(build_errors.is_empty(), "build errors: {build_errors:?}");
+
+    let ts0 = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("both premises start aligned");
+    let step0 = fleet
+        .step_with_weather(FleetWeather::Broadcast(tick_at(ts0, 5.0)))
+        .expect("step 0 executes");
+    assert!(step0[0].is_ok());
+    assert!(
+        matches!(step0[1], Err(SimError::Engine { bldg_id: 2, .. })),
+        "unattached callback report ends premise 1 with SimError::Engine: {:?}",
+        step0[1]
+    );
+    assert!(fleet.dwellings[1].has_terminal_error());
+    assert!(!fleet.dwellings[1].failed);
+
+    let active_ts = fleet.dwellings[0].current_timestamp_unix_s();
+    let stopped_ts = fleet.dwellings[1].current_timestamp_unix_s();
+    assert_ne!(active_ts, stopped_ts);
+
+    // Alignment ignores the ended premise and tracks the active premise.
+    let aligned = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("a terminal_error premise does not block aligned_current_timestamp_unix_s");
+    assert_eq!(aligned, active_ts);
+
+    // Broadcast at the active premise's advancing instant succeeds; the ended
+    // premise continues returning SimError::Engine.
+    let step1 = fleet
+        .step_with_weather(FleetWeather::Broadcast(tick_at(aligned, 8.0)))
+        .expect("broadcast weather steps the active premise past a terminal_error peer");
+    assert!(step1[0].is_ok());
+    assert!(
+        matches!(step1[1], Err(SimError::Engine { bldg_id: 2, .. })),
+        "got: {:?}",
+        step1[1]
+    );
+
+    // Per-premise ticks also skip timestamp/weather checks on the ended premise
+    // while still physically validating the supplied tick.
+    let active_ts = fleet.dwellings[0].current_timestamp_unix_s();
+    let valid_pair = [tick_at(active_ts, 9.0), tick_at(active_ts, 9.0)];
+    let step2 = fleet
+        .step_with_weather(FleetWeather::PerPremise(&valid_pair))
+        .expect("per-premise weather steps the active premise past a terminal_error peer");
+    assert!(step2[0].is_ok());
+    assert!(matches!(step2[1], Err(SimError::Engine { bldg_id: 2, .. })));
+
+    let active_ts = fleet.dwellings[0].current_timestamp_unix_s();
+    let bad_ended_tick = WeatherTick::new(stopped_ts, f64::NAN, 0.5, 0.0, 0.0, 0.0, 2.0);
+    let bad_pair = [tick_at(active_ts, 7.0), bad_ended_tick];
+    let step_before = fleet.current_step();
+    let before = fleet_witness(&fleet);
+    let err = refuse_step_into(
+        &mut fleet,
+        &before,
+        step_before,
+        "invalid tick at terminal_error premise",
+        FleetWeather::PerPremise(&bad_pair),
+    );
+    assert!(
+        matches!(
+            err,
+            FleetError::InvalidWeather {
+                index: 1,
+                bldg_id: 2,
+                ..
+            }
+        ),
+        "got: {err:?}"
+    );
+
+    // Mixed fleet: an ended external premise must not block `FleetWeather::None`
+    // for an active file-backed premise.
+    let mixed_dir = tempdir().expect("mixed temp dir");
+    let mut mixed_configs = build_valid_configs(mixed_dir.path(), 2);
+    mixed_configs[0].settings.sim_config.reports[0].destination = Destination::Memory;
+    mixed_configs[1].settings.sim_config.reports[0].destination = Destination::Callback;
+    let climate = AnnualClimateSummary::new(10.0, 12.0, 3.0).with_ashrae_622_wsf(0.35);
+    mixed_configs[1].weather =
+        WeatherInput::External(ExternalWeatherConfig::new(external_site(-7.0), climate));
+    let (mut mixed, errors) =
+        SteppableFleet::from_configs(mixed_configs, 2).expect("mixed fleet builds");
+    assert!(errors.is_empty(), "mixed build errors: {errors:?}");
+    let mixed_ts0 = mixed
+        .aligned_current_timestamp_unix_s()
+        .expect("mixed fleet starts aligned");
+    let mixed_step0 = mixed
+        .step_with_weather(FleetWeather::Broadcast(tick_at(mixed_ts0, 5.0)))
+        .expect("mixed step 0 executes");
+    assert!(mixed_step0[0].is_ok());
+    assert!(matches!(
+        mixed_step0[1],
+        Err(SimError::Engine { bldg_id: 2, .. })
+    ));
+    assert!(mixed.dwellings[1].has_terminal_error());
+    assert!(!mixed.dwellings[1].failed);
+    let mixed_step1 = mixed
+        .step_with_weather(FleetWeather::None)
+        .expect("FleetWeather::None steps the active file-backed premise once the external peer has terminal_error");
+    assert!(mixed_step1[0].is_ok());
+    assert!(matches!(
+        mixed_step1[1],
+        Err(SimError::Engine { bldg_id: 2, .. })
+    ));
+
+    // When every premise has latched a terminal error, no active dwelling remains.
+    let all_ended_dir = tempdir().expect("all ended dir");
+    let mut all_ended_cfg = external_home_config(all_ended_dir.path(), 1, -7.0);
+    all_ended_cfg.settings.sim_config.reports[0].destination = Destination::Callback;
+    let (mut all_ended, errors) =
+        SteppableFleet::from_configs(vec![all_ended_cfg], 1).expect("fleet builds");
+    assert!(errors.is_empty());
+    let ts = all_ended.dwellings[0].current_timestamp_unix_s();
+    let res = all_ended
+        .step_with_weather(FleetWeather::Broadcast(tick_at(ts, 5.0)))
+        .expect("step 0 latches terminal_error");
+    assert!(matches!(res[0], Err(SimError::Engine { bldg_id: 1, .. })));
+    assert!(all_ended.dwellings[0].has_terminal_error());
+    let err = all_ended
+        .aligned_current_timestamp_unix_s()
+        .expect_err("a fleet whose dwellings all ended with terminal_error has no active instant");
     assert!(matches!(err, FleetError::NoActiveDwellings), "got: {err:?}");
 }
 

@@ -81,7 +81,8 @@ fn parse_sky_model(obj: Option<&Bound<'_, PyAny>>) -> PyResult<Option<SkyTempMod
 
 /// One validated weather tick: the seven required observations plus the
 /// four optional authoritative fields (barometric pressure, dew point, sky
-/// temperature, and opaque sky cover).
+/// temperature, and opaque sky cover in tenths, `0..=10`; omitted means
+/// clear sky (`0`)).
 ///
 /// `dew_point_c` is the single authoritative moisture input when supplied:
 /// humidity ratio derives from it through the exact ASHRAE saturation curve,
@@ -240,8 +241,9 @@ impl PyWeatherTick {
 /// buffer channels.
 ///
 /// Channel order matches `WeatherTick`; pressure, dew point, sky temperature,
-/// and opaque sky cover are optional and default to deriving from the site
-/// and required fields. Every channel must expose a native aligned
+/// and opaque sky cover (tenths, `0..=10`; omitted means clear sky (`0`)) are
+/// optional and default to deriving from the site and required fields. Every
+/// channel must expose a native aligned
 /// C-contiguous `float64` buffer of the same 1-D shape `[N]` (and the
 /// supplied channels must not overlap each other). The current values are
 /// validated against the weather parsers' physical bounds at construction

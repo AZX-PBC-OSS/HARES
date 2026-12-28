@@ -187,9 +187,10 @@ impl SteppableFleet {
     /// any dwelling mutates: a refused weather argument leaves every
     /// dwelling, [`SteppableFleet::current_step`], every output buffer and
     /// every already-applied input exactly as the caller left them, and
-    /// latches no `terminal_error`. A tick supplied for a failed premise
-    /// still undergoes physical validation while its timestamp check is
-    /// skipped, matching [`SteppableFleet::step_into_with_weather`].
+    /// latches no `terminal_error`. A tick supplied for an inactive premise
+    /// (failed by a panic or ended by a `terminal_error`) still undergoes
+    /// physical validation while its timestamp check is skipped, matching
+    /// [`SteppableFleet::step_into_with_weather`].
     ///
     /// # Errors
     ///

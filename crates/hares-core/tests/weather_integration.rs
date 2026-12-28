@@ -23,6 +23,8 @@ use hares_input::{
     WeatherTimeSeries,
 };
 
+mod common;
+
 #[path = "../../../tests/support/denver_offset.rs"]
 mod denver_offset;
 
@@ -1398,7 +1400,11 @@ fn lazy_and_eager_environment_updates_match_bitwise_across_resolutions_and_dst()
                 lazy_env.dst_offset_secs, eager_env.dst_offset_secs,
                 "step {step}: dst offset"
             );
-            assert_weather_bits_equal(&lazy_env.weather, &eager_env.weather, step_secs, step);
+            common::assert_weather_bitwise_equal(
+                &lazy_env.weather,
+                &eager_env.weather,
+                &format!("step {step} at {step_secs} s"),
+            );
             let lazy_payload = lazy_env
                 .domains
                 .schedule
@@ -1424,74 +1430,6 @@ fn lazy_and_eager_environment_updates_match_bitwise_across_resolutions_and_dst()
         assert!(
             saw_dst,
             "the run crossed the IANA spring-forward transition"
-        );
-    }
-}
-
-fn assert_weather_bits_equal(
-    lazy: &hares_types::WeatherState,
-    eager: &hares_types::WeatherState,
-    step_secs: i64,
-    step: i64,
-) {
-    macro_rules! same_bits {
-        ($field:ident) => {
-            assert_eq!(
-                lazy.$field.to_bits(),
-                eager.$field.to_bits(),
-                "step {step} at {step_secs} s: {}",
-                stringify!($field)
-            );
-        };
-    }
-    same_bits!(outdoor_temp_c);
-    same_bits!(outdoor_humidity_ratio);
-    same_bits!(outdoor_wet_bulb_c);
-    same_bits!(outdoor_enthalpy_j_kg);
-    same_bits!(wind_speed_m_s);
-    same_bits!(wind_dir_deg);
-    same_bits!(ground_temp_c);
-    same_bits!(sky_temp_c);
-    same_bits!(pressure_kpa);
-    same_bits!(ghi_w_m2);
-    same_bits!(dni_w_m2);
-    same_bits!(dhi_w_m2);
-    same_bits!(solar_altitude_deg);
-    same_bits!(solar_azimuth_deg);
-    same_bits!(mains_temp_c);
-    same_bits!(rainfall_m);
-    same_bits!(ground_albedo);
-    same_bits!(ground_t_mean_c);
-    same_bits!(ground_t_amplitude_c);
-    same_bits!(ground_phase_day);
-    same_bits!(day_of_year);
-    assert_eq!(lazy.solar_irradiance.len(), eager.solar_irradiance.len());
-    for (index, (lazy_surface, eager_surface)) in lazy
-        .solar_irradiance
-        .iter()
-        .zip(&eager.solar_irradiance)
-        .enumerate()
-    {
-        assert_eq!(lazy_surface.surface_id, eager_surface.surface_id);
-        assert_eq!(
-            lazy_surface.direct_w_m2.to_bits(),
-            eager_surface.direct_w_m2.to_bits(),
-            "step {step} at {step_secs} s surface {index} direct"
-        );
-        assert_eq!(
-            lazy_surface.diffuse_w_m2.to_bits(),
-            eager_surface.diffuse_w_m2.to_bits(),
-            "step {step} at {step_secs} s surface {index} diffuse"
-        );
-        assert_eq!(
-            lazy_surface.reflected_w_m2.to_bits(),
-            eager_surface.reflected_w_m2.to_bits(),
-            "step {step} at {step_secs} s surface {index} reflected"
-        );
-        assert_eq!(
-            lazy_surface.angle_of_incidence_rad.to_bits(),
-            eager_surface.angle_of_incidence_rad.to_bits(),
-            "step {step} at {step_secs} s surface {index} aoi"
         );
     }
 }
@@ -1594,122 +1532,6 @@ fn tick_from_row(
         tick = tick.with_pressure_kpa(pressure_kpa);
     }
     tick
-}
-
-fn assert_weather_bitwise_equal(
-    file_weather: &hares_types::WeatherState,
-    ext_weather: &hares_types::WeatherState,
-    context: &str,
-) {
-    for (name, file_bits, ext_bits) in [
-        (
-            "dry bulb",
-            file_weather.outdoor_temp_c.to_bits(),
-            ext_weather.outdoor_temp_c.to_bits(),
-        ),
-        (
-            "humidity ratio",
-            file_weather.outdoor_humidity_ratio.to_bits(),
-            ext_weather.outdoor_humidity_ratio.to_bits(),
-        ),
-        (
-            "wet bulb",
-            file_weather.outdoor_wet_bulb_c.to_bits(),
-            ext_weather.outdoor_wet_bulb_c.to_bits(),
-        ),
-        (
-            "enthalpy",
-            file_weather.outdoor_enthalpy_j_kg.to_bits(),
-            ext_weather.outdoor_enthalpy_j_kg.to_bits(),
-        ),
-        (
-            "wind",
-            file_weather.wind_speed_m_s.to_bits(),
-            ext_weather.wind_speed_m_s.to_bits(),
-        ),
-        (
-            "sky",
-            file_weather.sky_temp_c.to_bits(),
-            ext_weather.sky_temp_c.to_bits(),
-        ),
-        (
-            "pressure",
-            file_weather.pressure_kpa.to_bits(),
-            ext_weather.pressure_kpa.to_bits(),
-        ),
-        (
-            "ghi",
-            file_weather.ghi_w_m2.to_bits(),
-            ext_weather.ghi_w_m2.to_bits(),
-        ),
-        (
-            "dni",
-            file_weather.dni_w_m2.to_bits(),
-            ext_weather.dni_w_m2.to_bits(),
-        ),
-        (
-            "dhi",
-            file_weather.dhi_w_m2.to_bits(),
-            ext_weather.dhi_w_m2.to_bits(),
-        ),
-        (
-            "solar altitude",
-            file_weather.solar_altitude_deg.to_bits(),
-            ext_weather.solar_altitude_deg.to_bits(),
-        ),
-        (
-            "solar azimuth",
-            file_weather.solar_azimuth_deg.to_bits(),
-            ext_weather.solar_azimuth_deg.to_bits(),
-        ),
-        (
-            "mains",
-            file_weather.mains_temp_c.to_bits(),
-            ext_weather.mains_temp_c.to_bits(),
-        ),
-        (
-            "day of year",
-            file_weather.day_of_year.to_bits(),
-            ext_weather.day_of_year.to_bits(),
-        ),
-    ] {
-        assert_eq!(file_bits, ext_bits, "{context}: {name}");
-    }
-    assert_eq!(
-        file_weather.solar_irradiance.len(),
-        ext_weather.solar_irradiance.len(),
-        "{context}: surface count"
-    );
-    for (file_surface, ext_surface) in file_weather
-        .solar_irradiance
-        .iter()
-        .zip(&ext_weather.solar_irradiance)
-    {
-        assert_eq!(
-            file_surface.surface_id, ext_surface.surface_id,
-            "{context}: surface id"
-        );
-        assert_eq!(
-            file_surface.direct_w_m2.to_bits(),
-            ext_surface.direct_w_m2.to_bits(),
-            "{context}: surface direct"
-        );
-        assert_eq!(
-            file_surface.diffuse_w_m2.to_bits(),
-            ext_surface.diffuse_w_m2.to_bits(),
-            "{context}: surface diffuse"
-        );
-        assert_eq!(
-            file_surface.reflected_w_m2.to_bits(),
-            ext_surface.reflected_w_m2.to_bits(),
-            "{context}: surface reflected"
-        );
-        assert_eq!(
-            file_surface.angle_of_incidence_rad.to_bits(),
-            ext_surface.angle_of_incidence_rad.to_bits(),
-            "{context}: surface aoi"
-        );
-    }
 }
 
 fn external_dwelling_config(
@@ -1919,6 +1741,100 @@ fn external_weather_conditioned_basement_uses_climate_harmonic_initialization() 
         .expect("the basement domain is live")
         .export_state();
     assert!(state.cell_temperatures_c.iter().all(|t| t.is_finite()));
+}
+
+/// External weather's intentional climate harmonic initialization must not emit
+/// the non-annual ground weather history fallback warning meant for truncated
+/// weather files.
+#[test]
+fn external_weather_ground_harmonic_emits_no_non_annual_fallback_warning() {
+    let root = project_root_path();
+    let hpxml = root.join("tests/fixtures/hpxml/ochre_samples/base.xml");
+    let schedule = root.join("data/examples/BEopt_example_schedule.csv");
+    let site = fixture_site(
+        &hpxml,
+        &root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
+    );
+    let start = DateTime::parse_from_rfc3339("2019-01-15T00:00:00-07:00").expect("valid start");
+    let sim_config = simulation_config(
+        start,
+        Duration::minutes(15),
+        Duration::hours(1),
+        Warmup::Disabled,
+    );
+    let climate = AnnualClimateSummary::new(9.0, 11.0, 3.0).with_ground_phase_day(40.0);
+    let external = ExternalWeatherConfig::new(site, climate);
+    let mut dwelling = Dwelling::from_config(external_dwelling_config(
+        &hpxml, &schedule, external, sim_config,
+    ))
+    .expect("the external conditioned-basement dwelling builds");
+    let warnings = dwelling.take_warnings();
+    let false_fallbacks: Vec<_> = warnings
+        .iter()
+        .filter(|w| w.message.contains("non-annual ground weather history"))
+        .collect();
+    assert!(
+        false_fallbacks.is_empty(),
+        "external weather harmonic initialization must not emit a non-annual fallback warning; got {false_fallbacks:?}"
+    );
+}
+
+/// Combining `WeatherInput::External` with a non-empty `SimulationConfig.site_location`
+/// override fails closed across dwelling assembly and both site-offset resolvers
+/// rather than silently ignoring the override.
+#[test]
+fn external_weather_rejects_conflicting_site_location_override() {
+    let (external, hpxml, schedule) = resstock_external_config(true);
+    let start = DateTime::parse_from_rfc3339("2018-01-01T00:00:00-08:00").expect("valid start");
+    let mut sim_config = simulation_config(
+        start,
+        Duration::minutes(15),
+        Duration::hours(1),
+        Warmup::Disabled,
+    );
+    sim_config.site_location = hares_input::SiteLocationOverride {
+        utc_offset_h: Some(-5.0),
+        ..hares_input::SiteLocationOverride::default()
+    };
+
+    let hpxml_input = InputSource::Path(hpxml.clone());
+    let weather_input = WeatherInput::External(external.clone());
+
+    let err = hares_core::dwelling::site_offset_from_inputs(
+        &hpxml_input,
+        &weather_input,
+        &sim_config.site_location,
+    )
+    .expect_err("site_offset_from_inputs must reject external weather with site_location override");
+    assert!(
+        err.to_string().contains("site_location"),
+        "offset error should name site_location: {err}"
+    );
+
+    let cache = hares_input::SiteMetaCache::new();
+    let cached = hares_core::dwelling::site_offset_cached_with_diagnostics(
+        &cache,
+        &hpxml_input,
+        &weather_input,
+        &sim_config.site_location,
+    );
+    let err = cached.offset.expect_err(
+        "site_offset_cached_with_diagnostics must reject external weather with site_location override",
+    );
+    assert!(
+        err.to_string().contains("site_location"),
+        "cached offset error should name site_location: {err}"
+    );
+
+    let err = Dwelling::from_config(external_dwelling_config(
+        &hpxml, &schedule, external, sim_config,
+    ))
+    .err()
+    .expect("Dwelling::from_config must reject external weather with site_location override");
+    assert!(
+        err.to_string().contains("site_location"),
+        "assembly error should name site_location: {err}"
+    );
 }
 
 /// Invalid or stale/future ticks fail closed before mutation, do not latch
@@ -2192,20 +2108,40 @@ fn file_backed_step_with_weather_overrides_exactly_one_step() {
     assert_eq!(ts, start.timestamp() + 3600);
     let row = grid.row_at(1);
     let override_tick = tick_from_row(ts, &row, Some(row.pressure_kpa));
-    file_dwelling
+    let override_result = file_dwelling
         .step_with_weather(Some(override_tick))
         .expect("override step succeeds");
-    reference.step().expect("reference step 1");
-    assert_weather_bitwise_equal(
+    let reference_result = reference.step().expect("reference step 1");
+    common::assert_step_bitwise(
+        &override_result,
+        &reference_result,
+        "row-derived override step 1",
+    );
+    common::assert_zones_bitwise_equal(
+        &file_dwelling.latest_env().zones,
+        &reference.latest_env().zones,
+        "row-derived override step 1 zones",
+    );
+    common::assert_weather_bitwise_equal(
         &reference.latest_env().weather,
         &file_dwelling.latest_env().weather,
         "row-derived override step 1 vs reference step 1",
     );
 
     // Next step reads the file again, matching the uninterrupted reference.
-    file_dwelling.step().expect("step 2");
-    reference.step().expect("reference step 2");
-    assert_weather_bitwise_equal(
+    let reverted_result = file_dwelling.step().expect("step 2");
+    let reference_result = reference.step().expect("reference step 2");
+    common::assert_step_bitwise(
+        &reverted_result,
+        &reference_result,
+        "step 2 after the override",
+    );
+    common::assert_zones_bitwise_equal(
+        &file_dwelling.latest_env().zones,
+        &reference.latest_env().zones,
+        "step 2 after the override zones",
+    );
+    common::assert_weather_bitwise_equal(
         &reference.latest_env().weather,
         &file_dwelling.latest_env().weather,
         "step 2 after the override reverts to file weather",
@@ -2219,6 +2155,90 @@ fn file_backed_step_with_weather_overrides_exactly_one_step() {
             .contains(&hares_types::ReplayBlocker::ExternalInput),
         "a file-backed tick override records the external-input replay blocker"
     );
+}
+
+/// Compares two `StepResult`s' physically shared outputs: exact timestamp and
+/// zone IDs, finite power channels and temperatures, and zone temperatures
+/// within `max_temp_delta_c`. File-backed and external weather differ
+/// deliberately in the non-tick ground/rain/wind-direction baseline, so their
+/// zone temperatures agree to a bound rather than bitwise.
+fn assert_step_physically_comparable(
+    actual: &hares_core::StepResult,
+    expected: &hares_core::StepResult,
+    context: &str,
+    conditioned_zone_ids: &[u16],
+    max_conditioned_temp_delta_c: f64,
+) {
+    assert_eq!(actual.timestamp, expected.timestamp, "{context}: timestamp");
+    for (name, value) in [
+        ("net_electric_power_w", actual.net_electric_power_w),
+        ("hvac_heating_w", actual.hvac_heating_w),
+        ("hvac_cooling_w", actual.hvac_cooling_w),
+        ("gas_power_w", actual.gas_power_w),
+        (
+            "expected net_electric_power_w",
+            expected.net_electric_power_w,
+        ),
+        ("expected hvac_heating_w", expected.hvac_heating_w),
+        ("expected hvac_cooling_w", expected.hvac_cooling_w),
+        ("expected gas_power_w", expected.gas_power_w),
+    ] {
+        assert!(
+            value.is_finite(),
+            "{context}: {name} is not finite: {value}"
+        );
+    }
+    assert_eq!(
+        actual.zone_temperatures_c.len(),
+        expected.zone_temperatures_c.len(),
+        "{context}: zone count"
+    );
+    for ((actual_id, actual_temp), (expected_id, expected_temp)) in actual
+        .zone_temperatures_c
+        .iter()
+        .zip(&expected.zone_temperatures_c)
+    {
+        assert_eq!(actual_id, expected_id, "{context}: zone id");
+        assert!(
+            actual_temp.is_finite() && expected_temp.is_finite(),
+            "{context}: zone {actual_id:?} temperature is not finite"
+        );
+        if conditioned_zone_ids.contains(&actual_id.0) {
+            assert!(
+                (actual_temp - expected_temp).abs() <= max_conditioned_temp_delta_c,
+                "{context}: conditioned zone {actual_id:?} temperatures differ by {} C \
+                 (bound {max_conditioned_temp_delta_c} C): {actual_temp} vs {expected_temp}",
+                (actual_temp - expected_temp).abs()
+            );
+        }
+    }
+}
+
+/// Asserts conditioned-zone temperatures agree between two runs at the same
+/// simulated end instant reached at different timesteps, whose per-step
+/// `StepResult` timestamps differ by construction.
+fn assert_conditioned_zone_temperatures_agree(
+    actual: &hares_core::StepResult,
+    expected: &hares_core::StepResult,
+    context: &str,
+    conditioned_zone_ids: &[u16],
+    max_temp_delta_c: f64,
+) {
+    for ((actual_id, actual_temp), (expected_id, expected_temp)) in actual
+        .zone_temperatures_c
+        .iter()
+        .zip(&expected.zone_temperatures_c)
+    {
+        assert_eq!(actual_id, expected_id, "{context}: zone id");
+        if conditioned_zone_ids.contains(&actual_id.0) {
+            assert!(
+                (actual_temp - expected_temp).abs() <= max_temp_delta_c,
+                "{context}: conditioned zone {actual_id:?} temperatures differ by {} C \
+                 (bound {max_temp_delta_c} C): {actual_temp} vs {expected_temp}",
+                (actual_temp - expected_temp).abs()
+            );
+        }
+    }
 }
 
 /// External ticks built from a file's per-step weather rows match file-backed
@@ -2253,6 +2273,7 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
         dew_point_ratio.to_bits(),
         "the cz4a fixture separates RH-derived and dew-point-derived humidity ratios"
     );
+    let mut first_resolution_end: Option<(u32, hares_core::StepResult)> = None;
     for step_secs in [900u32, 300, 60, 1] {
         let sim_config = simulation_config(
             start,
@@ -2269,7 +2290,22 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
             )
             .expect("the grid resamples");
         let summary = climate_summary_from_grid(&grid, &series, None);
-        let external = ExternalWeatherConfig::new(site, summary);
+        let layout = hares_input::RecordLayout::new(series.meta.source_step_secs, step_secs)
+            .expect("the run step layout");
+        let start_record = addressing
+            .record_at(start.naive_local())
+            .expect("the start file record addresses");
+        let start_secs_in_hour = (start.minute() * 60 + start.second()) as usize;
+        let start_row_idx = layout.row_for_record(start_record, start_secs_in_hour, step_secs);
+        let start_row = grid.row_at(start_row_idx);
+        let effective_pressure =
+            if series.meta.pressure_source == hares_input::PressureSource::Explicit {
+                Some(start_row.pressure_kpa)
+            } else {
+                None
+            };
+        let initial_tick = tick_from_row(start.timestamp(), &start_row, effective_pressure);
+        let external = ExternalWeatherConfig::new(site, summary).with_initial_weather(initial_tick);
         let mut file_dwelling = Dwelling::from_config(DwellingConfig {
             hpxml: InputSource::Path(hpxml.clone()),
             schedule: Some(InputSource::Path(schedule.clone())),
@@ -2283,8 +2319,18 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
         ))
         .expect("the external dwelling builds");
         let steps = 3600 / u64::from(step_secs);
-        let layout = hares_input::RecordLayout::new(series.meta.source_step_secs, step_secs)
-            .expect("the run step layout");
+        let conditioned_zone_ids: Vec<u16> = external_dwelling
+            .resolved_model()
+            .zones
+            .iter()
+            .filter(|zone| zone.is_conditioned)
+            .map(|zone| zone.id.0)
+            .collect();
+        assert!(
+            !conditioned_zone_ids.is_empty(),
+            "the parity fixture has a conditioned zone"
+        );
+        let mut last_result: Option<hares_core::StepResult> = None;
         for step in 0..steps {
             let elapsed_secs = i64::try_from(step).expect("step fits") * i64::from(step_secs);
             let ts = start.timestamp() + elapsed_secs;
@@ -2302,14 +2348,22 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
                     None
                 };
             let tick = tick_from_row(ts, &row, effective_pressure);
-            file_dwelling.step().expect("file step");
-            external_dwelling
+            let file_result = file_dwelling.step().expect("file step");
+            let external_result = external_dwelling
                 .step_with_weather(Some(tick))
                 .expect("external step");
-            assert_weather_bitwise_equal(
+            let context = format!("step {step} at {step_secs} s");
+            common::assert_weather_tick_driven_bitwise_equal(
                 &file_dwelling.latest_env().weather,
                 &external_dwelling.latest_env().weather,
-                &format!("step {step} at {step_secs} s"),
+                &context,
+            );
+            assert_step_physically_comparable(
+                &external_result,
+                &file_result,
+                &format!("{context} external vs file"),
+                &conditioned_zone_ids,
+                0.5,
             );
             if step == 0 {
                 let weather = &external_dwelling.latest_env().weather;
@@ -2325,6 +2379,19 @@ fn external_ticks_match_file_backed_stepping_across_resolutions() {
                     "the parity fixture projects nonzero daytime Perez irradiance at {step_secs} s"
                 );
             }
+            last_result = Some(external_result);
+        }
+        let last = last_result.expect("the resolution ran at least one step");
+        if let Some((reference_secs, reference_result)) = &first_resolution_end {
+            assert_conditioned_zone_temperatures_agree(
+                &last,
+                reference_result,
+                &format!("hour-end at {step_secs} s vs {reference_secs} s"),
+                &conditioned_zone_ids,
+                0.5,
+            );
+        } else {
+            first_resolution_end = Some((step_secs, last));
         }
     }
 }
@@ -2362,7 +2429,18 @@ fn external_ticks_match_elevation_derived_file_pressure() {
         )
         .expect("the ResStock grid resamples");
     let summary = climate_summary_from_grid(&grid, &series, Some(0.35));
-    let external = ExternalWeatherConfig::new(site, summary);
+    let addressing =
+        hares_input::WeatherAddressing::new(&series, hares_input::WeatherYear::Typical)
+            .expect("the file weather addresses");
+    let layout = hares_input::RecordLayout::new(series.meta.source_step_secs, 900)
+        .expect("the run step layout");
+    let start_record = addressing
+        .record_at(start.naive_local())
+        .expect("the start file record addresses");
+    let start_secs_in_hour = (start.minute() * 60 + start.second()) as usize;
+    let start_row_idx = layout.row_for_record(start_record, start_secs_in_hour, 900);
+    let initial_tick = tick_from_row(start.timestamp(), &grid.row_at(start_row_idx), None);
+    let external = ExternalWeatherConfig::new(site, summary).with_initial_weather(initial_tick);
     let mut file_dwelling = Dwelling::from_config(DwellingConfig {
         hpxml: InputSource::Path(hpxml.clone()),
         schedule: Some(InputSource::Path(schedule.clone())),
@@ -2375,11 +2453,17 @@ fn external_ticks_match_elevation_derived_file_pressure() {
         &hpxml, &schedule, external, sim_config,
     ))
     .expect("the external dwelling builds");
-    let addressing =
-        hares_input::WeatherAddressing::new(&series, hares_input::WeatherYear::Typical)
-            .expect("the file weather addresses");
-    let layout = hares_input::RecordLayout::new(series.meta.source_step_secs, 900)
-        .expect("the run step layout");
+    let conditioned_zone_ids: Vec<u16> = external_dwelling
+        .resolved_model()
+        .zones
+        .iter()
+        .filter(|zone| zone.is_conditioned)
+        .map(|zone| zone.id.0)
+        .collect();
+    assert!(
+        !conditioned_zone_ids.is_empty(),
+        "the ResStock fixture has a conditioned zone"
+    );
     for step in 0..4i64 {
         let elapsed_secs = step * 900;
         let now = start + Duration::seconds(elapsed_secs);
@@ -2389,14 +2473,22 @@ fn external_ticks_match_elevation_derived_file_pressure() {
         let secs_in_hour = (now.minute() * 60 + now.second()) as usize;
         let row_idx = layout.row_for_record(record, secs_in_hour, 900);
         let tick = tick_from_row(now.timestamp(), &grid.row_at(row_idx), None);
-        file_dwelling.step().expect("file step");
-        external_dwelling
+        let file_result = file_dwelling.step().expect("file step");
+        let external_result = external_dwelling
             .step_with_weather(Some(tick))
             .expect("external step");
-        assert_weather_bitwise_equal(
+        let context = format!("ResStock step {step}");
+        common::assert_weather_tick_driven_bitwise_equal(
             &file_dwelling.latest_env().weather,
             &external_dwelling.latest_env().weather,
-            &format!("ResStock step {step}"),
+            &context,
+        );
+        assert_step_physically_comparable(
+            &external_result,
+            &file_result,
+            &context,
+            &conditioned_zone_ids,
+            0.5,
         );
     }
 }

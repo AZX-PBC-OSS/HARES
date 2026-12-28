@@ -1037,18 +1037,36 @@ pub(crate) struct WeatherAverages {
     pub(crate) wsf: Option<f64>,
 }
 
-/// Daily weather samples for Kiva ground-domain initialization, together
-/// with the start day into the annual sequence and whether the source dates
-/// (or step chunks) cover one consecutive annual calendar.
-#[derive(Debug, Clone, Default)]
-pub(crate) struct DailyWeatherHistory {
-    /// Aggregated daily means in source order.
-    pub days: Vec<hares_physics::kiva_2d::DailyWeather>,
-    /// One-based day of the run start in `days`; meaningful when `is_annual`.
-    pub start_day_of_year: f64,
-    /// Whether `days` is a complete consecutive 365- or 366-day annual
-    /// history whose slot calendar matches the source file.
-    pub is_annual: bool,
+/// Daily weather samples for Kiva ground-domain initialization: either a
+/// complete annual calendar, a non-annual (truncated or empty) file history
+/// that takes the explicitly approximate harmonic fallback with a warning, or
+/// a file-free external-weather source whose harmonic initialization is
+/// intentional and warning-free.
+#[derive(Debug, Clone)]
+pub(crate) enum DailyWeatherHistory {
+    /// A complete consecutive 365- or 366-day annual history whose slot
+    /// calendar matches the source file.
+    Annual {
+        /// Aggregated daily means in source order.
+        days: Vec<hares_physics::kiva_2d::DailyWeather>,
+        /// One-based day of the run start in `days`.
+        start_day_of_year: f64,
+    },
+    /// A file history that does not cover one consecutive annual calendar
+    /// (or carries no days): the harmonic fallback is approximate and warns.
+    NonAnnual {
+        /// Aggregated daily means in source order.
+        days: Vec<hares_physics::kiva_2d::DailyWeather>,
+    },
+    /// External weather has no daily file history: harmonic initialization
+    /// from the explicit climate summary is the intended path and warns not.
+    ExternalHarmonic,
+}
+
+impl Default for DailyWeatherHistory {
+    fn default() -> Self {
+        Self::NonAnnual { days: Vec::new() }
+    }
 }
 
 /// Aggregate the source weather series into daily Kiva initialization
@@ -1077,7 +1095,7 @@ pub(crate) fn daily_weather_history(
         .min(weather.sky_temp_c.len())
         .min(weather.wind_speed_m_s.len());
     if len == 0 {
-        return Ok(DailyWeatherHistory::default());
+        return Ok(DailyWeatherHistory::NonAnnual { days: Vec::new() });
     }
     let terrain = site_type_to_terrain(building.site.site_type.as_ref());
     let local_wind_factor = super::surface_geometry::local_wind_factor(
@@ -1180,18 +1198,17 @@ pub(crate) fn daily_weather_history(
         })
         .collect();
 
-    let start_day_of_year = if is_annual {
+    if is_annual {
         let addressing = hares_input::WeatherAddressing::new(weather, weather_year)
             .map_err(|err| HaresError::Io(format!("weather history addressing failed: {err}")))?;
-        f64::from(addressing.typical_day_index(start_date)) + 1.0
+        let start_day_of_year = f64::from(addressing.typical_day_index(start_date)) + 1.0;
+        Ok(DailyWeatherHistory::Annual {
+            days,
+            start_day_of_year,
+        })
     } else {
-        1.0
-    };
-    Ok(DailyWeatherHistory {
-        days,
-        start_day_of_year,
-        is_annual,
-    })
+        Ok(DailyWeatherHistory::NonAnnual { days })
+    }
 }
 
 /// The weather averages of a file-free external weather source: the
@@ -1677,13 +1694,15 @@ pub(crate) fn build_default_solvers(
     let mut boundary_inputs = boundary_conversion.inputs;
     let lut_provenance = boundary_conversion.lut_provenance;
     let exterior_conditions = boundary_conversion.exterior_conditions;
-    if !daily_weather_history.is_annual && !boundary_conversion.ground_domains.is_empty() {
+    if let DailyWeatherHistory::NonAnnual { days } = daily_weather_history
+        && !boundary_conversion.ground_domains.is_empty()
+    {
         warnings.push_warning(hares_types::Warning::new(
             "envelope",
             format!(
                 "non-annual ground weather history ({} days) for {} ground domain(s): \
                  using the explicitly approximate harmonic initialization fallback",
-                daily_weather_history.days.len(),
+                days.len(),
                 boundary_conversion.ground_domains.len(),
             ),
         ));
@@ -1693,18 +1712,7 @@ pub(crate) fn build_default_solvers(
         .into_iter()
         .enumerate()
         .map(|(index, setup)| {
-            let initialization = if daily_weather_history.is_annual {
-                hares_envelope::GroundDomainInitialization::WeatherHistory {
-                    days: daily_weather_history.days.clone(),
-                    start_day_of_year: daily_weather_history.start_day_of_year,
-                }
-            } else {
-                tracing::warn!(
-                    ground_domain = index,
-                    days = daily_weather_history.days.len(),
-                    "non-annual ground weather history; using the explicitly approximate \
-                     harmonic initialization fallback"
-                );
+            let harmonic = || {
                 hares_envelope::GroundDomainInitialization::ApproximateHarmonic(
                     hares_physics::kiva_2d::HarmonicWeather {
                         mean_ground_temp_c: env.weather.ground_t_mean_c,
@@ -1713,6 +1721,25 @@ pub(crate) fn build_default_solvers(
                         day_of_year: env.weather.day_of_year,
                     },
                 )
+            };
+            let initialization = match daily_weather_history {
+                DailyWeatherHistory::Annual {
+                    days,
+                    start_day_of_year,
+                } => hares_envelope::GroundDomainInitialization::WeatherHistory {
+                    days: days.clone(),
+                    start_day_of_year: *start_day_of_year,
+                },
+                DailyWeatherHistory::NonAnnual { days } => {
+                    tracing::warn!(
+                        ground_domain = index,
+                        days = days.len(),
+                        "non-annual ground weather history; using the explicitly approximate \
+                         harmonic initialization fallback"
+                    );
+                    harmonic()
+                }
+                DailyWeatherHistory::ExternalHarmonic => harmonic(),
             };
             hares_envelope::KivaGroundDomainConfig {
                 domain: setup.domain,
@@ -4267,10 +4294,8 @@ mod tests {
             sky_temp_c: 8.0,
             local_wind_speed_m_s: 1.5,
         };
-        let non_annual = super::DailyWeatherHistory {
+        let non_annual = super::DailyWeatherHistory::NonAnnual {
             days: vec![day; 30],
-            start_day_of_year: 1.0,
-            is_annual: false,
         };
         let mut warnings = crate::dwelling::WarningLog::new();
         super::build_default_solvers(
@@ -4306,10 +4331,9 @@ mod tests {
         assert_eq!(ground_warnings[0].source.as_ref(), "envelope");
         assert!(ground_warnings[0].message.contains("1 ground domain"));
 
-        let annual = super::DailyWeatherHistory {
+        let annual = super::DailyWeatherHistory::Annual {
             days: vec![day; 365],
             start_day_of_year: 1.0,
-            is_annual: true,
         };
         let mut annual_warnings = crate::dwelling::WarningLog::new();
         super::build_default_solvers(

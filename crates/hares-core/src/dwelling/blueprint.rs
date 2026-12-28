@@ -1096,7 +1096,7 @@ impl DwellingBlueprintBuilder {
         }
         let building = inputs.hpxml.building();
         let site_location = match inputs.weather.external_config() {
-            Some(config) => config.site_location,
+            Some(config) => external_site_location(config, &settings.sim_config.site_location)?,
             None => resolve_site_location(
                 &building.site,
                 inputs.weather.meta(),
@@ -1532,7 +1532,7 @@ impl DwellingBlueprintBuilder {
             if let Some(external) = inputs.weather.external_config() {
                 (
                     compute_external_weather_averages(external, &building)?,
-                    super::solver_builder::DailyWeatherHistory::default(),
+                    super::solver_builder::DailyWeatherHistory::ExternalHarmonic,
                     None,
                 )
             } else {
@@ -1784,6 +1784,24 @@ pub fn site_offset(config: &DwellingConfig) -> Result<FixedOffset, HaresError> {
     )
 }
 
+/// Resolve an external weather configuration's explicit site, failing closed
+/// when a non-empty [`hares_input::SiteLocationOverride`] would otherwise be
+/// silently ignored: external weather owns its site, so combining it with
+/// `SimulationConfig.site_location` is a contradiction.
+fn external_site_location(
+    config: &hares_input::ExternalWeatherConfig,
+    override_location: &hares_input::SiteLocationOverride,
+) -> Result<SiteLocation, HaresError> {
+    if !override_location.is_empty() {
+        return Err(HaresError::Dwelling(
+            "ExternalWeatherConfig owns its explicit SiteLocation and cannot be combined \
+             with a non-empty SimulationConfig.site_location override"
+                .to_string(),
+        ));
+    }
+    Ok(config.site_location)
+}
+
 /// The site-offset resolution over one home's inputs directly: the same
 /// read `site_offset` runs on a config's fields, for a caller that
 /// resolves the offset before it has built the config (the ResStock
@@ -1800,7 +1818,7 @@ pub fn site_offset_from_inputs(
     override_location: &hares_input::SiteLocationOverride,
 ) -> Result<FixedOffset, HaresError> {
     if let Some(config) = weather.external_config() {
-        return checked_offset(config.site_location.utc_offset_h);
+        return checked_offset(external_site_location(config, override_location)?.utc_offset_h);
     }
     let site = hares_input::read_site_input(hpxml)
         .map_err(|err| HaresError::Io(format!("HPXML site read failed: {err}")))?;
@@ -1862,7 +1880,8 @@ pub fn site_offset_cached_with_diagnostics(
 ) -> SiteOffsetResolution {
     if let Some(config) = weather.external_config() {
         return SiteOffsetResolution {
-            offset: checked_offset(config.site_location.utc_offset_h),
+            offset: external_site_location(config, override_location)
+                .and_then(|site| checked_offset(site.utc_offset_h)),
             diagnostics: Vec::new(),
         };
     }

@@ -315,15 +315,16 @@ impl SteppableFleet {
     /// Advances all dwellings exactly one timestep in parallel with the
     /// supplied weather argument.
     ///
-    /// Every active (non-failed) premise validates the supplied weather
+    /// Every active premise validates the supplied weather
     /// before any dwelling mutates: [`FleetWeather::PerPremise`] must hold one
     /// tick per dwelling, every supplied tick must pass physical validation,
     /// every active external-weather dwelling must have a tick, and every
     /// active premise's tick must carry its exact UTC epoch. One invalid
     /// premise rejects the whole call with zero partial mutation and without
-    /// latching `terminal_error` on any dwelling. Already-failed dwellings are
-    /// skipped without blocking ticks for the active premises; a tick supplied
-    /// for a failed premise still undergoes physical validation.
+    /// latching `terminal_error` on any dwelling. Inactive dwellings (already
+    /// failed by a panic or ended by a latched `terminal_error`) are skipped
+    /// without blocking ticks for the active premises; a tick supplied for an
+    /// inactive premise still undergoes physical validation.
     ///
     /// The per-dwelling results are built fresh per call (the by-value
     /// form, unchanged for every external caller); a caller that steps in
@@ -408,7 +409,7 @@ impl SteppableFleet {
 
     /// Validates the whole fleet's weather argument before any premise
     /// mutates: per-premise length, every supplied tick's physical bounds
-    /// (failed premises included), presence of a tick for every active
+    /// (inactive premises included), presence of a tick for every active
     /// external-weather dwelling, derived weather validity, and exact UTC
     /// epoch equality for every active premise.
     ///
@@ -419,7 +420,7 @@ impl SteppableFleet {
         match weather {
             FleetWeather::None => {
                 for (index, dwelling) in self.dwellings.iter().enumerate() {
-                    if dwelling.failed {
+                    if is_dwelling_inactive(dwelling) {
                         continue;
                     }
                     if let Err(err) = dwelling.check_step_weather(None) {
@@ -439,7 +440,7 @@ impl SteppableFleet {
                     });
                 }
                 for (index, dwelling) in self.dwellings.iter().enumerate() {
-                    if dwelling.failed {
+                    if is_dwelling_inactive(dwelling) {
                         continue;
                     }
                     let dwelling_unix_s = dwelling.current_timestamp_unix_s();
@@ -479,7 +480,7 @@ impl SteppableFleet {
                     }
                 }
                 for (index, (dwelling, tick)) in self.dwellings.iter().zip(ticks).enumerate() {
-                    if dwelling.failed {
+                    if is_dwelling_inactive(dwelling) {
                         continue;
                     }
                     let dwelling_unix_s = dwelling.current_timestamp_unix_s();
@@ -573,23 +574,24 @@ impl SteppableFleet {
         Ok(dwelling.current_timestamp_unix_s())
     }
 
-    /// The common exact UTC epoch second of the fleet's active (non-failed)
-    /// dwellings: the instant a [`FleetWeather::Broadcast`] tick must carry.
-    /// A failed dwelling whose clock stopped at an earlier step does not
-    /// block the query, matching the broadcast preflight.
+    /// The common exact UTC epoch second of the fleet's active
+    /// (non-failed, non-ended) dwellings: the instant a
+    /// [`FleetWeather::Broadcast`] tick must carry. An inactive dwelling whose
+    /// clock stopped at an earlier step does not block the query, matching the
+    /// broadcast preflight.
     ///
     /// # Errors
     ///
-    /// [`FleetError::NoActiveDwellings`] when every dwelling has permanently
-    /// failed, and [`FleetError::UnalignedPremiseTimestamps`] naming the
-    /// first active dwelling whose instant differs from the first active
-    /// dwelling's.
+    /// [`FleetError::NoActiveDwellings`] when every dwelling has ended or
+    /// permanently failed, and [`FleetError::UnalignedPremiseTimestamps`]
+    /// naming the first active dwelling whose instant differs from the first
+    /// active dwelling's.
     pub fn aligned_current_timestamp_unix_s(&self) -> Result<i64> {
         let mut active = self
             .dwellings
             .iter()
             .enumerate()
-            .filter(|(_, dwelling)| !dwelling.failed);
+            .filter(|(_, dwelling)| !is_dwelling_inactive(dwelling));
         let Some((_, first)) = active.next() else {
             return Err(FleetError::NoActiveDwellings);
         };
@@ -992,6 +994,18 @@ pub(super) fn reset_fleet_step_handoff_site() {
 #[cfg(test)]
 pub(super) fn fleet_step_handoff_site() -> u64 {
     FLEET_STEP_HANDOFF_SITE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether a dwelling no longer participates in fleet weather preflight,
+/// timestamp alignment, or stepping: permanently failed after a panic, or
+/// ended by a latched `terminal_error` (a non-panic run-ending failure).
+///
+/// The two states stay distinct in [`step_dwellings_parallel_into`]: a
+/// panicked dwelling returns [`SimError::Skipped`], while an ended one
+/// short-circuits inside `Dwelling::step_into_with_weather` with
+/// [`SimError::Engine`].
+fn is_dwelling_inactive(dwelling: &Dwelling) -> bool {
+    dwelling.failed || dwelling.has_terminal_error()
 }
 
 /// The fleet's per-dwelling step loop, writing each dwelling's step

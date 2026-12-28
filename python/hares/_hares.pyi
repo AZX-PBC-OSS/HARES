@@ -4546,6 +4546,10 @@ class SimulationConfig:
     def __repr__(self) -> str: ...
 
 class SiteLocationOverride:
+    """Explicit site-location override; any set field wins over HPXML and
+    weather-file metadata. External weather (``ExternalWeatherConfig``) owns
+    its explicit site location instead and rejects a non-empty override."""
+
     def __init__(
         self,
         *,
@@ -5219,6 +5223,8 @@ class WeatherTick:
     humidity ratio derives from it, it is preserved verbatim, and
     ``outdoor_rh_frac`` remains observed without reconciliation. Omitted
     optional fields derive from the site and required observations.
+    ``opaque_sky_cover`` is in tenths, ``0..=10``; omitted means clear sky
+    (``0``).
     """
 
     def __init__(
@@ -5265,6 +5271,8 @@ class WeatherBatch:
     """A fleet-wide batch of weather ticks over C-contiguous float64
     buffers: one scalar UTC epoch shared by every premise plus the required
     and optional channels in ``WeatherTick`` field order.
+    ``opaque_sky_cover`` is in tenths, ``0..=10``; omitted means clear sky
+    (``0``).
 
     Every channel must be a 1-D aligned C-contiguous native ``float64``
     buffer of the same shape ``[N]``; supplied channels must not overlap
@@ -5333,7 +5341,9 @@ class AnnualClimateSummary:
 class ExternalWeatherConfig:
     """File-free external weather: the explicit site, its annual climate
     summary, and an optional assembly-only initial weather tick validated
-    against the run's start epoch."""
+    against the run's start epoch. The configuration owns its explicit site,
+    so combining it with a non-empty ``SimulationConfig.site_location``
+    override is rejected."""
 
     def __init__(
         self,
@@ -5602,8 +5612,11 @@ class SteppableFleet:
         channel values are copied into a reusable Rust scratch buffer with
         the GIL held, or ``None``. Every active external-weather premise
         requires a tick and every supplied tick must match its premise's
-        exact UTC epoch; one invalid tick rejects the whole call atomically
-        with no latched ``terminal_error``.
+        exact UTC epoch; inactive (failed or ended) premises are skipped
+        without blocking active premises, while a supplied tick for an
+        inactive premise still undergoes physical validation. One invalid
+        tick rejects the whole call atomically with no latched
+        ``terminal_error``.
 
         Returns one ``FleetStepError`` per failed dwelling or observation
         (failed rows are filled with NaN) and ``[]`` on a healthy step.
@@ -5667,11 +5680,13 @@ class SteppableFleet:
         self, dwelling_index: int | None = None
     ) -> int:
         """One dwelling's current step-start UTC epoch second, or the common
-        instant of every active premise when ``dwelling_index`` is omitted
-        (the timestamp a broadcast ``WeatherTick`` must carry)."""
+        instant of every active (non-failed, non-ended) premise when
+        ``dwelling_index`` is omitted (the timestamp a broadcast
+        ``WeatherTick`` must carry)."""
     def aligned_current_timestamp_unix_s(self) -> int:
         """The common exact UTC epoch second of the fleet's active
-        dwellings: the instant a broadcast ``WeatherTick`` must carry."""
+        (non-failed, non-ended) dwellings: the instant a broadcast
+        ``WeatherTick`` must carry."""
     def __len__(self) -> int: ...
     def __repr__(self) -> str: ...
 

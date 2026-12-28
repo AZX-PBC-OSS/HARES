@@ -198,6 +198,8 @@ pub fn is_valid_elevation_m(elevation_m: f64) -> bool {
 
 /// An explicit caller-supplied site location. Every field is optional; a
 /// `Some` value overrides both HPXML and the weather file for that field.
+/// External weather (`WeatherInput::External`) owns its explicit site location
+/// instead and rejects a non-empty override.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SiteLocationOverride {

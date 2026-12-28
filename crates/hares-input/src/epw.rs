@@ -1277,7 +1277,8 @@ const fn mid_month_anchors(month_starts: &[u32; 12]) -> [f64; 12] {
 }
 
 /// The mid-month (day 15) anchor day-of-year for each month, non-leap.
-const MID_MONTH_ANCHOR_NON_LEAP: [f64; 12] = mid_month_anchors(&MONTH_START_DAY_NON_LEAP);
+pub(crate) const MID_MONTH_ANCHOR_NON_LEAP: [f64; 12] =
+    mid_month_anchors(&MONTH_START_DAY_NON_LEAP);
 /// The leap-year twin of [`MID_MONTH_ANCHOR_NON_LEAP`].
 const MID_MONTH_ANCHOR_LEAP: [f64; 12] = mid_month_anchors(&MONTH_START_DAY_LEAP);
 

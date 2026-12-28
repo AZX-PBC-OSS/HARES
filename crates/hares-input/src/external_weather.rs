@@ -430,12 +430,9 @@ impl AnnualClimateSummary {
     /// read twelve values (the ceiling-fan season mask).
     #[must_use]
     pub fn monthly_avg_dry_bulb_c(&self, latitude_deg: f64) -> [f64; 12] {
-        const MID_MONTH_DAYS: [f64; 12] = [
-            15.0, 46.0, 74.0, 95.0, 135.0, 166.0, 196.0, 227.0, 258.0, 288.0, 319.0, 349.0,
-        ];
         let phase = self.ground_phase_day_for(latitude_deg);
         let mut months = [0.0_f64; 12];
-        for (slot, day) in months.iter_mut().zip(MID_MONTH_DAYS) {
+        for (slot, day) in months.iter_mut().zip(crate::epw::MID_MONTH_ANCHOR_NON_LEAP) {
             let angle = 2.0 * std::f64::consts::PI * (day - phase) / 365.0;
             *slot = self.annual_mean_temp_c - self.annual_temp_amplitude_c * libm::cos(angle);
         }
@@ -918,5 +915,26 @@ mod tests {
             .expect("a matching initial tick resolves");
         assert_eq!(resolved.dry_bulb_c, 5.0);
         assert_eq!(resolved.rel_humidity_pct, 40.0);
+    }
+
+    #[test]
+    fn april_monthly_dry_bulb_uses_canonical_mid_month_anchor_for_ceiling_fan_mask() {
+        let summary = AnnualClimateSummary::new(22.0, 11.0, 3.0);
+        let latitude_deg = 40.0;
+        let months = summary.monthly_avg_dry_bulb_c(latitude_deg);
+        let phase = summary.ground_phase_day_for(latitude_deg);
+        let expected_april_c =
+            22.0 - 11.0 * libm::cos(2.0 * std::f64::consts::PI * (105.0 - phase) / 365.0);
+        assert!(
+            (months[3] - expected_april_c).abs() < 1e-12,
+            "April must evaluate at canonical non-leap mid-month day 105 (expected {expected_april_c:.6} C, got {:.6} C)",
+            months[3]
+        );
+        let mask = crate::weather::ceiling_fan_months_from_monthly_dry_bulb(&months);
+        assert_eq!(
+            mask[3], 1.0,
+            "April mean ({:.2} C) exceeds the 63 F (17.22 C) ceiling-fan threshold at day 105",
+            months[3]
+        );
     }
 }

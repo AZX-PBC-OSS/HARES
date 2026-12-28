@@ -404,17 +404,20 @@ and the assembly environment state, is validated against the run's start
 epoch, and is never reused as step 0's runtime tick; when omitted, the
 documented baseline is the annual mean temperature, 50 percent relative
 humidity, annual mean wind, zero solar irradiance, and the site's ISA
-pressure. External weather supports `warmup = "disabled"` only, and caller
-driven warm-up, `Fleet::simulate`, and `resample_weather` refuse an external
-weather input fail-closed before mutation.
+pressure. External weather supports `warmup = "disabled"` only, and
+`Dwelling.simulate`/`Dwelling::simulate`, `SimulationEngine::run`/`run_dwelling`,
+caller-driven warm-up, `Fleet.simulate`/`Fleet::simulate`, `resample_weather`,
+and non-disabled warm-up refuse an external weather input fail-closed before
+mutation; tick-stepped runs finalize with `finish()`.
 
 ### `WeatherTick`
 
 One canonical tick has seven required observations (`timestamp_unix_s`,
 `outdoor_drybulb_c`, `outdoor_rh_frac`, `ghi_w_m2`, `dni_w_m2`, `dhi_w_m2`,
 and `wind_speed_m_s`) and four optional authoritative fields
-(`pressure_kpa`, `dew_point_c`, `sky_temp_c`, and `opaque_sky_cover`).
-Validation reuses the weather parsers' physical bounds and fails closed on a
+(`pressure_kpa`, `dew_point_c`, `sky_temp_c`, and `opaque_sky_cover` in
+tenths, `0..=10`; omitted means clear sky (`0`)). Validation reuses the
+weather parsers' physical bounds and fails closed on a
 non-finite or out-of-range value, and on a `dew_point_c` above dry bulb by
 more than the 1e-9 C rounding allowance that preserves accepted ResStock rows.
 The tolerance does not snap or round the supplied value.
@@ -477,8 +480,10 @@ equipment, RNG, or clock. One invalid premise rejects the whole call with zero
 partial mutation and without latching `terminal_error`, so a retry with valid
 ticks succeeds. Mixed-offset fleets require per-premise ticks (each matched
 against its own premise's UTC epoch), and a broadcast tick fails closed
-atomically when active premises are at different UTC instants. Already failed
-dwellings are skipped without blocking ticks for active premises.
+atomically when active premises are at different UTC instants. Inactive
+dwellings—already failed by a panic or ended by a latched `terminal_error`—are
+skipped without blocking ticks for active premises, while any tick supplied
+for an inactive premise still undergoes physical validation.
 
 ### Checkpoint continuity
 

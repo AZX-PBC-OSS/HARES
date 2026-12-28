@@ -624,8 +624,9 @@ pub struct DwellingConfig {
     /// construction error naming it: a mistyped path must never silently
     /// run on a generated schedule's different occupancy and loads.
     pub schedule: Option<InputSource>,
-    /// The dwelling's weather file: a path (format detected from the file)
-    /// or in-memory content with the format given.
+    /// The dwelling's weather file (a path with the format detected, or
+    /// in-memory content with the format given) or the file-free
+    /// [`hares_input::WeatherInput::External`] source stepped per tick.
     pub weather: WeatherInput,
     /// The defaults tree: a required directory plus per-file replacements.
     /// The default schedule profiles load from it; an equipment with no
@@ -4496,8 +4497,8 @@ impl Dwelling {
     pub fn simulate(&mut self) -> Result<Arc<RunResult>> {
         if self.is_external_weather() {
             return Err(HaresError::Simulation(
-                "external-weather dwelling cannot simulate(): step_with_weather(Some(tick)) \
-                 supplies each step's weather, and no weather file exists to run the horizon"
+                "external-weather dwelling cannot run simulate(): supply a WeatherTick on each \
+                 step and call finish() when done, as no weather file exists to run the horizon"
                     .to_string(),
             ));
         }
@@ -8031,9 +8032,7 @@ impl Dwelling {
                 Ok(Some(resolved))
             }
             None if external => Err(HaresError::Simulation(
-                "external-weather dwelling requires a WeatherTick on every step; \
-                 pass step_with_weather(Some(tick))"
-                    .to_string(),
+                "external-weather dwelling requires a WeatherTick on every step".to_string(),
             )),
             None => Ok(None),
         }

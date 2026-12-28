@@ -529,7 +529,8 @@ through the exact ASHRAE saturation curve, it is preserved verbatim, and
 `outdoor_rh_frac` remains observed without reconciliation. When omitted,
 humidity derives from `outdoor_rh_frac`; omitted `pressure_kpa` derives from
 the site's ISA pressure and omitted `sky_temp_c` derives from the sky model
-and opaque sky cover. Every field is validated fail-closed against the
+and opaque sky cover. `opaque_sky_cover` is in tenths, `0..=10`; omitted
+means clear sky (`0`). Every field is validated fail-closed against the
 weather parsers' physical bounds (including `dew_point_c` in `[-100.0,
 55.000000001]` C and within 1e-9 C of dry bulb), and `bool` is
 rejected with `TypeError` for `int` timestamps. `AnnualClimateSummary` takes
@@ -562,10 +563,14 @@ against every output, `voltages_pu`, and `actions` buffer before anything
 mutates. Fleet weather is validated for the whole fleet before any premise
 mutates: one invalid tick rejects the call with zero partial state mutation
 and no latched `terminal_error`, and a retry with valid ticks succeeds.
+Inactive premises (already failed by a panic or ended by a latched
+`terminal_error`) are skipped without blocking active premises, while a tick
+supplied for an inactive premise still undergoes physical validation.
 
 A `WeatherBatch` is the zero-overhead fleet form: one scalar UTC epoch plus
 1-D `float64` buffer channels in `WeatherTick` field order (six required and
-optional `pressure_kpa`, `dew_point_c`, `sky_temp_c`, `opaque_sky_cover`).
+optional `pressure_kpa`, `dew_point_c`, `sky_temp_c`, `opaque_sky_cover` in
+tenths, `0..=10`, omitted meaning clear sky (`0`)).
 Every channel must be native aligned C-contiguous `float64` of the same shape
 `[N]`; channels must not overlap each other or any output/voltage/action
 buffer in `step_into_buffers`. Values are validated at construction and again
@@ -577,8 +582,11 @@ next step's epoch, reusing or mutating the same backing arrays to fill it.
 Reusing the same batch object with mutated arrays is valid only for a
 same-epoch retry or restore.
 
-Fail-closed entry points: `Fleet.simulate`, `resample_weather`, and
-non-disabled warm-up refuse an external-weather input before any mutation.
+Fail-closed entry points: `Dwelling.simulate` (and `Dwelling::simulate`),
+`SimulationEngine::run`/`run_dwelling`, caller-driven warm-up,
+`Fleet.simulate`/`Fleet::simulate`, `resample_weather`, and non-disabled
+warm-up refuse an external-weather input before any mutation. Tick-stepped
+external runs finalize with `finish()`.
 
 ## Equipment zones
 

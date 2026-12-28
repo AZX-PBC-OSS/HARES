@@ -26,6 +26,7 @@ from steppable_fleet_helpers import (
 from hares import (
     ActionPlan,
     AnnualClimateSummary,
+    Destination,
     Dwelling,
     DwellingBlueprint,
     DwellingConfig,
@@ -35,6 +36,7 @@ from hares import (
     FleetReport,
     Frequency,
     ParsedWeather,
+    ReportSpec,
     Selection,
     SimulationConfig,
     SiteLocation,
@@ -50,6 +52,10 @@ from hares._hares_types import StepResult
 START_TIME = "2023-01-01T00:00:00-07:00"
 START_UNIX_S = int(datetime.fromisoformat(START_TIME).timestamp())
 EXTERNAL_SITE = SiteLocation(39.83, -104.65, 1650.0, -7.0)
+# The base HPXML's Site coordinates win over the weather header's Denver
+# airport coordinates during file-backed resolution, so an external config
+# compared bitwise against that file must carry the same resolved site.
+BASE_HPXML_SITE = SiteLocation(40.01, -105.27, 1650.0, -7.0)
 # The constant fixture weather's annual mean dry-bulb and wind are exactly
 # 5 C and 2 m/s at every resolution; the file-backed mains range clamps to
 # its 1 C floor, so the half-swing is 0.5 C.
@@ -57,12 +63,18 @@ EXTERNAL_CLIMATE = AnnualClimateSummary(5.0, 0.5, 2.0)
 WEATHER_FIELDS = (
     "outdoor_temp_c",
     "outdoor_humidity_ratio",
+    "outdoor_wet_bulb_c",
+    "outdoor_enthalpy_j_kg",
     "ghi_w_m2",
     "dni_w_m2",
     "dhi_w_m2",
     "pressure_kpa",
     "wind_speed_m_s",
+    "sky_temp_c",
+    "solar_altitude_deg",
+    "solar_azimuth_deg",
     "mains_temp_c",
+    "day_of_year",
 )
 
 
@@ -116,6 +128,21 @@ def _external_config(initial_weather: WeatherTick | None = None) -> ExternalWeat
         EXTERNAL_SITE,
         EXTERNAL_CLIMATE,
         initial_weather=initial_weather,
+    )
+
+
+def _callback_report_config() -> SimulationConfig:
+    """An external-weather run whose report targets an unattached callback,
+    so the first step latches terminal_error without marking the dwelling
+    failed."""
+    return SimulationConfig(
+        start_time=START_TIME,
+        duration=900,
+        time_res=900,
+        reports=[
+            ReportSpec("frame", Selection.verbosity(2), Destination.callback())
+        ],
+        warmup=None,
     )
 
 
@@ -610,7 +637,10 @@ class TestExternalWeatherParity:
         initial = ticks[0]
         file_dwelling = _file_dwelling(constant_epw, config)
         external_dwelling = _external_dwelling(
-            config, _external_config(initial_weather=initial)
+            config,
+            ExternalWeatherConfig(
+                BASE_HPXML_SITE, EXTERNAL_CLIMATE, initial_weather=initial
+            ),
         )
         file_dwelling.initialize()
         external_dwelling.initialize()
@@ -631,12 +661,12 @@ class TestExternalWeatherParity:
         overridden = _file_dwelling(constant_epw, config)
         plain.initialize()
         overridden.initialize()
-        plain.step()
-        overridden.step(weather=ticks[0])
+        plain_first = plain.step(weather=ticks[0])
+        overridden_first = overridden.step(weather=ticks[0])
         assert _weather_bits(plain.latest_env()) == _weather_bits(
             overridden.latest_env()
         )
-        assert _result_bits(plain.step()) == _result_bits(overridden.step())
+        assert _result_bits(plain_first) == _result_bits(overridden_first)
         assert _result_bits(plain.step()) == _result_bits(overridden.step())
 
     def test_external_missing_tick_fails_closed_and_retries(self) -> None:
@@ -1079,7 +1109,118 @@ class TestFleetAtomicityAndMixedOffsets:
         assert fleet.current_step() == 1
 
 
+class TestAlignedTimestampAndInactivePremises:
+    def test_aligned_timestamp_tracks_active_premises_and_rejects_unaligned(self) -> None:
+        fleet = _external_fleet(900, steps=2, n_homes=2)
+        assert fleet.aligned_current_timestamp_unix_s() == START_UNIX_S
+        ts = fleet.current_timestamp_unix_s(0)
+        fleet.step(weather=[_tick(ts), _tick(ts)])
+        assert fleet.aligned_current_timestamp_unix_s() == START_UNIX_S + 900
+
+        mixed = _external_fleet(900, steps=2, n_homes=2, offsets=(-7.0, -8.0))
+        with pytest.raises(ValueError, match="common|differ"):
+            mixed.aligned_current_timestamp_unix_s()
+
+    def test_terminal_error_premises_do_not_block_active_alignment(self) -> None:
+        active_config = _sim_config(900, 1)
+        configs = [
+            DwellingConfig(
+                hpxml=str(BASE_HPXML),
+                schedule=str(BEOPT_SCHEDULE),
+                weather=_external_config(),
+                config=active_config,
+                defaults=str(PACKAGED_DEFAULTS),
+                bldg_id=1,
+            ),
+            DwellingConfig(
+                hpxml=str(BASE_HPXML),
+                schedule=str(BEOPT_SCHEDULE),
+                weather=_external_config(),
+                config=_callback_report_config(),
+                defaults=str(PACKAGED_DEFAULTS),
+                bldg_id=2,
+            ),
+        ]
+        fleet = SteppableFleet.from_configs(configs, n_threads=0)
+        assert fleet.build_errors == []
+        entries = fleet.step(weather=_tick(START_UNIX_S))
+        assert entries[0].get("ok") is True
+        assert entries[1].get("ok") is False
+        assert fleet.current_timestamp_unix_s(0) == START_UNIX_S + 900
+        assert fleet.current_timestamp_unix_s(1) == START_UNIX_S
+        assert fleet.aligned_current_timestamp_unix_s() == START_UNIX_S + 900
+
+        # A fleet whose only premise latched terminal_error has no active
+        # instant and reports HaresSimulationError, not ValueError.
+        ended_configs = [
+            DwellingConfig(
+                hpxml=str(BASE_HPXML),
+                schedule=str(BEOPT_SCHEDULE),
+                weather=_external_config(),
+                config=_callback_report_config(),
+                defaults=str(PACKAGED_DEFAULTS),
+                bldg_id=1,
+            )
+        ]
+        ended = SteppableFleet.from_configs(ended_configs, n_threads=0)
+        assert ended.step(weather=_tick(START_UNIX_S))[0].get("ok") is False
+        with pytest.raises(HaresSimulationError, match="no active dwellings"):
+            ended.aligned_current_timestamp_unix_s()
+
+
 class TestUnsupportedEntryPoints:
+    def test_refusal_messages_do_not_leak_rust_only_names(self) -> None:
+        rust_only = (
+            "step_with_weather",
+            "step_batch_into_with_weather",
+            "WeatherInput::External",
+        )
+
+        def assert_neutral(message: str, label: str) -> None:
+            for token in rust_only:
+                assert token not in message, f"{label} message leaks {token}: {message}"
+
+        config = _sim_config(900, 1)
+        dwelling = _external_dwelling(config)
+        dwelling.initialize()
+        with pytest.raises(HaresSimulationError) as exc:
+            dwelling.step()
+        assert "requires a WeatherTick" in str(exc.value)
+        assert_neutral(str(exc.value), "dwelling missing tick")
+
+        fleet = _external_fleet(900, steps=1, n_homes=1)
+        with pytest.raises(ValueError) as exc:
+            fleet.step()
+        assert_neutral(str(exc.value), "fleet batch missing tick")
+
+        cfg = DwellingConfig(
+            hpxml=str(BASE_HPXML),
+            schedule=str(BEOPT_SCHEDULE),
+            weather=_external_config(),
+            config=config,
+            defaults=str(PACKAGED_DEFAULTS),
+        )
+        batch_fleet = Fleet.from_buildings([cfg])
+        report = FleetReport(Selection.verbosity(0), Frequency.hourly())
+        with pytest.raises(ValueError) as exc:
+            batch_fleet.simulate(report)
+        assert "External" in str(exc.value)
+        assert_neutral(str(exc.value), "fleet simulate")
+
+        site = {
+            "latitude_deg": EXTERNAL_SITE.latitude_deg,
+            "longitude_deg": EXTERNAL_SITE.longitude_deg,
+            "elevation_m": EXTERNAL_SITE.elevation_m,
+            "utc_offset_h": EXTERNAL_SITE.utc_offset_h,
+        }
+        with pytest.raises(ValueError) as exc:
+            resample_weather(_external_config(), site, config)
+        assert "External" in str(exc.value)
+        assert_neutral(str(exc.value), "resample_weather config")
+        with pytest.raises(ValueError) as exc:
+            resample_weather(ParsedWeather.from_external(_external_config()), site, config)
+        assert_neutral(str(exc.value), "resample_weather handle")
+
     def test_fleet_simulate_and_resample_weather_refuse_external(self) -> None:
         config = _sim_config(900, 2)
         cfg = DwellingConfig(
@@ -1115,11 +1256,11 @@ class TestExternalContinuity:
         continuous = _external_dwelling(config)
         continuous.initialize()
         for tick in ticks[:2]:
-            continuous.step(weather=tick)
+            continuous.step(weather=_batch_for_ticks([tick]))
         checkpoint = bytes(continuous.save_checkpoint())
         forward = [
-            _result_bits(continuous.step(weather=ticks[2])),
-            _result_bits(continuous.step(weather=ticks[3])),
+            _result_bits(continuous.step(weather=_batch_for_ticks([ticks[2]]))),
+            _result_bits(continuous.step(weather=_batch_for_ticks([ticks[3]]))),
         ]
 
         restored = _external_dwelling(config)
@@ -1130,8 +1271,8 @@ class TestExternalContinuity:
             restored.step()
         assert restored.current_timestamp_unix_s() == ticks[2].timestamp_unix_s
         replay = [
-            _result_bits(restored.step(weather=ticks[2])),
-            _result_bits(restored.step(weather=ticks[3])),
+            _result_bits(restored.step(weather=_batch_for_ticks([ticks[2]]))),
+            _result_bits(restored.step(weather=_batch_for_ticks([ticks[3]]))),
         ]
         assert replay == forward
 
@@ -1264,3 +1405,33 @@ class TestExternalContinuity:
         dwelling.step(weather=batch)
         assert dwelling.current_timestamp_unix_s() == START_UNIX_S + 900
         assert math.isfinite(float(dwelling.latest_env()["outdoor_temp_c"]))
+
+        # The same stdlib array.array('d') channels feed SteppableFleet's
+        # WeatherBatch path, and both timestamp helpers track the active
+        # premise's advancing instance.
+        fleet = _external_fleet(900, steps=2, n_homes=2)
+        assert fleet.current_timestamp_unix_s(0) == START_UNIX_S
+        assert fleet.current_timestamp_unix_s(1) == START_UNIX_S
+        assert fleet.aligned_current_timestamp_unix_s() == START_UNIX_S
+        fleet_ticks = [
+            _tick(START_UNIX_S, dry_bulb_c=5.0),
+            _tick(START_UNIX_S, dry_bulb_c=6.0),
+        ]
+
+        def channel(getter: Callable[[WeatherTick], float]) -> array[float]:
+            return array("d", [getter(tick) for tick in fleet_ticks])
+
+        fleet_batch = WeatherBatch(
+            START_UNIX_S,
+            channel(lambda tick: tick.outdoor_drybulb_c),
+            channel(lambda tick: tick.outdoor_rh_frac),
+            channel(lambda tick: tick.ghi_w_m2),
+            channel(lambda tick: tick.dni_w_m2),
+            channel(lambda tick: tick.dhi_w_m2),
+            channel(lambda tick: tick.wind_speed_m_s),
+        )
+        entries = fleet.step(weather=fleet_batch)
+        assert all(entry.get("ok") for entry in entries)
+        assert fleet.current_timestamp_unix_s(0) == START_UNIX_S + 900
+        assert fleet.current_timestamp_unix_s(1) == START_UNIX_S + 900
+        assert fleet.aligned_current_timestamp_unix_s() == START_UNIX_S + 900

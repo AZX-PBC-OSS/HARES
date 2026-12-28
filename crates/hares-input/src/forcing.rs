@@ -388,6 +388,8 @@ pub struct LazyForcingBlocks {
     solar_geometry: SolarSiteGeometry,
     hemisphere: Hemisphere,
     blocks: BoundedSingleFlightCache<usize, Vec<ForcingRow>>,
+    /// Identity a caller's last-block memo checks before reusing a row block.
+    cache_identity: Arc<()>,
 }
 
 impl std::fmt::Debug for LazyForcingBlocks {
@@ -420,6 +422,7 @@ impl LazyForcingBlocks {
             solar_geometry,
             hemisphere,
             blocks,
+            cache_identity: Arc::new(()),
         }
     }
 
@@ -461,14 +464,9 @@ impl LazyForcingBlocks {
         })
     }
 
-    /// The forcing row for one step index.
-    ///
-    /// # Errors
-    ///
-    /// [`HaresError`] when `step_index` is outside the grid's horizon or
-    /// cannot be addressed on this target, or when the block build fails (a
-    /// missing actual-year record, or an uncomputable mains temperature).
-    pub fn row_at(&self, step_index: u64) -> Result<ForcingRow, HaresError> {
+    /// The block index and offset of `step_index`, validating the horizon
+    /// and target addressability.
+    fn locate(&self, step_index: u64) -> Result<(usize, usize), HaresError> {
         if step_index >= self.spec.horizon_steps {
             return Err(HaresError::InvalidState(format!(
                 "the forcing step index {step_index} is past the grid's {}-step horizon",
@@ -480,15 +478,67 @@ impl LazyForcingBlocks {
                 "the forcing step index {step_index} exceeds this target"
             ))
         })?;
-        let block_index = row / FORCING_BLOCK_ROWS;
-        let offset = row % FORCING_BLOCK_ROWS;
-        let block = self.block(block_index)?;
+        Ok((row / FORCING_BLOCK_ROWS, row % FORCING_BLOCK_ROWS))
+    }
+
+    fn row_from_block(
+        block: &[ForcingRow],
+        offset: usize,
+        step_index: u64,
+    ) -> Result<ForcingRow, HaresError> {
         block.get(offset).copied().ok_or_else(|| {
             HaresError::InvalidState(format!(
                 "the forcing block for step {step_index} is shorter than the requested row"
             ))
         })
     }
+
+    /// The forcing row for one step index.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when `step_index` is outside the grid's horizon or
+    /// cannot be addressed on this target, or when the block build fails (a
+    /// missing actual-year record, or an uncomputable mains temperature).
+    pub fn row_at(&self, step_index: u64) -> Result<ForcingRow, HaresError> {
+        let (block_index, offset) = self.locate(step_index)?;
+        let block = self.block(block_index)?;
+        Self::row_from_block(&block, offset, step_index)
+    }
+
+    /// The forcing row for one step index, with the caller's last-block
+    /// memo: the shared block cache is consulted only when the block or grid
+    /// changes, so intra-block steps on one grid skip its lookup, mutex, and
+    /// LRU promotion entirely.
+    ///
+    /// # Errors
+    ///
+    /// The same causes [`Self::row_at`] carries.
+    pub fn row_at_cached(
+        &self,
+        step_index: u64,
+        cache: &mut ForcingBlockCache,
+    ) -> Result<ForcingRow, HaresError> {
+        let (block_index, offset) = self.locate(step_index)?;
+        if let Some((cached_index, block, identity)) = &cache.last
+            && *cached_index == block_index
+            && Arc::ptr_eq(identity, &self.cache_identity)
+        {
+            return Self::row_from_block(block, offset, step_index);
+        }
+        let block = self.block(block_index)?;
+        let row = Self::row_from_block(&block, offset, step_index)?;
+        cache.last = Some((block_index, block, Arc::clone(&self.cache_identity)));
+        Ok(row)
+    }
+}
+
+/// The per-evaluator last-block memo for [`LazyForcingBlocks::row_at_cached`].
+/// The grid's identity is checked beside the block index, so reuse with
+/// another grid rebuilds instead of returning the previous grid's rows.
+#[derive(Debug, Default, Clone)]
+pub struct ForcingBlockCache {
+    last: Option<(usize, Arc<Vec<ForcingRow>>, Arc<()>)>,
 }
 
 #[cfg(test)]
@@ -508,6 +558,167 @@ mod tests {
         assert_eq!(std::mem::size_of::<ForcingRow>(), 56);
         #[cfg(feature = "observe")]
         assert_eq!(std::mem::size_of::<ForcingRow>(), 64);
+    }
+
+    /// A cached forcing read matches the stateless read bitwise across a
+    /// block transition, and intra-block steps build the shared block once
+    /// while a transition to another block builds only that block.
+    #[test]
+    fn cached_forcing_row_matches_uncached_and_reuses_blocks() {
+        let _counter_guard = FORCING_TEST_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let start = DateTime::parse_from_rfc3339("2024-01-01T00:00:00+00:00")
+            .expect("a valid RFC 3339 start");
+        let series = WeatherTimeSeries {
+            meta: WeatherMeta {
+                location: "test".to_string(),
+                latitude: 40.0,
+                longitude: -105.0,
+                timezone_offset_h: 0.0,
+                elevation_m: 1600.0,
+                wf_allows_leap_years: true,
+                source_step_secs: 3600,
+                record_label: crate::weather::RecordLabel::IntervalEnd,
+                stamp_convention: StampConvention::Standard,
+                data_period: DataPeriod::complete_year(),
+                has_embedded_location: true,
+                station_wmo: None,
+                dst_dates: WeatherDstDates::Absent,
+                pressure_source: PressureSource::Explicit,
+            },
+            design_conditions: None,
+            stamps: Vec::new(),
+            dry_bulb_c: vec![20.0; 365 * 24],
+            dew_point_c: vec![10.0; 365 * 24],
+            rel_humidity_pct: vec![50.0; 365 * 24],
+            pressure_kpa: vec![101.325; 365 * 24],
+            ghi_w_m2: vec![0.0; 365 * 24],
+            dni_w_m2: vec![0.0; 365 * 24],
+            dhi_w_m2: vec![0.0; 365 * 24],
+            wind_speed_m_s: vec![2.0; 365 * 24],
+            wind_dir_deg: vec![180.0; 365 * 24],
+            opaque_sky_cover: vec![0.0; 365 * 24],
+            horizontal_infrared_w_m2: vec![300.0; 365 * 24],
+            sky_temp_c: vec![0.0; 365 * 24],
+            ground_temp_c: vec![10.0; 365 * 24],
+            liquid_precip_m: vec![0.0; 365 * 24],
+            surface_albedo: None,
+        };
+        let weather_meta = series.meta.clone();
+        let source = Arc::new(series);
+        let addressing = WeatherAddressing::new(&source, WeatherYear::Typical)
+            .expect("the complete-year metadata addresses");
+        let weather = Arc::new(
+            ResampledWeather::resample(
+                Arc::clone(&source),
+                3600,
+                FirstHour::Hour24,
+                start.naive_local(),
+                WeatherYear::Typical,
+            )
+            .expect("the same-step grid resolves"),
+        );
+        let lazy = LazyForcingBlocks::new(ForcingGridSpec {
+            weather,
+            weather_meta,
+            addressing,
+            layout: RecordLayout::new(3600, 3600).expect("a direct layout"),
+            step_secs: 3600,
+            start_time: start,
+            skip_feb29: false,
+            feb29_midnights: Vec::new(),
+            horizon_steps: 1000,
+            mains_t_annual_avg_c: 10.0,
+            mains_dt_annual_range_c: 10.0,
+            site_pressure_override_kpa: None,
+        });
+        let before = FORCING_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let mut cache = ForcingBlockCache::default();
+        for step in 0..5u64 {
+            let cached = lazy.row_at_cached(step, &mut cache).expect("cached row");
+            let uncached = lazy.row_at(step).expect("stateless row");
+            assert_eq!(cached.day_of_year, uncached.day_of_year);
+            assert_eq!(cached.weather_row_idx, uncached.weather_row_idx);
+            for (name, actual, expected) in [
+                (
+                    "humidity_ratio",
+                    cached.humidity_ratio,
+                    uncached.humidity_ratio,
+                ),
+                ("wet_bulb_c", cached.wet_bulb_c, uncached.wet_bulb_c),
+                (
+                    "enthalpy_j_kg",
+                    cached.enthalpy_j_kg,
+                    uncached.enthalpy_j_kg,
+                ),
+                (
+                    "solar_altitude_deg",
+                    cached.solar_altitude_deg,
+                    uncached.solar_altitude_deg,
+                ),
+                (
+                    "solar_azimuth_deg",
+                    cached.solar_azimuth_deg,
+                    uncached.solar_azimuth_deg,
+                ),
+                ("mains_temp_c", cached.mains_temp_c, uncached.mains_temp_c),
+            ] {
+                assert_eq!(actual.to_bits(), expected.to_bits(), "step {step}: {name}");
+            }
+        }
+        assert_eq!(
+            FORCING_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed) - before,
+            1,
+            "intra-block cached steps build the first block once"
+        );
+        let step = 900u64;
+        let cached = lazy
+            .row_at_cached(step, &mut cache)
+            .expect("next block row");
+        let uncached = lazy.row_at(step).expect("stateless next block row");
+        assert_eq!(
+            cached.humidity_ratio.to_bits(),
+            uncached.humidity_ratio.to_bits()
+        );
+        assert_eq!(
+            FORCING_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed) - before,
+            2,
+            "crossing into the next block builds only that block"
+        );
+        // Returning to the first block hits the shared cache without
+        // recomputing.
+        cache = ForcingBlockCache::default();
+        let _ = lazy
+            .row_at_cached(10, &mut cache)
+            .expect("cached first block");
+        assert_eq!(
+            FORCING_COMPUTATIONS.load(std::sync::atomic::Ordering::Relaxed) - before,
+            2,
+            "an evicted memo entry reuses the shared block without recomputation"
+        );
+
+        // The same memo may be reused with another forcing grid without
+        // carrying the first grid's rows across the call.
+        let other = LazyForcingBlocks::new(ForcingGridSpec {
+            mains_t_annual_avg_c: 30.0,
+            ..lazy.spec.clone()
+        });
+        let cached = other.row_at_cached(10, &mut cache).expect("other grid row");
+        let expected = other.row_at(10).expect("stateless other grid row");
+        assert_eq!(
+            cached.mains_temp_c.to_bits(),
+            expected.mains_temp_c.to_bits(),
+            "a memo from another forcing grid must not supply this grid's rows"
+        );
+        assert_ne!(
+            cached.mains_temp_c.to_bits(),
+            lazy.row_at(10)
+                .expect("first grid row")
+                .mains_temp_c
+                .to_bits(),
+            "the two grids' climates must make this check discriminating"
+        );
     }
 
     /// A step past the grid's horizon is rejected before any block is built,
