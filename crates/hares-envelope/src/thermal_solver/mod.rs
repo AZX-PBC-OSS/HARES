@@ -4246,11 +4246,13 @@ impl ThermalSolver {
 
     /// Factors `coupling_buf` or `last_coupling` into the Woodbury scratch
     /// when the cached factorization does not already match the active model
-    /// variant and coupling operator. On an operator match the cached factors
-    /// are reused and the scratch's RHS driving temperatures are refreshed to
-    /// the current couplings. Zero allocation, fail-closed: the cache token is
-    /// cleared before every factor attempt so a failed factorization cannot
-    /// leave stale validity behind.
+    /// variant and coupling operator. On an operator match with finite driving
+    /// temperatures the cached factors are reused and the scratch's RHS driving
+    /// temperatures are refreshed to the current couplings; a non-finite
+    /// driving temperature fails the reuse check and falls through to validated
+    /// factorization. Zero allocation, fail-closed: the cache token is cleared
+    /// before every factor attempt so a failed factorization cannot leave stale
+    /// validity behind.
     #[inline(always)]
     fn factor_woodbury_couplings(
         &mut self,

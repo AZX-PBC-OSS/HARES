@@ -6563,6 +6563,56 @@ mod tests {
                 );
             }
 
+            let metadata = |scratch: &WoodburyScratch| {
+                (
+                    scratch.state_indices[..m].to_vec(),
+                    scratch.input_cols[..m].to_vec(),
+                    scratch.conductances[..m]
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                    scratch.driving_temps[..m]
+                        .iter()
+                        .map(|value| value.to_bits())
+                        .collect::<Vec<_>>(),
+                )
+            };
+            let metadata_before = metadata(&reused);
+            assert!(
+                !reused.reuse_factorization_for_couplings(&changed[..m - 1]),
+                "m={m}: a shorter coupling list must refactor"
+            );
+            let mut changed_state_idx = changed.clone();
+            for coupling in &mut changed_state_idx {
+                coupling.state_idx = (coupling.state_idx + 1) % model.state_dim();
+            }
+            assert!(
+                !reused.reuse_factorization_for_couplings(&changed_state_idx),
+                "m={m}: a state index change must refactor"
+            );
+            let mut changed_input_col = changed.clone();
+            for coupling in &mut changed_input_col {
+                coupling.input_col = (coupling.input_col + 1) % model.input_dim();
+            }
+            assert!(
+                !reused.reuse_factorization_for_couplings(&changed_input_col),
+                "m={m}: an input column change must refactor"
+            );
+            assert_eq!(
+                metadata(&reused),
+                metadata_before,
+                "m={m}: a rejected reuse must not mutate coupling metadata"
+            );
+            assert_eq!(
+                reused.coupling_generation(),
+                generation,
+                "m={m}: a rejected reuse must not advance the coupling generation"
+            );
+            assert!(
+                reused.reuse_factorization_for_couplings(&changed),
+                "m={m}: a rejected reuse must leave the matching factorization reusable"
+            );
+
             let mut changed_operator = changed.clone();
             changed_operator[0].conductance_w_k += 0.125;
             assert!(
