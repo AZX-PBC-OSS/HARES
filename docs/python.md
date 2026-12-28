@@ -567,7 +567,7 @@ Inactive premises (already failed by a panic or ended by a latched
 `terminal_error`) are skipped without blocking active premises, while a tick
 supplied for an inactive premise still undergoes physical validation.
 
-A `WeatherBatch` is the zero-overhead fleet form: one scalar UTC epoch plus
+A `WeatherBatch` is the fleet form that copies its channels allocation-free per step: one scalar UTC epoch plus
 1-D `float64` buffer channels in `WeatherTick` field order (six required and
 optional `pressure_kpa`, `dew_point_c`, `sky_temp_c`, `opaque_sky_cover` in
 tenths, `0..=10`, omitted meaning clear sky (`0`)).
@@ -2205,7 +2205,8 @@ bldg_ids=None, overrides=None)` builds one fleet from a batch of HPXML
 documents instead of hand-built `DwellingConfig`s. `hpxml_paths` holds one
 path or `ParsedHpxml` handle per home; `weather_paths` is one path,
 `ParsedWeather` handle, or `ExternalWeatherConfig` broadcast over every home,
-or one entry per home;
+or one entry per home. External weather builds need disabled warm-up, so pass
+`config=SimulationConfig(..., warmup=None)`;
 `schedule_paths` is absent (a generated schedule), one path or
 `ParsedSchedule` broadcast over every home, or one entry per home (where an
 entry may be `None` for a generated schedule on that home);

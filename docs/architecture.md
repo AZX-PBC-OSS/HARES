@@ -390,7 +390,7 @@ sequenceDiagram
 
 ### Phase Detail
 
-1. **Environment Update** -- `EnvironmentManager` reads weather/schedule at current offset, computes solar position via Perez model, derives psychrometric state, produces fresh `EnvironmentState`
+1. **Environment Update** -- `EnvironmentManager` addresses weather by local calendar date and schedule cyclically for the current step, computes solar position via Perez model, derives psychrometric state, produces fresh `EnvironmentState`
 2. **Control Dispatch** -- Dequeues `DispatchRequest` items, routes by name or end-use, calls `apply_control()` with capability gating
 3. **Occupancy Gains** -- Accumulates occupant-driven sensible and latent heat into `PortSlots` thermal accumulators before equipment runs
 4. **Equipment Execution** -- Stage-ordered: Independent, then Electrical, then Thermal. Thermal equipment runs `prepare_control()` in Step 1c before actor dispatch and solver feedback, then `update_control()` in Step 2a after dispatch, leaving only `step()` in Phase 3b; HVAC implementations override `prepare_control()` to be non-committing (and new HVAC families must do the same), while non-HVAC and custom thermal equipment inherit the committing default that delegates to `update_control()`. Each equipment's `step()` writes contributions to `PortSlots`
@@ -646,7 +646,7 @@ graph TD
 
 | Method | Description |
 |--------|-------------|
-| `PyDwelling.from_hpxml(hpxml, schedule, weather, **kwargs)` | Construct dwelling from file paths |
+| `PyDwelling.from_hpxml(hpxml, schedule, weather, **kwargs)` | Construct dwelling from HPXML, schedule, and weather inputs |
 | `PyDwelling.simulate()` | Run full simulation horizon, return the run's `RunResult` (read the frame off `result.reports[i].table()`) |
 | `PyDwelling.step()` | Advance one timestep, return telemetry dict |
 | `PyDwelling.apply_control(name, signal)` | Queue control signal for next step |

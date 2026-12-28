@@ -2314,7 +2314,8 @@ pub struct WeatherAddressing {
     /// The file's interval per record, in seconds.
     file_interval_secs: u32,
     records_per_hour: usize,
-    /// The file's day count (its records per day × 24).
+    /// The file's day count (its record count divided by 24 times its
+    /// records per hour).
     file_days: usize,
     /// The file's record count.
     file_len: usize,

@@ -1276,12 +1276,13 @@ the references' differing scopes.
   Feb 29 data"), keeping 8760 rows.
 - **HARES behavior:** the EPW parser keeps the full 8784 rows
   (`crates/hares-input/src/epw.rs`, the leap-year handling); annual
-  simulations run 366 days and the schedule and weather indexing wrap
-  modularly across the year boundary.
+  simulations run 366 days; weather reads address the calendar date and hour
+  (wrapping by day of year for typical years), and schedules address
+  cyclically across the year boundary.
 - **Justification:** class (a). The reference keeps the 8760-row year by
   dropping Feb 29's records, where EnergyPlus runs
-  leap-year weather natively; the modular wrap makes the extra day a
-  handled case, not an index error.
+  leap-year weather natively; the calendar-date and cyclic addressing make the
+  extra day a handled case, not an index error.
 - **Measured impact:** the leap-year golden
   (`tests/fixtures/golden/leap_year_february_900s`, a February window
   crossing the 29th) holds the preserved-day behaviour bitwise; no

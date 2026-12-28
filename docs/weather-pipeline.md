@@ -478,8 +478,8 @@ steps.
 `SteppableFleet` supplies a one-shot weather argument as a broadcast
 `WeatherTick`, per-premise `WeatherTick` values, or a `WeatherBatch`. Its
 whole-fleet preflight validates per-premise length, every supplied tick's
-physical and derived bounds, the presence of a tick for every active
-external-weather dwelling, and exact UTC epoch equality for every active
+physical bounds, every active premise's derived bounds, the presence of a tick
+for every active external-weather dwelling, and exact UTC epoch equality for every active
 premise before resizing results or mutating any dwelling, voltage, action,
 equipment, RNG, or clock. One invalid premise rejects the whole call with zero
 partial mutation and without latching `terminal_error`, so a retry with valid
@@ -495,14 +495,17 @@ for an inactive premise still undergoes physical validation.
 A file-free dwelling built with `WeatherInput::External` and a file-backed
 dwelling stepped with a one-shot `WeatherTick` record the raw tick that drove
 the most recent completed step in `DwellingCheckpoint::last_external_weather`,
-including any authoritative optional fields such as `dew_point_c`. Restore
-re-evaluates that historical tick at the preceding step to rebuild
-`latest_env` bitwise, and a following file-driven step clears the field. The
-recorded tick is never reused as the next step's runtime input: an
-external-weather dwelling still requires a fresh tick matching the current UTC
-epoch on every step. `restore_building_state` resets to the step-0 baseline
-and clears the recorded tick. `CHECKPOINT_VERSION` is 42 for this field, and
-`SteppableFleet` snapshots preserve the same continuity across restore.
+including any authoritative optional fields such as `dew_point_c`, and the
+sticky `DwellingCheckpoint::weather_tick_override` records whether any
+accepted tick drove the saved run. Restore re-evaluates that historical tick
+at the preceding step to rebuild `latest_env` bitwise, and a following
+file-driven step clears `last_external_weather` while keeping
+`weather_tick_override` set. The recorded tick is never reused as the next
+step's runtime input: an external-weather dwelling still requires a fresh tick
+matching the current UTC epoch on every step. `restore_building_state` resets
+to the step-0 baseline and clears both the recorded tick and the sticky
+override. `CHECKPOINT_VERSION` is 42 for these fields, and `SteppableFleet`
+snapshots preserve the same continuity across restore.
 
 ### Sub-minute weather at `dt = 1 s`
 

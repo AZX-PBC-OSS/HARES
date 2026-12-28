@@ -5527,7 +5527,9 @@ class SteppableFleet:
         ``hpxml_paths`` holds one path or ``ParsedHpxml`` handle per home.
         ``weather_paths`` is one path, ``ParsedWeather``, or
         ``ExternalWeatherConfig`` broadcast over every home, or one entry per
-        home. ``schedule_paths`` is absent (a
+        home. External weather builds need disabled warm-up, so pass
+        ``config=SimulationConfig(..., warmup=None)``.
+        ``schedule_paths`` is absent (a
         schedule generated from the default profiles), one path or
         ``ParsedSchedule`` broadcast over every home, or one entry per home
         where an entry may be ``None`` for a generated schedule on that

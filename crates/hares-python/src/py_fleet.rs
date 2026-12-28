@@ -1473,8 +1473,8 @@ impl PySteppableFleet {
                 if let Some(channel) = batch_ref.overlapping_channel(output) {
                     return Err(PyValueError::new_err(format!(
                         "the WeatherBatch {channel} channel must not overlap the output buffer \
-                         at index {index}: the batch reads the weather while writing the \
-                         observations"
+                         at index {index}: the batch channels are copied into scratch before \
+                         stepping, so weather inputs and output buffers must be disjoint"
                     )));
                 }
             }
@@ -1483,7 +1483,8 @@ impl PySteppableFleet {
             {
                 return Err(PyValueError::new_err(format!(
                     "the WeatherBatch {channel} channel must not overlap the voltages_pu \
-                     buffer: the batch reads the weather while applying the voltages"
+                     buffer: the batch channels are copied into scratch before stepping, so \
+                     weather inputs and the voltages_pu buffer must be disjoint"
                 )));
             }
             if let Some(actions) = &action_buffer
@@ -1491,7 +1492,8 @@ impl PySteppableFleet {
             {
                 return Err(PyValueError::new_err(format!(
                     "the WeatherBatch {channel} channel must not overlap the actions buffer: \
-                     the batch reads the weather while applying the actions"
+                     the batch channels are copied into scratch before stepping, so weather \
+                     inputs and the actions buffer must be disjoint"
                 )));
             }
         }

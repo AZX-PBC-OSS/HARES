@@ -977,6 +977,14 @@ impl SiteMetaCache {
     ///
     /// [`HaresError`] when the input cannot be read or its header parsed.
     pub fn weather_meta(&self, input: &WeatherInput) -> Result<Arc<WeatherMeta>, HaresError> {
+        // Validate before lookup: serde_json encodes a non-finite optional
+        // float as null, so an invalid external config can share its key
+        // with a cached valid twin and would otherwise skip validation.
+        if let WeatherInput::External(config) = input {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))?;
+        }
         self.weather
             .get_or_build(&input.identity(), || read_weather_meta_input(input))
     }
@@ -1605,6 +1613,14 @@ impl ParsedInputsCache {
     ///
     /// [`HaresError`] when the weather file fails to parse.
     pub fn parsed_weather(&self, weather: &WeatherInput) -> Result<Arc<ParsedWeather>, HaresError> {
+        // Validate before lookup: serde_json encodes a non-finite optional
+        // float as null, so an invalid external config can share its key
+        // with a cached valid twin and would otherwise skip validation.
+        if let WeatherInput::External(config) = weather {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+        }
         self.weather
             .get_or_build(&weather.identity(), || ParsedWeather::parse(weather))
     }
@@ -2247,6 +2263,57 @@ mod tests {
             after.hpxml - before.hpxml,
             1,
             "equal contents parse once, not once per allocation"
+        );
+    }
+
+    /// A cached valid external config cannot let an invalid non-finite
+    /// optional twin bypass validation through a colliding serde_json key:
+    /// external configs are validated before the cache lookup.
+    #[test]
+    fn external_cache_validates_before_lookup_so_invalid_twin_is_rejected() {
+        use crate::external_weather::{AnnualClimateSummary, WeatherTick};
+        use crate::site_location::{FieldSource, SiteLocation};
+
+        let site = SiteLocation {
+            latitude_deg: 39.74,
+            longitude_deg: -104.99,
+            elevation_m: 1609.0,
+            utc_offset_h: -7.0,
+            latitude_source: FieldSource::CallerOverride,
+            longitude_source: FieldSource::CallerOverride,
+            elevation_source: FieldSource::CallerOverride,
+            utc_offset_source: FieldSource::CallerOverride,
+        };
+        let tick = WeatherTick::new(1, 5.0, 0.5, 100.0, 50.0, 20.0, 1.0);
+        let valid = ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0))
+            .with_initial_weather(tick);
+        let invalid = valid
+            .clone()
+            .with_initial_weather(tick.with_pressure_kpa(f64::NAN));
+        assert!(invalid.validate().is_err(), "NaN pressure is invalid");
+
+        let cache = ParsedInputsCache::new();
+        cache
+            .parsed_weather(&WeatherInput::External(valid.clone()))
+            .expect("the valid twin parses");
+        assert!(
+            cache
+                .parsed_weather(&WeatherInput::External(invalid.clone()))
+                .is_err(),
+            "an invalid external config must be rejected even when its \
+             serde_json encoding collides with a cached valid config"
+        );
+
+        let meta_cache = SiteMetaCache::new();
+        meta_cache
+            .weather_meta(&WeatherInput::External(valid))
+            .expect("the valid twin header reads");
+        assert!(
+            meta_cache
+                .weather_meta(&WeatherInput::External(invalid))
+                .is_err(),
+            "an invalid external config header must be rejected even when \
+             its serde_json encoding collides with a cached valid config"
         );
     }
 

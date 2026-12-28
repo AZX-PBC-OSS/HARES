@@ -257,6 +257,10 @@ fn file_backed_tick_override_checkpoint_resumes_and_clears_on_a_file_step() {
         Some(override_tick),
         "the checkpoint stores the tick verbatim including optional authoritative fields"
     );
+    assert!(
+        checkpoint.weather_tick_override,
+        "the checkpoint records the sticky tick override"
+    );
 
     let mut restored = Dwelling::from_config(config.clone()).expect("build restore target");
     restored.step().expect("target step before restore");
@@ -288,6 +292,10 @@ fn file_backed_tick_override_checkpoint_resumes_and_clears_on_a_file_step() {
     assert!(
         after_file_checkpoint.last_external_weather.is_none(),
         "a following file-driven step clears last_external_weather"
+    );
+    assert!(
+        after_file_checkpoint.weather_tick_override,
+        "a following file-driven step keeps the sticky tick override"
     );
     let mut after_file_restored =
         Dwelling::from_config(config.clone()).expect("build post-file restore target");
@@ -322,6 +330,149 @@ fn file_backed_tick_override_checkpoint_resumes_and_clears_on_a_file_step() {
         &baseline.latest_env().weather,
         &segment.latest_env().weather,
         "restore_building_state resets file-backed weather to the step-0 baseline",
+    );
+}
+
+/// A file-backed tick override stays sticky after a following file-driven
+/// step clears the recorded tick: restoring that checkpoint preserves the
+/// override provenance and its ExternalInput replay blocker.
+#[test]
+fn tick_then_file_checkpoint_resume_preserves_provenance_and_blocker() {
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 2,
+    };
+    let config = resumable_dwelling_config(&case);
+    let mut continuous = Dwelling::from_config(config.clone()).expect("build file dwelling");
+    continuous.step().expect("file step 0");
+    let ts = continuous.current_timestamp_unix_s();
+    let tick = WeatherTick::new(ts, 8.25, 0.42, 180.0, 120.0, 35.0, 4.5).with_dew_point_c(-1.0);
+    continuous
+        .step_with_weather(Some(tick))
+        .expect("file-backed override step");
+    let override_checkpoint = continuous
+        .save_checkpoint()
+        .expect("save override checkpoint");
+    assert!(
+        override_checkpoint.weather_tick_override,
+        "the override step sets the sticky checkpoint flag"
+    );
+    continuous.step().expect("file step after override");
+    let checkpoint = continuous
+        .save_checkpoint()
+        .expect("save tick-then-file checkpoint");
+    assert!(
+        checkpoint.last_external_weather.is_none(),
+        "the file-driven step clears last_external_weather"
+    );
+    assert!(
+        checkpoint.weather_tick_override,
+        "the file-driven step keeps weather_tick_override"
+    );
+
+    let mut restored = Dwelling::from_config(config).expect("build restore target");
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("restore the tick-then-file checkpoint");
+    let restored_checkpoint = restored
+        .save_checkpoint()
+        .expect("save restored checkpoint");
+    assert!(
+        restored_checkpoint.weather_tick_override,
+        "restore installs the saved sticky override"
+    );
+    assert!(
+        restored_checkpoint.last_external_weather.is_none(),
+        "restore keeps the cleared last tick"
+    );
+
+    let result = restored.finish().expect("restored run finishes");
+    assert!(
+        result.provenance.weather_tick_override,
+        "tick-then-file resume preserves the override provenance"
+    );
+    assert!(
+        result
+            .provenance
+            .replay_blockers
+            .contains(&hares_types::ReplayBlocker::ExternalInput),
+        "tick-then-file resume preserves the ExternalInput replay blocker"
+    );
+}
+
+/// A building-state restore starts a new segment with no tick-override
+/// provenance, clearing a flag held by either the donor or the target.
+#[test]
+fn restore_building_state_clears_sticky_weather_tick_override() {
+    let case = ResumeCase {
+        hpxml_path: resume_home_dir().join("home.xml"),
+        weather_file: "G0600770_2018.csv",
+        utc_offset_west_h: 8,
+        month: 1,
+        day: 15,
+        checkpoint_step: 2,
+    };
+    let config = resumable_dwelling_config(&case);
+    let mut donor = Dwelling::from_config(config.clone()).expect("build donor");
+    donor.step().expect("donor file step");
+    let tick = WeatherTick::new(
+        donor.current_timestamp_unix_s(),
+        8.25,
+        0.42,
+        180.0,
+        120.0,
+        35.0,
+        4.5,
+    )
+    .with_dew_point_c(-1.0);
+    donor
+        .step_with_weather(Some(tick))
+        .expect("donor override step");
+    let checkpoint = donor.save_checkpoint().expect("save donor checkpoint");
+    assert!(
+        checkpoint.weather_tick_override,
+        "the donor checkpoint carries the sticky override"
+    );
+
+    let mut segment = Dwelling::from_config(config).expect("build segment target");
+    segment.step().expect("segment file step");
+    let segment_tick = WeatherTick::new(
+        segment.current_timestamp_unix_s(),
+        9.5,
+        0.4,
+        120.0,
+        80.0,
+        25.0,
+        3.5,
+    );
+    segment
+        .step_with_weather(Some(segment_tick))
+        .expect("segment target override step");
+    assert!(
+        segment
+            .save_checkpoint()
+            .expect("save segment before restore")
+            .weather_tick_override,
+        "the segment target starts with its own sticky override"
+    );
+
+    segment
+        .restore_building_state(&checkpoint)
+        .expect("restore building state from an override checkpoint");
+    let after = segment
+        .save_checkpoint()
+        .expect("save segment after restore");
+    assert!(
+        after.last_external_weather.is_none(),
+        "restore_building_state clears last_external_weather"
+    );
+    assert!(
+        !after.weather_tick_override,
+        "restore_building_state clears weather_tick_override"
     );
 }
 
@@ -370,13 +521,14 @@ fn building_state_restore_discards_prior_segment_tick_history() {
         next_segment.current_timestamp_unix_s(),
         case_start_time(&next_segment_case).timestamp()
     );
+    let next_segment_checkpoint = next_segment.save_checkpoint().expect("save next segment");
     assert!(
-        next_segment
-            .save_checkpoint()
-            .expect("save next segment")
-            .last_external_weather
-            .is_none(),
+        next_segment_checkpoint.last_external_weather.is_none(),
         "the new segment starts without historical tick state"
+    );
+    assert!(
+        !next_segment_checkpoint.weather_tick_override,
+        "the new segment starts without the donor's sticky tick override"
     );
     let baseline = Dwelling::from_config(next_segment_config).expect("build segment baseline");
     assert_weather_bitwise_equal(

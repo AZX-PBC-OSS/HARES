@@ -2194,3 +2194,102 @@ fn file_backed_tick_override_snapshot_restore_rolls_back_counterfactually() {
         );
     }
 }
+
+/// A pre-tick fleet snapshot restored after a tick override clears the
+/// discarded branch's sticky override, and a post-tick snapshot restores it;
+/// both snapshot checkpoints carry the flag matching their branch.
+#[test]
+fn fleet_snapshot_restore_rolls_back_sticky_weather_tick_override() {
+    let _exclusive = exclusive();
+    let root = tempdir().expect("temp dir");
+    let dir = root.path().join("tick-override-snapshot-provenance");
+    std::fs::create_dir_all(&dir).expect("test dir");
+    let mut configs = build_valid_configs(&dir, 2);
+    for config in &mut configs {
+        for report in &mut config.settings.sim_config.reports {
+            report.destination = Destination::Memory;
+        }
+    }
+    let (mut fleet, build_errors) =
+        SteppableFleet::from_configs(configs, 0).expect("the file-backed fleet builds");
+    assert!(build_errors.is_empty(), "every fixture home builds");
+
+    let flags = |fleet: &SteppableFleet| -> Vec<bool> {
+        fleet
+            .dwellings
+            .iter()
+            .map(|dwelling| {
+                dwelling
+                    .save_checkpoint()
+                    .expect("the dwelling checkpoints")
+                    .weather_tick_override
+            })
+            .collect()
+    };
+    assert_eq!(
+        flags(&fleet),
+        vec![false, false],
+        "a fresh fleet carries no tick override"
+    );
+    let pre_tick = fleet
+        .snapshot_state(None)
+        .expect("the pre-tick fleet snapshots");
+
+    let ts = fleet
+        .aligned_current_timestamp_unix_s()
+        .expect("the file fleet is aligned");
+    let override_tick = tick_at(ts, 25.0);
+    let overridden = fleet
+        .step_with_weather(FleetWeather::PerPremise(&[override_tick, override_tick]))
+        .expect("the override step succeeds");
+    assert!(overridden.iter().all(Result::is_ok));
+    assert_eq!(
+        flags(&fleet),
+        vec![true, true],
+        "the tick step sets the sticky override"
+    );
+    let post_tick = fleet
+        .snapshot_state(None)
+        .expect("the post-tick fleet snapshots");
+
+    fleet
+        .step_with_weather(FleetWeather::None)
+        .expect("the file step after the override succeeds");
+    assert_eq!(
+        flags(&fleet),
+        vec![true, true],
+        "the following file step keeps the sticky override"
+    );
+
+    fleet
+        .restore_state(&pre_tick, None)
+        .expect("the pre-tick snapshot restores");
+    assert_eq!(
+        flags(&fleet),
+        vec![false, false],
+        "restoring the pre-tick snapshot clears the discarded branch's override"
+    );
+    assert!(fleet.dwellings.iter().all(|dwelling| {
+        dwelling
+            .save_checkpoint()
+            .expect("the restored dwelling checkpoints")
+            .last_external_weather
+            .is_none()
+    }));
+
+    fleet
+        .restore_state(&post_tick, None)
+        .expect("the post-tick snapshot restores");
+    assert_eq!(
+        flags(&fleet),
+        vec![true, true],
+        "restoring the post-tick snapshot restores the saved override"
+    );
+    assert!(fleet.dwellings.iter().all(|dwelling| {
+        dwelling
+            .save_checkpoint()
+            .expect("the restored dwelling checkpoints")
+            .last_external_weather
+            .is_some()
+    }));
+}

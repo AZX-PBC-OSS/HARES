@@ -6054,11 +6054,12 @@ mod tests {
         assert!(h > 0.0, "enthalpy must be positive at 10°C");
     }
 
-    /// Weather addressing: a simulation starting mid-year reads the calendar
-    /// slot its local standard time falls in. Starting at 02:30 LST reads the
-    /// hourly row covering 02:00-03:00 (slot 2, temp = 20°C).
+    /// Weather addressing: a simulation starting on 1 January reads the
+    /// calendar slot its local standard time falls in. Starting at 02:00 LST
+    /// reads the hourly row covering 02:00-03:00 (calendar slot 2, temp =
+    /// 20°C); the retired midpoint shift would read slot 1 (5°C).
     #[test]
-    fn weather_midyear_start_reads_the_calendar_slot_for_its_local_standard_time() {
+    fn weather_calendar_boundary_start_reads_the_calendar_slot_for_its_local_standard_time() {
         // Build 4-row hourly weather: temps = [-10, 5, 20, 35]
         let mut weather = weather_series();
         weather.dry_bulb_c = vec![-10.0, 5.0, 20.0, 35.0];
@@ -6077,8 +6078,10 @@ mod tests {
         weather.liquid_precip_m = vec![0.0; 4];
         weather.surface_albedo = None;
 
-        // Simulation starts at 02:30 LST: 02:30 / 3600 == slot 2 (20°C).
-        let start = utc_offset().with_ymd_and_hms(2024, 1, 1, 2, 30, 0).unwrap();
+        // Simulation starts at 02:00 LST: 7200 / 3600 == slot 2 (20°C),
+        // whereas subtracting the retired 1800-second midpoint gives slot 1
+        // (5°C).
+        let start = utc_offset().with_ymd_and_hms(2024, 1, 1, 2, 0, 0).unwrap();
         let mut manager = EnvironmentManager::new(
             weather,
             schedule_series(),
@@ -6093,7 +6096,7 @@ mod tests {
         let env = manager.update(&clock, &[]).unwrap();
         assert!(
             (env.weather.outdoor_temp_c - 20.0).abs() < 1e-6,
-            "step 0 at 02:30 LST should read calendar slot 2 (20°C), got {}",
+            "step 0 at 02:00 LST should read calendar slot 2 (20°C), got {}",
             env.weather.outdoor_temp_c
         );
     }

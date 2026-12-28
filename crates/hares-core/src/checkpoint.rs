@@ -274,16 +274,19 @@ use serde::{Deserialize, Serialize};
 ///
 /// v42: the checkpoint carries `last_external_weather`, the raw weather tick
 /// that drove the most recently completed step when that step was tick-driven
-/// or read an external-weather source. A restore re-evaluates the recorded
-/// tick to rebuild `latest_env` at the previous step bitwise; it is never
-/// reused as the next step's runtime input. The thermal snapshot (schema v11)
-/// carries the step-start frozen doorway mixing records and the per-zone
-/// mechanical ventilation forced flows sorted by zone, and the metrics
-/// plan/accumulator section carries per-zone inputs and per-zone accumulators,
-/// so multi-zone runs resume with identical doorway exchange, per-zone
-/// ventilation flows, per-zone metrics, and first post-restore ideal
-/// capacities. Checkpoints written by v41 and
-/// older builds are rejected by the version gate.
+/// v42: the checkpoint carries `last_external_weather`, the raw weather tick
+/// that drove the most recently completed step when that step was tick-driven
+/// or read an external-weather source, and `weather_tick_override`, the
+/// sticky record that any accepted one-shot tick drove a completed step of
+/// the run. A restore re-evaluates the recorded tick to rebuild `latest_env`
+/// at the previous step bitwise; it is never reused as the next step's
+/// runtime input. The thermal snapshot (schema v11) carries the step-start
+/// frozen doorway mixing records and the per-zone mechanical ventilation
+/// forced flows sorted by zone, and the metrics plan/accumulator section
+/// carries per-zone inputs and per-zone accumulators, so multi-zone runs
+/// resume with identical doorway exchange, per-zone ventilation flows,
+/// per-zone metrics, and first post-restore ideal capacities. Checkpoints
+/// written by v41 and older builds are rejected by the version gate.
 pub const CHECKPOINT_VERSION: u32 = 42;
 
 /// One equipment's checkpointed state, identity-keyed.
@@ -437,6 +440,14 @@ pub struct DwellingCheckpoint {
     /// [`WeatherTick::validate`]: hares_input::WeatherTick::validate
     #[serde(default)]
     pub last_external_weather: Option<hares_input::WeatherTick>,
+    /// Whether any accepted one-shot weather tick drove a completed step of
+    /// the saved run. Sticky across later file-driven steps, so it can be
+    /// true while `last_external_weather` is `None`; a restore installs it
+    /// verbatim so the resumed run's provenance and replay refusal keep
+    /// reporting the tick override. A building-state segment restore starts
+    /// with `false`.
+    #[serde(default)]
+    pub weather_tick_override: bool,
 }
 
 /// One report's checkpoint section: its name and its recorder's row
@@ -2202,6 +2213,7 @@ mod tests {
                     .with_sky_temp_c(-15.0)
                     .with_opaque_sky_cover(3.0),
             ),
+            weather_tick_override: true,
         }
     }
 
@@ -2643,6 +2655,7 @@ mod tests {
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
             last_external_weather: None,
+            weather_tick_override: false,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2691,6 +2704,7 @@ mod tests {
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
             last_external_weather: None,
+            weather_tick_override: false,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2922,6 +2936,7 @@ mod tests {
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
             last_external_weather: None,
+            weather_tick_override: false,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -2989,6 +3004,7 @@ mod tests {
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
             last_external_weather: None,
+            weather_tick_override: false,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -3817,6 +3833,7 @@ occupancy = 0.0
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
             last_external_weather: None,
+            weather_tick_override: false,
         };
 
         let (_dir, path) = checkpoint_path();
@@ -3871,6 +3888,7 @@ occupancy = 0.0
             warnings: crate::dwelling::WarningLogSnapshot::default(),
             occupancy_multiplier: 1.0,
             last_external_weather: None,
+            weather_tick_override: false,
         };
 
         let path = std::path::PathBuf::from("/nonexistent-dir-xyz/cp.json");

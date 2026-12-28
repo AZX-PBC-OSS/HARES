@@ -1,5 +1,6 @@
 //! Python bindings for file-free external weather: the canonical
-//! `WeatherTick`, the zero-overhead `WeatherBatch` buffer view, the annual
+//! `WeatherTick`, the `WeatherBatch` buffer view whose channels are copied
+//! allocation-free per step, the annual
 //! climate summary, the external site, and the `ExternalWeatherConfig` the
 //! dwelling and fleet constructors accept in place of a weather file.
 

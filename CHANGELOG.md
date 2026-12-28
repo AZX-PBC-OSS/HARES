@@ -84,8 +84,8 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   `Dwelling.step`, `SteppableFleet.step`, and
   `SteppableFleet.step_into_buffers` accept an optional one-shot `weather`
   argument (a `WeatherTick`, per-premise ticks on the fleet, or a
-  zero-overhead `WeatherBatch` of C-contiguous `float64` channels copied into
-  a reusable Rust scratch buffer with the GIL held, rejecting `bool`
+  `WeatherBatch` of C-contiguous `float64` channels copied allocation-free per
+  step into a reusable Rust scratch buffer with the GIL held, rejecting `bool`
   timestamps and overlapping buffers); `SteppableFleet` validates the whole fleet before any premise
   mutates and exposes `SteppableFleet.current_timestamp_unix_s(dwelling_index=None)`
   and `SteppableFleet.aligned_current_timestamp_unix_s()`, and

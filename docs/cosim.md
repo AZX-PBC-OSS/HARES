@@ -57,7 +57,8 @@ fleet without a weather file by building it from `ExternalWeatherConfig`
 and an optional assembly-only `initial_weather` tick) or a `ParsedWeather`
 handle from `ParsedWeather.from_external(config)`. Every step then supplies a
 fresh `WeatherTick`, or a fleet supplies a broadcast `WeatherTick`, per-premise
-`WeatherTick` values, or a zero-overhead `WeatherBatch`. External weather
+`WeatherTick` values, or a `WeatherBatch` whose channels are copied allocation-free
+per step. External weather
 supports disabled warm-up only; `Fleet.simulate` and `resample_weather` refuse
 it fail-closed.
 

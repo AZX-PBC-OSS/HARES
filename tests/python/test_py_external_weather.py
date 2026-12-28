@@ -671,18 +671,56 @@ class TestExternalWeatherParity:
         self, constant_epw: Path
     ) -> None:
         config = _sim_config(900, 3)
-        ticks = _step_ticks(constant_epw, config, START_UNIX_S)
-        plain = _file_dwelling(constant_epw, config)
+        reference = _file_dwelling(constant_epw, config)
         overridden = _file_dwelling(constant_epw, config)
-        plain.initialize()
+        reference.initialize()
         overridden.initialize()
-        plain_first = plain.step(weather=ticks[0])
-        overridden_first = overridden.step(weather=ticks[0])
-        assert _weather_bits(plain.latest_env(), ALL_WEATHER_FIELDS) == _weather_bits(
-            overridden.latest_env(), ALL_WEATHER_FIELDS
+
+        # Step 0 is file-driven on both arms.
+        assert step_result_bits(reference.step()) == step_result_bits(
+            overridden.step()
         )
-        assert step_result_bits(plain_first) == step_result_bits(overridden_first)
-        assert step_result_bits(plain.step()) == step_result_bits(overridden.step())
+
+        # Step 1 overrides only the overridden arm with a tick that differs
+        # from the constant file row (5 C dry bulb and zero irradiance).
+        ts = overridden.current_timestamp_unix_s()
+        divergent_tick = _tick(
+            ts,
+            dry_bulb_c=25.0,
+            rh=0.5,
+            dew_point_c=5.0,
+            ghi=200.0,
+            dni=100.0,
+            dhi=50.0,
+            wind=5.0,
+            pressure_kpa=99.0,
+            sky_temp_c=0.0,
+            opaque_sky_cover=4.0,
+        )
+        reference_override_step = reference.step()
+        overridden_step = overridden.step(weather=divergent_tick)
+        override_weather = _weather_bits(
+            overridden.latest_env(), TICK_DRIVEN_WEATHER_FIELDS
+        )
+        assert override_weather != _weather_bits(
+            reference.latest_env(), TICK_DRIVEN_WEATHER_FIELDS
+        ), "the divergent tick must change the override step's weather"
+        assert overridden.latest_env()["outdoor_temp_c"] == 25.0
+        assert step_result_bits(overridden_step) != step_result_bits(
+            reference_override_step
+        ), "the divergent tick must change the override step's result"
+
+        # Step 2 supplies no weather, so both arms read the reference file row
+        # again. Histories diverge thermally, so compare the file-sourced
+        # weather rather than full thermal state.
+        reference.step()
+        overridden.step()
+        assert _weather_bits(
+            overridden.latest_env(), ALL_WEATHER_FIELDS
+        ) == _weather_bits(
+            reference.latest_env(), ALL_WEATHER_FIELDS
+        ), "the step after the override must read the reference file row"
+        assert overridden.latest_env()["outdoor_temp_c"] == 5.0
 
     def test_latest_env_exposes_complete_weather_projection_and_matches_bitwise(
         self, constant_epw: Path

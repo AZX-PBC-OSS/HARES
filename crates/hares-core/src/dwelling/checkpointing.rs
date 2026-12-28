@@ -93,6 +93,7 @@ pub struct PreparedDwellingRestore {
     humidity_ratios: HashMap<ZoneId, f64>,
     clock_step: u64,
     last_external_weather: Option<WeatherTick>,
+    weather_tick_override: bool,
     rng: ChaCha8Rng,
     prior_electrical_summary: ElectricalSummary,
     next_ev_driver_stream: u64,
@@ -319,6 +320,7 @@ impl Dwelling {
             warnings: self.warnings.snapshot(),
             occupancy_multiplier: self.occupancy_multiplier,
             last_external_weather: self.last_external_weather,
+            weather_tick_override: self.weather_tick_override,
         };
         checkpoint.validate_for_json()?;
         Ok(checkpoint)
@@ -655,8 +657,10 @@ impl Dwelling {
             self.equipment.len(),
         );
         // The runtime sidecar's collections are rebuilt here, so Phase 2
-        // only moves them.
-        let prepared_runtime = self.prepare_runtime_state(runtime);
+        // only moves them. A restored sticky tick override keeps its
+        // associated ExternalInput blocker even on the single-dwelling
+        // restore path whose target sidecar carries none.
+        let prepared_runtime = self.prepare_runtime_state(runtime, cp.weather_tick_override);
         let saved_rng = self.rng.clone();
         // The component blobs are the one live mutation Phase 1 makes; the
         // pre-call backups are captured via `save_rollback_state` so rollback
@@ -799,6 +803,7 @@ impl Dwelling {
             humidity_ratios,
             clock_step: cp.timestep_index,
             last_external_weather: cp.last_external_weather,
+            weather_tick_override: cp.weather_tick_override,
             rng,
             prior_electrical_summary: cp.prior_electrical_summary.clone(),
             next_ev_driver_stream: cp.next_ev_driver_stream,
@@ -840,6 +845,7 @@ impl Dwelling {
             mut humidity_ratios,
             clock_step,
             last_external_weather,
+            weather_tick_override,
             rng,
             prior_electrical_summary,
             next_ev_driver_stream,
@@ -875,6 +881,7 @@ impl Dwelling {
         );
         self.clock.current_step = clock_step;
         self.last_external_weather = last_external_weather;
+        self.weather_tick_override = weather_tick_override;
         self.rng = rng;
         self.prior_electrical_summary = prior_electrical_summary;
         self.next_ev_driver_stream = next_ev_driver_stream;
@@ -976,8 +983,15 @@ impl Dwelling {
     /// grid override, buckets the pending dispatch, rebuilds the shift
     /// registers' maps, and composes the replay blockers (the snapshot's
     /// plus `StateRestored`). Phase 2 installs the result with moves.
-    fn prepare_runtime_state(&self, runtime: &FleetDwellingRuntimeState) -> PreparedRuntimeState {
+    fn prepare_runtime_state(
+        &self,
+        runtime: &FleetDwellingRuntimeState,
+        weather_tick_override: bool,
+    ) -> PreparedRuntimeState {
         let mut replay_blockers = runtime.replay_blockers.clone();
+        if weather_tick_override && !replay_blockers.contains(&ReplayBlocker::ExternalInput) {
+            replay_blockers.push(ReplayBlocker::ExternalInput);
+        }
         if !replay_blockers.contains(&ReplayBlocker::StateRestored) {
             replay_blockers.push(ReplayBlocker::StateRestored);
         }
@@ -1043,8 +1057,8 @@ impl Dwelling {
     /// kept, since the new segment keeps its current roster. The tariff
     /// evaluator's state is not restored either (the clock resets to step 0;
     /// the segment attaches its own tariff as assembly does). The recorded
-    /// historical weather tick is cleared and the environment resets to the
-    /// step-0 baseline. The checkpoint
+    /// historical weather tick and sticky tick-override flag are cleared and
+    /// the environment resets to the step-0 baseline. The checkpoint
     /// and recorder lifecycle constraints are validated before anything
     /// changes, so on error the dwelling is left as it was. The segment
     /// re-runs its steps
@@ -1137,8 +1151,10 @@ impl Dwelling {
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
         // The segment re-runs from step 0 under its own declared inputs, so
-        // no historical tick carries into the new baseline.
+        // no historical tick or tick-override provenance carries into the new
+        // baseline.
         self.last_external_weather = None;
+        self.weather_tick_override = false;
         // The segment re-runs from step 0, so the replaced run's port- and
         // step-derived diagnostics are invalid until its own first completed
         // step; clear the guard beside the clock reset.
@@ -1434,7 +1450,10 @@ impl Dwelling {
     /// tick is refused for a non-run-start external-weather restore. A
     /// recorded tick is accepted for file-backed override history and
     /// cross-source restore alike, while a run-start checkpoint with warm-up
-    /// disabled predates any committed step and must carry no tick.
+    /// disabled predates any committed step and must carry no tick. The
+    /// checkpoint's sticky `weather_tick_override` is independent of this
+    /// presence rule: it stays true after a following file-driven step
+    /// clears `last_external_weather`, and restore installs it verbatim.
     fn validate_last_external_weather(&self, cp: &DwellingCheckpoint) -> Result<()> {
         let restore_step = self.checkpoint_restored_step(cp)?;
         let run_start_without_warmup =

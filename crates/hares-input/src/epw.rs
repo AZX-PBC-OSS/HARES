@@ -5,8 +5,10 @@
 //! HARES supports both 8760-row (standard year) and 8784-row (leap year) EPW
 //! files. Unlike OCHRE, which strips February 29 data, HARES preserves the full
 //! leap year data. This means annual simulations from a leap-year EPW will have
-//! 366 days of weather, and schedules/weather indexing use modular wrap-around
-//! to handle multi-year or cross-year simulations correctly.
+//! 366 days of weather; weather reads address records by local calendar date
+//! and hour (wrapping by day of year for typical years) while schedules address
+//! cyclically, so multi-year or cross-year simulations read the matching date
+//! and schedule phase.
 
 use std::fs;
 use std::path::Path;

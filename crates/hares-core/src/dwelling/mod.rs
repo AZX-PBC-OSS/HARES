@@ -2283,6 +2283,8 @@ pub struct Dwelling {
     /// Whether any accepted one-shot weather tick drove a step. Unlike
     /// `last_external_weather`, this stays set after a later file-driven step
     /// so replay export cannot mistake the run for a manifest-replayable one.
+    /// Saved in [`crate::checkpoint::DwellingCheckpoint`] and installed by a
+    /// restore verbatim.
     weather_tick_override: bool,
     /// The finished run's result, `Some` from the first `finish()` on:
     /// every later `finish()` returns the same Arc, and a step past it is
