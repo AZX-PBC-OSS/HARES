@@ -24,7 +24,9 @@ use hares_physics::ground::{
     iso13370_slab_ground,
 };
 use hares_physics::solar::{OverhangGeometry, window_u_factor_decomposition};
-use hares_types::{EnvelopePatch, HaresError, WindowOverhangPatch};
+use hares_types::{
+    Conditioning, EnvelopePatch, HaresError, SpaceKind, WindowOverhangPatch, ZoneRef,
+};
 
 use crate::dwelling::envelope_lut::{
     kiva_slab_layers, resolve_slab_ground_input, standard_air_film_sum,
@@ -37,34 +39,48 @@ const VERTICAL_WINDOW_TILT_DEG: f64 = 90.0;
 // -- Boundary targeting ------------------------------------------------------
 //
 // The endpoint predicates below are the single place that translates zone
-// adjacency into retrofit targets. When the zone model changes shape, only
-// these helpers move.
+// adjacency into retrofit targets.
 
-/// Whether a boundary's interior side is the conditioned zone.
-fn interior_is_conditioned(boundary: &Boundary) -> bool {
-    boundary.interior_zone == Some(ZoneType::Conditioned)
+/// Whether a boundary's interior side is a conditioned modelled indoor zone.
+fn interior_is_conditioned(building: &Building, boundary: &Boundary) -> bool {
+    match &boundary.interior {
+        ZoneRef::Modelled(key) => building.zone_by_key(key).is_some_and(|zone| {
+            zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+        }),
+        ZoneRef::Outdoor | ZoneRef::Ground | ZoneRef::Adiabatic | ZoneRef::Other(_) => false,
+    }
 }
 
 /// Whether a boundary's exterior side is outdoor air.
 fn exterior_is_outdoor(boundary: &Boundary) -> bool {
-    boundary.exterior_zone == Some(ZoneType::Outdoor)
+    matches!(boundary.exterior, ZoneRef::Outdoor)
 }
 
 /// Whether a boundary's exterior side is ground.
 fn exterior_is_ground(boundary: &Boundary) -> bool {
-    boundary.exterior_zone == Some(ZoneType::Ground)
+    matches!(boundary.exterior, ZoneRef::Ground)
 }
 
 /// Whether a boundary's exterior side is an unconditioned or outdoor space
-/// above grade: any exterior zone other than the conditioned zone, the
-/// adiabatic party pseudo-zone, or the ground.
-fn exterior_is_above_grade_unconditioned(boundary: &Boundary) -> bool {
-    match boundary.exterior_zone.as_ref() {
-        Some(zone) => !matches!(
-            zone,
-            ZoneType::Conditioned | ZoneType::Ground | ZoneType::Adjacent
-        ),
-        None => false,
+/// above grade: any exterior endpoint other than a conditioned modelled zone,
+/// the adiabatic party pseudo-zone, or the ground.
+fn exterior_is_above_grade_unconditioned(building: &Building, boundary: &Boundary) -> bool {
+    match &boundary.exterior {
+        ZoneRef::Outdoor | ZoneRef::Other(_) => true,
+        ZoneRef::Modelled(key) => building
+            .zone_by_key(key)
+            .is_some_and(|zone| zone.conditioning != Conditioning::Conditioned),
+        ZoneRef::Ground | ZoneRef::Adiabatic => false,
+    }
+}
+
+/// Whether a boundary's exterior side is a modelled foundation or garage zone.
+fn exterior_is_foundation_or_garage(building: &Building, boundary: &Boundary) -> bool {
+    match &boundary.exterior {
+        ZoneRef::Modelled(key) => building
+            .zone_by_key(key)
+            .is_some_and(|zone| matches!(zone.kind, SpaceKind::Foundation | SpaceKind::Garage)),
+        ZoneRef::Outdoor | ZoneRef::Ground | ZoneRef::Adiabatic | ZoneRef::Other(_) => false,
     }
 }
 
@@ -79,12 +95,20 @@ fn is_vertical(boundary: &Boundary) -> bool {
 /// conditioned floor under an attic, or a conditioned roof facing outdoors.
 /// Unconditioned attic and garage roof decks are excluded.
 #[must_use]
-pub fn targets_attic_r_add(boundary: &Boundary) -> bool {
+pub fn targets_attic_r_add(building: &Building, boundary: &Boundary) -> bool {
     match boundary.boundary_type {
         BoundaryType::Floor => {
-            interior_is_conditioned(boundary) && boundary.exterior_zone == Some(ZoneType::Attic)
+            interior_is_conditioned(building, boundary)
+                && matches!(
+                    &boundary.exterior,
+                    ZoneRef::Modelled(key) if building
+                        .zone_by_key(key)
+                        .is_some_and(|zone| zone.kind == SpaceKind::Attic)
+                )
         }
-        BoundaryType::Roof => interior_is_conditioned(boundary) && exterior_is_outdoor(boundary),
+        BoundaryType::Roof => {
+            interior_is_conditioned(building, boundary) && exterior_is_outdoor(boundary)
+        }
         _ => false,
     }
 }
@@ -95,16 +119,16 @@ pub fn targets_attic_r_add(boundary: &Boundary) -> bool {
 /// Unconditioned crawlspace, basement, and garage slabs and their floors are
 /// excluded.
 #[must_use]
-pub fn targets_floor_r_add(boundary: &Boundary) -> bool {
+pub fn targets_floor_r_add(building: &Building, boundary: &Boundary) -> bool {
     match boundary.boundary_type {
         BoundaryType::Floor => {
-            interior_is_conditioned(boundary)
-                && matches!(
-                    boundary.exterior_zone.as_ref(),
-                    Some(ZoneType::Foundation | ZoneType::Garage | ZoneType::Outdoor)
-                )
+            interior_is_conditioned(building, boundary)
+                && (exterior_is_outdoor(boundary)
+                    || exterior_is_foundation_or_garage(building, boundary))
         }
-        BoundaryType::Slab => interior_is_conditioned(boundary) && exterior_is_ground(boundary),
+        BoundaryType::Slab => {
+            interior_is_conditioned(building, boundary) && exterior_is_ground(boundary)
+        }
         _ => false,
     }
 }
@@ -114,12 +138,12 @@ pub fn targets_floor_r_add(boundary: &Boundary) -> bool {
 /// interior partitions, furniture, doors, windows, and skylights are
 /// excluded.
 #[must_use]
-pub fn targets_wall_r_mult(boundary: &Boundary) -> bool {
+pub fn targets_wall_r_mult(building: &Building, boundary: &Boundary) -> bool {
     matches!(
         boundary.boundary_type,
         BoundaryType::Wall | BoundaryType::RimJoist
-    ) && interior_is_conditioned(boundary)
-        && exterior_is_above_grade_unconditioned(boundary)
+    ) && interior_is_conditioned(building, boundary)
+        && exterior_is_above_grade_unconditioned(building, boundary)
 }
 
 /// Whether `boundary` receives the window thermal target: a vertical
@@ -127,27 +151,27 @@ pub fn targets_wall_r_mult(boundary: &Boundary) -> bool {
 /// interior windows are excluded. Solar-only optical targets use the
 /// `Outdoor`-only predicate below, matching the live solar projection path.
 #[must_use]
-pub fn targets_vertical_window(boundary: &Boundary) -> bool {
+pub fn targets_vertical_window(building: &Building, boundary: &Boundary) -> bool {
     boundary.boundary_type == BoundaryType::Window
-        && interior_is_conditioned(boundary)
-        && exterior_is_above_grade_unconditioned(boundary)
+        && interior_is_conditioned(building, boundary)
+        && exterior_is_above_grade_unconditioned(building, boundary)
         && is_vertical(boundary)
 }
 
 /// Whether `boundary` receives solar-only window optical targets. The live
 /// solver builds solar data and evaluates overhangs only for outdoor windows;
 /// inter-zone fenestration still receives the thermal U-factor target.
-fn targets_outdoor_vertical_window(boundary: &Boundary) -> bool {
-    targets_vertical_window(boundary) && exterior_is_outdoor(boundary)
+fn targets_outdoor_vertical_window(building: &Building, boundary: &Boundary) -> bool {
+    targets_vertical_window(building, boundary) && exterior_is_outdoor(boundary)
 }
 
 /// Whether `boundary` receives the door resistance target: an exterior `Door`
 /// on the conditioned envelope.
 #[must_use]
-pub fn targets_door_retrofit(boundary: &Boundary) -> bool {
+pub fn targets_door_retrofit(building: &Building, boundary: &Boundary) -> bool {
     boundary.boundary_type == BoundaryType::Door
-        && interior_is_conditioned(boundary)
-        && exterior_is_above_grade_unconditioned(boundary)
+        && interior_is_conditioned(building, boundary)
+        && exterior_is_above_grade_unconditioned(building, boundary)
 }
 
 // -- Opaque resistance helpers -----------------------------------------------
@@ -517,7 +541,16 @@ pub fn door_target_material_resistance(
         }
         (None, None) => return Ok(None),
     };
-    let films = standard_air_film_sum(boundary);
+    // A door boundary only reads the exterior adjacency from the standard
+    // film key, so an outdoor exterior endpoint selects the outdoor adjacency
+    // and every other endpoint (including a modelled garage or an adiabatic
+    // party surface) uses the inter-zone convention.
+    let exterior_zone_type = if exterior_is_outdoor(boundary) {
+        ZoneType::Outdoor
+    } else {
+        ZoneType::Conditioned
+    };
+    let films = standard_air_film_sum(boundary, &exterior_zone_type);
     if !assembly_r.is_finite() || assembly_r <= films {
         return Err(HaresError::Envelope(format!(
             "door boundary '{}': {field} target assembly resistance {assembly_r} m2*K/W is \
@@ -632,7 +665,7 @@ pub fn retrofit_conditioned_slab(
     }
     if floor_r_add_m2_k_w == 0.0
         || boundary.boundary_type != BoundaryType::Slab
-        || !targets_floor_r_add(boundary)
+        || !targets_floor_r_add(building, boundary)
         || boundary.area_m2 <= 0.0
     {
         return Ok(None);
@@ -970,8 +1003,9 @@ pub fn apply_post_lut_envelope_patch(
     let touches_window = touches_window_thermal || touches_window_optical;
     if touches_window {
         for boundary in &building.boundaries {
-            let needs_record = (touches_window_thermal && targets_vertical_window(boundary))
-                || (touches_window_optical && targets_outdoor_vertical_window(boundary));
+            let needs_record = (touches_window_thermal
+                && targets_vertical_window(building, boundary))
+                || (touches_window_optical && targets_outdoor_vertical_window(building, boundary));
             if needs_record
                 && building
                     .fenestration(&BoundaryType::Window, &boundary.id)
@@ -994,7 +1028,7 @@ pub fn apply_post_lut_envelope_patch(
     {
         for (index, boundary) in building.boundaries.iter().enumerate() {
             if boundary.boundary_type == BoundaryType::Slab
-                && targets_floor_r_add(boundary)
+                && targets_floor_r_add(building, boundary)
                 && let Some(retrofit) = retrofit_conditioned_slab(
                     building,
                     boundary,
@@ -1019,9 +1053,11 @@ pub fn apply_post_lut_envelope_patch(
         staged_inputs[*index].precomputed_rc = retrofit.layers.clone();
     }
     for (boundary, input) in building.boundaries.iter().zip(staged_inputs.iter_mut()) {
-        let opaque_r_add = if targets_attic_r_add(boundary) {
+        let opaque_r_add = if targets_attic_r_add(building, boundary) {
             patch.attic_r_add_m2_k_w
-        } else if targets_floor_r_add(boundary) && boundary.boundary_type != BoundaryType::Slab {
+        } else if targets_floor_r_add(building, boundary)
+            && boundary.boundary_type != BoundaryType::Slab
+        {
             patch.floor_r_add_m2_k_w
         } else {
             None
@@ -1029,16 +1065,19 @@ pub fn apply_post_lut_envelope_patch(
         if let Some(r_add) = opaque_r_add {
             prepend_opaque_r_add(input, r_add)?;
         }
-        if targets_wall_r_mult(boundary)
+        if targets_wall_r_mult(building, boundary)
             && let Some(wall_r_mult) = patch.wall_r_mult
         {
             apply_wall_r_mult(input, wall_r_mult)?;
         }
-        if targets_door_retrofit(boundary) {
+        if targets_door_retrofit(building, boundary) {
             apply_door_retrofit(boundary, input, patch)?;
         }
-        let targets_optical = touches_window_optical && targets_outdoor_vertical_window(boundary);
-        if (touches_window_thermal && targets_vertical_window(boundary)) || targets_optical {
+        let targets_optical =
+            touches_window_optical && targets_outdoor_vertical_window(building, boundary);
+        if (touches_window_thermal && targets_vertical_window(building, boundary))
+            || targets_optical
+        {
             let window = staged_windows
                 .iter_mut()
                 .find(|window| window.id == boundary.id)
@@ -1073,10 +1112,68 @@ mod tests {
     use hares_envelope::{
         ExteriorTarget, GroundDriver, InteriorLwrMethod, assemble_building_rc, plan_material_layers,
     };
-    use hares_input::hpxml::{Site, SlabThermalSpec, Window};
+    use hares_input::hpxml::{Site, SlabThermalSpec, Window, Zone, ZoneType};
     use hares_physics::ground::ISO13370_DEFAULT_WALL_THICKNESS_M;
+    use hares_types::ZoneKey;
 
     use super::*;
+
+    fn test_zone(zone_type: ZoneType) -> Zone {
+        let (key, kind, conditioning) = match zone_type {
+            ZoneType::Conditioned => ("conditioned", SpaceKind::Indoor, Conditioning::Conditioned),
+            ZoneType::Attic => ("attic", SpaceKind::Attic, Conditioning::Unconditioned),
+            ZoneType::Garage => ("garage", SpaceKind::Garage, Conditioning::Unconditioned),
+            ZoneType::Foundation => (
+                "foundation",
+                SpaceKind::Foundation,
+                Conditioning::Unconditioned,
+            ),
+            other => panic!("{other:?} is not a modelled zone type"),
+        };
+        Zone {
+            key: ZoneKey::from(key),
+            kind,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+        }
+    }
+
+    fn legacy_zone_ref(zone_type: &ZoneType) -> ZoneRef {
+        match zone_type {
+            ZoneType::Conditioned => ZoneRef::modelled("conditioned"),
+            ZoneType::Attic => ZoneRef::modelled("attic"),
+            ZoneType::Garage => ZoneRef::modelled("garage"),
+            ZoneType::Foundation => ZoneRef::modelled("foundation"),
+            ZoneType::Outdoor => ZoneRef::Outdoor,
+            ZoneType::Ground => ZoneRef::Ground,
+            ZoneType::Adjacent => ZoneRef::Adiabatic,
+            ZoneType::Other(raw) => ZoneRef::Other(raw.clone()),
+        }
+    }
+
+    fn standard_films(boundary: &Boundary) -> f64 {
+        let exterior_zone_type = if exterior_is_outdoor(boundary) {
+            ZoneType::Outdoor
+        } else {
+            ZoneType::Conditioned
+        };
+        standard_air_film_sum(boundary, &exterior_zone_type)
+    }
 
     fn test_building(boundaries: Vec<Boundary>, windows: Vec<Window>) -> Building {
         Building {
@@ -1090,7 +1187,12 @@ mod tests {
                 dst_observed: None,
                 dst_window: None,
             },
-            zones: Vec::new(),
+            zones: vec![
+                test_zone(ZoneType::Conditioned),
+                test_zone(ZoneType::Attic),
+                test_zone(ZoneType::Garage),
+                test_zone(ZoneType::Foundation),
+            ],
             boundaries,
             windows,
             skylights: Vec::new(),
@@ -1138,6 +1240,11 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -1154,8 +1261,8 @@ mod tests {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(interior),
-            exterior_zone: Some(exterior),
+            interior: legacy_zone_ref(&interior),
+            exterior: legacy_zone_ref(&exterior),
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -1167,6 +1274,7 @@ mod tests {
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1351,6 +1459,7 @@ mod tests {
 
     #[test]
     fn boundary_targeting_applies_conditioned_envelope_rules() {
+        let building = test_building(Vec::new(), Vec::new());
         let conditioned = || ZoneType::Conditioned;
         let attic_ceiling = boundary(
             "attic-floor",
@@ -1358,12 +1467,12 @@ mod tests {
             conditioned(),
             ZoneType::Attic,
         );
-        assert!(targets_attic_r_add(&attic_ceiling));
-        assert!(!targets_floor_r_add(&attic_ceiling));
+        assert!(targets_attic_r_add(&building, &attic_ceiling));
+        assert!(!targets_floor_r_add(&building, &attic_ceiling));
 
         let conditioned_roof =
             boundary("roof", BoundaryType::Roof, conditioned(), ZoneType::Outdoor);
-        assert!(targets_attic_r_add(&conditioned_roof));
+        assert!(targets_attic_r_add(&building, &conditioned_roof));
 
         for exterior in [ZoneType::Attic, ZoneType::Garage] {
             let unconditioned_roof = boundary(
@@ -1373,10 +1482,10 @@ mod tests {
                 ZoneType::Outdoor,
             );
             assert!(
-                !targets_attic_r_add(&unconditioned_roof),
+                !targets_attic_r_add(&building, &unconditioned_roof),
                 "an unconditioned roof deck must not double-insulate"
             );
-            assert!(!targets_wall_r_mult(&unconditioned_roof));
+            assert!(!targets_wall_r_mult(&building, &unconditioned_roof));
         }
 
         for exterior in [ZoneType::Foundation, ZoneType::Garage, ZoneType::Outdoor] {
@@ -1387,14 +1496,14 @@ mod tests {
                 exterior.clone(),
             );
             assert!(
-                targets_floor_r_add(&floor),
+                targets_floor_r_add(&building, &floor),
                 "a conditioned floor over {exterior:?} targets floor_r_add"
             );
-            assert!(!targets_attic_r_add(&floor));
+            assert!(!targets_attic_r_add(&building, &floor));
         }
         let conditioned_slab =
             boundary("slab", BoundaryType::Slab, conditioned(), ZoneType::Ground);
-        assert!(targets_floor_r_add(&conditioned_slab));
+        assert!(targets_floor_r_add(&building, &conditioned_slab));
         for interior in [ZoneType::Foundation, ZoneType::Garage] {
             let unconditioned_slab = boundary(
                 "unconditioned-slab",
@@ -1402,7 +1511,7 @@ mod tests {
                 interior,
                 ZoneType::Ground,
             );
-            assert!(!targets_floor_r_add(&unconditioned_slab));
+            assert!(!targets_floor_r_add(&building, &unconditioned_slab));
         }
 
         for boundary_type in [BoundaryType::Wall, BoundaryType::RimJoist] {
@@ -1412,7 +1521,10 @@ mod tests {
                 conditioned(),
                 ZoneType::Outdoor,
             );
-            assert!(targets_wall_r_mult(&exterior), "{boundary_type:?} targets");
+            assert!(
+                targets_wall_r_mult(&building, &exterior),
+                "{boundary_type:?} targets"
+            );
             let garage_wall = boundary(
                 "garage-wall",
                 boundary_type.clone(),
@@ -1420,7 +1532,7 @@ mod tests {
                 ZoneType::Garage,
             );
             assert!(
-                targets_wall_r_mult(&garage_wall),
+                targets_wall_r_mult(&building, &garage_wall),
                 "{boundary_type:?} facing an unconditioned garage targets"
             );
             let attic_wall = boundary(
@@ -1429,7 +1541,7 @@ mod tests {
                 ZoneType::Attic,
                 ZoneType::Outdoor,
             );
-            assert!(!targets_wall_r_mult(&attic_wall));
+            assert!(!targets_wall_r_mult(&building, &attic_wall));
         }
         let ground_wall = boundary(
             "ground-wall",
@@ -1437,59 +1549,59 @@ mod tests {
             conditioned(),
             ZoneType::Ground,
         );
-        assert!(!targets_wall_r_mult(&ground_wall));
+        assert!(!targets_wall_r_mult(&building, &ground_wall));
         let custom_unconditioned_wall = boundary(
             "custom-unconditioned-wall",
             BoundaryType::Wall,
             conditioned(),
             ZoneType::Other("unconditioned space".into()),
         );
-        assert!(targets_wall_r_mult(&custom_unconditioned_wall));
+        assert!(targets_wall_r_mult(&building, &custom_unconditioned_wall));
         let partition = boundary(
             "partition",
             BoundaryType::Wall,
             conditioned(),
             conditioned(),
         );
-        assert!(!targets_wall_r_mult(&partition));
+        assert!(!targets_wall_r_mult(&building, &partition));
         let furniture = boundary(
             "furniture",
             BoundaryType::Wall,
             conditioned(),
             conditioned(),
         );
-        assert!(!targets_wall_r_mult(&furniture));
+        assert!(!targets_wall_r_mult(&building, &furniture));
         let foundation_wall = boundary(
             "foundation-wall",
             BoundaryType::FoundationWall,
             conditioned(),
             ZoneType::Ground,
         );
-        assert!(!targets_wall_r_mult(&foundation_wall));
+        assert!(!targets_wall_r_mult(&building, &foundation_wall));
         let door = boundary("door", BoundaryType::Door, conditioned(), ZoneType::Outdoor);
-        assert!(!targets_wall_r_mult(&door));
-        assert!(targets_door_retrofit(&door));
+        assert!(!targets_wall_r_mult(&building, &door));
+        assert!(targets_door_retrofit(&building, &door));
         let garage_service_door = boundary(
             "garage-door",
             BoundaryType::Door,
             conditioned(),
             ZoneType::Garage,
         );
-        assert!(targets_door_retrofit(&garage_service_door));
+        assert!(targets_door_retrofit(&building, &garage_service_door));
         let garage_overhead_door = boundary(
             "overhead-door",
             BoundaryType::Door,
             ZoneType::Garage,
             ZoneType::Outdoor,
         );
-        assert!(!targets_door_retrofit(&garage_overhead_door));
+        assert!(!targets_door_retrofit(&building, &garage_overhead_door));
         let same_zone_door = boundary(
             "partition-door",
             BoundaryType::Door,
             conditioned(),
             conditioned(),
         );
-        assert!(!targets_door_retrofit(&same_zone_door));
+        assert!(!targets_door_retrofit(&building, &same_zone_door));
 
         let window = boundary(
             "window",
@@ -1497,15 +1609,15 @@ mod tests {
             conditioned(),
             ZoneType::Outdoor,
         );
-        assert!(targets_vertical_window(&window));
-        assert!(!targets_wall_r_mult(&window));
+        assert!(targets_vertical_window(&building, &window));
+        assert!(!targets_wall_r_mult(&building, &window));
         let garage_window = boundary(
             "garage-window",
             BoundaryType::Window,
             conditioned(),
             ZoneType::Garage,
         );
-        assert!(targets_vertical_window(&garage_window));
+        assert!(targets_vertical_window(&building, &garage_window));
         let horizontal_window = {
             let mut window = boundary(
                 "horizontal-window",
@@ -1516,29 +1628,29 @@ mod tests {
             window.tilt_deg = Some(0.0);
             window
         };
-        assert!(!targets_vertical_window(&horizontal_window));
+        assert!(!targets_vertical_window(&building, &horizontal_window));
         let interior_window = boundary(
             "interior-window",
             BoundaryType::Window,
             conditioned(),
             conditioned(),
         );
-        assert!(!targets_vertical_window(&interior_window));
+        assert!(!targets_vertical_window(&building, &interior_window));
         let skylight = boundary(
             "skylight",
             BoundaryType::Skylight,
             conditioned(),
             ZoneType::Outdoor,
         );
-        assert!(!targets_vertical_window(&skylight));
-        assert!(!targets_wall_r_mult(&skylight));
+        assert!(!targets_vertical_window(&building, &skylight));
+        assert!(!targets_wall_r_mult(&building, &skylight));
         let unconditioned_window = boundary(
             "attic-window",
             BoundaryType::Window,
             ZoneType::Attic,
             ZoneType::Outdoor,
         );
-        assert!(!targets_vertical_window(&unconditioned_window));
+        assert!(!targets_vertical_window(&building, &unconditioned_window));
 
         let other = boundary(
             "other",
@@ -1546,11 +1658,11 @@ mod tests {
             conditioned(),
             ZoneType::Outdoor,
         );
-        assert!(!targets_attic_r_add(&other));
-        assert!(!targets_floor_r_add(&other));
-        assert!(!targets_wall_r_mult(&other));
-        assert!(!targets_vertical_window(&other));
-        assert!(!targets_door_retrofit(&other));
+        assert!(!targets_attic_r_add(&building, &other));
+        assert!(!targets_floor_r_add(&building, &other));
+        assert!(!targets_wall_r_mult(&building, &other));
+        assert!(!targets_vertical_window(&building, &other));
+        assert!(!targets_door_retrofit(&building, &other));
 
         let adjacent_wall = boundary(
             "party-wall",
@@ -1558,18 +1670,18 @@ mod tests {
             conditioned(),
             ZoneType::Adjacent,
         );
-        assert!(!targets_wall_r_mult(&adjacent_wall));
+        assert!(!targets_wall_r_mult(&building, &adjacent_wall));
         let adjacent_window = boundary(
             "party-window",
             BoundaryType::Window,
             conditioned(),
             ZoneType::Adjacent,
         );
-        assert!(!targets_vertical_window(&adjacent_window));
+        assert!(!targets_vertical_window(&building, &adjacent_window));
         let mut missing_endpoints = window.clone();
-        missing_endpoints.interior_zone = None;
-        missing_endpoints.exterior_zone = None;
-        assert!(!targets_vertical_window(&missing_endpoints));
+        missing_endpoints.interior = ZoneRef::modelled("missing_zone");
+        missing_endpoints.exterior = ZoneRef::modelled("missing_zone");
+        assert!(!targets_vertical_window(&building, &missing_endpoints));
     }
 
     // -- Opaque r_add --------------------------------------------------------
@@ -2081,7 +2193,7 @@ mod tests {
         let target = door_target_material_resistance(&door, &patch)
             .expect("a valid door U-factor resolves")
             .expect("a door target is present");
-        let films = standard_air_film_sum(&door);
+        let films = standard_films(&door);
         let expected = 1.0 / 2.5 - films;
         assert_eq!(
             target.to_bits(),
@@ -2122,7 +2234,7 @@ mod tests {
             .expect("a door target is present");
         assert_eq!(
             target.to_bits(),
-            (1.0_f64 - standard_air_film_sum(&door)).to_bits(),
+            (1.0_f64 - standard_films(&door)).to_bits(),
             "runtime convection films must not be subtracted from the target"
         );
         assert!(apply_door_retrofit(&door, &mut input, &patch).expect("door retrofit applies"));
@@ -2156,7 +2268,7 @@ mod tests {
         let applied = apply_door_retrofit(&door, &mut input, &patch)
             .expect("a low-R metal door above the films must apply");
         assert!(applied);
-        let target_material = 1.0 / 6.0 - standard_air_film_sum(&door);
+        let target_material = 1.0 / 6.0 - standard_films(&door);
         assert!(target_material > 0.0);
         assert_close(
             input.precomputed_rc[0].resistance_m2_k_w,
@@ -2201,7 +2313,7 @@ mod tests {
             door_u_w_m2_k: Some(2.0),
             ..EnvelopePatch::default()
         };
-        let target_material = 1.0 / 2.0 - standard_air_film_sum(&door);
+        let target_material = 1.0 / 2.0 - standard_films(&door);
         assert!(apply_door_retrofit(&door, &mut input, &patch).expect("material door scales"));
         assert_close(
             current_material_resistance(&input).expect("material resistance includes extra"),
@@ -2227,7 +2339,7 @@ mod tests {
             ZoneType::Conditioned,
             ZoneType::Outdoor,
         );
-        let films = standard_air_film_sum(&door);
+        let films = standard_films(&door);
 
         let at_films = EnvelopePatch {
             door_r_m2_k_w: Some(films),
@@ -3141,7 +3253,7 @@ mod tests {
         assert_input_bitwise_eq(&inputs[5], &original_inputs[5]);
         assert_eq!(building.skylights[0], original_skylight);
 
-        let door_target = 1.0 / 4.0 - standard_air_film_sum(&building.boundaries[6]);
+        let door_target = 1.0 / 4.0 - standard_films(&building.boundaries[6]);
         assert_close(
             inputs[6].precomputed_rc[0].resistance_m2_k_w,
             door_target,
@@ -3257,7 +3369,7 @@ mod tests {
         let original_inputs = inputs.clone();
         let patch = EnvelopePatch {
             wall_r_mult: Some(2.0),
-            door_r_m2_k_w: Some(standard_air_film_sum(&building.boundaries[1])),
+            door_r_m2_k_w: Some(standard_films(&building.boundaries[1])),
             ..EnvelopePatch::default()
         };
         let err = apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)

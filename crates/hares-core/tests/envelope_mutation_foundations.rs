@@ -35,7 +35,7 @@ use hares_envelope::{
 use hares_fleet::{FleetError, SteppableFleet};
 use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{
-    Boundary, BoundaryType, Building, Site, SlabThermalSpec, Window, WindowHeight, ZoneType,
+    Boundary, BoundaryType, Building, Site, SlabThermalSpec, Window, WindowHeight, Zone, ZoneType,
 };
 use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use hares_physics::constants::{CONCRETE_CP_J_KG_K, CONCRETE_DENSITY_KG_M3};
@@ -44,7 +44,9 @@ use hares_physics::film_coefficients::{
 };
 use hares_physics::ground::ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
 use hares_physics::solar::{OverhangGeometry, window_u_factor_decomposition};
-use hares_types::{EnvelopePatch, HaresError, WindowOverhangPatch};
+use hares_types::{
+    Conditioning, EnvelopePatch, HaresError, SpaceKind, WindowOverhangPatch, ZoneKey, ZoneRef,
+};
 
 // -- Shared fixture constants -------------------------------------------------
 
@@ -74,6 +76,49 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
+fn test_zone(zone_type: ZoneType) -> Zone {
+    let (key, kind, conditioning) = match zone_type {
+        ZoneType::Conditioned => ("conditioned", SpaceKind::Indoor, Conditioning::Conditioned),
+        ZoneType::Attic => ("attic", SpaceKind::Attic, Conditioning::Unconditioned),
+        ZoneType::Garage => ("garage", SpaceKind::Garage, Conditioning::Unconditioned),
+        other => panic!("{other:?} is not part of the foundation fixture"),
+    };
+    Zone {
+        key: ZoneKey::from(key),
+        kind,
+        conditioning,
+        display_name: None,
+        residual_partition_mass_area_m2: None,
+        floor_area_m2: Some(100.0),
+        volume_m3: Some(250.0),
+        attached_wall_ids: Vec::new(),
+        duct_systems: Vec::new(),
+        vented: false,
+        ventilation_ach: None,
+        ventilation_sla: None,
+        height_m: None,
+        hpxml_location: None,
+        infiltration_weight: None,
+        ventilation_flow_m3_s: None,
+        ventilation_schedule_column: None,
+        heating_setpoint_c: None,
+        cooling_setpoint_c: None,
+    }
+}
+
+fn legacy_zone_ref(zone_type: &ZoneType) -> ZoneRef {
+    match zone_type {
+        ZoneType::Conditioned => ZoneRef::modelled("conditioned"),
+        ZoneType::Attic => ZoneRef::modelled("attic"),
+        ZoneType::Garage => ZoneRef::modelled("garage"),
+        ZoneType::Outdoor => ZoneRef::Outdoor,
+        ZoneType::Ground => ZoneRef::Ground,
+        ZoneType::Adjacent => ZoneRef::Adiabatic,
+        ZoneType::Other(raw) => ZoneRef::Other(raw.clone()),
+        other => panic!("{other:?} is not part of the foundation fixture"),
+    }
+}
+
 fn test_building(boundaries: Vec<Boundary>, windows: Vec<Window>) -> Building {
     Building {
         site: Site {
@@ -86,7 +131,11 @@ fn test_building(boundaries: Vec<Boundary>, windows: Vec<Window>) -> Building {
             dst_observed: None,
             dst_window: None,
         },
-        zones: Vec::new(),
+        zones: vec![
+            test_zone(ZoneType::Conditioned),
+            test_zone(ZoneType::Attic),
+            test_zone(ZoneType::Garage),
+        ],
         boundaries,
         windows,
         skylights: Vec::new(),
@@ -134,6 +183,11 @@ fn test_building(boundaries: Vec<Boundary>, windows: Vec<Window>) -> Building {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     }
 }
 
@@ -152,8 +206,8 @@ fn boundary(
         azimuth_deg: None,
         assembly_r_value_m2_k_w: None,
         r_value_layers_m2_k_w: Vec::new(),
-        interior_zone: Some(interior),
-        exterior_zone: Some(exterior),
+        interior: legacy_zone_ref(&interior),
+        exterior: legacy_zone_ref(&exterior),
         material_layers: Vec::new(),
         construction_type: None,
         finish_type: None,
@@ -165,6 +219,7 @@ fn boundary(
         framing_factor: None,
         lut_boundary_name: None,
         partition_finish: None,
+        conductive_door_link: None,
         floor_or_ceiling: None,
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
@@ -1560,6 +1615,7 @@ fn base_xml_config(bldg_id: i64, hpxml_file: &str) -> DwellingConfig {
             project_root().join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw"),
         ),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
+        zone_manifest: None,
         settings: DwellingSettings::new(
             hares_input::SimulationConfig {
                 metrics_min_hvac_runtime_fraction:

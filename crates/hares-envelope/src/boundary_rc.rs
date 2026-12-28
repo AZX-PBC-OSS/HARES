@@ -1135,7 +1135,7 @@ pub struct BoundaryInput {
     /// Pre-computed RC layers from OCHRE LUT. When non-empty, these take
     /// priority over `material_layers`.
     pub precomputed_rc: Vec<PrecomputedRCLayer>,
-    /// Extra massless exterior resistance `[m²·K/W]` folded outside a
+    /// Extra massless exterior resistance `[m2*K/W]` folded outside a
     /// material-layer boundary's resolved chain, preserving its physical
     /// layers, framing correction, band-limited ladder, and fit diagnostics.
     /// `0.0` disables the addition; only valid on a positive-area,
@@ -3085,7 +3085,7 @@ impl RcGraphState {
             + extra_r;
         if !r_fin_m2_k_w.is_finite() {
             return Err(HaresError::Envelope(format!(
-                "boundary material resistance overflowed to {r_fin_m2_k_w} m²·K/W with \
+                "boundary material resistance overflowed to {r_fin_m2_k_w} m2*K/W with \
                  exterior_extra_r_m2_k_w {extra_r}"
             )));
         }
@@ -3610,7 +3610,7 @@ struct BoundaryParams {
     r_film_interior: f64,
     r_film_exterior: f64,
     /// Extra massless exterior resistance on the material-layer path
-    /// [m²·K/W], folded outside the resolved material chain.
+    /// [m2*K/W], folded outside the resolved material chain.
     exterior_extra_r_m2_k_w: f64,
     interior_lwr_method: InteriorLwrMethod,
 }

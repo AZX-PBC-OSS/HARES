@@ -1,6 +1,6 @@
 # Envelope mutation integration contract
 
-Durable technical contracts and post-#101 integration ownership for the
+Durable technical contracts and multi-zone integration ownership for the
 envelope-mutation foundations on `feat/250-envelope-mutation`. This record is
 non-public engineering documentation; public `docs/` remain the user-facing
 contract.
@@ -37,6 +37,12 @@ contract.
   `WindowHeight::Configured(h)` when a composed clearing target carries a
   `height_m` override. An absent aperture height derives from
   `hares_envelope::NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M`.
+- Boundary targeting resolves the boundary endpoints through the building's
+  modelled `Zone` records: the interior must be a conditioned indoor zone and
+  the exterior must be a modelled unconditioned zone, outdoor air, or an
+  unrecognised exterior text, excluding conditioned, ground, and adiabatic
+  endpoints. The five targeting predicates take the building and boundary and
+  read `ZoneRef`, `ZoneKey`, `Conditioning`, and `SpaceKind`.
 - Door targeting is a conditioned interior, `BoundaryType::Door`, and an
   above-grade unconditioned exterior (including `Conditioned -> Garage`
   service doors, excluding `Garage -> Outdoor`, same-zone, and unconditioned
@@ -46,8 +52,11 @@ contract.
   &Boundary, input: &mut BoundaryInput, patch: &EnvelopePatch) ->
   Result<bool, HaresError>` always subtract the boundary's
   OpenStudio-HPXML standard combined rating film sum
-  (`standard_air_film_sum(boundary)`), never runtime convection-only boundary
-  films. This applies uniformly to precomputed, material, and fallback paths.
+  (`standard_air_film_sum(boundary, exterior_zone_type)`, with outdoor
+  adjacency selected by a `ZoneRef::Outdoor` exterior endpoint and the
+  inter-zone convention for every other endpoint), never runtime
+  convection-only boundary films. This applies uniformly to precomputed,
+  material, and fallback paths.
 - `retrofit_conditioned_slab(building: &Building, boundary: &Boundary,
   current_precomputed_rc: &[PrecomputedRCLayer], floor_r_add_m2_k_w: f64) ->
   Result<Option<ConditionedSlabRetrofit>, HaresError>` shares
@@ -132,7 +141,7 @@ contract.
   state, warm starts, ventilation state) is carried forward by the candidate
   solver rebuild; none of it is serialized into provenance or epoch.
 
-## Mandatory post-#101 integration rules
+## Mandatory post-multi-zone integration rules
 
 1. Add a non-serialized private `Dwelling::thermal_topology_epoch: u64`
    initialized to `0`, plus a getter. Replace the temporary
@@ -156,10 +165,10 @@ contract.
    schema bump for these fields unless separately authorized. The checkpoint
    gains `effective_envelope_patch: Option<EnvelopePatch>` under its own
    version process; provenance and epoch remain runtime-only.
-6. Re-point the five targeting predicates in `envelope_retrofit.rs` from
-   `Option<ZoneType>` to #101's `ZoneRef` / `ZoneKey` / `Conditioning` /
-   `SpaceKind`, and preserve #101's `ResolvedModel.doorways` and
-   `ThermalSnapshot.last_mixing` during patch/restore.
+6. Keep the five targeting predicates in `envelope_retrofit.rs` on the
+   multi-zone `ZoneRef` / `ZoneKey` / `Conditioning` / `SpaceKind` model, and
+   preserve `ResolvedModel.doorways` and `ThermalSnapshot.last_mixing` during
+   patch/restore.
 7. Recompute or update `boundary_conversion.ground_domains` from the returned
    `ConditionedSlabRetrofit` values before constructing a candidate solver's
    `ground_domains`; the retrofit's `floor_surface_resistance_m2_k_w()` is the
