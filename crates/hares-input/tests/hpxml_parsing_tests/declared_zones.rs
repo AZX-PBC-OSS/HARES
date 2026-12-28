@@ -72,6 +72,74 @@ fn declared_hpxml_zones_and_spaces_assemble_multi_zone_geometry() {
 }
 
 #[test]
+fn declared_zones_route_an_appliance_to_its_attached_zone() {
+    fn with_refrigerator(xml: String, idref: &str) -> String {
+        xml.replacen(
+            "</Systems>",
+            &format!(
+                "</Systems>\n      <Appliances>\n        <Refrigerator>\n          <SystemIdentifier id=\"Fridge1\"/>\n          <AttachedToZone idref=\"{idref}\"/>\n          <RatedAnnualkWh>650.0</RatedAnnualkWh>\n          <PrimaryIndicator>true</PrimaryIndicator>\n        </Refrigerator>\n      </Appliances>"
+            ),
+            1,
+        )
+    }
+
+    let building =
+        hares_input::hpxml::parse_hpxml_str(&with_refrigerator(zones_spaces_v42_xml(), "living"))
+            .expect("appliance binding parses");
+    let specs = resolve_equipment(
+        &building,
+        building.climate_zone_iecc.as_deref(),
+        None,
+        &DefaultsStore::empty(),
+        None,
+        &mut Vec::new(),
+    )
+    .expect("the bound appliance resolves");
+    let fridge = specs
+        .iter()
+        .find(|spec| spec.name == "Refrigerator")
+        .expect("the refrigerator spec is produced");
+    assert_eq!(
+        fridge.zone_key.as_ref().map(|key| key.as_str()),
+        Some("living")
+    );
+    assert_eq!(
+        fridge.parameters.get("zone_id").and_then(|v| v.as_u64()),
+        Some(1)
+    );
+
+    let with_legacy_attic = zones_spaces_v42_xml().replacen(
+        "<Roofs>",
+        r#"<Attics><Attic><SystemIdentifier id="Attic1"/><AtticType><Attic><Vented>true</Vented></Attic></AtticType><FloorArea units="m2">20</FloorArea></Attic></Attics><Roofs>"#,
+        1,
+    );
+
+    for (xml, needle) in [
+        (
+            with_refrigerator(zones_spaces_v42_xml(), "MissingZone"),
+            "matches no declared zone",
+        ),
+        (with_refrigerator(with_legacy_attic, "attic"), "indoor zone"),
+    ] {
+        let building =
+            hares_input::hpxml::parse_hpxml_str(&xml).expect("the appliance binding still parses");
+        let err = resolve_equipment(
+            &building,
+            building.climate_zone_iecc.as_deref(),
+            None,
+            &DefaultsStore::empty(),
+            None,
+            &mut Vec::new(),
+        )
+        .expect_err("an appliance attached to an unresolvable or non-indoor zone must fail closed");
+        assert!(
+            err.to_string().contains(needle),
+            "the appliance binding error names '{needle}': {err}"
+        );
+    }
+}
+
+#[test]
 fn declared_hpxml_zones_fail_closed_on_malformed_declarations() {
     let base = zones_spaces_v42_xml();
     let parse_err = |xml: &str, needle: &str| {

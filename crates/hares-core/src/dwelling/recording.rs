@@ -842,8 +842,6 @@ impl RecordingLayer {
             }
             if total_area > 0.0 {
                 writer.write(idx, weighted / total_area);
-            } else if let Some(&(_, temp_c)) = inputs.zone_temps.first() {
-                writer.write(idx, temp_c);
             }
         }
         // Fallback for old-style column name
@@ -899,13 +897,10 @@ impl RecordingLayer {
                     if let Some(idx) = cols.runtime_heating {
                         writer.write_opt(idx, state.runtime_heating_c);
                     }
-                } else if let Some(setpoint_c) = cols.fixed_heating_c {
-                    if let Some(idx) = cols.scheduled_heating {
-                        writer.write_opt(idx, Some(setpoint_c));
-                    }
-                    if let Some(idx) = cols.runtime_heating {
-                        writer.write_opt(idx, Some(setpoint_c));
-                    }
+                } else if let Some(setpoint_c) = cols.fixed_heating_c
+                    && let Some(idx) = cols.scheduled_heating
+                {
+                    writer.write_opt(idx, Some(setpoint_c));
                 }
                 if let Some(state) = cooling_state {
                     if let Some(idx) = cols.scheduled_cooling {
@@ -914,13 +909,10 @@ impl RecordingLayer {
                     if let Some(idx) = cols.runtime_cooling {
                         writer.write_opt(idx, state.runtime_cooling_c);
                     }
-                } else if let Some(setpoint_c) = cols.fixed_cooling_c {
-                    if let Some(idx) = cols.scheduled_cooling {
-                        writer.write_opt(idx, Some(setpoint_c));
-                    }
-                    if let Some(idx) = cols.runtime_cooling {
-                        writer.write_opt(idx, Some(setpoint_c));
-                    }
+                } else if let Some(setpoint_c) = cols.fixed_cooling_c
+                    && let Some(idx) = cols.scheduled_cooling
+                {
+                    writer.write_opt(idx, Some(setpoint_c));
                 }
             }
             // Per-zone envelope gain columns from the solver's per-zone

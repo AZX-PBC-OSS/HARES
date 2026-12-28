@@ -3272,6 +3272,20 @@ mod tests {
     }
 
     #[test]
+    fn detached_ventilation_forwards_roster_physics() {
+        let hrv = Ventilation::new(hrv_config());
+        let expected = hrv
+            .ventilation_roster_physics()
+            .expect("the underlying ventilation device declares roster physics");
+        let detached = crate::DetachedEquipment::new(Box::new(hrv), Box::new(()));
+        assert_eq!(
+            detached.ventilation_roster_physics(),
+            Some(expected),
+            "DetachedEquipment must forward ventilation_roster_physics"
+        );
+    }
+
+    #[test]
     fn constant_half_schedule_halves_flow_and_power() {
         let e = env(0.0, 20.0);
 

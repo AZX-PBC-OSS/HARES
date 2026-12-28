@@ -11,7 +11,16 @@ from pathlib import Path
 from typing import get_type_hints
 
 import pytest
-from conftest import HARES_DEFAULTS, HPXML, ROOT, SCHEDULE, WEATHER, make_dwelling
+from conftest import (
+    HARES_DEFAULTS,
+    HPXML,
+    ROOT,
+    SCHEDULE,
+    WEATHER,
+    make_dwelling,
+    multizone_hpxml,
+    multizone_manifest,
+)
 
 from hares import Dwelling, DwellingBlueprint, NaturalVentilationConfig, SimulationConfig
 from hares._hares import HaresConfigError
@@ -134,6 +143,29 @@ def test_resolved_model_reports_each_windows_geometric_overhang():
     unshaded = read_back()
     assert unshaded["windows"], "the base fixture declares windows"
     assert all(w["overhang"] is None for w in unshaded["windows"])
+
+
+def test_resolved_model_reports_the_multizone_doorway():
+    dwelling = Dwelling.from_hpxml(
+        multizone_hpxml(),
+        SCHEDULE,
+        WEATHER,
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=1,
+        zone_manifest=multizone_manifest(),
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00", duration=300, time_res=60, warmup=None
+        ),
+    )
+    model = dwelling.resolved_model()
+    assert model["doorways"] == [
+        {
+            "connection_id": "living-sunroom-door",
+            "zone_a": 1,
+            "zone_b": 2,
+            "sizing_open_fraction": 0.0,
+        }
+    ]
 
 
 def test_resolved_model_is_a_dict_of_si_floats_and_strings():

@@ -1796,3 +1796,413 @@ occupancy = 0.0
         );
     }
 }
+
+#[test]
+fn single_indoor_with_two_attic_zones_builds_unique_labels_and_catalogue() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("two_attics.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 40.0
+volume_m3 = 108.0
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "attic_north"
+kind = "attic"
+conditioning = "unconditioned"
+display_name = "Attic North"
+floor_area_m2 = 20.0
+volume_m3 = 54.0
+
+[[zones]]
+key = "attic_south"
+kind = "attic"
+conditioning = "unconditioned"
+display_name = "Attic South"
+floor_area_m2 = 20.0
+volume_m3 = 54.0
+
+[[occupancy]]
+zone_key = "living"
+share = 1.0
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+output_chunk_size = 64
+master_seed = 5
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 7 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 40.0
+zone_volume_m3 = 108.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 18.0
+dew_point_c = 6.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write two-attic TOML");
+
+    let dwelling = Dwelling::from_toml_config(&path).expect(
+        "single indoor zone with two attic zones must build without duplicate catalogue variables",
+    );
+    let labels = dwelling.zone_labels();
+    assert_eq!(
+        labels.temperature_key(ZoneId(1)),
+        Some("Temperature - Indoor (C)")
+    );
+    let attic_a = labels
+        .temperature_key(ZoneId(2))
+        .expect("first attic zone has a temperature key");
+    let attic_b = labels
+        .temperature_key(ZoneId(3))
+        .expect("second attic zone has a temperature key");
+    assert_ne!(
+        attic_a, attic_b,
+        "two attic zones on the legacy single-indoor path must carry distinct temperature keys"
+    );
+}
+
+#[test]
+fn multi_zone_zero_conditioned_floor_area_leaves_indoor_temperature_null() {
+    use arrow::array::{Array, Float64Array};
+    use hares_core::{DwellingBlueprintBuilder, DwellingSettings, SimulationConfig};
+    use hares_input::{
+        DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedSchedule,
+        ParsedWeather, WeatherInput,
+    };
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
+    let raw_xml =
+        std::fs::read_to_string(fixture.join("building.xml")).expect("fixture building.xml reads");
+    // Drop only the autosized HVACPlant block (keeping HVACControl so the
+    // building has declared setpoints) so assembly exercises the zero-area
+    // recording path directly without invoking multi-zone Manual J autosizing.
+    let plant_start = raw_xml
+        .find("<HVACPlant>")
+        .expect("fixture has <HVACPlant>");
+    let plant_end = raw_xml
+        .find("</HVACPlant>")
+        .expect("fixture has </HVACPlant>")
+        + "</HVACPlant>".len();
+    let xml = format!(
+        "{}{}",
+        &raw_xml[..plant_start],
+        raw_xml[plant_end..]
+            .replace(
+                "<SystemIdentifier id='HVACControl'/>",
+                "<SystemIdentifier id='HVACControl'/><AttachedToZone idref='living'/>",
+            )
+            .replace(
+                "<SystemIdentifier id='WholeVentilationFan'/>",
+                "<SystemIdentifier id='WholeVentilationFan'/><AttachedToZone idref='living'/>",
+            )
+    );
+    let parsed =
+        ParsedHpxml::parse(&InputSource::Text(Arc::from(xml))).expect("fixture HPXML parses");
+    let mut building = (*parsed.building()).clone();
+    let total_area: f64 = building
+        .zones
+        .iter()
+        .filter(|z| z.is_conditioned())
+        .filter_map(|z| z.floor_area_m2)
+        .sum();
+    let total_vol: f64 = building
+        .zones
+        .iter()
+        .filter(|z| z.is_conditioned())
+        .filter_map(|z| z.volume_m3)
+        .sum();
+    let half_area = total_area * 0.5;
+    let half_vol = total_vol * 0.5;
+    let manifest_toml = format!(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = {half_area}
+volume_m3 = {half_vol}
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Study"
+floor_area_m2 = {half_area}
+volume_m3 = {half_vol}
+
+[[occupancy]]
+zone_key = "living"
+share = 0.5
+
+[[occupancy]]
+zone_key = "study"
+share = 0.5
+"#
+    );
+    let manifest = hares_input::parse_zone_manifest_str(&manifest_toml, "manifest")
+        .expect("two-zone manifest parses");
+    hares_input::apply_zone_manifest(&mut building, &manifest).expect("two-zone manifest applies");
+    // Programmatically drop declared floor area on every conditioned zone so no
+    // zone has eligible positive conditioned floor area.
+    for zone in &mut building.zones {
+        if zone.is_conditioned() {
+            zone.floor_area_m2 = None;
+        }
+    }
+
+    let weather = Arc::new(
+        ParsedWeather::parse(&WeatherInput::Path(fixture.join("weather.epw")))
+            .expect("fixture weather parses"),
+    );
+    let schedule = Arc::new(
+        ParsedSchedule::parse(
+            &InputSource::Path(fixture.join("schedule.csv")),
+            Some(weather.meta()),
+        )
+        .expect("fixture schedule parses"),
+    );
+    let defaults = Arc::new(
+        ParsedDefaults::parse(&DefaultsSource::directory(
+            root.join("python/hares/defaults"),
+        ))
+        .expect("defaults load"),
+    );
+    let inputs = ParsedInputs::from_handles(
+        Arc::new(ParsedHpxml::from_building(building)),
+        Some(schedule),
+        weather,
+        defaults,
+        None,
+    )
+    .expect("programmatic inputs assemble");
+    let sim_config = SimulationConfig::from_toml(
+        r#"
+start_time = "2024-01-01T00:00:00Z"
+time_res = 900
+duration = 900
+metrics = false
+warmup = "disabled"
+
+[[reports]]
+name = "frame"
+selection = { verbosity = 2 }
+destination = "memory"
+"#,
+    )
+    .expect("simulation config parses");
+    let blueprint = DwellingBlueprintBuilder::new(
+        inputs,
+        DwellingSettings {
+            sim_config,
+            overrides: None,
+            bldg_id: 1,
+            patches: None,
+        },
+    )
+    .expect("programmatic zero-area blueprint builds")
+    .freeze()
+    .expect("blueprint freezes");
+
+    let mut dwelling = blueprint
+        .build()
+        .expect("programmatic zero-area dwelling builds");
+    let result = dwelling.simulate().expect("single step simulates");
+    let batch = result.reports[0]
+        .batches()
+        .first()
+        .expect("one recorded batch");
+    let index = batch
+        .schema()
+        .fields()
+        .iter()
+        .position(|field| field.name() == "Temperature - Indoor (C)")
+        .expect("multi-zone schema includes Temperature - Indoor (C)");
+    let indoor = batch
+        .column(index)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("Temperature - Indoor (C) is Float64");
+    assert!(
+        indoor.is_null(0),
+        "with zero eligible conditioned floor area, Temperature - Indoor (C) must stay null rather than publishing an arbitrary first zone (got {:?})",
+        indoor.value(0)
+    );
+}
+
+#[test]
+fn unserved_zone_fixed_setpoints_write_only_to_scheduled_tier() {
+    use arrow::array::{Array, Float64Array};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("unserved_fixed_setpoint.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "study"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[[occupancy]]
+zone_key = "study"
+share = 0.4
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+output_chunk_size = 64
+master_seed = 5
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 7 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 40.0
+zone_volume_m3 = 108.0
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 18.0
+dew_point_c = 6.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write unserved fixed setpoint TOML");
+
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("two-zone dwelling builds");
+    let result = dwelling.simulate().expect("two-zone run completes");
+    let batch = result.reports[0]
+        .batches()
+        .first()
+        .expect("one recorded batch");
+    let column = |name: &str| -> &Float64Array {
+        let index = batch
+            .schema()
+            .fields()
+            .iter()
+            .position(|field| field.name() == name)
+            .unwrap_or_else(|| panic!("recorded schema carries '{name}'"));
+        batch
+            .column(index)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap_or_else(|| panic!("column '{name}' is Float64"))
+    };
+    for row in 0..batch.num_rows() {
+        assert!(
+            !column("Scheduled Heating Setpoint - Living (C)").is_null(row)
+                && (column("Scheduled Heating Setpoint - Living (C)").value(row) - 20.0).abs()
+                    < 1e-12,
+            "row {row}: unserved fixed heating setpoint populates the scheduled tier"
+        );
+        assert!(
+            !column("Scheduled Cooling Setpoint - Living (C)").is_null(row)
+                && (column("Scheduled Cooling Setpoint - Living (C)").value(row) - 22.0).abs()
+                    < 1e-12,
+            "row {row}: unserved fixed cooling setpoint populates the scheduled tier"
+        );
+        assert!(
+            column("Runtime Heating Setpoint - Living (C)").is_null(row),
+            "row {row}: unserved zone must leave the inactive runtime heating setpoint tier null"
+        );
+        assert!(
+            column("Runtime Cooling Setpoint - Living (C)").is_null(row),
+            "row {row}: unserved zone must leave the inactive runtime cooling setpoint tier null"
+        );
+    }
+}

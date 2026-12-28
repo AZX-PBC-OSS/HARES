@@ -1473,7 +1473,7 @@ pub trait Equipment: Send + Sync {
         None
     }
 
-    /// Returns the ventilation device's declared rated forced flow (m³/s),
+    /// Returns the ventilation device's declared rated forced flow (m^3/s),
     /// independent of schedule fraction, bypass, and defrost derating.
     /// Equipment families without a separate rated declaration fall back to
     /// [`Self::effective_ventilation_flow_m3_s`]. `None` for non-ventilation

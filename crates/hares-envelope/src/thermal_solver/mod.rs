@@ -701,9 +701,7 @@ pub struct ThermalSolver {
     /// Configured doorway connections, parallel to `last_mixing`.
     doorway_connections: Vec<DoorwayConnection>,
     /// Step-start frozen doorway mixing state, parallel to
-    /// `doorway_connections`. This is the in-memory `last_mixing` seam the
-    /// snapshot-persistence slice will serialize; no schema version changes
-    /// here.
+    /// `doorway_connections`.
     last_mixing: Vec<InterzoneMixingRecord>,
     /// Backup of `last_mixing`'s numeric fields for transactional prepare and
     /// integrate rollback.
@@ -2106,7 +2104,7 @@ impl ThermalSolver {
         Ok(())
     }
 
-    /// Sets the mechanical ventilation forced flow (m³/s) the next step's
+    /// Sets the mechanical ventilation forced flow (m^3/s) the next step's
     /// infiltration/ventilation coupling reads: the ventilation equipment's
     /// effective flow (the rated flow times the schedule fraction, zero
     /// when the fan is stopped), so the envelope's ventilation load, the

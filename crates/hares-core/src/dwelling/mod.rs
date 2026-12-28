@@ -2089,6 +2089,11 @@ pub struct Dwelling {
     /// never mutate it, so `restore_building_state` on a started or finished
     /// target reinstalls declared rated flows rather than last-step dynamics.
     declared_ventilation_roster: hares_envelope::VentilationRosterUpdate,
+    /// The immutable fan-free ventilation baseline and manifest-owned zone
+    /// flows assembly captured before installing any fan. Live fan mutations
+    /// overlay onto this baseline so static manifest flows survive, and it
+    /// also owns the manifest-zone exclusivity check.
+    ventilation_baseline: ventilation_roster::VentilationBaseline,
     pub humidity_solver: HumiditySolver,
     pub electrical_solver: ElectricalSolver,
     pub fluid_solver: FluidSolver,
@@ -4281,6 +4286,7 @@ fn assemble_from_blueprint_with_seed(
         next_equipment_id,
         thermal_solver: solvers.thermal,
         declared_ventilation_roster,
+        ventilation_baseline: solvers.ventilation_baseline,
         humidity_solver: solvers.humidity,
         electrical_solver: solvers.electrical,
         // The port tables, the fluid loop-type map, the recorder and the

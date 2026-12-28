@@ -85,6 +85,12 @@ class TestMetrics:
         metrics = result.metrics
 
         assert isinstance(metrics, RunMetrics)
+        assert (
+            metrics.zone_metrics == {}
+        ), "a single-zone run carries no per-zone metric records"
+        assert (
+            metrics.worst_zone_unmet_load_hours is None
+        ), "a single-zone run has no per-zone worst unmet-load hours"
 
         annual = metrics.total_energy_kwh
         assert annual.net_energy_kwh > 0, (

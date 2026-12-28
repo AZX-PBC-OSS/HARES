@@ -1971,7 +1971,7 @@ fn the_first_step_after_a_live_ventilation_roster_change_allocates_nothing() {
     );
     assert!(
         !dwelling.thermal_solver().config().ventilation.balanced,
-        "precondition: removing the last fan restores the balanced no-fan baseline"
+        "precondition: removing the last fan restores the unbalanced no-fan baseline flag"
     );
     assert_eq!(
         mutation_allocations, LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS,

@@ -1452,7 +1452,16 @@ impl Dwelling {
                         zone,
                         is_ventilation_fan,
                     )?;
-                    if let Some(physics) = fan_physics {
+                }
+                if let Some(physics) = fan_physics {
+                    let target_zone =
+                        zone.unwrap_or_else(|| self.thermal_solver.config().indoor_zone_id);
+                    super::ventilation_roster::validate_manifest_zone_exclusivity(
+                        &descriptor.name,
+                        target_zone,
+                        &self.ventilation_baseline.manifest_flows,
+                    )?;
+                    if let Some(zone) = zone {
                         let mut fans: Vec<super::ventilation_roster::FanRosterEntry> = self
                             .equipment
                             .iter()
@@ -2761,7 +2770,7 @@ impl Dwelling {
             super::ventilation_roster::signature(equipment, primary_zone, multi_zone);
         let ventilation_roster = if previous_fans != prospective_fans {
             let update = super::ventilation_roster::update_for(
-                self.thermal_solver.config(),
+                &self.ventilation_baseline.roster,
                 &prospective_fans,
                 primary_zone,
             );

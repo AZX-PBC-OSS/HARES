@@ -678,7 +678,7 @@ fn split_same_zone_unconditioned_ducts_conserve_dse_inputs() {
 #[test]
 fn cfm25_duct_leakage_parse_resolve_pipeline_succeeds() {
     // HPXML with CFM25 duct leakage + an electric furnace.
-    // Verifies the full parse → resolve pipeline succeeds with CFM25 input:
+    // Verifies the full parse -> resolve pipeline succeeds with CFM25 input:
     // CFM25 is stored as raw value at parse time, equipment resolution
     // completes without error, and the resolved equipment has nonzero capacity.
     let xml = r#"
@@ -762,7 +762,7 @@ fn cfm25_duct_leakage_parse_resolve_pipeline_succeeds() {
         "CFM25 raw value must be stored for deferred conversion"
     );
 
-    // Resolve equipment — exercises the full parse → resolve pipeline.
+    // Resolve equipment - exercises the full parse -> resolve pipeline.
     // CFM25 conversion to fraction happens inside compute_duct_config,
     // but DSE is skipped for ducts in conditioned space. The key
     // integration assertion is that equipment resolution does not error

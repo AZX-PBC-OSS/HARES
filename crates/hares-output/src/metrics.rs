@@ -392,9 +392,11 @@ pub struct ZoneMetrics {
     pub zone_key: String,
     /// Human-readable zone label used in output columns.
     pub display_name: String,
-    /// Zone conditioned floor area [m^2].
+    /// Declared zone floor area [m^2], populated across conditioned and
+    /// unconditioned zones.
     pub floor_area_m2: f64,
-    /// Whether space conditioning serves this zone.
+    /// Whether the zone is declared conditioned, distinct from
+    /// `served_by_hvac`.
     pub is_conditioned: bool,
     /// Whether a space-conditioning unit serves this zone.
     pub served_by_hvac: bool,

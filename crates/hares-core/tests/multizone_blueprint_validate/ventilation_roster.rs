@@ -1455,13 +1455,211 @@ fn disjoint_manifest_flow_and_fan_declarations_are_zone_independent() {
     assert!(sunroom_flow > 0.0);
 }
 
-/// Deliberately out of reach: a live fan-roster mutation rebuilds the solver
-/// flows from the live fan roster alone, so a zone's static manifest flow is
-/// dropped when another zone's fan roster changes. Preserving static manifest
-/// flows across live fan mutations is owned by the multizone ventilation
-/// follow-up; this characterizes the current boundary.
 #[test]
-fn live_fan_mutation_rebuilds_flow_from_the_live_roster_alone() {
+fn live_fan_mutation_preserves_manifest_flows_and_enforces_zone_exclusivity() {
+    use hares_core::Dwelling;
+    use hares_types::ZoneId;
+
+    // Case 1: fan on primary zone (living), static manifest flow on secondary zone (sunroom).
+    let mut dwelling = Dwelling::from_config(config_with_manifest_ventilation_flow(
+        "living",
+        None,
+        Some(0.02),
+    ))
+    .expect("disjoint fan and manifest flow build");
+
+    // Live add on a zone that already declares a static manifest flow must fail closed.
+    let colliding =
+        live_ventilation_fan(&dwelling, "SunroomExhaust", ZoneId(2), "exhaust only", None);
+    let err = dwelling.add_equipment(colliding).expect_err(
+        "adding a live fan to a zone with a manifest ventilation flow must fail closed",
+    );
+    assert!(
+        err.to_string().contains("ventilation_flow_m3_s"),
+        "the rejection names the manifest flow conflict: {err}"
+    );
+
+    let fan_name = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.ventilation_roster_physics().is_some())
+        .map(|equipment| equipment.descriptor().name.clone())
+        .expect("the fixture carries a fan");
+    let colliding_replacement =
+        live_ventilation_fan(&dwelling, &fan_name, ZoneId(2), "exhaust only", None);
+    let err = match dwelling.replace_equipment(&fan_name, colliding_replacement) {
+        Ok(_) => panic!("replacement must enforce the same manifest-zone exclusivity as addition"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("ventilation_flow_m3_s"),
+        "the replacement rejection names the manifest flow conflict: {err}"
+    );
+    assert_eq!(
+        dwelling
+            .equipment()
+            .iter()
+            .find(|equipment| equipment.descriptor().name == fan_name)
+            .and_then(|equipment| equipment.descriptor().zone),
+        Some(ZoneId(1)),
+        "a rejected replacement leaves the original fan and zone binding unchanged"
+    );
+
+    // Removing the unrelated primary-zone fan must preserve the secondary zone's static flow.
+    let removed = dwelling.remove_equipment(&fan_name).expect("fan removes");
+    drop(removed);
+    let cfg = dwelling.thermal_solver().config();
+    assert_eq!(cfg.ventilation_flow_m3_s, 0.0);
+    assert_eq!(
+        cfg.ventilation.zone_flow_m3_s.get(&ZoneId(2)),
+        Some(&0.02),
+        "removing a fan on another zone must preserve the sunroom's static manifest ventilation flow"
+    );
+
+    // Building-state restore must retain the target's preserved static manifest flow.
+    let mut donor = Dwelling::from_config(config_with_manifest_ventilation_flow(
+        "living",
+        None,
+        Some(0.02),
+    ))
+    .expect("donor builds");
+    donor.step().expect("donor steps");
+    let checkpoint = donor.save_checkpoint().expect("donor checkpoints");
+    dwelling
+        .restore_building_state(&checkpoint)
+        .expect("restore_building_state succeeds");
+    assert_eq!(
+        dwelling
+            .thermal_solver()
+            .config()
+            .ventilation
+            .zone_flow_m3_s
+            .get(&ZoneId(2)),
+        Some(&0.02),
+        "restore_building_state must retain the static manifest ventilation flow"
+    );
+
+    // Case 2: static manifest flow on primary zone (living), fan on secondary zone (sunroom).
+    let mut primary_manifest = Dwelling::from_config(config_with_manifest_ventilation_flow(
+        "sunroom",
+        Some(0.02),
+        None,
+    ))
+    .expect("primary manifest flow and secondary fan build");
+    let primary_colliding = live_ventilation_fan(
+        &primary_manifest,
+        "LivingExhaust",
+        ZoneId(1),
+        "exhaust only",
+        None,
+    );
+    let err = primary_manifest
+        .add_equipment(primary_colliding)
+        .expect_err("adding a live fan to the primary zone with a manifest flow must fail closed");
+    assert!(
+        err.to_string().contains("ventilation_flow_m3_s"),
+        "the primary-zone rejection names the manifest flow conflict: {err}"
+    );
+    let sunroom_fan = primary_manifest
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.ventilation_roster_physics().is_some())
+        .map(|equipment| equipment.descriptor().name.clone())
+        .expect("the fixture carries the sunroom fan");
+    let removed = primary_manifest
+        .remove_equipment(&sunroom_fan)
+        .expect("sunroom fan removes");
+    drop(removed);
+    assert_eq!(
+        primary_manifest
+            .thermal_solver()
+            .config()
+            .ventilation_flow_m3_s,
+        0.02,
+        "removing the secondary-zone fan must preserve the primary zone's static manifest flow"
+    );
+}
+
+#[test]
+fn single_zone_unbound_fan_addition_enforces_manifest_flow_exclusivity() {
+    use hares_core::Dwelling;
+
+    let mut config = cz2a_config(4 * 3600, 900, None);
+    let xml = cz2a_xml_text();
+    let fan_start = xml.find("<VentilationFan>").expect("fixture fan opens");
+    let fan_end =
+        xml.find("</VentilationFan>").expect("fixture fan closes") + "</VentilationFan>".len();
+    config.hpxml = InputSource::Text(std::sync::Arc::from(format!(
+        "{}{}",
+        &xml[..fan_start],
+        &xml[fan_end..]
+    )));
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(format!(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {CZ2A_THREE_ZONE_TOTAL_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_TOTAL_VOLUME_M3}
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+ventilation_flow_m3_s = 0.02
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "CoolingSystem1"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 1.0
+"#
+    ))));
+    let mut dwelling = Dwelling::from_config(config).expect("single-zone manifest builds");
+    assert!(!dwelling.thermal_solver().is_multi_zone());
+    assert_eq!(
+        dwelling.thermal_solver().config().ventilation_flow_m3_s,
+        0.02
+    );
+
+    use hares_equipment::{EquipmentConfig, EquipmentRegistry, VentilationConfig};
+    let ventilation: VentilationConfig = serde_json::from_value(serde_json::json!({
+        "flow_rate_m3_s": 0.03,
+        "fan_power_w": 20.0,
+        "ventilation_type": "exhaust only",
+        "balanced": false
+    }))
+    .expect("the unbound fan payload is valid");
+    let fan_config = EquipmentConfig::from_typed(
+        "UnboundFan".to_string(),
+        "Ventilation Fan".to_string(),
+        ventilation,
+    )
+    .expect("the unbound fan config builds");
+    let fan = EquipmentRegistry::new()
+        .create("Ventilation Fan", fan_config.clone())
+        .expect("the unbound fan constructs");
+    let err = dwelling.add_uninitialized_equipment(fan).expect_err(
+        "an unbound fan targets the primary zone and must collide with its static flow",
+    );
+    assert!(
+        err.to_string().contains("ventilation_flow_m3_s"),
+        "the single-zone rejection names the manifest flow conflict: {err}"
+    );
+    assert_eq!(
+        dwelling.thermal_solver().config().ventilation_flow_m3_s,
+        0.02,
+        "the rejected addition leaves the static primary flow unchanged"
+    );
+}
+
+#[test]
+fn removed_spec_backed_fan_rejoins_with_its_roster_physics_and_rated_flow() {
     use hares_core::Dwelling;
     use hares_types::ZoneId;
 
@@ -1471,27 +1669,28 @@ fn live_fan_mutation_rebuilds_flow_from_the_live_roster_alone() {
         Some(0.02),
     ))
     .expect("disjoint fan and manifest flow build");
-    assert_eq!(
-        dwelling
-            .thermal_solver()
-            .config()
-            .ventilation
-            .zone_flow_m3_s
-            .get(&ZoneId(2)),
-        Some(&0.02)
-    );
     let fan_name = dwelling
         .equipment()
         .iter()
         .find(|equipment| equipment.ventilation_roster_physics().is_some())
         .map(|equipment| equipment.descriptor().name.clone())
         .expect("the fixture carries a fan");
+    let rated_flow = dwelling.thermal_solver().config().ventilation_flow_m3_s;
+
     let removed = dwelling.remove_equipment(&fan_name).expect("fan removes");
-    drop(removed);
-    let cfg = dwelling.thermal_solver().config();
-    assert_eq!(cfg.ventilation_flow_m3_s, 0.0);
     assert!(
-        !cfg.ventilation.zone_flow_m3_s.contains_key(&ZoneId(2)),
-        "the live roster rebuild drops the static manifest flow; preserving it is deferred"
+        removed.ventilation_roster_physics().is_some(),
+        "the detached spec-backed fan retains the physics its re-entry validation needs"
+    );
+    dwelling
+        .add_equipment(removed)
+        .expect("the detached fan rejoins through the production roster entrance");
+
+    let config = dwelling.thermal_solver().config();
+    assert_eq!(config.ventilation_flow_m3_s, rated_flow);
+    assert_eq!(
+        config.ventilation.zone_flow_m3_s.get(&ZoneId(2)),
+        Some(&0.02),
+        "re-adding the fan must not disturb the unrelated static manifest flow"
     );
 }

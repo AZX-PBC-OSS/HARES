@@ -24,7 +24,7 @@ pub struct ZoneLabelEntry {
     pub temperature_key: String,
     /// Physical kind of space the zone models.
     pub kind: SpaceKind,
-    /// Whether space conditioning serves the zone.
+    /// The zone's declared conditioning, distinct from `served_by_hvac`.
     pub conditioning: Conditioning,
     /// The zone's primary legacy routing alias, when it claims one.
     pub legacy_alias: Option<ZoneRole>,
@@ -42,9 +42,10 @@ pub struct ZoneSummary {
     pub display_name: String,
     /// Physical kind of space the zone models.
     pub kind: SpaceKind,
-    /// Whether space conditioning serves the zone.
+    /// The zone's declared conditioning, distinct from `served_by_hvac`.
     pub conditioning: Conditioning,
-    /// Resolved conditioned floor area [m^2], `None` when undeclared.
+    /// Declared zone floor area [m^2] across conditioned and unconditioned
+    /// zones, `None` when undeclared.
     pub floor_area_m2: Option<f64>,
     /// Assembled zone air volume [m^3].
     pub volume_m3: f64,
@@ -56,10 +57,11 @@ pub struct ZoneSummary {
 ///
 /// Entries are ordered by ascending [`ZoneId`] and immutable once built: the
 /// zone roster is fixed at assembly. Legacy single-zone dwellings keep their
-/// established `"Indoor"`, `"Attic"`, and `"Zone_N"` labels; multi-zone
-/// dwellings use a unique declared display name when it cannot collide with
-/// another zone's key or the aggregate `Indoor`/`Ground` columns, else the
-/// canonical zone key.
+/// established `"Indoor"`, `"Attic"`, and `"Zone_N"` labels, suffixing a
+/// repeated auxiliary base label with `_<zone id>` so each zone stays unique;
+/// multi-zone dwellings use a unique declared display name when it cannot
+/// collide with another zone's key or the aggregate `Indoor`/`Ground` columns,
+/// else the canonical zone key.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ZoneLabelCache {
     entries: Vec<ZoneLabelEntry>,
@@ -77,10 +79,7 @@ impl ZoneLabelCache {
         let labels = if multi_zone {
             multi_zone_labels(&records)
         } else {
-            records
-                .iter()
-                .map(|record| legacy_label(record, indoor_zone))
-                .collect()
+            legacy_labels(&records, indoor_zone)
         };
         let entries = records
             .into_iter()
@@ -122,6 +121,31 @@ impl ZoneLabelCache {
 
 fn legacy_label(record: &ZoneRecord, indoor_zone: ZoneId) -> String {
     hares_output::recording::legacy_zone_label(record.id, indoor_zone, Some(record.kind))
+}
+
+/// The legacy single-zone label rule with repeated auxiliary labels
+/// disambiguated by zone id. Singletons keep their established `"Indoor"`,
+/// `"Attic"`, and `"Zone_N"` labels verbatim.
+fn legacy_labels(records: &[&ZoneRecord], indoor_zone: ZoneId) -> Vec<String> {
+    let bases: Vec<String> = records
+        .iter()
+        .map(|record| legacy_label(record, indoor_zone))
+        .collect();
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for base in &bases {
+        *counts.entry(base.as_str()).or_default() += 1;
+    }
+    records
+        .iter()
+        .zip(&bases)
+        .map(|(record, base)| {
+            if counts.get(base.as_str()) == Some(&1) {
+                base.clone()
+            } else {
+                format!("{base}_{}", record.id.0)
+            }
+        })
+        .collect()
 }
 
 /// The multi-zone label rule: a declared display name wins only when it is
@@ -251,6 +275,48 @@ mod tests {
         assert_eq!(
             cache.entry(ZoneId(2)).map(|e| e.legacy_alias),
             Some(Some(ZoneRole::Attic))
+        );
+    }
+
+    #[test]
+    fn legacy_single_zone_labels_disambiguate_repeated_attic_zones() {
+        let zone_map = map(vec![
+            record(
+                1,
+                "living",
+                SpaceKind::Indoor,
+                Conditioning::Conditioned,
+                Some("Living"),
+            ),
+            record(
+                2,
+                "attic_north",
+                SpaceKind::Attic,
+                Conditioning::Unconditioned,
+                Some("Attic North"),
+            ),
+            record(
+                3,
+                "attic_south",
+                SpaceKind::Attic,
+                Conditioning::Unconditioned,
+                Some("Attic South"),
+            ),
+        ]);
+        let cache = ZoneLabelCache::from_zone_map(&zone_map, ZoneId(1), false);
+        assert_eq!(
+            cache.temperature_key(ZoneId(1)),
+            Some("Temperature - Indoor (C)")
+        );
+        let attic_north = cache
+            .temperature_key(ZoneId(2))
+            .expect("first attic zone has a temperature key");
+        let attic_south = cache
+            .temperature_key(ZoneId(3))
+            .expect("second attic zone has a temperature key");
+        assert_ne!(
+            attic_north, attic_south,
+            "repeated legacy attic zones must produce distinct temperature keys"
         );
     }
 

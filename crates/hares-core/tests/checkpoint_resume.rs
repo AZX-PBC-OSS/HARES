@@ -1492,19 +1492,42 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
         "the saved metrics snapshot carries per-zone plan and accumulators"
     );
 
-    let mut restored = Dwelling::from_toml_config(&path).expect("restored target builds");
-    restored
-        .load_checkpoint(checkpoint)
-        .expect("checkpoint restores");
+    let json_decoded = hares_core::DwellingCheckpoint::deserialize_gated(
+        &checkpoint
+            .to_json_bytes()
+            .expect("the saved checkpoint encodes as JSON"),
+    )
+    .expect("the JSON checkpoint decodes");
+    let postcard_decoded = hares_core::DwellingCheckpoint::from_postcard_payload(
+        &checkpoint
+            .to_postcard_payload()
+            .expect("the saved checkpoint encodes as postcard"),
+    )
+    .expect("the postcard checkpoint decodes");
+    assert_eq!(
+        json_decoded, checkpoint,
+        "the JSON round-trip preserves every checkpoint section"
+    );
+    assert_eq!(
+        postcard_decoded, checkpoint,
+        "the postcard round-trip preserves every checkpoint section"
+    );
+
+    let mut restored_json =
+        Dwelling::from_toml_config(&path).expect("the JSON-restored target builds");
+    restored_json
+        .load_checkpoint(json_decoded)
+        .expect("the JSON checkpoint restores");
+    let mut restored_postcard =
+        Dwelling::from_toml_config(&path).expect("the postcard-restored target builds");
+    restored_postcard
+        .load_checkpoint(postcard_decoded)
+        .expect("the postcard checkpoint restores");
 
     for step in 2..4 {
         let expected = continuous
             .step()
             .unwrap_or_else(|err| panic!("continuous step {step}: {err}"));
-        let actual = restored
-            .step()
-            .unwrap_or_else(|err| panic!("restored step {step}: {err}"));
-        assert_step_bitwise(&actual, &expected, &format!("post-restore step {step}"));
         let continuous_exchange = continuous
             .latest_env()
             .domains
@@ -1512,50 +1535,65 @@ fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
             .get()
             .and_then(|update| update.interzone_exchanges.first())
             .expect("continuous publishes doorway exchange");
-        let restored_exchange = restored
-            .latest_env()
-            .domains
-            .thermal
-            .get()
-            .and_then(|update| update.interzone_exchanges.first())
-            .expect("restored publishes doorway exchange");
-        assert_eq!(
-            restored_exchange.volume_flow_m3_s.to_bits(),
-            continuous_exchange.volume_flow_m3_s.to_bits()
-        );
-        assert_eq!(
-            restored_exchange.mass_flow_kg_s.to_bits(),
-            continuous_exchange.mass_flow_kg_s.to_bits()
-        );
-        assert_eq!(
-            restored_exchange.sensible_w.to_bits(),
-            continuous_exchange.sensible_w.to_bits()
-        );
-        for (a, b) in restored
-            .latest_env()
-            .zones
-            .iter()
-            .zip(&continuous.latest_env().zones)
-        {
-            assert_eq!(a.temperature_c.to_bits(), b.temperature_c.to_bits());
-            assert_eq!(a.humidity_ratio.to_bits(), b.humidity_ratio.to_bits());
+        for (label, restored) in [
+            ("json", &mut restored_json),
+            ("postcard", &mut restored_postcard),
+        ] {
+            let actual = restored
+                .step()
+                .unwrap_or_else(|err| panic!("{label} restored step {step}: {err}"));
+            assert_step_bitwise(
+                &actual,
+                &expected,
+                &format!("{label} post-restore step {step}"),
+            );
+            let restored_exchange = restored
+                .latest_env()
+                .domains
+                .thermal
+                .get()
+                .and_then(|update| update.interzone_exchanges.first())
+                .expect("restored publishes doorway exchange");
+            assert_eq!(
+                restored_exchange.volume_flow_m3_s.to_bits(),
+                continuous_exchange.volume_flow_m3_s.to_bits()
+            );
+            assert_eq!(
+                restored_exchange.mass_flow_kg_s.to_bits(),
+                continuous_exchange.mass_flow_kg_s.to_bits()
+            );
+            assert_eq!(
+                restored_exchange.sensible_w.to_bits(),
+                continuous_exchange.sensible_w.to_bits()
+            );
+            for (a, b) in restored
+                .latest_env()
+                .zones
+                .iter()
+                .zip(&continuous.latest_env().zones)
+            {
+                assert_eq!(a.temperature_c.to_bits(), b.temperature_c.to_bits());
+                assert_eq!(a.humidity_ratio.to_bits(), b.humidity_ratio.to_bits());
+            }
         }
     }
 
-    let restored_result = restored.finish().expect("restored finishes");
     let continuous_result = continuous.finish().expect("continuous finishes");
-    assert_eq!(
-        metrics_digest(&restored_result),
-        metrics_digest(&continuous_result),
-        "post-resume per-zone metrics must be bitwise continuous"
-    );
-    assert_eq!(
-        restored_result
-            .metrics
-            .as_ref()
-            .expect("metrics")
-            .zone_metrics
-            .len(),
-        3
-    );
+    for (label, mut restored) in [("json", restored_json), ("postcard", restored_postcard)] {
+        let restored_result = restored.finish().expect("restored finishes");
+        assert_eq!(
+            metrics_digest(&restored_result),
+            metrics_digest(&continuous_result),
+            "{label} post-resume per-zone metrics must be bitwise continuous"
+        );
+        assert_eq!(
+            restored_result
+                .metrics
+                .as_ref()
+                .expect("metrics")
+                .zone_metrics
+                .len(),
+            3
+        );
+    }
 }

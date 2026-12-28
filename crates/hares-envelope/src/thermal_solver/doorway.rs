@@ -496,8 +496,7 @@ impl ThermalSolver {
     }
 
     /// The in-memory doorway mixing state of the most recent step, in
-    /// configuration order. Snapshot persistence validates and sorts this
-    /// seam in its own schema slice.
+    /// configuration order.
     #[must_use]
     pub fn last_mixing(&self) -> &[InterzoneMixingRecord] {
         &self.last_mixing

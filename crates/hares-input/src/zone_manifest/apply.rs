@@ -21,6 +21,26 @@ fn is_generated_furniture_boundary(boundary: &Boundary) -> bool {
         )
 }
 
+/// Append regenerated boundaries only when every generated id is fresh; a
+/// collision leaves `staged` untouched because the caller only commits it on
+/// success.
+fn extend_generated_boundaries(
+    staged: &mut Vec<Boundary>,
+    existing_ids: &mut std::collections::BTreeSet<String>,
+    generated: Vec<Boundary>,
+) -> Result<(), HaresError> {
+    for boundary in &generated {
+        if !existing_ids.insert(boundary.id.clone()) {
+            return Err(HaresError::Dwelling(format!(
+                "generated boundary id '{}' duplicates an existing boundary id",
+                boundary.id
+            )));
+        }
+    }
+    staged.extend(generated);
+    Ok(())
+}
+
 /// Apply a validated manifest over a parsed [`Building`].
 ///
 /// A manifest with `zones` replaces the building's indoor zones (retaining
@@ -423,7 +443,7 @@ pub fn apply_zone_manifest(
             budget,
         )
         .map_err(|err| HaresError::Dwelling(format!("partition wall mass: {err}")))?;
-        staged.boundaries.extend(generated);
+        extend_generated_boundaries(&mut staged.boundaries, &mut existing_ids, generated)?;
     }
     if had_generated_furniture {
         let furniture_fraction = staged
@@ -441,7 +461,7 @@ pub fn apply_zone_manifest(
             &staged.zones,
             furniture_fraction,
         );
-        staged.boundaries.extend(generated);
+        extend_generated_boundaries(&mut staged.boundaries, &mut existing_ids, generated)?;
     }
 
     // Explicit doorways record the runtime buoyancy connections and link

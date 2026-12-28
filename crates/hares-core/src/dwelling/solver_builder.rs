@@ -1227,6 +1227,7 @@ pub(crate) struct SolverBundle {
     pub thermal: ThermalSolver,
     pub humidity: HumiditySolver,
     pub electrical: ElectricalSolver,
+    pub ventilation_baseline: super::ventilation_roster::VentilationBaseline,
     pub zone_capacitances_j_k: Vec<(ZoneId, f64)>,
     /// The envelope's resolved-parameter read-back: the assembled
     /// boundaries' effective R, C and layers, and the resolved windows.
@@ -3011,6 +3012,10 @@ pub(crate) fn build_default_solvers(
     }
     let multi_zone = building.is_multi_zone();
     let baseline_ventilation_physics = super::ventilation_roster::from_config(&thermal_cfg);
+    let ventilation_baseline = super::ventilation_roster::VentilationBaseline {
+        roster: hares_envelope::VentilationRosterUpdate::from_solver_config(&thermal_cfg),
+        manifest_flows: manifest_ventilation_flows,
+    };
     let mut ventilation_fan_roster = Vec::new();
     for vent_spec in equipment_specs
         .iter()
@@ -3054,13 +3059,11 @@ pub(crate) fn build_default_solvers(
         } else {
             super::ventilation_roster::from_raw(&vent_spec.parameters, baseline_ventilation_physics)
         };
-        if let Some(zone_key) = manifest_ventilation_flows.get(&vent_zone) {
-            return Err(HaresError::Dwelling(format!(
-                "Ventilation Fan '{}' targets zone '{}', which already declares ventilation_flow_m3_s; declare that zone's mechanical flow through either the manifest zone or a fan, not both",
-                vent_spec.effective_instance_name(),
-                zone_key
-            )));
-        }
+        super::ventilation_roster::validate_manifest_zone_exclusivity(
+            vent_spec.effective_instance_name(),
+            vent_zone,
+            &ventilation_baseline.manifest_flows,
+        )?;
         if multi_zone {
             ventilation_fan_roster.push((
                 vent_spec.effective_instance_name().to_string(),
@@ -3295,6 +3298,7 @@ pub(crate) fn build_default_solvers(
         thermal: thermal_solver,
         humidity: humidity_solver,
         electrical: electrical_solver,
+        ventilation_baseline,
         zone_capacitances_j_k: zone_caps,
         resolved_envelope,
         resolved_infiltration,

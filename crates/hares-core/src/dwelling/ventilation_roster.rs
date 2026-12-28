@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 
 use hares_equipment::{Equipment, VentilationConfig, VentilationRosterPhysics};
-use hares_types::{HaresError, Result, ZoneId};
+use hares_types::{HaresError, Result, ZoneId, ZoneKey};
 use serde_json::{Map, Value};
 
 use hares_envelope::ThermalSolverConfig;
@@ -77,17 +77,50 @@ pub(super) fn signature(
         .collect()
 }
 
-/// Derive the deferred solver roster update for a preflighted fan roster.
+/// The fan-free mechanical-ventilation baseline assembly installs from the
+/// manifest and schedule alone: the roster-owned ventilation state before the
+/// `Ventilation Fan` equipment loop, plus the manifest-owned zone map used to
+/// reject a live fan on a zone whose flow is declared statically.
+pub(crate) struct VentilationBaseline {
+    pub(crate) roster: hares_envelope::VentilationRosterUpdate,
+    pub(crate) manifest_flows: BTreeMap<ZoneId, ZoneKey>,
+}
+
+/// A live fan may not target a zone that already declares a positive manifest
+/// `ventilation_flow_m3_s`: the manifest and the fan would both own that
+/// zone's mechanical flow.
+pub(super) fn validate_manifest_zone_exclusivity(
+    fan_name: &str,
+    zone: ZoneId,
+    manifest_flows: &BTreeMap<ZoneId, ZoneKey>,
+) -> Result<()> {
+    if let Some(zone_key) = manifest_flows.get(&zone) {
+        return Err(HaresError::Dwelling(format!(
+            "Ventilation Fan '{fan_name}' targets zone '{zone_key}', which already declares ventilation_flow_m3_s; declare that zone's mechanical flow through either the manifest zone or a fan, not both"
+        )));
+    }
+    Ok(())
+}
+
+/// Derive the deferred solver roster update for a preflighted fan roster on
+/// top of the immutable fan-free baseline, so manifest-owned static flows and
+/// baseline physics survive every live fan mutation.
 pub(super) fn update_for(
-    config: &ThermalSolverConfig,
+    baseline: &hares_envelope::VentilationRosterUpdate,
     signature: &FanRosterSignature,
     primary_zone: ZoneId,
 ) -> hares_envelope::VentilationRosterUpdate {
-    let physics = signature
-        .first()
-        .map_or_else(|| baseline_physics(config), |(_, _, physics, _)| *physics);
-    let mut primary_flow = 0.0;
-    let mut zone_flows = BTreeMap::new();
+    let physics = signature.first().map_or_else(
+        || VentilationRosterPhysics {
+            balanced: baseline.balanced,
+            direction: baseline.direction,
+            sensible_recovery_efficiency: baseline.sensible_recovery_efficiency,
+            latent_recovery_efficiency: baseline.latent_recovery_efficiency,
+        },
+        |(_, _, physics, _)| *physics,
+    );
+    let mut primary_flow = baseline.primary_flow_m3_s;
+    let mut zone_flows = baseline.zone_flows_m3_s.clone();
     for (_, zone, _, flow) in signature {
         if *zone == primary_zone {
             primary_flow = *flow;
@@ -102,27 +135,6 @@ pub(super) fn update_for(
         latent_recovery_efficiency: physics.latent_recovery_efficiency,
         primary_flow_m3_s: primary_flow,
         zone_flows_m3_s: zone_flows,
-    }
-}
-
-/// The fan-free mechanical-ventilation baseline construction installs: a
-/// balanced zero-flow default unless a nonzero ventilation schedule supplies
-/// its own flow without a declared direction.
-fn baseline_physics(config: &ThermalSolverConfig) -> VentilationRosterPhysics {
-    let scheduled_nonzero = config
-        .ventilation
-        .flow_models
-        .iter()
-        .any(|model| model.flow_m3_s > 0.0);
-    VentilationRosterPhysics {
-        balanced: false,
-        direction: if scheduled_nonzero {
-            hares_physics::duct_model::MechanicalVentilationDirection::Unknown
-        } else {
-            hares_physics::duct_model::MechanicalVentilationDirection::Balanced
-        },
-        sensible_recovery_efficiency: 0.0,
-        latent_recovery_efficiency: 0.0,
     }
 }
 

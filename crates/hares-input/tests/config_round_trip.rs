@@ -1903,6 +1903,66 @@ volume_m3 = {CZ2A_THREE_ZONE_SUNROOM_VOLUME_M3}
 }
 
 #[test]
+fn apply_zone_manifest_rejects_partition_ids_colliding_with_generated_mass_and_furniture() {
+    use hares_input::parse_zone_manifest_str;
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml");
+    let mut building = hares_input::parse_hpxml(&source).expect("the HPXML fixture parses");
+    let before = building.clone();
+
+    for generated_id in ["living_interior_wall", "living_furniture"] {
+        let manifest_toml = format!(
+            r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {CZ2A_THREE_ZONE_LIVING_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_LIVING_VOLUME_M3}
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {CZ2A_THREE_ZONE_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_BEDROOM_VOLUME_M3}
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+floor_area_m2 = {CZ2A_THREE_ZONE_SUNROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_SUNROOM_VOLUME_M3}
+
+[[partitions]]
+id = "{generated_id}"
+zone_a = "living"
+zone_b = "bedroom"
+area_m2 = 5.0
+r_value_m2_k_w = 0.5
+"#
+        );
+        let manifest = parse_zone_manifest_str(&manifest_toml, "manifest")
+            .expect("the generated-id collision manifest parses");
+        let Err(err) = hares_input::apply_zone_manifest(&mut building, &manifest) else {
+            panic!(
+                "partition id '{generated_id}' colliding with a regenerated boundary must fail closed"
+            );
+        };
+        assert!(
+            err.to_string().contains(generated_id),
+            "the error names the colliding generated boundary id '{generated_id}': {err}"
+        );
+        assert_eq!(
+            building, before,
+            "a rejected generated-boundary collision must leave the building untouched"
+        );
+    }
+}
+
+#[test]
 fn apply_zone_manifest_rejects_unconditioned_only_manifest_unchanged() {
     use hares_input::parse_zone_manifest_str;
 
