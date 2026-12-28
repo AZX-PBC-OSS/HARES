@@ -21,7 +21,9 @@ use hares_input::{
     DefaultsSource, Destination, EquipmentSpec, Frequency, InputSource, ReportSpec, Selection,
     SimulationConfig, SiteLocationOverride, WeatherInput,
 };
-use hares_types::{BusId, EndUse, FuelType, IslandTransfer};
+use hares_types::{
+    BusId, EndUse, FuelType, IslandTransfer, SurfaceIrradiance, WeatherState, ZoneState,
+};
 use serde_json::{Map, Value, json};
 
 /// A synthetic single-bus dwelling TOML body with `building_id`,
@@ -398,38 +400,35 @@ pub fn assert_step_bitwise(
     expected: &hares_core::StepResult,
     context: &str,
 ) {
-    assert_eq!(actual.timestamp, expected.timestamp, "{context}: timestamp");
-    for (field, actual, expected) in [
-        (
-            "net_electric_power_w",
-            actual.net_electric_power_w,
-            expected.net_electric_power_w,
-        ),
-        (
-            "hvac_heating_w",
-            actual.hvac_heating_w,
-            expected.hvac_heating_w,
-        ),
-        (
-            "hvac_cooling_w",
-            actual.hvac_cooling_w,
-            expected.hvac_cooling_w,
-        ),
-        ("gas_power_w", actual.gas_power_w, expected.gas_power_w),
-    ] {
-        assert_eq!(
-            actual.to_bits(),
-            expected.to_bits(),
-            "{context}: {field} differs on bits"
-        );
+    let hares_core::StepResult {
+        timestamp,
+        net_electric_power_w,
+        zone_temperatures_c,
+        hvac_heating_w,
+        hvac_cooling_w,
+        gas_power_w,
+    } = actual;
+    assert_eq!(timestamp, &expected.timestamp, "{context}: timestamp");
+    macro_rules! same_bits {
+        ($field:ident) => {
+            assert_eq!(
+                $field.to_bits(),
+                expected.$field.to_bits(),
+                "{context}: {} differs on bits",
+                stringify!($field)
+            );
+        };
     }
+    same_bits!(net_electric_power_w);
+    same_bits!(hvac_heating_w);
+    same_bits!(hvac_cooling_w);
+    same_bits!(gas_power_w);
     assert_eq!(
-        actual.zone_temperatures_c.len(),
+        zone_temperatures_c.len(),
         expected.zone_temperatures_c.len(),
         "{context}: zone count differs"
     );
-    for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in actual
-        .zone_temperatures_c
+    for ((actual_zone, actual_temp), (expected_zone, expected_temp)) in zone_temperatures_c
         .iter()
         .zip(&expected.zone_temperatures_c)
     {
@@ -742,6 +741,310 @@ pub fn cz2a_config(
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
+    }
+}
+
+/// Asserts two zone-state slices are bit-identical, distinguishing `-0.0`
+/// from `0.0` and NaN payloads.
+pub fn assert_zones_bitwise_equal(actual: &[ZoneState], expected: &[ZoneState], context: &str) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: zone counts differ"
+    );
+    for (actual, expected) in actual.iter().zip(expected) {
+        let ZoneState {
+            id,
+            temperature_c,
+            humidity_ratio,
+            volume_m3,
+        } = actual;
+        assert_eq!(id, &expected.id, "{context}: zone ids differ");
+        assert_eq!(
+            temperature_c.to_bits(),
+            expected.temperature_c.to_bits(),
+            "{context}: zone {} temperature bits differ",
+            id.0
+        );
+        assert_eq!(
+            humidity_ratio.to_bits(),
+            expected.humidity_ratio.to_bits(),
+            "{context}: zone {} humidity bits differ",
+            id.0
+        );
+        assert_eq!(
+            volume_m3.to_bits(),
+            expected.volume_m3.to_bits(),
+            "{context}: zone {} volume bits differ",
+            id.0
+        );
+    }
+}
+
+fn assert_solar_irradiance_bitwise_equal(
+    actual: &[SurfaceIrradiance],
+    expected: &[SurfaceIrradiance],
+    context: &str,
+) {
+    assert_eq!(
+        actual.len(),
+        expected.len(),
+        "{context}: surface count differs"
+    );
+    for (actual, expected) in actual.iter().zip(expected) {
+        let SurfaceIrradiance {
+            surface_id,
+            direct_w_m2,
+            diffuse_w_m2,
+            reflected_w_m2,
+            angle_of_incidence_rad,
+        } = actual;
+        assert_eq!(*surface_id, expected.surface_id, "{context}: surface id");
+        assert_eq!(
+            direct_w_m2.to_bits(),
+            expected.direct_w_m2.to_bits(),
+            "{context}: surface {surface_id} direct"
+        );
+        assert_eq!(
+            diffuse_w_m2.to_bits(),
+            expected.diffuse_w_m2.to_bits(),
+            "{context}: surface {surface_id} diffuse"
+        );
+        assert_eq!(
+            reflected_w_m2.to_bits(),
+            expected.reflected_w_m2.to_bits(),
+            "{context}: surface {surface_id} reflected"
+        );
+        assert_eq!(
+            angle_of_incidence_rad.to_bits(),
+            expected.angle_of_incidence_rad.to_bits(),
+            "{context}: surface {surface_id} angle of incidence"
+        );
+    }
+}
+
+/// Asserts two full [`WeatherState`] values are bit-identical on every scalar
+/// field and every surface irradiance. The exhaustive destructuring turns a
+/// new `WeatherState` field into a compile error until it is compared here.
+pub fn assert_weather_bitwise_equal(actual: &WeatherState, expected: &WeatherState, context: &str) {
+    let WeatherState {
+        outdoor_temp_c,
+        outdoor_humidity_ratio,
+        outdoor_wet_bulb_c,
+        outdoor_enthalpy_j_kg,
+        wind_speed_m_s,
+        wind_dir_deg,
+        ground_temp_c,
+        sky_temp_c,
+        pressure_kpa,
+        solar_irradiance,
+        ghi_w_m2,
+        dni_w_m2,
+        dhi_w_m2,
+        solar_altitude_deg,
+        solar_azimuth_deg,
+        mains_temp_c,
+        rainfall_m,
+        ground_albedo,
+        ground_t_mean_c,
+        ground_t_amplitude_c,
+        ground_phase_day,
+        day_of_year,
+    } = actual;
+    macro_rules! same_bits {
+        ($field:ident) => {
+            assert_eq!(
+                $field.to_bits(),
+                expected.$field.to_bits(),
+                "{context}: {}",
+                stringify!($field)
+            );
+        };
+    }
+    same_bits!(outdoor_temp_c);
+    same_bits!(outdoor_humidity_ratio);
+    same_bits!(outdoor_wet_bulb_c);
+    same_bits!(outdoor_enthalpy_j_kg);
+    same_bits!(wind_speed_m_s);
+    same_bits!(wind_dir_deg);
+    same_bits!(ground_temp_c);
+    same_bits!(sky_temp_c);
+    same_bits!(pressure_kpa);
+    same_bits!(ghi_w_m2);
+    same_bits!(dni_w_m2);
+    same_bits!(dhi_w_m2);
+    same_bits!(solar_altitude_deg);
+    same_bits!(solar_azimuth_deg);
+    same_bits!(mains_temp_c);
+    same_bits!(rainfall_m);
+    same_bits!(ground_albedo);
+    same_bits!(ground_t_mean_c);
+    same_bits!(ground_t_amplitude_c);
+    same_bits!(ground_phase_day);
+    same_bits!(day_of_year);
+    assert_solar_irradiance_bitwise_equal(solar_irradiance, &expected.solar_irradiance, context);
+}
+
+/// Asserts the tick-driven [`WeatherState`] fields a file-backed and an
+/// external-weather step genuinely share: every tick-supplied field plus the
+/// climate-summary ground constants and this step's solar projection. The
+/// four non-tick fields external weather deliberately synthesizes from its
+/// documented baseline (`wind_dir_deg`, `ground_temp_c`, `rainfall_m`,
+/// `ground_albedo`) are bound but not compared.
+pub fn assert_weather_tick_driven_bitwise_equal(
+    actual: &WeatherState,
+    expected: &WeatherState,
+    context: &str,
+) {
+    let WeatherState {
+        outdoor_temp_c,
+        outdoor_humidity_ratio,
+        outdoor_wet_bulb_c,
+        outdoor_enthalpy_j_kg,
+        wind_speed_m_s,
+        wind_dir_deg: _,
+        ground_temp_c: _,
+        sky_temp_c,
+        pressure_kpa,
+        solar_irradiance,
+        ghi_w_m2,
+        dni_w_m2,
+        dhi_w_m2,
+        solar_altitude_deg,
+        solar_azimuth_deg,
+        mains_temp_c,
+        rainfall_m: _,
+        ground_albedo: _,
+        ground_t_mean_c,
+        ground_t_amplitude_c,
+        ground_phase_day,
+        day_of_year,
+    } = actual;
+    macro_rules! same_bits {
+        ($field:ident) => {
+            assert_eq!(
+                $field.to_bits(),
+                expected.$field.to_bits(),
+                "{context}: {}",
+                stringify!($field)
+            );
+        };
+    }
+    same_bits!(outdoor_temp_c);
+    same_bits!(outdoor_humidity_ratio);
+    same_bits!(outdoor_wet_bulb_c);
+    same_bits!(outdoor_enthalpy_j_kg);
+    same_bits!(wind_speed_m_s);
+    same_bits!(sky_temp_c);
+    same_bits!(pressure_kpa);
+    same_bits!(ghi_w_m2);
+    same_bits!(dni_w_m2);
+    same_bits!(dhi_w_m2);
+    same_bits!(solar_altitude_deg);
+    same_bits!(solar_azimuth_deg);
+    same_bits!(mains_temp_c);
+    same_bits!(ground_t_mean_c);
+    same_bits!(ground_t_amplitude_c);
+    same_bits!(ground_phase_day);
+    same_bits!(day_of_year);
+    assert_solar_irradiance_bitwise_equal(solar_irradiance, &expected.solar_irradiance, context);
+}
+
+pub const RESUME_TOTAL_STEPS: usize = 96;
+
+/// One resume scenario: a building, its weather and start day, and the step
+/// at which the run is checkpointed.
+pub struct ResumeCase {
+    pub hpxml_path: PathBuf,
+    pub weather_file: &'static str,
+    pub utc_offset_west_h: i32,
+    pub month: u32,
+    pub day: u32,
+    pub checkpoint_step: usize,
+}
+
+pub fn repo_root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+pub fn resume_home_dir() -> PathBuf {
+    repo_root().join("tests/fixtures/resstock/2025.1/bldg0176227")
+}
+
+pub fn resumable_dwelling_config(case: &ResumeCase) -> DwellingConfig {
+    resume_dwelling_config(
+        case.hpxml_path.clone(),
+        repo_root()
+            .join("tests/fixtures/resstock/2025.1/weather")
+            .join(case.weather_file),
+        case.utc_offset_west_h,
+        case.month,
+        case.day,
+        None,
+    )
+}
+
+/// The resume config every case builds on: the given inputs and override
+/// layer under the shared 96-step, 15-minute, memory-report settings.
+pub fn resume_dwelling_config(
+    hpxml_path: PathBuf,
+    weather_path: PathBuf,
+    utc_offset_west_h: i32,
+    month: u32,
+    day: u32,
+    overrides: Option<serde_json::Value>,
+) -> DwellingConfig {
+    let root = repo_root();
+    let settings = DwellingSettings::new(
+        SimulationConfig {
+            metrics_min_hvac_runtime_fraction:
+                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+            daylight_saving: hares_input::DaylightSavingMode::default(),
+            grid: Default::default(),
+            max_memory_rows: None,
+            scenario_seed: None,
+            schedule_diversity: Default::default(),
+            start_time: FixedOffset::west_opt(utc_offset_west_h * 3600)
+                .expect("valid offset")
+                .with_ymd_and_hms(2018, month, day, 0, 0, 0)
+                .single()
+                .expect("valid start time"),
+            duration: Duration::minutes(15 * RESUME_TOTAL_STEPS as i64),
+            time_res: Duration::minutes(15),
+            reports: vec![hares_input::ReportSpec {
+                name: "frame".to_string(),
+                selection: hares_input::Selection::Verbosity(8),
+                frequency: hares_input::Frequency::default(),
+                destination: hares_input::Destination::Memory,
+            }],
+            diagnostics: false,
+            metrics: false,
+            output_chunk_size: 1024,
+            setpoint_deadband_c: None,
+            master_seed: 0,
+            civil_timezone: None,
+            site_location: hares_input::SiteLocationOverride::default(),
+            max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+            health_policy: hares_input::HealthPolicy::default(),
+            first_hour_interpolation: Default::default(),
+            weather_year: hares_input::WeatherYear::default(),
+            warmup: hares_input::Warmup::Disabled,
+            strict_envelope_lut: false,
+        },
+        overrides,
+        176_227,
+        None,
+    );
+    DwellingConfig {
+        hpxml: InputSource::Path(hpxml_path),
+        schedule: Some(InputSource::Path(
+            resume_home_dir().join("in.schedules.csv"),
+        )),
+        weather: WeatherInput::Path(weather_path),
+        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
+        settings,
         zone_manifest: None,
     }
 }

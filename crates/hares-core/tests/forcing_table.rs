@@ -1545,3 +1545,60 @@ fn forcing_table_evicted_from_recent_still_runs_bitwise_identically() {
         "an evicted-from-recent held table",
     );
 }
+
+/// Lazy grid construction performs no forcing computation. Each completed
+/// block counts once, cache hits do not count again, and advancing to a new
+/// block counts that block alone.
+#[test]
+fn lazy_forcing_counts_completed_blocks_not_grid_construction() {
+    let _counter_exclusive = COUNTER_EXCLUSIVITY
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let shared = SharedCz4a::new();
+    let before = hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed);
+    let schedule = shared
+        .schedule
+        .schedule()
+        .resample(1)
+        .expect("the schedule resamples");
+    let building = shared.hpxml.building();
+    let manager = hares_core::EnvironmentManager::new_with_options(
+        shared
+            .weather
+            .series()
+            .expect("file weather")
+            .as_ref()
+            .clone(),
+        schedule,
+        &building,
+        std::time::Duration::from_secs(1),
+        start_at("2024-02-27T00:00:00-07:00"),
+        hares_core::EnvironmentInitOptions {
+            horizon_steps: Some(7 * 86_400),
+            ..hares_core::EnvironmentInitOptions::default()
+        },
+    )
+    .expect("the lazy manager builds");
+    assert_eq!(
+        hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed) - before,
+        0,
+        "constructing a lazy grid computes no rows"
+    );
+
+    let blocks = manager
+        .forcing_blocks()
+        .expect("the seven-day one-second horizon selects lazy forcing");
+    blocks.row_at(0).expect("the first block builds");
+    blocks.row_at(0).expect("the first block cache hits");
+    assert_eq!(
+        hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed) - before,
+        1,
+        "the first block counts once across its initial build and cache hit"
+    );
+    blocks.row_at(900).expect("the second block builds");
+    assert_eq!(
+        hares_core::FORCING_COMPUTATIONS.load(Ordering::Relaxed) - before,
+        2,
+        "the second block adds exactly one computation"
+    );
+}

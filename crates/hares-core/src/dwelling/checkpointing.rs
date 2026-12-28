@@ -7,7 +7,7 @@ use chrono_tz::Tz;
 use hares_control::{DispatchRequest, PRIORITY_TIER_COUNT};
 use hares_envelope::{ElectricalSolver, FluidSolver, ThermalSolver};
 use hares_equipment::{ComponentRollback, EquipmentRollback};
-use hares_input::Destination;
+use hares_input::{Destination, WeatherTick};
 use hares_output::{MetricsCalculator, StreamingRecorder};
 use hares_types::{
     BusId, CoreOutput, ElectricalService, ElectricalSummary, EnvironmentState, EquipmentId,
@@ -59,6 +59,18 @@ struct PreparedPortExtension {
     port_snapshot_buf: PortSlots,
 }
 
+/// The weather source a restored environment evaluates at the staged step.
+enum StagedEnvironmentWeather {
+    /// The assembly-time baseline: external weather evaluates its
+    /// assembly-only initial tick or documented baseline, and a file-backed
+    /// source reads step 0.
+    Initial,
+    /// The declared source weather for the staged step (the weather file).
+    Declared,
+    /// A validated historical tick recorded for the staged step.
+    Tick(WeatherTick),
+}
+
 /// A dwelling restore prepared but not yet committed: every fallible step
 /// has run against staged copies, so only infallible moves, swaps and
 /// assignments remain in [`Dwelling::commit_prepared_restore`].
@@ -80,6 +92,8 @@ pub struct PreparedDwellingRestore {
     fluid_solver: FluidSolver,
     humidity_ratios: HashMap<ZoneId, f64>,
     clock_step: u64,
+    last_external_weather: Option<WeatherTick>,
+    weather_tick_override: bool,
     rng: ChaCha8Rng,
     prior_electrical_summary: ElectricalSummary,
     next_ev_driver_stream: u64,
@@ -305,6 +319,8 @@ impl Dwelling {
             },
             warnings: self.warnings.snapshot(),
             occupancy_multiplier: self.occupancy_multiplier,
+            last_external_weather: self.last_external_weather,
+            weather_tick_override: self.weather_tick_override,
         };
         checkpoint.validate_for_json()?;
         Ok(checkpoint)
@@ -483,6 +499,7 @@ impl Dwelling {
         runtime.validate()?;
         cp.validate_for_json()?;
         self.validate_building_state(cp)?;
+        self.validate_last_external_weather(cp)?;
         self.validate_electrical_checkpoint(cp)?;
         // The checkpoint's electrical service is decoded and validated before
         // any live state changes, so a malformed service leaves the dwelling,
@@ -516,21 +533,16 @@ impl Dwelling {
             .iter()
             .map(|summary| BillingPeriodSummary::from_snapshot(summary.clone(), evaluator_tz))
             .collect::<std::result::Result<Vec<_>, _>>()?;
-        let restore_step = match cp.timestep_index {
-            0 => match cp.health.warmup {
-                WarmupOutcome::Ran { .. } => {
-                    // Warm-up replays the first day and resets its clock on
-                    // every iteration. Its final environment, which the
-                    // run-start checkpoint carries, is the replay day's last
-                    // step, not production step 0.
-                    super::steps_per_day_exact(self.clock.time_res.num_milliseconds())? - 1
-                }
-                WarmupOutcome::Disabled => 0,
-            },
-            step => step - 1,
-        };
+        let restore_step = self.checkpoint_restored_step(cp)?;
         let use_initial_environment_zones =
             cp.timestep_index == 0 && matches!(cp.health.warmup, WarmupOutcome::Disabled);
+        let staged_weather = if use_initial_environment_zones {
+            StagedEnvironmentWeather::Initial
+        } else if let Some(tick) = cp.last_external_weather {
+            StagedEnvironmentWeather::Tick(tick)
+        } else {
+            StagedEnvironmentWeather::Declared
+        };
         // The restored thermal solver is built once; the environment's zone
         // temperatures come from it, and it commits as-is.
         let thermal_solver = self.restored_thermal_solver(cp)?;
@@ -543,6 +555,7 @@ impl Dwelling {
             &thermal_solver.zone_temperatures_c(),
             restore_step,
             use_initial_environment_zones,
+            staged_weather,
         )?;
         // The between-steps public views are the source's published grid,
         // price and electrical summary, not the override-composed grid and
@@ -644,8 +657,10 @@ impl Dwelling {
             self.equipment.len(),
         );
         // The runtime sidecar's collections are rebuilt here, so Phase 2
-        // only moves them.
-        let prepared_runtime = self.prepare_runtime_state(runtime);
+        // only moves them. A restored sticky tick override keeps its
+        // associated ExternalInput blocker even on the single-dwelling
+        // restore path whose target sidecar carries none.
+        let prepared_runtime = self.prepare_runtime_state(runtime, cp.weather_tick_override);
         let saved_rng = self.rng.clone();
         // The component blobs are the one live mutation Phase 1 makes; the
         // pre-call backups are captured via `save_rollback_state` so rollback
@@ -787,6 +802,8 @@ impl Dwelling {
             fluid_solver,
             humidity_ratios,
             clock_step: cp.timestep_index,
+            last_external_weather: cp.last_external_weather,
+            weather_tick_override: cp.weather_tick_override,
             rng,
             prior_electrical_summary: cp.prior_electrical_summary.clone(),
             next_ev_driver_stream: cp.next_ev_driver_stream,
@@ -827,6 +844,8 @@ impl Dwelling {
             fluid_solver,
             mut humidity_ratios,
             clock_step,
+            last_external_weather,
+            weather_tick_override,
             rng,
             prior_electrical_summary,
             next_ev_driver_stream,
@@ -861,6 +880,8 @@ impl Dwelling {
             &mut humidity_ratios,
         );
         self.clock.current_step = clock_step;
+        self.last_external_weather = last_external_weather;
+        self.weather_tick_override = weather_tick_override;
         self.rng = rng;
         self.prior_electrical_summary = prior_electrical_summary;
         self.next_ev_driver_stream = next_ev_driver_stream;
@@ -962,8 +983,15 @@ impl Dwelling {
     /// grid override, buckets the pending dispatch, rebuilds the shift
     /// registers' maps, and composes the replay blockers (the snapshot's
     /// plus `StateRestored`). Phase 2 installs the result with moves.
-    fn prepare_runtime_state(&self, runtime: &FleetDwellingRuntimeState) -> PreparedRuntimeState {
+    fn prepare_runtime_state(
+        &self,
+        runtime: &FleetDwellingRuntimeState,
+        weather_tick_override: bool,
+    ) -> PreparedRuntimeState {
         let mut replay_blockers = runtime.replay_blockers.clone();
+        if weather_tick_override && !replay_blockers.contains(&ReplayBlocker::ExternalInput) {
+            replay_blockers.push(ReplayBlocker::ExternalInput);
+        }
         if !replay_blockers.contains(&ReplayBlocker::StateRestored) {
             replay_blockers.push(ReplayBlocker::StateRestored);
         }
@@ -1028,7 +1056,9 @@ impl Dwelling {
     /// service is validated but the restoring dwelling's live service is
     /// kept, since the new segment keeps its current roster. The tariff
     /// evaluator's state is not restored either (the clock resets to step 0;
-    /// the segment attaches its own tariff as assembly does). The checkpoint
+    /// the segment attaches its own tariff as assembly does). The recorded
+    /// historical weather tick and sticky tick-override flag are cleared and
+    /// the environment resets to the step-0 baseline. The checkpoint
     /// and recorder lifecycle constraints are validated before anything
     /// changes, so on error the dwelling is left as it was. The segment
     /// re-runs its steps
@@ -1059,6 +1089,9 @@ impl Dwelling {
         }
         cp.validate_for_json()?;
         self.validate_building_state(cp)?;
+        // A later segment has its own start epoch. The donor's historical
+        // tick is discarded, so its resume-time clock and source checks do
+        // not apply here; validate_for_json still checks its physical fields.
         for (recorder, spec) in self.recorders.iter().zip(self.reports.iter()) {
             recorder.validate_reset_for_rerun().map_err(|err| {
                 HaresError::Io(format!(
@@ -1095,8 +1128,13 @@ impl Dwelling {
             .map_err(|err| {
                 HaresError::Envelope(format!("restore fresh ventilation roster failed: {err}"))
             })?;
-        let mut env =
-            self.staged_environment(cp, &thermal_solver.zone_temperatures_c(), 0, false)?;
+        let mut env = self.staged_environment(
+            cp,
+            &thermal_solver.zone_temperatures_c(),
+            0,
+            false,
+            StagedEnvironmentWeather::Initial,
+        )?;
         // The prior segment re-runs from step 0 under its own declared
         // inputs, so its between-steps grid is the live override composed
         // onto the declared service (the environment update stamped the
@@ -1112,6 +1150,11 @@ impl Dwelling {
         self.sync_grid_sub_buses_with_topology();
         self.prior_electrical_summary = cp.prior_electrical_summary.clone();
         self.clock.current_step = 0;
+        // The segment re-runs from step 0 under its own declared inputs, so
+        // no historical tick or tick-override provenance carries into the new
+        // baseline.
+        self.last_external_weather = None;
+        self.weather_tick_override = false;
         // The segment re-runs from step 0, so the replaced run's port- and
         // step-derived diagnostics are invalid until its own first completed
         // step; clear the guard beside the clock reset.
@@ -1171,6 +1214,7 @@ impl Dwelling {
         thermal_temperatures: &[(ZoneId, f64)],
         step: u64,
         use_initial_environment_zones: bool,
+        weather: StagedEnvironmentWeather,
     ) -> Result<EnvironmentState> {
         let mut environment = self.environment.clone();
         let mut clock = self.clock.clone();
@@ -1215,7 +1259,24 @@ impl Dwelling {
         // the resumed snapshot: the established fresh-target restore reads
         // the slot as absent and reports that degradation on the next step.
         env.domains.fluid.clear();
-        environment.update_in_place_preserving_zones(&mut env, &clock)?;
+        match weather {
+            StagedEnvironmentWeather::Initial => {
+                environment.update_initial_in_place_preserving_zones(&mut env, &clock)?
+            }
+            StagedEnvironmentWeather::Declared => {
+                environment.update_in_place_preserving_zones_with_weather(&mut env, &clock, None)?
+            }
+            StagedEnvironmentWeather::Tick(tick) => {
+                let resolved = environment.resolve_weather_tick(&tick).map_err(|err| {
+                    HaresError::Io(format!("checkpoint last_external_weather invalid: {err}"))
+                })?;
+                environment.update_in_place_preserving_zones_with_weather(
+                    &mut env,
+                    &clock,
+                    Some(resolved),
+                )?
+            }
+        }
         Ok(env)
     }
 
@@ -1361,6 +1422,75 @@ impl Dwelling {
             }
             None => Ok((None, chrono_tz::Tz::UTC)),
         }
+    }
+
+    /// The environment step a checkpoint's restored `latest_env` describes:
+    /// the preceding production step, or the warm-up replay's last day step
+    /// for a run-start checkpoint after warm-up.
+    fn checkpoint_restored_step(&self, cp: &DwellingCheckpoint) -> Result<u64> {
+        match cp.timestep_index {
+            0 => match cp.health.warmup {
+                WarmupOutcome::Ran { .. } => {
+                    // Warm-up replays the first day and resets its clock on
+                    // every iteration. Its final environment, which the
+                    // run-start checkpoint carries, is the replay day's last
+                    // step, not production step 0.
+                    Ok(super::steps_per_day_exact(self.clock.time_res.num_milliseconds())? - 1)
+                }
+                WarmupOutcome::Disabled => Ok(0),
+            },
+            step => Ok(step - 1),
+        }
+    }
+
+    /// Validates the checkpoint's recorded historical tick against this
+    /// dwelling before anything changes: a recorded tick satisfies the parser
+    /// bounds, resolves through this site's elevation and sky model, and
+    /// carries exactly the restored environment step's UTC epoch; a missing
+    /// tick is refused for a non-run-start external-weather restore. A
+    /// recorded tick is accepted for file-backed override history and
+    /// cross-source restore alike, while a run-start checkpoint with warm-up
+    /// disabled predates any committed step and must carry no tick. The
+    /// checkpoint's sticky `weather_tick_override` is independent of this
+    /// presence rule: it stays true after a following file-driven step
+    /// clears `last_external_weather`, and restore installs it verbatim.
+    fn validate_last_external_weather(&self, cp: &DwellingCheckpoint) -> Result<()> {
+        let restore_step = self.checkpoint_restored_step(cp)?;
+        let run_start_without_warmup =
+            cp.timestep_index == 0 && matches!(cp.health.warmup, WarmupOutcome::Disabled);
+        match &cp.last_external_weather {
+            Some(tick) => {
+                if run_start_without_warmup {
+                    return Err(HaresError::Io(
+                        "checkpoint carries last_external_weather for a run-start checkpoint \
+                         with warm-up disabled: no step has committed yet"
+                            .to_string(),
+                    ));
+                }
+                let mut clock = self.clock.clone();
+                clock.current_step = restore_step;
+                let expected = clock.current_time().timestamp();
+                if tick.timestamp_unix_s != expected {
+                    return Err(HaresError::Io(format!(
+                        "checkpoint last_external_weather timestamp {} does not match the \
+                         restored step {restore_step} UTC epoch {expected}",
+                        tick.timestamp_unix_s
+                    )));
+                }
+                self.environment.resolve_weather_tick(tick).map_err(|err| {
+                    HaresError::Io(format!("checkpoint last_external_weather invalid: {err}"))
+                })?;
+            }
+            None => {
+                if self.environment.is_external_weather() && !run_start_without_warmup {
+                    return Err(HaresError::Io(format!(
+                        "checkpoint for an external-weather dwelling is missing \
+                         last_external_weather for restored step {restore_step}"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Checks the format version and the building physics part of `cp`

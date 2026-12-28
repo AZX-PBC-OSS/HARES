@@ -6,26 +6,27 @@ use std::time::Duration as StdDuration;
 #[cfg(test)]
 use chrono::Duration;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Timelike};
-use hares_input::forcing::{ForcingKey, ForcingRow, ForcingTable};
-use hares_input::hpxml::building::{Boundary, BoundaryType};
-use hares_input::{
-    Building, GridServiceConfig, ParsedWeather, PressureSource, ScheduleTimeSeries,
-    ScheduleTimestampOrigin, SiteLocation, WeatherAddressing, WeatherInput, WeatherMeta,
-    WeatherTimeSeries, monthly_day_counts,
+use hares_input::forcing::{
+    FORCING_EAGER_LIMIT_BYTES, ForcingGridSpec, ForcingKey, ForcingRow, ForcingTable,
+    LazyForcingBlocks, build_forcing_table, estimated_forcing_table_bytes,
 };
-use hares_input::{schedule::ScheduleError, weather::WeatherError, weather::WeatherField};
+use hares_input::hpxml::building::{Boundary, BoundaryType};
+use hares_input::schedule::ScheduleError;
+use hares_input::weather::WeatherError;
+use hares_input::{
+    Building, GridServiceConfig, ParsedWeather, PressureSource, RecordLayout, ResampledWeather,
+    ResolvedWeatherTick, ScheduleTimeSeries, ScheduleTimestampOrigin, SiteLocation, SkyTempModel,
+    WeatherAddressing, WeatherField, WeatherInput, WeatherMeta, WeatherTick, WeatherTimeSeries,
+};
 use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
 use hares_physics::{
     constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C},
     psychrometrics::{humidity_ratio_from_tdp, moist_air_enthalpy, wet_bulb_from_humidity_ratio},
     solar::{
         OMNI_AZIMUTH_SAMPLES, OverhangGeometry, PerezStepSky, PrecomputedOrientation, RawPoa,
-        SkyIrradiance, SolarPosition, SolarSiteGeometry, extraterrestrial_irradiance,
-        solar_position, solar_position_precomputed,
+        SkyIrradiance, SolarPosition, extraterrestrial_irradiance, solar_position,
     },
-    water_mains::{
-        Hemisphere, water_mains_temperature_c, water_mains_temperature_c_with_calibration,
-    },
+    water_mains::{Hemisphere, water_mains_temperature_c},
 };
 
 #[cfg(feature = "observe")]
@@ -50,11 +51,11 @@ pub(crate) mod tracing_capture;
 /// (the humidity ratio, wet bulb, enthalpy, day of year, solar position and
 /// mains temperature that depend only on the weather and the time grid):
 /// [`hares_input::forcing::FORCING_COMPUTATIONS`], re-exported where the
-/// forcing tests read it. One increment per successful forcing-table build
-/// (a retained table serves every dwelling on its grid), or per step on the
-/// per-step path [`FORCE_PER_STEP_FORCING`] selects. Dwellings over one
-/// handle and time grid move it by one construction in total while the table
-/// remains live, not one step each.
+/// forcing tests read it. One increment per successful eager forcing-table
+/// build or completed lazy forcing block, or per step on the per-step path
+/// [`FORCE_PER_STEP_FORCING`] selects. Lazy grid construction computes no
+/// rows and does not count. Dwellings over one handle and time grid share
+/// each table or block rather than recomputing it per dwelling.
 pub use hares_input::forcing::FORCING_COMPUTATIONS;
 
 /// The surface-independent forcing's accumulated computation time,
@@ -107,35 +108,15 @@ pub(crate) struct StepWeather {
     pub raw_mains_temp_f: f64,
 }
 
-/// The per-step weather evaluation's inputs: the resampled series, the
-/// parsed file the records are addressed in (the stamps and the dated
-/// range), the calendar-date addressing (the weather-year rule), the
-/// resolved metadata (the site's values), the mains constants and the
-/// forcing table for the time grid. The environment update and
-/// [`crate::resample_weather`] evaluate steps through it, so the run's
-/// internal series and the exposed one are one computation.
+/// The weather evaluation for one time grid: the resampled file series and
+/// its forcing storage, or the file-free external site's climate constants.
 #[derive(Clone)]
 pub(crate) struct StepWeatherEvaluator {
-    weather: Arc<WeatherTimeSeries>,
-    /// The calendar-date addressing: which file record a step at a local
-    /// standard time reads, by the weather-year rule.
-    addressing: WeatherAddressing,
-    /// How a file record maps to a resampled row: directly (the file at
-    /// the run's step), through the interpolation's steps per hour, or
-    /// through the downsample's ratio.
-    layout: RecordLayout,
-    /// The run's first step's local standard time.
-    start_time: DateTime<FixedOffset>,
-    /// The run's step, in seconds.
-    step_secs: u32,
-    /// Whether Feb 29 days are skipped (the typical-year rule over a
-    /// file without Feb 29 records): the clock's own mapping shares it.
-    skip_feb29: bool,
-    /// The run's first step's row in the resampled series (the calendar
-    /// address of the start time): the solar override's running-index
-    /// base and the initial conditions' read.
-    start_row: usize,
     weather_meta: WeatherMeta,
+    step_secs: u32,
+    start_time: DateTime<FixedOffset>,
+    skip_feb29: bool,
+    start_row: usize,
     mains_t_annual_avg_c: f64,
     mains_dt_annual_range_c: f64,
     mains_hemisphere: Hemisphere,
@@ -143,27 +124,72 @@ pub(crate) struct StepWeatherEvaluator {
     ground_t_amplitude_c: f64,
     ground_phase_day: f64,
     /// The site-resolved barometric pressure a weather series whose pressure
-    /// was synthesized from elevation must be evaluated at, computed once at
-    /// construction. `None` for an explicit pressure series, whose per-row
-    /// column stays authoritative. Reading it is a scalar copy, so the
-    /// hot-loop pressure read stays free of `pow` and allocation.
+    /// was synthesized from elevation must be evaluated at. `None` for an
+    /// explicit pressure series; external ticks resolve their own pressure.
     site_pressure_override_kpa: Option<f64>,
-    forcing: Option<Arc<ForcingTable>>,
+    /// The sky temperature model omitted tick sky temperatures derive with.
+    sky_model: SkyTempModel,
     forcing_key: ForcingKey,
+    source: WeatherEvaluatorSource,
 }
 
-/// How a file record maps to a resampled row.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecordLayout {
-    /// The file at the run's own step: the records are the rows.
-    Direct,
-    /// An hourly file at a step shorter than an hour: the record's row
-    /// block is `record * steps_per_hour`, the step's own row inside it
-    /// by its fraction of the hour.
-    Interpolate { steps_per_hour: usize },
-    /// An hourly file at a step longer than an hour: the row is the mean
-    /// of `ratio` records, so the row is `record / ratio`.
-    Downsample { ratio: usize },
+#[derive(Clone)]
+enum WeatherEvaluatorSource {
+    File(FileWeatherEvaluator),
+    External(ExternalWeatherEvaluator),
+}
+
+#[derive(Clone)]
+struct FileWeatherEvaluator {
+    weather: Arc<ResampledWeather>,
+    /// The calendar-date addressing: which file record a step at a local
+    /// standard time reads, by the weather-year rule.
+    addressing: WeatherAddressing,
+    /// How a file record maps to a resampled row: directly (the file at
+    /// the run's step), through the interpolation's steps per hour, or
+    /// through the downsample's ratio.
+    layout: RecordLayout,
+    forcing: ForcingMode,
+    /// Last-block memo for lazy weather grid reads.
+    weather_cache: hares_input::WeatherBlockCache,
+    /// Last-block memo for lazy forcing grid reads.
+    forcing_cache: hares_input::ForcingBlockCache,
+}
+
+#[derive(Clone)]
+struct ExternalWeatherEvaluator {
+    /// The assembly-only initial weather resolved at the run's start epoch
+    /// (the supplied `initial_weather` or the documented baseline).
+    initial_weather: ResolvedWeatherTick,
+}
+
+/// The surface-independent forcing evaluation selected for a grid.
+#[derive(Clone)]
+enum ForcingMode {
+    /// Per-step computation (`FORCE_PER_STEP_FORCING`).
+    PerStep,
+    /// A full-horizon eager table within the 32 MiB estimate limit.
+    Eager(Arc<ForcingTable>),
+    /// A bounded lazy block grid for horizons above the eager limit.
+    Lazy(Arc<LazyForcingBlocks>),
+}
+
+/// The non-tick weather channels a tick-driven step keeps: the file row's
+/// own values on a file-backed override, or the documented external baseline
+/// defaults.
+#[derive(Clone, Copy)]
+struct NonTickWeather {
+    wind_dir_deg: f64,
+    ground_temp_c: f64,
+    rainfall_m: f64,
+    ground_albedo: f64,
+}
+
+/// The clock-derived forcing fields of one step.
+struct ClockForcing {
+    day_of_year: u32,
+    solar_position: SolarPosition,
+    mains_temp_c: f64,
 }
 
 /// The evaluator's construction inputs and the failure a construction or
@@ -180,35 +206,45 @@ pub enum StepWeatherError {
 
 impl std::fmt::Debug for StepWeatherEvaluator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("StepWeatherEvaluator")
-            .field("weather_len", &self.weather.len())
-            .field("file_days", &self.addressing.file_days())
+        let mut debug = f.debug_struct("StepWeatherEvaluator");
+        debug
             .field("weather_year", &self.forcing_key.weather_year)
             .field("mains_t_annual_avg_c", &self.mains_t_annual_avg_c)
             .field("mains_dt_annual_range_c", &self.mains_dt_annual_range_c)
-            .field("ground_phase_day", &self.ground_phase_day)
-            .field("forcing_rows", &self.forcing.as_ref().map(|t| t.len()))
-            .finish()
+            .field("ground_phase_day", &self.ground_phase_day);
+        match &self.source {
+            WeatherEvaluatorSource::External(_) => {
+                debug.field("source", &"external");
+            }
+            WeatherEvaluatorSource::File(file) => {
+                debug.field("weather_len", &file.weather.len());
+                match &file.forcing {
+                    ForcingMode::PerStep => {
+                        debug.field("forcing_mode", &"per-step");
+                    }
+                    ForcingMode::Eager(table) => {
+                        debug
+                            .field("forcing_mode", &"eager")
+                            .field("forcing_rows", &table.len());
+                    }
+                    ForcingMode::Lazy(blocks) => {
+                        debug
+                            .field("forcing_mode", &"lazy")
+                            .field("forcing_horizon", &blocks.horizon_steps());
+                    }
+                }
+            }
+        }
+        debug.finish()
     }
 }
 
 impl StepWeatherEvaluator {
-    /// The evaluator for one weather and time grid: the same derivation
-    /// the manager's construction runs after the resample — the resolved
-    /// site's values into the manager's own metadata copy, the
-    /// calendar-date addressing (the weather-year rule against the
-    /// parsed file), the start record, the mains inputs, the hemisphere
-    /// and phase rules, and the forcing table resolved on the
-    /// parsed-weather handle when the caller carries one
-    /// (a table shared with the handle's other constructions), built
-    /// privately when not.
-    ///
-    /// `horizon_steps` sizes a privately built table and bounds the
-    /// actual-year range check; `None` sizes it to the weather series'
-    /// length, the run's own default.
+    /// The evaluator for one weather file and time grid: the same derivation
+    /// the manager's construction runs after the resample.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
-        weather: Arc<WeatherTimeSeries>,
+        weather: Arc<ResampledWeather>,
         file: Arc<WeatherTimeSeries>,
         weather_year: hares_input::WeatherYear,
         resolved_site: Option<&SiteLocation>,
@@ -229,31 +265,12 @@ impl StepWeatherEvaluator {
         // and leap checks against the file's own dated stamps.
         let addressing = WeatherAddressing::new(&file, weather_year)
             .map_err(|err| EnvironmentManagerError::WeatherAddressing(err.to_string()))?;
-        let layout = match (file.meta.source_step_secs, step_secs) {
-            (file_step, run_step) if file_step == run_step => RecordLayout::Direct,
-            (3600, run_step) if run_step < 3600 => RecordLayout::Interpolate {
-                steps_per_hour: 3600 / run_step as usize,
-            },
-            (3600, run_step) => RecordLayout::Downsample {
-                ratio: run_step as usize / 3600,
-            },
-            (file_step, _) => {
-                return Err(StepWeatherError::Manager(
-                    EnvironmentManagerError::WeatherResample(WeatherError::Resample(format!(
-                        "the weather file's interval per record ({file_step} s) does not match \
-                         the run's step ({step_secs} s): a sub-hourly weather file's interval \
-                         must equal the run's step, as in EnergyPlus (number of intervals per \
-                         hour on Weather file does not match specified number of Time Steps \
-                         Per Hour)"
-                    ))),
-                ));
-            }
-        };
+        let layout = RecordLayout::new(file.meta.source_step_secs, step_secs).map_err(|err| {
+            StepWeatherError::Manager(EnvironmentManagerError::WeatherResample(err))
+        })?;
         // The weather-year rule's Feb 29 skip: the typical rule over a
         // file without Feb 29 records. The run's clock and the forcing
-        // table's step-to-time mapping share the flag. The actual-year
-        // checks run before any record lookup, so their error names the
-        // ranges, not the first step's slot.
+        // table's step-to-time mapping share the flag.
         let skip_feb29 = weather_year.skips_feb29(&file);
         if weather_year == hares_input::WeatherYear::Actual {
             let horizon = horizon_steps.unwrap_or(u64::try_from(weather.len()).unwrap_or(u64::MAX));
@@ -268,24 +285,9 @@ impl StepWeatherEvaluator {
         let start_record = addressing
             .record_at(start_time.naive_local())
             .map_err(|err| EnvironmentManagerError::WeatherAddressing(err.to_string()))?;
-        // The start's row in the resampled series: the read the run's
-        // first step reaches (the solar override's running-index base).
         let start_secs_in_hour = (start_time.minute() * 60 + start_time.second()) as usize;
-        let start_row = match layout {
-            RecordLayout::Direct => start_record,
-            RecordLayout::Interpolate { steps_per_hour } => {
-                start_record * steps_per_hour + start_secs_in_hour / step_secs as usize
-            }
-            RecordLayout::Downsample { ratio } => start_record / ratio,
-        };
+        let start_row = layout.row_for_record(start_record, start_secs_in_hour, step_secs);
 
-        // The manager's own metadata copy: the shared weather series is
-        // never mutated, so the resolved site location (the blueprint's
-        // resolution of the HPXML site, the weather header and the
-        // config's override) is written into this copy, the values every
-        // reader here (the solar position's latitude and longitude, the
-        // hemisphere rule, the barometric elevation, the start-offset
-        // warning) read.
         let mut weather_meta = file.meta.clone();
         if let Some(site_location) = resolved_site {
             weather_meta.latitude = site_location.latitude_deg;
@@ -294,45 +296,8 @@ impl StepWeatherEvaluator {
             weather_meta.timezone_offset_h = site_location.utc_offset_h;
             weather_meta.has_embedded_location = true;
         }
+        validate_resolved_weather_site(&weather_meta)?;
 
-        // The resolved site location is validated fail-closed before anything
-        // derives from it: latitude and longitude drive solar geometry and
-        // hemisphere/mains rules, UTC offset drives solar time, and elevation
-        // drives ISA barometric pressure and Perez air mass.
-        if !hares_input::is_valid_latitude_deg(weather_meta.latitude) {
-            return Err(StepWeatherError::Manager(
-                EnvironmentManagerError::InvalidLatitude {
-                    latitude_deg: weather_meta.latitude,
-                },
-            ));
-        }
-        if !hares_input::is_valid_longitude_deg(weather_meta.longitude) {
-            return Err(StepWeatherError::Manager(
-                EnvironmentManagerError::InvalidLongitude {
-                    longitude_deg: weather_meta.longitude,
-                },
-            ));
-        }
-        if !hares_input::is_valid_utc_offset_h(weather_meta.timezone_offset_h) {
-            return Err(StepWeatherError::Manager(
-                EnvironmentManagerError::InvalidUtcOffset {
-                    utc_offset_h: weather_meta.timezone_offset_h,
-                },
-            ));
-        }
-        if !hares_input::is_valid_elevation_m(weather_meta.elevation_m) {
-            return Err(StepWeatherError::Manager(
-                EnvironmentManagerError::InvalidElevation {
-                    elevation_m: weather_meta.elevation_m,
-                },
-            ));
-        }
-
-        // The site-resolved pressure, computed once: an elevation-derived
-        // series carries a parse-time placeholder column, so its true
-        // pressure is the ISA standard atmosphere at the resolved elevation.
-        // An explicit series' per-row column stays authoritative. Either way
-        // the scalar is a constant per step, never recomputed in the loop.
         let site_pressure_override_kpa = match weather_meta.pressure_source {
             PressureSource::Explicit => None,
             PressureSource::ElevationDerived => {
@@ -347,27 +312,9 @@ impl StepWeatherEvaluator {
             }
         };
 
-        // Validate timezone offset: mismatched offset silently produces wrong solar position.
-        // The caller is responsible for providing a correctly-offset local time; this
-        // warning makes the error detectable without a breaking API change.
-        let entry_offset_secs = start_time.offset().local_minus_utc();
-        let weather_offset_secs = (weather_meta.timezone_offset_h * 3600.0).round() as i32;
-        if (entry_offset_secs - weather_offset_secs).abs() > 1800 {
-            tracing::warn!(
-                entry_offset_h = entry_offset_secs as f64 / 3600.0,
-                weather_offset_h = weather_meta.timezone_offset_h,
-                "start_time timezone offset ({:.1}h) differs from weather file timezone offset \
-                 ({:.1}h) by more than 0.5 hours; solar position will be incorrect",
-                entry_offset_secs as f64 / 3600.0,
-                weather_meta.timezone_offset_h,
-            );
-        }
+        warn_start_offset_mismatch(start_time, &weather_meta);
 
-        // Weather is addressed by calendar date; schedule addressing follows
-        // the series' timestamp provenance. Mains inputs come from the file.
-        let (mains_t_annual_avg_c, mains_dt_annual_range_c) =
-            compute_mains_inputs(&weather, step_secs);
-
+        let (mains_t_annual_avg_c, mains_dt_annual_range_c) = weather.mains_climate();
         let is_southern = weather_meta.latitude < 0.0;
         let mains_hemisphere = if is_southern {
             Hemisphere::Southern
@@ -382,54 +329,69 @@ impl StepWeatherEvaluator {
         let ground_t_mean_c = mains_t_annual_avg_c;
         let ground_t_amplitude_c = mains_dt_annual_range_c / 2.0;
 
-        let forcing_key = ForcingKey {
-            time_res_secs: step_secs,
-            local_start: start_time.naive_local(),
-            first_hour_interpolation: first_hour,
+        let forcing_key = make_forcing_key(
+            &weather_meta,
+            step_secs,
+            start_time,
+            first_hour,
             weather_year,
-            utc_offset_secs: start_time.offset().local_minus_utc(),
-            horizon_steps: horizon_steps.unwrap_or_else(|| weather.len() as u64).max(1),
-            latitude_bits: weather_meta.latitude.to_bits(),
-            longitude_bits: weather_meta.longitude.to_bits(),
-            elevation_bits: weather_meta.elevation_m.to_bits(),
+            horizon_steps.unwrap_or_else(|| weather.len() as u64),
+        );
+        let last_step = forcing_key.horizon_steps.saturating_sub(1);
+        let max_linear = start_time
+            + chrono::Duration::seconds(
+                i64::from(step_secs).saturating_mul(i64::try_from(last_step).unwrap_or(i64::MAX)),
+            );
+        let feb29_midnights = if skip_feb29 {
+            crate::clock::feb29_midnights(start_time, max_linear)
+        } else {
+            Vec::new()
         };
-        let build = || {
-            build_forcing_table(
-                &weather,
-                &weather_meta,
-                &addressing,
-                layout,
-                step_secs,
-                start_time,
-                skip_feb29,
-                forcing_key.horizon_steps,
-                mains_t_annual_avg_c,
-                mains_dt_annual_range_c,
-                site_pressure_override_kpa,
-            )
+        let grid_spec = || ForcingGridSpec {
+            weather: Arc::clone(&weather),
+            weather_meta: weather_meta.clone(),
+            addressing: addressing.clone(),
+            layout,
+            step_secs,
+            start_time,
+            skip_feb29,
+            feb29_midnights: feb29_midnights.clone(),
+            horizon_steps: forcing_key.horizon_steps,
+            mains_t_annual_avg_c,
+            mains_dt_annual_range_c,
+            site_pressure_override_kpa,
         };
         let forcing = if FORCE_PER_STEP_FORCING.load(std::sync::atomic::Ordering::Relaxed) {
-            None
+            ForcingMode::PerStep
         } else {
-            Some(match weather_handle {
-                Some(handle) => handle.forcing_table(&forcing_key, build)?,
-                None => {
-                    let built = Arc::new(build()?);
-                    FORCING_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    built
-                }
-            })
+            let eager_estimate = estimated_forcing_table_bytes(forcing_key.horizon_steps);
+            if eager_estimate.is_some_and(|bytes| bytes <= FORCING_EAGER_LIMIT_BYTES) {
+                let build = || build_forcing_table(&grid_spec());
+                let table = match weather_handle {
+                    Some(handle) => handle.forcing_table(&forcing_key, build)?,
+                    None => {
+                        let built = Arc::new(build()?);
+                        FORCING_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        built
+                    }
+                };
+                ForcingMode::Eager(table)
+            } else {
+                let build = || Ok::<_, HaresError>(LazyForcingBlocks::new(grid_spec()));
+                let blocks = match weather_handle {
+                    Some(handle) => handle.forcing_blocks(&forcing_key, build)?,
+                    None => Arc::new(build()?),
+                };
+                ForcingMode::Lazy(blocks)
+            }
         };
 
         Ok(Self {
-            weather,
-            addressing,
-            layout,
-            start_time,
+            weather_meta,
             step_secs,
+            start_time,
             skip_feb29,
             start_row,
-            weather_meta,
             mains_t_annual_avg_c,
             mains_dt_annual_range_c,
             mains_hemisphere,
@@ -437,28 +399,198 @@ impl StepWeatherEvaluator {
             ground_t_amplitude_c,
             ground_phase_day,
             site_pressure_override_kpa,
-            forcing,
+            sky_model: SkyTempModel::default(),
             forcing_key,
+            source: WeatherEvaluatorSource::File(FileWeatherEvaluator {
+                weather,
+                addressing,
+                layout,
+                forcing,
+                weather_cache: hares_input::WeatherBlockCache::default(),
+                forcing_cache: hares_input::ForcingBlockCache::default(),
+            }),
         })
+    }
+
+    /// The evaluator for the file-free external weather source: the site's
+    /// climate summary supplies the ground, mains and infiltration constants
+    /// and the assembly initial weather; every step's weather arrives as a
+    /// validated tick. Feb 29 is never skipped (there is no weather file's
+    /// leap-day record set to consult).
+    pub(crate) fn new_external(
+        weather_handle: &ParsedWeather,
+        site_location: &SiteLocation,
+        step_secs: u32,
+        start_time: DateTime<FixedOffset>,
+        first_hour: hares_input::FirstHour,
+        horizon_steps: Option<u64>,
+        weather_year: hares_input::WeatherYear,
+    ) -> Result<Self, StepWeatherError> {
+        let config = weather_handle.external_config().ok_or_else(|| {
+            StepWeatherError::Manager(EnvironmentManagerError::WeatherAddressing(
+                "external evaluator requires an external weather handle".to_string(),
+            ))
+        })?;
+        config
+            .validate()
+            .map_err(|err| HaresError::Dwelling(format!("external weather is invalid: {err}")))?;
+        let mut weather_meta = config.weather_meta();
+        weather_meta.latitude = site_location.latitude_deg;
+        weather_meta.longitude = site_location.longitude_deg;
+        weather_meta.elevation_m = site_location.elevation_m;
+        weather_meta.timezone_offset_h = site_location.utc_offset_h;
+        weather_meta.has_embedded_location = true;
+        validate_resolved_weather_site(&weather_meta)?;
+
+        let initial_weather = config
+            .resolve_initial_weather(start_time.timestamp())
+            .map_err(|err| {
+                HaresError::Dwelling(format!("external initial weather is invalid: {err}"))
+            })?;
+        let is_southern = weather_meta.latitude < 0.0;
+        let mains_hemisphere = if is_southern {
+            Hemisphere::Southern
+        } else {
+            Hemisphere::Northern
+        };
+        let ground_phase_day = config.climate.ground_phase_day_for(weather_meta.latitude);
+        let mains_t_annual_avg_c = config.climate.annual_mean_temp_c;
+        let mains_dt_annual_range_c = 2.0 * config.climate.annual_temp_amplitude_c;
+        let ground_t_mean_c = mains_t_annual_avg_c;
+        let ground_t_amplitude_c = config.climate.annual_temp_amplitude_c;
+        let forcing_key = make_forcing_key(
+            &weather_meta,
+            step_secs,
+            start_time,
+            first_hour,
+            weather_year,
+            horizon_steps.unwrap_or(0),
+        );
+        Ok(Self {
+            weather_meta,
+            step_secs,
+            start_time,
+            skip_feb29: false,
+            start_row: 0,
+            mains_t_annual_avg_c,
+            mains_dt_annual_range_c,
+            mains_hemisphere,
+            ground_t_mean_c,
+            ground_t_amplitude_c,
+            ground_phase_day,
+            site_pressure_override_kpa: None,
+            sky_model: config.climate.sky_temp_model(),
+            forcing_key,
+            source: WeatherEvaluatorSource::External(ExternalWeatherEvaluator { initial_weather }),
+        })
+    }
+
+    fn file(&self) -> Result<&FileWeatherEvaluator, HaresError> {
+        match &self.source {
+            WeatherEvaluatorSource::File(file) => Ok(file),
+            WeatherEvaluatorSource::External(_) => Err(HaresError::InvalidState(
+                "the weather file evaluation was requested on an external-weather evaluator"
+                    .to_string(),
+            )),
+        }
+    }
+
+    fn file_mut(&mut self) -> Result<&mut FileWeatherEvaluator, HaresError> {
+        match &mut self.source {
+            WeatherEvaluatorSource::File(file) => Ok(file),
+            WeatherEvaluatorSource::External(_) => Err(HaresError::InvalidState(
+                "the weather file evaluation was requested on an external-weather evaluator"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// Resolve a supplied tick with this evaluator's site elevation and sky
+    /// model; the fail-closed physical derivation the step preflight runs
+    /// before any state mutation.
+    pub(crate) fn resolve_tick(
+        &self,
+        tick: &WeatherTick,
+    ) -> Result<ResolvedWeatherTick, HaresError> {
+        tick.resolve(self.weather_meta.elevation_m, self.sky_model)
+            .map_err(|err| HaresError::Io(format!("weather tick validation failed: {err}")))
+    }
+
+    /// The forcing key this evaluator's table is keyed by.
+    pub(crate) fn forcing_key(&self) -> &ForcingKey {
+        &self.forcing_key
+    }
+
+    /// The eager forcing table, for a file source within the eager limit.
+    pub(crate) fn forcing_table(&self) -> Option<&Arc<ForcingTable>> {
+        match &self.source {
+            WeatherEvaluatorSource::File(file) => match &file.forcing {
+                ForcingMode::Eager(table) => Some(table),
+                ForcingMode::PerStep | ForcingMode::Lazy(_) => None,
+            },
+            WeatherEvaluatorSource::External(_) => None,
+        }
+    }
+
+    /// The lazy forcing block grid, for a file source above the eager limit.
+    pub(crate) fn forcing_blocks(&self) -> Option<&Arc<LazyForcingBlocks>> {
+        match &self.source {
+            WeatherEvaluatorSource::File(file) => match &file.forcing {
+                ForcingMode::Lazy(blocks) => Some(blocks),
+                ForcingMode::PerStep | ForcingMode::Eager(_) => None,
+            },
+            WeatherEvaluatorSource::External(_) => None,
+        }
+    }
+
+    /// Whether this evaluator is the file-free external source.
+    pub(crate) fn is_external(&self) -> bool {
+        matches!(self.source, WeatherEvaluatorSource::External(_))
     }
 
     /// The forcing row for one step, when the step's time is the row the
     /// table holds (the manager's `forcing_row`, shared with the
     /// evaluator's own construction key).
-    fn forcing_row(&self, now: DateTime<FixedOffset>, step: usize) -> Option<ForcingRow> {
-        let table = self.forcing.as_ref()?;
-        if now.naive_local() != self.time_at(u64::try_from(step).ok()?).naive_local()
+    fn forcing_row(
+        &mut self,
+        now: DateTime<FixedOffset>,
+        step: usize,
+    ) -> Result<Option<ForcingRow>, HaresError> {
+        let Ok(file) = self.file() else {
+            return Ok(None);
+        };
+        if matches!(file.forcing, ForcingMode::PerStep) {
+            return Ok(None);
+        }
+        let Some(step_u64) = u64::try_from(step).ok() else {
+            return Ok(None);
+        };
+        if now.naive_local() != self.time_at(step_u64).naive_local()
             || now.offset().local_minus_utc() != self.forcing_key.utc_offset_secs
         {
-            return None;
+            return Ok(None);
         }
-        table.get_row(step).copied()
+        let horizon_steps = self.forcing_key.horizon_steps;
+        let Ok(file) = self.file_mut() else {
+            return Ok(None);
+        };
+        match &file.forcing {
+            ForcingMode::PerStep => Ok(None),
+            ForcingMode::Eager(table) => Ok(table.get_row(step).copied()),
+            ForcingMode::Lazy(blocks) => {
+                if step_u64 >= horizon_steps {
+                    return Ok(None);
+                }
+                blocks
+                    .row_at_cached(step_u64, &mut file.forcing_cache)
+                    .map(Some)
+            }
+        }
     }
 
     /// The step's start time by the run's calendar: the linear time with
     /// every skipped Feb 29 at or before it inserted (the skip flag the
-    /// weather-year rule computed at construction). The run's clock
-    /// carries the same mapping, so the clock's `now` and this agree.
+    /// weather-year rule computed at construction).
     #[must_use]
     pub(crate) fn time_at(&self, step: u64) -> DateTime<FixedOffset> {
         let linear = self.start_time
@@ -475,7 +607,8 @@ impl StepWeatherEvaluator {
     /// The file record (0-based row) the run step starting at `now`
     /// reads, addressed by calendar date.
     fn record_at(&self, now: NaiveDateTime) -> Result<usize, HaresError> {
-        self.addressing
+        let file = self.file()?;
+        file.addressing
             .record_at(now)
             .map_err(|err| HaresError::Io(format!("weather read failed: {err}")))
     }
@@ -484,72 +617,212 @@ impl StepWeatherEvaluator {
     /// the run step starting at `now`: the record the calendar-date
     /// addressing names, laid out by the file-to-row relation.
     fn row_at(&self, now: NaiveDateTime) -> Result<usize, HaresError> {
+        let file = self.file()?;
         let record = self.record_at(now)?;
-        Ok(match self.layout {
-            RecordLayout::Direct => record,
-            RecordLayout::Interpolate { steps_per_hour } => {
-                use chrono::Timelike;
-                let secs_in_hour = (now.minute() * 60 + now.second()) as usize;
-                let ts = secs_in_hour / self.step_secs as usize;
-                record * steps_per_hour + ts
-            }
-            RecordLayout::Downsample { ratio } => record / ratio,
-        })
+        let secs_in_hour = (now.minute() * 60 + now.second()) as usize;
+        Ok(file
+            .layout
+            .row_for_record(record, secs_in_hour, self.step_secs))
     }
 
-    /// The barometric pressure (kPa) a step at `weather_idx` evaluates at:
-    /// the site-resolved ISA pressure for an elevation-derived series, the
-    /// series' own row otherwise. Inline and allocation-free, so the per-step
-    /// pressure read stays a scalar copy.
-    #[must_use]
-    #[inline]
-    pub(crate) fn pressure_kpa_at(&self, weather_idx: usize) -> f64 {
-        match self.site_pressure_override_kpa {
-            Some(pressure_kpa) => pressure_kpa,
-            None => self.weather.get(WeatherField::PressureKpa, weather_idx),
-        }
-    }
-
-    /// [`Self::pressure_kpa_at`] for a caller that may read past the series
-    /// (the initial-conditions read): `None` when an explicit series has no
-    /// row at `weather_idx`, `Some` of the site-resolved constant otherwise.
+    /// The barometric pressure (kPa) a step at `weather_idx` evaluates at.
     #[must_use]
     #[inline]
     pub(crate) fn pressure_kpa_at_checked(&self, weather_idx: usize) -> Option<f64> {
         match self.site_pressure_override_kpa {
             Some(pressure_kpa) => Some(pressure_kpa),
-            None => self.weather.pressure_kpa.get(weather_idx).copied(),
+            None => self
+                .file()
+                .ok()?
+                .weather
+                .get_checked(WeatherField::PressureKpa, weather_idx),
         }
+    }
+
+    fn clock_forcing(&self, now: DateTime<FixedOffset>) -> Result<ClockForcing, HaresError> {
+        let day_of_year = now.ordinal();
+        let solar_position = solar_position(
+            self.weather_meta.latitude,
+            self.weather_meta.longitude,
+            now,
+            day_of_year,
+        );
+        let mains_temp_c = water_mains_temperature_c(
+            self.mains_t_annual_avg_c,
+            self.mains_dt_annual_range_c,
+            u16::try_from(day_of_year).unwrap_or(366),
+            self.mains_hemisphere,
+        )?;
+        Ok(ClockForcing {
+            day_of_year,
+            solar_position,
+            mains_temp_c,
+        })
+    }
+
+    fn external_ground_temp_c(&self, day_of_year: u32) -> f64 {
+        hares_physics::ground::kusuda_achenbach_temp(
+            0.0,
+            f64::from(day_of_year),
+            self.ground_t_mean_c,
+            self.ground_t_amplitude_c,
+            self.ground_phase_day,
+            hares_physics::ground::DEFAULT_SOIL_DIFFUSIVITY_M2_PER_DAY,
+        )
+    }
+
+    fn build_tick_step_weather(
+        &self,
+        resolved: ResolvedWeatherTick,
+        non_tick: NonTickWeather,
+        forcing: ClockForcing,
+        raw_day_of_year: u32,
+        utc_day_of_year: u32,
+    ) -> Result<StepWeather, HaresError> {
+        let pressure_pa = resolved.pressure_kpa * 1000.0;
+        let outdoor_wet_bulb_c =
+            wet_bulb_from_humidity_ratio(resolved.dry_bulb_c, resolved.humidity_ratio, pressure_pa);
+        let outdoor_enthalpy_j_kg =
+            moist_air_enthalpy(resolved.dry_bulb_c, resolved.humidity_ratio);
+        #[cfg(not(feature = "observe"))]
+        let _ = (raw_day_of_year, utc_day_of_year);
+        Ok(StepWeather {
+            outdoor_temp_c: resolved.dry_bulb_c,
+            outdoor_humidity_ratio: resolved.humidity_ratio,
+            outdoor_wet_bulb_c,
+            outdoor_enthalpy_j_kg,
+            wind_speed_m_s: resolved.wind_speed_m_s,
+            wind_dir_deg: non_tick.wind_dir_deg,
+            ground_temp_c: non_tick.ground_temp_c,
+            sky_temp_c: resolved.sky_temp_c,
+            pressure_kpa: resolved.pressure_kpa,
+            ghi_w_m2: resolved.ghi_w_m2,
+            dni_w_m2: resolved.dni_w_m2,
+            dhi_w_m2: resolved.dhi_w_m2,
+            rainfall_m: non_tick.rainfall_m,
+            ground_albedo: non_tick.ground_albedo,
+            mains_temp_c: forcing.mains_temp_c,
+            ground_t_mean_c: self.ground_t_mean_c,
+            ground_t_amplitude_c: self.ground_t_amplitude_c,
+            ground_phase_day: self.ground_phase_day,
+            day_of_year: forcing.day_of_year,
+            solar_position: forcing.solar_position,
+            #[cfg(feature = "observe")]
+            raw_day_of_year,
+            #[cfg(feature = "observe")]
+            utc_day_of_year,
+            #[cfg(feature = "observe")]
+            raw_mains_temp_f: water_mains_raw_fahrenheit(
+                self.mains_t_annual_avg_c,
+                self.mains_dt_annual_range_c,
+                u16::try_from(forcing.day_of_year).unwrap_or(366),
+                self.mains_hemisphere,
+            ),
+        })
+    }
+
+    fn evaluate_tick_external(
+        &self,
+        now: DateTime<FixedOffset>,
+        resolved: ResolvedWeatherTick,
+    ) -> Result<StepWeather, HaresError> {
+        let forcing = self.clock_forcing(now)?;
+        let non_tick = NonTickWeather {
+            wind_dir_deg: 0.0,
+            ground_temp_c: self.external_ground_temp_c(forcing.day_of_year),
+            rainfall_m: 0.0,
+            ground_albedo: hares_types::DEFAULT_GROUND_ALBEDO,
+        };
+        self.build_tick_step_weather(
+            resolved,
+            non_tick,
+            forcing,
+            now.ordinal(),
+            now.to_utc().ordinal(),
+        )
+    }
+
+    /// The assembly-time initial environment weather for external weather:
+    /// the validated `initial_weather` (or documented baseline) evaluated at
+    /// the run's start. It seeds the initial environment state and is never
+    /// consumed as step 0's runtime tick.
+    pub(crate) fn evaluate_initial(
+        &self,
+        now: DateTime<FixedOffset>,
+    ) -> Result<StepWeather, HaresError> {
+        match &self.source {
+            WeatherEvaluatorSource::External(external) => {
+                self.evaluate_tick_external(now, external.initial_weather)
+            }
+            WeatherEvaluatorSource::File(_) => Err(HaresError::InvalidState(
+                "initial external weather requested on a file-backed evaluator".to_string(),
+            )),
+        }
+    }
+
+    fn evaluate_file_override(
+        &mut self,
+        now: DateTime<FixedOffset>,
+        step: u64,
+        resolved: ResolvedWeatherTick,
+    ) -> Result<StepWeather, HaresError> {
+        let step_usize = usize::try_from(step)
+            .map_err(|_| HaresError::InvalidState("the step counter exceeds usize".to_string()))?;
+        let row = self.forcing_row(now, step_usize)?;
+        let weather_idx = match row {
+            Some(row) => row.weather_row_idx as usize,
+            None if self.file()?.weather.is_empty() => 0,
+            None => self.row_at(now.naive_local())?,
+        };
+        let weather_row = {
+            let file = self.file_mut()?;
+            file.weather
+                .row_at_cached(weather_idx, &mut file.weather_cache)
+        };
+        let non_tick = NonTickWeather {
+            wind_dir_deg: weather_row.wind_dir_deg,
+            ground_temp_c: weather_row.ground_temp_c,
+            rainfall_m: weather_row.liquid_precip_m,
+            ground_albedo: weather_row.ground_albedo,
+        };
+        let forcing = match &row {
+            Some(row) => ClockForcing {
+                day_of_year: row.day_of_year,
+                solar_position: SolarPosition {
+                    altitude_deg: row.solar_altitude_deg,
+                    azimuth_deg: row.solar_azimuth_deg,
+                },
+                mains_temp_c: row.mains_temp_c,
+            },
+            None => self.clock_forcing(now)?,
+        };
+        #[cfg(feature = "observe")]
+        let (raw_day, utc_day) = match &row {
+            Some(row) => (row.raw_day_of_year, row.utc_day_of_year),
+            None => (now.ordinal(), now.to_utc().ordinal()),
+        };
+        #[cfg(not(feature = "observe"))]
+        let (raw_day, utc_day) = (now.ordinal(), now.to_utc().ordinal());
+        self.build_tick_step_weather(resolved, non_tick, forcing, raw_day, utc_day)
     }
 
     /// One step's weather: the channels the state's weather carries, the
     /// values the environment update's Step 1 computes and the exposed
     /// `resample_weather` rows carry.
     pub(crate) fn evaluate(
-        &self,
+        &mut self,
         now: DateTime<FixedOffset>,
         step: u64,
     ) -> Result<StepWeather, HaresError> {
+        let weather_len = self.file()?.weather.len();
         let step = usize::try_from(step)
             .map_err(|_| HaresError::InvalidState("the step counter exceeds usize".to_string()))?;
-        let weather_len = self.weather.len();
-        // The step's forcing row, when the step's time is the row the table
-        // holds. A hit carries the resampled weather row it was built from,
-        // so the step reads its weather in O(1) instead of re-running the
-        // calendar-date addressing; a miss (a divergent clock time base, a
-        // step past the horizon, or `FORCE_PER_STEP_FORCING`) falls back to
-        // the per-step addressing, whose time base is the clock's own.
-        let row = self.forcing_row(now, step);
+        let row = self.forcing_row(now, step)?;
         let weather_idx = match row {
             Some(row) => row.weather_row_idx as usize,
             None if weather_len == 0 => 0,
             None => self.row_at(now.naive_local())?,
         };
-        // The calendar mapping's audit trail: at each day boundary where
-        // a wrap or leap-day rule applies, the mapping and the day type,
-        // at debug. Guarded so the date arithmetic (the midnight
-        // `pred_opt` included) runs only when a debug subscriber is
-        // interested, and compiles away under `release_max_level_info`.
         if tracing::enabled!(tracing::Level::DEBUG) {
             let t = now.naive_local();
             if t.hour() == 0 && t.minute() == 0 && t.second() == 0 {
@@ -577,18 +850,21 @@ impl StepWeatherEvaluator {
             }
         }
 
-        let outdoor_temp_c = self.weather.get(WeatherField::DryBulbC, weather_idx);
-        let dew_point_c = self.weather.get(WeatherField::DewPointC, weather_idx);
-        let pressure_kpa = self.pressure_kpa_at(weather_idx);
+        let weather_row = {
+            let file = self.file_mut()?;
+            file.weather
+                .row_at_cached(weather_idx, &mut file.weather_cache)
+        };
+        let outdoor_temp_c = weather_row.dry_bulb_c;
+        let dew_point_c = weather_row.dew_point_c;
+        let pressure_kpa = match self.site_pressure_override_kpa {
+            Some(pressure_kpa) => pressure_kpa,
+            None => weather_row.pressure_kpa,
+        };
         let pressure_pa = pressure_kpa * 1000.0;
-        let ghi = self.weather.get(WeatherField::GhiWM2, weather_idx);
-        let dni = self.weather.get(WeatherField::DniWM2, weather_idx);
-        let dhi = self.weather.get(WeatherField::DhiWM2, weather_idx);
-        // The table's rows are indexed by the step and built against the
-        // construction start's wall clock. A stepping clock whose time base
-        // is not the construction's (a direct-construction caller stepping
-        // its own clock, or a step past the horizon) reads the per-step
-        // computation, whose time base is the clock's own.
+        let ghi = weather_row.ghi_w_m2;
+        let dni = weather_row.dni_w_m2;
+        let dhi = weather_row.dhi_w_m2;
         let (
             outdoor_humidity_ratio,
             outdoor_wet_bulb_c,
@@ -618,31 +894,14 @@ impl StepWeatherEvaluator {
                 let outdoor_enthalpy_j_kg =
                     moist_air_enthalpy(outdoor_temp_c, outdoor_humidity_ratio);
                 FORCING_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-                // The solar, Perez and water-mains calendar is local standard
-                // time: daylight saving never moves the sun or the ground, so
-                // the fixed-offset day is the correct day here.
-                let day_of_year = now.ordinal();
-
-                let pos = solar_position(
-                    self.weather_meta.latitude,
-                    self.weather_meta.longitude,
-                    now,
-                    day_of_year,
-                );
-                let mains_temp_c = water_mains_temperature_c(
-                    self.mains_t_annual_avg_c,
-                    self.mains_dt_annual_range_c,
-                    u16::try_from(day_of_year).unwrap_or(366),
-                    self.mains_hemisphere,
-                )?;
+                let forcing = self.clock_forcing(now)?;
                 (
                     outdoor_humidity_ratio,
                     outdoor_wet_bulb_c,
                     outdoor_enthalpy_j_kg,
-                    day_of_year,
-                    pos,
-                    mains_temp_c,
+                    forcing.day_of_year,
+                    forcing.solar_position,
+                    forcing.mains_temp_c,
                 )
             }
         };
@@ -652,16 +911,16 @@ impl StepWeatherEvaluator {
             outdoor_humidity_ratio,
             outdoor_wet_bulb_c,
             outdoor_enthalpy_j_kg,
-            wind_speed_m_s: self.weather.get(WeatherField::WindSpeedMS, weather_idx),
-            wind_dir_deg: self.weather.get(WeatherField::WindDirDeg, weather_idx),
-            ground_temp_c: self.weather.get(WeatherField::GroundTempC, weather_idx),
-            sky_temp_c: self.weather.get(WeatherField::SkyTempC, weather_idx),
+            wind_speed_m_s: weather_row.wind_speed_m_s,
+            wind_dir_deg: weather_row.wind_dir_deg,
+            ground_temp_c: weather_row.ground_temp_c,
+            sky_temp_c: weather_row.sky_temp_c,
             pressure_kpa,
             ghi_w_m2: ghi,
             dni_w_m2: dni,
             dhi_w_m2: dhi,
-            rainfall_m: self.weather.get(WeatherField::LiquidPrecipM, weather_idx),
-            ground_albedo: self.weather.get(WeatherField::SurfaceAlbedo, weather_idx),
+            rainfall_m: weather_row.liquid_precip_m,
+            ground_albedo: weather_row.ground_albedo,
             mains_temp_c,
             ground_t_mean_c: self.ground_t_mean_c,
             ground_t_amplitude_c: self.ground_t_amplitude_c,
@@ -680,6 +939,126 @@ impl StepWeatherEvaluator {
                 self.mains_hemisphere,
             ),
         })
+    }
+
+    /// One step's weather with an optional one-shot tick override: on a
+    /// file-backed evaluator `Some` replaces this step's tick fields and
+    /// keeps the file row's non-tick channels; on an external evaluator
+    /// `Some` is required and `None` fails closed.
+    pub(crate) fn evaluate_with_weather(
+        &mut self,
+        now: DateTime<FixedOffset>,
+        step: u64,
+        tick: Option<ResolvedWeatherTick>,
+    ) -> Result<StepWeather, HaresError> {
+        match &self.source {
+            WeatherEvaluatorSource::File(_) => match tick {
+                Some(resolved) => self.evaluate_file_override(now, step, resolved),
+                None => self.evaluate(now, step),
+            },
+            WeatherEvaluatorSource::External(_) => match tick {
+                Some(resolved) => self.evaluate_tick_external(now, resolved),
+                None => Err(HaresError::Simulation(
+                    "external-weather dwelling requires a WeatherTick on every step".to_string(),
+                )),
+            },
+        }
+    }
+
+    #[cfg(test)]
+    fn set_forcing_mode_per_step(&mut self) {
+        if let WeatherEvaluatorSource::File(file) = &mut self.source {
+            file.forcing = ForcingMode::PerStep;
+        }
+    }
+
+    #[cfg(test)]
+    fn file_weather(&self) -> &Arc<ResampledWeather> {
+        &self.file().expect("file-backed evaluator").weather
+    }
+
+    #[cfg(test)]
+    fn file_forcing(&self) -> &ForcingMode {
+        &self.file().expect("file-backed evaluator").forcing
+    }
+
+    #[cfg(test)]
+    fn file_addressing(&self) -> &WeatherAddressing {
+        &self.file().expect("file-backed evaluator").addressing
+    }
+
+    #[cfg(test)]
+    fn file_layout(&self) -> RecordLayout {
+        self.file().expect("file-backed evaluator").layout
+    }
+}
+
+fn validate_resolved_weather_site(weather_meta: &WeatherMeta) -> Result<(), StepWeatherError> {
+    if !hares_input::is_valid_latitude_deg(weather_meta.latitude) {
+        return Err(StepWeatherError::Manager(
+            EnvironmentManagerError::InvalidLatitude {
+                latitude_deg: weather_meta.latitude,
+            },
+        ));
+    }
+    if !hares_input::is_valid_longitude_deg(weather_meta.longitude) {
+        return Err(StepWeatherError::Manager(
+            EnvironmentManagerError::InvalidLongitude {
+                longitude_deg: weather_meta.longitude,
+            },
+        ));
+    }
+    if !hares_input::is_valid_utc_offset_h(weather_meta.timezone_offset_h) {
+        return Err(StepWeatherError::Manager(
+            EnvironmentManagerError::InvalidUtcOffset {
+                utc_offset_h: weather_meta.timezone_offset_h,
+            },
+        ));
+    }
+    if !hares_input::is_valid_elevation_m(weather_meta.elevation_m) {
+        return Err(StepWeatherError::Manager(
+            EnvironmentManagerError::InvalidElevation {
+                elevation_m: weather_meta.elevation_m,
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn warn_start_offset_mismatch(start_time: DateTime<FixedOffset>, weather_meta: &WeatherMeta) {
+    let entry_offset_secs = start_time.offset().local_minus_utc();
+    let weather_offset_secs = (weather_meta.timezone_offset_h * 3600.0).round() as i32;
+    if (entry_offset_secs - weather_offset_secs).abs() > 1800 {
+        tracing::warn!(
+            entry_offset_h = entry_offset_secs as f64 / 3600.0,
+            weather_offset_h = weather_meta.timezone_offset_h,
+            "start_time timezone offset ({:.1}h) differs from weather file timezone offset \
+             ({:.1}h) by more than 0.5 hours; solar position will be incorrect",
+            entry_offset_secs as f64 / 3600.0,
+            weather_meta.timezone_offset_h,
+        );
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_forcing_key(
+    weather_meta: &WeatherMeta,
+    step_secs: u32,
+    start_time: DateTime<FixedOffset>,
+    first_hour: hares_input::FirstHour,
+    weather_year: hares_input::WeatherYear,
+    horizon_steps: u64,
+) -> ForcingKey {
+    ForcingKey {
+        time_res_secs: step_secs,
+        local_start: start_time.naive_local(),
+        first_hour_interpolation: first_hour,
+        weather_year,
+        utc_offset_secs: start_time.offset().local_minus_utc(),
+        horizon_steps: horizon_steps.max(1),
+        latitude_bits: weather_meta.latitude.to_bits(),
+        longitude_bits: weather_meta.longitude.to_bits(),
+        elevation_bits: weather_meta.elevation_m.to_bits(),
     }
 }
 
@@ -943,6 +1322,14 @@ pub enum EnvironmentManagerError {
     Forcing(#[from] HaresError),
 }
 
+fn map_step_weather_error(err: StepWeatherError) -> EnvironmentManagerError {
+    match err {
+        StepWeatherError::Manager(manager_error) => manager_error,
+        StepWeatherError::EmptyWeather => EnvironmentManagerError::EmptyWeather,
+        StepWeatherError::Hares(hares_error) => EnvironmentManagerError::Forcing(hares_error),
+    }
+}
+
 /// The sim grid's per-step row for an explicitly timestamped table: the
 /// elapsed seconds from its first timestamp, reduced into the table's cyclic
 /// span and divided to the grid's step. `rem_euclid` keeps a step before the
@@ -1165,9 +1552,10 @@ impl EnvironmentManager {
         }
 
         // The file the records are addressed in is the series itself; a
-        // resample at a different step derives a new series from it.
+        // resample at a different step derives a grid from it.
         let file = Arc::new(weather);
-        let weather = Arc::new(file.resample(
+        let weather = Arc::new(ResampledWeather::resample(
+            Arc::clone(&file),
             step_secs,
             options.first_hour_interpolation,
             start_time.naive_local(),
@@ -1195,10 +1583,9 @@ impl EnvironmentManager {
     /// shared series: the copy shares every column and the timestamps by
     /// pointer, and the assembly's unavailable-period zeroing detaches only
     /// a column it writes while the schedule injection appends. The forcing
-    /// table resolves on the
-    /// weather handle the blueprint was built from, so every dwelling the
-    /// blueprint builds on one grid reads one table, and the table's
-    /// lifetime is the handle's.
+    /// storage resolves on the weather handle the blueprint was built from,
+    /// so every dwelling the blueprint builds on one grid reads one eager
+    /// table or one lazy block grid, and its lifetime is the handle's.
     pub(crate) fn new_shared(
         weather_handle: &ParsedWeather,
         schedule: ScheduleTimeSeries,
@@ -1212,11 +1599,51 @@ impl EnvironmentManager {
         if step_secs == 0 {
             return Err(EnvironmentManagerError::ZeroTimeResolution);
         }
+        if weather_handle.is_external() {
+            if schedule.is_empty() {
+                return Err(EnvironmentManagerError::EmptySchedule);
+            }
+            if let Err(shifted_offset_secs) =
+                options.dst_rule.validate_base_offset(*start_time.offset())
+            {
+                return Err(EnvironmentManagerError::InvalidCivilOffset {
+                    base_offset_secs: start_time.offset().local_minus_utc(),
+                    shifted_offset_secs,
+                });
+            }
+            let weather_evaluator = StepWeatherEvaluator::new_external(
+                weather_handle,
+                site_location,
+                step_secs,
+                start_time,
+                options.first_hour_interpolation,
+                options.horizon_steps,
+                options.weather_year,
+            )
+            .map_err(map_step_weather_error)?;
+            let initial = weather_evaluator.evaluate_initial(start_time)?;
+            let initial_outdoor_temp_c = initial.outdoor_temp_c;
+            let initial_ground_temp_c = initial.ground_temp_c;
+            let initial_outdoor_humidity_ratio = initial.outdoor_humidity_ratio;
+            return Self::assemble(
+                weather_evaluator,
+                schedule,
+                building,
+                step_secs,
+                start_time,
+                initial_outdoor_temp_c,
+                initial_ground_temp_c,
+                initial_outdoor_humidity_ratio,
+                options,
+            );
+        }
         // The resampled series comes from the handle's bounded cache, and
         // the forcing table resolves on the handle's cache, shared with every
         // construction from the handle.
-        let file = weather_handle.series();
-        let weather = weather_handle.resampled(
+        let file = weather_handle
+            .series()
+            .ok_or(EnvironmentManagerError::EmptyWeather)?;
+        let weather = weather_handle.resampled_grid(
             step_secs,
             options.first_hour_interpolation,
             start_time.naive_local(),
@@ -1239,7 +1666,7 @@ impl EnvironmentManager {
     #[allow(clippy::too_many_arguments)]
     fn from_resampled(
         file: Arc<WeatherTimeSeries>,
-        weather: Arc<WeatherTimeSeries>,
+        weather: Arc<ResampledWeather>,
         schedule: ScheduleTimeSeries,
         building: &Building,
         step_secs: u32,
@@ -1263,11 +1690,6 @@ impl EnvironmentManager {
             });
         }
 
-        // The per-step weather evaluation: the same construction the
-        // exposed `resample_weather` runs, so the run's internal series
-        // and the exposed one are one computation. The manager's own
-        // metadata copy (the site's values) is the evaluator's, shared
-        // through its field.
         let weather_evaluator = StepWeatherEvaluator::new(
             Arc::clone(&weather),
             file,
@@ -1279,31 +1701,63 @@ impl EnvironmentManager {
             options.horizon_steps,
             weather_handle,
         )
-        .map_err(|err| match err {
-            StepWeatherError::Manager(manager_error) => manager_error,
-            StepWeatherError::EmptyWeather => EnvironmentManagerError::EmptyWeather,
-            StepWeatherError::Hares(hares_error) => EnvironmentManagerError::Forcing(hares_error),
-        })?;
+        .map_err(map_step_weather_error)?;
 
+        // The initial conditions read the weather at the run's start: the
+        // record of the hour the start lies in, the same calendar-date
+        // addressing every step's read uses.
+        let init_offset = weather_evaluator
+            .row_at(start_time.naive_local())
+            .map_err(EnvironmentManagerError::Forcing)?;
+        let initial_outdoor_temp_c = weather
+            .get_checked(WeatherField::DryBulbC, init_offset)
+            .unwrap_or(DEFAULT_SETPOINT_C);
+        let initial_ground_temp_c = weather
+            .get_checked(WeatherField::GroundTempC, init_offset)
+            .unwrap_or(initial_outdoor_temp_c);
+        let initial_pressure_kpa = weather_evaluator
+            .pressure_kpa_at_checked(init_offset)
+            .unwrap_or(101.325);
+        let initial_outdoor_humidity_ratio = weather
+            .get_checked(WeatherField::DewPointC, init_offset)
+            .map(|dew_point_c| {
+                hares_physics::psychrometrics::humidity_ratio_from_tdp(
+                    dew_point_c,
+                    initial_pressure_kpa * 1000.0,
+                )
+            })
+            .unwrap_or(DEFAULT_OUTDOOR_HUMIDITY_RATIO);
+        Self::assemble(
+            weather_evaluator,
+            schedule,
+            building,
+            step_secs,
+            start_time,
+            initial_outdoor_temp_c,
+            initial_ground_temp_c,
+            initial_outdoor_humidity_ratio,
+            options,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        weather_evaluator: StepWeatherEvaluator,
+        schedule: ScheduleTimeSeries,
+        building: &Building,
+        step_secs: u32,
+        start_time: DateTime<FixedOffset>,
+        initial_outdoor_temp_c: f64,
+        initial_ground_temp_c: f64,
+        initial_outdoor_humidity_ratio: f64,
+        options: EnvironmentInitOptions,
+    ) -> Result<Self, EnvironmentManagerError> {
         let zone_types = building
             .zones
             .iter()
             .map(hares_input::hpxml::Zone::derived_zone_type)
             .collect();
-        // The schedule rows' expansion: an upsample resample holds the
-        // source-resolution rows (each standing for `factor` sim steps)
-        // instead of materialising an expanded copy, so every per-step read
-        // divides by it to reach the held row. A no-op resample, a
-        // downsample or a materialised expansion carries per-step rows and
-        // the factor is 1.
         let schedule_upsample_factor = (schedule.source_step_secs / step_secs).max(1);
-        // The flags are per-held-row state, at the schedule's own
-        // resolution: the per-step read divides the step's schedule row by
-        // the expansion once, so an upsampled series stores one flag per
-        // source row instead of `factor` copies. The resample's
-        // hour-uniformity guard is what makes the read exact -- a row's
-        // sub-steps share its hour-of-day, so the held flag is the
-        // per-sub-step flag the materialised rows carried.
         let unavailable_flags = unavailable_period_flags(building, &schedule);
         let conditioned_zone = building
             .zones
@@ -1320,49 +1774,8 @@ impl EnvironmentManager {
             .filter(|(_, boundary)| boundary.boundary_type == BoundaryType::Roof)
             .map(|(index, _)| index as u32)
             .collect();
-        // The solar projection plan: derived from the blueprint's surfaces
-        // and the (initially empty) PV roof coverage. Every later change to
-        // either rebuilds it, so it never holds a stale surface or a stale
-        // coverage slot.
         let pv_roof_coverage = std::collections::HashMap::new();
         let solar_projection_plan = SolarProjectionPlan::build(&surfaces, &pv_roof_coverage);
-        // The initial conditions read the weather at the run's start: the
-        // record of the hour the start lies in, the same calendar-date
-        // addressing every step's read uses.
-        let init_offset = weather_evaluator
-            .row_at(start_time.naive_local())
-            .map_err(EnvironmentManagerError::Forcing)?;
-        let initial_outdoor_temp_c = weather
-            .dry_bulb_c
-            .get(init_offset)
-            .copied()
-            .unwrap_or(DEFAULT_SETPOINT_C);
-        let initial_ground_temp_c = weather
-            .ground_temp_c
-            .get(init_offset)
-            .copied()
-            .unwrap_or(initial_outdoor_temp_c);
-        // Every zone's humidity ratio initializes to the outdoor humidity
-        // ratio at initialization, as EnergyPlus initializes a zone's air
-        // humidity ratio from `OutHumRat` (HeatBalanceSurfaceManager.cc,
-        // InitThermalSurfaces:2418-2419). No zone starts at a fixed
-        // constant: the moisture balance integrates from the weather the
-        // run actually starts in. An empty weather series falls back to the
-        // default weather state's outdoor humidity ratio (0.008 kg/kg, the
-        // documented 55.2 % RH at 20.0 °C).
-        let initial_pressure_kpa = weather_evaluator
-            .pressure_kpa_at_checked(init_offset)
-            .unwrap_or(101.325);
-        let initial_outdoor_humidity_ratio = weather
-            .dew_point_c
-            .get(init_offset)
-            .map(|&dew_point_c| {
-                hares_physics::psychrometrics::humidity_ratio_from_tdp(
-                    dew_point_c,
-                    initial_pressure_kpa * 1000.0,
-                )
-            })
-            .unwrap_or(DEFAULT_OUTDOOR_HUMIDITY_RATIO);
         let zones = initial_zones(
             building,
             initial_outdoor_temp_c,
@@ -1708,10 +2121,10 @@ impl EnvironmentManager {
     ///   `WeatherMeta` `0.0` placeholder offset.
     ///
     /// Every path addresses the table cyclically: an address past the table's
-    /// span wraps to the cycle's start (the shared annual modular indexing;
-    /// see docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic past
-    /// the table's span"). An explicitly timestamped table that cannot cover
-    /// the run is reported once by [`ScheduleTimeSeries::coverage_warning`]
+    /// span wraps to the cycle's start (the schedule-table convention; see
+    /// docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic past the
+    /// table's span"). An explicitly timestamped table that cannot cover the
+    /// run is reported once by [`ScheduleTimeSeries::coverage_warning`]
     /// during assembly.
     ///
     /// The returned index is the sim grid's per-step row: the published
@@ -1979,9 +2392,19 @@ impl EnvironmentManager {
         state: &mut EnvironmentState,
         clock: &SimClock,
     ) -> Result<(), HaresError> {
+        self.update_in_place_with_weather(state, clock, None)
+    }
+
+    /// [`Self::update_in_place`] with an optional one-shot step weather tick.
+    pub(crate) fn update_in_place_with_weather(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+        weather: Option<ResolvedWeatherTick>,
+    ) -> Result<(), HaresError> {
         state.zones.clear();
         state.zones.extend_from_slice(&self.zones);
-        self.update_in_place_inner(state, clock)
+        self.update_in_place_inner(state, clock, weather, false)
     }
 
     /// Update `state` in-place for the current clock step, keeping the zone
@@ -1998,10 +2421,59 @@ impl EnvironmentManager {
         state: &mut EnvironmentState,
         clock: &SimClock,
     ) -> Result<(), HaresError> {
+        self.update_in_place_preserving_zones_with_weather(state, clock, None)
+    }
+
+    /// [`Self::update_in_place_preserving_zones`] with an optional one-shot
+    /// step weather tick: `Some` overrides one file-backed step or supplies
+    /// an external-weather step; `None` reads the file or fails closed for
+    /// external weather.
+    pub(crate) fn update_in_place_preserving_zones_with_weather(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+        weather: Option<ResolvedWeatherTick>,
+    ) -> Result<(), HaresError> {
+        self.update_in_place_preserving_zones_inner(state, clock, weather, false)
+    }
+
+    /// [`Self::update_in_place_preserving_zones`] at the assembly baseline:
+    /// external weather evaluates its assembly-only initial tick (or the
+    /// documented baseline) and a file-backed source reads step 0.
+    pub(crate) fn update_initial_in_place_preserving_zones(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+    ) -> Result<(), HaresError> {
+        self.update_in_place_preserving_zones_inner(state, clock, None, true)
+    }
+
+    fn update_in_place_preserving_zones_inner(
+        &mut self,
+        state: &mut EnvironmentState,
+        clock: &SimClock,
+        weather: Option<ResolvedWeatherTick>,
+        initial: bool,
+    ) -> Result<(), HaresError> {
         if state.zones.is_empty() {
             state.zones.extend_from_slice(&self.zones);
         }
-        self.update_in_place_inner(state, clock)
+        self.update_in_place_inner(state, clock, weather, initial)
+    }
+
+    /// Resolve a [`WeatherTick`] with this manager's site elevation and sky
+    /// model, so the caller's fail-closed preflight runs before mutation.
+    pub(crate) fn resolve_weather_tick(
+        &self,
+        tick: &WeatherTick,
+    ) -> Result<ResolvedWeatherTick, HaresError> {
+        self.weather_evaluator.resolve_tick(tick)
+    }
+
+    /// Whether this manager evaluates file-free external weather.
+    #[must_use]
+    pub fn is_external_weather(&self) -> bool {
+        self.weather_evaluator.is_external()
     }
 
     /// The shared step body of [`Self::update_in_place`] and
@@ -2012,6 +2484,8 @@ impl EnvironmentManager {
         &mut self,
         state: &mut EnvironmentState,
         clock: &SimClock,
+        weather_tick: Option<ResolvedWeatherTick>,
+        initial: bool,
     ) -> Result<(), HaresError> {
         let step = usize::try_from(clock.current_step())
             .expect("step counter exceeds usize on this target");
@@ -2027,7 +2501,12 @@ impl EnvironmentManager {
         // update's and `resample_weather`'s own.
         #[cfg(feature = "profiling")]
         let forcing_started = std::time::Instant::now();
-        let weather = self.weather_evaluator.evaluate(now, clock.current_step())?;
+        let weather = if initial && self.weather_evaluator.is_external() {
+            self.weather_evaluator.evaluate_initial(now)?
+        } else {
+            self.weather_evaluator
+                .evaluate_with_weather(now, clock.current_step(), weather_tick)?
+        };
         let outdoor_temp_c = weather.outdoor_temp_c;
         let pressure_pa = weather.pressure_kpa * 1000.0;
         let ghi = weather.ghi_w_m2;
@@ -2256,6 +2735,27 @@ impl EnvironmentManager {
         clock: &SimClock,
         zone_states: &[ZoneState],
     ) -> Result<EnvironmentState, HaresError> {
+        self.update_with_resolved_weather(clock, zone_states, None, false)
+    }
+
+    /// The assembly-time initial environment state: for external weather it
+    /// uses the assembly-only initial tick (or baseline) and never consumes
+    /// a runtime tick; for a file-backed source it is the file's step-0 read.
+    pub(crate) fn update_initial(
+        &mut self,
+        clock: &SimClock,
+        zone_states: &[ZoneState],
+    ) -> Result<EnvironmentState, HaresError> {
+        self.update_with_resolved_weather(clock, zone_states, None, true)
+    }
+
+    fn update_with_resolved_weather(
+        &mut self,
+        clock: &SimClock,
+        zone_states: &[ZoneState],
+        weather: Option<ResolvedWeatherTick>,
+        initial: bool,
+    ) -> Result<EnvironmentState, HaresError> {
         self.feed_zones(zone_states);
         let mut state = EnvironmentState {
             zones: Vec::new(),
@@ -2273,14 +2773,15 @@ impl EnvironmentManager {
             price_signal: Default::default(),
             electrical: Default::default(),
         };
-        self.update_in_place(&mut state, clock)?;
+        state.zones.extend_from_slice(&self.zones);
+        self.update_in_place_inner(&mut state, clock, weather, initial)?;
         Ok(state)
     }
 
     /// The grid key this manager's forcing table was found or built under.
     #[must_use]
     pub fn forcing_key(&self) -> &ForcingKey {
-        &self.weather_evaluator.forcing_key
+        self.weather_evaluator.forcing_key()
     }
 
     /// The resolved weather metadata: the site's values, the leap-year
@@ -2291,253 +2792,27 @@ impl EnvironmentManager {
         &self.weather_evaluator.weather_meta
     }
 
-    /// The shared surface-independent forcing table this manager reads,
-    /// or `None` when [`FORCE_PER_STEP_FORCING`] selects the per-step
-    /// computation.
+    /// The shared surface-independent eager forcing table this manager
+    /// reads, or `None` for per-step evaluation, lazy forcing blocks, or
+    /// file-free external weather.
     #[must_use]
     pub fn forcing_table(&self) -> Option<&Arc<ForcingTable>> {
-        self.weather_evaluator.forcing.as_ref()
+        self.weather_evaluator.forcing_table()
+    }
+
+    /// The lazy forcing block grid when the horizon exceeded the 32 MiB eager
+    /// estimate, or `None` for eager/per-step evaluation and external weather.
+    #[must_use]
+    pub fn forcing_blocks(&self) -> Option<&Arc<LazyForcingBlocks>> {
+        self.weather_evaluator.forcing_blocks()
     }
 }
 
-/// Builds the surface-independent forcing for one weather and time grid in
-/// one pass: the same functions, in the same order, with the same inputs
-/// the step's per-step computation uses, so a row's values are bitwise the
-/// values the per-step computation produces for that step. The site is
-/// the manager's resolved metadata copy (the blueprint's resolution of
-/// the HPXML site, the weather header and the config's override), the
-/// values the per-step computation's solar position and hemisphere rule
-/// read (`self.weather_meta`), never the shared series' raw header: the
-/// two paths must read one site.
-///
-/// The step's time is the run's calendar mapping (the Feb 29 skip
-/// inserted) and the record the step reads is addressed by that time's
-/// calendar date, the same functions the evaluator's per-step path uses.
-/// Consecutive steps that fall in one source interval share a record, so
-/// the lookup is memoized on the step's calendar date and source-interval
-/// slot: only a new interval calls the addressing, and an error is never
-/// cached. The site's solar geometry is hoisted out of the loop, the Feb
-/// 29 cutoffs are precomputed once and walked by a monotonic counter, and
-/// the mains temperature is memoized on the day of year (never caching an
-/// out-of-calibration day, whose warning must keep firing, nor an error).
-#[allow(clippy::too_many_arguments)]
-#[allow(clippy::too_many_lines)]
-fn build_forcing_table(
-    weather: &WeatherTimeSeries,
-    weather_meta: &WeatherMeta,
-    addressing: &WeatherAddressing,
-    layout: RecordLayout,
-    step_secs: u32,
-    local_start: DateTime<FixedOffset>,
-    skip_feb29: bool,
-    horizon_steps: u64,
-    mains_t_annual_avg_c: f64,
-    mains_dt_annual_range_c: f64,
-    site_pressure_override_kpa: Option<f64>,
-) -> Result<ForcingTable, HaresError> {
-    let is_southern = weather_meta.latitude < 0.0;
-    let mains_hemisphere = if is_southern {
-        Hemisphere::Southern
-    } else {
-        Hemisphere::Northern
-    };
-    // The site-invariant solar geometry, hoisted out of the per-step loop.
-    let solar_geometry = SolarSiteGeometry::new(weather_meta.latitude, weather_meta.longitude);
-
-    let capacity = usize::try_from(horizon_steps).map_err(|_| {
-        HaresError::InvalidState(format!(
-            "the forcing horizon {horizon_steps} exceeds the addressable range on this target"
-        ))
-    })?;
-    let step_secs_i64 = i64::from(step_secs);
-    // The run's calendar mapping precomputes the Feb 29 midnights in the
-    // horizon once; the loop advances a monotonic counter over them, so a
-    // step never rescans the year range. The list is empty when the run
-    // simulates Feb 29.
-    let last_step = horizon_steps.saturating_sub(1);
-    let max_linear = local_start
-        + chrono::Duration::seconds(
-            step_secs_i64.saturating_mul(i64::try_from(last_step).unwrap_or(i64::MAX)),
-        );
-    let feb29_midnights = if skip_feb29 {
-        crate::clock::feb29_midnights(local_start, max_linear)
-    } else {
-        Vec::new()
-    };
-    let mut skipped_feb29_days: usize = 0;
-    // The consecutive record cache: consecutive steps of one run share a
-    // weather record whenever they fall in the same source interval (the
-    // sub-hourly run's steps within one hourly record). One slot keyed on
-    // the calendar date and the
-    // source-interval slot reuses the previous step's record on a hit, so
-    // only an interval change calls the addressing. Errors are never
-    // cached: a missing record propagates at its own step.
-    let mut cached_record: Option<((chrono::NaiveDate, u32), usize)> = None;
-    // The 1-slot day-of-year cache for the mains temperature: consecutive
-    // steps share a day, so the model evaluates once per day instead of
-    // once per step. Only an in-calibration result is cached; an
-    // out-of-calibration day re-evaluates at every step so the model's own
-    // range warning keeps firing, and an error propagates at its own step.
-    let mut cached_mains: Option<(u32, f64)> = None;
-    let mut rows: Vec<ForcingRow> = Vec::with_capacity(capacity);
-    for step_index in 0..horizon_steps {
-        let step_secs_u = i64::try_from(step_index).unwrap_or(i64::MAX);
-        let linear =
-            local_start + chrono::Duration::seconds(step_secs_i64.saturating_mul(step_secs_u));
-        // The step's time by the run's calendar: the skip inserted.
-        let now = if skip_feb29 {
-            while skipped_feb29_days < feb29_midnights.len()
-                && feb29_midnights[skipped_feb29_days] <= linear
-            {
-                skipped_feb29_days += 1;
-            }
-            linear + chrono::Duration::days(skipped_feb29_days as i64)
-        } else {
-            linear
-        };
-        // The record the step's start reads, addressed by calendar
-        // date, laid out to the resampled row. The key is the same
-        // calendar date and source-interval slot the addressing uses,
-        // so a hit returns exactly the record the addressing would.
-        let record_key = (
-            now.date_naive(),
-            now.num_seconds_from_midnight() / weather_meta.source_step_secs.max(1),
-        );
-        let record = match cached_record {
-            Some((cached_key, record)) if cached_key == record_key => record,
-            _ => {
-                let record = addressing
-                    .record_at(now.naive_local())
-                    .map_err(|err| HaresError::Io(format!("weather read failed: {err}")))?;
-                cached_record = Some((record_key, record));
-                record
-            }
-        };
-        let weather_idx = match layout {
-            RecordLayout::Direct => record,
-            RecordLayout::Interpolate { steps_per_hour } => {
-                let secs_in_hour = (now.minute() * 60 + now.second()) as usize;
-                record * steps_per_hour + secs_in_hour / step_secs as usize
-            }
-            RecordLayout::Downsample { ratio } => record / ratio,
-        };
-        // The row index is stored as `u32` for the forcing row's padding
-        // hole. Fail closed if the resampled series exceeds that
-        // representation rather than truncating the index and reading a
-        // different weather row.
-        let weather_row_idx = u32::try_from(weather_idx).map_err(|_| {
-            HaresError::InvalidState(format!(
-                "the weather row index {weather_idx} exceeds the u32 range the forcing row stores"
-            ))
-        })?;
-        let outdoor_temp_c = weather.get(WeatherField::DryBulbC, weather_idx);
-        let dew_point_c = weather.get(WeatherField::DewPointC, weather_idx);
-        let pressure_kpa = site_pressure_override_kpa
-            .unwrap_or_else(|| weather.get(WeatherField::PressureKpa, weather_idx));
-        let pressure_pa = pressure_kpa * 1000.0;
-        let outdoor_humidity_ratio = humidity_ratio_from_tdp(dew_point_c, pressure_pa);
-        let outdoor_wet_bulb_c =
-            wet_bulb_from_humidity_ratio(outdoor_temp_c, outdoor_humidity_ratio, pressure_pa);
-        let outdoor_enthalpy_j_kg = moist_air_enthalpy(outdoor_temp_c, outdoor_humidity_ratio);
-        // The solar and water-mains calendar is local standard time, the same
-        // day the per-step computation reads: daylight saving never moves the
-        // sun or the ground.
-        let day_of_year = now.ordinal();
-        let pos = solar_position_precomputed(&solar_geometry, now, day_of_year);
-        let mains_temp_c = match cached_mains {
-            Some((cached_day, cached_temp)) if cached_day == day_of_year => cached_temp,
-            _ => {
-                let (temp_c, in_calibration_range) = water_mains_temperature_c_with_calibration(
-                    mains_t_annual_avg_c,
-                    mains_dt_annual_range_c,
-                    u16::try_from(day_of_year).unwrap_or(366),
-                    mains_hemisphere,
-                )?;
-                if in_calibration_range {
-                    cached_mains = Some((day_of_year, temp_c));
-                }
-                temp_c
-            }
-        };
-        rows.push(ForcingRow {
-            humidity_ratio: outdoor_humidity_ratio,
-            wet_bulb_c: outdoor_wet_bulb_c,
-            enthalpy_j_kg: outdoor_enthalpy_j_kg,
-            day_of_year,
-            weather_row_idx,
-            solar_altitude_deg: pos.altitude_deg,
-            solar_azimuth_deg: pos.azimuth_deg,
-            mains_temp_c,
-            #[cfg(feature = "observe")]
-            raw_day_of_year: now.ordinal(),
-            #[cfg(feature = "observe")]
-            utc_day_of_year: now.to_utc().ordinal(),
-        });
-    }
-    Ok(ForcingTable::from_rows(rows))
-}
-
+#[cfg(test)]
 fn compute_mains_inputs(weather: &WeatherTimeSeries, step_secs: u32) -> (f64, f64) {
-    let annual_avg_c = mean_or_default(&weather.dry_bulb_c, 20.0);
-
-    let temps = &weather.dry_bulb_c;
-
-    // For annual weather (EPW-derived), compute the range of monthly average dry-bulb
-    // temperatures, as required by the Burch-Christensen mains model.
-    // EPW, PSM3, and TMY3 all support leap-year files (8784 hourly rows); use
-    // 29 days for February when the data length implies a leap year.
-    let samples_per_day = usize::try_from(86_400 / step_secs.max(1)).unwrap_or(0);
-    if samples_per_day == 0 {
-        return (annual_avg_c, 0.0);
-    }
-    let is_leap = temps.len() == 366 * samples_per_day;
-    let month_days = monthly_day_counts(is_leap);
-
-    // Accumulate month means for months fully covered by the available data.
-    // For a full year this processes all 12 months. For short or synthetic
-    // weather this processes as many complete months as the data allows.
-    let mut month_means = Vec::with_capacity(12);
-    let mut cursor = 0usize;
-    for days in month_days {
-        let month_samples = days * samples_per_day;
-        let end = cursor + month_samples;
-        if end > temps.len() {
-            break;
-        }
-        let slice = &temps[cursor..end];
-        month_means.push(mean_or_default(slice, annual_avg_c));
-        cursor = end;
-    }
-
-    if month_means.len() >= 2 {
-        let monthly_range_c = simple_range(&month_means);
-        return (annual_avg_c, monthly_range_c.max(1.0));
-    }
-
-    // Fewer than 2 full months: conservative fallback.
-    // Per Kusuda & Achenbach (1965) ASHRAE Trans. 71(1):61-74, T_amplitude
-    // is half the range of monthly mean temperatures. When fewer than 2
-    // monthly means can be computed from the available data, use 0.0
-    // amplitude (constant ground temperature equal to annual mean), which is
-    // physically conservative and matches the synthetic weather case.
-    (annual_avg_c, 0.0)
-}
-
-fn mean_or_default(values: &[f64], default: f64) -> f64 {
-    if values.is_empty() {
-        return default;
-    }
-    let sum = values.iter().copied().sum::<f64>();
-    sum / values.len() as f64
-}
-
-fn simple_range(values: &[f64]) -> f64 {
-    if values.is_empty() {
-        return 20.0;
-    }
-    let min = values.iter().copied().fold(f64::INFINITY, f64::min);
-    let max = values.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    (max - min).max(0.0)
+    hares_input::mains_climate_from_dry_bulb(weather.len(), step_secs, |index| {
+        weather.dry_bulb_c[index]
+    })
 }
 
 /// The unavailable periods' per-schedule-row flags over the manager's
@@ -2969,6 +3244,13 @@ pub fn resample_weather(
     use arrow::array::{Float64Array, RecordBatch, TimestampMillisecondArray};
     use arrow::datatypes::{DataType, Field, Schema, TimeUnit};
 
+    if weather.is_external() {
+        return Err(HaresError::InvalidState(
+            "resample_weather does not support external weather (ExternalWeatherConfig): \
+             external weather is stepped per tick, not resampled from a weather file"
+                .to_string(),
+        ));
+    }
     let step_secs = u32::try_from(config.time_res.num_seconds())
         .map_err(|_| HaresError::InvalidState("the timestep exceeds u32 seconds".to_string()))?;
     if step_secs == 0 {
@@ -2981,16 +3263,15 @@ pub fn resample_weather(
         / u64::from(step_secs);
 
     let handle = ParsedWeather::parse(weather)?;
-    let series = handle.resampled(
-        step_secs,
-        config.first_hour_interpolation,
-        config.start_time.naive_local(),
-        config.weather_year,
-    )?;
+    let file_series = handle.series().ok_or_else(|| {
+        HaresError::InvalidState("ExternalWeatherConfig has no weather series".to_string())
+    })?;
     // The run's simulated step count and step times: the calendar
     // mapping with the weather-year rule's Feb 29 skip inserted, the
-    // same mapping the run's clock carries.
-    let skip_feb29 = config.weather_year.skips_feb29(&handle.series());
+    // same mapping the run's clock carries. The eager guard sizes the
+    // eleven eight-byte output columns actually returned, not the full
+    // source-year grid.
+    let skip_feb29 = config.weather_year.skips_feb29(&file_series);
     let steps = if skip_feb29 {
         let end = config.start_time + config.duration;
         let skipped_secs = crate::clock::skipped_feb29_seconds(config.start_time, end);
@@ -2998,9 +3279,25 @@ pub fn resample_weather(
     } else {
         steps
     };
-    let evaluator = StepWeatherEvaluator::new(
+    const OUTPUT_COLUMNS: usize = 11;
+    let output_bytes = usize::try_from(steps)
+        .ok()
+        .and_then(|rows| rows.checked_mul(OUTPUT_COLUMNS * std::mem::size_of::<f64>()));
+    if output_bytes.is_none_or(|bytes| bytes > hares_input::WEATHER_EAGER_LIMIT_BYTES) {
+        return Err(HaresError::Io(format!(
+            "the eager weather output exceeds the {} MiB limit",
+            hares_input::WEATHER_EAGER_LIMIT_BYTES / (1024 * 1024)
+        )));
+    }
+    let series = handle.resampled_grid(
+        step_secs,
+        config.first_hour_interpolation,
+        config.start_time.naive_local(),
+        config.weather_year,
+    )?;
+    let mut evaluator = StepWeatherEvaluator::new(
         series,
-        handle.series(),
+        file_series,
         config.weather_year,
         Some(site),
         step_secs,
@@ -3159,6 +3456,24 @@ mod tests {
         );
     }
 
+    /// An omitted horizon sizes the forcing table to the resampled weather
+    /// grid, so a direct manager construction retains eager evaluation across
+    /// the whole series rather than falling back after its first step.
+    #[test]
+    fn default_forcing_horizon_covers_the_weather_grid() {
+        let manager = EnvironmentManager::new(
+            daily_weather(2),
+            hourly_schedule(48),
+            &building(Some(21.0)),
+            StdDuration::from_secs(3600),
+            utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap(),
+            None,
+        )
+        .expect("the manager builds with the default horizon");
+        assert_eq!(manager.forcing_key().horizon_steps, 48);
+        assert_eq!(manager.forcing_table().expect("eager forcing").len(), 48);
+    }
+
     /// The forcing row's `weather_row_idx` is exactly the row the per-step
     /// calendar-date addressing resolves: the table stores what
     /// `WeatherAddressing::record_at` plus the record layout produce for each
@@ -3188,7 +3503,7 @@ mod tests {
             ),
         ];
         for (name, weather, start) in synthetic {
-            let manager = EnvironmentManager::new_with_options(
+            let mut manager = EnvironmentManager::new_with_options(
                 weather,
                 hourly_schedule(120),
                 &building(Some(21.0)),
@@ -3200,7 +3515,7 @@ mod tests {
                 },
             )
             .expect("manager");
-            assert_weather_row_idx_parity(&manager, name);
+            assert_weather_row_idx_parity(&mut manager, name);
         }
 
         // An actual-year file: the stored index must equal the hash-addressed
@@ -3215,7 +3530,7 @@ mod tests {
             .with_ymd_and_hms(2020, 6, 1, 0, 0, 0)
             .single()
             .expect("start");
-        let manager = EnvironmentManager::new_shared(
+        let mut manager = EnvironmentManager::new_shared(
             &handle,
             hourly_schedule(48),
             &building(Some(21.0)),
@@ -3238,7 +3553,7 @@ mod tests {
             },
         )
         .expect("the manager builds over the actual 2020 file");
-        assert_weather_row_idx_parity(&manager, "actual-year file");
+        assert_weather_row_idx_parity(&mut manager, "actual-year file");
     }
 
     /// Sub-hourly steps read their slot inside an hourly record's interpolated
@@ -3263,7 +3578,7 @@ mod tests {
         ] {
             let source = row_indexed_weather(365);
             let hourly_wind = source.wind_speed_m_s.clone();
-            let manager = EnvironmentManager::new_with_options(
+            let mut manager = EnvironmentManager::new_with_options(
                 source,
                 hourly_schedule(120),
                 &building(Some(21.0)),
@@ -3275,10 +3590,10 @@ mod tests {
                 },
             )
             .expect("manager");
-            let evaluator = &manager.weather_evaluator;
+            let table = Arc::clone(manager.forcing_table().expect("the table built"));
+            let evaluator = &mut manager.weather_evaluator;
             let mut per_step = evaluator.clone();
-            per_step.forcing = None;
-            let table = manager.forcing_table().expect("the table built");
+            per_step.set_forcing_mode_per_step();
 
             for step in 0..table.len() {
                 let now = evaluator.time_at(step as u64);
@@ -3322,15 +3637,17 @@ mod tests {
     /// Asserts every forcing row's `weather_row_idx` equals the row the
     /// per-step calendar-date addressing resolves, and that the evaluated
     /// step reads the wind speed of that stored row.
-    fn assert_weather_row_idx_parity(manager: &EnvironmentManager, context: &str) {
-        let eval = &manager.weather_evaluator;
-        let table = manager.forcing_table().expect("the table built");
+    fn assert_weather_row_idx_parity(manager: &mut EnvironmentManager, context: &str) {
+        let table = Arc::clone(manager.forcing_table().expect("the table built"));
+        let eval = &mut manager.weather_evaluator;
         assert!(!table.is_empty(), "{context}: the table holds rows");
         for step in 0..table.len() {
             let now = eval.time_at(step as u64);
             let row = table.row(step);
             assert!(
-                eval.forcing_row(now, step).is_some(),
+                eval.forcing_row(now, step)
+                    .expect("the forcing lookup")
+                    .is_some(),
                 "{context}: step {step} must be a forcing hit so the stored row index is exercised"
             );
             let expected = eval
@@ -3342,7 +3659,7 @@ mod tests {
             );
             let weather = eval.evaluate(now, step as u64).expect("evaluate");
             let stored_wind = eval
-                .weather
+                .file_weather()
                 .get(WeatherField::WindSpeedMS, row.weather_row_idx as usize);
             assert_eq!(
                 weather.wind_speed_m_s.to_bits(),
@@ -3360,7 +3677,7 @@ mod tests {
     #[test]
     fn forcing_misses_use_the_clocks_own_calendar_addressing() {
         let start = utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
-        let manager = EnvironmentManager::new_with_options(
+        let mut manager = EnvironmentManager::new_with_options(
             row_indexed_weather(365),
             hourly_schedule(120),
             &building(Some(21.0)),
@@ -3372,9 +3689,9 @@ mod tests {
             },
         )
         .expect("manager");
-        let evaluator = &manager.weather_evaluator;
+        let evaluator = &mut manager.weather_evaluator;
         let mut per_step = evaluator.clone();
-        per_step.forcing = None;
+        per_step.set_forcing_mode_per_step();
 
         for (name, step, now) in [
             ("past the forcing horizon", 2, evaluator.time_at(2)),
@@ -3385,7 +3702,10 @@ mod tests {
             ),
         ] {
             assert!(
-                evaluator.forcing_row(now, step).is_none(),
+                evaluator
+                    .forcing_row(now, step)
+                    .expect("the forcing lookup")
+                    .is_none(),
                 "{name}: the case must miss the forcing table"
             );
             let actual = evaluator.evaluate(now, step as u64).expect("evaluate");
@@ -3584,7 +3904,7 @@ mod tests {
                 .expect("manager");
             let evaluator = &manager.weather_evaluator;
             let mut per_step = evaluator.clone();
-            per_step.forcing = None;
+            per_step.set_forcing_mode_per_step();
             let table = manager.forcing_table().expect("the table built");
             assert_eq!(
                 table.len(),
@@ -3639,7 +3959,7 @@ mod tests {
             let _guard = step_capture.install();
             let evaluator = &manager.weather_evaluator;
             let mut per_step = evaluator.clone();
-            per_step.forcing = None;
+            per_step.set_forcing_mode_per_step();
             for step in 0..horizon_steps {
                 let now = evaluator.time_at(step);
                 per_step.evaluate(now, step).expect("per-step");
@@ -3687,7 +4007,7 @@ mod tests {
     fn elevation_derived_pressure_uses_the_resolved_site_elevation() {
         let series = Arc::new(elevation_derived_weather(365));
         let site = test_site(1609.344);
-        let evaluator = evaluator_over(&series, Some(&site), 3600, 24);
+        let mut evaluator = evaluator_over(&series, Some(&site), 3600, 24);
         let resolved_kpa = hares_physics::air_properties::standard_pressure_kpa(1609.344);
         assert_ne!(
             resolved_kpa.to_bits(),
@@ -3718,25 +4038,56 @@ mod tests {
         std::hint::black_box(Box::new(0u8));
         let series = Arc::new(elevation_derived_weather(365));
         let site = test_site(1609.344);
-        let evaluator = evaluator_over(&series, Some(&site), 3600, 24);
+        let mut evaluator = evaluator_over(&series, Some(&site), 3600, 24);
         let mut per_step = evaluator.clone();
-        per_step.forcing = None;
+        per_step.set_forcing_mode_per_step();
 
-        for evaluator in [&evaluator, &per_step] {
+        for evaluator in [&mut evaluator, &mut per_step] {
             for step in 0..3u64 {
-                evaluator
-                    .evaluate(evaluator.time_at(step), step)
-                    .expect("warm-up step");
+                let now = evaluator.time_at(step);
+                evaluator.evaluate(now, step).expect("warm-up step");
             }
             let before = thread_allocations().expect("the test counting allocator is installed");
             for step in 3..7u64 {
-                evaluator
-                    .evaluate(evaluator.time_at(step), step)
-                    .expect("measured step");
+                let now = evaluator.time_at(step);
+                evaluator.evaluate(now, step).expect("measured step");
             }
             let after = thread_allocations().expect("the test counting allocator is installed");
             assert_eq!(after - before, 0, "the pressure read must stay scalar");
         }
+    }
+
+    /// Lazy weather and forcing block hits return stack values without
+    /// allocating on the steady-state step path.
+    #[test]
+    fn lazy_block_cache_hits_allocate_nothing_per_step() {
+        use hares_types::alloc_count::thread_allocations;
+
+        std::hint::black_box(Box::new(0u8));
+        let series = Arc::new(row_indexed_weather(365));
+        let mut evaluator = evaluator_over(&series, None, 1, 7 * 86_400);
+        assert!(evaluator.file_weather().is_hourly_blocks());
+        assert!(matches!(evaluator.file_forcing(), ForcingMode::Lazy(_)));
+        for step in 0..3u64 {
+            let now = evaluator.time_at(step);
+            evaluator
+                .evaluate(now, step)
+                .expect("warm-up step builds both blocks");
+        }
+
+        let before = thread_allocations().expect("the test counting allocator is installed");
+        for step in 3..7u64 {
+            let now = evaluator.time_at(step);
+            evaluator
+                .evaluate(now, step)
+                .expect("measured step hits both blocks");
+        }
+        let after = thread_allocations().expect("the test counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "weather and forcing cache hits must not allocate"
+        );
     }
 
     /// An explicit pressure series keeps its per-row column bitwise even when
@@ -3746,7 +4097,7 @@ mod tests {
     fn explicit_pressure_ignores_the_resolved_site_elevation() {
         let series = Arc::new(weather_series());
         let site = test_site(3000.0);
-        let evaluator = evaluator_over(&series, Some(&site), 3600, 24);
+        let mut evaluator = evaluator_over(&series, Some(&site), 3600, 24);
         let step = evaluator.evaluate(ts(0), 0).expect("the step evaluates");
         assert_eq!(
             step.pressure_kpa.to_bits(),
@@ -3770,8 +4121,18 @@ mod tests {
             let series = Arc::new(series);
             for elevation_m in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -500.1, 9000.1] {
                 let site = test_site(elevation_m);
+                let grid = Arc::new(
+                    ResampledWeather::resample(
+                        Arc::clone(&series),
+                        3600,
+                        hares_input::FirstHour::default(),
+                        ts(0).naive_local(),
+                        WeatherYear::Typical,
+                    )
+                    .expect("the grid resamples"),
+                );
                 let error = StepWeatherEvaluator::new(
-                    Arc::clone(&series),
+                    grid,
                     Arc::clone(&series),
                     WeatherYear::Typical,
                     Some(&site),
@@ -3941,8 +4302,11 @@ mod tests {
         ] {
             let evaluator = evaluator_over(&series, Some(&site), step_secs, 48);
             let mut per_step = evaluator.clone();
-            per_step.forcing = None;
-            let table = evaluator.forcing.as_ref().expect("the table built");
+            per_step.set_forcing_mode_per_step();
+            let table = match evaluator.file_forcing() {
+                ForcingMode::Eager(table) => table,
+                _ => panic!("the eager forcing table built"),
+            };
             for step in 0..48usize {
                 let now = evaluator.time_at(step as u64);
                 let expected = per_step.evaluate(now, step as u64).expect("per-step");
@@ -3981,7 +4345,8 @@ mod tests {
         );
         let production = ParsedWeather::parse(&WeatherInput::Path(path))
             .expect("the production parse")
-            .series();
+            .series()
+            .expect("file weather");
         let site = SiteLocation {
             latitude_deg: latitude,
             longitude_deg: longitude,
@@ -3998,8 +4363,28 @@ mod tests {
             .with_ymd_and_hms(2018, 1, 1, 0, 0, 0)
             .single()
             .expect("start");
-        let direct_eval = StepWeatherEvaluator::new(
-            Arc::clone(&direct),
+        let direct_resampled = Arc::new(
+            ResampledWeather::resample(
+                Arc::clone(&direct),
+                3600,
+                hares_input::FirstHour::default(),
+                start.naive_local(),
+                WeatherYear::Typical,
+            )
+            .expect("the direct grid resamples"),
+        );
+        let production_resampled = Arc::new(
+            ResampledWeather::resample(
+                Arc::clone(&production),
+                3600,
+                hares_input::FirstHour::default(),
+                start.naive_local(),
+                WeatherYear::Typical,
+            )
+            .expect("the production grid resamples"),
+        );
+        let mut direct_eval = StepWeatherEvaluator::new(
+            direct_resampled,
             Arc::clone(&direct),
             WeatherYear::Typical,
             None,
@@ -4010,8 +4395,8 @@ mod tests {
             None,
         )
         .expect("the direct evaluator");
-        let production_eval = StepWeatherEvaluator::new(
-            Arc::clone(&production),
+        let mut production_eval = StepWeatherEvaluator::new(
+            production_resampled,
             Arc::clone(&production),
             WeatherYear::Typical,
             Some(&site),
@@ -4169,8 +4554,20 @@ mod tests {
         step_secs: u32,
         horizon_steps: u64,
     ) -> Result<StepWeatherEvaluator, StepWeatherError> {
+        let grid = Arc::new(
+            ResampledWeather::resample(
+                Arc::clone(series),
+                step_secs,
+                hares_input::FirstHour::default(),
+                ts(0).naive_local(),
+                WeatherYear::Typical,
+            )
+            .map_err(|err| {
+                StepWeatherError::Manager(EnvironmentManagerError::WeatherResample(err))
+            })?,
+        );
         StepWeatherEvaluator::new(
-            Arc::clone(series),
+            grid,
             Arc::clone(series),
             WeatherYear::Typical,
             site,
@@ -5657,11 +6054,12 @@ mod tests {
         assert!(h > 0.0, "enthalpy must be positive at 10°C");
     }
 
-    /// Weather offset: simulation starting mid-year reads the correct row.
-    /// With the EPW 30-min midpoint shift, starting at 02:30 LST aligns with
-    /// the EPW row covering 02:00–03:00 (index 2, temp = 20°C).
+    /// Weather addressing: a simulation starting on 1 January reads the
+    /// calendar slot its local standard time falls in. Starting at 02:00 LST
+    /// reads the hourly row covering 02:00-03:00 (calendar slot 2, temp =
+    /// 20 C); the retired midpoint shift would read slot 1 (5 C).
     #[test]
-    fn weather_offset_reads_correct_row_for_midyear_start() {
+    fn weather_calendar_boundary_start_reads_the_calendar_slot_for_its_local_standard_time() {
         // Build 4-row hourly weather: temps = [-10, 5, 20, 35]
         let mut weather = weather_series();
         weather.dry_bulb_c = vec![-10.0, 5.0, 20.0, 35.0];
@@ -5680,9 +6078,10 @@ mod tests {
         weather.liquid_precip_m = vec![0.0; 4];
         weather.surface_albedo = None;
 
-        // Simulation starts at 02:30 LST: midpoint shift places this at row 2 (20°C).
-        // seconds_into_year = 9000, shifted = 9000 - 1800 = 7200, 7200/3600 = 2.
-        let start = utc_offset().with_ymd_and_hms(2024, 1, 1, 2, 30, 0).unwrap();
+        // Simulation starts at 02:00 LST: 7200 / 3600 == slot 2 (20 C),
+        // whereas subtracting the retired 1800-second midpoint gives slot 1
+        // (5 C).
+        let start = utc_offset().with_ymd_and_hms(2024, 1, 1, 2, 0, 0).unwrap();
         let mut manager = EnvironmentManager::new(
             weather,
             schedule_series(),
@@ -5697,7 +6096,7 @@ mod tests {
         let env = manager.update(&clock, &[]).unwrap();
         assert!(
             (env.weather.outdoor_temp_c - 20.0).abs() < 1e-6,
-            "step 0 with offset 2 should read row 2 (20°C), got {}",
+            "step 0 at 02:00 LST should read calendar slot 2 (20 C), got {}",
             env.weather.outdoor_temp_c
         );
     }
@@ -6059,7 +6458,7 @@ mod tests {
     #[test]
     fn weather_offset_winter_vs_summer() {
         // 8760-row annual weather: index i has temp = -20 + i * (50/8760)
-        // So index 0 = -20°C (Jan), index 4380 ≈ 5°C (Jul)
+        // So index 0 = -20 C (Jan), index 4380 ~ 5 C (Jul)
         let n = 8760;
         let mut weather = weather_series();
         weather.dry_bulb_c = (0..n)
@@ -6080,7 +6479,7 @@ mod tests {
         weather.liquid_precip_m = vec![0.0; n];
         weather.surface_albedo = None;
 
-        // Start Jan 1 00:00 → offset 0 → temp ≈ -20°C
+        // Start Jan 1 00:00 -> offset 0 -> temp ~ -20 C
         let jan_start = utc_offset().with_ymd_and_hms(2024, 1, 1, 0, 0, 0).unwrap();
         let mut mgr = EnvironmentManager::new(
             weather.clone(),
@@ -6197,7 +6596,7 @@ mod tests {
             "mains_temp_c must be finite, got {}",
             env.weather.mains_temp_c
         );
-        // For a moderate US-like climate the annual average is ~5°C, so mains in
+        // For a moderate US-like climate the annual average is ~5 C, so mains in
         // winter (January) will be well below the 10°C fallback default.
         assert!(
             env.weather.mains_temp_c < 10.0,
@@ -7071,8 +7470,8 @@ mod tests {
     /// records, the fallback must derive the amplitude from whatever monthly means are
     /// available, NOT from the instantaneous min/max of the raw hourly series.
     ///
-    /// Fixture: 48-hour series (2 days) where values alternate between -20°C and
-    /// +20°C, giving an instantaneous range of 40°C.  No full calendar month can be
+    /// Fixture: 48-hour series (2 days) where values alternate between -20 C and
+    /// +20 C, giving an instantaneous range of 40 C.  No full calendar month can be
     /// assembled (31 days minimum), so the correct behaviour is to return amplitude = 0.0
     /// (constant ground temperature equal to annual mean, the physically conservative
     /// choice per Kusuda & Achenbach 1965).
@@ -7081,7 +7480,7 @@ mod tests {
         let step_secs = 3600u32;
         let n = 48usize; // 2 days — far less than one full calendar month
 
-        // Alternating -20°C / +20°C: instantaneous range = 40°C.
+        // Alternating -20 C / +20 C: instantaneous range = 40 C.
         let dry_bulb_c: Vec<f64> = (0..n)
             .map(|i| if i % 2 == 0 { -20.0 } else { 20.0 })
             .collect();
@@ -7144,7 +7543,7 @@ mod tests {
     ///
     /// Fixture: 1416-hour series (31 + 28 = 59 days, non-leap 2 months).
     /// January alternates −10°C / +10°C (mean = 0°C, hourly extremes −10..+10).
-    /// February alternates +20°C / +40°C (mean = 30°C, hourly extremes +20..+40).
+    /// February alternates +20 C / +40 C (mean = 30 C, hourly extremes +20..+40).
     /// Old Defect-2 code: `simple_range(&temps)` = 40 − (−10) = 50°C.
     /// Correct code: `simple_range(&month_means)` = 30 − 0 = 30°C.
     #[test]
@@ -7620,15 +8019,13 @@ mod tests {
         /// the spring-forward the civil clock runs up to 3600 s past the
         /// table's end, and the run's last four steps' civil addresses
         /// fall past the span. The addressing is CYCLIC past the span
-        /// (the weather path's annual modular indexing, the shared
-        /// convention; see docs/alignment/DIVERGENCES.md, "Schedule
-        /// addressing is cyclic past the table's span"): the tail reads
-        /// the cycle's opening rows, the January rows. A hold-the-end
-        /// clamp was assessed and rejected against this convention: it
-        /// would break the pinned periodic-read tests
-        /// (`schedule_index_wraps_after_schedule_length`,
-        /// `schedule_value_is_loaded_each_timestep`) and the weather
-        /// path's documented shared pattern.
+        /// (the schedule-table convention; see
+        /// docs/alignment/DIVERGENCES.md, "Schedule addressing is cyclic
+        /// past the table's span"): the tail reads the cycle's opening
+        /// rows, the January rows. A hold-the-end clamp was assessed and
+        /// rejected against this convention: it would break the pinned
+        /// periodic-read tests (`schedule_index_wraps_after_schedule_length`,
+        /// `schedule_value_is_loaded_each_timestep`).
         #[test]
         fn dst_run_tail_past_the_generated_tables_span_wraps_per_the_cyclic_convention() {
             let start = FixedOffset::west_opt(7 * 3600)
@@ -7959,5 +8356,110 @@ mod tests {
             omni.direct_w_m2,
             north.direct_w_m2
         );
+    }
+
+    /// The lazy forcing blocks equal the eager table row for row on bits,
+    /// including across the Feb 29 skip window and after the four-block
+    /// cache evicts and rebuilds its first block.
+    #[test]
+    fn lazy_forcing_blocks_match_the_eager_table_bitwise() {
+        let start = utc_offset()
+            .with_ymd_and_hms(2024, 2, 27, 0, 0, 0)
+            .single()
+            .expect("start");
+        for step_secs in [900u32, 300, 60, 1] {
+            let horizon_steps = (3 * 86_400 / u64::from(step_secs)).max(5_400);
+            let manager = EnvironmentManager::new_with_options(
+                row_indexed_weather(365),
+                hourly_schedule(120),
+                &building(Some(21.0)),
+                StdDuration::from_secs(u64::from(step_secs)),
+                start,
+                EnvironmentInitOptions {
+                    horizon_steps: Some(horizon_steps),
+                    ..EnvironmentInitOptions::default()
+                },
+            )
+            .expect("manager");
+            let evaluator = &manager.weather_evaluator;
+            let last_step = horizon_steps - 1;
+            let max_linear = evaluator.start_time
+                + chrono::Duration::seconds(
+                    i64::from(step_secs) * i64::try_from(last_step).unwrap(),
+                );
+            let feb29_midnights = if evaluator.skip_feb29 {
+                crate::clock::feb29_midnights(evaluator.start_time, max_linear)
+            } else {
+                Vec::new()
+            };
+            let spec = ForcingGridSpec {
+                weather: Arc::clone(evaluator.file_weather()),
+                weather_meta: evaluator.weather_meta.clone(),
+                addressing: evaluator.file_addressing().clone(),
+                layout: evaluator.file_layout(),
+                step_secs,
+                start_time: evaluator.start_time,
+                skip_feb29: evaluator.skip_feb29,
+                feb29_midnights,
+                horizon_steps,
+                mains_t_annual_avg_c: evaluator.mains_t_annual_avg_c,
+                mains_dt_annual_range_c: evaluator.mains_dt_annual_range_c,
+                site_pressure_override_kpa: evaluator.site_pressure_override_kpa,
+            };
+            let eager = build_forcing_table(&spec).expect("the eager table builds");
+            let lazy = LazyForcingBlocks::new(spec);
+            assert_eq!(lazy.horizon_steps(), horizon_steps);
+            assert_eq!(lazy.max_retained_rows(), 4 * 900);
+            let assert_row_equal = |step: usize| {
+                let expected = eager.row(step);
+                let actual = lazy.row_at(step as u64).expect("the lazy row builds");
+                assert_eq!(
+                    actual.humidity_ratio.to_bits(),
+                    expected.humidity_ratio.to_bits(),
+                    "step {step} humidity"
+                );
+                assert_eq!(
+                    actual.wet_bulb_c.to_bits(),
+                    expected.wet_bulb_c.to_bits(),
+                    "step {step} wet bulb"
+                );
+                assert_eq!(
+                    actual.enthalpy_j_kg.to_bits(),
+                    expected.enthalpy_j_kg.to_bits(),
+                    "step {step} enthalpy"
+                );
+                assert_eq!(actual.day_of_year, expected.day_of_year, "step {step} day");
+                assert_eq!(
+                    actual.weather_row_idx, expected.weather_row_idx,
+                    "step {step} weather row"
+                );
+                assert_eq!(
+                    actual.solar_altitude_deg.to_bits(),
+                    expected.solar_altitude_deg.to_bits(),
+                    "step {step} altitude"
+                );
+                assert_eq!(
+                    actual.solar_azimuth_deg.to_bits(),
+                    expected.solar_azimuth_deg.to_bits(),
+                    "step {step} azimuth"
+                );
+                assert_eq!(
+                    actual.mains_temp_c.to_bits(),
+                    expected.mains_temp_c.to_bits(),
+                    "step {step} mains"
+                );
+                #[cfg(feature = "observe")]
+                {
+                    assert_eq!(actual.raw_day_of_year, expected.raw_day_of_year);
+                    assert_eq!(actual.utc_day_of_year, expected.utc_day_of_year);
+                }
+            };
+            for step in [0usize, 900, 1_800, 2_700, 3_600, 4_500, 0] {
+                assert_row_equal(step);
+            }
+            for step in 0..eager.len() {
+                assert_row_equal(step);
+            }
+        }
     }
 }

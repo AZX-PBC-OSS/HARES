@@ -39,7 +39,7 @@ use hares_types::DstWindow;
 /// civil clock: a whole-day fixed-date window or an IANA zone's own
 /// transitions. Every rule is a pure function of the standard-time instant,
 /// so the offset is recomputed on demand with no stored transition table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DstRule {
     /// No daylight saving: civil time is local standard time.
     #[default]

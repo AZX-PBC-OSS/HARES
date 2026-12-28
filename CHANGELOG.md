@@ -65,6 +65,62 @@ replacement, plus the user-visible behavior changes in the same surfaces.
   checkpoint version changes for multi-zone state. Single-zone inputs keep
   the legacy scalar solver path; their Python step keys follow the label
   migration recorded below.
+- Added: file-free external weather and one-shot per-tick weather injection
+  across Rust and Python. `WeatherInput::External(ExternalWeatherConfig)`
+  constructs a dwelling from an explicit `SiteLocation`, an
+  `AnnualClimateSummary` (annual mean temperature, half-swing amplitude,
+  required annual mean wind speed, conditional `ashrae_622_wsf`, optional
+  ground phase day and sky model), and an optional assembly-only
+  `initial_weather` `WeatherTick`; external weather supports disabled warm-up
+  only, and `Fleet.simulate` and `resample_weather` refuse it fail-closed
+  before mutation. `WeatherTick` carries the seven required observations plus
+  optional authoritative `pressure_kpa`, `dew_point_c`, `sky_temp_c`, and
+  `opaque_sky_cover`; supplied `dew_point_c` is the single authoritative
+  moisture input (humidity ratio derives from it, it is preserved verbatim,
+  and `outdoor_rh_frac` is not reconciled), with omitted fields derived from
+  the site ISA pressure and configured sky model, physical validation matching
+  the weather parsers (including the 1e-9 C dew-point-over-dry-bulb rounding
+  allowance), and exact zero-skew UTC epoch checks independent of DST.
+  `Dwelling.step`, `SteppableFleet.step`, and
+  `SteppableFleet.step_into_buffers` accept an optional one-shot `weather`
+  argument (a `WeatherTick`, per-premise ticks on the fleet, or a
+  `WeatherBatch` of C-contiguous `float64` channels copied allocation-free per
+  step into a reusable Rust scratch buffer with the GIL held, rejecting `bool`
+  timestamps and overlapping buffers); `SteppableFleet` validates the whole fleet before any premise
+  mutates and exposes `SteppableFleet.current_timestamp_unix_s(dwelling_index=None)`
+  and `SteppableFleet.aligned_current_timestamp_unix_s()`, and
+  `Dwelling.current_timestamp_unix_s()` reports the dwelling's current
+  step-start UTC epoch. Python exports the typed `SiteLocation`,
+  `WeatherTick`, `WeatherBatch`, `AnnualClimateSummary`, and
+  `ExternalWeatherConfig` classes, `ParsedWeather.from_external`, and
+  `ParsedWeather.is_external`. `DwellingCheckpoint` adds
+  `last_external_weather` under `CHECKPOINT_VERSION` 42 (re-pinned schema;
+  v41 checkpoints are rejected) so tick-driven restores rebuild `latest_env`
+  bitwise without reusing the historical tick as the next step's input;
+  the thermal snapshot schema is 11 and `HARESFS` envelope version
+  stays 3. Any one-shot weather tick, including a file-backed override,
+  refuses replay export even with a recorded script because the manifest
+  carries no tick history. Exact file-row parity requires the row's dew point
+  plus effective pressure and sky temperature where applicable; non-tick
+  channels remain external defaults and climate models.
+
+- Added: bounded lazy sub-minute weather and forcing evaluation supporting
+  `dt = 1 s`. Hourly-to-sub-hour weather uses shared lazy hourly blocks (four
+  900-row slots per grid), surface-independent forcing switches to bounded
+  lazy forcing blocks when its eager estimate exceeds 32 MiB, generated
+  default schedules stay compact at 3600 s and upsample by holding rows, and
+  DST tails use a bounded single-flight cache; explicit eager materialization
+  remains behind the checked 64 MiB weather and 32 MiB forcing limits. The
+  canonical interpolation, solar, psychrometric, schedule, and mains values
+  are unchanged across resolutions.
+
+- Added: `SteppableFleet` whole-fleet weather stepping with
+  `FleetWeather::{None, Broadcast, PerPremise}` across `step_with_weather`,
+  `step_into_with_weather`, and `step_batch_into_with_weather`, including
+  failed-dwelling isolation, mixed-offset per-premise support, atomic
+  preflight rejection without latching `terminal_error`, no added steady-state
+  allocations over the existing step paths, and a fail-closed refused
+  external-weather `Fleet::simulate`.
 
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default

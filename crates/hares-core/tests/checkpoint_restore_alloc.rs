@@ -629,13 +629,13 @@ fn commit_prepared_restore_with_kiva_ground_domains_allocates_nothing() {
 }
 
 /// Representative two-step OCHRE dwelling checkpoints: the compact
-/// conditioned-basement `base.xml` at 18.5 KiB, the fixtures that cross that
+/// conditioned-basement `base.xml` at 19 KiB, the fixtures that cross that
 /// floor, and the large multi-equipment homes. Each codec must reserve its
 /// payload-proportional capacity tier once instead of growing through doubling
 /// reallocations, with 512-byte JSON tiers above the floor and 2 KiB postcard
 /// tiers above its 10 KiB floor.
 const KIVA_NO_REPORT_CAPACITY_CASES: &[(&str, usize, usize)] = &[
-    ("base.xml", 18 * 1024 + 512, 10 * 1024),
+    ("base.xml", 19 * 1024, 10 * 1024),
     ("base-appliances-dehumidifier.xml", 20 * 1024, 10 * 1024),
     ("base-pv.xml", 22 * 1024 - 512, 12 * 1024),
     ("base-dhw-multiple.xml", 23 * 1024, 12 * 1024),
@@ -695,7 +695,7 @@ fn to_json_bytes_and_postcard_payload_size_representative_kiva_checkpoints_witho
 }
 
 /// The benchmark-shape `base.xml` dwelling (1 day at 900 s steps, no reports)
-/// stays in the compact 18.5 KiB JSON floor tier in one allocation.
+/// stays in the compact 19 KiB JSON floor tier in one allocation.
 #[test]
 fn benchmark_shape_base_checkpoint_stays_in_compact_json_capacity() {
     const BENCHMARK_SIM_TOML: &str = "start_time = \"2023-01-01T00:00:00-07:00\"\n\
@@ -721,15 +721,15 @@ fn benchmark_shape_base_checkpoint_stays_in_compact_json_capacity() {
         .to_json_bytes()
         .expect("serialize benchmark checkpoint to JSON bytes");
     assert!(
-        json.len() <= 18 * 1024 + 512,
+        json.len() <= 19 * 1024,
         "benchmark-shape JSON checkpoint ({} bytes) must fit the compact tier",
         json.len()
     );
     assert_eq!(
         json.capacity(),
-        18 * 1024 + 512,
+        19 * 1024,
         "benchmark-shape JSON checkpoint reserved {} bytes for {} bytes; expected the compact \
-         18.5 KiB floor without realloc",
+         19 KiB floor without realloc",
         json.capacity(),
         json.len()
     );
@@ -779,6 +779,61 @@ fn kiva_json_validation_allocates_nothing_and_serialization_allocates_only_the_o
         json, expected_json,
         "steady-state JSON serialization must emit identical wire bytes"
     );
+}
+
+/// A recorded tick is part of the serialized payload, so both codecs must
+/// include it when presizing their output buffers.
+#[test]
+fn tick_checkpoint_serialization_allocates_only_output_buffers() {
+    let mut checkpoint = kiva_checkpoint("base-hvac-multiple.xml", BASE_KIVA_SIM_TOML, 2);
+    checkpoint.last_external_weather = Some(
+        hares_input::WeatherTick::new(
+            1_700_000_000,
+            12.345678901234567,
+            0.1234567890123456,
+            320.123_456_789_012_3,
+            410.123_456_789_012_3,
+            85.12345678901234,
+            3.1234567890123456,
+        )
+        .with_pressure_kpa(98.76543210987654)
+        .with_dew_point_c(-1.2345678901234567)
+        .with_sky_temp_c(-15.234567890123456)
+        .with_opaque_sky_cover(3.1234567890123456),
+    );
+
+    let expected_json = checkpoint
+        .to_json_bytes()
+        .expect("warm up JSON serialization");
+    let expected_postcard = checkpoint
+        .to_postcard_payload()
+        .expect("warm up postcard serialization");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let json = checkpoint
+        .to_json_bytes()
+        .expect("serialize tick checkpoint to JSON");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "JSON serialization allocated {} times after warm-up; expected only the output Vec",
+        after - before
+    );
+    assert_eq!(json, expected_json);
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let postcard = checkpoint
+        .to_postcard_payload()
+        .expect("serialize tick checkpoint to postcard");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "postcard serialization allocated {} times after warm-up; expected only the output Vec",
+        after - before
+    );
+    assert_eq!(postcard, expected_postcard);
 }
 
 /// Report-carrying checkpoints add row streams whose size varies with the

@@ -107,7 +107,7 @@ const UTC_OFFSET_MISMATCH_THRESHOLD_H: f64 = 0.5;
 const DEGREES_PER_HOUR: f64 = 15.0;
 
 /// Where a single resolved field's value came from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FieldSource {
     /// An explicit caller-supplied override.
     CallerOverride,
@@ -198,6 +198,8 @@ pub fn is_valid_elevation_m(elevation_m: f64) -> bool {
 
 /// An explicit caller-supplied site location. Every field is optional; a
 /// `Some` value overrides both HPXML and the weather file for that field.
+/// External weather (`WeatherInput::External`) owns its explicit site location
+/// instead and rejects a non-empty override.
 #[derive(Debug, Clone, Copy, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct SiteLocationOverride {
@@ -347,7 +349,7 @@ impl SiteLocationOverride {
 /// Latitude, longitude, and UTC offset are always populated (the resolver
 /// guarantees a value via the longitude fallback). Elevation defaults to sea
 /// level when no source provides it.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SiteLocation {
     pub latitude_deg: f64,
     pub longitude_deg: f64,

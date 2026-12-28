@@ -147,6 +147,13 @@ impl WarmupRunner {
         dwelling: &mut Dwelling,
         warmup: &hares_input::WarmupConfig,
     ) -> Result<u32> {
+        if dwelling.is_external_weather() {
+            return Err(HaresError::Simulation(
+                "external-weather dwelling cannot run a warm-up replay: no repeatable weather \
+                 series exists; configure warmup = \"disabled\""
+                    .to_string(),
+            ));
+        }
         if dwelling.clock.current_step() != 0 {
             return Err(HaresError::Simulation(format!(
                 "warm-up must run before production stepping; the dwelling has already \
@@ -227,6 +234,13 @@ impl WarmupRunner {
         dwelling: &mut Dwelling,
         warmup: &hares_input::WarmupConfig,
     ) -> Result<u32> {
+        if dwelling.is_external_weather() {
+            return Err(HaresError::Simulation(
+                "external-weather dwelling cannot run a warm-up replay: no repeatable weather \
+                 series exists; configure warmup = \"disabled\""
+                    .to_string(),
+            ));
+        }
         let steps_per_day = Self::ensure_clock_can_replay(dwelling)?;
 
         dwelling.is_warming_up = true;

@@ -517,20 +517,41 @@ impl Fleet {
     /// zero (every home failed, degraded, or carried no positive
     /// weight), [`FleetError::AlignmentRequired`] when the
     /// homes span more than one UTC offset and the fleet declares no
-    /// alignment, and [`FleetError::HeterogeneousTimeGrid`] when a home
+    /// alignment, [`FleetError::HeterogeneousTimeGrid`] when a home
     /// breaks the declared alignment's time grid, the last two raised in
-    /// the pre-pass before any home runs.
+    /// the pre-pass before any home runs, and
+    /// [`FleetError::ExternalWeatherUnsupported`] naming the first premise
+    /// configured with `WeatherInput::External`: this batch entry point
+    /// runs file-backed horizons and cannot supply the per-step
+    /// `WeatherTick` values an external-weather premise requires, so the
+    /// refusal happens before any home or worker runs.
     pub fn simulate(
         &self,
         report: &FleetReport,
         n_threads: usize,
         chunk_size: NonZeroUsize,
     ) -> Result<FleetResult> {
+        self.check_file_backed_weather()?;
         if n_threads == 0 {
             return self.simulate_folded(report, chunk_size);
         }
         let pool = cached_fleet_pool(n_threads)?;
         pool.install(|| self.simulate_folded(report, chunk_size))
+    }
+
+    /// Refuses a fleet carrying any `WeatherInput::External` premise before
+    /// the simulation starts: `Fleet::simulate` drives file-backed horizons
+    /// only, and per-step external weather belongs to `SteppableFleet`.
+    fn check_file_backed_weather(&self) -> Result<()> {
+        for (index, entry) in self.entries.iter().enumerate() {
+            if entry.config.weather.is_external() {
+                return Err(FleetError::ExternalWeatherUnsupported {
+                    index,
+                    bldg_id: entry.config.settings.bldg_id,
+                });
+            }
+        }
+        Ok(())
     }
 
     fn simulate_folded(

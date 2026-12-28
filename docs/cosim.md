@@ -49,6 +49,65 @@ defect and one of them changes.
   grant returned as the termination sentinel; the federates never make
   one.
 
+## External weather ticks
+
+Through the direct Python surface, a co-simulator can drive a dwelling or
+fleet without a weather file by building it from `ExternalWeatherConfig`
+(`SiteLocation`, `AnnualClimateSummary`,
+and an optional assembly-only `initial_weather` tick) or a `ParsedWeather`
+handle from `ParsedWeather.from_external(config)`. Every step then supplies a
+fresh `WeatherTick`, or a fleet supplies a broadcast `WeatherTick`, per-premise
+`WeatherTick` values, or a `WeatherBatch` whose channels are copied allocation-free
+per step. External weather
+supports disabled warm-up only; `Fleet.simulate` and `resample_weather` refuse
+it fail-closed.
+
+- **Exact UTC epoch, no DST skew:** `Dwelling.current_timestamp_unix_s()`,
+  `SteppableFleet.current_timestamp_unix_s(index)` and
+  `SteppableFleet.aligned_current_timestamp_unix_s()` report the exact UTC epoch
+  second of the current step start, independent of the civil daylight-saving
+  display offset. A tick's scalar `timestamp_unix_s` must equal its premise's
+  current UTC epoch; `bool` timestamps are rejected with `TypeError`.
+- **Authoritative fields:** the seven required fields are the UTC timestamp,
+  dry bulb, RH, GHI, DNI, DHI, and wind speed; the four optional fields are
+  pressure, dew point, sky temperature, and opaque sky cover (tenths, `0..=10`;
+omitted means clear sky (`0`)). Supplied `dew_point_c` is the
+  authoritative moisture input (humidity ratio derives from it, it is
+  preserved verbatim, and observed RH is not reconciled); omitted pressure,
+  dew point, and sky temperature derive from the site ISA pressure, RH, and
+  configured sky model. Validation is fail-closed against the weather
+  parsers' bounds. Exact file-row parity requires the row's dew point plus the
+  effective pressure and sky temperature where applicable; non-tick channels
+  remain external climate models.
+- **One-shot and atomic:** there is no sticky setter; each tick drives only the
+  step it is passed to. An external-weather premise requires a tick every step,
+  while a file-backed premise treats a tick as a one-step override and reverts
+  to the file on the next step. Every accepted tick records the external-input
+  replay blocker. `SteppableFleet` validates per-premise length, every supplied
+  tick's bounds, missing ticks for active external premises, and exact UTC
+  epoch equality across every active premise before any dwelling, clock,
+  output buffer, voltage, or action mutates; one invalid tick rejects the whole
+  call atomically without latching `terminal_error`, and a retry succeeds.
+  Mixed-offset fleets require per-premise ticks; a broadcast tick at different
+  active UTC instants fails closed.
+- **`WeatherBatch` transfers with the GIL held:** one scalar UTC epoch plus
+  aligned C-contiguous `float64` channels of shape `[N]`. The batch validates
+  channel dtypes, shapes, alignment, internal overlap, and physical bounds (and
+  in `step_into_buffers` overlap against output, voltage, and action buffers)
+  before copying current values into a reusable Rust `Vec<WeatherTick>`
+  scratch while the GIL is held; no raw buffer pointer is dereferenced with
+  the GIL released. Each batch is bound to its one scalar UTC epoch, so a
+  successive step needs a fresh batch carrying that step's epoch; the same
+  backing arrays may be reused or mutated to build it, while same-object
+  mutation is for a same-epoch retry or restore.
+- **Continuity:** a checkpoint or fleet snapshot taken after a tick-driven step
+  records the committed historical tick (`last_external_weather`,
+  `CHECKPOINT_VERSION` 42) so restore rebuilds the prior environment bitwise,
+  yet the next external step still requires a fresh tick; `restore_building_state`
+  resets to the step-0 baseline and clears it. Counterfactual snapshot/restore
+  reproduces the subsequent trajectory bitwise with fresh ticks or file-backed
+  overrides.
+
 ## Checkpoint and restore across a time barrier
 
 Both federates expose a byte-oriented checkpoint surface for capturing state

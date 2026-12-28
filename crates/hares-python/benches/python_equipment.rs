@@ -329,14 +329,14 @@ fn bench_python_equipment(c: &mut Criterion) {
         black_box(
             rust.bind(py)
                 .borrow_mut()
-                .step(py)
+                .step(py, None)
                 .expect("the Rust step runs"),
         );
         black_box(
             python
                 .bind(py)
                 .borrow_mut()
-                .step(py)
+                .step(py, None)
                 .expect("the Python step runs"),
         );
 
@@ -357,7 +357,7 @@ fn bench_python_equipment(c: &mut Criterion) {
                             let step = dwelling
                                 .bind(py)
                                 .borrow_mut()
-                                .step(py)
+                                .step(py, None)
                                 .expect("the single dwelling steps");
                             black_box(step);
                         },

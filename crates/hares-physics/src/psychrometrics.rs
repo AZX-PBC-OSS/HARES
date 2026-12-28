@@ -199,6 +199,27 @@ pub fn humidity_ratio_from_tdp_typed(t_dp: Temperature, p: Pressure) -> f64 {
     humidity_ratio_from_tdp(temperature_to_celsius(t_dp), pressure_to_pascal(p))
 }
 
+/// Humidity ratio [kg/kg dry-air] from dry-bulb \[C\], relative humidity
+/// fraction (0..=1) and pressure (Pa).
+///
+/// Uses the exact ASHRAE HOF 2021 saturation-pressure curve on the branch
+/// the dry-bulb selects ([`SaturationBranch::for_temp_c`]: ice at or below
+/// the triple point), so a sub-zero humidity ratio agrees with the ice
+/// saturation branch rather than a liquid-water Magnus approximation.
+pub fn humidity_ratio_from_rh(t_db_c: f64, rh_frac: f64, p_pa: f64) -> f64 {
+    if !t_db_c.is_finite() || !rh_frac.is_finite() || !p_pa.is_finite() || p_pa <= 0.0 {
+        return f64::NAN;
+    }
+    let p_ws = saturation_pressure_pa(t_db_c);
+    let p_v = rh_frac * p_ws;
+    let denominator = p_pa - p_v;
+    if denominator <= 0.0 {
+        return f64::NAN;
+    }
+    let w = EPSILON * p_v / denominator;
+    w.max(MIN_HUMIDITY_RATIO)
+}
+
 /// Raw psychrometer humidity ratio and its derivative with respect to the
 /// wet-bulb temperature, sharing one branch-explicit equation between the
 /// forward [`humidity_ratio_from_twb`] and the inverse
@@ -823,6 +844,32 @@ mod tests {
             let t_back = dew_point(w, p);
             approx_eq(t_back, t_dp, 0.02);
         }
+    }
+
+    #[test]
+    fn humidity_ratio_from_rh_round_trips_and_uses_the_ice_branch_below_freezing() {
+        let p = 101_325.0;
+        for t_db in [-40.0, -10.0, 0.0, 10.0, 25.0, 40.0] {
+            for rh in [0.05, 0.5, 0.9] {
+                let w = humidity_ratio_from_rh(t_db, rh, p);
+                assert!(w.is_finite() && w >= MIN_HUMIDITY_RATIO);
+                let rh_back = relative_humidity(t_db, w, p);
+                approx_eq(rh_back, rh, 1e-9);
+                let t_dp = dew_point(w, p);
+                assert!(t_dp.is_finite() && t_dp <= t_db + 1e-6);
+                if t_db <= 0.0 {
+                    let p_v = rh * saturation_pressure_pa(t_db);
+                    let expected = EPSILON * p_v / (p - p_v);
+                    assert_eq!(
+                        w.to_bits(),
+                        expected.to_bits(),
+                        "sub-zero RH conversion must use the ice saturation curve"
+                    );
+                }
+            }
+        }
+        assert!(humidity_ratio_from_rh(20.0, 0.5, 0.0).is_nan());
+        assert!(humidity_ratio_from_rh(f64::NAN, 0.5, p).is_nan());
     }
 
     #[test]

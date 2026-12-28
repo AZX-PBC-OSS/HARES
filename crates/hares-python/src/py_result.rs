@@ -184,7 +184,9 @@ impl PyRunResult {
     /// Writes the run's resolved configuration, inputs, seeds and build
     /// identity into `dir` for exact replay: `hares.replay(dir,
     /// defaults=...)` reconstructs the run from the export alone, frames
-    /// bitwise equal.
+    /// bitwise equal. A run that used any `WeatherTick`, including a
+    /// one-step file-backed override, is never exported, even with a
+    /// recorded script, because the manifest carries no tick history.
     pub fn export_replay(&self, dir: &str) -> PyResult<()> {
         self.inner
             .export_replay(std::path::Path::new(dir))

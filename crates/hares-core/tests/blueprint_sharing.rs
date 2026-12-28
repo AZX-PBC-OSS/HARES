@@ -328,8 +328,12 @@ fn blueprints_from_different_hpxml_share_weather() {
     );
     assert!(
         Arc::ptr_eq(
-            &shared_blueprints[0].resampled_weather(),
-            &shared_blueprints[1].resampled_weather()
+            &shared_blueprints[0]
+                .resampled_weather()
+                .expect("file weather"),
+            &shared_blueprints[1]
+                .resampled_weather()
+                .expect("file weather")
         ),
         "one resampled series"
     );
@@ -374,11 +378,14 @@ fn hourly_blueprint_reuses_the_parsed_weather_and_shares_derived_columns() {
     let blueprint = DwellingBlueprint::from_config(cz4a_config_at_step(start_at(), 3600, 3600))
         .expect("the blueprint builds");
 
+    let resampled = blueprint.resampled_weather().expect("file weather");
     assert!(
-        Arc::ptr_eq(
-            &blueprint.inputs().weather.series(),
-            &blueprint.resampled_weather()
-        ),
+        resampled
+            .materialized_series()
+            .is_some_and(|series| Arc::ptr_eq(
+                &blueprint.inputs().weather.series().expect("file weather"),
+                series
+            )),
         "a same-step resample reuses the parsed weather series' allocation"
     );
 
@@ -726,8 +733,14 @@ fn multi_elevation_fleet_shares_weather_and_isolates_forcing_tables() {
         );
         assert!(
             Arc::ptr_eq(
-                &pair[0].blueprint().resampled_weather(),
-                &pair[1].blueprint().resampled_weather()
+                &pair[0]
+                    .blueprint()
+                    .resampled_weather()
+                    .expect("file weather"),
+                &pair[1]
+                    .blueprint()
+                    .resampled_weather()
+                    .expect("file weather")
             ),
             "one resampled series across the fleet"
         );

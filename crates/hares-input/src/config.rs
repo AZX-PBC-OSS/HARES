@@ -504,7 +504,9 @@ pub struct SimulationConfig {
     /// metadata during site-location resolution (see
     /// [`crate::site_location`]). Mismatches with the other sources are
     /// warned about but honoured — this is the deliberate escape hatch for
-    /// specifying coordinates/timezone explicitly.
+    /// specifying coordinates/timezone explicitly. External weather
+    /// (`WeatherInput::External`) owns its explicit site location instead and
+    /// rejects a non-empty override.
     #[serde(default)]
     pub site_location: SiteLocationOverride,
     /// Most consecutive steps one equipment's step may fail before the run

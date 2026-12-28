@@ -526,6 +526,7 @@ impl SteppableFleetBench {
             Some(self.actions.bind(py)),
             Some(action_plan),
             Some(self.voltages.bind(py)),
+            None,
         )
     }
 

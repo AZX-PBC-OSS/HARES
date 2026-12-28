@@ -1028,6 +1028,7 @@ fn home_status_follows_health_and_warnings() {
             tariff: None,
             script: None,
             replay_blockers: Vec::new(),
+            weather_tick_override: false,
         },
     };
     let status = |run: &RunResult| home_status(&Ok(run.clone()));

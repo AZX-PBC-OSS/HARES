@@ -62,6 +62,7 @@ mod observation;
 mod resstock;
 mod snapshot;
 mod stepping;
+mod weather_stepping;
 
 /// The parse-count probes (`*_parses_each_unique_input_once`) sample the
 /// process-global `parse_counts` and assert exact deltas: the samples

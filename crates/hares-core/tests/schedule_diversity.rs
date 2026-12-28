@@ -220,7 +220,10 @@ fn build_with_seed_draws_the_new_seeds_schedule() {
 /// The resampled weather's columns as their raw bits: the witness
 /// compares these bitwise, so a substituted value at any step of any
 /// column fails.
-fn weather_bits(series: &hares_input::WeatherTimeSeries) -> Vec<(&'static str, Vec<u64>)> {
+fn weather_bits(grid: &hares_input::ResampledWeather) -> Vec<(&'static str, Vec<u64>)> {
+    let series = grid
+        .materialize()
+        .expect("the small test grid materializes");
     let bits = |column: &Vec<f64>| column.iter().map(|v| v.to_bits()).collect::<Vec<_>>();
     vec![
         ("dry_bulb_c", bits(&series.dry_bulb_c)),
@@ -268,8 +271,11 @@ fn a_seed_swap_moves_the_schedule_and_nothing_else() {
         "the swap must re-derive the schedule for the weather pin to mean \
          anything"
     );
-    let parent = blueprint.resampled_weather();
-    let reseeded = rebuilt.blueprint().resampled_weather();
+    let parent = blueprint.resampled_weather().expect("file weather");
+    let reseeded = rebuilt
+        .blueprint()
+        .resampled_weather()
+        .expect("file weather");
     assert_eq!(
         parent.len(),
         reseeded.len(),

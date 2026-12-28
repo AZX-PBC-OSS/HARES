@@ -82,7 +82,7 @@ use hares_equipment::{
 };
 use hares_input::{
     Building, DefaultsSource, Destination, EquipmentSpec, InputSource, PvPanelDefaults,
-    ScheduleInjectionContext, SetpointSource, SimulationConfig, WeatherInput,
+    ScheduleInjectionContext, SetpointSource, SimulationConfig, WeatherInput, WeatherTick,
     ceiling_fan_months_from_monthly_dry_bulb,
 };
 use hares_output::DEFAULT_SETPOINT_DEADBAND_C;
@@ -624,8 +624,9 @@ pub struct DwellingConfig {
     /// construction error naming it: a mistyped path must never silently
     /// run on a generated schedule's different occupancy and loads.
     pub schedule: Option<InputSource>,
-    /// The dwelling's weather file: a path (format detected from the file)
-    /// or in-memory content with the format given.
+    /// The dwelling's weather file (a path with the format detected, or
+    /// in-memory content with the format given) or the file-free
+    /// [`hares_input::WeatherInput::External`] source stepped per tick.
     pub weather: WeatherInput,
     /// The defaults tree: a required directory plus per-file replacements.
     /// The default schedule profiles load from it; an equipment with no
@@ -2273,6 +2274,18 @@ pub struct Dwelling {
     /// heater autosizing sizes against this reference.
     initial_mains_temp_c: f64,
     latest_env: EnvironmentState,
+    /// The raw weather tick that drove the most recently completed step, or
+    /// `None` when that step read the weather file. Saved as the
+    /// checkpoint's `last_external_weather` so a restore can re-evaluate the
+    /// historical tick and rebuild `latest_env` at the previous step; it is
+    /// never reused as the next step's runtime input.
+    last_external_weather: Option<WeatherTick>,
+    /// Whether any accepted one-shot weather tick drove a step. Unlike
+    /// `last_external_weather`, this stays set after a later file-driven step
+    /// so replay export cannot mistake the run for a manifest-replayable one.
+    /// Saved in [`crate::checkpoint::DwellingCheckpoint`] and installed by a
+    /// restore verbatim.
+    weather_tick_override: bool,
     /// The finished run's result, `Some` from the first `finish()` on:
     /// every later `finish()` returns the same Arc, and a step past it is
     /// a typed error.
@@ -3194,6 +3207,13 @@ fn build_from_blueprint_inner_with_seed(
     master_seed: u64,
     warnings: &mut WarningLog,
 ) -> Result<Dwelling> {
+    if bp.inputs.weather.is_external() && settings.sim_config.warmup.config().is_some() {
+        return Err(HaresError::Dwelling(
+            "external weather supports warmup = \"disabled\" only: a warm-up replay needs \
+             a repeatable weather series, which a file-free external source does not carry"
+                .to_string(),
+        ));
+    }
     let mut dwelling = assemble_from_blueprint_with_seed(bp, settings, master_seed, warnings)?;
 
     if let Some(warmup_config) = settings.sim_config.warmup.config() {
@@ -3236,10 +3256,11 @@ fn build_from_blueprint_inner_with_seed(
         // simulated (the typical rule over a file without Feb 29
         // records), and the run's step count is the calendar steps less
         // the skipped day's.
-        clock.skip_feb29 = settings
-            .sim_config
-            .weather_year
-            .skips_feb29(&bp.inputs.weather.series());
+        clock.skip_feb29 = bp
+            .inputs
+            .weather
+            .series()
+            .is_some_and(|series| settings.sim_config.weather_year.skips_feb29(&series));
         dwelling.clock = clock;
     } else {
         tracing::warn!(
@@ -3312,10 +3333,11 @@ fn assemble_from_blueprint_with_seed(
     clock.dst_rule = bp.dst_rule;
     // The weather-year rule's Feb 29 skip, shared by production and by
     // warm-up's replay when the replay crosses the skipped date.
-    clock.skip_feb29 = config
-        .sim_config
-        .weather_year
-        .skips_feb29(&bp.inputs.weather.series());
+    clock.skip_feb29 = bp
+        .inputs
+        .weather
+        .series()
+        .is_some_and(|series| config.sim_config.weather_year.skips_feb29(&series));
 
     let mut environment = EnvironmentManager::new_shared(
         &bp.inputs.weather,
@@ -3471,7 +3493,7 @@ fn assemble_from_blueprint_with_seed(
         &override_root,
     )?;
 
-    let initial_env = environment.update(&clock, &[])?;
+    let initial_env = environment.update_initial(&clock, &[])?;
 
     // The initial zone humidity's derivation is a documented init rule, not
     // an input defect: it is captured for observability (like the AIM-2
@@ -4182,10 +4204,11 @@ fn assemble_from_blueprint_with_seed(
                     let calendar_steps = u64::try_from(config.sim_config.duration.num_seconds())
                         .unwrap_or(0)
                         / u64::from(step_secs);
-                    if config
-                        .sim_config
-                        .weather_year
-                        .skips_feb29(&bp.inputs.weather.series())
+                    if bp
+                        .inputs
+                        .weather
+                        .series()
+                        .is_some_and(|series| config.sim_config.weather_year.skips_feb29(&series))
                     {
                         let end = config.sim_config.start_time + config.sim_config.duration;
                         let skipped_secs =
@@ -4334,6 +4357,8 @@ fn assemble_from_blueprint_with_seed(
         initial_thermal_state,
         initial_mains_temp_c,
         latest_env: initial_env,
+        last_external_weather: None,
+        weather_tick_override: false,
         run_result: None,
         tariff_record: None,
         script: None,
@@ -4344,6 +4369,9 @@ fn assemble_from_blueprint_with_seed(
             }
             if bp.zone_manifest.is_some() {
                 blockers.push(hares_types::ReplayBlocker::ZoneManifest);
+            }
+            if bp.inputs.weather.is_external() {
+                blockers.push(hares_types::ReplayBlocker::ExternalInput);
             }
             blockers
         },
@@ -4474,6 +4502,13 @@ impl Dwelling {
     /// result the caller reads, from the same finalisation path a stepped
     /// run takes through [`Self::finish`].
     pub fn simulate(&mut self) -> Result<Arc<RunResult>> {
+        if self.is_external_weather() {
+            return Err(HaresError::Simulation(
+                "external-weather dwelling cannot run simulate(): supply a WeatherTick on each \
+                 step and call finish() when done, as no weather file exists to run the horizon"
+                    .to_string(),
+            ));
+        }
         let run = self.simulate_inner();
         // A run that fails removes its partial files: nothing partial is
         // ever published under a report's target name.
@@ -4684,6 +4719,8 @@ impl Dwelling {
             tariff: self.tariff_record.clone(),
             script: self.script.clone(),
             replay_blockers: self.replay_blockers.clone(),
+            weather_tick_override: self.weather_tick_override
+                || self.last_external_weather.is_some(),
         }
     }
 
@@ -4790,15 +4827,39 @@ impl Dwelling {
         self.test_closure_uncounted_loss_w = watts;
     }
 
-    /// Executes exactly one simulation timestep.
-    /// Steps the simulation one timestep.
+    /// Executes exactly one simulation timestep from the weather file (or
+    /// fails closed on an external-weather dwelling, which requires a tick).
     ///
     /// # Errors
     ///
     /// A step after the run finished is a typed error (the finished run's
     /// result is fixed); a step past the horizon, a latched run end, a
-    /// failed dwelling or a failing step carry their own causes.
+    /// failed dwelling or a failing step carry their own causes. An
+    /// external-weather dwelling rejects the missing tick before any state
+    /// changes.
     pub fn step(&mut self) -> Result<StepResult> {
+        self.step_with_weather(None)
+    }
+
+    /// Executes exactly one simulation timestep with an optional one-shot
+    /// weather tick.
+    ///
+    /// On an external-weather dwelling `Some(tick)` is required on every
+    /// step. On a file-backed dwelling `Some(tick)` overrides exactly this
+    /// step's weather and the next step reads the file again; both forms
+    /// validate the tick's fields and exact UTC timestamp before any state
+    /// changes. An invalid or missing tick fails closed without latching
+    /// `terminal_error`, so a later call with a valid tick succeeds. Every
+    /// accepted tick records `ReplayBlocker::ExternalInput`; an
+    /// external-weather dwelling carries that blocker from assembly.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::step`], plus [`HaresError::Simulation`] when the tick is
+    /// missing in external mode or its timestamp does not equal
+    /// [`Self::current_timestamp_unix_s`], and [`HaresError::Io`] when its
+    /// fields fail physical validation.
+    pub fn step_with_weather(&mut self, weather: Option<WeatherTick>) -> Result<StepResult> {
         #[cfg(debug_assertions)]
         if self.test_panic_on_step {
             panic!("test-induced panic in Dwelling::step()");
@@ -4815,16 +4876,11 @@ impl Dwelling {
                     .to_string(),
             ));
         }
-        self.run_timestep(self.recording_enabled())
+        self.run_timestep_with_weather(self.recording_enabled(), weather)
     }
 
-    /// The by-value [`Self::step`]'s body, writing the step result in
-    /// place into `out`: the same checks, the same step, no fresh result
-    /// per call. The internal loops that step every timestep (the Python
-    /// single-step binding and the fleet's per-dwelling step loop) step
-    /// through one reused result this way, so their steady state pays no
-    /// zone-temperature allocation; `step()` keeps its by-value signature
-    /// for every external caller.
+    /// The by-value [`Self::step_with_weather`]'s body, writing the step
+    /// result in place into `out`.
     ///
     /// The reuse is semantics-neutral on the success path:
     /// `run_timestep_into` overwrites every field of `out` there, so a
@@ -4842,8 +4898,12 @@ impl Dwelling {
     ///
     /// # Errors
     ///
-    /// The same causes the by-value [`Self::step`] carries.
-    pub fn step_into(&mut self, out: &mut StepResult) -> Result<()> {
+    /// The same causes [`Self::step_with_weather`] carries.
+    pub fn step_into_with_weather(
+        &mut self,
+        weather: Option<WeatherTick>,
+        out: &mut StepResult,
+    ) -> Result<()> {
         #[cfg(debug_assertions)]
         if self.test_panic_on_step {
             panic!("test-induced panic in Dwelling::step()");
@@ -4860,7 +4920,49 @@ impl Dwelling {
                     .to_string(),
             ));
         }
-        self.run_timestep_into(self.recording_enabled(), out)
+        self.run_timestep_into_with_weather(self.recording_enabled(), weather, out)
+    }
+
+    /// The by-value [`Self::step`]'s body, writing the step result in
+    /// place into `out`: the same checks, the same step, no fresh result
+    /// per call. Existing callers without a tick delegate here.
+    ///
+    /// # Errors
+    ///
+    /// The same causes the by-value [`Self::step`] carries.
+    pub fn step_into(&mut self, out: &mut StepResult) -> Result<()> {
+        self.step_into_with_weather(None, out)
+    }
+
+    /// Checks, changing nothing, that a one-shot weather argument would be
+    /// accepted for the next step: the same missing-tick rule, physical and
+    /// derived weather validation, and exact UTC epoch check
+    /// [`Self::step_with_weather`] applies before mutating state.
+    ///
+    /// A fleet's whole-fleet preflight calls this for each active dwelling so
+    /// one invalid premise rejects the call before any premise steps.
+    ///
+    /// # Errors
+    ///
+    /// The same weather causes [`Self::step_with_weather`] carries: a
+    /// missing tick in external mode, a timestamp that does not equal
+    /// [`Self::current_timestamp_unix_s`], or a tick whose fields or derived
+    /// quantities fail validation.
+    pub fn check_step_weather(&self, weather: Option<WeatherTick>) -> Result<()> {
+        self.prepare_step_weather(weather).map(|_| ())
+    }
+
+    /// The exact UTC epoch second of the dwelling's current step start,
+    /// independent of any civil daylight-saving display offset.
+    #[must_use]
+    pub fn current_timestamp_unix_s(&self) -> i64 {
+        self.clock.current_time().timestamp()
+    }
+
+    /// Whether the dwelling was built from file-free external weather.
+    #[must_use]
+    pub fn is_external_weather(&self) -> bool {
+        self.blueprint.inputs.weather.is_external()
     }
 
     /// Queues a control signal for one equipment instance by name.
@@ -7884,32 +7986,73 @@ impl Dwelling {
         );
     }
 
+    #[cfg(test)]
     fn run_timestep(&mut self, record_output: bool) -> Result<StepResult> {
+        self.run_timestep_with_weather(record_output, None)
+    }
+
+    fn run_timestep_with_weather(
+        &mut self,
+        record_output: bool,
+        weather: Option<WeatherTick>,
+    ) -> Result<StepResult> {
         let mut out = StepResult::default();
-        self.run_timestep_into(record_output, &mut out)?;
+        self.run_timestep_into_with_weather(record_output, weather, &mut out)?;
         Ok(out)
     }
 
     /// The by-value [`Self::run_timestep`]'s body, writing the step
-    /// result in place into `out`: the zone-temperature vector is copied
-    /// through `clone_from`, so a caller reusing one result across steps
-    /// pays the allocation once, at the first step, and the loop's
-    /// steady state allocates nothing here. Every field is overwritten
-    /// on the success path, so a reused buffer carries nothing from the
-    /// step before.
+    /// result in place into `out`.
     fn run_timestep_into(&mut self, record_output: bool, out: &mut StepResult) -> Result<()> {
-        // Every warning the step's dispatch and equipment drains raise
-        // carries the step it was raised in: the step's own index.
-        self.warnings.set_step(Some(self.clock.current_step()));
-        let result = self.run_timestep_inner(record_output, out);
-        self.warnings.set_step(None);
+        self.run_timestep_into_with_weather(record_output, None, out)
+    }
+
+    fn run_timestep_into_with_weather(
+        &mut self,
+        record_output: bool,
+        weather: Option<WeatherTick>,
+        out: &mut StepResult,
+    ) -> Result<()> {
+        let result = self.run_timestep_inner(record_output, weather, out);
         if result.is_ok() {
             crate::step_counts::bump();
         }
         result
     }
 
-    fn run_timestep_inner(&mut self, record_output: bool, out: &mut StepResult) -> Result<()> {
+    /// Validate and resolve a step's optional weather tick before any state
+    /// mutation; external-weather dwellings require `Some`.
+    fn prepare_step_weather(
+        &self,
+        weather: Option<WeatherTick>,
+    ) -> std::result::Result<Option<hares_input::ResolvedWeatherTick>, HaresError> {
+        let external = self.environment.is_external_weather();
+        match weather {
+            Some(tick) => {
+                let expected = self.clock.current_time().timestamp();
+                if tick.timestamp_unix_s != expected {
+                    return Err(HaresError::Simulation(format!(
+                        "weather tick timestamp {} does not match the dwelling's current step \
+                         UTC epoch {expected}",
+                        tick.timestamp_unix_s
+                    )));
+                }
+                let resolved = self.environment.resolve_weather_tick(&tick)?;
+                Ok(Some(resolved))
+            }
+            None if external => Err(HaresError::Simulation(
+                "external-weather dwelling requires a WeatherTick on every step".to_string(),
+            )),
+            None => Ok(None),
+        }
+    }
+
+    fn run_timestep_inner(
+        &mut self,
+        record_output: bool,
+        weather: Option<WeatherTick>,
+        out: &mut StepResult,
+    ) -> Result<()> {
         if let Some(ended) = &self.terminal_error {
             return Err(HaresError::Simulation(format!(
                 "the run ended at an earlier step and cannot continue: {ended}"
@@ -7924,6 +8067,15 @@ impl Dwelling {
             return Err(HaresError::Simulation(
                 "simulation already reached configured end".to_string(),
             ));
+        }
+        // The fail-closed weather preflight runs before the RNG advances,
+        // any equipment steps, or the clock moves; an invalid tick returns
+        // without latching `terminal_error`, so a retry with a valid tick
+        // succeeds cleanly.
+        let prepared_weather = self.prepare_step_weather(weather)?;
+        if weather.is_some() {
+            self.weather_tick_override = true;
+            self.record_replay_blocker(hares_types::ReplayBlocker::ExternalInput);
         }
         // The run's start (the production run's first step, warm-up
         // excluded): a callback-destination report with no callback
@@ -7950,11 +8102,19 @@ impl Dwelling {
             }
         }
 
+        // Every warning the step's dispatch and equipment drains raise
+        // carries the step it was raised in: the step's own index.
+        self.warnings.set_step(Some(self.clock.current_step()));
         // One phase clock per step: started with the pipeline, closed at
         // each phase boundary inside the legs, finished at return. The
         // phases partition the step exactly.
-        let result = StepPipeline::default().run(self, record_output, out);
+        let result = StepPipeline::default().run(self, record_output, prepared_weather, out);
+        self.warnings.set_step(None);
         if result.is_ok() {
+            // Only a committed step records the tick that drove it; a
+            // file-driven step clears the previous step's tick so a restore
+            // reads the file for the history step.
+            self.last_external_weather = weather;
             self.refresh_resolved_der_priorities();
         }
         result
@@ -8972,7 +9132,7 @@ mod tests {
     fn step_pipeline_owner_is_the_step_pipeline_module() {
         let _: fn(&mut StepPipeline, &mut Dwelling, bool, &mut StepResult) -> Result<u32> =
             |pipeline, dwelling, record_output, out| {
-                pipeline.run(dwelling, record_output, out).map(|_| 0)
+                pipeline.run(dwelling, record_output, None, out).map(|_| 0)
             };
     }
 

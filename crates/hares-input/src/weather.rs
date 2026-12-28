@@ -2,6 +2,7 @@
 
 use std::io::BufRead;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 
 use chrono::Datelike;
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use hares_types::DstWindow;
 use crate::epw::DesignConditions;
 use crate::epw::{SkyTempModel, compute_sky_temp_c};
 
-/// Supported weather file formats.
+/// Supported weather input formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WeatherFormat {
@@ -31,6 +32,9 @@ pub enum WeatherFormat {
     /// Reference: Wilcox & Marion (2008), NREL/TP-581-43156.
     /// <https://docs.nlr.gov/docs/fy08osti/43156.pdf>
     Tmy3,
+    /// File-free external weather: per-tick values and a site climate
+    /// summary, with no weather document read.
+    External,
 }
 
 /// Whether the run treats the weather file as a typical (TMY-style) year
@@ -378,6 +382,9 @@ pub fn read_weather_meta(path: impl AsRef<Path>) -> Result<WeatherMeta, WeatherE
             dst_dates: WeatherDstDates::Absent,
             pressure_source: PressureSource::ElevationDerived,
         }),
+        WeatherFormat::External => Err(WeatherError::Validation(
+            "external weather has no weather file header".to_string(),
+        )),
     }
 }
 
@@ -407,6 +414,9 @@ pub fn parse_weather(path: impl AsRef<Path>) -> Result<WeatherTimeSeries, Weathe
             );
             crate::resstock_csv::parse_resstock_csv(path, 0.0, 0.0, 0.0, 0.0)
         }
+        WeatherFormat::External => Err(WeatherError::Validation(
+            "external weather has no weather file to parse".to_string(),
+        )),
     }
 }
 
@@ -458,6 +468,9 @@ pub fn parse_weather_with_location(
             longitude,
             timezone_offset_h,
         ),
+        WeatherFormat::External => Err(WeatherError::Validation(
+            "external weather has no weather file to parse".to_string(),
+        )),
     }?;
 
     // Coordinate mismatch warning for formats with embedded location metadata.
@@ -956,6 +969,844 @@ pub struct WeatherTimeSeries {
     pub surface_albedo: Option<Vec<f64>>,
 }
 
+/// One weather row's values, returned by value from the lazy block builder
+/// so a caller never holds a borrow across a block cache lock.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct WeatherRow {
+    pub dry_bulb_c: f64,
+    pub dew_point_c: f64,
+    pub rel_humidity_pct: f64,
+    pub pressure_kpa: f64,
+    pub ghi_w_m2: f64,
+    pub dni_w_m2: f64,
+    pub dhi_w_m2: f64,
+    pub wind_speed_m_s: f64,
+    pub wind_dir_deg: f64,
+    pub opaque_sky_cover: f64,
+    pub horizontal_infrared_w_m2: f64,
+    pub sky_temp_c: f64,
+    pub ground_temp_c: f64,
+    pub liquid_precip_m: f64,
+    pub ground_albedo: f64,
+}
+
+impl WeatherRow {
+    /// Read one channel by its field selector.
+    #[must_use]
+    pub fn get(&self, field: WeatherField) -> f64 {
+        match field {
+            WeatherField::DryBulbC => self.dry_bulb_c,
+            WeatherField::DewPointC => self.dew_point_c,
+            WeatherField::RelHumidityPct => self.rel_humidity_pct,
+            WeatherField::PressureKpa => self.pressure_kpa,
+            WeatherField::GhiWM2 => self.ghi_w_m2,
+            WeatherField::DniWM2 => self.dni_w_m2,
+            WeatherField::DhiWM2 => self.dhi_w_m2,
+            WeatherField::WindSpeedMS => self.wind_speed_m_s,
+            WeatherField::WindDirDeg => self.wind_dir_deg,
+            WeatherField::OpaqueSkyCover => self.opaque_sky_cover,
+            WeatherField::HorizontalInfrared => self.horizontal_infrared_w_m2,
+            WeatherField::SkyTempC => self.sky_temp_c,
+            WeatherField::GroundTempC => self.ground_temp_c,
+            WeatherField::LiquidPrecipM => self.liquid_precip_m,
+            WeatherField::SurfaceAlbedo => self.ground_albedo,
+        }
+    }
+}
+
+/// How a file record maps to a resampled weather row.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordLayout {
+    /// The file at the run's own step: the records are the rows.
+    Direct,
+    /// An hourly file at a step shorter than an hour: the record's row
+    /// block is `record * steps_per_hour`, the step's own row inside it
+    /// by its fraction of the hour.
+    Interpolate { steps_per_hour: usize },
+    /// An hourly file at a step longer than an hour: the row is the mean
+    /// of `ratio` records, so the row is `record / ratio`.
+    Downsample { ratio: usize },
+}
+
+impl RecordLayout {
+    /// Resolve the file-to-row relation from the file's interval and the
+    /// run's step.
+    ///
+    /// # Errors
+    ///
+    /// [`WeatherError::Resample`] when either step is zero, a sub-hourly
+    /// file's interval differs from the run's step, or the step conversion
+    /// would not evenly divide (sub-hourly) or be a multiple of
+    /// (super-hourly) the hourly source interval.
+    pub fn new(file_step_secs: u32, run_step_secs: u32) -> Result<Self, WeatherError> {
+        if file_step_secs == 0 || run_step_secs == 0 {
+            return Err(WeatherError::Resample(format!(
+                "weather step sizes must be positive: file interval {file_step_secs} s, \
+                 run step {run_step_secs} s"
+            )));
+        }
+        if file_step_secs == run_step_secs {
+            return Ok(Self::Direct);
+        }
+        if file_step_secs != 3600 {
+            return Err(WeatherError::Resample(format!(
+                "the weather file's interval per record ({file_step_secs} s) does not match \
+                 the run's step ({run_step_secs} s): a sub-hourly weather file's interval \
+                 must equal the run's step, as in EnergyPlus (number of intervals per \
+                 hour on Weather file does not match specified number of Time Steps \
+                 Per Hour)"
+            )));
+        }
+        if run_step_secs > 3600 {
+            if !run_step_secs.is_multiple_of(3600) {
+                return Err(WeatherError::Resample(format!(
+                    "incompatible timestep: {run_step_secs} % {file_step_secs} != 0"
+                )));
+            }
+            return Ok(Self::Downsample {
+                ratio: run_step_secs as usize / 3600,
+            });
+        }
+        if !3600u32.is_multiple_of(run_step_secs) {
+            return Err(WeatherError::Resample(format!(
+                "the step ({run_step_secs} s) must divide the hour: EnergyPlus allows only \
+                 timesteps per hour evenly divisible into 60"
+            )));
+        }
+        Ok(Self::Interpolate {
+            steps_per_hour: 3600 / run_step_secs as usize,
+        })
+    }
+
+    /// The resampled row for a file record at a step whose time of hour is
+    /// `secs_in_hour`.
+    #[must_use]
+    pub fn row_for_record(&self, record: usize, secs_in_hour: usize, step_secs: u32) -> usize {
+        match self {
+            Self::Direct => record,
+            Self::Interpolate { steps_per_hour } => {
+                record * steps_per_hour + secs_in_hour / step_secs as usize
+            }
+            Self::Downsample { ratio } => record / ratio,
+        }
+    }
+}
+
+/// The eager weather size limit: a checked 64 MiB ceiling on explicit eager
+/// grids (`ParsedWeather::resampled`, `resample_weather`).
+pub const WEATHER_EAGER_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+
+/// How many lazy hourly interpolation rows one block holds.
+const WEATHER_BLOCK_ROWS: usize = 900;
+
+/// How many lazy hourly blocks stay strongly cached on one lazy grid.
+const WEATHER_BLOCK_CAPACITY: usize = 4;
+
+fn estimated_series_bytes(rows: usize, has_albedo: bool) -> Option<usize> {
+    let columns = 14usize + usize::from(has_albedo);
+    rows.checked_mul(columns)?
+        .checked_mul(std::mem::size_of::<f64>())
+}
+
+/// The hourly interpolation's canonical row addressing: the one layout both
+/// the materialized resample and the lazy block builder read.
+#[derive(Debug, Clone, Copy)]
+struct HourlyInterpolationLayout {
+    steps_per_hour: usize,
+    len: usize,
+    first_hour_k: usize,
+    first_hour_prev: usize,
+}
+
+impl HourlyInterpolationLayout {
+    fn new(
+        source: &WeatherTimeSeries,
+        steps_per_hour: usize,
+        first_hour: FirstHour,
+        start: chrono::NaiveDateTime,
+        addressing: &WeatherAddressing,
+    ) -> Result<Self, WeatherError> {
+        let len = source.len();
+        if len == 0 {
+            return Err(WeatherError::Resample(
+                "the weather series is empty".to_string(),
+            ));
+        }
+        if !len.is_multiple_of(24) {
+            return Err(WeatherError::Resample(format!(
+                "hourly weather must cover whole days: {len} records is not a multiple of 24"
+            )));
+        }
+        let first_hour_k = addressing.record_at(start)?;
+        let first_day = first_hour_k / 24;
+        let first_hour_prev = match first_hour {
+            FirstHour::Hour24 => first_day * 24 + 23,
+            FirstHour::Hour1 => first_day * 24,
+        };
+        Ok(Self {
+            steps_per_hour,
+            len,
+            first_hour_k,
+            first_hour_prev,
+        })
+    }
+
+    /// The step's record indices and EnergyPlus interpolation weights:
+    /// `this` is the record for hour `k`, `prev` the first-hour rule's or
+    /// previous hour's record, and `next` the solar midpoint's next hour
+    /// (hour 24's next hour is hour 1 of the same day). The last-hour weight
+    /// is `w = min(ts / n, 1)` and `wp = 1 - w`; the solar three-term weights
+    /// keep the zero terms so the summation shape matches EnergyPlus.
+    fn row_geometry(&self, row: usize) -> RowGeometry {
+        let n = self.steps_per_hour;
+        let k = row / n;
+        let ts = row % n + 1;
+        let prev = prev_record_index(k, self.first_hour_k, self.first_hour_prev, self.len);
+        let w = (ts as f64 / n as f64).min(1.0);
+        let wp = 1.0 - w;
+        let solar_weight = solar_interpolation_weight(n, ts);
+        let (solar_prev_w, solar_next_w) = if solar_weight == 1.0 {
+            (0.0, 0.0)
+        } else if 2 * ts < n {
+            (1.0 - solar_weight, 0.0)
+        } else {
+            (0.0, 1.0 - solar_weight)
+        };
+        let next = if k % 24 == 23 { (k / 24) * 24 } else { k + 1 };
+        RowGeometry {
+            k,
+            prev,
+            next,
+            w,
+            wp,
+            solar_weight,
+            solar_prev_w,
+            solar_next_w,
+        }
+    }
+
+    /// One channel at one row: last-hour fields use `prev * wp + current * w`
+    /// in that order, wind direction uses the circular shortest arc,
+    /// precipitation divides the weighted hourly depth by the steps per hour,
+    /// solar fields keep the three-term midpoint sum, held fields take the
+    /// hour's record, and sky temperature is recomputed from the row's
+    /// interpolated inputs.
+    fn field_with_geometry(
+        &self,
+        source: &WeatherTimeSeries,
+        field: WeatherField,
+        geometry: RowGeometry,
+    ) -> f64 {
+        match field_method(field) {
+            InterpMethod::LastHour => {
+                source.get(field, geometry.prev) * geometry.wp
+                    + source.get(field, geometry.k) * geometry.w
+            }
+            InterpMethod::LastHourCircular => circular_interp(
+                source.wind_dir_deg[geometry.prev],
+                source.wind_dir_deg[geometry.k],
+                geometry.w,
+            ),
+            InterpMethod::LastHourDivided => {
+                let weighted = source.liquid_precip_m[geometry.prev] * geometry.wp
+                    + source.liquid_precip_m[geometry.k] * geometry.w;
+                weighted / self.steps_per_hour as f64
+            }
+            InterpMethod::HourHold => source.get(field, geometry.k),
+            InterpMethod::SolarMidpoint => {
+                source.get(field, geometry.prev) * geometry.solar_prev_w
+                    + source.get(field, geometry.k) * geometry.solar_weight
+                    + source.get(field, geometry.next) * geometry.solar_next_w
+            }
+            InterpMethod::Recompute => {
+                let horizontal_infrared =
+                    self.field_with_geometry(source, WeatherField::HorizontalInfrared, geometry);
+                let dry_bulb = self.field_with_geometry(source, WeatherField::DryBulbC, geometry);
+                let dew_point = self.field_with_geometry(source, WeatherField::DewPointC, geometry);
+                let rel_humidity =
+                    self.field_with_geometry(source, WeatherField::RelHumidityPct, geometry);
+                let opaque_sky_cover =
+                    self.field_with_geometry(source, WeatherField::OpaqueSkyCover, geometry);
+                compute_sky_temp_c(
+                    horizontal_infrared,
+                    dry_bulb,
+                    dew_point,
+                    rel_humidity,
+                    opaque_sky_cover,
+                    SkyTempModel::default(),
+                )
+            }
+        }
+    }
+
+    fn field(&self, source: &WeatherTimeSeries, row: usize, field: WeatherField) -> f64 {
+        let geometry = self.row_geometry(row);
+        self.field_with_geometry(source, field, geometry)
+    }
+
+    fn row(&self, source: &WeatherTimeSeries, row_index: usize) -> WeatherRow {
+        let geometry = self.row_geometry(row_index);
+        let field = |field: WeatherField| self.field_with_geometry(source, field, geometry);
+        let values = WeatherRow {
+            dry_bulb_c: field(WeatherField::DryBulbC),
+            dew_point_c: field(WeatherField::DewPointC),
+            rel_humidity_pct: field(WeatherField::RelHumidityPct),
+            pressure_kpa: field(WeatherField::PressureKpa),
+            ghi_w_m2: field(WeatherField::GhiWM2),
+            dni_w_m2: field(WeatherField::DniWM2),
+            dhi_w_m2: field(WeatherField::DhiWM2),
+            wind_speed_m_s: field(WeatherField::WindSpeedMS),
+            wind_dir_deg: field(WeatherField::WindDirDeg),
+            opaque_sky_cover: field(WeatherField::OpaqueSkyCover),
+            horizontal_infrared_w_m2: field(WeatherField::HorizontalInfrared),
+            sky_temp_c: 0.0,
+            ground_temp_c: field(WeatherField::GroundTempC),
+            liquid_precip_m: field(WeatherField::LiquidPrecipM),
+            ground_albedo: field(WeatherField::SurfaceAlbedo),
+        };
+        WeatherRow {
+            sky_temp_c: compute_sky_temp_c(
+                values.horizontal_infrared_w_m2,
+                values.dry_bulb_c,
+                values.dew_point_c,
+                values.rel_humidity_pct,
+                values.opaque_sky_cover,
+                SkyTempModel::default(),
+            ),
+            ..values
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowGeometry {
+    k: usize,
+    prev: usize,
+    next: usize,
+    w: f64,
+    wp: f64,
+    solar_weight: f64,
+    solar_prev_w: f64,
+    solar_next_w: f64,
+}
+
+/// The lazy hourly-to-sub-hour weather grid: source hourly records stay at
+/// their source allocation and each step's row is interpolated in bounded
+/// shared blocks on demand.
+pub struct LazyHourlyWeather {
+    source: Arc<WeatherTimeSeries>,
+    interpolation: HourlyInterpolationLayout,
+    meta: WeatherMeta,
+    blocks: crate::cache::BoundedSingleFlightCache<usize, Vec<WeatherRow>>,
+    /// Identity a caller's last-block memo checks before reusing a row block.
+    cache_identity: Arc<()>,
+}
+
+impl std::fmt::Debug for LazyHourlyWeather {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LazyHourlyWeather")
+            .field("source_records", &self.source.len())
+            .field("steps_per_hour", &self.interpolation.steps_per_hour)
+            .field("rows", &self.len())
+            .field("block_rows", &WEATHER_BLOCK_ROWS)
+            .field("block_capacity", &WEATHER_BLOCK_CAPACITY)
+            .finish()
+    }
+}
+
+impl LazyHourlyWeather {
+    fn new(
+        source: Arc<WeatherTimeSeries>,
+        target_step_secs: u32,
+        first_hour: FirstHour,
+        start: chrono::NaiveDateTime,
+        addressing: &WeatherAddressing,
+    ) -> Result<Self, WeatherError> {
+        let steps_per_hour = (3600 / target_step_secs) as usize;
+        let interpolation =
+            HourlyInterpolationLayout::new(&source, steps_per_hour, first_hour, start, addressing)?;
+        let meta = WeatherMeta {
+            source_step_secs: target_step_secs,
+            record_label: RecordLabel::IntervalEnd,
+            stamp_convention: StampConvention::Standard,
+            ..source.meta.clone()
+        };
+        let blocks = crate::cache::BoundedSingleFlightCache::new(
+            crate::cache::CacheConfig {
+                max_entries: WEATHER_BLOCK_CAPACITY,
+                max_bytes: None,
+                prune_interval: 64,
+            },
+            |rows: &Vec<WeatherRow>| rows.len() * std::mem::size_of::<WeatherRow>(),
+        );
+        Ok(Self {
+            source,
+            interpolation,
+            meta,
+            blocks,
+            cache_identity: Arc::new(()),
+        })
+    }
+
+    fn len(&self) -> usize {
+        self.source.len() * self.interpolation.steps_per_hour
+    }
+
+    fn block(&self, block_index: usize) -> Arc<Vec<WeatherRow>> {
+        let start = block_index * WEATHER_BLOCK_ROWS;
+        let end = (start + WEATHER_BLOCK_ROWS).min(self.len());
+        let source = &self.source;
+        let interpolation = &self.interpolation;
+        let built = self.blocks.get_or_build(&block_index, || {
+            let rows = (start..end)
+                .map(|row| interpolation.row(source, row))
+                .collect::<Vec<_>>();
+            Ok::<Vec<WeatherRow>, std::convert::Infallible>(rows)
+        });
+        match built {
+            Ok(block) => block,
+            Err(never) => match never {},
+        }
+    }
+
+    fn row_at(&self, row: usize) -> WeatherRow {
+        let block_index = row / WEATHER_BLOCK_ROWS;
+        let offset = row % WEATHER_BLOCK_ROWS;
+        self.block(block_index)[offset]
+    }
+
+    fn row_at_cached(&self, row: usize, cache: &mut WeatherBlockCache) -> WeatherRow {
+        let block_index = row / WEATHER_BLOCK_ROWS;
+        let offset = row % WEATHER_BLOCK_ROWS;
+        if let Some((cached_index, block, identity)) = &cache.last
+            && *cached_index == block_index
+            && Arc::ptr_eq(identity, &self.cache_identity)
+        {
+            return block[offset];
+        }
+        let block = self.block(block_index);
+        let value = block[offset];
+        cache.last = Some((block_index, block, Arc::clone(&self.cache_identity)));
+        value
+    }
+
+    fn field_at(&self, field: WeatherField, row: usize) -> f64 {
+        self.interpolation.field(&self.source, row, field)
+    }
+}
+
+/// The per-evaluator last-block memo for [`ResampledWeather::row_at_cached`]:
+/// holds the most recently read lazy block so intra-block steps bypass the
+/// shared `SingleFlightCache` lookup, mutex, and LRU promotion entirely. The
+/// grid's identity is checked beside the block index, so reuse with another
+/// grid rebuilds instead of returning the previous grid's rows.
+#[derive(Debug, Default, Clone)]
+pub struct WeatherBlockCache {
+    last: Option<(usize, Arc<Vec<WeatherRow>>, Arc<()>)>,
+}
+
+/// The resampled weather grid the environment evaluates: materialized for
+/// same-step direct reads and small downsamples, lazy hourly blocks for
+/// hourly-to-sub-hour layouts, with the mains climate computed once per
+/// shared grid.
+pub struct ResampledWeather {
+    kind: ResampledWeatherKind,
+    step_secs: u32,
+    climate: OnceLock<(f64, f64)>,
+}
+
+#[derive(Debug)]
+enum ResampledWeatherKind {
+    Materialized(Arc<WeatherTimeSeries>),
+    HourlyBlocks(Arc<LazyHourlyWeather>),
+}
+
+impl std::fmt::Debug for ResampledWeather {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mode = match &self.kind {
+            ResampledWeatherKind::Materialized(_) => "materialized",
+            ResampledWeatherKind::HourlyBlocks(_) => "hourly_blocks",
+        };
+        f.debug_struct("ResampledWeather")
+            .field("mode", &mode)
+            .field("rows", &self.len())
+            .field("step_secs", &self.step_secs)
+            .finish()
+    }
+}
+
+impl ResampledWeather {
+    /// Resolve a source series to the run's step: same-step and downsample
+    /// layouts materialize, hourly-to-sub-hour layouts stay lazy.
+    ///
+    /// # Errors
+    ///
+    /// [`WeatherError`] when the target step or interval is invalid, the
+    /// file does not cover whole days, or a materialized downsample exceeds
+    /// the 64 MiB eager limit.
+    pub fn resample(
+        source: Arc<WeatherTimeSeries>,
+        target_step_secs: u32,
+        first_hour: FirstHour,
+        start: chrono::NaiveDateTime,
+        weather_year: WeatherYear,
+    ) -> Result<Self, WeatherError> {
+        let addressing = source.resample_precheck(target_step_secs, weather_year)?;
+        let layout = RecordLayout::new(source.meta.source_step_secs, target_step_secs)?;
+        match layout {
+            RecordLayout::Direct => Ok(Self {
+                kind: ResampledWeatherKind::Materialized(source),
+                step_secs: target_step_secs,
+                climate: OnceLock::new(),
+            }),
+            RecordLayout::Downsample { ratio } => {
+                if !source.len().is_multiple_of(ratio) {
+                    return Err(WeatherError::Resample(format!(
+                        "record count {} not divisible by downsample ratio {ratio}",
+                        source.len()
+                    )));
+                }
+                let rows = source.len() / ratio;
+                let estimated = estimated_series_bytes(rows, source.surface_albedo.is_some());
+                if estimated.is_none_or(|bytes| bytes > WEATHER_EAGER_LIMIT_BYTES) {
+                    return Err(WeatherError::Resample(format!(
+                        "the eager weather grid ({rows} rows) exceeds the {} MiB limit",
+                        WEATHER_EAGER_LIMIT_BYTES / (1024 * 1024)
+                    )));
+                }
+                let series = source.resample(target_step_secs, first_hour, start, weather_year)?;
+                Ok(Self {
+                    kind: ResampledWeatherKind::Materialized(Arc::new(series)),
+                    step_secs: target_step_secs,
+                    climate: OnceLock::new(),
+                })
+            }
+            RecordLayout::Interpolate { .. } => {
+                let lazy = LazyHourlyWeather::new(
+                    source,
+                    target_step_secs,
+                    first_hour,
+                    start,
+                    &addressing,
+                )?;
+                Ok(Self {
+                    kind: ResampledWeatherKind::HourlyBlocks(Arc::new(lazy)),
+                    step_secs: target_step_secs,
+                    climate: OnceLock::new(),
+                })
+            }
+        }
+    }
+
+    /// Number of resampled rows.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => series.len(),
+            ResampledWeatherKind::HourlyBlocks(lazy) => lazy.len(),
+        }
+    }
+
+    /// Whether the grid has no rows.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The materialized series when this grid is materialized.
+    #[must_use]
+    pub fn materialized_series(&self) -> Option<&Arc<WeatherTimeSeries>> {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => Some(series),
+            ResampledWeatherKind::HourlyBlocks(_) => None,
+        }
+    }
+
+    /// Whether this grid is a lazy hourly block grid.
+    #[must_use]
+    pub fn is_hourly_blocks(&self) -> bool {
+        matches!(self.kind, ResampledWeatherKind::HourlyBlocks(_))
+    }
+
+    /// One row by value, with the caller's last-block memo for lazy grids:
+    /// the shared block cache is consulted only when the block or grid
+    /// changes, while materialized grids serve the row directly.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `row` is out of bounds.
+    #[must_use]
+    pub fn row_at_cached(&self, row: usize, cache: &mut WeatherBlockCache) -> WeatherRow {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(_) => self.row_at(row),
+            ResampledWeatherKind::HourlyBlocks(lazy) => lazy.row_at_cached(row, cache),
+        }
+    }
+
+    /// One row by value.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `row` is out of bounds.
+    #[must_use]
+    pub fn row_at(&self, row: usize) -> WeatherRow {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => WeatherRow {
+                dry_bulb_c: series.dry_bulb_c[row],
+                dew_point_c: series.dew_point_c[row],
+                rel_humidity_pct: series.rel_humidity_pct[row],
+                pressure_kpa: series.pressure_kpa[row],
+                ghi_w_m2: series.ghi_w_m2[row],
+                dni_w_m2: series.dni_w_m2[row],
+                dhi_w_m2: series.dhi_w_m2[row],
+                wind_speed_m_s: series.wind_speed_m_s[row],
+                wind_dir_deg: series.wind_dir_deg[row],
+                opaque_sky_cover: series.opaque_sky_cover[row],
+                horizontal_infrared_w_m2: series.horizontal_infrared_w_m2[row],
+                sky_temp_c: series.sky_temp_c[row],
+                ground_temp_c: series.ground_temp_c[row],
+                liquid_precip_m: series.liquid_precip_m[row],
+                ground_albedo: series
+                    .surface_albedo
+                    .as_ref()
+                    .map_or(DEFAULT_GROUND_ALBEDO, |values| values[row]),
+            },
+            ResampledWeatherKind::HourlyBlocks(lazy) => lazy.row_at(row),
+        }
+    }
+
+    /// One channel of one row.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `row` is out of bounds.
+    #[must_use]
+    pub fn get(&self, field: WeatherField, row: usize) -> f64 {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => series.get(field, row),
+            ResampledWeatherKind::HourlyBlocks(lazy) => lazy.field_at(field, row),
+        }
+    }
+
+    /// One channel of one row, when the index is in bounds.
+    #[must_use]
+    pub fn get_checked(&self, field: WeatherField, row: usize) -> Option<f64> {
+        (row < self.len()).then(|| self.get(field, row))
+    }
+
+    /// Whether a row carries a per-row surface albedo column.
+    fn has_albedo(&self) -> bool {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => series.surface_albedo.is_some(),
+            ResampledWeatherKind::HourlyBlocks(lazy) => lazy.source.surface_albedo.is_some(),
+        }
+    }
+
+    /// The estimated size of materializing this grid, when it fits `usize`.
+    #[must_use]
+    pub fn estimated_materialized_bytes(&self) -> Option<usize> {
+        estimated_series_bytes(self.len(), self.has_albedo())
+    }
+
+    /// Materialize the grid as a [`WeatherTimeSeries`], enforcing the 64 MiB
+    /// eager limit. A materialized grid returns its own shared allocation.
+    ///
+    /// # Errors
+    ///
+    /// [`WeatherError::Resample`] when the eager grid exceeds the 64 MiB
+    /// limit.
+    pub fn materialize(&self) -> Result<Arc<WeatherTimeSeries>, WeatherError> {
+        match &self.kind {
+            ResampledWeatherKind::Materialized(series) => {
+                let estimated = series.estimated_memory_bytes();
+                if estimated.is_none_or(|bytes| bytes > WEATHER_EAGER_LIMIT_BYTES) {
+                    return Err(WeatherError::Resample(format!(
+                        "the eager weather grid ({} rows) exceeds the {} MiB limit",
+                        series.len(),
+                        WEATHER_EAGER_LIMIT_BYTES / (1024 * 1024)
+                    )));
+                }
+                Ok(Arc::clone(series))
+            }
+            ResampledWeatherKind::HourlyBlocks(lazy) => {
+                let rows = lazy.len();
+                let estimated = estimated_series_bytes(rows, lazy.source.surface_albedo.is_some());
+                if estimated.is_none_or(|bytes| bytes > WEATHER_EAGER_LIMIT_BYTES) {
+                    return Err(WeatherError::Resample(format!(
+                        "the eager weather grid ({rows} rows) exceeds the {} MiB limit",
+                        WEATHER_EAGER_LIMIT_BYTES / (1024 * 1024)
+                    )));
+                }
+                let source = &lazy.source;
+                let interpolation = &lazy.interpolation;
+                let mut series = WeatherTimeSeries {
+                    meta: lazy.meta.clone(),
+                    design_conditions: source.design_conditions,
+                    stamps: Vec::new(),
+                    dry_bulb_c: vec![0.0; rows],
+                    dew_point_c: vec![0.0; rows],
+                    rel_humidity_pct: vec![0.0; rows],
+                    pressure_kpa: vec![0.0; rows],
+                    ghi_w_m2: vec![0.0; rows],
+                    dni_w_m2: vec![0.0; rows],
+                    dhi_w_m2: vec![0.0; rows],
+                    wind_speed_m_s: vec![0.0; rows],
+                    wind_dir_deg: vec![0.0; rows],
+                    opaque_sky_cover: vec![0.0; rows],
+                    horizontal_infrared_w_m2: vec![0.0; rows],
+                    sky_temp_c: vec![0.0; rows],
+                    ground_temp_c: vec![0.0; rows],
+                    liquid_precip_m: vec![0.0; rows],
+                    surface_albedo: source.surface_albedo.as_ref().map(|_| vec![0.0; rows]),
+                };
+                for row in 0..rows {
+                    let value = interpolation.row(source, row);
+                    series.dry_bulb_c[row] = value.dry_bulb_c;
+                    series.dew_point_c[row] = value.dew_point_c;
+                    series.rel_humidity_pct[row] = value.rel_humidity_pct;
+                    series.pressure_kpa[row] = value.pressure_kpa;
+                    series.ghi_w_m2[row] = value.ghi_w_m2;
+                    series.dni_w_m2[row] = value.dni_w_m2;
+                    series.dhi_w_m2[row] = value.dhi_w_m2;
+                    series.wind_speed_m_s[row] = value.wind_speed_m_s;
+                    series.wind_dir_deg[row] = value.wind_dir_deg;
+                    series.opaque_sky_cover[row] = value.opaque_sky_cover;
+                    series.horizontal_infrared_w_m2[row] = value.horizontal_infrared_w_m2;
+                    series.sky_temp_c[row] = value.sky_temp_c;
+                    series.ground_temp_c[row] = value.ground_temp_c;
+                    series.liquid_precip_m[row] = value.liquid_precip_m;
+                    if let Some(albedo) = series.surface_albedo.as_mut() {
+                        albedo[row] = value.ground_albedo;
+                    }
+                }
+                Ok(Arc::new(series))
+            }
+        }
+    }
+
+    /// The water-mains climate inputs `(annual mean, monthly range)` computed
+    /// once per shared grid by streaming rows in legacy sequential order.
+    #[must_use]
+    pub fn mains_climate(&self) -> (f64, f64) {
+        *self.climate.get_or_init(|| match &self.kind {
+            ResampledWeatherKind::Materialized(series) => {
+                mains_climate_from_dry_bulb(series.len(), self.step_secs, |index| {
+                    series.dry_bulb_c[index]
+                })
+            }
+            ResampledWeatherKind::HourlyBlocks(lazy) => {
+                let layout = &lazy.interpolation;
+                let source = &lazy.source;
+                let mut accumulator = MainsClimateAccumulator::new(lazy.len(), self.step_secs);
+                let n = layout.steps_per_hour;
+                let n_f = n as f64;
+                for k in 0..layout.len {
+                    let prev = prev_record_index(
+                        k,
+                        layout.first_hour_k,
+                        layout.first_hour_prev,
+                        layout.len,
+                    );
+                    let prev_value = source.dry_bulb_c[prev];
+                    let current_value = source.dry_bulb_c[k];
+                    for ts in 1..=n {
+                        let w = (ts as f64 / n_f).min(1.0);
+                        let wp = 1.0 - w;
+                        accumulator.push(prev_value * wp + current_value * w);
+                    }
+                }
+                accumulator.finish()
+            }
+        })
+    }
+}
+
+/// Computes the water-mains climate inputs `(annual mean, monthly range)`
+/// from a dry-bulb sequence read in row order without materializing the
+/// sequence. The summation order is the legacy sequential order.
+#[must_use]
+pub fn mains_climate_from_dry_bulb(
+    len: usize,
+    step_secs: u32,
+    mut value_at: impl FnMut(usize) -> f64,
+) -> (f64, f64) {
+    let mut accumulator = MainsClimateAccumulator::new(len, step_secs);
+    for index in 0..len {
+        accumulator.push(value_at(index));
+    }
+    accumulator.finish()
+}
+
+struct MainsClimateAccumulator {
+    len: usize,
+    samples_per_day: usize,
+    month_index: usize,
+    month_cursor: usize,
+    month_sum: f64,
+    month_means: Vec<f64>,
+    total_sum: f64,
+    month_days: [usize; 12],
+}
+
+impl MainsClimateAccumulator {
+    fn new(len: usize, step_secs: u32) -> Self {
+        let samples_per_day = usize::try_from(86_400 / step_secs.max(1)).unwrap_or(0);
+        let is_leap = samples_per_day > 0 && len == 366 * samples_per_day;
+        let month_days = crate::epw::monthly_day_counts(is_leap);
+        Self {
+            len,
+            samples_per_day,
+            month_index: 0,
+            month_cursor: 0,
+            month_sum: 0.0,
+            month_means: Vec::with_capacity(12),
+            total_sum: 0.0,
+            month_days,
+        }
+    }
+
+    fn push(&mut self, value: f64) {
+        self.total_sum += value;
+        if self.month_index < 12 && self.samples_per_day > 0 {
+            let month_samples = self.month_days[self.month_index] * self.samples_per_day;
+            self.month_sum += value;
+            self.month_cursor += 1;
+            if self.month_cursor == month_samples {
+                self.month_means.push(self.month_sum / month_samples as f64);
+                self.month_index += 1;
+                self.month_cursor = 0;
+                self.month_sum = 0.0;
+            }
+        }
+    }
+
+    fn finish(self) -> (f64, f64) {
+        let annual_avg_c = if self.len == 0 {
+            20.0
+        } else {
+            self.total_sum / self.len as f64
+        };
+        if self.samples_per_day == 0 {
+            return (annual_avg_c, 0.0);
+        }
+        if self.month_means.len() >= 2 {
+            let min = self
+                .month_means
+                .iter()
+                .copied()
+                .fold(f64::INFINITY, f64::min);
+            let max = self
+                .month_means
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, f64::max);
+            let range = (max - min).max(0.0);
+            return (annual_avg_c, range.max(1.0));
+        }
+        (annual_avg_c, 0.0)
+    }
+}
+
 /// The unweighted cooling-month mask a climate cooling fan runs on:
 /// `1.0` for a month whose mean dry-bulb is strictly above `63.0 °F`, else
 /// `0.0`. The annual duty factor is the mask's mean (`sum(months) / 12.0`).
@@ -981,6 +1832,13 @@ impl WeatherTimeSeries {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// The estimated materialized row payload in bytes, when it fits
+    /// `usize`.
+    #[must_use]
+    pub fn estimated_memory_bytes(&self) -> Option<usize> {
+        estimated_series_bytes(self.len(), self.surface_albedo.is_some())
     }
 
     /// Whether the file carries Feb 29 records: any stamp dated Feb 29.
@@ -1242,119 +2100,84 @@ impl WeatherTimeSeries {
         // and actual year rules): the interpolation's first-hour rule and
         // the construction checks resolve records through it.
         let addressing = self.resample_precheck(target_step_secs, weather_year)?;
+        let layout = RecordLayout::new(self.meta.source_step_secs, target_step_secs)?;
 
-        let source = self.meta.source_step_secs;
+        match layout {
+            RecordLayout::Direct => Ok(self.clone()),
+            RecordLayout::Downsample { ratio } => {
+                // Downsampling: an hourly file at a step longer than an hour
+                // keeps the interval mean of the records the step covers.
+                if !self.len().is_multiple_of(ratio) {
+                    return Err(WeatherError::Resample(format!(
+                        "record count {} not divisible by downsample ratio {ratio}",
+                        self.len()
+                    )));
+                }
 
-        if source == target_step_secs {
-            return Ok(self.clone());
-        }
+                // Instantaneous fields -> mean.
+                let dry_bulb_c = mean_downsample(&self.dry_bulb_c, ratio);
+                let dew_point_c = mean_downsample(&self.dew_point_c, ratio);
+                let rel_humidity_pct = mean_downsample(&self.rel_humidity_pct, ratio);
+                let pressure_kpa = mean_downsample(&self.pressure_kpa, ratio);
+                let horizontal_infrared_w_m2 =
+                    mean_downsample(&self.horizontal_infrared_w_m2, ratio);
+                let ground_temp_c = mean_downsample(&self.ground_temp_c, ratio);
+                let opaque_sky_cover = mean_downsample(&self.opaque_sky_cover, ratio);
 
-        // A sub-hourly file's records are its timesteps: the run's step
-        // must equal the file's interval, or the run is an error, as
-        // EnergyPlus refuses the mismatch
-        // (`WeatherManager.cc:715-722`). Today's resampling of such
-        // files (the mean when finer, PCHIP or hold when coarser) is
-        // gone.
-        if source != 3600 {
-            return Err(WeatherError::Resample(format!(
-                "the weather file's interval per record ({source} s) does not match the run's \
-                 step ({target_step_secs} s): a sub-hourly weather file's interval must equal \
-                 the run's step, as in EnergyPlus (number of intervals per hour on Weather \
-                 file does not match specified number of Time Steps Per Hour)"
-            )));
-        }
+                // Recompute sky temperature from downsampled inputs (same rationale as
+                // the interpolation: T_sky is non-linear in its inputs, so averaging
+                // T_sky is inconsistent with averaging the input fields).
+                let sky_temp_c: Vec<f64> = dry_bulb_c
+                    .iter()
+                    .zip(&dew_point_c)
+                    .zip(&rel_humidity_pct)
+                    .zip(&horizontal_infrared_w_m2)
+                    .zip(&opaque_sky_cover)
+                    .map(|((((&db, &dp), &rh), &ir), &osc)| {
+                        compute_sky_temp_c(ir, db, dp, rh, osc, SkyTempModel::default())
+                    })
+                    .collect();
 
-        if target_step_secs > 3600 {
-            // Downsampling: an hourly file at a step longer than an hour
-            // keeps the interval mean of the records the step covers.
-            if !target_step_secs.is_multiple_of(source) {
-                return Err(WeatherError::Resample(format!(
-                    "incompatible timestep: {target_step_secs} % {source} != 0"
-                )));
-            }
-            let ratio = (target_step_secs / source) as usize;
-
-            if !self.len().is_multiple_of(ratio) {
-                return Err(WeatherError::Resample(format!(
-                    "record count {} not divisible by downsample ratio {ratio}",
-                    self.len()
-                )));
-            }
-
-            // Instantaneous fields → mean.
-            let dry_bulb_c = mean_downsample(&self.dry_bulb_c, ratio);
-            let dew_point_c = mean_downsample(&self.dew_point_c, ratio);
-            let rel_humidity_pct = mean_downsample(&self.rel_humidity_pct, ratio);
-            let pressure_kpa = mean_downsample(&self.pressure_kpa, ratio);
-            let horizontal_infrared_w_m2 = mean_downsample(&self.horizontal_infrared_w_m2, ratio);
-            let ground_temp_c = mean_downsample(&self.ground_temp_c, ratio);
-            let opaque_sky_cover = mean_downsample(&self.opaque_sky_cover, ratio);
-
-            // Recompute sky temperature from downsampled inputs (same rationale as
-            // the interpolation: T_sky is non-linear in its inputs, so averaging
-            // T_sky is inconsistent with averaging the input fields).
-            let sky_temp_c: Vec<f64> = dry_bulb_c
-                .iter()
-                .zip(&dew_point_c)
-                .zip(&rel_humidity_pct)
-                .zip(&horizontal_infrared_w_m2)
-                .zip(&opaque_sky_cover)
-                .map(|((((&db, &dp), &rh), &ir), &osc)| {
-                    compute_sky_temp_c(ir, db, dp, rh, osc, SkyTempModel::default())
+                Ok(Self {
+                    meta: WeatherMeta {
+                        source_step_secs: target_step_secs,
+                        record_label: RecordLabel::IntervalEnd,
+                        stamp_convention: StampConvention::Standard,
+                        ..self.meta.clone()
+                    },
+                    design_conditions: self.design_conditions,
+                    stamps: Vec::new(),
+                    dry_bulb_c,
+                    dew_point_c,
+                    rel_humidity_pct,
+                    pressure_kpa,
+                    horizontal_infrared_w_m2,
+                    sky_temp_c,
+                    ground_temp_c,
+                    opaque_sky_cover,
+                    wind_speed_m_s: mean_downsample(&self.wind_speed_m_s, ratio),
+                    wind_dir_deg: mean_downsample(&self.wind_dir_deg, ratio),
+                    // Solar fields -> mean (average irradiance preserves energy).
+                    ghi_w_m2: mean_downsample(&self.ghi_w_m2, ratio),
+                    dni_w_m2: mean_downsample(&self.dni_w_m2, ratio),
+                    dhi_w_m2: mean_downsample(&self.dhi_w_m2, ratio),
+                    // Accumulated depth -> sum.
+                    liquid_precip_m: sum_downsample(&self.liquid_precip_m, ratio),
+                    // Surface property -> mean. Mean is acceptable for downsampling albedo
+                    // because reflected solar is linear in albedo: mean(albedo) * GHI equals
+                    // mean(albedo * GHI) when GHI is constant within the block.
+                    surface_albedo: self
+                        .surface_albedo
+                        .as_ref()
+                        .map(|v| mean_downsample(v, ratio)),
                 })
-                .collect();
-
-            return Ok(Self {
-                meta: WeatherMeta {
-                    source_step_secs: target_step_secs,
-                    record_label: RecordLabel::IntervalEnd,
-                    stamp_convention: StampConvention::Standard,
-                    ..self.meta.clone()
-                },
-                design_conditions: self.design_conditions,
-                stamps: Vec::new(),
-                dry_bulb_c,
-                dew_point_c,
-                rel_humidity_pct,
-                pressure_kpa,
-                horizontal_infrared_w_m2,
-                sky_temp_c,
-                ground_temp_c,
-                opaque_sky_cover,
-                wind_speed_m_s: mean_downsample(&self.wind_speed_m_s, ratio),
-                wind_dir_deg: mean_downsample(&self.wind_dir_deg, ratio),
-                // Solar fields → mean (average irradiance preserves energy).
-                ghi_w_m2: mean_downsample(&self.ghi_w_m2, ratio),
-                dni_w_m2: mean_downsample(&self.dni_w_m2, ratio),
-                dhi_w_m2: mean_downsample(&self.dhi_w_m2, ratio),
-                // Accumulated depth → sum.
-                liquid_precip_m: sum_downsample(&self.liquid_precip_m, ratio),
-                // Surface property → mean. Mean is acceptable for downsampling albedo
-                // because reflected solar is linear in albedo: mean(albedo) × GHI equals
-                // mean(albedo × GHI) when GHI is constant within the block.
-                surface_albedo: self
-                    .surface_albedo
-                    .as_ref()
-                    .map(|v| mean_downsample(v, ratio)),
-            });
+            }
+            RecordLayout::Interpolate { steps_per_hour } => {
+                // An hourly file at a step shorter than an hour: the EnergyPlus
+                // interpolation.
+                self.interpolate_hourly_records(steps_per_hour, first_hour, start, &addressing)
+            }
         }
-
-        // An hourly file at a step shorter than an hour: the EnergyPlus
-        // interpolation. The step must divide the hour (EnergyPlus allows
-        // only timesteps per hour that divide 60,
-        // `idd/Energy+.idd.in:925-936`).
-        if !3600u32.is_multiple_of(target_step_secs) {
-            return Err(WeatherError::Resample(format!(
-                "the step ({target_step_secs} s) must divide the hour: EnergyPlus allows only \
-                 timesteps per hour evenly divisible into 60"
-            )));
-        }
-        self.interpolate_hourly_records(
-            (3600 / target_step_secs) as usize,
-            first_hour,
-            start,
-            &addressing,
-        )
     }
 
     /// The EnergyPlus interpolation of an hourly file at a step shorter
@@ -1387,33 +2210,13 @@ impl WeatherTimeSeries {
         start: chrono::NaiveDateTime,
         addressing: &WeatherAddressing,
     ) -> Result<Self, WeatherError> {
-        let n = steps_per_hour;
-        let len = self.len();
-        if len == 0 {
-            return Err(WeatherError::Resample(
-                "the weather series is empty".to_string(),
-            ));
-        }
-        if !len.is_multiple_of(24) {
-            return Err(WeatherError::Resample(format!(
-                "hourly weather must cover whole days: {len} records is not a multiple of 24"
-            )));
-        }
-
-        // The run's start's record, addressed by calendar date: the hour
-        // containing the run's start, whose steps interpolate from the
-        // record the first-hour rule names.
-        let first_hour_k = addressing.record_at(start)?;
-        let first_day = first_hour_k / 24;
-        let first_hour_prev = match first_hour {
-            FirstHour::Hour24 => first_day * 24 + 23,
-            FirstHour::Hour1 => first_day * 24,
-        };
-
-        let rows = len * n;
+        let layout =
+            HourlyInterpolationLayout::new(self, steps_per_hour, first_hour, start, addressing)?;
+        let rows = layout.len * layout.steps_per_hour;
         let mut out = Self {
             meta: WeatherMeta {
-                source_step_secs: u32::try_from(3600 / n).expect("the steps per hour divide 3600"),
+                source_step_secs: u32::try_from(3600 / layout.steps_per_hour)
+                    .expect("the steps per hour divide 3600"),
                 record_label: RecordLabel::IntervalEnd,
                 stamp_convention: StampConvention::Standard,
                 ..self.meta.clone()
@@ -1436,159 +2239,46 @@ impl WeatherTimeSeries {
             liquid_precip_m: vec![0.0; rows],
             surface_albedo: self.surface_albedo.as_ref().map(|_| vec![0.0; rows]),
         };
-
-        // The last-hour fields: `prev * wp + this * w` per row, the
-        // weights EnergyPlus's (`wgt_curr = ts / N`, `wgt_prev =
-        // 1 - wgt_curr`, `WeatherManager.cc:8343-8347`; the weighted sum
-        // prev-first, `:3094-3105`).
-        let last_hour_field = |field: WeatherField, out_column: &mut Vec<f64>| {
-            for k in 0..len {
-                let prev = prev_record_index(k, first_hour_k, first_hour_prev, len);
-                for ts in 1..=n {
-                    let w = (ts as f64 / n as f64).min(1.0);
-                    let wp = 1.0 - w;
-                    out_column[k * n + ts - 1] =
-                        self.get(field, prev) * wp + self.get(field, k) * w;
-                }
-            }
-        };
-        for (field, column) in [
-            (WeatherField::DryBulbC, &mut out.dry_bulb_c),
-            (WeatherField::DewPointC, &mut out.dew_point_c),
-            (WeatherField::RelHumidityPct, &mut out.rel_humidity_pct),
-            (WeatherField::PressureKpa, &mut out.pressure_kpa),
-            (WeatherField::WindSpeedMS, &mut out.wind_speed_m_s),
-            (WeatherField::OpaqueSkyCover, &mut out.opaque_sky_cover),
-            (
-                WeatherField::HorizontalInfrared,
-                &mut out.horizontal_infrared_w_m2,
-            ),
-        ] {
-            debug_assert_eq!(field_method(field), InterpMethod::LastHour);
-            last_hour_field(field, column);
-        }
-
-        // The wind direction: the same weight, on the circle.
-        for k in 0..len {
-            let prev = prev_record_index(k, first_hour_k, first_hour_prev, len);
-            for ts in 1..=n {
-                let w = (ts as f64 / n as f64).min(1.0);
-                out.wind_dir_deg[k * n + ts - 1] =
-                    circular_interp(self.wind_dir_deg[prev], self.wind_dir_deg[k], w);
-            }
-        }
-
-        // The precipitation: the weighted hourly depth divided by N.
-        for k in 0..len {
-            let prev = prev_record_index(k, first_hour_k, first_hour_prev, len);
-            for ts in 1..=n {
-                let w = (ts as f64 / n as f64).min(1.0);
-                let wp = 1.0 - w;
-                let weighted = self.liquid_precip_m[prev] * wp + self.liquid_precip_m[k] * w;
-                out.liquid_precip_m[k * n + ts - 1] = weighted / n as f64;
-            }
-        }
-
-        // The solar fields: EnergyPlus's midpoint interpolation. The
-        // hourly average is the value at the hour's midpoint (Engineering
-        // Reference, "Weather File Solar Interpolation",
-        // climate-calculations.tex:304-306), so the step's value is
-        // linear interpolation between hour midpoints evaluated at the
-        // step's end: before the half hour the remainder goes to the
-        // previous hour's record, after it to the next hour's
-        // (`WeatherManager.cc:3074-3091, 3113-3116`), at it the hour's
-        // own record. The next hour of hour 24 is hour 1 of the same day
-        // (`:3061-3065`); the previous hour of the run's first hour is
-        // the record the first-hour rule names. The three-term sum and
-        // the zero weights stay in E+'s form (`last * prev_w + this *
-        // wgt + next * next_w`).
-        let solar_weights: Vec<f64> = (1..=n)
-            .map(|ts| solar_interpolation_weight(n, ts))
-            .collect();
-        tracing::debug!(steps_per_hour = n, weights = ?solar_weights, "the solar interpolation weights");
-        for (field, column) in [
-            (WeatherField::GhiWM2, &mut out.ghi_w_m2),
-            (WeatherField::DniWM2, &mut out.dni_w_m2),
-            (WeatherField::DhiWM2, &mut out.dhi_w_m2),
-        ] {
-            debug_assert_eq!(field_method(field), InterpMethod::SolarMidpoint);
-            for k in 0..len {
-                let prev = prev_record_index(k, first_hour_k, first_hour_prev, len);
-                let hour_in_day = k % 24;
-                // The next hour of hour 24 is hour 1 of the same day's
-                // records, not the next day's hour 1.
-                let next = if hour_in_day == 23 {
-                    (k / 24) * 24
-                } else {
-                    k + 1
-                };
-                for ts in 1..=n {
-                    let wgt = solar_weights[ts - 1];
-                    let (prev_w, next_w) = if wgt == 1.0 {
-                        (0.0, 0.0)
-                    } else if 2 * ts < n {
-                        (1.0 - wgt, 0.0)
-                    } else {
-                        (0.0, 1.0 - wgt)
-                    };
-                    column[k * n + ts - 1] = self.get(field, prev) * prev_w
-                        + self.get(field, k) * wgt
-                        + self.get(field, next) * next_w;
-                }
-            }
-        }
-
-        // The held fields: the hour's record across its steps.
-        {
-            let field = WeatherField::GroundTempC;
-            let column = &mut out.ground_temp_c;
-            debug_assert_eq!(field_method(field), InterpMethod::HourHold);
-            for k in 0..len {
-                for ts in 1..=n {
-                    column[k * n + ts - 1] = self.get(field, k);
-                }
-            }
-        }
-        if let Some(albedo) = self.surface_albedo.as_ref() {
-            let out_albedo = out
-                .surface_albedo
-                .as_mut()
-                .expect("the albedo column exists when the source's does");
-            for k in 0..len {
-                for ts in 1..=n {
-                    out_albedo[k * n + ts - 1] = albedo[k];
-                }
-            }
-        }
-
-        // The sky temperature: recomputed from each row's interpolated
-        // inputs (`calcSky`, `WeatherManager.cc:3106-3113`), never
-        // interpolated itself.
         for row in 0..rows {
-            out.sky_temp_c[row] = compute_sky_temp_c(
-                out.horizontal_infrared_w_m2[row],
-                out.dry_bulb_c[row],
-                out.dew_point_c[row],
-                out.rel_humidity_pct[row],
-                out.opaque_sky_cover[row],
-                SkyTempModel::default(),
-            );
+            let value = layout.row(self, row);
+            out.dry_bulb_c[row] = value.dry_bulb_c;
+            out.dew_point_c[row] = value.dew_point_c;
+            out.rel_humidity_pct[row] = value.rel_humidity_pct;
+            out.pressure_kpa[row] = value.pressure_kpa;
+            out.ghi_w_m2[row] = value.ghi_w_m2;
+            out.dni_w_m2[row] = value.dni_w_m2;
+            out.dhi_w_m2[row] = value.dhi_w_m2;
+            out.wind_speed_m_s[row] = value.wind_speed_m_s;
+            out.wind_dir_deg[row] = value.wind_dir_deg;
+            out.opaque_sky_cover[row] = value.opaque_sky_cover;
+            out.horizontal_infrared_w_m2[row] = value.horizontal_infrared_w_m2;
+            out.sky_temp_c[row] = value.sky_temp_c;
+            out.ground_temp_c[row] = value.ground_temp_c;
+            out.liquid_precip_m[row] = value.liquid_precip_m;
+            if let Some(albedo) = out.surface_albedo.as_mut() {
+                albedo[row] = value.ground_albedo;
+            }
         }
-
-        // The record indices and weights of the first step of each day,
-        // at debug: the interpolation's audit trail.
-        for day in 0..len / 24 {
+        let solar_weights: Vec<f64> = (1..=layout.steps_per_hour)
+            .map(|ts| solar_interpolation_weight(layout.steps_per_hour, ts))
+            .collect();
+        tracing::debug!(
+            steps_per_hour = layout.steps_per_hour,
+            weights = ?solar_weights,
+            "the solar interpolation weights"
+        );
+        for day in 0..layout.len / 24 {
             let k = day * 24;
-            let prev = prev_record_index(k, first_hour_k, first_hour_prev, len);
+            let prev =
+                prev_record_index(k, layout.first_hour_k, layout.first_hour_prev, layout.len);
             tracing::debug!(
                 day,
                 first_step_record = k,
                 previous_record = prev,
-                weight_this_hour = 1.0 / n as f64,
+                weight_this_hour = 1.0 / layout.steps_per_hour as f64,
                 "weather interpolation, the day's first step"
             );
         }
-
         Ok(out)
     }
 }
@@ -1624,7 +2314,8 @@ pub struct WeatherAddressing {
     /// The file's interval per record, in seconds.
     file_interval_secs: u32,
     records_per_hour: usize,
-    /// The file's day count (its records per day × 24).
+    /// The file's day count (its record count divided by 24 times its
+    /// records per hour).
     file_days: usize,
     /// The file's record count.
     file_len: usize,
@@ -1909,12 +2600,15 @@ fn sum_downsample(values: &[f64], ratio: usize) -> Vec<f64> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::{
         DataPeriod, FirstHour, PressureSource, RecordLabel, StampConvention, WeatherDstDates,
         WeatherError, WeatherField, WeatherMeta, WeatherTimeSeries, WeatherYear,
         ceiling_fan_months_from_monthly_dry_bulb, solar_interpolation_weight,
     };
     use chrono::NaiveDate;
+    use chrono::{Datelike, Timelike as _};
 
     /// The start every test's resample reads from: the file's own first
     /// midnight, unless a test's first-hour rule needs another day.
@@ -3338,6 +4032,394 @@ Year,Month,Day,Hour,Minute,DHI,DNI,GHI,Temperature,Pressure,Dew Point,Relative H
         assert_eq!(
             mask,
             [0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        );
+    }
+
+    /// A synthetic multi-day hourly series with nonlinear, varied channels
+    /// (including precip, a wind-direction wrap, solar energy and optional
+    /// per-row albedo) for the lazy-vs-eager differential checks.
+    fn differential_hourly_series(days: usize, albedo: bool) -> WeatherTimeSeries {
+        let rows = days * 24;
+        let mut series = WeatherTimeSeries {
+            meta: meta(),
+            design_conditions: None,
+            stamps: Vec::new(),
+            dry_bulb_c: vec![0.0; rows],
+            dew_point_c: vec![0.0; rows],
+            rel_humidity_pct: vec![0.0; rows],
+            pressure_kpa: vec![0.0; rows],
+            ghi_w_m2: vec![0.0; rows],
+            dni_w_m2: vec![0.0; rows],
+            dhi_w_m2: vec![0.0; rows],
+            wind_speed_m_s: vec![0.0; rows],
+            wind_dir_deg: vec![0.0; rows],
+            opaque_sky_cover: vec![0.0; rows],
+            horizontal_infrared_w_m2: vec![0.0; rows],
+            sky_temp_c: vec![0.0; rows],
+            ground_temp_c: vec![0.0; rows],
+            liquid_precip_m: vec![0.0; rows],
+            surface_albedo: None,
+        };
+        series.dry_bulb_c = (0..rows)
+            .map(|i| 5.0 + 12.5 * libm::sin(i as f64 * 0.37) + (i % 7) as f64 * 0.125)
+            .collect();
+        series.dew_point_c = (0..rows)
+            .map(|i| -3.0 + 6.0 * libm::cos(i as f64 * 0.21) + (i % 5) as f64 * 0.0625)
+            .collect();
+        series.rel_humidity_pct = (0..rows)
+            .map(|i| 35.0 + 40.0 * libm::sin(i as f64 * 0.11).abs())
+            .collect();
+        series.pressure_kpa = (0..rows).map(|i| 98.0 + (i % 13) as f64 * 0.25).collect();
+        series.ghi_w_m2 = (0..rows)
+            .map(|i| (i % 24) as f64 * 37.5 + (i % 5) as f64)
+            .collect();
+        series.dni_w_m2 = (0..rows)
+            .map(|i| (i % 24) as f64 * 29.25 + (i % 3) as f64 * 1.5)
+            .collect();
+        series.dhi_w_m2 = (0..rows).map(|i| (i % 24) as f64 * 8.125 + 0.25).collect();
+        series.wind_speed_m_s = (0..rows).map(|i| 0.5 + (i % 11) as f64 * 0.375).collect();
+        series.wind_dir_deg = (0..rows)
+            .map(|i| {
+                if i % 9 == 0 {
+                    359.5
+                } else {
+                    (i % 17) as f64 * 21.25
+                }
+            })
+            .collect();
+        series.opaque_sky_cover = (0..rows).map(|i| (i % 10) as f64 * 0.7).collect();
+        series.horizontal_infrared_w_m2 =
+            (0..rows).map(|i| 220.0 + (i % 19) as f64 * 2.5).collect();
+        series.ground_temp_c = (0..rows).map(|i| 8.0 + (i % 31) as f64 * 0.0625).collect();
+        series.liquid_precip_m = (0..rows)
+            .map(|i| if i % 23 == 0 { 0.011 } else { 0.0 })
+            .collect();
+        series.surface_albedo = albedo.then(|| {
+            (0..rows)
+                .map(|i| 0.12 + (i % 7) as f64 * 0.01)
+                .collect::<Vec<_>>()
+        });
+        series
+    }
+
+    #[test]
+    fn lazy_hourly_blocks_match_eager_resample_bitwise() {
+        use super::{
+            FirstHour, ResampledWeather, WeatherField, WeatherYear, mains_climate_from_dry_bulb,
+        };
+        let source = Arc::new(differential_hourly_series(2, true));
+        let fields = [
+            WeatherField::DryBulbC,
+            WeatherField::DewPointC,
+            WeatherField::RelHumidityPct,
+            WeatherField::PressureKpa,
+            WeatherField::GhiWM2,
+            WeatherField::DniWM2,
+            WeatherField::DhiWM2,
+            WeatherField::WindSpeedMS,
+            WeatherField::WindDirDeg,
+            WeatherField::OpaqueSkyCover,
+            WeatherField::HorizontalInfrared,
+            WeatherField::SkyTempC,
+            WeatherField::GroundTempC,
+            WeatherField::LiquidPrecipM,
+            WeatherField::SurfaceAlbedo,
+        ];
+        for first_hour in [FirstHour::Hour24, FirstHour::Hour1] {
+            for step_secs in [900u32, 300, 60, 1] {
+                let start = NaiveDate::from_ymd_opt(2024, 2, 28)
+                    .expect("date")
+                    .and_hms_opt(0, 30, 0)
+                    .expect("time");
+                let eager = source
+                    .resample(step_secs, first_hour, start, WeatherYear::Typical)
+                    .expect("the eager resample succeeds");
+                let grid = ResampledWeather::resample(
+                    Arc::clone(&source),
+                    step_secs,
+                    first_hour,
+                    start,
+                    WeatherYear::Typical,
+                )
+                .expect("the lazy grid resolves");
+                assert!(grid.is_hourly_blocks(), "sub-hour grids stay lazy");
+                assert_eq!(grid.len(), eager.len());
+                for row in 0..eager.len() {
+                    let row_value = grid.row_at(row);
+                    for field in fields {
+                        let value = row_value.get(field);
+                        let expected = eager.get(field, row);
+                        assert_eq!(
+                            value.to_bits(),
+                            expected.to_bits(),
+                            "first_hour {first_hour:?}, step {step_secs}, row {row}, field {field:?}: row_at diverges"
+                        );
+                        let read = grid.get(field, row);
+                        assert_eq!(
+                            read.to_bits(),
+                            expected.to_bits(),
+                            "first_hour {first_hour:?}, step {step_secs}, row {row}, field {field:?}: get diverges"
+                        );
+                    }
+                }
+                let (avg, range) = grid.mains_climate();
+                let (expected_avg, expected_range) =
+                    mains_climate_from_dry_bulb(eager.len(), step_secs, |index| {
+                        eager.dry_bulb_c[index]
+                    });
+                assert_eq!(avg.to_bits(), expected_avg.to_bits());
+                assert_eq!(range.to_bits(), expected_range.to_bits());
+                let materialized = grid.materialize().expect("the small grid materializes");
+                assert_eq!(
+                    materialized.dry_bulb_c, eager.dry_bulb_c,
+                    "the materialized lazy grid equals the eager resample"
+                );
+                assert_eq!(materialized.sky_temp_c, eager.sky_temp_c);
+            }
+        }
+    }
+
+    /// The per-evaluator last-block memo returns every row bitwise equal to
+    /// the stateless read, including across forward, backward, and
+    /// out-of-order block transitions.
+    #[test]
+    fn cached_row_read_matches_uncached_across_block_transitions() {
+        use super::{FirstHour, ResampledWeather, WeatherBlockCache, WeatherField, WeatherYear};
+        let source = Arc::new(differential_hourly_series(2, true));
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .expect("date")
+            .and_hms_opt(0, 0, 0)
+            .expect("time");
+        let grid = ResampledWeather::resample(
+            Arc::clone(&source),
+            60,
+            FirstHour::Hour24,
+            start,
+            WeatherYear::Typical,
+        )
+        .expect("the lazy grid resolves");
+        assert!(grid.is_hourly_blocks(), "a 60 s grid stays lazy");
+        let fields = [
+            WeatherField::DryBulbC,
+            WeatherField::DewPointC,
+            WeatherField::RelHumidityPct,
+            WeatherField::PressureKpa,
+            WeatherField::GhiWM2,
+            WeatherField::DniWM2,
+            WeatherField::DhiWM2,
+            WeatherField::WindSpeedMS,
+            WeatherField::WindDirDeg,
+            WeatherField::OpaqueSkyCover,
+            WeatherField::HorizontalInfrared,
+            WeatherField::SkyTempC,
+            WeatherField::GroundTempC,
+            WeatherField::LiquidPrecipM,
+            WeatherField::SurfaceAlbedo,
+        ];
+        let mut cache = WeatherBlockCache::default();
+        for row in [0, 1, 899, 900, 901, 1799, 1800, 5, 2700, grid.len() - 1] {
+            let cached = grid.row_at_cached(row, &mut cache);
+            let uncached = grid.row_at(row);
+            for field in fields {
+                assert_eq!(
+                    cached.get(field).to_bits(),
+                    uncached.get(field).to_bits(),
+                    "row {row} field {field:?}: cached read diverges"
+                );
+            }
+        }
+    }
+
+    /// A memo is safe to reuse across grids: equal block indices on different
+    /// weather sources must not return the previously read grid's rows.
+    #[test]
+    fn block_memo_does_not_reuse_rows_across_weather_grids() {
+        use super::{FirstHour, ResampledWeather, WeatherBlockCache, WeatherYear};
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .expect("date")
+            .and_hms_opt(0, 0, 0)
+            .expect("time");
+        let first = ResampledWeather::resample(
+            Arc::new(differential_hourly_series(2, true)),
+            60,
+            FirstHour::Hour24,
+            start,
+            WeatherYear::Typical,
+        )
+        .expect("the first lazy grid resolves");
+        let mut second_source = differential_hourly_series(2, true);
+        second_source.dry_bulb_c.fill(42.0);
+        let second = ResampledWeather::resample(
+            Arc::new(second_source),
+            60,
+            FirstHour::Hour24,
+            start,
+            WeatherYear::Typical,
+        )
+        .expect("the second lazy grid resolves");
+        let mut cache = WeatherBlockCache::default();
+
+        let _ = first.row_at_cached(0, &mut cache);
+        let cached = second.row_at_cached(0, &mut cache);
+        let expected = second.row_at(0);
+
+        assert_eq!(cached.dry_bulb_c.to_bits(), expected.dry_bulb_c.to_bits());
+        assert_eq!(cached.dry_bulb_c.to_bits(), 42.0_f64.to_bits());
+    }
+
+    #[test]
+    fn lazy_hourly_blocks_match_eager_across_year_end_and_actual_stamps() {
+        use super::{FirstHour, RecordStamp, ResampledWeather, WeatherYear};
+        let mut source = differential_hourly_series(2, false);
+        let start_date = NaiveDate::from_ymd_opt(2023, 12, 31).expect("date");
+        source.stamps = (0..source.len())
+            .map(|index| {
+                let at = start_date.and_hms_opt(0, 0, 0).expect("time")
+                    + chrono::Duration::hours(index as i64);
+                RecordStamp {
+                    year: at.year(),
+                    month: at.month() as u8,
+                    day: at.day() as u8,
+                    hour: at.hour() as u8 + 1,
+                    minute: 0,
+                }
+            })
+            .collect();
+        let source = Arc::new(source);
+        let start = NaiveDate::from_ymd_opt(2023, 12, 31)
+            .expect("date")
+            .and_hms_opt(23, 0, 0)
+            .expect("time");
+        for step_secs in [900u32, 300, 60, 1] {
+            let eager = source
+                .resample(step_secs, FirstHour::Hour24, start, WeatherYear::Actual)
+                .expect("actual-year eager resample");
+            let grid = ResampledWeather::resample(
+                Arc::clone(&source),
+                step_secs,
+                FirstHour::Hour24,
+                start,
+                WeatherYear::Actual,
+            )
+            .expect("actual-year lazy grid");
+            for row in 0..eager.len() {
+                assert_eq!(
+                    grid.get(super::WeatherField::DryBulbC, row).to_bits(),
+                    eager.dry_bulb_c[row].to_bits(),
+                    "step {step_secs}, row {row}"
+                );
+            }
+        }
+    }
+
+    /// The streaming mains climate matches the legacy slice computation
+    /// bitwise across standard and leap full-year series, including every
+    /// monthly mean boundary.
+    #[test]
+    fn lazy_mains_climate_matches_eager_across_standard_and_leap_years() {
+        use super::{FirstHour, ResampledWeather, WeatherYear, mains_climate_from_dry_bulb};
+        for days in [365usize, 366] {
+            let source = Arc::new(differential_hourly_series(days, false));
+            for step_secs in [3600u32, 900, 300, 60] {
+                let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+                    .expect("date")
+                    .and_hms_opt(0, 0, 0)
+                    .expect("time");
+                let eager = source
+                    .resample(step_secs, FirstHour::Hour24, start, WeatherYear::Typical)
+                    .expect("eager resample");
+                let grid = ResampledWeather::resample(
+                    Arc::clone(&source),
+                    step_secs,
+                    FirstHour::Hour24,
+                    start,
+                    WeatherYear::Typical,
+                )
+                .expect("lazy grid");
+                let (avg, range) = grid.mains_climate();
+                let (expected_avg, expected_range) =
+                    mains_climate_from_dry_bulb(eager.len(), step_secs, |index| {
+                        eager.dry_bulb_c[index]
+                    });
+                assert_eq!(
+                    avg.to_bits(),
+                    expected_avg.to_bits(),
+                    "days {days}, step {step_secs}: annual mean"
+                );
+                assert_eq!(
+                    range.to_bits(),
+                    expected_range.to_bits(),
+                    "days {days}, step {step_secs}: monthly range"
+                );
+            }
+        }
+    }
+
+    /// At one second the full eager grid exceeds the explicit memory guard.
+    /// The row-by-row oracle checks the streaming annual and monthly sums
+    /// over standard and leap years without materializing that grid.
+    #[test]
+    fn streaming_mains_climate_matches_lazy_rows_at_one_second_over_full_years() {
+        use super::{
+            FirstHour, ResampledWeather, WeatherField, WeatherYear, mains_climate_from_dry_bulb,
+        };
+        for days in [365usize, 366] {
+            let source = Arc::new(differential_hourly_series(days, false));
+            let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+                .expect("date")
+                .and_hms_opt(0, 0, 0)
+                .expect("time");
+            let grid = ResampledWeather::resample(
+                source,
+                1,
+                FirstHour::Hour24,
+                start,
+                WeatherYear::Typical,
+            )
+            .expect("the one-second lazy grid resolves");
+            let (expected_avg, expected_range) =
+                mains_climate_from_dry_bulb(grid.len(), 1, |index| {
+                    grid.get(WeatherField::DryBulbC, index)
+                });
+            let (avg, range) = grid.mains_climate();
+            assert_eq!(
+                avg.to_bits(),
+                expected_avg.to_bits(),
+                "days {days}: annual mean"
+            );
+            assert_eq!(
+                range.to_bits(),
+                expected_range.to_bits(),
+                "days {days}: monthly range"
+            );
+        }
+    }
+
+    #[test]
+    fn record_layout_rejects_non_divisible_hourly_steps() {
+        use super::{RecordLayout, WeatherError};
+
+        let err = RecordLayout::new(3600, 700)
+            .expect_err("sub-hourly step not dividing 3600 s must be rejected");
+        assert!(
+            matches!(&err, WeatherError::Resample(msg) if msg.contains("divide the hour")),
+            "unexpected error for (3600, 700): {err:?}"
+        );
+
+        let err = RecordLayout::new(3600, 5400)
+            .expect_err("super-hourly step not a multiple of 3600 s must be rejected");
+        assert!(
+            matches!(&err, WeatherError::Resample(msg) if msg.contains("incompatible timestep")),
+            "unexpected error for (3600, 5400): {err:?}"
+        );
+
+        assert!(
+            matches!(RecordLayout::new(3600, 0), Err(WeatherError::Resample(_))),
+            "zero run step must be rejected"
+        );
+        assert!(
+            matches!(RecordLayout::new(0, 0), Err(WeatherError::Resample(_))),
+            "zero file and run step must be rejected"
         );
     }
 }

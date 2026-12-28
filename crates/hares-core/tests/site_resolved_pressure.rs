@@ -101,7 +101,12 @@ fn dwelling_evaluates_at_the_resolved_site_isa_pressure() {
             "the fixture's ISA pressure drifted: {resolved_kpa} vs {expected_kpa}"
         );
 
-        let raw = dwelling.blueprint().inputs().weather.series();
+        let raw = dwelling
+            .blueprint()
+            .inputs()
+            .weather
+            .series()
+            .expect("file weather");
         assert_eq!(raw.meta.pressure_source, PressureSource::ElevationDerived);
         assert_eq!(
             raw.meta.elevation_m.to_bits(),
@@ -151,6 +156,7 @@ fn site_location_override_elevation_supersedes_hpxml() {
         .inputs()
         .weather
         .series()
+        .expect("file weather")
         .meta
         .elevation_m;
     assert_eq!(
@@ -281,6 +287,7 @@ fn explicit_epw_pressure_survives_a_site_elevation_override() {
             .inputs()
             .weather
             .series()
+            .expect("file weather")
             .meta
             .pressure_source,
         PressureSource::Explicit

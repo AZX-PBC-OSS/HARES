@@ -368,9 +368,10 @@ impl StepPipeline {
         &mut self,
         d: &mut Dwelling,
         record_output: bool,
+        weather: Option<hares_input::ResolvedWeatherTick>,
         out: &mut StepResult,
     ) -> Result<()> {
-        self.leg_environment_and_control(d)?;
+        self.leg_environment_and_control(d, weather)?;
         // End of the `environment` phase: entry through Step 1a' (environment
         // update, queued control dispatch).
         #[cfg(feature = "profiling")]
@@ -448,7 +449,11 @@ impl StepPipeline {
     /// environment capture, and the step's first dispatch pass (Step 1a',
     /// the externally queued signals) under a fresh cross-pass ledger.
     #[allow(clippy::too_many_lines)]
-    fn leg_environment_and_control(&mut self, d: &mut Dwelling) -> Result<()> {
+    fn leg_environment_and_control(
+        &mut self,
+        d: &mut Dwelling,
+        weather: Option<hares_input::ResolvedWeatherTick>,
+    ) -> Result<()> {
         // The step's port- and step-derived diagnostics are stale from here
         // until `leg_invariants_and_state_snapshot` commits the new step, so
         // the observation vocabulary's gated channels fail closed to NaN for
@@ -561,7 +566,7 @@ impl StepPipeline {
         // before the next step re-resolves from the run input.
         let prior_step_outage = d.latest_env.grid.grid_outage();
         d.environment
-            .update_in_place_preserving_zones(&mut d.latest_env, &d.clock)?;
+            .update_in_place_preserving_zones_with_weather(&mut d.latest_env, &d.clock, weather)?;
 
         // The price pipeline's precedence rule (docs/PHYSICS_DECISIONS.md):
         // an explicitly applied price signal (the setter, the fleet's

@@ -1284,6 +1284,7 @@ fn from_config_autosizes_each_conditioned_zone_and_floats_unconditioned_room() {
         .inputs()
         .weather
         .series()
+        .expect("the EPW supplies a file weather series")
         .design_conditions
         .expect("the EPW supplies design conditions");
     let conditioned: Vec<(u16, &hares_input::hpxml::building::Zone)> = building
@@ -1475,6 +1476,7 @@ fn mixed_sized_and_autosized_zones_use_each_bound_control_profile() {
         .inputs()
         .weather
         .series()
+        .expect("the EPW supplies a file weather series")
         .design_conditions
         .expect("the EPW supplies design conditions");
     let heating_loads = dwelling

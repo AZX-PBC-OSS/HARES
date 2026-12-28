@@ -1299,25 +1299,25 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
     }
 }
 
-/// A v40 checkpoint carrying a v10 Kiva snapshot payload is rejected by the
+/// A v41 checkpoint carrying a v10 Kiva snapshot payload is rejected by the
 /// version gate naming both versions, before any state mutation, both when
 /// restored into a live dwelling and when decoded from JSON.
 #[test]
-fn kiva_full_year_rejects_a_v40_checkpoint_at_the_version_gate() {
+fn kiva_full_year_rejects_a_v41_checkpoint_at_the_version_gate() {
     let mut dwelling = kiva_full_year_dwelling("conditioned_basement");
     for _ in 0..4 {
         dwelling.step().expect("pre-save step");
     }
     let mut stale = dwelling.save_checkpoint().expect("checkpoint saves");
-    stale.format_version = 40;
+    stale.format_version = 41;
     let before = checkpoint_digest(&dwelling);
     let err = dwelling
         .load_checkpoint(stale.clone())
-        .expect_err("a v40 checkpoint must be rejected");
+        .expect_err("a v41 checkpoint must be rejected");
     let message = err.to_string();
     assert!(
         message.contains("version mismatch")
-            && message.contains("file=40")
+            && message.contains("file=41")
             && message.contains("expected=42"),
         "the refusal names both versions: {message}"
     );
@@ -1329,14 +1329,14 @@ fn kiva_full_year_rejects_a_v40_checkpoint_at_the_version_gate() {
 
     let mut body: serde_json::Value =
         serde_json::to_value(&stale).expect("the stale checkpoint serializes");
-    body["format_version"] = serde_json::json!(40);
+    body["format_version"] = serde_json::json!(41);
     let json_bytes = serde_json::to_vec(&body).expect("stale JSON serializes");
     let err = hares_core::DwellingCheckpoint::deserialize_gated(&json_bytes)
-        .expect_err("the gated JSON decode rejects v40");
+        .expect_err("the gated JSON decode rejects v41");
     let message = err.to_string();
     assert!(
         message.contains("version mismatch")
-            && message.contains("file=40")
+            && message.contains("file=41")
             && message.contains("expected=42"),
         "the JSON gate names both versions: {message}"
     );

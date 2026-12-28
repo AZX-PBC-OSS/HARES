@@ -1,13 +1,14 @@
-"""Shared paths and fixtures for the SteppableFleet test modules."""
+"""Shared paths, fixtures, and bitwise step-result helpers for the fleet test modules."""
 
 from __future__ import annotations
 
+import datetime
 import re
 import struct
 from pathlib import Path
 
 from hares import ParsedHpxml, SteppableFleet
-from hares._hares_types import FleetStepEntry
+from hares._hares_types import FleetStepEntry, StepResult
 
 ROOT = Path(__file__).resolve().parents[2]
 EXAMPLES = ROOT / "data" / "examples"
@@ -21,20 +22,60 @@ BATCH_VOLTAGES = (0.95, 1.00, 1.05)
 BATCH_START = "2019-01-01T00:00:00"
 
 
-def entry_key(entry: FleetStepEntry) -> tuple[int, object, tuple[tuple[str, bytes], ...]]:
-    """One step entry in a bitwise-comparable form: every float as its
+FIXED_STEP_RESULT_FLOAT_KEYS = (
+    "net_electric_power_w",
+    "hvac_heating_w",
+    "hvac_cooling_w",
+    "gas_power_w",
+)
+_ZONE_TEMPERATURE_KEY = re.compile(r"Temperature - (?:Indoor|Attic|Zone_\d+) \(C\)")
+
+
+def step_result_bits(
+    result: StepResult, *, include_reactive_power: bool = False
+) -> tuple[datetime.datetime, tuple[tuple[str, bytes], ...]]:
+    """One step result in a bitwise-comparable form: every float as its
     IEEE-754 bytes, so signed zero and every ULP are distinguished, not
-    just ``==``-equal."""
+    just ``==``-equal. The key set is pinned explicitly: the fixed
+    ``StepResult`` channels, ``reactive_power_var`` only when the fleet
+    binding supplies it, and the dynamic per-zone temperature keys, so a
+    dropped, renamed, or retyped key fails loudly instead of silently
+    leaving the comparison."""
+    timestamp = result.get("timestamp")
+    assert isinstance(timestamp, datetime.datetime), (
+        f"step result timestamp must be a datetime, got {timestamp!r}"
+    )
+    required: set[str] = set(FIXED_STEP_RESULT_FLOAT_KEYS)
+    if include_reactive_power:
+        required.add("reactive_power_var")
+    missing = sorted(required - result.keys())
+    assert not missing, f"step result omits required keys: {missing}"
+    floats: list[tuple[str, bytes]] = []
+    zone_keys: list[str] = []
+    for key, value in result.items():
+        if key == "timestamp":
+            continue
+        assert isinstance(value, float), (
+            f"step result[{key!r}] must be a float, got {value!r}"
+        )
+        if key in required:
+            pass
+        elif _ZONE_TEMPERATURE_KEY.fullmatch(key):
+            zone_keys.append(key)
+        else:
+            raise AssertionError(f"unexpected step result key {key!r}")
+        floats.append((key, struct.pack("<d", value)))
+    assert zone_keys, "step result carries no zone temperature key"
+    return (timestamp, tuple(sorted(floats)))
+
+
+def entry_key(entry: FleetStepEntry) -> tuple[int, object, tuple[tuple[str, bytes], ...]]:
+    """One fleet step entry in a bitwise-comparable form, its result pinned
+    to the fleet binding's ``SteppableStepResult`` key contract."""
     result = entry.get("result")
     assert result is not None, "every step of these fixtures succeeds"
-    floats = tuple(
-        sorted(
-            (key, struct.pack("<d", value))
-            for key, value in result.items()
-            if isinstance(value, float)
-        )
-    )
-    return (entry["bldg_id"], result["timestamp"], floats)
+    timestamp, floats = step_result_bits(result, include_reactive_power=True)
+    return (entry["bldg_id"], timestamp, floats)
 
 
 def step_keys(fleet: SteppableFleet) -> list[tuple[int, object, tuple[tuple[str, bytes], ...]]]:

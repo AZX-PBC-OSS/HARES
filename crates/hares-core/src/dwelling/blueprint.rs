@@ -1,7 +1,7 @@
 //! Pre-build dwelling state: the builder resolves equipment once and the
 //! frozen blueprint builds dwellings that share its parsed inputs.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Datelike, Duration, FixedOffset};
 use hares_equipment::Equipment;
@@ -14,7 +14,9 @@ use hares_input::{
 use hares_output::Catalogue;
 use hares_types::{DstWindow, ElectricalService, EndUse, HaresError, ServicePhase, Warning};
 
-use super::solver_builder::{WeatherAverages, compute_weather_averages};
+use super::solver_builder::{
+    WeatherAverages, compute_external_weather_averages, compute_weather_averages,
+};
 use crate::clock::DstRule;
 use crate::derive_dwelling_rng_scenario;
 use crate::dwelling::{DwellingConfig, DwellingSettings, WarningLog};
@@ -44,7 +46,7 @@ pub struct DwellingBlueprint {
     /// wholesale, otherwise a single HPXML service panel supplies its ampacity
     /// and topology.
     pub(super) electrical_service: ElectricalService,
-    pub(super) resampled_weather: Arc<hares_input::WeatherTimeSeries>,
+    pub(super) resampled_weather: Option<Arc<hares_input::ResampledWeather>>,
     pub(super) resampled_schedule: Arc<hares_input::ScheduleTimeSeries>,
     pub(super) weather_avgs: WeatherAverages,
     /// Daily weather history for Kiva ground-domain initialization, derived
@@ -793,11 +795,12 @@ impl DwellingBlueprint {
         hvac_stage_table_for(&self.equipment_specs, name)
     }
 
-    /// The weather series resampled to the blueprint's step, shared with
-    /// every blueprint at the same resolution over the same weather file.
+    /// The weather grid resampled to the blueprint's step, shared with
+    /// every blueprint at the same resolution over the same weather file;
+    /// `None` for a file-free external-weather blueprint.
     #[must_use]
-    pub fn resampled_weather(&self) -> Arc<hares_input::WeatherTimeSeries> {
-        Arc::clone(&self.resampled_weather)
+    pub fn resampled_weather(&self) -> Option<Arc<hares_input::ResampledWeather>> {
+        self.resampled_weather.as_ref().map(Arc::clone)
     }
 
     /// The schedule resampled to the blueprint's step.
@@ -1083,12 +1086,23 @@ impl DwellingBlueprintBuilder {
             .validate()
             .map_err(|err| HaresError::Io(err.to_string()))?;
         let mut inputs = diversify_generated_schedule(inputs, &settings)?;
+        if inputs.weather.is_external() && settings.sim_config.warmup.config().is_some() {
+            return Err(HaresError::Dwelling(
+                "external weather supports warmup = \"disabled\" only: a warm-up replay \
+                 needs a repeatable weather series, which a file-free external source does \
+                 not carry"
+                    .to_string(),
+            ));
+        }
         let building = inputs.hpxml.building();
-        let site_location = resolve_site_location(
-            &building.site,
-            inputs.weather.meta(),
-            &settings.sim_config.site_location,
-        );
+        let site_location = match inputs.weather.external_config() {
+            Some(config) => external_site_location(config, &settings.sim_config.site_location)?,
+            None => resolve_site_location(
+                &building.site,
+                inputs.weather.meta(),
+                &settings.sim_config.site_location,
+            ),
+        };
 
         // The blueprint's construction-time warnings, in report order: the
         // HPXML parse warnings first, then the climate zone resolution's,
@@ -1169,10 +1183,8 @@ impl DwellingBlueprintBuilder {
         // the day is not simulated (the weather-year rule's Feb 29 skip
         // depends on the weather file, which SimulationConfig::validate
         // does not see), so the run cannot start there.
-        if settings
-            .sim_config
-            .weather_year
-            .skips_feb29(&inputs.weather.series())
+        if let Some(series) = inputs.weather.series()
+            && settings.sim_config.weather_year.skips_feb29(&series)
         {
             let start_date = settings.sim_config.start_time.naive_local().date();
             if start_date.month() == 2 && start_date.day() == 29 {
@@ -1182,6 +1194,15 @@ impl DwellingBlueprintBuilder {
                      simulate that day, so the run cannot start on it"
                 )));
             }
+        }
+        if let Some(config) = inputs.weather.external_config() {
+            config
+                .resolve_initial_weather(local_start.timestamp())
+                .map_err(|err| {
+                    HaresError::Dwelling(format!(
+                        "external weather initial state is invalid: {err}"
+                    ))
+                })?;
         }
 
         let mut equipment_specs = resolve_equipment(
@@ -1466,11 +1487,16 @@ impl DwellingBlueprintBuilder {
 
         let mut inputs = inputs;
         if inputs.schedule.was_generated() {
+            let skip_feb29 = inputs
+                .weather
+                .series()
+                .is_some_and(|series| settings.sim_config.weather_year.skips_feb29(&series));
             let tail = generated_schedule_tail(
                 dst_rule,
                 local_start,
                 settings.sim_config.duration,
                 time_res,
+                skip_feb29,
             );
             if tail > Duration::hours(1) {
                 let generation = settings.schedule_generation()?;
@@ -1486,12 +1512,15 @@ impl DwellingBlueprintBuilder {
             &inputs.schedule.schedule(),
             &building.unavailable_periods,
         )?;
-        let resampled_weather = inputs.weather.resampled(
-            step_secs,
-            settings.sim_config.first_hour_interpolation,
-            settings.sim_config.start_time.naive_local(),
-            settings.sim_config.weather_year,
-        )?;
+        let resampled_weather = match &inputs.weather.external_config() {
+            Some(_) => None,
+            None => Some(inputs.weather.resampled_grid(
+                step_secs,
+                settings.sim_config.first_hour_interpolation,
+                settings.sim_config.start_time.naive_local(),
+                settings.sim_config.weather_year,
+            )?),
+        };
         let resampled_schedule = Arc::new(
             inputs
                 .schedule
@@ -1499,16 +1528,28 @@ impl DwellingBlueprintBuilder {
                 .resample(step_secs)
                 .map_err(|err| HaresError::Io(format!("schedule resample failed: {err}")))?,
         );
-        // The averages over the file's own step, the same series the
-        // single-dwelling parse averaged.
-        let weather_avgs = compute_weather_averages(&inputs.weather.series(), &building)?;
-        let daily_weather_history = super::solver_builder::daily_weather_history(
-            &inputs.weather.series(),
-            &building,
-            settings.sim_config.weather_year,
-            settings.sim_config.start_time.naive_local().date(),
-        )?;
-        let design_conditions = inputs.weather.series().design_conditions;
+        let (weather_avgs, daily_weather_history, design_conditions) =
+            if let Some(external) = inputs.weather.external_config() {
+                (
+                    compute_external_weather_averages(external, &building)?,
+                    super::solver_builder::DailyWeatherHistory::ExternalHarmonic,
+                    None,
+                )
+            } else {
+                let series = inputs.weather.series().ok_or_else(|| {
+                    HaresError::Io("the weather handle carries no file series".to_string())
+                })?;
+                (
+                    compute_weather_averages(&series, &building)?,
+                    super::solver_builder::daily_weather_history(
+                        &series,
+                        &building,
+                        settings.sim_config.weather_year,
+                        settings.sim_config.start_time.naive_local().date(),
+                    )?,
+                    series.design_conditions,
+                )
+            };
         let rng = derive_dwelling_rng_scenario(
             settings.sim_config.master_seed,
             settings.sim_config.scenario_seed,
@@ -1573,27 +1614,100 @@ pub(crate) fn checked_offset(offset_hours: f64) -> Result<FixedOffset, HaresErro
 /// the resolved rule can produce during the run. Fixed-date HPXML windows keep
 /// the one-hour tail; an IANA rule is evaluated at each configured step so a
 /// transition with a larger offset cannot wrap a final read to January.
+///
+/// The pure query is cached behind a bounded single-flight cache keyed on the
+/// whole answer identity, so a fleet on one grid scans the run once rather
+/// than once per dwelling.
+type ScheduleTailKey = (DstRule, chrono::NaiveDateTime, i32, i64, i64, bool);
+static SCHEDULE_TAIL_CACHE: OnceLock<
+    hares_input::cache::BoundedSingleFlightCache<ScheduleTailKey, i64>,
+> = OnceLock::new();
+static SCHEDULE_TAIL_COMPUTATIONS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 fn generated_schedule_tail(
     dst_rule: DstRule,
     local_start: DateTime<FixedOffset>,
     duration: Duration,
     time_res: std::time::Duration,
+    skip_feb29: bool,
 ) -> Duration {
+    let key: ScheduleTailKey = (
+        dst_rule,
+        local_start.naive_local(),
+        local_start.offset().local_minus_utc(),
+        duration.num_seconds(),
+        time_res.as_secs() as i64,
+        skip_feb29,
+    );
+    let cache = SCHEDULE_TAIL_CACHE.get_or_init(|| {
+        hares_input::cache::BoundedSingleFlightCache::new(
+            hares_input::cache::CacheConfig {
+                max_entries: 16,
+                max_bytes: None,
+                prune_interval: 64,
+            },
+            |_| 0,
+        )
+    });
+    let seconds = match cache.get_or_build(&key, || {
+        let seconds =
+            compute_generated_schedule_tail(dst_rule, local_start, duration, time_res, skip_feb29);
+        SCHEDULE_TAIL_COMPUTATIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok::<i64, std::convert::Infallible>(seconds)
+    }) {
+        Ok(seconds) => *seconds,
+        Err(never) => match never {},
+    };
+    Duration::seconds(seconds)
+}
+
+fn compute_generated_schedule_tail(
+    dst_rule: DstRule,
+    local_start: DateTime<FixedOffset>,
+    duration: Duration,
+    time_res: std::time::Duration,
+    skip_feb29: bool,
+) -> i64 {
     const FIXED_DATE_TAIL_SECS: i64 = 3_600;
     if !matches!(dst_rule, DstRule::Iana(_)) {
-        return Duration::seconds(FIXED_DATE_TAIL_SECS);
+        return FIXED_DATE_TAIL_SECS;
     }
 
     let step_secs = i64::try_from(time_res.as_secs())
         .expect("the validated simulation resolution fits chrono's seconds");
     debug_assert!(step_secs > 0);
-    let steps = duration.num_seconds() / step_secs;
+    let calendar_steps = duration.num_seconds() / step_secs;
+    let skipped_steps = if skip_feb29 {
+        crate::clock::skipped_feb29_seconds(local_start, local_start + duration) / step_secs
+    } else {
+        0
+    };
+    let steps = calendar_steps.saturating_sub(skipped_steps);
+    let last_step = steps.saturating_sub(1);
+    let max_linear = local_start + Duration::seconds(step_secs.saturating_mul(last_step.max(0)));
+    let feb29_midnights = if skip_feb29 {
+        crate::clock::feb29_midnights(local_start, max_linear)
+    } else {
+        Vec::new()
+    };
+    let mut skipped_feb29_days = 0usize;
     let mut max_offset = FIXED_DATE_TAIL_SECS;
     for step in 0..steps {
-        let at = local_start + Duration::seconds(step_secs * step);
+        let linear = local_start + Duration::seconds(step_secs * step);
+        let at = if skip_feb29 {
+            while skipped_feb29_days < feb29_midnights.len()
+                && feb29_midnights[skipped_feb29_days] <= linear
+            {
+                skipped_feb29_days += 1;
+            }
+            linear + Duration::days(skipped_feb29_days as i64)
+        } else {
+            linear
+        };
         max_offset = max_offset.max(i64::from(dst_rule.offset_seconds_at(at)));
     }
-    Duration::seconds(max_offset)
+    max_offset
 }
 
 /// Resolve the run's daylight-saving rule from the config, the home's HPXML
@@ -1670,6 +1784,24 @@ pub fn site_offset(config: &DwellingConfig) -> Result<FixedOffset, HaresError> {
     )
 }
 
+/// Resolve an external weather configuration's explicit site, failing closed
+/// when a non-empty [`hares_input::SiteLocationOverride`] would otherwise be
+/// silently ignored: external weather owns its site, so combining it with
+/// `SimulationConfig.site_location` is a contradiction.
+fn external_site_location(
+    config: &hares_input::ExternalWeatherConfig,
+    override_location: &hares_input::SiteLocationOverride,
+) -> Result<SiteLocation, HaresError> {
+    if !override_location.is_empty() {
+        return Err(HaresError::Dwelling(
+            "ExternalWeatherConfig owns its explicit SiteLocation and cannot be combined \
+             with a non-empty SimulationConfig.site_location override"
+                .to_string(),
+        ));
+    }
+    Ok(config.site_location)
+}
+
 /// The site-offset resolution over one home's inputs directly: the same
 /// read `site_offset` runs on a config's fields, for a caller that
 /// resolves the offset before it has built the config (the ResStock
@@ -1685,6 +1817,9 @@ pub fn site_offset_from_inputs(
     weather: &WeatherInput,
     override_location: &hares_input::SiteLocationOverride,
 ) -> Result<FixedOffset, HaresError> {
+    if let Some(config) = weather.external_config() {
+        return checked_offset(external_site_location(config, override_location)?.utc_offset_h);
+    }
     let site = hares_input::read_site_input(hpxml)
         .map_err(|err| HaresError::Io(format!("HPXML site read failed: {err}")))?;
     let weather_meta = hares_input::read_weather_meta_input(weather)
@@ -1743,6 +1878,13 @@ pub fn site_offset_cached_with_diagnostics(
     weather: &WeatherInput,
     override_location: &hares_input::SiteLocationOverride,
 ) -> SiteOffsetResolution {
+    if let Some(config) = weather.external_config() {
+        return SiteOffsetResolution {
+            offset: external_site_location(config, override_location)
+                .and_then(|site| checked_offset(site.utc_offset_h)),
+            diagnostics: Vec::new(),
+        };
+    }
     let site = match cache.site(hpxml) {
         Ok(site) => site,
         Err(err) => {
@@ -2847,5 +2989,84 @@ mod tests {
             "OutdoorPlug1",
             load_params()
         )));
+    }
+
+    /// The cached IANA tail equals a direct scan of the full run's civil
+    /// offsets, covers a two-hour zone transition, and repeated identical
+    /// queries are served by the single-flight cache rather than rescanning.
+    #[test]
+    fn generated_schedule_tail_matches_the_full_iana_scan_and_caches() {
+        use std::sync::atomic::Ordering;
+
+        let rule_denver = DstRule::Iana("America/Denver".parse().expect("zone"));
+        let rule_troll = DstRule::Iana("Antarctica/Troll".parse().expect("zone"));
+        let start = DateTime::parse_from_rfc3339("2024-03-31T00:00:00+00:00").expect("start");
+        let time_res = std::time::Duration::from_secs(900);
+        let scan = |rule: DstRule, duration: Duration| {
+            let step_secs = 900i64;
+            let steps = duration.num_seconds() / step_secs;
+            let mut max_offset = 3_600i64;
+            for step in 0..steps {
+                let at = start + Duration::seconds(step_secs * step);
+                max_offset = max_offset.max(i64::from(rule.offset_seconds_at(at)));
+            }
+            Duration::seconds(max_offset)
+        };
+        for (rule, duration) in [
+            (rule_denver, Duration::days(365)),
+            (rule_troll, Duration::hours(24)),
+        ] {
+            let expected = scan(rule, duration);
+            let before = SCHEDULE_TAIL_COMPUTATIONS.load(Ordering::Relaxed);
+            let first = generated_schedule_tail(rule, start, duration, time_res, false);
+            for _ in 0..1_000 {
+                assert_eq!(
+                    generated_schedule_tail(rule, start, duration, time_res, false),
+                    first
+                );
+            }
+            let after = SCHEDULE_TAIL_COMPUTATIONS.load(Ordering::Relaxed);
+            assert_eq!(
+                first, expected,
+                "the cached tail must equal the full-run maximum offset"
+            );
+            assert!(
+                after - before < 100,
+                "repeated identical queries must hit the cache: {} computations for 1001 calls",
+                after - before
+            );
+        }
+        assert_eq!(
+            generated_schedule_tail(rule_troll, start, Duration::hours(24), time_res, false,),
+            Duration::seconds(7_200),
+            "the two-hour zone transition extends the tail"
+        );
+    }
+
+    /// A typical-year run that skips Feb 29 scans exactly its simulated
+    /// steps. The skipped day shortens the step count; it does not add an
+    /// extra civil day whose transition could inflate the schedule tail.
+    #[test]
+    fn generated_schedule_tail_stops_at_the_last_simulated_step_after_feb29_skip() {
+        let rule = DstRule::Iana("Antarctica/Troll".parse().expect("zone"));
+        let start = DateTime::parse_from_rfc3339("2024-02-28T00:00:00+00:00").expect("start");
+        let duration = Duration::days(32);
+        let time_res = std::time::Duration::from_secs(900);
+        let mut clock = crate::SimClock::new(start, Duration::milliseconds(900), duration);
+        clock.skip_feb29 = true;
+        let mut expected = 3_600;
+        for _ in 0..clock.total_steps() {
+            expected = expected.max(i64::from(rule.offset_seconds_at(clock.current_time())));
+            clock.next();
+        }
+        assert_eq!(
+            expected, 3_600,
+            "Troll's two-hour transition must fall just beyond the run"
+        );
+        assert_eq!(
+            generated_schedule_tail(rule, start, duration, time_res, true),
+            Duration::seconds(expected),
+            "the scan must not continue through March 31 after the skipped day"
+        );
     }
 }

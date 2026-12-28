@@ -1073,6 +1073,11 @@ pub struct PyDwelling {
     /// before every read (the `step_into` contract), so no mutation
     /// point can leak a stale result.
     step_scratch: hares_core::StepResult,
+    /// Reused weather-tick scratch for `step(weather=WeatherBatch)`: each
+    /// batch step copies its checked channel values here while the GIL is
+    /// held, then reads the single tick under the GIL too, so no raw buffer
+    /// pointer is seen with the GIL released.
+    weather_ticks: Vec<hares_input::WeatherTick>,
     gas_tariff: Option<crate::py_tariff::PyGasTariff>,
     /// The attached batch callbacks' cause slot: one slot the dwelling
     /// owns, shared by every attached callback's adapter. The adapter
@@ -1216,6 +1221,7 @@ impl PyDwelling {
             equipment_registry: EquipmentRegistry::new(),
             action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
+            weather_ticks: Vec::new(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors: Arc::new(std::sync::Mutex::new(None)),
@@ -1435,7 +1441,18 @@ impl PyDwelling {
         })
     }
 
-    pub fn step(&mut self, py: Python<'_>) -> PyResult<Py<PyAny>> {
+    /// Executes exactly one timestep. When `weather` is supplied (a
+    /// `WeatherTick`, or a `WeatherBatch` holding exactly one tick), the tick
+    /// drives this step on a file-backed dwelling and is required on an
+    /// external-weather dwelling; a missing tick on an external-weather
+    /// dwelling, a mistimed tick, or a physically invalid tick fails closed
+    /// before any state changes and leaves the next call retryable.
+    #[pyo3(signature = (weather=None))]
+    pub fn step(
+        &mut self,
+        py: Python<'_>,
+        weather: Option<&Bound<'_, PyAny>>,
+    ) -> PyResult<Py<PyAny>> {
         let _guard = PanicHookGuard::new();
         self.set_last_step_error_msg(None);
         #[cfg(debug_assertions)]
@@ -1452,6 +1469,8 @@ impl PyDwelling {
             self.set_last_step_error_msg(Some(msg.to_string()));
             return Err(PyRuntimeError::new_err(msg));
         }
+        let weather_tick =
+            crate::py_external_weather::dwelling_weather_arg(weather, &mut self.weather_ticks)?;
         // The loop scratch is taken out for the step and returned after
         // it, so the GIL-free section touches no Python state. The step
         // writes the reused result in place; on any error the dict is
@@ -1465,7 +1484,7 @@ impl PyDwelling {
                 std::panic::catch_unwind(AssertUnwindSafe(|| {
                     let mut dwelling = self.acquire_hares()?;
                     let zone_labels = dwelling.zone_labels();
-                    dwelling.step_into(&mut scratch)?;
+                    dwelling.step_into_with_weather(weather_tick, &mut scratch)?;
                     Ok(zone_labels)
                 }))
             });
@@ -1502,6 +1521,14 @@ impl PyDwelling {
         }
 
         step_result_to_py_dict(py, &self.step_scratch, &zone_labels)
+    }
+
+    /// The dwelling's current step-start UTC epoch second, independent of
+    /// any civil daylight-saving display offset: the exact timestamp a
+    /// `WeatherTick` must carry for the next step.
+    pub fn current_timestamp_unix_s(&self) -> PyResult<i64> {
+        let dwelling = self.acquire()?;
+        Ok(dwelling.current_timestamp_unix_s())
     }
 
     /// Queue a control signal for every equipment with the given end use
@@ -3365,20 +3392,62 @@ impl PyDwelling {
             .map_err(to_py_err)
     }
 
-    /// Returns a snapshot of the current environment state.
+    /// Returns a snapshot of the current environment state: every scalar
+    /// `WeatherState` field (all of them except the per-surface
+    /// `solar_irradiance` vector), the schedule row, grid and price state,
+    /// and the resolved zones. The weather destructuring is exhaustive so a
+    /// new scalar `WeatherState` field fails compilation here until it is
+    /// projected.
     pub fn latest_env(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
         let dwelling = self.acquire()?;
         let env = dwelling.latest_env();
+        let hares_types::WeatherState {
+            outdoor_temp_c,
+            outdoor_humidity_ratio,
+            outdoor_wet_bulb_c,
+            outdoor_enthalpy_j_kg,
+            wind_speed_m_s,
+            wind_dir_deg,
+            ground_temp_c,
+            sky_temp_c,
+            pressure_kpa,
+            solar_irradiance: _,
+            ghi_w_m2,
+            dni_w_m2,
+            dhi_w_m2,
+            solar_altitude_deg,
+            solar_azimuth_deg,
+            mains_temp_c,
+            rainfall_m,
+            ground_albedo,
+            ground_t_mean_c,
+            ground_t_amplitude_c,
+            ground_phase_day,
+            day_of_year,
+        } = &env.weather;
         let dict = PyDict::new(py);
-        dict.set_item("outdoor_temp_c", env.weather.outdoor_temp_c)?;
-        dict.set_item("outdoor_humidity_ratio", env.weather.outdoor_humidity_ratio)?;
+        dict.set_item("outdoor_temp_c", *outdoor_temp_c)?;
+        dict.set_item("outdoor_humidity_ratio", *outdoor_humidity_ratio)?;
         dict.set_item("schedule_row", env.schedule_row)?;
-        dict.set_item("ghi_w_m2", env.weather.ghi_w_m2)?;
-        dict.set_item("dni_w_m2", env.weather.dni_w_m2)?;
-        dict.set_item("dhi_w_m2", env.weather.dhi_w_m2)?;
-        dict.set_item("pressure_kpa", env.weather.pressure_kpa)?;
-        dict.set_item("wind_speed_m_s", env.weather.wind_speed_m_s)?;
-        dict.set_item("mains_temp_c", env.weather.mains_temp_c)?;
+        dict.set_item("outdoor_wet_bulb_c", *outdoor_wet_bulb_c)?;
+        dict.set_item("outdoor_enthalpy_j_kg", *outdoor_enthalpy_j_kg)?;
+        dict.set_item("wind_speed_m_s", *wind_speed_m_s)?;
+        dict.set_item("wind_dir_deg", *wind_dir_deg)?;
+        dict.set_item("ground_temp_c", *ground_temp_c)?;
+        dict.set_item("sky_temp_c", *sky_temp_c)?;
+        dict.set_item("pressure_kpa", *pressure_kpa)?;
+        dict.set_item("ghi_w_m2", *ghi_w_m2)?;
+        dict.set_item("dni_w_m2", *dni_w_m2)?;
+        dict.set_item("dhi_w_m2", *dhi_w_m2)?;
+        dict.set_item("solar_altitude_deg", *solar_altitude_deg)?;
+        dict.set_item("solar_azimuth_deg", *solar_azimuth_deg)?;
+        dict.set_item("mains_temp_c", *mains_temp_c)?;
+        dict.set_item("rainfall_m", *rainfall_m)?;
+        dict.set_item("ground_albedo", *ground_albedo)?;
+        dict.set_item("ground_t_mean_c", *ground_t_mean_c)?;
+        dict.set_item("ground_t_amplitude_c", *ground_t_amplitude_c)?;
+        dict.set_item("ground_phase_day", *ground_phase_day)?;
+        dict.set_item("day_of_year", *day_of_year)?;
         dict.set_item("grid_voltage_pu", env.grid.voltage_pu)?;
         dict.set_item("grid_frequency_hz", env.grid.frequency_hz)?;
         dict.set_item("nominal_frequency_hz", env.grid.nominal_frequency_hz)?;
@@ -3537,6 +3606,7 @@ impl PyDwelling {
             equipment_registry: EquipmentRegistry::new(),
             action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
+            weather_ticks: Vec::new(),
             gas_tariff: None,
             callback_cause: Arc::new(std::sync::Mutex::new(None)),
             equipment_errors,
@@ -6016,7 +6086,9 @@ mod profiling_summary_tests {
 
             dwelling.initialize().expect("initialize must succeed");
             for _ in 0..96 {
-                dwelling.step(py).expect("cz2a fixture step must succeed");
+                dwelling
+                    .step(py, None)
+                    .expect("cz2a fixture step must succeed");
             }
 
             let summary = dwelling
@@ -6143,7 +6215,9 @@ mod profiling_summary_tests {
 
             dwelling.initialize().expect("initialize must succeed");
             for _ in 0..96 {
-                dwelling.step(py).expect("cz2a fixture step must succeed");
+                dwelling
+                    .step(py, None)
+                    .expect("cz2a fixture step must succeed");
             }
 
             let finish_key = |dwelling: &PyDwelling| {
@@ -7210,7 +7284,7 @@ mod blueprint_readback_tests {
                 );
             }
 
-            dwelling.step(py).expect("the step runs");
+            dwelling.step(py, None).expect("the step runs");
             dwelling
                 .observe_into(&plan, row.as_any())
                 .expect("the observation reads");

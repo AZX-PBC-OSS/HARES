@@ -66,13 +66,12 @@ fn generated_schedule_timestamps_are_correct() {
         &shipped_profiles(),
     )
     .expect("the shipped profiles generate the schedule");
-    // The 3-hour run plus the one-hour DST tail at 15-minute steps.
-    assert_eq!(sched.len(), 16);
+    // The 3-hour run plus the one-hour DST tail, generated at the compact
+    // hourly source step the environment upsamples from.
+    assert_eq!(sched.source_step_secs, 3600);
+    assert_eq!(sched.len(), 4);
     assert_eq!(sched.timestamps[0], test_start());
-    assert_eq!(
-        sched.timestamps[15],
-        test_start() + Duration::minutes(15 * 15)
-    );
+    assert_eq!(sched.timestamps[3], test_start() + Duration::hours(3));
 }
 
 #[test]

@@ -14,13 +14,16 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use chrono::DateTime;
-use hares_core::{EnvironmentInitOptions, EnvironmentManager};
+use chrono::{DateTime, Duration};
+use hares_core::{
+    DwellingBlueprint, DwellingConfig, DwellingSettings, EnvironmentInitOptions,
+    EnvironmentManager, SimulationConfig,
+};
 use hares_input::{
-    ColumnAggregation, DataPeriod, FirstHour, NaturalVentilation, ParsedWeather, RecordLabel,
-    ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, UnavailableKind,
-    UnavailablePeriod, WeatherDstDates, WeatherInput, WeatherMeta, WeatherTimeSeries, WeatherYear,
-    parse_schedule_csv,
+    ColumnAggregation, DataPeriod, DefaultsSource, FirstHour, InputSource, NaturalVentilation,
+    ParsedWeather, RecordLabel, ScheduleColumn, ScheduleDiversity, ScheduleTimeSeries,
+    ScheduleTimestampOrigin, UnavailableKind, UnavailablePeriod, WeatherDstDates, WeatherInput,
+    WeatherMeta, WeatherTimeSeries, WeatherYear, parse_schedule_csv,
 };
 use hares_types::UnavailablePeriodState;
 use hares_types::alloc_count::{CountingAllocator, thread_alloc_bytes, thread_allocations};
@@ -244,14 +247,20 @@ fn same_step_actual_weather_cache_hits_allocate_nothing() {
     let first = weather
         .resampled(3600, FirstHour::Hour24, start, WeatherYear::Actual)
         .expect("the actual-year series resolves");
-    assert!(Arc::ptr_eq(&weather.series(), &first));
+    assert!(Arc::ptr_eq(
+        &weather.series().expect("file weather"),
+        &first
+    ));
 
     let (_, calls, ()) = measured(|| {
         for _ in 0..3 {
             let series = weather
                 .resampled(3600, FirstHour::Hour24, start, WeatherYear::Actual)
                 .expect("the cached actual-year series resolves");
-            assert!(Arc::ptr_eq(&weather.series(), &series));
+            assert!(Arc::ptr_eq(
+                &weather.series().expect("file weather"),
+                &series
+            ));
         }
     });
     assert_eq!(
@@ -353,5 +362,124 @@ fn unavailable_flags_hold_the_source_resolution_not_the_step_resolution() {
         flag_bytes < 2 * source_flag_bytes,
         "the manager must retain source-row flags, not the 15x per-step expansion: \
          measured {flag_bytes} bytes against ~{source_flag_bytes} source-row bytes"
+    );
+}
+
+/// A full-year dt = 1 s build keeps the weather grid lazy and under 50 MiB,
+/// selects the 4-slot x 900-row lazy forcing blocks instead of a 1.76 GB
+/// eager table, and generates the default schedule at its compact 3600 s
+/// source resolution.
+#[test]
+fn full_year_one_second_build_is_compact_lazy_and_bounded() {
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let fixture = repo.join("tests/fixtures/parity/cz4a_ashp_hpwh");
+    let weather_path = fixture.join("weather.epw");
+    let start = DateTime::parse_from_rfc3339("2023-01-01T00:00:00-07:00").expect("start parses");
+
+    let (weather_bytes, _, grid) = measured(|| {
+        let weather = ParsedWeather::parse(&WeatherInput::Path(weather_path.clone()))
+            .expect("weather parses");
+        let error = weather
+            .resampled(
+                1,
+                FirstHour::Hour24,
+                start.naive_local(),
+                WeatherYear::Typical,
+            )
+            .expect_err("the explicit eager hatch fails closed over 64 MiB");
+        assert!(
+            error.to_string().contains("64 MiB"),
+            "the eager hatch names its limit: {error}"
+        );
+        weather
+            .resampled_grid(
+                1,
+                FirstHour::Hour24,
+                start.naive_local(),
+                WeatherYear::Typical,
+            )
+            .expect("the lazy grid resolves")
+    });
+    assert!(grid.is_hourly_blocks());
+    println!("full-year 1 s weather grid: {weather_bytes} bytes");
+    assert!(
+        weather_bytes < 50 * 1024 * 1024,
+        "the full-year 1 s weather grid must stay under 50 MiB, measured {weather_bytes}"
+    );
+
+    let sim_config = SimulationConfig {
+        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
+        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
+        daylight_saving: hares_input::DaylightSavingMode::default(),
+        grid: Default::default(),
+        max_memory_rows: None,
+        scenario_seed: None,
+        schedule_diversity: ScheduleDiversity::Off,
+        start_time: start,
+        duration: Duration::days(365),
+        time_res: Duration::seconds(1),
+        reports: Vec::new(),
+        diagnostics: false,
+        metrics: false,
+        output_chunk_size: 10_000,
+        setpoint_deadband_c: None,
+        master_seed: 0,
+        civil_timezone: None,
+        site_location: hares_input::SiteLocationOverride::default(),
+        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
+        health_policy: hares_input::HealthPolicy::default(),
+        first_hour_interpolation: Default::default(),
+        weather_year: WeatherYear::default(),
+        warmup: hares_input::Warmup::Disabled,
+        strict_envelope_lut: false,
+    };
+    let config = DwellingConfig {
+        hpxml: InputSource::Path(fixture.join("building.xml")),
+        schedule: None,
+        weather: WeatherInput::Path(weather_path),
+        defaults: DefaultsSource::directory(repo.join("python/hares/defaults")),
+        settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
+    };
+    let blueprint = DwellingBlueprint::from_config(config).expect("the full-year blueprint builds");
+    assert!(
+        blueprint
+            .resampled_weather()
+            .expect("file weather")
+            .is_hourly_blocks()
+    );
+    let (dwelling_bytes, _, mut dwelling) =
+        measured(|| blueprint.build().expect("the dwelling builds"));
+    println!("full-year 1 s dwelling build: {dwelling_bytes} bytes");
+    let blocks = dwelling
+        .environment
+        .forcing_blocks()
+        .expect("a full-year 1 s horizon selects the lazy forcing blocks");
+    assert!(
+        dwelling.environment.forcing_table().is_none(),
+        "the eager forcing table is not retained above the 32 MiB limit"
+    );
+    assert_eq!(blocks.max_retained_rows(), 4 * 900);
+    assert_eq!(
+        dwelling.environment.schedule_upsample_factor(),
+        3600,
+        "the generated default schedule stays at its compact 3600 s source"
+    );
+    for _ in 0..3 {
+        dwelling.step().expect("a 1 s step succeeds");
+    }
+    let second = blueprint.build().expect("the second dwelling builds");
+    assert!(
+        Arc::ptr_eq(
+            dwelling
+                .environment
+                .forcing_blocks()
+                .expect("lazy forcing blocks"),
+            second
+                .environment
+                .forcing_blocks()
+                .expect("lazy forcing blocks"),
+        ),
+        "two dwellings on one grid share the lazy forcing blocks"
     );
 }

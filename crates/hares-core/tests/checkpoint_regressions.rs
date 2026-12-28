@@ -19,10 +19,15 @@ use hares_equipment::ev::Ev;
 use hares_equipment::scheduled_load::ScheduledLoad;
 use hares_equipment::{BatteryConfig, Equipment, EquipmentConfig};
 use hares_types::{
-    AmbientLocation, AmbientOtherSpaceTemps, BusId, EndUse, EquipmentId, IslandTransfer, ZoneState,
+    AmbientLocation, AmbientOtherSpaceTemps, BusId, EndUse, EquipmentId, IslandTransfer,
 };
 
 mod common;
+
+use common::{
+    RESUME_TOTAL_STEPS, ResumeCase, assert_zones_bitwise_equal, repo_root,
+    resumable_dwelling_config, resume_dwelling_config, resume_home_dir,
+};
 
 /// Builds the dwelling from a TOML written into `dir`; the path is returned so
 /// the test can build the restore target from the same definition.
@@ -535,104 +540,6 @@ fn equipment_core_restores_ev_soc_after_checkpoint() {
     }
 }
 
-const RESUME_TOTAL_STEPS: usize = 96;
-
-/// One resume scenario: a building, its weather and start day, and the step
-/// at which the run is checkpointed.
-struct ResumeCase {
-    hpxml_path: PathBuf,
-    weather_file: &'static str,
-    utc_offset_west_h: i32,
-    month: u32,
-    day: u32,
-    checkpoint_step: usize,
-}
-
-fn repo_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-fn resume_home_dir() -> PathBuf {
-    repo_root().join("tests/fixtures/resstock/2025.1/bldg0176227")
-}
-
-fn resumable_dwelling_config(case: &ResumeCase) -> DwellingConfig {
-    resume_dwelling_config(
-        case.hpxml_path.clone(),
-        repo_root()
-            .join("tests/fixtures/resstock/2025.1/weather")
-            .join(case.weather_file),
-        case.utc_offset_west_h,
-        case.month,
-        case.day,
-        None,
-    )
-}
-
-/// The resume config every case builds on: the given inputs and override
-/// layer under the shared 96-step, 15-minute, memory-report settings.
-fn resume_dwelling_config(
-    hpxml_path: PathBuf,
-    weather_path: PathBuf,
-    utc_offset_west_h: i32,
-    month: u32,
-    day: u32,
-    overrides: Option<serde_json::Value>,
-) -> DwellingConfig {
-    let root = repo_root();
-    let settings = DwellingSettings::new(
-        SimulationConfig {
-            metrics_min_hvac_runtime_fraction:
-                hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-            metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-            daylight_saving: hares_input::DaylightSavingMode::default(),
-            grid: Default::default(),
-            max_memory_rows: None,
-            scenario_seed: None,
-            schedule_diversity: Default::default(),
-            start_time: FixedOffset::west_opt(utc_offset_west_h * 3600)
-                .expect("valid offset")
-                .with_ymd_and_hms(2018, month, day, 0, 0, 0)
-                .single()
-                .expect("valid start time"),
-            duration: Duration::minutes(15 * RESUME_TOTAL_STEPS as i64),
-            time_res: Duration::minutes(15),
-            reports: vec![hares_input::ReportSpec {
-                name: "frame".to_string(),
-                selection: hares_input::Selection::Verbosity(8),
-                frequency: hares_input::Frequency::default(),
-                destination: hares_input::Destination::Memory,
-            }],
-            diagnostics: false,
-            metrics: false,
-            output_chunk_size: 1024,
-            setpoint_deadband_c: None,
-            master_seed: 0,
-            civil_timezone: None,
-            site_location: hares_input::SiteLocationOverride::default(),
-            max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-            health_policy: hares_input::HealthPolicy::default(),
-            first_hour_interpolation: Default::default(),
-            weather_year: hares_input::WeatherYear::default(),
-            warmup: hares_input::Warmup::Disabled,
-            strict_envelope_lut: false,
-        },
-        overrides,
-        176_227,
-        None,
-    );
-    DwellingConfig {
-        hpxml: InputSource::Path(hpxml_path),
-        schedule: Some(InputSource::Path(
-            resume_home_dir().join("in.schedules.csv"),
-        )),
-        weather: WeatherInput::Path(weather_path),
-        defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
-        settings,
-        zone_manifest: None,
-    }
-}
-
 fn recorded_frame(dwelling: &Dwelling) -> RecordBatch {
     let batches = dwelling.flushed_batches();
     let schema = batches.first().expect("the run recorded rows").schema();
@@ -957,37 +864,6 @@ fn building_state_restore_refreshes_scheduled_space_air() {
         expected_wet_bulb.to_bits(),
         "the restored snapshot's air must use the transferred humidity as well as temperature"
     );
-}
-
-/// Asserts two zone-state slices are bit-identical, distinguishing `-0.0`
-/// from `0.0` and NaN payloads.
-fn assert_zones_bitwise_equal(actual: &[ZoneState], expected: &[ZoneState], context: &str) {
-    assert_eq!(
-        actual.len(),
-        expected.len(),
-        "{context}: zone counts differ"
-    );
-    for (actual, expected) in actual.iter().zip(expected) {
-        assert_eq!(actual.id, expected.id, "{context}: zone ids differ");
-        assert_eq!(
-            actual.temperature_c.to_bits(),
-            expected.temperature_c.to_bits(),
-            "{context}: zone {} temperature bits differ",
-            actual.id.0
-        );
-        assert_eq!(
-            actual.humidity_ratio.to_bits(),
-            expected.humidity_ratio.to_bits(),
-            "{context}: zone {} humidity bits differ",
-            actual.id.0
-        );
-        assert_eq!(
-            actual.volume_m3.to_bits(),
-            expected.volume_m3.to_bits(),
-            "{context}: zone {} volume bits differ",
-            actual.id.0
-        );
-    }
 }
 
 /// Asserts two scheduled-space air results are bit-identical, distinguishing

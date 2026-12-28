@@ -4,21 +4,24 @@
 //! unique input: a handle parsed once is reused by reference, and the
 //! blueprint build reads the shared handles, never the files again.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::panic::{self, AssertUnwindSafe};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock};
 
 use chrono::{DateTime, Duration as ChronoDuration, FixedOffset, NaiveDateTime};
 
+use crate::cache::{BoundedSingleFlightCache, CacheConfig, SingleFlightCache};
 use crate::defaults::{DefaultsStore, ZipLoad, normalize_equipment_key};
-use crate::forcing::{ForcingKey, ForcingTable};
+use crate::external_weather::ExternalWeatherConfig;
+use crate::forcing::{ForcingKey, ForcingTable, LazyForcingBlocks};
 use crate::hpxml::Building;
 use crate::input::{InputRecord, InputRecordSource};
 use crate::schedule::ScheduleTimeSeries;
 use crate::schedule_resolve::{DEFAULT_SCHEDULES_CSV, DefaultProfiles};
-use crate::weather::{WeatherDstDates, WeatherFormat, WeatherMeta, WeatherTimeSeries};
+use crate::weather::{
+    ResampledWeather, WeatherDstDates, WeatherFormat, WeatherMeta, WeatherTimeSeries,
+};
 use hares_physics::zip::{ZipOverride, validate_zip_load};
 use hares_types::HaresError;
 use serde::{Deserialize, Serialize};
@@ -157,10 +160,8 @@ fn content_digest(content: &[u8]) -> u64 {
     hasher.finish()
 }
 
-/// The weather input: a path (the format detected from the file, today's
-/// behavior) or in-memory content with the format given, because a
-/// content source cannot be re-detected (the detection reads the path's
-/// extension and header lines).
+/// The weather input: a path (the format detected from the file), in-memory
+/// content with an explicit format, or a file-free external configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum WeatherInput {
     /// The weather file at this path; the format detected as today.
@@ -175,6 +176,9 @@ pub enum WeatherInput {
         content: Arc<[u8]>,
         format: WeatherFormat,
     },
+    /// File-free external weather: per-tick values and a site climate
+    /// summary, stepped with `WeatherTick` values rather than a weather file.
+    External(ExternalWeatherConfig),
 }
 
 impl WeatherInput {
@@ -189,12 +193,33 @@ impl WeatherInput {
     pub fn path(&self) -> Option<&Path> {
         match self {
             Self::Path(path) => Some(path.as_path()),
-            Self::Text { .. } | Self::Bytes { .. } => None,
+            Self::Text { .. } | Self::Bytes { .. } | Self::External(_) => None,
+        }
+    }
+
+    /// Whether this input is the file-free external weather form.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+
+    /// The external-weather configuration when this input is external.
+    #[must_use]
+    pub fn external_config(&self) -> Option<&ExternalWeatherConfig> {
+        match self {
+            Self::External(config) => Some(config),
+            Self::Path(_) | Self::Text { .. } | Self::Bytes { .. } => None,
         }
     }
 
     /// The input's content as UTF-8 text (a byte source must be UTF-8:
     /// every weather format is text).
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Io`] when a path cannot be read, bytes are not UTF-8, or
+    /// the input is the file-free external weather form, which carries no
+    /// document text.
     pub fn read_text(&self) -> Result<String, HaresError> {
         match self {
             Self::Path(path) => std::fs::read_to_string(path).map_err(|err| {
@@ -204,22 +229,39 @@ impl WeatherInput {
             Self::Bytes { content, .. } => String::from_utf8(content.to_vec()).map_err(|err| {
                 HaresError::Io(format!("the weather input is not valid UTF-8: {err}"))
             }),
+            Self::External(_) => Err(HaresError::Io(
+                "external weather carries no weather document text: its values are \
+                 supplied per step as WeatherTick"
+                    .to_string(),
+            )),
         }
     }
 
-    pub(crate) fn identity(&self) -> (SourceIdentity, Option<WeatherFormat>) {
+    pub(crate) fn identity(&self) -> WeatherCacheKey {
         match self {
-            Self::Path(path) => (SourceIdentity::Path(path.clone()), None),
-            Self::Text { content, format } => (
+            Self::Path(path) => WeatherCacheKey::File(SourceIdentity::Path(path.clone()), None),
+            Self::Text { content, format } => WeatherCacheKey::File(
                 SourceIdentity::Content(content_digest(content.as_bytes())),
                 Some(*format),
             ),
-            Self::Bytes { content, format } => (
+            Self::Bytes { content, format } => WeatherCacheKey::File(
                 SourceIdentity::Content(content_digest(content)),
                 Some(*format),
             ),
+            Self::External(config) => {
+                let bytes = serde_json::to_vec(config).unwrap_or_default();
+                WeatherCacheKey::External(content_digest(&bytes))
+            }
         }
     }
+}
+
+/// The parse cache's weather identity: a document source's identity and
+/// format, or the digest of an external weather configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum WeatherCacheKey {
+    File(SourceIdentity, Option<WeatherFormat>),
+    External(u64),
 }
 
 /// The defaults source: a base directory plus per-file replacements. Every
@@ -336,35 +378,70 @@ impl ParsedHpxml {
     }
 }
 
-/// One weather file, parsed once and shared by reference; each target
-/// step's resampled series is cached on the handle, so blueprints on a
-/// retained grid share one copy, and so is the surface-independent
-/// forcing: a [`ForcingTable`] is built on demand per time grid and cached
-/// on the handle, with bounded strong retention. The handle is the
-/// weather content's identity, so the tables live and die with it: a
-/// dropped handle drops its tables, and a re-parse of a changed file is a
-/// new handle with its own. The forcing cache is bounded and single-flight:
-/// concurrent callers of one grid build it once, and only the most
-/// recently used tables are retained strongly.
+/// One weather input, parsed once and shared by reference: either a weather
+/// document (resampled grids and surface-independent forcing cached on the
+/// handle, with bounded strong retention and single-flight builds) or the
+/// file-free external weather configuration (per-step ticks supplied at
+/// stepping time). The handle is the weather input's identity, so its caches
+/// live and die with it: a dropped handle drops its caches, and a re-parse of
+/// a changed file is a new handle with its own.
 #[derive(Debug)]
 pub struct ParsedWeather {
-    series: Arc<WeatherTimeSeries>,
-    /// The resolved series per time grid, first-hour rule, start and
-    /// weather-year rule: the key holds all four (they choose the
-    /// records the run's steps read), so blueprints on one grid share
-    /// one copy. The four most recently used grids stay resident.
-    resampled: Mutex<VecDeque<(ResampleKey, Arc<WeatherTimeSeries>)>>,
-    forcing: ForcingCache,
-    /// Full-year monthly mean dry-bulb temperatures (°C), computed on first
-    /// demand and shared lock-free across every dwelling built from this
-    /// handle.
-    monthly_avg_dry_bulb_c: OnceLock<Option<[f64; 12]>>,
+    kind: ParsedWeatherKind,
     source: WeatherInput,
     /// The weather input's record (the bytes read and their SHA-256) and
     /// the resolved format, computed once from the parse's own read. A
     /// handle built from an already-parsed series carries none, because
     /// no file was read to build it.
     provenance: Option<(InputRecord, WeatherFormat)>,
+}
+
+#[derive(Debug)]
+enum ParsedWeatherKind {
+    File(Box<FileWeather>),
+    External(Box<ExternalParsedWeather>),
+}
+
+#[derive(Debug)]
+struct FileWeather {
+    series: Arc<WeatherTimeSeries>,
+    /// The resolved grids per time grid, first-hour rule, start and
+    /// weather-year rule: the key holds all four (they choose the
+    /// records the run's steps read), so blueprints on one grid share
+    /// one copy. The four most recently used grids stay resident.
+    resampled_grids: BoundedSingleFlightCache<ResampleKey, ResampledWeather>,
+    /// The explicit eager escape hatch's materialized series, bounded by
+    /// capacity and a 64 MiB strong-retention budget. A grid over budget
+    /// fails before insertion.
+    resampled_eager: BoundedSingleFlightCache<ResampleKey, Arc<WeatherTimeSeries>>,
+    forcing: ForcingCache,
+    /// The lazy forcing grids for horizons whose eager table estimate exceeds
+    /// the 32 MiB limit, shared across dwellings on the same grid.
+    forcing_blocks: BoundedSingleFlightCache<ForcingKey, LazyForcingBlocks>,
+    /// Full-year monthly mean dry-bulb temperatures (°C), computed on first
+    /// demand and shared lock-free across every dwelling built from this
+    /// handle.
+    monthly_avg_dry_bulb_c: OnceLock<Option<[f64; 12]>>,
+}
+
+#[derive(Debug)]
+struct ExternalParsedWeather {
+    config: ExternalWeatherConfig,
+    meta: WeatherMeta,
+    monthly_avg_dry_bulb_c: OnceLock<[f64; 12]>,
+}
+
+impl FileWeather {
+    fn new(series: Arc<WeatherTimeSeries>) -> Self {
+        Self {
+            series,
+            resampled_grids: resampled_grid_cache(),
+            resampled_eager: resampled_eager_cache(),
+            forcing: ForcingCache::default(),
+            forcing_blocks: forcing_blocks_cache(),
+            monthly_avg_dry_bulb_c: OnceLock::new(),
+        }
+    }
 }
 
 /// The resample cache's key: the step, the first-hour interpolation, the
@@ -381,13 +458,62 @@ type ResampleKey = (
 /// with the number of periods evaluated over the handle's lifetime.
 const RESAMPLED_STRONG_CAPACITY: usize = 4;
 
+fn resampled_grid_cache() -> BoundedSingleFlightCache<ResampleKey, ResampledWeather> {
+    BoundedSingleFlightCache::new(
+        CacheConfig {
+            max_entries: RESAMPLED_STRONG_CAPACITY,
+            max_bytes: None,
+            prune_interval: 64,
+        },
+        |_| 0,
+    )
+}
+
+fn eager_series_weight(series: &Arc<WeatherTimeSeries>) -> usize {
+    series.estimated_memory_bytes().unwrap_or(usize::MAX)
+}
+
+fn resampled_eager_cache() -> BoundedSingleFlightCache<ResampleKey, Arc<WeatherTimeSeries>> {
+    BoundedSingleFlightCache::new(
+        CacheConfig {
+            max_entries: RESAMPLED_STRONG_CAPACITY,
+            max_bytes: Some(crate::weather::WEATHER_EAGER_LIMIT_BYTES),
+            prune_interval: 64,
+        },
+        eager_series_weight,
+    )
+}
+
 impl ParsedWeather {
-    /// Parse the weather file from a path or from memory.
+    /// Parse the weather input: a weather document from a path or memory, or
+    /// the file-free external weather configuration.
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the input cannot be read or parsed.
+    /// [`HaresError`] when the input cannot be read or parsed, or an external
+    /// configuration fails physical validation.
     pub fn parse(source: &WeatherInput) -> Result<Self, HaresError> {
+        if let WeatherInput::External(config) = source {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+            let bytes: Arc<[u8]> = serde_json::to_vec(config)
+                .map_err(|err| HaresError::Io(format!("external weather config: {err}")))?
+                .into();
+            let record = InputRecord {
+                sha256: sha2::Sha256::digest(bytes.as_ref()).into(),
+                source: InputRecordSource::Bytes(Arc::clone(&bytes)),
+            };
+            return Ok(Self {
+                kind: ParsedWeatherKind::External(Box::new(ExternalParsedWeather {
+                    config: config.clone(),
+                    meta: config.weather_meta(),
+                    monthly_avg_dry_bulb_c: OnceLock::new(),
+                })),
+                source: source.clone(),
+                provenance: Some((record, WeatherFormat::External)),
+            });
+        }
         // The bytes are read once and both parsed and digested from
         // memory: the same read feeds the series and the provenance, so a
         // later records build re-reads nothing.
@@ -435,12 +561,10 @@ impl ParsedWeather {
                 };
                 (series, Some((record, *format)))
             }
+            WeatherInput::External(_) => unreachable!("handled above"),
         };
         Ok(Self {
-            series: Arc::new(series),
-            resampled: Mutex::new(VecDeque::new()),
-            forcing: ForcingCache::default(),
-            monthly_avg_dry_bulb_c: OnceLock::new(),
+            kind: ParsedWeatherKind::File(Box::new(FileWeather::new(Arc::new(series)))),
             source: source.clone(),
             provenance,
         })
@@ -451,12 +575,24 @@ impl ParsedWeather {
     #[must_use]
     pub fn from_series(series: WeatherTimeSeries) -> Self {
         Self {
-            series: Arc::new(series),
-            resampled: Mutex::new(VecDeque::new()),
-            forcing: ForcingCache::default(),
-            monthly_avg_dry_bulb_c: OnceLock::new(),
+            kind: ParsedWeatherKind::File(Box::new(FileWeather::new(Arc::new(series)))),
             source: WeatherInput::Path(PathBuf::new()),
             provenance: None,
+        }
+    }
+
+    /// Whether this handle is the file-free external weather form.
+    #[must_use]
+    pub fn is_external(&self) -> bool {
+        matches!(self.kind, ParsedWeatherKind::External(_))
+    }
+
+    /// The external weather configuration, when this handle is external.
+    #[must_use]
+    pub fn external_config(&self) -> Option<&ExternalWeatherConfig> {
+        match &self.kind {
+            ParsedWeatherKind::External(external) => Some(&external.config),
+            ParsedWeatherKind::File(_) => None,
         }
     }
 
@@ -469,38 +605,96 @@ impl ParsedWeather {
         self.provenance.as_ref()
     }
 
-    /// The parsed series at the file's own step, shared by reference.
+    /// The parsed series at the file's own step, shared by reference, or
+    /// `None` for an external-weather handle, which carries no series.
     #[must_use]
-    pub fn series(&self) -> Arc<WeatherTimeSeries> {
-        Arc::clone(&self.series)
+    pub fn series(&self) -> Option<Arc<WeatherTimeSeries>> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => Some(Arc::clone(&file.series)),
+            ParsedWeatherKind::External(_) => None,
+        }
     }
 
-    /// The file's header metadata (the site-location resolution reads it).
+    /// The weather metadata: the file header for a document, or the site's
+    /// synthesized metadata for external weather.
     #[must_use]
     pub fn meta(&self) -> &WeatherMeta {
-        &self.series.meta
+        match &self.kind {
+            ParsedWeatherKind::File(file) => &file.series.meta,
+            ParsedWeatherKind::External(external) => &external.meta,
+        }
     }
 
-    /// Full-year monthly mean dry-bulb temperatures (°C), computed at most once
-    /// per weather handle and memoized for subsequent dwellings sharing this
-    /// handle. Returns `None` when the underlying series does not cover all
-    /// twelve calendar months.
+    /// Monthly mean dry-bulb temperatures `[C]`, computed at most once per
+    /// weather handle and memoized for subsequent dwellings sharing it. File
+    /// weather returns `None` when the source series does not cover all twelve
+    /// calendar months; external weather synthesizes the months from its
+    /// annual climate summary.
     #[must_use]
     pub fn monthly_avg_dry_bulb_c(&self) -> Option<[f64; 12]> {
-        *self
-            .monthly_avg_dry_bulb_c
-            .get_or_init(|| self.series.monthly_avg_dry_bulb_c())
+        match &self.kind {
+            ParsedWeatherKind::File(file) => *file
+                .monthly_avg_dry_bulb_c
+                .get_or_init(|| file.series.monthly_avg_dry_bulb_c()),
+            ParsedWeatherKind::External(external) => {
+                Some(*external.monthly_avg_dry_bulb_c.get_or_init(|| {
+                    external
+                        .config
+                        .climate
+                        .monthly_avg_dry_bulb_c(external.config.site_location.latitude_deg)
+                }))
+            }
+        }
     }
 
-    /// The series resolved to the run's step, cached on the handle:
-    /// blueprints on the same time grid, first-hour rule, start and
-    /// weather-year rule share one copy while its grid is among the four
-    /// most recently used. The rule, the start and the weather year join
-    /// the key because they choose the records the run's steps read.
+    fn file(&self) -> Result<&FileWeather, HaresError> {
+        match &self.kind {
+            ParsedWeatherKind::File(file) => Ok(file),
+            ParsedWeatherKind::External(_) => Err(HaresError::Io(
+                "external weather has no weather file grid: step an external-weather \
+                 dwelling with WeatherTick values instead"
+                    .to_string(),
+            )),
+        }
+    }
+
+    /// The resolved grid for one time grid, shared across every blueprint and
+    /// dwelling built from this handle. Hourly-to-sub-hour layouts stay lazy;
+    /// same-step and downsample layouts materialize.
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the resample fails.
+    /// [`HaresError`] when the resample fails or the handle is external.
+    pub fn resampled_grid(
+        &self,
+        step_secs: u32,
+        first_hour: crate::weather::FirstHour,
+        start: chrono::NaiveDateTime,
+        weather_year: crate::weather::WeatherYear,
+    ) -> Result<Arc<ResampledWeather>, HaresError> {
+        let file = self.file()?;
+        let key = (step_secs, first_hour, start, weather_year);
+        file.resampled_grids.get_or_build(&key, || {
+            ResampledWeather::resample(
+                Arc::clone(&file.series),
+                step_secs,
+                first_hour,
+                start,
+                weather_year,
+            )
+            .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))
+        })
+    }
+
+    /// The series resolved to the run's step, cached on the handle: this is
+    /// the explicit eager escape hatch and enforces the 64 MiB eager limit.
+    /// Blueprints should request [`Self::resampled_grid`] so hourly-to-sub-hour
+    /// layouts stay lazy.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the resample fails, the eager grid exceeds the
+    /// limit, or the handle is external.
     pub fn resampled(
         &self,
         step_secs: u32,
@@ -508,43 +702,17 @@ impl ParsedWeather {
         start: chrono::NaiveDateTime,
         weather_year: crate::weather::WeatherYear,
     ) -> Result<Arc<WeatherTimeSeries>, HaresError> {
+        let file = self.file()?;
         let key = (step_secs, first_hour, start, weather_year);
-        let mut cached = self.resampled.lock().expect("resample cache");
-        if let Some(index) = cached.iter().position(|(cached_key, _)| cached_key == &key) {
-            let (_, series) = cached.remove(index).expect("the located cache entry");
-            cached.push_back((key, Arc::clone(&series)));
-            return Ok(series);
-        }
-        drop(cached);
-
-        let series = if self.series.meta.source_step_secs == step_secs {
-            // A request at the file's own step is the file's series: run the
-            // same fail-closed validation the full resample runs, then share
-            // the allocation instead of deep-cloning the series. The cache
-            // avoids rebuilding actual-year addressing on repeated requests.
-            self.series
-                .resample_precheck(step_secs, weather_year)
-                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?;
-            Arc::clone(&self.series)
-        } else {
-            Arc::new(
-                self.series
-                    .resample(step_secs, first_hour, start, weather_year)
-                    .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))?,
-            )
-        };
-        let mut cached = self.resampled.lock().expect("resample cache");
-        // A concurrent caller may have published the same key while this
-        // resample ran. Keep one LRU entry per key in either case.
-        cached.retain(|(cached_key, _)| cached_key != &key);
-        cached.push_back((key, Arc::clone(&series)));
-        while cached.len() > RESAMPLED_STRONG_CAPACITY {
-            cached.pop_front();
-        }
-        Ok(series)
+        let holder = file.resampled_eager.get_or_build(&key, || {
+            let grid = self.resampled_grid(step_secs, first_hour, start, weather_year)?;
+            grid.materialize()
+                .map_err(|err| HaresError::Io(format!("weather resample failed: {err}")))
+        })?;
+        Ok(Arc::clone(holder.as_ref()))
     }
 
-    /// Where the file came from: the identity the shared-parse cache keys
+    /// Where the input came from: the identity the shared-parse cache keys
     /// on, and the provenance record's seed.
     #[must_use]
     pub fn record(&self) -> &WeatherInput {
@@ -554,25 +722,51 @@ impl ParsedWeather {
     /// The surface-independent forcing table for one time grid, resolved
     /// once per grid key and cached on the handle: every dwelling built
     /// from this handle on that grid reads the same table through its own
-    /// `Arc`. The key is the grid key alone, because this handle is the
-    /// weather content's identity: a table belongs to the weather it was
-    /// built from, and a table built from another handle's weather is that
-    /// handle's, never shared through a process-global map. Concurrent
-    /// callers of one key run `build` once and share its table. A dropped
-    /// handle drops its cache and every table it retains, so the resident
-    /// tables are bounded by the handle's lifetime and the cache's
-    /// four-table strong-retention bound.
+    /// `Arc`.
     ///
     /// # Errors
     ///
-    /// [`HaresError`] when the table's build fails.
+    /// [`HaresError`] when the table's build fails or the handle is external.
     pub fn forcing_table(
         &self,
         key: &ForcingKey,
         build: impl FnOnce() -> Result<ForcingTable, HaresError>,
     ) -> Result<Arc<ForcingTable>, HaresError> {
-        self.forcing.get_or_build(key, build)
+        let file = self.file()?;
+        file.forcing.get_or_build(key, build)
     }
+
+    /// The bounded lazy forcing grid for one `key`, built once per key and
+    /// shared across every dwelling built from this handle on that grid.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the grid cannot be constructed or the handle is
+    /// external.
+    pub fn forcing_blocks(
+        &self,
+        key: &ForcingKey,
+        build: impl FnOnce() -> Result<LazyForcingBlocks, HaresError>,
+    ) -> Result<Arc<LazyForcingBlocks>, HaresError> {
+        let file = self.file()?;
+        file.forcing_blocks.get_or_build(key, build)
+    }
+}
+
+/// The lazy forcing grid cache: bounded by capacity and the shared 32 MiB
+/// strong-retention budget. A lazy grid's weight is its four block slots of
+/// at most 900 forcing rows.
+fn forcing_blocks_cache() -> BoundedSingleFlightCache<ForcingKey, LazyForcingBlocks> {
+    BoundedSingleFlightCache::new(
+        CacheConfig {
+            max_entries: 4,
+            max_bytes: Some(crate::forcing::FORCING_EAGER_LIMIT_BYTES),
+            prune_interval: 64,
+        },
+        |blocks: &LazyForcingBlocks| {
+            blocks.max_retained_rows() * std::mem::size_of::<crate::forcing::ForcingRow>()
+        },
+    )
 }
 
 /// How many forcing tables one [`ForcingCache`] retains strongly: the
@@ -587,143 +781,43 @@ const FORCING_STRONG_CAPACITY: usize = 4;
 /// in-flight build.
 const FORCING_WEAK_PRUNE_INTERVAL: usize = 64;
 
-/// A key's forcing-cache entry: an in-flight build other callers wait on,
-/// or a weak handle to the published table. The table is held strongly in
-/// [`ForcingCacheState::recent`], so a ready entry whose weak has died is
-/// a table no owner kept: the next caller rebuilds it.
-#[derive(Debug, Clone)]
-enum ForcingEntry {
-    InFlight(Arc<InFlight>),
-    Ready(Weak<ForcingTable>),
-}
-
 /// The bounded single-flight cache of forcing tables on one
 /// [`ParsedWeather`] handle: one build per key however many concurrent
-/// callers request it, and at most [`FORCING_STRONG_CAPACITY`] tables
-/// retained strongly. The entries map keys to a weak reference (a ready
-/// table) or an in-flight signal, and `recent` holds the strong
-/// references, most recently used last, so a table no dwelling holds and
-/// that has fallen out of `recent` is freed even though its key stays in
-/// the map until the next sweep.
-#[derive(Debug, Default)]
+/// callers request it, and at most [`FORCING_STRONG_CAPACITY`] tables or
+/// 32 MiB of table payload retained strongly. A table no dwelling holds
+/// and that has fallen out of the retained set is freed even before its
+/// dead weak entry is pruned.
+#[derive(Debug)]
 struct ForcingCache {
-    state: Mutex<ForcingCacheState>,
+    cache: BoundedSingleFlightCache<ForcingKey, ForcingTable>,
 }
 
-#[derive(Debug, Default)]
-struct ForcingCacheState {
-    entries: HashMap<ForcingKey, ForcingEntry>,
-    recent: VecDeque<(ForcingKey, Arc<ForcingTable>)>,
-    inserts_since_prune: usize,
+impl Default for ForcingCache {
+    fn default() -> Self {
+        Self {
+            cache: BoundedSingleFlightCache::new(
+                CacheConfig {
+                    max_entries: FORCING_STRONG_CAPACITY,
+                    max_bytes: Some(crate::forcing::FORCING_EAGER_LIMIT_BYTES),
+                    prune_interval: FORCING_WEAK_PRUNE_INTERVAL,
+                },
+                |table| table.size_bytes(),
+            ),
+        }
+    }
 }
 
 impl ForcingCache {
-    /// The table for `key`, built by `build` exactly once while no caller
-    /// can race a second build of the same key. `build` runs outside the
-    /// cache lock. A build that returns `Err` caches nothing and wakes the
-    /// waiters to retry; a build that panics removes its slot and wakes
-    /// the waiters before the panic resumes, so no waiter hangs.
     fn get_or_build(
         &self,
         key: &ForcingKey,
         build: impl FnOnce() -> Result<ForcingTable, HaresError>,
     ) -> Result<Arc<ForcingTable>, HaresError> {
-        loop {
-            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.entries.get(key).cloned() {
-                Some(ForcingEntry::Ready(weak)) => match weak.upgrade() {
-                    Some(table) => {
-                        state.promote(key.clone(), Arc::clone(&table));
-                        return Ok(table);
-                    }
-                    // The table died while its key stayed cached: claim the
-                    // build for this key.
-                    None => {
-                        state.entries.remove(key);
-                    }
-                },
-                Some(ForcingEntry::InFlight(in_flight)) => {
-                    drop(state);
-                    in_flight.wait();
-                    continue;
-                }
-                None => {}
-            }
-            let in_flight = Arc::new(InFlight::new());
-            state
-                .entries
-                .insert(key.clone(), ForcingEntry::InFlight(Arc::clone(&in_flight)));
-            drop(state);
-            return self.lead(key, in_flight, build);
-        }
-    }
-
-    /// Performs the leader's build and publishes its outcome: the table is
-    /// stored weakly for the waiters and strongly in `recent`, a failure
-    /// removes the slot so a retry rebuilds, and a panic removes the slot
-    /// before the panic resumes.
-    fn lead(
-        &self,
-        key: &ForcingKey,
-        in_flight: Arc<InFlight>,
-        build: impl FnOnce() -> Result<ForcingTable, HaresError>,
-    ) -> Result<Arc<ForcingTable>, HaresError> {
-        let outcome = panic::catch_unwind(AssertUnwindSafe(build));
-        match outcome {
-            Ok(Ok(table)) => {
-                crate::forcing::FORCING_COMPUTATIONS.fetch_add(1, Ordering::Relaxed);
-                let table = Arc::new(table);
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state
-                    .entries
-                    .insert(key.clone(), ForcingEntry::Ready(Arc::downgrade(&table)));
-                state.promote(key.clone(), Arc::clone(&table));
-                state.inserts_since_prune += 1;
-                if state.inserts_since_prune >= FORCING_WEAK_PRUNE_INTERVAL {
-                    state.inserts_since_prune = 0;
-                    state.prune_dead_ready();
-                }
-                drop(state);
-                in_flight.finish();
-                Ok(table)
-            }
-            Ok(Err(err)) => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.entries.remove(key);
-                drop(state);
-                in_flight.finish();
-                Err(err)
-            }
-            Err(payload) => {
-                let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
-                state.entries.remove(key);
-                drop(state);
-                in_flight.finish();
-                panic::resume_unwind(payload);
-            }
-        }
-    }
-}
-
-impl ForcingCacheState {
-    /// Moves `key` to the most-recently-used position and drops the oldest
-    /// strong reference when the retained set is full. `recent` holds at
-    /// most one entry per key.
-    fn promote(&mut self, key: ForcingKey, table: Arc<ForcingTable>) {
-        self.recent.retain(|(existing, _)| existing != &key);
-        self.recent.push_back((key, table));
-        while self.recent.len() > FORCING_STRONG_CAPACITY {
-            self.recent.pop_front();
-        }
-    }
-
-    /// Removes ready entries whose table no owner kept. In-flight builds
-    /// are never removed: a waiter still needs the slot's signal.
-    fn prune_dead_ready(&mut self) {
-        self.entries.retain(|_, entry| match entry {
-            ForcingEntry::InFlight(_) => true,
-            ForcingEntry::Ready(weak) => weak.strong_count() > 0,
-        });
+        self.cache.get_or_build(key, || {
+            let table = build()?;
+            crate::forcing::FORCING_COMPUTATIONS.fetch_add(1, Ordering::Relaxed);
+            Ok(table)
+        })
     }
 }
 
@@ -746,6 +840,9 @@ fn parse_weather_str(
             );
             crate::resstock_csv::parse_resstock_csv_str(content, 0.0, 0.0, 0.0, 0.0)
         }
+        WeatherFormat::External => Err(crate::weather::WeatherError::Validation(
+            "external weather cannot be parsed from document content".to_string(),
+        )),
     }
 }
 
@@ -778,6 +875,12 @@ pub fn read_weather_meta_input(input: &WeatherInput) -> Result<WeatherMeta, Hare
                 HaresError::Io(format!("the weather input is not valid UTF-8: {err}"))
             })?;
             weather_meta_from_lines(&text, *format)
+        }
+        WeatherInput::External(config) => {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))?;
+            Ok(config.weather_meta())
         }
     }
 }
@@ -815,6 +918,9 @@ fn weather_meta_from_lines(
             dst_dates: WeatherDstDates::Absent,
             pressure_source: crate::weather::PressureSource::ElevationDerived,
         }),
+        WeatherFormat::External => Err(crate::weather::WeatherError::Validation(
+            "external weather has no weather document text".to_string(),
+        )),
     }
     .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))
 }
@@ -833,10 +939,19 @@ fn weather_meta_from_lines(
 /// The cache holds only the raw [`crate::hpxml::Site`] and [`WeatherMeta`]
 /// headers, never a parsed document, and never increments the full-document
 /// parse counters. It is scoped to one pre-pass and dropped before the homes run.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SiteMetaCache {
-    sites: SingleFlight<SourceIdentity, crate::hpxml::Site>,
-    weather: SingleFlight<WeatherCacheKey, WeatherMeta>,
+    sites: SingleFlightCache<SourceIdentity, crate::hpxml::Site>,
+    weather: SingleFlightCache<WeatherCacheKey, WeatherMeta>,
+}
+
+impl Default for SiteMetaCache {
+    fn default() -> Self {
+        Self {
+            sites: SingleFlightCache::strong(),
+            weather: SingleFlightCache::strong(),
+        }
+    }
 }
 
 impl SiteMetaCache {
@@ -853,7 +968,7 @@ impl SiteMetaCache {
     /// [`HaresError`] when the source cannot be read or its site extracted.
     pub fn site(&self, source: &InputSource) -> Result<Arc<crate::hpxml::Site>, HaresError> {
         self.sites
-            .get_or_try_init(source.identity(), || read_site_input(source))
+            .get_or_build(&source.identity(), || read_site_input(source))
     }
 
     /// The home's weather header, read once per unique input.
@@ -862,145 +977,16 @@ impl SiteMetaCache {
     ///
     /// [`HaresError`] when the input cannot be read or its header parsed.
     pub fn weather_meta(&self, input: &WeatherInput) -> Result<Arc<WeatherMeta>, HaresError> {
+        // Validate before lookup: serde_json encodes a non-finite optional
+        // float as null, so an invalid external config can share its key
+        // with a cached valid twin and would otherwise skip validation.
+        if let WeatherInput::External(config) = input {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather header read failed: {err}")))?;
+        }
         self.weather
-            .get_or_try_init(input.identity(), || read_weather_meta_input(input))
-    }
-}
-
-/// A single-flight cache: one successful read per key, with concurrent callers
-/// of the same key waiting for the one in-flight read and concurrent callers of
-/// distinct keys reading independently. The read runs outside the map lock,
-/// so a slow key never blocks another.
-#[derive(Debug)]
-struct SingleFlight<K, V> {
-    entries: Mutex<HashMap<K, Entry<V>>>,
-}
-
-impl<K, V> Default for SingleFlight<K, V> {
-    fn default() -> Self {
-        Self {
-            entries: Mutex::new(HashMap::new()),
-        }
-    }
-}
-
-/// A key's cache entry: an in-flight read other callers wait on, or the
-/// read's value.
-#[derive(Debug)]
-enum Entry<V> {
-    InFlight(Arc<InFlight>),
-    Ready(Arc<V>),
-}
-
-/// The in-flight read's completion signal: waiters block on `ready` until
-/// the leader sets `done`, then re-check the map.
-#[derive(Debug)]
-struct InFlight {
-    done: Mutex<bool>,
-    ready: Condvar,
-}
-
-impl InFlight {
-    fn new() -> Self {
-        Self {
-            done: Mutex::new(false),
-            ready: Condvar::new(),
-        }
-    }
-
-    fn wait(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        while !*done {
-            done = self
-                .ready
-                .wait(done)
-                .unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-
-    fn finish(&self) {
-        let mut done = self.done.lock().unwrap_or_else(PoisonError::into_inner);
-        *done = true;
-        self.ready.notify_all();
-    }
-}
-
-impl<K, V> SingleFlight<K, V>
-where
-    K: Eq + std::hash::Hash + Clone,
-{
-    /// The value for `key`, read by `read` exactly once while no caller can
-    /// race a second read of the same key. `read` runs outside the map lock.
-    ///
-    /// A read that returns `Err` caches nothing: its slot is removed and the
-    /// waiters wake to retry. A read that panics removes its slot and wakes
-    /// the waiters before the panic resumes, so no waiter hangs.
-    fn get_or_try_init<E, F>(&self, key: K, read: F) -> Result<Arc<V>, E>
-    where
-        F: FnOnce() -> Result<V, E>,
-    {
-        loop {
-            let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            match entries.get(&key) {
-                Some(Entry::Ready(value)) => return Ok(Arc::clone(value)),
-                Some(Entry::InFlight(in_flight)) => {
-                    let in_flight = Arc::clone(in_flight);
-                    drop(entries);
-                    in_flight.wait();
-                }
-                None => {
-                    let in_flight = Arc::new(InFlight::new());
-                    entries.insert(key.clone(), Entry::InFlight(Arc::clone(&in_flight)));
-                    drop(entries);
-                    return self.lead(key, in_flight, read);
-                }
-            }
-        }
-    }
-
-    /// Drops every ready value while keeping in-flight slots intact so
-    /// concurrent callers arriving before publication still join the
-    /// in-flight read. If eviction runs after publication and before a
-    /// woken waiter re-checks the map, that waiter re-reads on its next
-    /// loop iteration; any subsequent request for an evicted key reads
-    /// again.
-    fn evict_ready(&self) {
-        let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        entries.retain(|_, entry| matches!(entry, Entry::InFlight(_)));
-    }
-
-    /// Performs the leader's read and publishes its outcome: the value is
-    /// stored for the waiters, a failure removes the slot so a retry
-    /// re-reads, and a panic removes the slot before the panic resumes.
-    fn lead<E, F>(&self, key: K, in_flight: Arc<InFlight>, read: F) -> Result<Arc<V>, E>
-    where
-        F: FnOnce() -> Result<V, E>,
-    {
-        let outcome = panic::catch_unwind(AssertUnwindSafe(read));
-        match outcome {
-            Ok(Ok(value)) => {
-                let value = Arc::new(value);
-                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-                entries.insert(key, Entry::Ready(Arc::clone(&value)));
-                drop(entries);
-                in_flight.finish();
-                Ok(value)
-            }
-            Ok(Err(err)) => {
-                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-                entries.remove(&key);
-                drop(entries);
-                in_flight.finish();
-                Err(err)
-            }
-            Err(payload) => {
-                let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-                entries.remove(&key);
-                drop(entries);
-                in_flight.finish();
-                panic::resume_unwind(payload);
-            }
-        }
+            .get_or_build(&input.identity(), || read_weather_meta_input(input))
     }
 }
 
@@ -1570,9 +1556,6 @@ fn collect_tree_files(dir: &Path, relative: &str, out: &mut Vec<String>) -> std:
     Ok(())
 }
 
-/// The weather cache's key: the input's identity and the format a content
-/// input parses as.
-type WeatherCacheKey = (SourceIdentity, Option<WeatherFormat>);
 /// A schedule parse also depends on the weather's declared UTC offset when
 /// its timestamps are naive or generated from annual row indices.
 type ScheduleCacheKey = (SourceIdentity, u64);
@@ -1586,12 +1569,23 @@ type ScheduleCacheKey = (SourceIdentity, u64);
 /// cache, so distinct keys parse concurrently while a second caller of a
 /// key already being parsed waits for that one parse rather than starting
 /// a duplicate.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ParsedInputsCache {
-    weather: SingleFlight<WeatherCacheKey, ParsedWeather>,
-    defaults: SingleFlight<DefaultsIdentity, ParsedDefaults>,
-    hpxml: SingleFlight<SourceIdentity, ParsedHpxml>,
-    schedules: SingleFlight<ScheduleCacheKey, ParsedSchedule>,
+    weather: SingleFlightCache<WeatherCacheKey, ParsedWeather>,
+    defaults: SingleFlightCache<DefaultsIdentity, ParsedDefaults>,
+    hpxml: SingleFlightCache<SourceIdentity, ParsedHpxml>,
+    schedules: SingleFlightCache<ScheduleCacheKey, ParsedSchedule>,
+}
+
+impl Default for ParsedInputsCache {
+    fn default() -> Self {
+        Self {
+            weather: SingleFlightCache::strong(),
+            defaults: SingleFlightCache::strong(),
+            hpxml: SingleFlightCache::strong(),
+            schedules: SingleFlightCache::strong(),
+        }
+    }
 }
 
 impl ParsedInputsCache {
@@ -1619,8 +1613,16 @@ impl ParsedInputsCache {
     ///
     /// [`HaresError`] when the weather file fails to parse.
     pub fn parsed_weather(&self, weather: &WeatherInput) -> Result<Arc<ParsedWeather>, HaresError> {
+        // Validate before lookup: serde_json encodes a non-finite optional
+        // float as null, so an invalid external config can share its key
+        // with a cached valid twin and would otherwise skip validation.
+        if let WeatherInput::External(config) = weather {
+            config
+                .validate()
+                .map_err(|err| HaresError::Io(format!("weather parse failed: {err}")))?;
+        }
         self.weather
-            .get_or_try_init(weather.identity(), || ParsedWeather::parse(weather))
+            .get_or_build(&weather.identity(), || ParsedWeather::parse(weather))
     }
 
     /// The defaults handle for `defaults`, loaded once per unique tree.
@@ -1633,7 +1635,7 @@ impl ParsedInputsCache {
         defaults: &DefaultsSource,
     ) -> Result<Arc<ParsedDefaults>, HaresError> {
         self.defaults
-            .get_or_try_init(defaults.identity(), || ParsedDefaults::parse(defaults))
+            .get_or_build(&defaults.identity(), || ParsedDefaults::parse(defaults))
     }
 
     /// The HPXML handle for `hpxml`, parsed once per unique document.
@@ -1643,7 +1645,7 @@ impl ParsedInputsCache {
     /// [`HaresError`] when the document fails to parse.
     pub fn parsed_hpxml(&self, hpxml: &InputSource) -> Result<Arc<ParsedHpxml>, HaresError> {
         self.hpxml
-            .get_or_try_init(hpxml.identity(), || ParsedHpxml::parse(hpxml))
+            .get_or_build(&hpxml.identity(), || ParsedHpxml::parse(hpxml))
     }
 
     /// The schedule handle for the `schedule` source, parsed once per
@@ -1662,7 +1664,7 @@ impl ParsedInputsCache {
             schedule.identity(),
             weather.meta().timezone_offset_h.to_bits(),
         );
-        self.schedules.get_or_try_init(key, || {
+        self.schedules.get_or_build(&key, || {
             ParsedSchedule::parse(schedule, Some(weather.meta()))
         })
     }
@@ -2264,6 +2266,57 @@ mod tests {
         );
     }
 
+    /// A cached valid external config cannot let an invalid non-finite
+    /// optional twin bypass validation through a colliding serde_json key:
+    /// external configs are validated before the cache lookup.
+    #[test]
+    fn external_cache_validates_before_lookup_so_invalid_twin_is_rejected() {
+        use crate::external_weather::{AnnualClimateSummary, WeatherTick};
+        use crate::site_location::{FieldSource, SiteLocation};
+
+        let site = SiteLocation {
+            latitude_deg: 39.74,
+            longitude_deg: -104.99,
+            elevation_m: 1609.0,
+            utc_offset_h: -7.0,
+            latitude_source: FieldSource::CallerOverride,
+            longitude_source: FieldSource::CallerOverride,
+            elevation_source: FieldSource::CallerOverride,
+            utc_offset_source: FieldSource::CallerOverride,
+        };
+        let tick = WeatherTick::new(1, 5.0, 0.5, 100.0, 50.0, 20.0, 1.0);
+        let valid = ExternalWeatherConfig::new(site, AnnualClimateSummary::new(10.0, 12.0, 3.0))
+            .with_initial_weather(tick);
+        let invalid = valid
+            .clone()
+            .with_initial_weather(tick.with_pressure_kpa(f64::NAN));
+        assert!(invalid.validate().is_err(), "NaN pressure is invalid");
+
+        let cache = ParsedInputsCache::new();
+        cache
+            .parsed_weather(&WeatherInput::External(valid.clone()))
+            .expect("the valid twin parses");
+        assert!(
+            cache
+                .parsed_weather(&WeatherInput::External(invalid.clone()))
+                .is_err(),
+            "an invalid external config must be rejected even when its \
+             serde_json encoding collides with a cached valid config"
+        );
+
+        let meta_cache = SiteMetaCache::new();
+        meta_cache
+            .weather_meta(&WeatherInput::External(valid))
+            .expect("the valid twin header reads");
+        assert!(
+            meta_cache
+                .weather_meta(&WeatherInput::External(invalid))
+                .is_err(),
+            "an invalid external config header must be rejected even when \
+             its serde_json encoding collides with a cached valid config"
+        );
+    }
+
     /// A dropped content source and a different source at a reused
     /// address are distinct cache keys: the key is the content's digest,
     /// never the allocation's address, so the second source cannot hit
@@ -2360,313 +2413,6 @@ mod tests {
             -5 * 3600,
             "the second weather's offset must not reuse the first weather's schedule"
         );
-    }
-
-    /// Eight concurrent callers of one key perform one read: the first is
-    /// the leader and the rest wait for its value, so every caller shares
-    /// the same allocation.
-    #[test]
-    fn single_flight_reads_once_for_concurrent_same_key() {
-        use std::sync::Barrier;
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::thread;
-
-        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
-        let reads = Arc::new(AtomicUsize::new(0));
-        let start = Arc::new(Barrier::new(8));
-        let mut handles = Vec::new();
-        for _ in 0..8 {
-            let cache = Arc::clone(&cache);
-            let reads = Arc::clone(&reads);
-            let start = Arc::clone(&start);
-            handles.push(thread::spawn(move || {
-                start.wait();
-                cache
-                    .get_or_try_init(7, || {
-                        reads.fetch_add(1, Ordering::SeqCst);
-                        Ok::<u32, ()>(7)
-                    })
-                    .expect("the read succeeds")
-            }));
-        }
-        let values: Vec<Arc<u32>> = handles
-            .into_iter()
-            .map(|handle| handle.join().expect("join"))
-            .collect();
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            1,
-            "eight concurrent callers of one key perform one read"
-        );
-        for value in &values[1..] {
-            assert!(
-                Arc::ptr_eq(&values[0], value),
-                "every caller shares the one read's value"
-            );
-        }
-    }
-
-    /// Distinct keys read concurrently: each read announces itself and then
-    /// waits for the other, so the second read must start while the first
-    /// is still in flight. A cache that held the map lock across the read
-    /// would let only the first start, and the bounded receive fails rather
-    /// than hanging.
-    #[test]
-    fn single_flight_distinct_keys_read_concurrently() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
-        let (started_tx, started_rx) = mpsc::channel::<u32>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let release_rx = Arc::new(Mutex::new(release_rx));
-
-        let mut handles = Vec::new();
-        for key in [1u32, 2] {
-            let cache = Arc::clone(&cache);
-            let started_tx = started_tx.clone();
-            let release_rx = Arc::clone(&release_rx);
-            handles.push(thread::spawn(move || {
-                cache
-                    .get_or_try_init(key, || {
-                        started_tx.send(key).expect("announce the read");
-                        let release = release_rx.lock().expect("release lock");
-                        release
-                            .recv_timeout(Duration::from_secs(5))
-                            .expect("both distinct keys read at once");
-                        Ok::<u32, ()>(key)
-                    })
-                    .expect("the read succeeds")
-            }));
-        }
-
-        let first = started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the first read starts");
-        let second = started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the second read starts while the first is in flight");
-        assert_ne!(first, second, "two distinct keys read");
-        release_tx.send(()).expect("release");
-        release_tx.send(()).expect("release");
-        for handle in handles {
-            handle.join().expect("join");
-        }
-    }
-
-    /// A failed read caches nothing: its slot is removed and the next call
-    /// reads again, so a transient failure is never sticky.
-    #[test]
-    fn single_flight_does_not_cache_failures() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let cache: SingleFlight<u32, u32> = SingleFlight::default();
-        let reads = AtomicUsize::new(0);
-        let first: Result<Arc<u32>, &str> = cache.get_or_try_init(1, || {
-            reads.fetch_add(1, Ordering::SeqCst);
-            Err("the read failed")
-        });
-        assert_eq!(first.expect_err("the first read fails"), "the read failed");
-        let second = cache
-            .get_or_try_init(1, || {
-                reads.fetch_add(1, Ordering::SeqCst);
-                Ok::<u32, &str>(42)
-            })
-            .expect("the retry reads again");
-        assert_eq!(*second, 42);
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "a failed read caches nothing: the retry reads again"
-        );
-    }
-
-    /// A leader panic frees the in-flight slot: whether the follower is
-    /// already waiting or arrives just after the cleanup, its retry reads
-    /// the value instead of hanging on the dead leader's slot.
-    #[test]
-    fn single_flight_leader_panic_releases_the_slot() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
-        let reads = Arc::new(AtomicUsize::new(0));
-        let (in_read_tx, in_read_rx) = mpsc::channel::<()>();
-        let (panic_tx, panic_rx) = mpsc::channel::<()>();
-        let (follower_started_tx, follower_started_rx) = mpsc::channel::<()>();
-        let (follower_result_tx, follower_result_rx) = mpsc::channel();
-
-        // Hold the leader's read open until the follower has started. The
-        // follower's result is bounded so a leaked slot fails cleanly rather
-        // than leaving the test blocked in join.
-        let leader_cache = Arc::clone(&cache);
-        let leader_reads = Arc::clone(&reads);
-        let leader = thread::spawn(move || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                leader_cache.get_or_try_init(1, || {
-                    leader_reads.fetch_add(1, Ordering::SeqCst);
-                    in_read_tx.send(()).expect("announce the read");
-                    panic_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("the follower starts");
-                    panic!("injected leader panic");
-                    #[allow(unreachable_code)]
-                    Ok::<u32, ()>(0)
-                })
-            }))
-        });
-
-        in_read_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the leader is in its read");
-        let follower_cache = Arc::clone(&cache);
-        let follower_reads = Arc::clone(&reads);
-        let follower = thread::spawn(move || {
-            follower_started_tx.send(()).expect("announce the follower");
-            let result = follower_cache.get_or_try_init(1, || {
-                follower_reads.fetch_add(1, Ordering::SeqCst);
-                Ok::<u32, ()>(99)
-            });
-            follower_result_tx
-                .send(result)
-                .expect("report the follower result");
-        });
-
-        follower_started_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the follower starts");
-        panic_tx.send(()).expect("release the leader");
-
-        assert!(
-            leader.join().expect("the leader thread joins").is_err(),
-            "the leader's read panics through to its caller"
-        );
-        let follower_value = follower_result_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the follower does not hang on the panicked leader's slot")
-            .expect("the follower retries and succeeds");
-        follower.join().expect("the follower thread joins");
-        assert_eq!(*follower_value, 99);
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "the leader's panic cached nothing: the follower re-read"
-        );
-    }
-
-    /// `evict_ready` drops the ready values so the next request reads
-    /// again: the primitive `ParsedInputsCache::evict_documents` composes.
-    #[test]
-    fn single_flight_evict_ready_forces_a_reread() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-
-        let cache: SingleFlight<u32, u32> = SingleFlight::default();
-        let reads = AtomicUsize::new(0);
-        let first = cache
-            .get_or_try_init(1, || {
-                reads.fetch_add(1, Ordering::SeqCst);
-                Ok::<u32, ()>(1)
-            })
-            .expect("the first read");
-        cache.evict_ready();
-        let second = cache
-            .get_or_try_init(1, || {
-                reads.fetch_add(1, Ordering::SeqCst);
-                Ok::<u32, ()>(2)
-            })
-            .expect("the read after eviction");
-        assert_eq!(*first, 1);
-        assert_eq!(*second, 2);
-        assert_eq!(
-            reads.load(Ordering::SeqCst),
-            2,
-            "evict_ready forces the next request to read again"
-        );
-    }
-
-    /// `evict_ready` never removes an in-flight read: a caller arriving
-    /// after the eviction waits for the leader and shares its value rather
-    /// than starting a duplicate read.
-    #[test]
-    fn single_flight_evict_ready_keeps_an_in_flight_read() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let cache: Arc<SingleFlight<u32, u32>> = Arc::new(SingleFlight::default());
-        let reads = Arc::new(AtomicUsize::new(0));
-        let (in_read_tx, in_read_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (duplicate_tx, duplicate_rx) = mpsc::channel::<()>();
-        let leader_cache = Arc::clone(&cache);
-        let leader_reads = Arc::clone(&reads);
-        let leader = thread::spawn(move || {
-            leader_cache
-                .get_or_try_init(1, || {
-                    leader_reads.fetch_add(1, Ordering::SeqCst);
-                    in_read_tx.send(()).expect("announce the read");
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("the follower joins the in-flight read");
-                    Ok::<u32, ()>(7)
-                })
-                .expect("the leader's read")
-        });
-
-        in_read_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the leader is in its read");
-        // The signal clone lets the test hold the leader open until the
-        // follower has joined it; the assertions below observe only the
-        // values and read count returned to the two callers.
-        let in_flight = {
-            let entries = cache.entries.lock().unwrap_or_else(PoisonError::into_inner);
-            match entries.get(&1) {
-                Some(Entry::InFlight(in_flight)) => Arc::clone(in_flight),
-                _ => panic!("the leader's read is in flight"),
-            }
-        };
-        cache.evict_ready();
-        let owners_before_follower = Arc::strong_count(&in_flight);
-
-        let follower_cache = Arc::clone(&cache);
-        let follower_reads = Arc::clone(&reads);
-        let follower = thread::spawn(move || {
-            follower_cache
-                .get_or_try_init(1, || {
-                    follower_reads.fetch_add(1, Ordering::SeqCst);
-                    duplicate_tx.send(()).expect("announce a duplicate read");
-                    Ok::<u32, ()>(8)
-                })
-                .expect("the follower's read")
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let follower_joined = loop {
-            if Arc::strong_count(&in_flight) > owners_before_follower {
-                break true;
-            }
-            if duplicate_rx.try_recv().is_ok() || Instant::now() >= deadline {
-                break false;
-            }
-            thread::yield_now();
-        };
-        release_tx.send(()).expect("release the leader");
-        let leader_value = leader.join().expect("the leader joins");
-        let follower_value = follower.join().expect("the follower joins");
-
-        assert!(
-            follower_joined,
-            "the follower must join the read retained across eviction, not start another"
-        );
-        assert!(Arc::ptr_eq(&leader_value, &follower_value));
-        assert_eq!(*leader_value, 7);
-        assert_eq!(*follower_value, 7);
-        assert_eq!(reads.load(Ordering::SeqCst), 1);
     }
 
     /// `evict_documents` drops the HPXML and schedule documents so the next
@@ -2799,6 +2545,47 @@ mod tests {
             "dropping the weather handle releases every cached series"
         );
     }
+    /// The explicit eager escape hatch fails closed above 64 MiB without
+    /// retaining the over-budget grid, while the internal lazy grid for the
+    /// same key still resolves and shares.
+    #[test]
+    fn eager_resample_over_budget_fails_closed_and_leaves_the_lazy_grid() {
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        ))
+        .expect("the weather parses");
+        let start = NaiveDateTime::parse_from_str("2023-01-01 00:00:00", "%Y-%m-%d %H:%M:%S")
+            .expect("the start parses");
+        let first_hour = crate::weather::FirstHour::Hour24;
+        let typical = crate::weather::WeatherYear::Typical;
+
+        for _ in 0..2 {
+            let err = weather
+                .resampled(1, first_hour, start, typical)
+                .expect_err("a full-year 1 s eager grid exceeds 64 MiB");
+            assert!(
+                err.to_string().contains("64 MiB"),
+                "the error names the eager limit: {err}"
+            );
+        }
+        let grid = weather
+            .resampled_grid(1, first_hour, start, typical)
+            .expect("the internal grid stays lazy");
+        assert!(grid.is_hourly_blocks());
+        assert_eq!(
+            grid.len(),
+            weather.series().expect("file weather").len() * 3600
+        );
+        assert!(
+            grid.estimated_materialized_bytes()
+                .is_some_and(|bytes| bytes > crate::weather::WEATHER_EAGER_LIMIT_BYTES),
+            "the same grid's eager estimate exceeds the limit"
+        );
+        let again = weather
+            .resampled_grid(1, first_hour, start, typical)
+            .expect("the grid cache hits");
+        assert!(Arc::ptr_eq(&grid, &again));
+    }
 
     /// A request at the file's own step shares the source series by
     /// pointer instead of deep-cloning it, and an invalid request fails
@@ -2819,13 +2606,14 @@ mod tests {
             .resampled(3600, first_hour, start, typical)
             .expect("the same-step request resamples");
         assert!(
-            Arc::ptr_eq(&weather.series(), &same_step),
+            Arc::ptr_eq(&weather.series().expect("file weather"), &same_step),
             "a request at the file's own step shares the source series"
         );
 
         // A zero step fails closed with the full resample's own error.
         let direct = weather
             .series()
+            .expect("file weather")
             .resample(0, first_hour, start, typical)
             .expect_err("a zero step is an error");
         let via_handle = weather
@@ -2847,7 +2635,7 @@ mod tests {
             .expect("the weather resamples");
         let no_stamps = ParsedWeather::from_series((*resampled).clone());
         assert!(
-            no_stamps.series().stamps.is_empty(),
+            no_stamps.series().expect("file weather").stamps.is_empty(),
             "a resampled series carries no stamps"
         );
         let err = no_stamps
@@ -2951,7 +2739,7 @@ mod tests {
             crate::resstock_csv::parse_resstock_csv_str(&content, 1609.0, 39.7, -105.0, -7.0)
                 .expect("the direct parse succeeds");
 
-        let handle = handle.series();
+        let handle = handle.series().expect("file weather");
         assert_eq!(handle.opaque_sky_cover.len(), direct.opaque_sky_cover.len());
         for (i, (from_handle, from_direct)) in handle
             .opaque_sky_cover
@@ -3008,8 +2796,8 @@ mod tests {
         assert_eq!(after, before, "the regeneration parses no input");
         assert_eq!(
             first_steps - second.schedule.schedule().len(),
-            12,
-            "the schedule covers the new span (3 h fewer at 900 s)"
+            3,
+            "the schedule covers the new span (3 h fewer in compact hourly rows)"
         );
         assert!(!Arc::ptr_eq(&first.schedule, &second.schedule));
         assert!(Arc::ptr_eq(&first.hpxml, &second.hpxml));
@@ -3067,311 +2855,77 @@ mod tests {
         }
     }
 
-    fn tagged_forcing_table(marker: f64) -> ForcingTable {
-        ForcingTable::from_rows(vec![crate::forcing::ForcingRow {
-            humidity_ratio: marker,
-            wet_bulb_c: marker,
-            enthalpy_j_kg: marker,
+    /// The forcing cache's strong retention is bounded by the 32 MiB total
+    /// byte budget: two 17 MiB tables leave the newest retained, and a single
+    /// over-budget table is returned without being pinned.
+    #[test]
+    fn forcing_cache_bounds_strong_retention_by_total_bytes() {
+        let _counter_guard = crate::forcing::FORCING_TEST_EXCLUSIVITY
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let weather = ParsedWeather::parse(&WeatherInput::Path(
+            repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/weather.epw"),
+        ))
+        .expect("the weather parses");
+        let row = crate::forcing::ForcingRow {
+            humidity_ratio: 0.0,
+            wet_bulb_c: 0.0,
+            enthalpy_j_kg: 0.0,
             day_of_year: 1,
             weather_row_idx: 0,
-            solar_altitude_deg: marker,
-            solar_azimuth_deg: marker,
-            mains_temp_c: marker,
+            solar_altitude_deg: 0.0,
+            solar_azimuth_deg: 0.0,
+            mains_temp_c: 0.0,
             #[cfg(feature = "observe")]
             raw_day_of_year: 1,
             #[cfg(feature = "observe")]
             utc_day_of_year: 1,
-        }])
-    }
-
-    /// A leader's build error wakes waiters that joined its in-flight slot,
-    /// caches nothing, and lets the woken waiter rebuild successfully.
-    #[test]
-    fn forcing_cache_builder_error_wakes_waiters_and_allows_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let cache = Arc::new(ForcingCache::default());
-        let key = forcing_key_marker(1);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (follower_tx, follower_rx) = mpsc::channel();
-
-        let leader_cache = Arc::clone(&cache);
-        let leader_attempts = Arc::clone(&attempts);
-        let leader_key = key.clone();
-        let leader = thread::spawn(move || {
-            leader_cache.get_or_build(&leader_key, || {
-                leader_attempts.fetch_add(1, Ordering::SeqCst);
-                in_build_tx.send(()).expect("announce the build");
-                release_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("release the leader");
-                Err(HaresError::Io("injected build failure".to_string()))
-            })
-        });
-
-        in_build_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the leader is in its build");
-        let in_flight = {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.entries.get(&key) {
-                Some(ForcingEntry::InFlight(in_flight)) => Arc::clone(in_flight),
-                _ => panic!("the leader's build is in flight"),
-            }
         };
-        let owners_before = Arc::strong_count(&in_flight);
+        let row_bytes = std::mem::size_of::<crate::forcing::ForcingRow>();
+        let half_budget_rows = (17 * 1024 * 1024) / row_bytes;
+        let over_budget_rows = (34 * 1024 * 1024) / row_bytes;
+        let before = crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed);
 
-        let follower_cache = Arc::clone(&cache);
-        let follower_attempts = Arc::clone(&attempts);
-        let follower_key = key.clone();
-        let follower = thread::spawn(move || {
-            let result = follower_cache.get_or_build(&follower_key, || {
-                follower_attempts.fetch_add(1, Ordering::SeqCst);
-                Ok(tagged_forcing_table(7.0))
-            });
-            follower_tx
-                .send(result)
-                .expect("report the follower result");
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let follower_joined = loop {
-            if Arc::strong_count(&in_flight) > owners_before {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::yield_now();
-        };
-
-        release_tx.send(()).expect("release the leader");
-
-        let leader_result = leader.join().expect("the leader joins");
-        let message = leader_result
-            .expect_err("the leader's build error propagates to its caller")
-            .to_string();
-        assert!(
-            message.contains("injected build failure"),
-            "the error keeps its cause: {message}"
-        );
-        let follower_table = follower_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the follower wakes after the leader error")
-            .expect("the retry succeeds after the failed build");
-        follower.join().expect("the follower joins");
-
-        assert!(
-            follower_joined,
-            "the follower must join the in-flight slot before the leader is released"
-        );
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "the failed build caches nothing: the retry runs a second attempt"
-        );
-        assert_eq!(
-            follower_table.row(0).humidity_ratio.to_bits(),
-            7.0f64.to_bits()
-        );
-    }
-
-    /// A leader's build panic wakes waiters that joined its in-flight slot,
-    /// removes the slot before resuming the panic, and lets the woken waiter
-    /// rebuild successfully instead of hanging.
-    #[test]
-    fn forcing_cache_builder_panic_wakes_waiters_and_allows_retry() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::{Duration, Instant};
-
-        let cache = Arc::new(ForcingCache::default());
-        let key = forcing_key_marker(2);
-        let attempts = Arc::new(AtomicUsize::new(0));
-        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let (follower_tx, follower_rx) = mpsc::channel();
-
-        let leader_cache = Arc::clone(&cache);
-        let leader_attempts = Arc::clone(&attempts);
-        let leader_key = key.clone();
-        let leader = thread::spawn(move || {
-            panic::catch_unwind(AssertUnwindSafe(|| {
-                leader_cache.get_or_build(&leader_key, || {
-                    leader_attempts.fetch_add(1, Ordering::SeqCst);
-                    in_build_tx.send(()).expect("announce the build");
-                    release_rx
-                        .recv_timeout(Duration::from_secs(5))
-                        .expect("release the leader");
-                    panic!("injected build panic");
+        for marker in [101u32, 102] {
+            let key = forcing_key_marker(marker);
+            let table = weather
+                .forcing_table(&key, || {
+                    Ok(ForcingTable::from_rows(vec![row; half_budget_rows]))
                 })
-            }))
-        });
-
-        in_build_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the leader is in its build");
-        let in_flight = {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            match state.entries.get(&key) {
-                Some(ForcingEntry::InFlight(in_flight)) => Arc::clone(in_flight),
-                _ => panic!("the leader's build is in flight"),
-            }
-        };
-        let owners_before = Arc::strong_count(&in_flight);
-
-        let follower_cache = Arc::clone(&cache);
-        let follower_attempts = Arc::clone(&attempts);
-        let follower_key = key.clone();
-        let follower = thread::spawn(move || {
-            let result = follower_cache.get_or_build(&follower_key, || {
-                follower_attempts.fetch_add(1, Ordering::SeqCst);
-                Ok(tagged_forcing_table(11.0))
-            });
-            follower_tx
-                .send(result)
-                .expect("report the follower result");
-        });
-
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let follower_joined = loop {
-            if Arc::strong_count(&in_flight) > owners_before {
-                break true;
-            }
-            if Instant::now() >= deadline {
-                break false;
-            }
-            thread::yield_now();
-        };
-
-        release_tx.send(()).expect("release the leader");
-
-        assert!(
-            leader.join().expect("the leader thread joins").is_err(),
-            "the build panic propagates to its caller"
-        );
-        let follower_table = follower_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the follower wakes after the leader panic")
-            .expect("the retry succeeds after the panicked build");
-        follower.join().expect("the follower joins");
-
-        assert!(
-            follower_joined,
-            "the follower must join the in-flight slot before the leader is released"
-        );
-        assert_eq!(
-            attempts.load(Ordering::SeqCst),
-            2,
-            "the panic cached nothing: the retry runs a second attempt"
-        );
-        assert_eq!(
-            follower_table.row(0).humidity_ratio.to_bits(),
-            11.0f64.to_bits()
-        );
-    }
-
-    /// The amortised prune sweeps dead weak entries at the prune interval
-    /// while preserving strongly retained recent tables, externally held
-    /// tables, and in-flight slots.
-    #[test]
-    fn forcing_cache_prune_reclaims_dead_entries_and_keeps_live_and_in_flight() {
-        use std::sync::mpsc;
-        use std::thread;
-        use std::time::Duration;
-
-        let cache = Arc::new(ForcingCache::default());
-        let held_key = forcing_key_marker(0);
-        let held = cache
-            .get_or_build(&held_key, || Ok(tagged_forcing_table(1.0)))
-            .expect("the held table");
-
-        let in_flight_key = forcing_key_marker(1);
-        let (in_build_tx, in_build_rx) = mpsc::channel::<()>();
-        let (release_tx, release_rx) = mpsc::channel::<()>();
-        let in_flight_cache = Arc::clone(&cache);
-        let in_flight_thread_key = in_flight_key.clone();
-        let in_flight_thread = thread::spawn(move || {
-            in_flight_cache.get_or_build(&in_flight_thread_key, || {
-                in_build_tx.send(()).expect("announce the in-flight build");
-                release_rx
-                    .recv_timeout(Duration::from_secs(5))
-                    .expect("release the in-flight build");
-                Ok(tagged_forcing_table(2.0))
-            })
-        });
-
-        in_build_rx
-            .recv_timeout(Duration::from_secs(5))
-            .expect("the in-flight entry is installed");
-
-        // Publish FORCING_WEAK_PRUNE_INTERVAL - 2 transient keys (total
-        // publications = FORCING_WEAK_PRUNE_INTERVAL - 1), so prune has not
-        // fired yet.
-        for offset in 0..(FORCING_WEAK_PRUNE_INTERVAL - 2) {
-            let key = forcing_key_marker(2 + offset as u32);
-            drop(
-                cache
-                    .get_or_build(&key, || Ok(tagged_forcing_table(3.0)))
-                    .expect("a transient table"),
-            );
-        }
-
-        {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(
-                state.entries.len(),
-                FORCING_WEAK_PRUNE_INTERVAL,
-                "before the prune interval, held + in-flight + transient entries all remain"
-            );
-        }
-
-        // The next publication hits FORCING_WEAK_PRUNE_INTERVAL and triggers
-        // prune_dead_ready.
-        let trigger_key = forcing_key_marker(FORCING_WEAK_PRUNE_INTERVAL as u32);
-        drop(
-            cache
-                .get_or_build(&trigger_key, || Ok(tagged_forcing_table(4.0)))
-                .expect("the prune-triggering table"),
-        );
-
-        {
-            let state = cache.state.lock().unwrap_or_else(PoisonError::into_inner);
-            assert_eq!(
-                state.entries.len(),
-                FORCING_STRONG_CAPACITY + 2,
-                "prune reclaims dead weak entries and retains recent + held + in-flight"
-            );
+                .expect("the 17 MiB table builds");
             assert!(
-                matches!(
-                    state.entries.get(&in_flight_key),
-                    Some(ForcingEntry::InFlight(_))
-                ),
-                "prune must never remove an in-flight slot"
+                table.size_bytes() <= crate::forcing::FORCING_EAGER_LIMIT_BYTES,
+                "one 17 MiB table fits the per-table limit"
             );
+            drop(table);
         }
-
-        let again = cache
-            .get_or_build(&held_key, || Ok(tagged_forcing_table(9.0)))
-            .expect("the held table survives the prune");
-        assert!(
-            Arc::ptr_eq(&held, &again),
-            "the externally held table is still served after the prune"
+        assert_eq!(
+            crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before,
+            1,
+            "the total byte budget retains only the newest 17 MiB table"
         );
 
-        release_tx.send(()).expect("release the in-flight build");
+        let over_key = forcing_key_marker(103);
+        let over_table = weather
+            .forcing_table(&over_key, || {
+                Ok(ForcingTable::from_rows(vec![row; over_budget_rows]))
+            })
+            .expect("the over-budget table is returned to its caller");
         assert!(
-            in_flight_thread
-                .join()
-                .expect("the in-flight thread joins")
-                .is_ok(),
-            "the in-flight build finishes cleanly"
+            over_table.size_bytes() > crate::forcing::FORCING_EAGER_LIMIT_BYTES,
+            "the fixture table is over 32 MiB"
+        );
+        drop(over_table);
+        assert_eq!(
+            crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before,
+            1,
+            "an over-budget table is never retained strongly"
+        );
+        drop(weather);
+        assert_eq!(
+            crate::forcing::FORCING_TABLES_LIVE.load(Ordering::Relaxed) - before,
+            0,
+            "dropping the handle releases every retained table"
         );
     }
 
@@ -3799,5 +3353,107 @@ mod tests {
             pf: None,
             v0: None,
         }
+    }
+    /// An external-weather handle exposes its configuration and synthesized
+    /// site metadata, carries no file series or resample/forcing grid, and
+    /// fails the file-only accessors with a typed I/O error.
+    #[test]
+    fn external_parsed_weather_accessor_contract() {
+        use crate::external_weather::AnnualClimateSummary;
+        use crate::site_location::{FieldSource, SiteLocation};
+        use chrono::NaiveDate;
+
+        let site = SiteLocation {
+            latitude_deg: 39.74,
+            longitude_deg: -104.99,
+            elevation_m: 1609.0,
+            utc_offset_h: -7.0,
+            latitude_source: FieldSource::CallerOverride,
+            longitude_source: FieldSource::CallerOverride,
+            elevation_source: FieldSource::CallerOverride,
+            utc_offset_source: FieldSource::CallerOverride,
+        };
+        let config = ExternalWeatherConfig::new(
+            site,
+            AnnualClimateSummary::new(10.0, 12.0, 3.0).with_ashrae_622_wsf(0.4),
+        );
+        let input = WeatherInput::External(config.clone());
+        let handle = ParsedWeather::parse(&input).expect("the external config parses");
+
+        assert!(handle.is_external());
+        assert_eq!(handle.external_config(), Some(&config));
+        assert!(handle.series().is_none());
+
+        let meta = handle.meta();
+        assert_eq!(meta.latitude, site.latitude_deg);
+        assert_eq!(meta.longitude, site.longitude_deg);
+        assert_eq!(meta.elevation_m, site.elevation_m);
+        assert_eq!(meta.timezone_offset_h, site.utc_offset_h);
+        let header_meta =
+            read_weather_meta_input(&input).expect("the external header read matches");
+        assert_eq!(header_meta, *meta);
+
+        let months = handle
+            .monthly_avg_dry_bulb_c()
+            .expect("external weather synthesizes all twelve months");
+        assert_eq!(
+            months,
+            config.climate.monthly_avg_dry_bulb_c(site.latitude_deg)
+        );
+
+        let start = NaiveDate::from_ymd_opt(2024, 1, 1)
+            .expect("valid date")
+            .and_hms_opt(0, 0, 0)
+            .expect("valid time");
+        let key = ForcingKey {
+            time_res_secs: 3600,
+            local_start: start,
+            first_hour_interpolation: crate::weather::FirstHour::default(),
+            weather_year: crate::weather::WeatherYear::Typical,
+            utc_offset_secs: -7 * 3600,
+            horizon_steps: 24,
+            latitude_bits: site.latitude_deg.to_bits(),
+            longitude_bits: site.longitude_deg.to_bits(),
+            elevation_bits: site.elevation_m.to_bits(),
+        };
+
+        let err = handle
+            .resampled_grid(
+                3600,
+                crate::weather::FirstHour::default(),
+                start,
+                crate::weather::WeatherYear::Typical,
+            )
+            .expect_err("external weather has no resample grid");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = handle
+            .resampled(
+                3600,
+                crate::weather::FirstHour::default(),
+                start,
+                crate::weather::WeatherYear::Typical,
+            )
+            .expect_err("external weather has no eager series");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = handle
+            .forcing_table(&key, || {
+                Err(HaresError::InvalidState(
+                    "the build must not run for external weather".to_string(),
+                ))
+            })
+            .expect_err("external weather has no forcing table");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = handle
+            .forcing_blocks(&key, || {
+                Err(HaresError::InvalidState(
+                    "the build must not run for external weather".to_string(),
+                ))
+            })
+            .expect_err("external weather has no forcing blocks");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
+        let err = input
+            .read_text()
+            .expect_err("external weather carries no document text");
+        assert!(matches!(err, HaresError::Io(_)), "got: {err:?}");
     }
 }

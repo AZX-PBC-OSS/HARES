@@ -473,6 +473,9 @@ fn is_path_string(obj: &Bound<'_, PyAny>) -> bool {
 
 fn is_parsed_weather(obj: &Bound<'_, PyAny>) -> bool {
     obj.extract::<PyRef<'_, PyParsedWeather>>().is_ok()
+        || obj
+            .extract::<PyRef<'_, crate::py_external_weather::PyExternalWeatherConfig>>()
+            .is_ok()
 }
 
 fn is_parsed_schedule(obj: &Bound<'_, PyAny>) -> bool {

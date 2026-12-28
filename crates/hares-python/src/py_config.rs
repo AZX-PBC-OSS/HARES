@@ -1408,6 +1408,9 @@ impl PyDwellingConfig {
 
     #[getter]
     pub fn weather(&self) -> String {
+        if self.0.weather.is_external() {
+            return "<external weather>".to_string();
+        }
         match self.0.weather.path() {
             Some(path) => path.display().to_string(),
             None => "<weather content>".to_string(),

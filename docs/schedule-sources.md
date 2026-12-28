@@ -17,22 +17,24 @@ A header that normalizes into the parser's time-like vocabulary without being an
 How a simulation time addresses a row depends on where the table's timestamps
 came from (`ScheduleTimestampOrigin`, `crates/hares-input/src/schedule.rs`).
 Every origin addresses the table cyclically: an address past the table's span
-(rows times step) wraps modulo the span to the cycle's opening rows, the same
-modular indexing the weather path uses (see D-034 in
-[alignment/DIVERGENCES.md](alignment/DIVERGENCES.md)).
+(rows times step) wraps modulo the span to the cycle's opening rows (see
+D-034 in [alignment/DIVERGENCES.md](alignment/DIVERGENCES.md)).
 
 - **Synthetic annual** (`SyntheticAnnual`): an index-only CSV (no time column)
   or the generated default schedule. Both use 365-day calendar addressing.
   An index-only CSV synthesizes row 0 as Jan 1, 2007 and infers its step from
   the row count. A generated schedule starts at Jan 1 of the run's start year
-  and uses the configured simulation interval. In either case February 29
-  shares March 1's address. The run reads the cycle through its resolved
-  daylight-saving rule: an explicit `civil_timezone` supplies that zone's
-  IANA civil clock, `daylight_saving = "off"` forces standard time, and
-  otherwise a home declaring `<DSTObserved>true</DSTObserved>` reads the
-  cycle through its HPXML, weather-file or US-default fixed date window, so
-  the schedule follows local daylight-saving shifts; every other home reads
-  it on standard time.
+  and emits compact hourly rows (`source_step_secs = 3600`) for every valid
+  sub-hour simulation interval, with `schedule_upsample_factor` supplying the
+  zero-order hold to the configured interval; other intervals retain the
+  configured simulation interval. In either case February 29 shares March 1's
+  address. The run reads the cycle through its resolved daylight-saving rule:
+  an explicit `civil_timezone` supplies that zone's IANA civil clock,
+  `daylight_saving = "off"` forces standard time, and otherwise a home
+  declaring `<DSTObserved>true</DSTObserved>` reads the cycle through its
+  HPXML, weather-file or US-default fixed date window, so the schedule
+  follows local daylight-saving shifts; every other home reads it on standard
+  time.
 - **Explicit offset-aware** (`ExplicitOffsetAware`): every timestamped row
   carries a UTC offset (RFC 3339 or a numeric offset). A row is addressed by
   the exact UTC instant elapsed from the table's first timestamp, so the

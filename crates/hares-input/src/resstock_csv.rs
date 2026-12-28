@@ -50,8 +50,11 @@ use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use hares_physics::air_properties::standard_pressure_kpa;
 
 use crate::epw::{
-    MAX_HORIZONTAL_INFRARED_W_M2, SkyTempModel, compute_sky_temp_c,
-    doe2_ground_temp_from_monthly_avg, interpolate_ground_temp_c, monthly_average_dry_bulb,
+    DHI_MAX_W_M2, DHI_MIN_W_M2, DNI_MAX_W_M2, DNI_MIN_W_M2, DRY_BULB_MAX_C, DRY_BULB_MIN_C,
+    GHI_MAX_W_M2, GHI_MIN_W_M2, MAX_HORIZONTAL_INFRARED_W_M2, OPAQUE_SKY_COVER_MAX,
+    OPAQUE_SKY_COVER_MIN, RELATIVE_HUMIDITY_MAX_PCT, RELATIVE_HUMIDITY_MIN_PCT, SkyTempModel,
+    WIND_SPEED_MAX_M_S, WIND_SPEED_MIN_M_S, compute_sky_temp_c, doe2_ground_temp_from_monthly_avg,
+    interpolate_ground_temp_c, monthly_average_dry_bulb,
 };
 use crate::weather::{
     PressureSource, RecordLabel, StampConvention, WeatherDstDates, WeatherError, WeatherMeta,
@@ -343,21 +346,21 @@ pub fn parse_resstock_csv_str(
         first_year.get_or_insert(dt.year());
 
         let dry_bulb_value = parse_field(fields[col_indices.dry_bulb], row_num, "dry_bulb")?;
-        if !(-60.0..=55.0).contains(&dry_bulb_value) {
+        if !(DRY_BULB_MIN_C..=DRY_BULB_MAX_C).contains(&dry_bulb_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: dry bulb out of range [-60, 55] °C: {dry_bulb_value}"
             )));
         }
 
         let rh_value = parse_field(fields[col_indices.rh], row_num, "relative_humidity")?;
-        if !(0.0..=100.0).contains(&rh_value) {
+        if !(RELATIVE_HUMIDITY_MIN_PCT..=RELATIVE_HUMIDITY_MAX_PCT).contains(&rh_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: relative humidity out of range [0, 100] %: {rh_value}"
             )));
         }
 
         let wind_speed_value = parse_field(fields[col_indices.wind_speed], row_num, "wind_speed")?;
-        if !(0.0..=60.0).contains(&wind_speed_value) {
+        if !(WIND_SPEED_MIN_M_S..=WIND_SPEED_MAX_M_S).contains(&wind_speed_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: wind speed out of range [0, 60] m/s: {wind_speed_value}"
             )));
@@ -375,21 +378,21 @@ pub fn parse_resstock_csv_str(
         // cloud enhancement can briefly boost surface GHI to ~1400–1600 W/m²
         // at high-elevation sites. 1500 W/m² is the bound shared by EPW, TMY3,
         // and PSM3 parsers.
-        if !(0.0..=1500.0).contains(&ghi_value) {
+        if !(GHI_MIN_W_M2..=GHI_MAX_W_M2).contains(&ghi_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: GHI out of range [0, 1500] W/m^2: {ghi_value}"
             )));
         }
 
         let dni_value = parse_field(fields[col_indices.dni], row_num, "dni")?;
-        if !(0.0..=1100.0).contains(&dni_value) {
+        if !(DNI_MIN_W_M2..=DNI_MAX_W_M2).contains(&dni_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: DNI out of range [0, 1100] W/m^2: {dni_value}"
             )));
         }
 
         let dhi_value = parse_field(fields[col_indices.dhi], row_num, "dhi")?;
-        if !(0.0..=800.0).contains(&dhi_value) {
+        if !(DHI_MIN_W_M2..=DHI_MAX_W_M2).contains(&dhi_value) {
             return Err(WeatherError::Validation(format!(
                 "row {row_num}: DHI out of range [0, 800] W/m^2: {dhi_value}"
             )));
@@ -414,7 +417,9 @@ pub fn parse_resstock_csv_str(
         };
         if let Some(index) = col_indices.opaque_sky_cover {
             let value = parse_optional_number(fields[index], row_num, "opaque_sky_cover")?;
-            if !(value.is_finite() && (0.0..=10.0).contains(&value)) {
+            if !(value.is_finite()
+                && (OPAQUE_SKY_COVER_MIN..=OPAQUE_SKY_COVER_MAX).contains(&value))
+            {
                 return Err(WeatherError::Validation(format!(
                     "row {row_num}: opaque sky cover out of range [0, 10] tenths: {value}"
                 )));
