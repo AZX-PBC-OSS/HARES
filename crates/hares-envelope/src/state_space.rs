@@ -688,6 +688,26 @@ pub struct WoodburyScratch {
 }
 
 impl WoodburyScratch {
+    /// Restores the construction-time coupling-metadata capacities a cloned
+    /// scratch loses, so the first post-restore factorization allocates
+    /// nothing.
+    pub(crate) fn ensure_restore_capacities(&mut self) {
+        let capacity = self.max_couplings;
+        for buf in [&mut self.state_indices, &mut self.input_cols] {
+            if buf.capacity() < capacity {
+                buf.reserve_exact(capacity.saturating_sub(buf.len()));
+            }
+        }
+        for buf in [&mut self.conductances, &mut self.driving_temps] {
+            if buf.capacity() < capacity {
+                buf.reserve_exact(capacity.saturating_sub(buf.len()));
+            }
+        }
+        if self.committed_q.len() < capacity {
+            self.committed_q.resize(capacity, 0.0);
+        }
+    }
+
     /// Allocates scratch for `state_dim` states and at most `max_couplings`
     /// active column couplings. Every hot-path operation reuses these buffers.
     #[must_use]

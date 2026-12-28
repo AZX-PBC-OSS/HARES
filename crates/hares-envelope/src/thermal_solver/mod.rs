@@ -535,6 +535,39 @@ where
     }
 }
 
+/// The roster-owned ventilation state a live fan roster (or a restored
+/// segment's fresh roster) installs on the solver in one deferred update.
+#[derive(Debug, Clone, PartialEq)]
+pub struct VentilationRosterUpdate {
+    pub balanced: bool,
+    pub direction: hares_physics::duct_model::MechanicalVentilationDirection,
+    pub sensible_recovery_efficiency: f64,
+    pub latent_recovery_efficiency: f64,
+    pub primary_flow_m3_s: f64,
+    pub zone_flows_m3_s: BTreeMap<ZoneId, f64>,
+}
+
+impl VentilationRosterUpdate {
+    /// Capture the roster-owned ventilation fields a solver configuration
+    /// currently carries.
+    #[must_use]
+    pub fn from_solver_config(config: &ThermalSolverConfig) -> Self {
+        Self {
+            balanced: config.ventilation.balanced,
+            direction: config.ventilation.mechanical_direction,
+            sensible_recovery_efficiency: config.ventilation.sensible_recovery_efficiency,
+            latent_recovery_efficiency: config.ventilation.latent_recovery_efficiency,
+            primary_flow_m3_s: config.ventilation_flow_m3_s,
+            zone_flows_m3_s: config
+                .ventilation
+                .zone_flow_m3_s
+                .iter()
+                .map(|(&zone, &flow)| (zone, flow))
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ThermalSolver {
     model: StateSpaceModel,
@@ -896,6 +929,12 @@ pub struct ThermalSolver {
     /// incoming sequence id by id (no hashing) and rebuilds the map only when
     /// it differs, so a fixed environment rebuilds nothing per step.
     solar_slot_map_keys: Vec<u32>,
+    /// Construction-time weather-slot count the solar slot map, resolved
+    /// windows, and environment identity irradiance vector were sized to.
+    /// Kept outside the serialized snapshot because it is fixed by the
+    /// solver's construction-time environment and is needed to rehydrate a
+    /// cloned solver's Vec capacities after restore.
+    solar_irradiance_capacity: usize,
     /// Absorbed opaque exterior solar [W] on iterative-path (rad_frac > 0)
     /// surfaces — the full skin-absorbed flux `α·A·POA`, not the
     /// rad_frac-scaled fraction injected into the RC node. Accumulated per
@@ -1953,6 +1992,106 @@ impl ThermalSolver {
         self.set_ventilation_physics(balanced, direction, sensible, latent)
     }
 
+    /// Validates a candidate ventilation roster update without mutating the
+    /// solver. The validation order is the primary flow, then each zone flow
+    /// in zone order, then the recovery efficiencies.
+    ///
+    /// # Errors
+    ///
+    /// The same flow, zone-wiring, direct-coupling, and recovery errors the
+    /// individual setters return.
+    pub fn validate_ventilation_roster(&self, update: &VentilationRosterUpdate) -> Result<()> {
+        self.validate_ventilation_primary_flow(update.primary_flow_m3_s)?;
+        for (&zone, &flow) in &update.zone_flows_m3_s {
+            self.validate_ventilation_zone_flow(zone, flow)?;
+        }
+        snapshot::validate_recovery_efficiencies(
+            update.sensible_recovery_efficiency,
+            update.latent_recovery_efficiency,
+        )
+    }
+
+    /// Installs a ventilation roster update in place, preserving retained
+    /// scratch capacities and the last committed step coupling. Validation
+    /// runs before any mutation, so a rejection leaves the solver unchanged.
+    /// The next [`Self::prepare_inputs`] rebuilds the coupling operator from
+    /// the new roster; callers must prepare before an ideal-capacity solve or
+    /// integrate.
+    ///
+    /// # Errors
+    ///
+    /// [`ThermalSolverError`] from [`Self::validate_ventilation_roster`].
+    pub fn apply_ventilation_roster(&mut self, update: VentilationRosterUpdate) -> Result<()> {
+        self.validate_ventilation_roster(&update)?;
+        self.config.ventilation.balanced = update.balanced;
+        self.config.ventilation.mechanical_direction = update.direction;
+        self.config.ventilation.sensible_recovery_efficiency = update.sensible_recovery_efficiency;
+        self.config.ventilation.latent_recovery_efficiency = update.latent_recovery_efficiency;
+        self.config.ventilation_flow_m3_s = update.primary_flow_m3_s;
+        self.config.ventilation.zone_flow_m3_s.clear();
+        self.config
+            .ventilation
+            .zone_flow_m3_s
+            .extend(update.zone_flows_m3_s);
+        self.airflow_cache.ensure_capacities(
+            self.zone_temps_buf.len(),
+            self.config.ventilation.zone_flow_m3_s.len(),
+            self.config.ventilation.zone_flow_schedule_cols.len(),
+        );
+        self.last_prepared_air_density_kg_m3 = None;
+        self.infiltration_buf.clear();
+        self.coupling_buf.clear();
+        self.coupling_is_inert = false;
+        self.coupling_inputs_reusable = false;
+        self.invalidate_woodbury_factorization();
+        self.invalidate_shared_prefix();
+        self.invalidate_doorway_operator();
+        self.airflow_cache.invalidate();
+        Ok(())
+    }
+
+    /// Validates the primary-zone forced flow against the flow domain and,
+    /// when positive, the direct-coupling site.
+    fn validate_ventilation_primary_flow(&self, flow_m3_s: f64) -> Result<()> {
+        if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
+            return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
+        }
+        if flow_m3_s > 0.0 {
+            let zone = self.config.indoor_zone_id;
+            if let (Some(&state_idx), Some(&input_idx)) = (
+                self.wiring.zone_state_indices.get(&zone),
+                self.wiring.zone_sensible_input_indices.get(&zone),
+            ) {
+                validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                    format!("zone {zone:?}")
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Validates one non-primary zone's forced flow: the flow domain, the
+    /// zone's wiring, and (when positive) its direct-coupling site.
+    fn validate_ventilation_zone_flow(&self, zone: ZoneId, flow_m3_s: f64) -> Result<()> {
+        if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
+            return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
+        }
+        let (Some(&state_idx), Some(&input_idx)) = (
+            self.wiring.zone_state_indices.get(&zone),
+            self.wiring.zone_sensible_input_indices.get(&zone),
+        ) else {
+            return Err(ThermalSolverError::Configuration(format!(
+                "ventilation flow names zone {zone:?}, which is not wired into the thermal solver"
+            )));
+        };
+        if flow_m3_s > 0.0 {
+            validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
+                format!("zone {zone:?}")
+            })?;
+        }
+        Ok(())
+    }
+
     /// Sets the mechanical ventilation forced flow (m³/s) the next step's
     /// infiltration/ventilation coupling reads: the ventilation equipment's
     /// effective flow (the rated flow times the schedule fraction, zero
@@ -1971,20 +2110,7 @@ impl ThermalSolver {
     /// A flow that is not finite and non-negative, or a positive flow whose
     /// zone-sensible column is not a direct injection into the zone air node.
     pub fn set_ventilation_flow(&mut self, flow_m3_s: f64) -> Result<()> {
-        if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
-            return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
-        }
-        if flow_m3_s > 0.0 {
-            let zone = self.config.indoor_zone_id;
-            if let (Some(&state_idx), Some(&input_idx)) = (
-                self.wiring.zone_state_indices.get(&zone),
-                self.wiring.zone_sensible_input_indices.get(&zone),
-            ) {
-                validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
-                    format!("zone {zone:?}")
-                })?;
-            }
-        }
+        self.validate_ventilation_primary_flow(flow_m3_s)?;
         self.config.ventilation_flow_m3_s = flow_m3_s;
         Ok(())
     }
@@ -2000,22 +2126,7 @@ impl ThermalSolver {
     /// into the solver, or a positive flow whose zone-sensible column is not a
     /// direct injection into that zone's air node.
     pub fn set_ventilation_flow_for_zone(&mut self, zone: ZoneId, flow_m3_s: f64) -> Result<()> {
-        if !flow_m3_s.is_finite() || flow_m3_s < 0.0 {
-            return Err(ThermalSolverError::InvalidVentilationFlow { value: flow_m3_s });
-        }
-        let (Some(&state_idx), Some(&input_idx)) = (
-            self.wiring.zone_state_indices.get(&zone),
-            self.wiring.zone_sensible_input_indices.get(&zone),
-        ) else {
-            return Err(ThermalSolverError::Configuration(format!(
-                "ventilation flow names zone {zone:?}, which is not wired into the thermal solver"
-            )));
-        };
-        if flow_m3_s > 0.0 {
-            validate_direct_coupling_site(&self.model, state_idx, input_idx, || {
-                format!("zone {zone:?}")
-            })?;
-        }
+        self.validate_ventilation_zone_flow(zone, flow_m3_s)?;
         self.config
             .ventilation
             .zone_flow_m3_s
@@ -2028,6 +2139,10 @@ impl ThermalSolver {
     /// assembly: shared balance/direction/recovery, primary flow, and every
     /// secondary-zone flow change together, so a departed fan cannot leave
     /// stale flow behind. Scheduled flow columns remain authoritative.
+    ///
+    /// The update is deferred in place: validation runs first against the
+    /// unchanged solver, and the next [`Self::prepare_inputs`] rebuilds the
+    /// coupling operator.
     ///
     /// # Errors
     ///
@@ -2043,15 +2158,15 @@ impl ThermalSolver {
         primary_flow_m3_s: f64,
         zone_flows_m3_s: &BTreeMap<ZoneId, f64>,
     ) -> Result<()> {
-        let mut staged = self.clone();
-        staged.config.ventilation.zone_flow_m3_s.clear();
-        staged.set_ventilation_flow(primary_flow_m3_s)?;
-        for (&zone, &flow) in zone_flows_m3_s {
-            staged.set_ventilation_flow_for_zone(zone, flow)?;
-        }
-        staged.set_ventilation_physics(balanced, direction, sensible, latent)?;
-        *self = staged;
-        Ok(())
+        let update = VentilationRosterUpdate {
+            balanced,
+            direction,
+            sensible_recovery_efficiency: sensible,
+            latent_recovery_efficiency: latent,
+            primary_flow_m3_s,
+            zone_flows_m3_s: zone_flows_m3_s.clone(),
+        };
+        self.apply_ventilation_roster(update)
     }
 
     /// The runtime operable-window opening-fraction override, or `None` when
@@ -3870,8 +3985,11 @@ impl ThermalSolver {
             max_skin_residual_k: 0.0,
             opaque_exterior_lwr_w: 0.0,
             tarp_negative_delta_skips: 0,
-            solar_irr_slot_buf: HashMap::with_capacity(n_ext_surfaces),
+            solar_irr_slot_buf: HashMap::with_capacity(
+                n_ext_surfaces.max(env.weather.solar_irradiance.len()),
+            ),
             solar_slot_map_keys: Vec::with_capacity(env.weather.solar_irradiance.len()),
+            solar_irradiance_capacity: env.weather.solar_irradiance.len(),
             zone_exchange_rows,
             opaque_exterior_solar_w: 0.0,
             lwr_net_flux_buf: Vec::with_capacity(max_interior_surfaces),
@@ -4239,6 +4357,177 @@ impl ThermalSolver {
             let additional = n_ext.saturating_sub(self.ext_surface_diag_buf.len());
             self.ext_surface_diag_buf.reserve_exact(additional);
         }
+    }
+
+    /// Rehydrates every scratch capacity a cloned solver resets to empty or
+    /// truncates to its live length, including coupling/exterior buffers and
+    /// clone-reset scratch storage, so the first step after a checkpoint
+    /// restore allocates nothing.
+    fn ensure_restore_scratch_capacities(&mut self) {
+        fn reserve<T>(buf: &mut Vec<T>, capacity: usize) {
+            if buf.capacity() < capacity {
+                buf.reserve_exact(capacity.saturating_sub(buf.len()));
+            }
+        }
+        fn reserve_map<K: Eq + std::hash::Hash, V>(map: &mut HashMap<K, V>, capacity: usize) {
+            if map.capacity() < capacity {
+                map.reserve(capacity.saturating_sub(map.len()));
+            }
+        }
+        fn reserve_set<T: Eq + std::hash::Hash>(set: &mut HashSet<T>, capacity: usize) {
+            if set.capacity() < capacity {
+                set.reserve(capacity.saturating_sub(set.len()));
+            }
+        }
+        self.ensure_coupling_buffer_capacities();
+        let n_states = self.x.len();
+        let n_inputs = self.last_u.len();
+        let ideal_zone_count = self.zone_solve_indices.len();
+        let ideal_matrix_len = ideal_zone_count.saturating_mul(ideal_zone_count);
+        let max_interior_surfaces = self
+            .config
+            .interior_lwr_zones
+            .iter()
+            .map(|zone| zone.surfaces.len())
+            .max()
+            .unwrap_or(0);
+        let solar_max = self
+            .config
+            .interior_solar_zones
+            .iter()
+            .map(|zone| zone.surfaces.len())
+            .max()
+            .unwrap_or(0);
+        let max_radiant_surfaces = max_interior_surfaces.max(solar_max);
+        let zone_count = self.zone_temps_buf.len();
+        let n_lwr_zones = self.config.interior_lwr_zones.len();
+        let n_ext = self.config.exterior_surfaces.len();
+        let solar_capacity = self.solar_irradiance_capacity;
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        let n_windows = self.config.window_properties.len();
+        reserve(&mut self.latent_buf, zone_count);
+        reserve(
+            &mut self.resolve_backup.last_coupling,
+            self.max_column_couplings,
+        );
+        reserve(
+            &mut self.resolve_backup.last_diag_coupling,
+            self.max_diag_couplings,
+        );
+        reserve(&mut self.resolve_backup.non_port_zone_input_w, zone_count);
+        reserve_set(
+            &mut self.resolve_backup.ideal_capacity_degraded_zones,
+            zone_count,
+        );
+        reserve(&mut self.env_cache.ext_temps_warm_start, n_ext);
+        reserve(&mut self.env_cache.ext_temps_fixed_point, n_ext);
+        reserve(
+            &mut self.env_cache.identity.solar_irradiance,
+            solar_capacity,
+        );
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            reserve(&mut self.env_cache.ext_surface_diag, n_ext);
+            reserve(&mut self.env_cache.window_solar_diag, n_windows);
+        }
+        reserve(&mut self.interior_surf_temps_buf, max_interior_surfaces);
+        reserve(&mut self.interior_surf_base_buf, max_interior_surfaces);
+        reserve(&mut self.interior_surf_prev_buf, max_interior_surfaces);
+        reserve(&mut self.infiltration_buf, zone_count);
+        reserve(&mut self.infiltration_by_zone_buf, zone_count);
+        reserve(&mut self.component_gains.infiltration_by_zone, zone_count);
+        reserve(&mut self.solar_absorbed_buf, max_radiant_surfaces);
+        reserve(&mut self.lwr_by_zone_buf, n_lwr_zones);
+        reserve(&mut self.component_gains.interior_lwr_by_zone, n_lwr_zones);
+        #[cfg(feature = "observe")]
+        reserve(&mut self.component_gains.jacket_loss_by_zone, zone_count);
+        reserve(&mut self.lwr_net_flux_buf, max_interior_surfaces);
+        reserve(&mut self.lwr_net_flux_prev_buf, max_interior_surfaces);
+        reserve(&mut self.lwr_surfaces_buf, max_interior_surfaces);
+        reserve(
+            &mut self.zone_energy_residuals_buf,
+            self.zone_energy_balance_specs.len(),
+        );
+        reserve(&mut self.non_port_zone_input_buf, zone_count);
+        reserve(&mut self.non_port_zone_input_w, zone_count);
+        reserve(&mut self.prepared_non_hvac_port_sources, n_inputs);
+        reserve(&mut self.latent_pairs_buf, zone_count);
+        reserve(&mut self.custom_payload_buf, zone_count * 5);
+        reserve(&mut self.thermal_balance_q_gains, zone_count.max(1));
+        reserve(&mut self.radiant_weights_buf, max_radiant_surfaces);
+        #[cfg(any(debug_assertions, feature = "observe_detailed"))]
+        {
+            reserve(&mut self.int_surface_diag_buf, max_interior_surfaces);
+            reserve(&mut self.window_solar_diag_buf, n_windows);
+            reserve(&mut self.component_gains.ext_surface_diag, n_ext);
+            reserve(
+                &mut self.component_gains.int_surface_diag,
+                max_interior_surfaces,
+            );
+            reserve(&mut self.component_gains.window_solar_diag, n_windows);
+        }
+        reserve_map(&mut self.solar_irr_slot_buf, n_ext.max(solar_capacity));
+        reserve(&mut self.solar_slot_map_keys, solar_capacity);
+        reserve(&mut self.resolved_windows, solar_capacity);
+        reserve_map(&mut self.energy_balance_residuals, zone_count);
+        reserve_map(&mut self.zone_air_stored_w, zone_count);
+        reserve_map(&mut self.ideal_capacity_failure_counts, zone_count);
+        reserve_map(&mut self.last_good_capacity_w, zone_count);
+        reserve_map(&mut self.non_hvac_zone_input_w, zone_count);
+        reserve_set(&mut self.ideal_capacity_degraded_zones, zone_count);
+        reserve_set(&mut self.ideal_capacity_degraded_warned_zones, zone_count);
+        reserve_set(&mut self.ideal_capacity_warned_zones, zone_count);
+        reserve_set(&mut self.lwr_linearised_warned_zones, zone_count);
+        self.woodbury_scratch.ensure_restore_capacities();
+        self.airflow_cache.ensure_capacities(
+            zone_count,
+            self.config.ventilation.zone_flow_m3_s.len(),
+            self.config.ventilation.zone_flow_schedule_cols.len(),
+        );
+        self.doorway_raw_buf = nalgebra::DVector::zeros(n_states).into();
+        self.doorway_response_buf = nalgebra::DVector::zeros(n_states).into();
+        self.combined_balance_ext = nalgebra::DVector::zeros(n_states).into();
+        self.combined_balance_int = nalgebra::DVector::zeros(n_states).into();
+        self.combined_balance_aff = nalgebra::DVector::zeros(n_states).into();
+        self.combined_balance_tmp = nalgebra::DVector::zeros(n_states).into();
+        self.ideal_gain_matrix = CloneScratch::from(vec![0.0_f64; ideal_matrix_len]);
+        self.ideal_system_matrix = CloneScratch::from(vec![0.0_f64; ideal_matrix_len]);
+        self.ideal_gain_lu.ensure_capacity(ideal_zone_count);
+        self.ideal_request_zones = CloneScratch::from(Vec::with_capacity(ideal_zone_count));
+        self.ideal_order = CloneScratch::from(Vec::with_capacity(ideal_zone_count));
+        self.ideal_active_order = CloneScratch::from(Vec::with_capacity(ideal_zone_count));
+        self.ideal_base_temps = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_final_temps = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_capacities = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_neutral_buf = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_targets = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_heat_bounds = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_cool_bounds = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_target_kind = CloneScratch::from(vec![0_u8; ideal_zone_count]);
+        self.ideal_active = CloneScratch::from(vec![false; ideal_zone_count]);
+        self.ideal_rhs_buf = CloneScratch::from(vec![0.0_f64; ideal_zone_count]);
+        self.ideal_single_out_buf = CloneScratch::from(Vec::with_capacity(1));
+        self.ideal_base_state = nalgebra::DVector::zeros(n_states).into();
+        self.ideal_raw_buf = nalgebra::DVector::zeros(n_states).into();
+        self.ideal_response_buf = nalgebra::DVector::zeros(n_states).into();
+        self.ideal_floor_trial_u = nalgebra::DVector::zeros(n_inputs).into();
+        self.zone_scheduled_flows_buf = CloneScratch::from(Vec::with_capacity(
+            self.config.ventilation.zone_flow_schedule_cols.len(),
+        ));
+        let mut zone_ids: Vec<ZoneId> = self.wiring.zone_state_indices.keys().copied().collect();
+        zone_ids.sort_unstable();
+        self.by_zone_gains_buf = CloneScratch::from(
+            zone_ids
+                .iter()
+                .map(|&zone| (zone, ZoneEnvelopeGains::default()))
+                .collect::<Vec<_>>(),
+        );
+        self.window_solar_by_zone_buf =
+            CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
+        self.window_through_glass_by_zone_buf =
+            CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
+        self.zone_balance_residual_buf =
+            CloneScratch::from(Vec::with_capacity(self.zone_energy_balance_specs.len()));
     }
 
     /// Builds the legacy diagonal tuple list combining the column couplings
@@ -5377,7 +5666,7 @@ impl DomainSolver for ThermalSolver {
 
 #[cfg(test)]
 mod tests {
-    use std::collections::HashMap;
+    use std::collections::{BTreeMap, HashMap};
     use std::time::Duration;
 
     use chrono::{Datelike as _, FixedOffset, TimeZone};
@@ -5387,6 +5676,7 @@ mod tests {
     };
     use nalgebra::{DMatrix, DVector};
 
+    use super::VentilationRosterUpdate;
     use crate::THERMAL_SNAPSHOT_SCHEMA_VERSION;
     use crate::ThermalSnapshot;
     use crate::longwave_radiation::{SOLAR_ABSORPTANCE_DEFAULT, beta_factor};
@@ -6070,6 +6360,153 @@ mod tests {
             expected.zone_temperatures_c[0].1,
             live.infiltration_buf[0].h_inf_w_k,
             fresh.infiltration_buf[0].h_inf_w_k,
+        );
+    }
+
+    #[test]
+    fn validate_ventilation_roster_rejects_without_mutating_the_solver() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let before = solver.snapshot_state();
+        let capacities_before = (
+            solver.ideal_gain_matrix.capacity(),
+            solver.ideal_request_zones.capacity(),
+            solver.by_zone_gains_buf.capacity(),
+            solver.window_solar_by_zone_buf.capacity(),
+            solver.ideal_base_state.len(),
+            solver.doorway_raw_buf.len(),
+        );
+        let invalid_update =
+            |sensible: f64, primary: f64, zones: BTreeMap<ZoneId, f64>| VentilationRosterUpdate {
+                balanced: true,
+                direction: hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+                sensible_recovery_efficiency: sensible,
+                latent_recovery_efficiency: 0.0,
+                primary_flow_m3_s: primary,
+                zone_flows_m3_s: zones,
+            };
+        let invalid = [
+            invalid_update(1.5, 0.0, BTreeMap::new()),
+            invalid_update(0.75, -0.1, BTreeMap::new()),
+            invalid_update(0.75, 0.0, BTreeMap::from([(ZoneId(2), 0.01)])),
+        ];
+        for update in invalid {
+            assert!(solver.validate_ventilation_roster(&update).is_err());
+            assert!(solver.apply_ventilation_roster(update).is_err());
+            assert_eq!(solver.snapshot_state(), before);
+            assert_eq!(
+                (
+                    solver.ideal_gain_matrix.capacity(),
+                    solver.ideal_request_zones.capacity(),
+                    solver.by_zone_gains_buf.capacity(),
+                    solver.window_solar_by_zone_buf.capacity(),
+                    solver.ideal_base_state.len(),
+                    solver.doorway_raw_buf.len(),
+                ),
+                capacities_before
+            );
+        }
+    }
+
+    #[test]
+    fn apply_and_replace_ventilation_roster_preserve_retained_scratch_capacities() {
+        let flow_m3_s = 0.4731_f64;
+        let mut env = env_for_temp(30.0, 10.0);
+        env.domains.schedule.payload_mut().push(flow_m3_s);
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..Default::default()
+        };
+        let mut solver = flow_variant_solver_with_physics(&env, &[flow_m3_s], true, 0.75);
+        solver.x[0] = 30.0;
+        solver.x[1] = 30.0;
+        solver
+            .resolve_new(&ports, &env, std::time::Duration::from_secs(60))
+            .unwrap();
+        let capacities_before = (
+            solver.ideal_gain_matrix.capacity(),
+            solver.ideal_request_zones.capacity(),
+            solver.zone_scheduled_flows_buf.capacity(),
+            solver.by_zone_gains_buf.capacity(),
+            solver.window_solar_by_zone_buf.capacity(),
+            solver.ideal_base_state.len(),
+            solver.doorway_raw_buf.len(),
+            solver.last_coupling.len(),
+        );
+        let last_coupling = solver.last_coupling.clone();
+        let captured = VentilationRosterUpdate::from_solver_config(&solver.config);
+        assert!(captured.balanced);
+        assert_eq!(
+            captured.primary_flow_m3_s,
+            solver.config.ventilation_flow_m3_s
+        );
+        assert_eq!(
+            captured.sensible_recovery_efficiency,
+            solver.config.ventilation.sensible_recovery_efficiency
+        );
+        assert_eq!(
+            captured.zone_flows_m3_s.len(),
+            solver.config.ventilation.zone_flow_m3_s.len()
+        );
+
+        solver
+            .apply_ventilation_roster(VentilationRosterUpdate {
+                balanced: false,
+                direction: hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+                sensible_recovery_efficiency: 0.0,
+                latent_recovery_efficiency: 0.0,
+                primary_flow_m3_s: 0.0,
+                zone_flows_m3_s: BTreeMap::new(),
+            })
+            .unwrap();
+        assert!(solver.coupling_buf.is_empty());
+        assert!(solver.infiltration_buf.is_empty());
+        assert_eq!(solver.last_coupling, last_coupling);
+        assert_eq!(
+            (
+                solver.ideal_gain_matrix.capacity(),
+                solver.ideal_request_zones.capacity(),
+                solver.zone_scheduled_flows_buf.capacity(),
+                solver.by_zone_gains_buf.capacity(),
+                solver.window_solar_by_zone_buf.capacity(),
+                solver.ideal_base_state.len(),
+                solver.doorway_raw_buf.len(),
+                solver.last_coupling.len(),
+            ),
+            capacities_before
+        );
+
+        let mut zone_flows = BTreeMap::new();
+        zone_flows.insert(ZoneId(1), 0.0);
+        solver
+            .replace_ventilation_roster(
+                false,
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+                0.0,
+                0.0,
+                0.0,
+                &zone_flows,
+            )
+            .unwrap();
+        assert_eq!(
+            (
+                solver.ideal_gain_matrix.capacity(),
+                solver.ideal_request_zones.capacity(),
+                solver.zone_scheduled_flows_buf.capacity(),
+                solver.by_zone_gains_buf.capacity(),
+                solver.window_solar_by_zone_buf.capacity(),
+                solver.ideal_base_state.len(),
+                solver.doorway_raw_buf.len(),
+                solver.last_coupling.len(),
+            ),
+            capacities_before
         );
     }
 
@@ -12763,6 +13200,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn per_step_tarp_fresh_restore_prepare_allocates_nothing() {
+        let env = env_for_temp(20.0, 5.0);
+        let ports = PortSlots::default();
+        let mut source = per_step_tarp_airflow_solver(&env, None, None);
+        source.x = DVector::from_vec(vec![20.0, 40.0]);
+        let mut out = DomainUpdate::empty(hares_types::THERMAL);
+        source
+            .resolve(&ports, &env, Duration::from_secs(60), &mut out)
+            .unwrap();
+        let snapshot = source.snapshot_state();
+        assert!(
+            snapshot
+                .last_diag_coupling
+                .as_ref()
+                .is_some_and(|diag| !diag.is_empty())
+        );
+
+        let mut restored = per_step_tarp_airflow_solver(&env, None, None).clone();
+        restored.restore_state(&snapshot).unwrap();
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test counting allocator is installed");
+        restored.prepare_inputs(&ports, &env).unwrap();
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "a fresh PerStepTarp restore allocated {} times on its first prepare; solar-slot, \
+             diagonal, and column scratch must all be rehydrated",
+            after - before,
+        );
+    }
+
     /// A signed scheduled-flow residual and a diagonal correction can cancel
     /// the legacy divisor even while the production Woodbury matrix is
     /// invertible. The runtime path must reject that operator before stepping.
@@ -14861,6 +15332,25 @@ mod tests {
                 reference_transition_totals.through_glass_w.to_bits()
             );
         }
+    }
+
+    #[test]
+    fn solar_slot_map_first_build_allocates_nothing() {
+        let env = env_for_temp(20.0, 10.0);
+        let mut solver = per_step_tarp_airflow_solver(&env, None, None);
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the test counting allocator is installed");
+        solver.refresh_solar_slot_map(&env);
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the test counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "the first irradiance-slot map build allocated {} times; construction must reserve \
+             for weather slots even when they outnumber opaque exterior surfaces",
+            after - before,
+        );
+        assert_eq!(solver.solar_irr_slot_buf.get(&1), Some(&0));
     }
 
     /// The per-step irradiance slot map resolves duplicate `surface_id`s

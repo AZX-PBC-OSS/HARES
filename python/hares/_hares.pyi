@@ -4862,6 +4862,10 @@ class RunMetrics:
     def envelope_loads_kwh(self) -> EnvelopeComponentLoadsKwh | None: ...
     @property
     def efficiency(self) -> EfficiencyMetrics: ...
+    # Fraction of rows where at least one scored setpoint chain/axis
+    # (building-level or a conditioned zone's setpoint columns) carried
+    # valid non-finite telemetry, counted once per row; None when no scored
+    # setpoint surface is configured.
     @property
     def rows_with_partial_setpoint_data_fraction(self) -> float | None: ...
     @property
@@ -6413,6 +6417,14 @@ def build_control_signal(
 # (Float32 under Float64) is reinterpreted by the Arrow C stream interface
 # itself (pyarrow's pa.table behaves identically); the guarantee covers
 # schema-level mismatches (verified caught).
+# Multi-zone scoring requires `Total Electric Power (kW)`, every modelled
+# zone's `Temperature - {label} (C)` column (emitted from report verbosity
+# 2), and, for each conditioned zone with a declared setpoint axis, at
+# least one scheduled or runtime setpoint column for that axis (all
+# per-zone setpoint columns are emitted from verbosity 7). Missing required
+# columns raise HaresSimulationError naming the zone, label, and minimum
+# verbosity; a verbosity-7 report carries every required column and scores
+# bit-identically to `RunResult.metrics`.
 def metrics_from_table(
     table: ArrowStreamExportable,
     catalogue: Catalogue,

@@ -1,6 +1,7 @@
 """Tests for Python-side simulation metrics exposure."""
 
 import math
+import re
 from pathlib import Path
 from typing import Any, assert_type
 
@@ -754,7 +755,9 @@ class TestSeasonalCopGuards:
 
 
 class TestMultiZoneMetrics:
-    def _simulate_multi_zone(self) -> tuple[RunResult, dict[str, Any]]:
+    def _simulate_multi_zone(
+        self, verbosity: int = 0
+    ) -> tuple[RunResult, dict[str, Any]]:
         dw = Dwelling.from_hpxml(
             multizone_hpxml(),
             SCHEDULE,
@@ -763,7 +766,7 @@ class TestMultiZoneMetrics:
             bldg_id=11,
             zone_manifest=multizone_manifest(),
             config=_base_config(
-                verbosity=0,
+                verbosity=verbosity,
                 start_time="2019-01-01T00:00:00",
                 duration=3600,
                 time_res=3600,
@@ -847,4 +850,26 @@ class TestMultiZoneMetrics:
         assert living.mean_temp_c is None
         assert living.min_temp_c is None
         assert living.max_temp_c is None
-        assert "mean_temp_c=None" in repr(living)
+        text = repr(living)
+        assert "mean_temp_c=None" in text
+        assert re.search(r"comfort_hours=-?\d", text)
+        assert "Some(" not in text
+        sunroom = metrics.zone_metrics["sunroom"]
+        sunroom_text = repr(sunroom)
+        assert "comfort_hours=None" in sunroom_text
+        assert "unmet_load_hours=None" in sunroom_text
+        assert "Some(" not in sunroom_text
+
+    def test_table_feed_requires_the_verbosity_seven_columns(self) -> None:
+        from hares._hares import HaresSimulationError
+
+        run_two, _ = self._simulate_multi_zone(verbosity=2)
+        with pytest.raises(HaresSimulationError, match="verbosity 7") as excinfo:
+            metrics_from_table(run_two.reports[0].arrow(), run_two.catalogue, 3600)
+        assert "zone" in str(excinfo.value)
+        run_seven, _ = self._simulate_multi_zone(verbosity=7)
+        from_table = metrics_from_table(
+            run_seven.reports[0].arrow(), run_seven.catalogue, 3600
+        )
+        assert from_table == run_seven.metrics
+        assert "Some(" not in repr(from_table.zone_metrics["living"])

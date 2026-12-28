@@ -1083,7 +1083,15 @@ impl Dwelling {
         // a failure still leaves the restore target unchanged. The thermal
         // solver restores once, and the environment's zones read that one
         // restore.
-        let thermal_solver = self.restored_thermal_solver(cp)?;
+        let fresh_roster = hares_envelope::VentilationRosterUpdate::from_solver_config(
+            self.thermal_solver.config(),
+        );
+        let mut thermal_solver = self.restored_thermal_solver(cp)?;
+        thermal_solver
+            .apply_ventilation_roster(fresh_roster)
+            .map_err(|err| {
+                HaresError::Envelope(format!("restore fresh ventilation roster failed: {err}"))
+            })?;
         let mut env =
             self.staged_environment(cp, &thermal_solver.zone_temperatures_c(), 0, false)?;
         // The prior segment re-runs from step 0 under its own declared

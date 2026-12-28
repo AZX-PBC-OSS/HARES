@@ -285,12 +285,10 @@ volume_m3 = 21.6
     let attic = r#"[[zones]]
 key = "attic"
 kind = "attic"
-conditioning = "conditioned"
+conditioning = "unconditioned"
 display_name = "Attic"
 floor_area_m2 = 10.0
 volume_m3 = 27.0
-heating_setpoint_c = 23.0
-cooling_setpoint_c = 29.0
 "#;
     let zones = if reverse_zones {
         [attic, sunroom, bedroom, living].join("\n")
@@ -391,8 +389,8 @@ fn multi_zone_initial_temperatures_follow_zone_setpoints_and_conditioning() {
     );
     assert_eq!(
         temp_of(4),
-        29.0,
-        "conditioned attic starts at its own 29 C cooling setpoint"
+        22.0,
+        "unconditioned attic starts at the outdoor temperature"
     );
 }
 

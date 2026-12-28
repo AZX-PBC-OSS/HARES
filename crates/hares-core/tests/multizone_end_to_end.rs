@@ -394,6 +394,24 @@ fn assembled_multizone_dwelling_runs_end_to_end_through_from_config() {
         .expect("bedroom metrics entry");
     assert!(bedroom_metrics.is_conditioned && bedroom_metrics.served_by_hvac);
     assert!(bedroom_metrics.comfort_hours.is_some());
+    let living_loads = living_metrics
+        .envelope_loads_kwh
+        .as_ref()
+        .expect("living per-zone envelope loads");
+    assert!(
+        living_loads.interzone_partition_kwh.abs() > 0.0,
+        "living interzone partition transfer must be nonzero, got {}",
+        living_loads.interzone_partition_kwh
+    );
+    let bedroom_loads = bedroom_metrics
+        .envelope_loads_kwh
+        .as_ref()
+        .expect("bedroom per-zone envelope loads");
+    assert!(
+        bedroom_loads.interzone_partition_kwh.abs() > 0.0,
+        "bedroom interzone partition transfer must be nonzero, got {}",
+        bedroom_loads.interzone_partition_kwh
+    );
     let sunroom_metrics = metrics
         .zone_metrics
         .get("sunroom")
@@ -402,6 +420,20 @@ fn assembled_multizone_dwelling_runs_end_to_end_through_from_config() {
     assert!(!sunroom_metrics.served_by_hvac);
     assert_eq!(sunroom_metrics.comfort_hours, None);
     assert_eq!(sunroom_metrics.unmet_load_hours, None);
+    let sunroom_loads = sunroom_metrics
+        .envelope_loads_kwh
+        .as_ref()
+        .expect("sunroom per-zone envelope loads");
+    assert!(
+        sunroom_loads.interzone_sensible_kwh.abs() > 0.0,
+        "sunroom doorway sensible transfer must be nonzero, got {}",
+        sunroom_loads.interzone_sensible_kwh
+    );
+    assert!(
+        living_loads.interzone_sensible_kwh.abs() > 0.0,
+        "living doorway sensible transfer must be nonzero, got {}",
+        living_loads.interzone_sensible_kwh
+    );
     assert_eq!(
         metrics.worst_zone_unmet_load_hours,
         metrics
@@ -690,17 +722,14 @@ fn multizone_checkpoint_restore_preserves_frames_exchanges_ground_and_ideal_solv
 
 #[test]
 fn multizone_separate_heating_and_cooling_units_on_one_zone_step_through_summer() {
-    use common::{cz2a_config, project_root};
+    use common::cz2a_config;
     use hares_input::{InputSource, SimulationConfig};
     use std::sync::Arc;
 
-    let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
-    let xml = std::fs::read_to_string(fixture.join("building.xml"))
-        .expect("fixture xml reads")
-        .replace(
-            "<SystemIdentifier id='WholeVentilationFan'/>",
-            "<SystemIdentifier id='WholeVentilationFan'/><AttachedToZone idref=\"living\"/>",
-        );
+    let xml = multizone_fixture::cz2a_xml_text().replace(
+        "<SystemIdentifier id='WholeVentilationFan'/>",
+        "<SystemIdentifier id='WholeVentilationFan'/><AttachedToZone idref=\"living\"/>",
+    );
     let mut config = cz2a_config(72 * 3600, 900, None);
     let mut sim: SimulationConfig =
         serde_json::from_value(serde_json::to_value(&config.settings.sim_config).unwrap()).unwrap();
@@ -709,65 +738,91 @@ fn multizone_separate_heating_and_cooling_units_on_one_zone_step_through_summer(
     config.settings.sim_config = sim;
     config.hpxml = InputSource::Text(Arc::from(xml));
     config.zone_manifest = Some(InputSource::Text(Arc::from(
-        r#"
-schema_version = 1
-
-[[zones]]
-key = "living"
-kind = "indoor"
-conditioning = "conditioned"
-display_name = "Living"
-floor_area_m2 = 74.322432
-volume_m3 = 181.227817
-heating_setpoint_c = 20.0
-cooling_setpoint_c = 24.0
-
-[[zones]]
-key = "sunroom"
-kind = "indoor"
-conditioning = "unconditioned"
-display_name = "Sunroom"
-floor_area_m2 = 37.161216
-volume_m3 = 90.613909
-
-[[partitions]]
-id = "living-sunroom-partition"
-zone_a = "living"
-zone_b = "sunroom"
-area_m2 = 12.0
-r_value_m2_k_w = 0.65
-
-[[doorways]]
-connection_id = "living-sunroom-door"
-zone_a = "living"
-zone_b = "sunroom"
-width_m = 0.9
-height_m = 2.1
-open_fraction = 1.0
-
-[[hvac_bindings]]
-equipment = "HeatingSystem1"
-zone_key = "living"
-
-[[hvac_bindings]]
-equipment = "CoolingSystem1"
-zone_key = "living"
-
-[[occupancy]]
-zone_key = "living"
-share = 0.7
-
-[[occupancy]]
-zone_key = "sunroom"
-share = 0.3
-"#,
+        multizone_fixture::living_sunroom_manifest(24.0),
     )));
     let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
+    let living = zone_id(&dwelling, "living");
+    let sunroom = zone_id(&dwelling, "sunroom");
+    let mut max_cooling_w = 0.0_f64;
+    let mut living_temps = Vec::new();
+    let mut sunroom_temps = Vec::new();
     for step in 0..96 {
-        dwelling
+        let result = dwelling
             .step()
             .unwrap_or_else(|err| panic!("summer step {step} must succeed: {err}"));
+        max_cooling_w = max_cooling_w.max(result.hvac_cooling_w);
+        let living_t = result
+            .zone_temperatures_c
+            .iter()
+            .find(|(id, _)| *id == living)
+            .map(|(_, t)| *t)
+            .expect("living temperature recorded");
+        let sunroom_t = result
+            .zone_temperatures_c
+            .iter()
+            .find(|(id, _)| *id == sunroom)
+            .map(|(_, t)| *t)
+            .expect("sunroom temperature recorded");
+        living_temps.push(living_t);
+        sunroom_temps.push(sunroom_t);
     }
+    assert!(
+        max_cooling_w > 0.0,
+        "the summer cooling system must deliver cooling at some step"
+    );
+    let mean = |values: &[f64]| values.iter().sum::<f64>() / values.len() as f64;
+    let living_mean = mean(&living_temps);
+    let living_max = living_temps
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max);
+    let sunroom_variation = sunroom_temps
+        .iter()
+        .copied()
+        .fold(f64::NEG_INFINITY, f64::max)
+        - sunroom_temps.iter().copied().fold(f64::INFINITY, f64::min);
+    assert!(
+        (living_mean - 24.0).abs() < 1.5,
+        "the served living zone must regulate near its 24 C cooling setpoint, got mean {living_mean}"
+    );
+    assert!(
+        living_max < 25.0,
+        "the cooling system must cap the living peak near the 24 C setpoint, got {living_max}"
+    );
+    assert!(
+        sunroom_variation > 0.0,
+        "the floating sunroom must drift freely without conditioning"
+    );
+    let result = dwelling.finish().expect("the summer run finishes");
+    let metrics = result.metrics.as_ref().expect("metrics requested");
+    let living_metrics = metrics
+        .zone_metrics
+        .get("living")
+        .expect("living metrics entry");
+    assert!(living_metrics.is_conditioned && living_metrics.served_by_hvac);
+    assert!(living_metrics.comfort_hours.is_some());
+    assert!(
+        living_metrics
+            .envelope_loads_kwh
+            .as_ref()
+            .is_some_and(|loads| loads.hvac_cooling_kwh.abs() > 0.0),
+        "the living metrics must report nonzero cooling energy"
+    );
+    let sunroom_metrics = metrics
+        .zone_metrics
+        .get("sunroom")
+        .expect("sunroom metrics entry");
+    assert!(!sunroom_metrics.is_conditioned);
+    assert_eq!(sunroom_metrics.comfort_hours, None);
+    assert!(
+        sunroom_metrics
+            .envelope_loads_kwh
+            .as_ref()
+            .is_some_and(
+                |loads| loads.hvac_cooling_kwh.is_finite() && loads.hvac_cooling_kwh.abs() < 1e-12
+            ),
+        "the unconditioned sunroom metrics must stay finite with no cooling delivered"
+    );
 }
 
 #[test]

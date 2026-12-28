@@ -210,6 +210,7 @@ impl DeclaredZones {
 pub(super) fn parse_declared_zones(
     details: &XmlNode,
     conditioned_floor_area_m2: f64,
+    given_conditioned_volume_m3: Option<f64>,
     building_ceiling_height_m: f64,
     warnings: &mut Vec<Warning>,
 ) -> Result<Option<DeclaredZones>, HpxmlError> {
@@ -341,6 +342,25 @@ pub(super) fn parse_declared_zones(
                     reason: "CeilingHeight must be finite and positive".into(),
                 });
             }
+            if let (Some(volume), Some(height)) = (explicit_volume, explicit_height) {
+                let expected = area * height;
+                if !expected.is_finite()
+                    || (volume - expected).abs()
+                        > crate::zone_manifest::GEOMETRY_CONSISTENCY_TOLERANCE
+                            * expected.max(volume)
+                {
+                    return Err(HpxmlError::InvalidField {
+                        path: "BuildingDetails/Zones/Zone/Spaces/Space/Volume",
+                        system_kind: "Space",
+                        system_id: space_id.clone(),
+                        value_received: volume.to_string(),
+                        reason: format!(
+                            "Volume {volume} is inconsistent with FloorArea {area} * CeilingHeight {height} = {expected}"
+                        )
+                        .into(),
+                    });
+                }
+            }
             let volume = if let Some(volume) = explicit_volume {
                 volume
             } else if let Some(height) = explicit_height {
@@ -462,6 +482,28 @@ pub(super) fn parse_declared_zones(
                 value_received: conditioned_area.to_string(),
                 reason: format!(
                     "declared conditioned zone floor area {conditioned_area} differs from ConditionedFloorArea {conditioned_floor_area_m2} by more than 1 percent"
+                )
+                .into(),
+            });
+        }
+    }
+    if let Some(building_volume) = given_conditioned_volume_m3
+        && building_volume > 0.0
+    {
+        let conditioned_volume: f64 = zones
+            .iter()
+            .filter(|z| z.conditioning == Conditioning::Conditioned)
+            .filter_map(|z| z.volume_m3)
+            .sum();
+        let relative = (conditioned_volume - building_volume).abs() / building_volume;
+        if relative > crate::zone_manifest::CONDITIONED_AREA_TOLERANCE {
+            return Err(HpxmlError::InvalidField {
+                path: "BuildingDetails/BuildingSummary/BuildingConstruction/ConditionedBuildingVolume",
+                system_kind: "Building",
+                system_id: "conditioned_volume".to_string(),
+                value_received: conditioned_volume.to_string(),
+                reason: format!(
+                    "declared conditioned zone volume {conditioned_volume} differs from ConditionedBuildingVolume {building_volume} by more than 1 percent"
                 )
                 .into(),
             });

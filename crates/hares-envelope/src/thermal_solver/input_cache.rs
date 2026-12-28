@@ -403,6 +403,31 @@ impl AirflowCache {
         self.valid = false;
     }
 
+    /// Ensures the identity and result buffers can hold the current zone and
+    /// roster dimensions. Restore calls this after cloning empty vectors;
+    /// roster application calls it when a fresh roster adds zone flows, so
+    /// the next airflow solve stores its result without allocating.
+    pub(crate) fn ensure_capacities(
+        &mut self,
+        zone_count: usize,
+        zone_flow_count: usize,
+        zone_scheduled_flow_count: usize,
+    ) {
+        fn reserve<T>(buf: &mut Vec<T>, capacity: usize) {
+            if buf.capacity() < capacity {
+                buf.reserve_exact(capacity.saturating_sub(buf.len()));
+            }
+        }
+        reserve(
+            &mut self.identity.zone_scheduled_flows_m3_s,
+            zone_scheduled_flow_count,
+        );
+        reserve(&mut self.identity.zone_flows_m3_s, zone_flow_count);
+        reserve(&mut self.identity.zones, zone_count);
+        reserve(&mut self.couplings, zone_count);
+        reserve(&mut self.latent_by_zone, zone_count);
+    }
+
     /// Legacy cache identity check without per-zone scheduled flows.
     #[cfg(test)]
     #[expect(

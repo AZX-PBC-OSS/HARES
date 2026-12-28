@@ -1645,6 +1645,42 @@ volume_m3 = 50.0
 }
 
 #[test]
+fn zone_manifest_rejects_conditioned_non_indoor_zones() {
+    use hares_input::parse_zone_manifest_str;
+
+    for kind in ["attic", "garage", "foundation"] {
+        let manifest = format!(
+            r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 60.0
+volume_m3 = 150.0
+
+[[zones]]
+key = "aux_{kind}"
+kind = "{kind}"
+conditioning = "conditioned"
+floor_area_m2 = 20.0
+volume_m3 = 50.0
+"#
+        );
+        let err = parse_zone_manifest_str(&manifest, "manifest").expect_err(&format!(
+            "conditioned {kind} manifest zone must fail closed"
+        ));
+        let message = err.to_string();
+        assert!(
+            message.contains(&format!("aux_{kind}"))
+                && message.contains(kind)
+                && message.contains("indoor zones"),
+            "the error must name the zone key, kind, and indoor-only rule: {message}"
+        );
+    }
+}
+
+#[test]
 fn zone_manifest_rejects_unknown_fields_and_unsupported_versions() {
     use hares_input::parse_zone_manifest_str;
 
@@ -1984,4 +2020,305 @@ volume_m3 = 250.0
         err.to_string().contains("display_name"),
         "the error must name the blank display name: {err}"
     );
+}
+
+#[test]
+fn apply_zone_manifest_revalidates_inherited_geometry_triple() {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut building = hares_input::parse_hpxml(
+        &root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"),
+    )
+    .expect("the HPXML fixture parses");
+    let before = building.clone();
+    let manifest = hares_input::parse_zone_manifest_str(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+height_m = 2.0
+volume_m3 = 999.0
+"#,
+        "inherited geometry manifest",
+    )
+    .expect("the manifest parses");
+    let err = hares_input::apply_zone_manifest(&mut building, &manifest)
+        .expect_err("an inherited floor area with inconsistent height and volume must fail closed");
+    assert!(
+        err.to_string().contains("inconsistent"),
+        "the error names the inconsistent resolved triple: {err}"
+    );
+    assert_eq!(
+        building, before,
+        "a rejected overlay must leave the building untouched"
+    );
+}
+
+#[test]
+fn apply_zone_manifest_remaps_manual_j_inputs_for_identity_and_single_zone_rename() {
+    use hares_input::hpxml::building::ManualJDesignInputs;
+    use hares_types::{Conditioning, SpaceKind, ZoneKey};
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml");
+    let with_manual_j = || {
+        let mut building = hares_input::parse_hpxml(&source).expect("the HPXML fixture parses");
+        let old_key = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == SpaceKind::Indoor)
+            .expect("one indoor zone")
+            .key
+            .clone();
+        building.space_manual_j_inputs = vec![(
+            old_key.clone(),
+            ManualJDesignInputs {
+                sensible_w: Some(500.0),
+                latent_w: Some(100.0),
+                occupants: Some(2.0),
+            },
+        )];
+        (building, old_key)
+    };
+
+    let (mut identity_building, old_key) = with_manual_j();
+    let identity_manifest = hares_input::parse_zone_manifest_str(
+        &format!(
+            r#"schema_version = 1
+
+[[zones]]
+key = "{}"
+conditioning = "conditioned"
+"#,
+            old_key.0
+        ),
+        "identity manifest",
+    )
+    .expect("the identity manifest parses");
+    hares_input::apply_zone_manifest(&mut identity_building, &identity_manifest)
+        .expect("identity-preserving overlay keeps the Manual J record");
+    assert_eq!(identity_building.space_manual_j_inputs.len(), 1);
+    assert_eq!(identity_building.space_manual_j_inputs[0].0, old_key);
+    assert_eq!(
+        identity_building.space_manual_j_inputs[0].1.sensible_w,
+        Some(500.0)
+    );
+
+    let (mut renamed_building, _) = with_manual_j();
+    let renamed_manifest = hares_input::parse_zone_manifest_str(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+"#,
+        "rename manifest",
+    )
+    .expect("the rename manifest parses");
+    hares_input::apply_zone_manifest(&mut renamed_building, &renamed_manifest)
+        .expect("an unambiguous single-zone rename remaps the Manual J record");
+    assert_eq!(renamed_building.space_manual_j_inputs.len(), 1);
+    assert_eq!(
+        renamed_building.space_manual_j_inputs[0].0,
+        ZoneKey::from("living")
+    );
+    assert!(
+        renamed_building
+            .zones
+            .iter()
+            .any(|zone| zone.kind == SpaceKind::Indoor
+                && zone.key == ZoneKey::from("living")
+                && zone.conditioning == Conditioning::Conditioned)
+    );
+}
+
+#[test]
+fn apply_zone_manifest_rejects_incompatible_manual_j_overlay_unchanged() {
+    use hares_input::hpxml::building::ManualJDesignInputs;
+    use hares_types::SpaceKind;
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut building = hares_input::parse_hpxml(
+        &root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"),
+    )
+    .expect("the HPXML fixture parses");
+    let indoor = building
+        .zones
+        .iter()
+        .find(|zone| zone.kind == SpaceKind::Indoor)
+        .expect("one indoor zone")
+        .clone();
+    building.space_manual_j_inputs = vec![(
+        indoor.key.clone(),
+        ManualJDesignInputs {
+            sensible_w: Some(500.0),
+            latent_w: None,
+            occupants: None,
+        },
+    )];
+    let area = indoor.floor_area_m2.expect("indoor floor area");
+    let volume = indoor.volume_m3.expect("indoor volume");
+    let before = building.clone();
+    let manifest = hares_input::parse_zone_manifest_str(
+        &format!(
+            r#"schema_version = 1
+
+[[zones]]
+key = "living"
+conditioning = "conditioned"
+floor_area_m2 = {}
+volume_m3 = {}
+
+[[zones]]
+key = "bedroom"
+conditioning = "conditioned"
+floor_area_m2 = {}
+volume_m3 = {}
+"#,
+            area / 2.0,
+            volume / 2.0,
+            area / 2.0,
+            volume / 2.0,
+        ),
+        "splitting manifest",
+    )
+    .expect("the manifest parses");
+    let err = hares_input::apply_zone_manifest(&mut building, &manifest)
+        .expect_err("splitting one Manual J zone into two must fail closed");
+    assert!(
+        err.to_string().contains("Manual J"),
+        "the error names the Manual J placement failure: {err}"
+    );
+    assert_eq!(
+        building, before,
+        "a rejected Manual J overlay must leave the building untouched"
+    );
+}
+
+#[test]
+fn apply_zone_manifest_rejects_new_conditioned_zone_without_manual_j_record_unchanged() {
+    use hares_input::hpxml::building::ManualJDesignInputs;
+    use hares_types::SpaceKind;
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut building = hares_input::parse_hpxml(
+        &root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml"),
+    )
+    .expect("the HPXML fixture parses");
+    let indoor = building
+        .zones
+        .iter()
+        .find(|zone| zone.kind == SpaceKind::Indoor)
+        .expect("one indoor zone")
+        .clone();
+    building.space_manual_j_inputs = vec![(
+        indoor.key.clone(),
+        ManualJDesignInputs {
+            sensible_w: Some(500.0),
+            latent_w: None,
+            occupants: None,
+        },
+    )];
+    let area = indoor.floor_area_m2.expect("indoor floor area");
+    let volume = indoor.volume_m3.expect("indoor volume");
+    let before = building.clone();
+    let manifest = hares_input::parse_zone_manifest_str(
+        &format!(
+            r#"schema_version = 1
+
+[[zones]]
+key = "{}"
+conditioning = "conditioned"
+floor_area_m2 = {}
+volume_m3 = {}
+
+[[zones]]
+key = "bedroom"
+conditioning = "conditioned"
+floor_area_m2 = {}
+volume_m3 = {}
+"#,
+            indoor.key.0,
+            area / 2.0,
+            volume / 2.0,
+            area / 2.0,
+            volume / 2.0,
+        ),
+        "adding an uncovered conditioned zone",
+    )
+    .expect("the manifest parses");
+    let err = hares_input::apply_zone_manifest(&mut building, &manifest)
+        .expect_err("adding a conditioned zone without a Manual J record must fail closed");
+    let message = err.to_string();
+    assert!(
+        message.contains("bedroom") && message.contains("without a Manual J design input record"),
+        "the error names the uncovered conditioned zone: {message}"
+    );
+    assert_eq!(
+        building, before,
+        "a rejected missing-Manual-J overlay must leave the building untouched"
+    );
+}
+
+#[test]
+fn apply_zone_manifest_rejects_keys_colliding_with_retained_legacy_auxiliary_zones() {
+    use hares_types::{Conditioning, SpaceKind, ZoneKey};
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let source = root.join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh/building.xml");
+    let base = hares_input::parse_hpxml(&source).expect("the HPXML fixture parses");
+    let template = base
+        .zones
+        .iter()
+        .find(|zone| zone.kind == SpaceKind::Indoor)
+        .expect("one indoor zone")
+        .clone();
+    let indoor_area: f64 = base
+        .zones
+        .iter()
+        .filter(|zone| zone.kind == SpaceKind::Indoor)
+        .filter_map(|zone| zone.floor_area_m2)
+        .sum();
+    for (kind, label) in [
+        (SpaceKind::Attic, "attic"),
+        (SpaceKind::Garage, "garage"),
+        (SpaceKind::Foundation, "foundation"),
+    ] {
+        let mut building = base.clone();
+        let mut retained = template.clone();
+        retained.key = ZoneKey::from(label);
+        retained.kind = kind;
+        retained.conditioning = Conditioning::Unconditioned;
+        building.zones.push(retained);
+        let before = building.clone();
+        let manifest = hares_input::parse_zone_manifest_str(
+            &format!(
+                r#"schema_version = 1
+
+[[zones]]
+key = "{label}"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {indoor_area}
+volume_m3 = {}
+"#,
+                indoor_area * 2.4384
+            ),
+            "colliding manifest",
+        )
+        .expect("the colliding manifest parses");
+        let err = hares_input::apply_zone_manifest(&mut building, &manifest)
+            .expect_err("a manifest key colliding with a retained legacy zone must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains(label)
+                && message.contains("collides")
+                && message.contains(&format!("legacy {label} zone")),
+            "the error names the colliding key and retained legacy kind: {message}"
+        );
+        assert_eq!(
+            building, before,
+            "a rejected key collision must leave the building untouched"
+        );
+    }
 }

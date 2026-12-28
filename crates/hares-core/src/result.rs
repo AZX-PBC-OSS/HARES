@@ -264,11 +264,12 @@ pub struct Provenance {
     pub site_utc_offset_s: i32,
     /// One entry per equipment, in equipment order.
     pub equipment: Vec<EquipmentProvenance>,
-    /// Every input the run read, recorded when it was parsed: the HPXML,
-    /// the schedule when it is a file, the weather with the format it was
-    /// parsed as, and the digest over the defaults files the load read.
-    /// `None` for the synthetic TOML dwellings: that path reads the TOML,
-    /// recorded nowhere in the records, and the absence discloses that.
+    /// The parsed file inputs the run read: the HPXML, the schedule when
+    /// it is a file, the weather with the format it was parsed as, and the
+    /// digest over the defaults files the load read. A `ZoneManifest`
+    /// overlay is not recorded; replay rejects runs with a manifest. `None`
+    /// for the synthetic TOML dwellings: that path reads the TOML, recorded
+    /// nowhere in the records, and the absence discloses that.
     pub inputs: Option<hares_input::InputRecords>,
     /// The electric tariff attached with `Dwelling::set_tariff`, `None`
     /// when the run attached none.

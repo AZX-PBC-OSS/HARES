@@ -18,11 +18,22 @@ use hares_input::{
     WeatherInput,
 };
 
+/// Canonical cz2a geometry shared by the Rust and Python multi-zone fixtures.
+pub const CZ2A_CEILING_HEIGHT_M: f64 = 2.4384;
+pub const CZ2A_LIVING_AREA_M2: f64 = 74.322432;
+pub const CZ2A_LIVING_VOLUME_M3: f64 = 181.227817;
+pub const CZ2A_BEDROOM_AREA_M2: f64 = 37.161216;
+pub const CZ2A_BEDROOM_VOLUME_M3: f64 = 90.613909;
+pub const CZ2A_PARTITION_AREA_M2: f64 = 12.0;
+pub const CZ2A_PARTITION_R_VALUE_M2_K_W: f64 = 0.65;
+pub const CZ2A_DOORWAY_WIDTH_M: f64 = 0.9;
+pub const CZ2A_DOORWAY_HEIGHT_M: f64 = 2.1;
+
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
 
-fn cz2a_fixture_dir() -> PathBuf {
+pub fn cz2a_fixture_dir() -> PathBuf {
     project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh")
 }
 
@@ -216,4 +227,451 @@ pub fn frame_report(verbosity: u8) -> ReportSpec {
 pub fn multizone_dwelling(steps: usize, metrics: bool, reports: Vec<ReportSpec>) -> Dwelling {
     Dwelling::from_config(multizone_config(steps, metrics, reports))
         .expect("the assembled multi-zone dwelling builds")
+}
+
+/// The cz2a parity fixture's HPXML text, for tests that edit the document.
+pub fn cz2a_xml_text() -> String {
+    std::fs::read_to_string(cz2a_fixture_dir().join("building.xml"))
+        .expect("the cz2a fixture reads")
+}
+
+/// The cz2a fixture with two gas furnaces (each serving `fraction` of the
+/// heating load) sharing the heating axis, optionally naming the first as
+/// primary.
+pub fn cz2a_two_furnace_xml(fraction: &str, primary_first: bool) -> String {
+    let base = cz2a_xml_text();
+    let block_start = base.find("<HeatingSystem>").expect("heating system opens");
+    let block_end = base
+        .find("</HeatingSystem>")
+        .expect("heating system closes")
+        + "</HeatingSystem>".len();
+    let block = &base[block_start..block_end];
+    let first = block.replace(
+        "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+        &format!("<FractionHeatLoadServed>{fraction}</FractionHeatLoadServed>"),
+    );
+    assert_ne!(first, block, "the furnace carries its fraction");
+    let second = first.replace("id='HeatingSystem1'", "id='HeatingSystem2'");
+    let xml = base.replace(block, &format!("{first}{second}"));
+    if primary_first {
+        xml.replace(
+            "<HVACPlant>",
+            "<HVACPlant><PrimarySystems><PrimaryHeatingSystem idref=\"HeatingSystem1\"/></PrimarySystems>",
+        )
+    } else {
+        xml
+    }
+}
+
+/// Two conditioned zones with both setpoints (so the fixture's unbound
+/// HVACControl is superseded by the manifest) and the HVAC/fan systems bound.
+pub fn two_conditioned_manifest(extra_hvac_bindings: &str) -> String {
+    format!(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {CZ2A_LIVING_AREA_M2}
+volume_m3 = {CZ2A_LIVING_VOLUME_M3}
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = {CZ2A_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_BEDROOM_VOLUME_M3}
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "CoolingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "WholeVentilationFan"
+zone_key = "living"
+{extra_hvac_bindings}
+"#
+    )
+}
+
+/// The canonical living + sunroom split manifest with the two conditioned
+/// zones' partition, doorway, HVAC bindings, and occupancy shares.
+pub fn living_sunroom_manifest(cooling_setpoint_c: f64) -> String {
+    format!(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = {CZ2A_LIVING_AREA_M2}
+volume_m3 = {CZ2A_LIVING_VOLUME_M3}
+heating_setpoint_c = 20.0
+cooling_setpoint_c = {cooling_setpoint_c}
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = {CZ2A_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_BEDROOM_VOLUME_M3}
+
+[[partitions]]
+id = "living-sunroom-partition"
+zone_a = "living"
+zone_b = "sunroom"
+area_m2 = {CZ2A_PARTITION_AREA_M2}
+r_value_m2_k_w = {CZ2A_PARTITION_R_VALUE_M2_K_W}
+
+[[doorways]]
+connection_id = "living-sunroom-door"
+zone_a = "living"
+zone_b = "sunroom"
+width_m = {CZ2A_DOORWAY_WIDTH_M}
+height_m = {CZ2A_DOORWAY_HEIGHT_M}
+open_fraction = 1.0
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "CoolingSystem1"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.7
+
+[[occupancy]]
+zone_key = "sunroom"
+share = 0.3
+"#
+    )
+}
+
+/// One conditioned living zone beside an unconditioned storage attic that
+/// shares an open doorway with a sizing open fraction.
+pub fn living_with_storage_attic_doorway_manifest(
+    sizing_open_fraction: f64,
+    occupancy: &str,
+) -> String {
+    format!(
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 48.0
+volume_m3 = 129.6
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "storage_attic"
+kind = "attic"
+conditioning = "unconditioned"
+floor_area_m2 = 20.0
+volume_m3 = 50.0
+
+[[doorways]]
+connection_id = "living-attic-hatch"
+zone_a = "living"
+zone_b = "storage_attic"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 0.0
+sizing_open_fraction = {sizing_open_fraction}
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+{occupancy}
+"#
+    )
+}
+
+/// One conditioned indoor zone beside an unconditioned legacy garage.
+pub fn single_indoor_auxiliary_manifest() -> &'static str {
+    r#"
+schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 271.84176
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "parking"
+kind = "garage"
+conditioning = "unconditioned"
+floor_area_m2 = 111.483648
+volume_m3 = 100.0
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "parking"
+"#
+}
+
+/// A synthetic TOML configuration with the manifest prefix prepended.
+pub fn synthetic_toml(manifest_prefix: &str) -> String {
+    format!(
+        r#"{manifest_prefix}
+[simulation]
+start_time = "2024-01-01T00:00:00-07:00"
+duration = 14400
+time_res = 3600
+master_seed = 0
+metrics = true
+
+[[simulation.reports]]
+name = "frame"
+selection = {{ verbosity = 2 }}
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 27.0
+
+[infiltration]
+ach = 0.5
+"#
+    )
+}
+
+/// A synthetic two-zone TOML configuration with the manifest zones prepended.
+pub fn synthetic_two_zone_toml(
+    manifest_before_tables: &str,
+    ventilation_table: &str,
+    boundaries: &str,
+) -> String {
+    format!(
+        r#"{manifest_before_tables}
+[simulation]
+start_time = "2024-01-01T00:00:00-07:00"
+duration = 7200
+time_res = 3600
+master_seed = 0
+
+[schedule]
+occupants_present = false
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 27.0
+
+[infiltration]
+ach = 0.0
+{ventilation_table}
+{boundaries}
+"#
+    )
+}
+
+pub const TWO_ZONE_MANIFEST_ZONES: &str = r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+floor_area_m2 = 36.0
+volume_m3 = 97.2
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[partitions]]
+zone_a = "living"
+zone_b = "sunroom"
+area_m2 = 8.0
+r_value_m2_k_w = 0.65
+"#;
+
+/// Run eight steps of a config and return the observable outputs compared by
+/// the normalized one-zone equivalence checks.
+pub fn run_observables(
+    config: DwellingConfig,
+) -> (
+    Vec<hares_core::StepResult>,
+    Option<hares_core::RunMetrics>,
+    hares_core::ResolvedModel,
+    Vec<arrow::record_batch::RecordBatch>,
+) {
+    let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
+    let mut steps = Vec::new();
+    for _ in 0..8 {
+        steps.push(dwelling.step().expect("the step runs"));
+    }
+    let resolved = dwelling.resolved_model().clone();
+    let run = dwelling.finish().expect("the run finishes");
+    let batches = run
+        .reports
+        .iter()
+        .flat_map(|report| report.batches().iter().cloned())
+        .collect();
+    (steps, run.metrics.clone(), resolved, batches)
+}
+
+pub fn assert_same_observables(
+    label: &str,
+    legacy: &(
+        Vec<hares_core::StepResult>,
+        Option<hares_core::RunMetrics>,
+        hares_core::ResolvedModel,
+        Vec<arrow::record_batch::RecordBatch>,
+    ),
+    candidate: &(
+        Vec<hares_core::StepResult>,
+        Option<hares_core::RunMetrics>,
+        hares_core::ResolvedModel,
+        Vec<arrow::record_batch::RecordBatch>,
+    ),
+) {
+    assert_eq!(
+        legacy.2.zones, candidate.2.zones,
+        "{label}: resolved zone labels/geometry differ"
+    );
+    assert_eq!(
+        legacy.2.equipment, candidate.2.equipment,
+        "{label}: resolved capacities/parameters differ"
+    );
+    assert_eq!(
+        legacy.2.boundaries, candidate.2.boundaries,
+        "{label}: resolved boundaries differ"
+    );
+    assert_eq!(legacy.0, candidate.0, "{label}: step results differ");
+    assert_eq!(legacy.1, candidate.1, "{label}: metrics differ");
+    assert_eq!(legacy.3, candidate.3, "{label}: report batches differ");
+}
+
+/// A live ventilation fan equipment instance bound to `zone`.
+pub fn live_ventilation_fan(
+    dwelling: &Dwelling,
+    name: &str,
+    zone: hares_types::ZoneId,
+    ventilation_type: &str,
+    sensible_effectiveness: Option<f64>,
+) -> Box<dyn hares_equipment::Equipment> {
+    live_ventilation_fan_with_hours(
+        dwelling,
+        name,
+        zone,
+        ventilation_type,
+        sensible_effectiveness,
+        None,
+    )
+}
+
+/// A live ventilation fan with an explicit daily operating-hours budget.
+pub fn live_ventilation_fan_with_hours(
+    dwelling: &Dwelling,
+    name: &str,
+    zone: hares_types::ZoneId,
+    ventilation_type: &str,
+    sensible_effectiveness: Option<f64>,
+    hours_in_operation: Option<f64>,
+) -> Box<dyn hares_equipment::Equipment> {
+    use hares_equipment::{EquipmentConfig, EquipmentRegistry, VentilationConfig};
+
+    let config = EquipmentConfig::from_typed(
+        name.to_string(),
+        "Ventilation Fan".to_string(),
+        VentilationConfig {
+            equipment_id: None,
+            zone_id: Some(zone.0),
+            flow_rate_m3_s: 0.03,
+            fan_power_w: Some(20.0),
+            supply_fan_power_w: None,
+            exhaust_fan_power_w: None,
+            sensible_effectiveness,
+            latent_effectiveness: None,
+            bypass_temp_min_c: None,
+            bypass_temp_max_c: None,
+            bypass_indoor_min_temp_c: None,
+            defrost_temp_c: None,
+            defrost_initial_time_fraction: None,
+            defrost_time_increase_rate_per_k: None,
+            ventilation_type: Some(ventilation_type.to_string()),
+            balanced: Some(ventilation_type != "exhaust only"),
+            hours_in_operation,
+        },
+    )
+    .expect("the fan config builds");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Ventilation Fan", config.clone())
+        .expect("the fan constructs");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the fan initializes against the dwelling environment");
+    equipment
+}
+
+/// The fixture's canonical geometry constants obey the manifest
+/// floor-area x ceiling-height = volume rule.
+#[test]
+fn cz2a_canonical_geometry_is_consistent() {
+    let tolerance = hares_input::zone_manifest::GEOMETRY_CONSISTENCY_TOLERANCE;
+    for (label, area, volume) in [
+        ("living", CZ2A_LIVING_AREA_M2, CZ2A_LIVING_VOLUME_M3),
+        (
+            "bedroom/sunroom",
+            CZ2A_BEDROOM_AREA_M2,
+            CZ2A_BEDROOM_VOLUME_M3,
+        ),
+    ] {
+        let expected = area * CZ2A_CEILING_HEIGHT_M;
+        assert!(
+            (volume - expected).abs() <= tolerance * expected.max(volume),
+            "{label}: volume {volume} must match area {area} * height {CZ2A_CEILING_HEIGHT_M} = {expected}"
+        );
+    }
 }

@@ -542,9 +542,15 @@ def test_blueprint_from_hpxml_zone_manifest_builds_the_same_multi_zone_home() ->
         zone_manifest=multizone_manifest_toml(),
     )
     model = blueprint.validate()
+    manifest = multizone_manifest()
+    manifest_zones = manifest.get("zones")
+    assert manifest_zones is not None
+    living_volume = manifest_zones[0].get("volume_m3")
+    sunroom_volume = manifest_zones[1].get("volume_m3")
+    assert living_volume is not None and sunroom_volume is not None
     assert [(zone["id"], zone["name"], zone["volume_m3"]) for zone in model["zones"]] == [
-        (1, "Indoor", 181.227817),
-        (2, "Zone2", 90.613909),
+        (1, "Indoor", living_volume),
+        (2, "Zone2", sunroom_volume),
         (3, "Zone3", 127.425816075048),
     ]
 

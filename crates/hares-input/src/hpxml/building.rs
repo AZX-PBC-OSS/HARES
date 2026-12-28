@@ -1539,6 +1539,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     let declared_zones = parse_declared_zones(
         details,
         conditioned_floor_area_m2,
+        given_conditioned_volume_m3,
         ceiling_height_m,
         &mut parse_warnings,
     )?;

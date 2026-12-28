@@ -1471,12 +1471,10 @@ volume_m3 = 21.6
 [[zones]]
 key = "attic"
 kind = "attic"
-conditioning = "conditioned"
+conditioning = "unconditioned"
 display_name = "Attic"
 floor_area_m2 = 10.0
 volume_m3 = 27.0
-heating_setpoint_c = 19.0
-cooling_setpoint_c = 25.0
 
 [[partitions]]
 id = "living-sunroom-partition"
@@ -1592,7 +1590,7 @@ occupancy = 0.0
                 && sunroom_t.is_finite()
                 && attic_t.is_finite()
         );
-        let expected_summary = (24.0 * living_t + 16.0 * study_t + 10.0 * attic_t) / 50.0;
+        let expected_summary = (24.0 * living_t + 16.0 * study_t) / 40.0;
         assert!(
             (summary_t - expected_summary).abs() < 1e-12,
             "row {row}: aggregate indoor temperature {summary_t} must be the conditioned-area-weighted mean {expected_summary}"

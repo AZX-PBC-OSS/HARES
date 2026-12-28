@@ -1900,7 +1900,9 @@ impl ParsedInputs {
 
     /// The input records of the files the parse read: the HPXML, the
     /// schedule when it is a file, the weather with its resolved format,
-    /// and the defaults digest. The defaults digest runs over every
+    /// and the defaults digest. A `ZoneManifest` overlay is not recorded;
+    /// replay rejects it through `ReplayBlocker::ZoneManifest`. The
+    /// defaults digest runs over every
     /// defaults file the load read, in load order, then the schedule
     /// profiles file. Every run with a defaults directory reads that
     /// file: a generated schedule builds on it, and a file schedule's

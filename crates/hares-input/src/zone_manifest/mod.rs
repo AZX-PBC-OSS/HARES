@@ -25,6 +25,26 @@ pub const GEOMETRY_CONSISTENCY_TOLERANCE: f64 = 1e-3;
 pub const DEFAULT_DOORWAY_DISCHARGE_COEFF: f64 =
     hares_physics::constants::DEFAULT_DOORWAY_DISCHARGE_COEFF;
 
+/// Check that a resolved `volume_m3` agrees with `floor_area_m2 * height_m`
+/// within [`GEOMETRY_CONSISTENCY_TOLERANCE`].
+pub(crate) fn validate_geometry_consistency(
+    key: &ZoneKey,
+    floor_area_m2: f64,
+    height_m: f64,
+    volume_m3: f64,
+) -> Result<(), HaresError> {
+    let expected = floor_area_m2 * height_m;
+    if !expected.is_finite()
+        || (volume_m3 - expected).abs() > GEOMETRY_CONSISTENCY_TOLERANCE * expected.max(volume_m3)
+    {
+        return Err(HaresError::Dwelling(format!(
+            "zone '{}': volume_m3 {volume_m3} is inconsistent with floor_area_m2 {floor_area_m2} * height_m {height_m} = {expected}",
+            key
+        )));
+    }
+    Ok(())
+}
+
 fn default_space_kind() -> SpaceKind {
     SpaceKind::Indoor
 }
@@ -283,6 +303,12 @@ impl ZoneManifest {
                     SpaceKind::Garage => "garage",
                     SpaceKind::Foundation => "foundation",
                 };
+                if zone.conditioning == Conditioning::Conditioned {
+                    return Err(HaresError::Dwelling(format!(
+                        "zone '{}': conditioning = \"conditioned\" is only supported on indoor zones; a {kind} zone cannot be conditioned",
+                        zone.key
+                    )));
+                }
                 for (field, present) in [
                     (
                         "residual_partition_mass_area_m2",
@@ -323,16 +349,7 @@ impl ZoneManifest {
             if let (Some(area), Some(height), Some(volume)) =
                 (zone.floor_area_m2, zone.height_m, zone.volume_m3)
             {
-                let expected = area * height;
-                if !expected.is_finite()
-                    || (volume - expected).abs()
-                        > GEOMETRY_CONSISTENCY_TOLERANCE * expected.max(volume)
-                {
-                    return Err(HaresError::Dwelling(format!(
-                        "zone '{}': volume_m3 {volume} is inconsistent with floor_area_m2 {area} * height_m {height} = {expected}",
-                        zone.key
-                    )));
-                }
+                validate_geometry_consistency(&zone.key, area, height, volume)?;
             }
             for (field, value) in [
                 (

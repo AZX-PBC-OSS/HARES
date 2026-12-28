@@ -508,8 +508,10 @@ looked up by id from the resolved model) and `Telemetry.zone()`, whose
 `ids`, `zone_types` and `is_conditioned` vectors align index-for-index
 with `names` and the per-zone `temperature_c`. HPXML parsing merges a
 conditioned attic, garage or foundation into the conditioned zone; an
-explicitly modelled manifest zone instead reports its own conditioning,
-independently of its `zone_type`. Every
+explicitly modelled manifest zone is conditioned only when it is an indoor
+zone declared `conditioning = "conditioned"`; `conditioning = "conditioned"`
+on an attic, garage, or foundation manifest zone is rejected at validation,
+so `is_conditioned` is never true for a non-indoor manifest zone. Every
 configured inter-zone doorway is reported under
 `resolved_model()["doorways"]` with its `connection_id`, modelled `zone_a`
 and `zone_b` zone ids, and the resolved design-day `sizing_open_fraction`
@@ -549,8 +551,8 @@ no per-zone `duct_loss_kwh` field (building-level duct loss lives on
 `RunMetrics.envelope_loads_kwh.duct_loss_kwh`).
 `RunMetrics.worst_zone_unmet_load_hours` is the largest eligible
 conditioned zone's unmet-load hours. Floating unconditioned indoor zones and
-attic/garage/foundation spaces without setpoints report `None` band metrics
-and are excluded from the dwelling summaries; the top-level
+unconditioned non-indoor attic/garage/foundation spaces report `None` band
+metrics and are excluded from the dwelling summaries; the top-level
 `RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours` are the
 conditioned-floor-area weighted mean over eligible conditioned zones (those
 with finite setpoint data), matching the eligible-zone rule above.
@@ -560,6 +562,22 @@ and zone key for homes that requested metrics, without changing the `homes`,
 ids carrying metrics raises `ValueError` rather than silently dropping one
 home's records.
 
+
+`RunMetrics` multi-zone table scoring (`metrics_from_table`) requires the
+table's `Total Electric Power (kW)` column plus every modelled zone's
+`Temperature - {label} (C)` column (emitted from report verbosity 2) and,
+for each conditioned zone with a declared setpoint axis, at least one
+scheduled or runtime setpoint column for that axis (all per-zone setpoint
+columns are emitted from verbosity 7). Missing required columns raise a
+`HaresSimulationError` naming the zone, label, and minimum verbosity; a
+verbosity-7 report carries every required column and scores bit-identically
+to `RunResult.metrics`.
+`RunMetrics.rows_with_partial_setpoint_data_fraction` is the fraction of
+rows where at least one scored setpoint chain/axis (the building-level chain
+or a conditioned zone's setpoint columns) carried valid but non-finite
+telemetry, counting each row once; it is `None` when no scored setpoint
+surface is configured (no building-level setpoints and no conditioned zone
+with setpoint columns).
 
 ## Ground-coupled foundations
 

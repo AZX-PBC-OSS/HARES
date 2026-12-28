@@ -1452,7 +1452,8 @@ fn apply_zone_ventilation_config(
     primary_zone: ZoneId,
     columns: &HashMap<String, usize>,
     thermal_cfg: &mut ThermalSolverConfig,
-) -> Result<()> {
+) -> Result<BTreeMap<ZoneId, hares_types::ZoneKey>> {
+    let mut active_manifest_flows = BTreeMap::new();
     for (idx, zone) in building.zones.iter().enumerate() {
         if zone.kind != hares_types::SpaceKind::Indoor {
             continue;
@@ -1466,7 +1467,12 @@ fn apply_zone_ventilation_config(
         if let Some(flow) = zone.ventilation_flow_m3_s
             && flow > 0.0
         {
-            thermal_cfg.ventilation.zone_flow_m3_s.insert(zone_id, flow);
+            if zone_id == primary_zone {
+                thermal_cfg.ventilation_flow_m3_s = flow;
+            } else {
+                thermal_cfg.ventilation.zone_flow_m3_s.insert(zone_id, flow);
+            }
+            active_manifest_flows.insert(zone_id, zone.key.clone());
         }
         if let Some(name) = &zone.ventilation_schedule_column {
             let col = schedule_column_index(
@@ -1494,7 +1500,7 @@ fn apply_zone_ventilation_config(
                 .push((zone_id, col));
         }
     }
-    Ok(())
+    Ok(active_manifest_flows)
 }
 
 /// Outdoor-facing envelope-area infiltration weights for each indoor zone of
@@ -1912,7 +1918,7 @@ pub(crate) fn build_default_solvers(
         ..ThermalSolverConfig::new(indoor.id)
     };
     thermal_cfg.doorways = build_doorway_configs(building, env, schedule_column_index)?;
-    apply_zone_ventilation_config(
+    let manifest_ventilation_flows = apply_zone_ventilation_config(
         building,
         env,
         indoor.id,
@@ -3048,6 +3054,13 @@ pub(crate) fn build_default_solvers(
         } else {
             super::ventilation_roster::from_raw(&vent_spec.parameters, baseline_ventilation_physics)
         };
+        if let Some(zone_key) = manifest_ventilation_flows.get(&vent_zone) {
+            return Err(HaresError::Dwelling(format!(
+                "Ventilation Fan '{}' targets zone '{}', which already declares ventilation_flow_m3_s; declare that zone's mechanical flow through either the manifest zone or a fan, not both",
+                vent_spec.effective_instance_name(),
+                zone_key
+            )));
+        }
         if multi_zone {
             ventilation_fan_roster.push((
                 vent_spec.effective_instance_name().to_string(),

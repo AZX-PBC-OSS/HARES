@@ -385,6 +385,14 @@ pub struct PyZoneMetrics {
     pub(crate) inner: ZoneMetrics,
 }
 
+/// Format an optional metric as a Python float or `None` for `__repr__`.
+fn format_optional_metric(value: Option<f64>) -> String {
+    match value {
+        Some(value) => format!("{value:.2}"),
+        None => "None".to_string(),
+    }
+}
+
 #[pymethods]
 impl PyZoneMetrics {
     #[getter]
@@ -456,17 +464,13 @@ impl PyZoneMetrics {
     }
 
     fn __repr__(&self) -> String {
-        let mean = match self.inner.mean_temp_c {
-            Some(value) => format!("{value:.2}"),
-            None => "None".to_string(),
-        };
         format!(
-            "ZoneMetrics(zone_key='{}', display_name='{}', mean_temp_c={}, comfort_hours={:?}, unmet_load_hours={:?})",
+            "ZoneMetrics(zone_key='{}', display_name='{}', mean_temp_c={}, comfort_hours={}, unmet_load_hours={})",
             self.inner.zone_key,
             self.inner.display_name,
-            mean,
-            self.inner.comfort_hours,
-            self.inner.unmet_load_hours,
+            format_optional_metric(self.inner.mean_temp_c),
+            format_optional_metric(self.inner.comfort_hours),
+            format_optional_metric(self.inner.unmet_load_hours),
         )
     }
 

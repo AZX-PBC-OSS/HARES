@@ -6963,7 +6963,11 @@ conditioned/unconditioned `ZoneType`, per-space `FloorArea`, `Volume`, and
 dehumidifiers, loads, and per-zone `HVACControl` profiles bind through
 `AttachedToZone`. Malformed declarations, duplicate zone or space identities,
 ambiguous `living space` adjacency with multiple conditioned zones, and
-floating unconditioned zones without geometry fail closed.
+floating unconditioned zones without geometry fail closed. A space's explicit
+`Volume` must agree with `FloorArea * CeilingHeight` within the shared geometry
+tolerance, and when `ConditionedBuildingVolume` is declared the summed
+conditioned `Space` volumes must agree with it within the one-percent
+conditioned-area tolerance.
 
 The canonical `ZoneManifest` (`schema_version = 1`, `deny_unknown_fields`, TOML
 or JSON) is shared by `DwellingConfig.zone_manifest` and `SyntheticTomlConfig`.
@@ -6977,7 +6981,12 @@ assignments, and zone-load bindings. Unknown fields, unsupported schema
 versions, duplicate keys, dangling references, duplicate doorway connections,
 invalid conductive-door links, occupancy shares that do not sum to one,
 incomplete infiltration-weight sets, and indoor-only fields declared on
-non-indoor zones fail closed. Sidecar area accounting permits additional
+non-indoor zones fail closed. `conditioning = "conditioned"` on a
+non-indoor manifest zone is rejected as well: a zone is conditioned only
+when it is an indoor zone declared conditioned, matching HPXML (which merges
+a conditioned attic or garage into the conditioned indoor space) and keeping
+the solver, autosizing, equipment binding, and metrics consumers on one
+invariant. Sidecar area accounting permits additional
 non-indoor zones and indoor-to-non-indoor reclassification that preserves
 total area, while indoor-area growth or total-area loss beyond one percent
 fails closed. One-zone
@@ -6987,8 +6996,10 @@ an equivalent one-zone input executes the legacy single-zone path. A
 one-zone overlay derives volume from an explicitly declared height and height
 from an explicitly declared volume before inheriting geometry, and rescales an
 inherited height by a changed floor area so the resolved dimensions stay
-consistent; an overlay with no geometry override preserves the inherited
-dimensions exactly.
+consistent; the final resolved area/height/volume triple is revalidated
+within the same geometry tolerance, so an inconsistent inherited override
+fails closed before the building is mutated; an overlay with no geometry
+override preserves the inherited dimensions exactly.
 
 `apportion_by_floor_area` is an opt-in expansion helper for a single-zone HPXML
 source split by a sidecar: it derives occupancy shares by floor area, splits

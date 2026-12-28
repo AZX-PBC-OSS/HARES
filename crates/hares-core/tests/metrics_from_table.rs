@@ -682,8 +682,43 @@ occupancy = 0.0
     let err = metrics_from_table(&[heating_only], &catalogue, Duration::seconds(3600), None)
         .expect_err("a dual-axis zone cannot silently lose its cooling telemetry");
     assert!(
-        matches!(err, MetricsError::MissingRequiredColumn(_)),
-        "the missing cooling axis is a typed refusal: {err}"
+        matches!(err, MetricsError::MissingRequiredColumn(_))
+            && err.to_string().contains("verbosity 7"),
+        "the missing cooling axis is a typed refusal with the verbosity hint: {err}"
+    );
+
+    let keep_temperatures: Vec<usize> = (0..batch.num_columns())
+        .filter(|&index| {
+            !batch_schema
+                .field(index)
+                .name()
+                .starts_with("Temperature - ")
+        })
+        .collect();
+    let without_temperatures = RecordBatch::try_new(
+        Arc::new(Schema::new(
+            keep_temperatures
+                .iter()
+                .map(|&index| batch_schema.field(index).clone())
+                .collect::<Vec<_>>(),
+        )),
+        keep_temperatures
+            .iter()
+            .map(|&index| batch.column(index).clone())
+            .collect::<Vec<ArrayRef>>(),
+    )
+    .expect("the temperature-stripped projection builds");
+    let err = metrics_from_table(
+        &[without_temperatures],
+        &catalogue,
+        Duration::seconds(3600),
+        None,
+    )
+    .expect_err("every modelled zone's temperature column is required");
+    assert!(
+        matches!(err, MetricsError::MissingRequiredColumn(_))
+            && err.to_string().contains("verbosity 2"),
+        "the missing zone temperature is a typed refusal with the verbosity hint: {err}"
     );
 
     let variable_json = serde_json::to_string(catalogue.variables())
@@ -702,6 +737,43 @@ occupancy = 0.0
     assert!(
         matches!(err, MetricsError::MissingRequiredColumn(_)),
         "missing zone metadata is a typed refusal: {err}"
+    );
+
+    // A non-finite secondary-zone setpoint cell marks its row partial once.
+    let study_heat_index = batch_schema
+        .fields()
+        .iter()
+        .position(|field| field.name() == "Runtime Heating Setpoint - Study (C)")
+        .expect("the verbosity-8 table carries the study setpoint column");
+    let study_heat = batch
+        .column(study_heat_index)
+        .as_any()
+        .downcast_ref::<Float64Array>()
+        .expect("study setpoint is Float64");
+    let mut partial_values: Vec<f64> = (0..study_heat.len())
+        .map(|row| study_heat.value(row))
+        .collect();
+    partial_values[0] = f64::NAN;
+    let partial_columns: Vec<ArrayRef> = batch
+        .columns()
+        .iter()
+        .enumerate()
+        .map(|(index, column)| {
+            if index == study_heat_index {
+                Arc::new(Float64Array::from(partial_values.clone())) as ArrayRef
+            } else {
+                column.clone()
+            }
+        })
+        .collect();
+    let partial_batch = RecordBatch::try_new(batch_schema, partial_columns)
+        .expect("the partial-setpoint batch builds");
+    let partial_metrics =
+        metrics_from_table(&[partial_batch], &catalogue, Duration::seconds(3600), None)
+            .expect("one non-finite secondary-zone setpoint still scores the other axes");
+    assert_eq!(
+        partial_metrics.rows_with_partial_setpoint_data_fraction,
+        Some(0.5)
     );
 }
 
@@ -1250,4 +1322,126 @@ fn metrics_from_table_peak_per_end_use_matches_frame_column_maxima() {
             "peak per end use {key}: reported {reported_kw} kW, frame column max {expected_kw} kW"
         );
     }
+}
+
+#[test]
+fn multi_zone_table_verbosity_contract_refuses_two_and_scores_seven_bitwise() {
+    let template = r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.75
+
+[[occupancy]]
+zone_key = "study"
+share = 0.25
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 7200
+output_chunk_size = 64
+master_seed = 11
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = VERBOSITY }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 8.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let run = |verbosity: u8| {
+        let path = dir.path().join(format!("multi_zone_v{verbosity}.toml"));
+        std::fs::write(&path, template.replace("VERBOSITY", &verbosity.to_string()))
+            .expect("write fixture");
+        let mut dwelling = Dwelling::from_toml_config(&path).expect("dwelling builds");
+        let catalogue = dwelling.catalogue();
+        let result = dwelling.simulate().expect("run completes");
+        let in_run = result.metrics.clone().expect("run metrics");
+        let batches = result.reports[0].batches().to_vec();
+        (catalogue, batches, in_run)
+    };
+
+    let (catalogue, batches, _) = run(2);
+    let err = metrics_from_table(&batches, &catalogue, Duration::seconds(3600), None)
+        .expect_err("a verbosity-2 table lacks the per-zone setpoint columns");
+    let message = err.to_string();
+    assert!(
+        matches!(err, MetricsError::MissingRequiredColumn(_))
+            && message.contains("verbosity 7")
+            && message.contains("zone"),
+        "the refusal names the zone and minimum verbosity: {message}"
+    );
+
+    let (catalogue, batches, in_run) = run(7);
+    let from_table = metrics_from_table(&batches, &catalogue, Duration::seconds(3600), None)
+        .expect("a verbosity-7 report carries every required zone column");
+    assert_run_metrics_bitwise_equal(
+        &RunMetrics::from(from_table),
+        &in_run,
+        "the verbosity-7 table feed scores bit-identically to in-run metrics",
+    );
 }

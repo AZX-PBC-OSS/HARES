@@ -600,12 +600,10 @@ volume_m3 = 21.6
 [[zones]]
 key = "attic"
 kind = "attic"
-conditioning = "conditioned"
+conditioning = "unconditioned"
 display_name = "Attic"
 floor_area_m2 = 10.0
 volume_m3 = 27.0
-heating_setpoint_c = 19.0
-cooling_setpoint_c = 25.0
 
 [[hvac_bindings]]
 equipment = "Ideal HVAC"
@@ -709,21 +707,17 @@ occupancy = 0.0
         .zone_metrics
         .get("attic")
         .expect("attic metrics entry");
-    assert!(attic.is_conditioned);
+    assert!(!attic.is_conditioned);
     assert!(!attic.served_by_hvac);
-    assert!(
-        attic.comfort_hours.is_some() && attic.unmet_load_hours.is_some(),
-        "a conditioned non-indoor zone with declared setpoints is eligible for band scoring"
-    );
+    assert_eq!(attic.comfort_hours, None);
+    assert_eq!(attic.unmet_load_hours, None);
+    assert_eq!(attic.unmet_heating_hours, None);
+    assert_eq!(attic.unmet_cooling_hours, None);
 
-    let expected_comfort = (24.0 * living.comfort_hours.unwrap()
-        + 16.0 * study.comfort_hours.unwrap()
-        + 10.0 * attic.comfort_hours.unwrap())
-        / 50.0;
-    let expected_unmet = (24.0 * living.unmet_load_hours.unwrap()
-        + 16.0 * study.unmet_load_hours.unwrap()
-        + 10.0 * attic.unmet_load_hours.unwrap())
-        / 50.0;
+    let expected_comfort =
+        (24.0 * living.comfort_hours.unwrap() + 16.0 * study.comfort_hours.unwrap()) / 40.0;
+    let expected_unmet =
+        (24.0 * living.unmet_load_hours.unwrap() + 16.0 * study.unmet_load_hours.unwrap()) / 40.0;
     assert!((metrics.comfort_hours.unwrap() - expected_comfort).abs() < 1e-12);
     assert!((metrics.unmet_load_hours.unwrap() - expected_unmet).abs() < 1e-12);
     assert_eq!(
@@ -733,7 +727,6 @@ occupancy = 0.0
                 .unmet_load_hours
                 .unwrap()
                 .max(study.unmet_load_hours.unwrap())
-                .max(attic.unmet_load_hours.unwrap())
         )
     );
 }

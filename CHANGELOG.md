@@ -13,6 +13,19 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: multi-zone `metrics_from_table` requires every modelled zone's
+  `Temperature - {label} (C)` column (report verbosity 2+) and, for each
+  conditioned zone with a declared setpoint axis, at least one scheduled or
+  runtime setpoint column for that axis (all per-zone setpoint columns are
+  emitted from verbosity 7); missing required columns raise
+  `HaresSimulationError` naming the zone, label, and minimum verbosity.
+  `rows_with_partial_setpoint_data_fraction` now aggregates every scored
+  setpoint chain/axis once per row and is `None` when no scored setpoint
+  surface is configured. `ZoneMetrics.__repr__` formats optional metrics as
+  Python floats or `None`. A manifest zone may declare
+  `conditioning = "conditioned"` only when its kind is `indoor`; conditioned
+  attic, garage, or foundation manifest zones are rejected at validation.
+
 - Added: multi-zone conditioned spaces and floating unconditioned indoor
   rooms. HPXML v4.2 `<Zones>/<Spaces>` declarations and the shared canonical
   `ZoneManifest` sidecar (`schema_version = 1`) declare multiple modelled

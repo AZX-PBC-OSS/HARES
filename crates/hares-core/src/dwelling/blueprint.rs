@@ -306,6 +306,8 @@ fn apply_manifest_equipment_bindings(
                 )));
             }
             bind_spec_zone(&mut specs[idx], zone_id, &zone_key)?;
+            hares_input::hpxml::apply_zone_hvac_control_profile(building, &mut specs[idx])
+                .map_err(|err| HaresError::Io(err.to_string()))?;
         }
     }
     // Apply manifest zone setpoint defaults to HVAC specs resolved without an

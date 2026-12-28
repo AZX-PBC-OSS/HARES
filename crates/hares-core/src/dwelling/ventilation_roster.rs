@@ -75,18 +75,15 @@ pub(super) fn signature(
         .collect()
 }
 
-/// Apply a preflighted live fan roster to the envelope. No fan leaves no
-/// equipment-driven flow or recovery behind; a surviving roster supplies its
-/// shared physics and each fan's last effective flow.
-pub(super) fn apply_signature(
-    solver: &mut hares_envelope::ThermalSolver,
+/// Derive the deferred solver roster update for a preflighted fan roster.
+pub(super) fn update_for(
+    config: &ThermalSolverConfig,
     signature: &FanRosterSignature,
     primary_zone: ZoneId,
-) -> Result<()> {
-    let physics = signature.first().map_or_else(
-        || baseline_physics(solver.config()),
-        |(_, _, physics, _)| *physics,
-    );
+) -> hares_envelope::VentilationRosterUpdate {
+    let physics = signature
+        .first()
+        .map_or_else(|| baseline_physics(config), |(_, _, physics, _)| *physics);
     let mut primary_flow = 0.0;
     let mut zone_flows = BTreeMap::new();
     for (_, zone, _, flow) in signature {
@@ -96,16 +93,14 @@ pub(super) fn apply_signature(
             zone_flows.insert(*zone, *flow);
         }
     }
-    solver
-        .replace_ventilation_roster(
-            physics.balanced,
-            physics.direction,
-            physics.sensible_recovery_efficiency,
-            physics.latent_recovery_efficiency,
-            primary_flow,
-            &zone_flows,
-        )
-        .map_err(|err| HaresError::Envelope(err.to_string()))
+    hares_envelope::VentilationRosterUpdate {
+        balanced: physics.balanced,
+        direction: physics.direction,
+        sensible_recovery_efficiency: physics.sensible_recovery_efficiency,
+        latent_recovery_efficiency: physics.latent_recovery_efficiency,
+        primary_flow_m3_s: primary_flow,
+        zone_flows_m3_s: zone_flows,
+    }
 }
 
 /// The fan-free mechanical-ventilation baseline construction installs: a

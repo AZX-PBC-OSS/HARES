@@ -336,9 +336,10 @@ struct FreshOutputCaches {
 /// Everything [`Dwelling::plan_roster_caches`] derives from a prospective
 /// roster, installed verbatim by [`Dwelling::install_roster_caches`].
 pub(super) struct RosterPlan {
-    /// `Some` only when the fan roster changed; the signature is preflighted
-    /// against a staged solver and applied after the equipment commit.
-    ventilation_roster: Option<super::ventilation_roster::FanRosterSignature>,
+    /// `Some` only when the fan roster changed; the update is preflighted
+    /// against the live solver and applied deferred after the equipment
+    /// commit.
+    ventilation_roster: Option<hares_envelope::VentilationRosterUpdate>,
     equipment_id_by_name: HashMap<String, EquipmentId>,
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
@@ -2758,14 +2759,21 @@ impl Dwelling {
             super::ventilation_roster::signature(&self.equipment_refs(), primary_zone, multi_zone);
         let prospective_fans =
             super::ventilation_roster::signature(equipment, primary_zone, multi_zone);
-        let ventilation_roster = (previous_fans != prospective_fans).then_some(prospective_fans);
-        if let Some(signature) = ventilation_roster.as_ref() {
-            let mut staged = self.thermal_solver.clone();
-            super::ventilation_roster::apply_signature(&mut staged, signature, primary_zone)
+        let ventilation_roster = if previous_fans != prospective_fans {
+            let update = super::ventilation_roster::update_for(
+                self.thermal_solver.config(),
+                &prospective_fans,
+                primary_zone,
+            );
+            self.thermal_solver
+                .validate_ventilation_roster(&update)
                 .map_err(|err| {
                     HaresError::Equipment(format!("live ventilation roster rejected: {err}"))
                 })?;
-        }
+            Some(update)
+        } else {
+            None
+        };
         // Assembly retains its legacy unwired-tank allocation behavior. Every
         // later roster plan, including pre-step trait-object changes, must
         // keep each indirect tank coupled to a surviving boiler loop.
@@ -3359,14 +3367,10 @@ impl Dwelling {
             .roster_epoch
             .checked_add(1)
             .expect("roster epoch overflow is unreachable in a simulation");
-        if let Some(signature) = plan.ventilation_roster.as_ref() {
-            let primary_zone = self.thermal_solver.config().indoor_zone_id;
-            super::ventilation_roster::apply_signature(
-                &mut self.thermal_solver,
-                signature,
-                primary_zone,
-            )
-            .expect("roster planning preflighted the live ventilation solver update");
+        if let Some(update) = plan.ventilation_roster {
+            self.thermal_solver
+                .apply_ventilation_roster(update)
+                .expect("roster planning preflighted the live ventilation roster update");
         }
         // Every roster change funnels here (add, remove, replace, actor
         // changes, the assembly install). The step path's persistent
@@ -3566,6 +3570,9 @@ impl Dwelling {
         // every equipment and actor change funnels through, so a new
         // mutation cannot forget it.
         self.reconcile_pv_environment();
+        // Build the actor execution plan now so the first step after a live
+        // roster change reuses it instead of allocating on the step path.
+        let _ = self.scheduler.build();
     }
 
     /// Re-applies the roster-frozen sequential-allocation mode to every

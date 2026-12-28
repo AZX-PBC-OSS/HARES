@@ -183,9 +183,15 @@ pub struct ThermalSnapshot {
     /// The next step's ideal-capacity solve runs before the envelope
     /// re-selects the variant, so this is the model that solve reads.
     pub active_flow_model: Option<usize>,
-    /// Whether the live ventilation roster is balanced.
+    /// Whether the live ventilation roster is balanced. The default lets a
+    /// pre-v11 payload reach the schema-version check instead of failing on
+    /// the new field first.
+    #[serde(default)]
     pub ventilation_balanced: bool,
-    /// Direction classification of the live ventilation roster.
+    /// Direction classification of the live ventilation roster. The default
+    /// lets a pre-v11 payload reach the schema-version check instead of
+    /// failing on the new field first.
+    #[serde(default)]
     pub ventilation_direction: hares_physics::duct_model::MechanicalVentilationDirection,
     /// Mechanical ventilation sensible recovery effectiveness the next step
     /// reads, as last set by [`ThermalSolver::set_ventilation_recovery`].
@@ -1136,10 +1142,6 @@ impl ThermalSolver {
         self.raw_coupling_buf.clear();
         self.coupling_is_inert = false;
         self.coupling_inputs_reusable = false;
-        // Restore runs on a clone of the live solver, whose vectors carry
-        // only their live-length capacities; reserve here, outside the timed
-        // step, so the restored solver's first build never allocates.
-        self.ensure_coupling_buffer_capacities();
         match &snap.last_diag_coupling {
             Some(diag) => {
                 self.diag_coupling_buf.clone_from(diag);
@@ -1210,6 +1212,12 @@ impl ThermalSolver {
         self.ideal_capacity_degraded_zones.clear();
         self.ideal_capacity_warned_zones.clear();
         self.ideal_capacity_degraded_warned_zones.clear();
+        // Restore runs on a clone of the live solver, whose vectors carry
+        // only their live-length capacities; reserve here, outside the timed
+        // step, so the restored solver's first build never allocates. Runs
+        // after the roster/config fields are restored so the airflow cache is
+        // sized for the restored per-zone flow count.
+        self.ensure_restore_scratch_capacities();
         Ok(())
     }
 }

@@ -1178,6 +1178,18 @@ class TestMultiZoneDwelling:
             zone_manifest=source,  # pyright: ignore[reportArgumentType]  # per-form runtime input
         )
 
+        manifest = multizone_manifest()
+        zones = manifest.get("zones")
+        assert zones is not None
+        manifest_zones = {zone["key"]: zone for zone in zones}
+        living = manifest_zones["living"]
+        sunroom = manifest_zones["sunroom"]
+        living_area = living.get("floor_area_m2")
+        living_volume = living.get("volume_m3")
+        sunroom_area = sunroom.get("floor_area_m2")
+        sunroom_volume = sunroom.get("volume_m3")
+        assert living_area is not None and living_volume is not None
+        assert sunroom_area is not None and sunroom_volume is not None
         assert dw.zones == [
             {
                 "id": 1,
@@ -1185,8 +1197,8 @@ class TestMultiZoneDwelling:
                 "display_name": "Living",
                 "kind": "indoor",
                 "conditioning": "conditioned",
-                "floor_area_m2": 74.322432,
-                "volume_m3": 181.227817,
+                "floor_area_m2": living_area,
+                "volume_m3": living_volume,
                 "legacy_alias": "Indoor",
             },
             {
@@ -1195,8 +1207,8 @@ class TestMultiZoneDwelling:
                 "display_name": "Sunroom",
                 "kind": "indoor",
                 "conditioning": "unconditioned",
-                "floor_area_m2": 37.161216,
-                "volume_m3": 90.613909,
+                "floor_area_m2": sunroom_area,
+                "volume_m3": sunroom_volume,
                 "legacy_alias": None,
             },
             {

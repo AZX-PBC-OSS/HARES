@@ -97,6 +97,28 @@ pub fn apply_zone_manifest(
         }
     }
 
+    // Reject manifest keys that collide with retained legacy non-indoor
+    // zones before mutating the building: overwriting one would detach the
+    // legacy envelope boundaries referencing that key.
+    for mz in &manifest.zones {
+        if let Some(retained) = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind != SpaceKind::Indoor && zone.key == mz.key)
+        {
+            let kind = match retained.kind {
+                SpaceKind::Indoor => "indoor",
+                SpaceKind::Attic => "attic",
+                SpaceKind::Garage => "garage",
+                SpaceKind::Foundation => "foundation",
+            };
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest zone '{}' collides with the retained legacy {kind} zone of the same key",
+                mz.key
+            )));
+        }
+    }
+
     let single_indoor = manifest.zones.len() == 1 && old_indoor.len() == 1;
     let existing_single = old_indoor.first();
     let mut new_zones = Vec::with_capacity(manifest.zones.len());
@@ -154,6 +176,9 @@ pub fn apply_zone_manifest(
                 mz.key
             )));
         }
+        // Re-validate the final resolved triple so inherited or derived
+        // components obey the same invariant as fully declared zones.
+        validate_geometry_consistency(&mz.key, floor_area, height, volume)?;
         new_zones.push(Zone {
             key: mz.key.clone(),
             kind: mz.kind,
@@ -197,6 +222,11 @@ pub fn apply_zone_manifest(
     if let Some(host) = new_zones.iter_mut().find(|zone| zone.key == host_key) {
         host.duct_systems = host_ducts;
     }
+
+    // Remap Manual J design inputs through the overlay identity mapping
+    // before mutating the building; an incompatible overlay fails closed.
+    let remapped_manual_j =
+        remap_manual_j_inputs(&old_indoor, &new_zones, &building.space_manual_j_inputs)?;
 
     // Retain non-indoor zones and append the manifest's indoor zones.
     building.zones.retain(|zone| zone.kind != SpaceKind::Indoor);
@@ -495,6 +525,63 @@ pub fn apply_zone_manifest(
         });
     }
     building.occupancy_bindings = manifest.resolved_occupancy()?;
+    building.space_manual_j_inputs = remapped_manual_j;
     building.has_zone_manifest = true;
     Ok(())
+}
+
+/// Remap retained Manual J design inputs onto the overlay's conditioned
+/// zones. Identity-preserving overlays keep their keys; a single-zone
+/// rename maps to the sole new conditioned zone. Any other mismatch fails
+/// closed so user-declared design loads are never silently dropped.
+fn remap_manual_j_inputs(
+    old_indoor: &[Zone],
+    new_zones: &[Zone],
+    inputs: &[(ZoneKey, crate::hpxml::building::ManualJDesignInputs)],
+) -> Result<Vec<(ZoneKey, crate::hpxml::building::ManualJDesignInputs)>, HaresError> {
+    if inputs.is_empty() {
+        return Ok(Vec::new());
+    }
+    let new_conditioned: std::collections::BTreeSet<ZoneKey> = new_zones
+        .iter()
+        .filter(|zone| {
+            zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+        })
+        .map(|zone| zone.key.clone())
+        .collect();
+    let sole_new_key = if old_indoor.len() == 1 && new_conditioned.len() == 1 {
+        new_conditioned.iter().next().cloned()
+    } else {
+        None
+    };
+    let mut remapped = Vec::with_capacity(inputs.len());
+    let mut seen = std::collections::BTreeSet::new();
+    for (old_key, design) in inputs {
+        let target = if new_conditioned.contains(old_key) {
+            old_key.clone()
+        } else if old_indoor.len() == 1
+            && old_indoor[0].key == *old_key
+            && let Some(sole) = &sole_new_key
+        {
+            sole.clone()
+        } else {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest cannot place Manual J design inputs for conditioned zone '{old_key}': the overlay does not preserve that zone unambiguously"
+            )));
+        };
+        if !seen.insert(target.clone()) {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest maps more than one Manual J design input record onto zone '{target}'"
+            )));
+        }
+        remapped.push((target, *design));
+    }
+    for key in &new_conditioned {
+        if !seen.contains(key) {
+            return Err(HaresError::Dwelling(format!(
+                "zone manifest introduces conditioned zone '{key}' without a Manual J design input record; declare Manual J inputs for every conditioned space or none"
+            )));
+        }
+    }
+    Ok(remapped)
 }
