@@ -7,7 +7,7 @@
 //! equipment initialization: the timestep path reads the resolved slices and
 //! allocates nothing.
 
-use hares_physics::biquadratic::{biquadratic, quadratic};
+use hares_physics::biquadratic::{biquadratic, cubic, quadratic};
 use hares_types::{HaresError, Warning};
 use serde::{Deserialize, Serialize};
 
@@ -654,6 +654,125 @@ fn quadratic_minimum(coeffs: [f64; 3], u: Interval) -> crate::Result<f64> {
         best = best.min(value);
     }
     Ok(best)
+}
+
+/// The exact minimum and maximum of a cubic over a closed interval, with the
+/// witness abscissa of each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CubicExtrema {
+    /// Global minimum value over the domain.
+    pub minimum: f64,
+    /// Abscissa where the global minimum is reached.
+    pub minimum_x: f64,
+    /// Global maximum value over the domain.
+    pub maximum: f64,
+    /// Abscissa where the global maximum is reached.
+    pub maximum_x: f64,
+}
+
+/// The exact global extrema of a cubic over a closed interval, evaluating the
+/// two endpoints plus every interior real root of its derivative
+/// `3*c3*x^2 + 2*c2*x + c1 = 0` that lies inside `u`.
+///
+/// Non-finite coefficients, invalid intervals, non-finite stationary
+/// coordinates, and non-finite evaluations fail closed.
+pub fn cubic_extrema(coeffs: [f64; 4], u: (f64, f64)) -> crate::Result<CubicExtrema> {
+    for (name, value) in [
+        ("a", coeffs[0]),
+        ("b", coeffs[1]),
+        ("c", coeffs[2]),
+        ("d", coeffs[3]),
+    ] {
+        if !value.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "curve coefficient {name} must be finite, got {value}"
+            )));
+        }
+    }
+    check_interval("cubic", u)?;
+    let [_, c1, c2, c3] = coeffs;
+
+    let mut points = [0.0_f64; 4];
+    points[0] = u.0;
+    points[1] = u.1;
+    let mut point_count = 2;
+
+    // Scale the derivative coefficients before multiplying by 2 or 3 so a
+    // finite coefficient near the float limit cannot overflow to infinity.
+    let scale = c1.abs().max(c2.abs()).max(c3.abs());
+    if scale != 0.0 {
+        let a = 3.0 * (c3 / scale);
+        let b = 2.0 * (c2 / scale);
+        let d = c1 / scale;
+        let mut roots = [0.0_f64; 2];
+        let mut root_count = 0usize;
+        if a == 0.0 {
+            if b != 0.0 {
+                let root = -d / b;
+                if !root.is_finite() {
+                    return Err(HaresError::Equipment(
+                        "cubic stationary coordinate is non-finite".to_string(),
+                    ));
+                }
+                roots[0] = root;
+                root_count = 1;
+            }
+        } else {
+            let discriminant = b * b - 4.0 * a * d;
+            if discriminant == 0.0 {
+                let root = -b / (2.0 * a);
+                if !root.is_finite() {
+                    return Err(HaresError::Equipment(
+                        "cubic stationary coordinate is non-finite".to_string(),
+                    ));
+                }
+                roots[0] = root;
+                root_count = 1;
+            } else if discriminant > 0.0 {
+                let sqrt_d = discriminant.sqrt();
+                let q = -0.5 * (b + if b >= 0.0 { sqrt_d } else { -sqrt_d });
+                let root_a = q / a;
+                let root_b = d / q;
+                if !root_a.is_finite() || !root_b.is_finite() {
+                    return Err(HaresError::Equipment(
+                        "cubic stationary coordinate is non-finite".to_string(),
+                    ));
+                }
+                roots[0] = root_a;
+                roots[1] = root_b;
+                root_count = 2;
+            }
+        }
+        for root in &roots[..root_count] {
+            if u.0 < *root && *root < u.1 {
+                points[point_count] = *root;
+                point_count += 1;
+            }
+        }
+    }
+
+    let mut minimum = (f64::INFINITY, 0.0);
+    let mut maximum = (f64::NEG_INFINITY, 0.0);
+    for &x in &points[..point_count] {
+        let value = cubic(&coeffs, x);
+        if !value.is_finite() {
+            return Err(HaresError::Equipment(format!(
+                "curve evaluated to a non-finite value at {x}"
+            )));
+        }
+        if value < minimum.0 {
+            minimum = (value, x);
+        }
+        if value > maximum.0 {
+            maximum = (value, x);
+        }
+    }
+    Ok(CubicExtrema {
+        minimum: minimum.0,
+        minimum_x: minimum.1,
+        maximum: maximum.0,
+        maximum_x: maximum.1,
+    })
 }
 
 fn check_interval(owner: &str, interval: Interval) -> crate::Result<()> {
@@ -1637,5 +1756,114 @@ mod tests {
         .expect("an explicit rated point re-enables the warning");
         assert_eq!(resolved.warnings.len(), 1, "{:?}", resolved.warnings);
         assert!(resolved.warnings[0].message.contains("eir_ft at rated"));
+    }
+
+    /// A cubic can dip below both endpoints through an interior minimum; the
+    /// exact endpoint-plus-root solver finds it while endpoint-only validation
+    /// would accept the curve.
+    #[test]
+    fn cubic_interior_minimum_missed_by_endpoints_is_found() {
+        // (x - 0.5)^2 (x + 1) - 0.1 = x^3 - 0.75 x + 0.15.
+        let coeffs = [0.15, -0.75, 0.0, 1.0];
+        let endpoints_min = cubic(&coeffs, 0.0).min(cubic(&coeffs, 1.0));
+        assert!(endpoints_min > 0.0);
+        let extrema = cubic_extrema(coeffs, (0.0, 1.0)).expect("extrema evaluate");
+        assert!((extrema.minimum + 0.1).abs() < 1e-12, "{extrema:?}");
+        assert!((extrema.minimum_x - 0.5).abs() < 1e-12, "{extrema:?}");
+        assert!((extrema.maximum - 0.4).abs() < 1e-12, "{extrema:?}");
+        assert_eq!(extrema.maximum_x, 1.0);
+    }
+
+    /// The mirrored cubic hides an interior maximum above both endpoints.
+    #[test]
+    fn cubic_interior_maximum_missed_by_endpoints_is_found() {
+        // -(x - 0.5)^2 (x + 1) + 0.1 = -x^3 + 0.75 x - 0.15.
+        let coeffs = [-0.15, 0.75, 0.0, -1.0];
+        let endpoints_max = cubic(&coeffs, 0.0).max(cubic(&coeffs, 1.0));
+        assert!(endpoints_max < 0.0);
+        let extrema = cubic_extrema(coeffs, (0.0, 1.0)).expect("extrema evaluate");
+        assert!((extrema.maximum - 0.1).abs() < 1e-12, "{extrema:?}");
+        assert!((extrema.maximum_x - 0.5).abs() < 1e-12, "{extrema:?}");
+        assert!((extrema.minimum + 0.4).abs() < 1e-12, "{extrema:?}");
+        assert_eq!(extrema.minimum_x, 1.0);
+    }
+
+    /// Both interior stationary roots of a cubic are evaluated, capturing the
+    /// local maximum and local minimum between equal-value endpoints.
+    #[test]
+    fn cubic_evaluates_both_interior_stationary_roots() {
+        // x^3 - 1.5 x^2 + 0.5 x has roots of 3x^2 - 3x + 0.5 at
+        // (3 +/- sqrt(3)) / 6, both inside [0, 1].
+        let coeffs = [0.0, 0.5, -1.5, 1.0];
+        let extrema = cubic_extrema(coeffs, (0.0, 1.0)).expect("extrema evaluate");
+        let x_max = (3.0 - 3.0_f64.sqrt()) / 6.0;
+        let x_min = (3.0 + 3.0_f64.sqrt()) / 6.0;
+        assert!((extrema.maximum_x - x_max).abs() < 1e-12, "{extrema:?}");
+        assert!((extrema.minimum_x - x_min).abs() < 1e-12, "{extrema:?}");
+        assert!(extrema.maximum > 0.0, "{extrema:?}");
+        assert!(extrema.minimum < 0.0, "{extrema:?}");
+        assert!((extrema.maximum - cubic(&coeffs, x_max)).abs() < 1e-12);
+        assert!((extrema.minimum - cubic(&coeffs, x_min)).abs() < 1e-12);
+    }
+
+    /// A valid VRF-style EIRFPLR or CR cubic over its declared domain passes:
+    /// its exact extrema are finite and its minimum stays above the runtime
+    /// EIR floor.
+    #[test]
+    fn valid_vrf_cubics_resolve_finite_extrema() {
+        // A monotonically increasing curve with positive values across the
+        // declared part-load domain.
+        let eir_fplr = [0.85, 0.15, 0.0, 0.0];
+        let extrema = cubic_extrema(eir_fplr, (0.0, 1.5)).expect("valid EIRFPLR cubic");
+        assert!((extrema.minimum - 0.85).abs() < 1e-12, "{extrema:?}");
+        assert!(extrema.maximum.is_finite());
+        assert!(extrema.minimum > 1e-6);
+
+        // A cubic that is really quadratic (zero leading term) and a linear
+        // cubic both resolve through the degenerate derivative branches.
+        let quadratic =
+            cubic_extrema([1.0, -2.0, 1.0, 0.0], (0.0, 2.0)).expect("zero-leading cubic resolves");
+        assert!((quadratic.minimum - 0.0).abs() < 1e-15, "{quadratic:?}");
+        assert!((quadratic.minimum_x - 1.0).abs() < 1e-12, "{quadratic:?}");
+
+        let linear =
+            cubic_extrema([0.0, 1.0, 0.0, 0.0], (0.0, 1.0)).expect("linear curve resolves");
+        assert_eq!(linear.minimum, 0.0);
+        assert_eq!(linear.maximum, 1.0);
+    }
+
+    #[test]
+    fn cubic_large_finite_coefficients_preserve_the_interior_extremum() {
+        let coeffs = [0.0, -1e308, 1e308, 1e308];
+        let extrema = cubic_extrema(coeffs, (0.0, 1.0)).expect("scaled derivative resolves");
+        let expected_x = 1.0 / 3.0;
+        assert!(
+            (extrema.minimum_x - expected_x).abs() < 1e-12,
+            "{extrema:?}"
+        );
+        let expected_minimum = cubic(&coeffs, expected_x);
+        assert!(
+            (extrema.minimum - expected_minimum).abs() <= 1e-15 * expected_minimum.abs(),
+            "{extrema:?}"
+        );
+        assert_eq!(extrema.maximum, 1e308);
+        assert_eq!(extrema.maximum_x, 1.0);
+    }
+
+    #[test]
+    fn cubic_non_finite_coefficients_and_values_fail_closed() {
+        let err = cubic_extrema([f64::NAN, 0.0, 0.0, 1.0], (0.0, 1.0))
+            .expect_err("non-finite coefficient rejected");
+        assert!(err.to_string().contains("must be finite"), "{err}");
+
+        let err = cubic_extrema([0.0, 0.0, 0.0, 1e308], (0.0, 2.0))
+            .expect_err("overflowing evaluation rejected");
+        assert!(err.to_string().contains("non-finite value"), "{err}");
+
+        // A subnormal leading coefficient can put a stationary coordinate
+        // beyond the finite range; it must fail closed rather than vanish.
+        let err = cubic_extrema([0.0, 0.0, 1.0, 5e-324], (0.0, 1.0))
+            .expect_err("overflowing stationary coordinate rejected");
+        assert!(err.to_string().contains("stationary coordinate"), "{err}");
     }
 }

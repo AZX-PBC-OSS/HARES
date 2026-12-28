@@ -643,6 +643,28 @@ pub struct SharedAirflowInfo {
     pub distribution_system_idref: Option<String>,
 }
 
+/// One zone target published by equipment that requests ideal capacity.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct IdealTarget {
+    /// Zone the target applies to.
+    pub zone: hares_types::ZoneId,
+    /// Target temperature [C] the solver solves toward.
+    pub target_c: f64,
+    /// Thermostat axis the target belongs to.
+    pub axis: hares_types::ThermostatAxis,
+}
+
+/// Zones an equipment unit binds to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EquipmentZoneBindings<'a> {
+    /// Equipment that serves no zone (for example a battery or PV array).
+    None,
+    /// A single-zone equipment unit bound to one zone.
+    Single(hares_types::ZoneId),
+    /// A multi-zone equipment unit bound to its canonical zone list.
+    Many(&'a [hares_types::ZoneId]),
+}
+
 /// Common interface implemented by all equipment models.
 pub trait Equipment: Send + Sync {
     fn descriptor(&self) -> &EquipmentDescriptor;
@@ -994,6 +1016,37 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// Whether this unit publishes more than one ideal-capacity target per
+    /// step (one per conditioned zone it serves).
+    ///
+    /// The default is `false`: single-target equipment keeps the existing
+    /// scalar ideal-capacity path.
+    fn has_multiple_ideal_targets(&self) -> bool {
+        false
+    }
+
+    /// Appends this unit's ideal-capacity targets for the current step.
+    ///
+    /// The default forwards [`Self::ideal_target`] as one target whose axis
+    /// comes from the equipment's thermostat axes or its descriptor's end use.
+    /// Multi-target equipment overrides this to publish one target per
+    /// calling zone in canonical order.
+    fn ideal_targets(&self, out: &mut Vec<IdealTarget>) {
+        let Some((zone, target_c)) = self.ideal_target() else {
+            return;
+        };
+        let axis = match self.thermostat_axes() {
+            Some(hares_types::ThermostatAxes::One(axis)) => axis,
+            _ => hares_types::ThermostatAxis::of_end_use(&self.descriptor().end_use)
+                .unwrap_or(hares_types::ThermostatAxis::Heating),
+        };
+        out.push(IdealTarget {
+            zone,
+            target_c,
+            axis,
+        });
+    }
+
     /// Pure preview of this HVAC unit's direct space-conditioning call under
     /// the step's prepared or committed control state.
     ///
@@ -1025,6 +1078,127 @@ pub trait Equipment: Send + Sync {
         _solved_capacity_w: f64,
     ) -> bool {
         false
+    }
+
+    /// Zone-scoped twin of [`Self::ideal_capacity_has_delivery`] for units
+    /// serving multiple zones.
+    ///
+    /// The default delegates to [`Self::ideal_capacity_has_delivery`], which
+    /// is exactly the single-zone contract; multi-zone equipment overrides it
+    /// to preview delivery for the requested zone's head.
+    fn ideal_capacity_has_delivery_for_zone(
+        &self,
+        env: &EnvironmentState,
+        _zone: hares_types::ZoneId,
+        target_c: f64,
+        solved_capacity_w: f64,
+    ) -> bool {
+        self.ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+    }
+
+    /// The zones this equipment unit serves.
+    ///
+    /// The default reports the descriptor's single zone, preserving the
+    /// single-zone roster contract; multi-zone equipment returns [`Many`].
+    ///
+    /// [`Many`]: EquipmentZoneBindings::Many
+    fn zone_bindings(&self) -> EquipmentZoneBindings<'_> {
+        match self.descriptor().zone {
+            Some(zone) => EquipmentZoneBindings::Single(zone),
+            None => EquipmentZoneBindings::None,
+        }
+    }
+
+    /// Whether this unit provides HVAC conditioning to `zone`.
+    ///
+    /// The default matches single-zone HVAC equipment whose descriptor names
+    /// the zone; multi-zone equipment returns true for every configured head
+    /// zone.
+    fn serves_hvac_zone(&self, zone: hares_types::ZoneId) -> bool {
+        let descriptor = self.descriptor();
+        descriptor.zone == Some(zone) && descriptor.end_use.is_hvac()
+    }
+
+    /// The equipment's net thermal output delivered to `zone` [W], when it
+    /// serves that zone.
+    ///
+    /// The default reads the unit's [`CoreOutput::flows`] thermal output when
+    /// its descriptor names `zone`; multi-zone equipment reports the zone's
+    /// share.
+    fn per_zone_thermal_output_w(&self, zone: hares_types::ZoneId) -> Option<f64> {
+        if self.descriptor().zone == Some(zone) {
+            self.core_output().flows.thermal_output_w
+        } else {
+            None
+        }
+    }
+
+    /// The equipment's metered electric draw attributed to `zone` [W], when
+    /// it serves that zone.
+    ///
+    /// The default reports the unit's net electrical consumption when its
+    /// descriptor names `zone`; multi-zone equipment reports the zone head's
+    /// attributed draw.
+    fn per_zone_hvac_electric_w(&self, zone: hares_types::ZoneId) -> Option<f64> {
+        if self.descriptor().zone == Some(zone) {
+            Some(
+                self.core_output()
+                    .flows
+                    .electric_w
+                    .map_or(0.0, |electric| electric.net_consumption_w()),
+            )
+        } else {
+            None
+        }
+    }
+
+    /// Unmet sensible heating and cooling demand [W] for `zone`, when the
+    /// equipment reports per-zone residuals.
+    ///
+    /// The default reports `None`: single-zone equipment keeps its existing
+    /// unmet-demand path.
+    fn per_zone_unmet_sensible_w(&self, _zone: hares_types::ZoneId) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Effective heating and cooling setpoints `(heating_c, cooling_c)` [C]
+    /// for `zone`, when the equipment reports per-zone setpoints.
+    ///
+    /// The default reports `None`: single-zone telemetry keeps reading
+    /// [`CoreOutput::state`] setpoint fields.
+    fn per_zone_setpoints_c(&self, _zone: hares_types::ZoneId) -> Option<(f64, f64)> {
+        None
+    }
+
+    /// Whether this is a dual-mode HVAC unit that serves both heating and
+    /// cooling end uses.
+    fn is_dual_mode_hvac(&self) -> bool {
+        false
+    }
+
+    /// The end uses this equipment declares and may attribute power to.
+    ///
+    /// The default declares only its descriptor's end use, so every legacy
+    /// single-end-use equipment keeps one aggregate channel.
+    fn declared_end_uses(&self) -> &[EndUse] {
+        std::slice::from_ref(&self.descriptor().end_use)
+    }
+
+    /// The equipment's metered active electric power attributable to
+    /// `end_use` [W].
+    ///
+    /// The default reports the unit's net electrical consumption only when
+    /// `end_use` matches its descriptor's end use; dual-mode equipment splits
+    /// the meter across both channels.
+    fn electric_power_for_end_use(&self, end_use: &EndUse) -> f64 {
+        if *end_use == self.descriptor().end_use {
+            self.core_output()
+                .flows
+                .electric_w
+                .map_or(0.0, |electric| electric.net_consumption_w())
+        } else {
+            0.0
+        }
     }
 
     /// Refresh ideal-capacity-dependent staging (a heat pump's variable-speed
@@ -2043,8 +2217,8 @@ mod tests {
 
     use crate::config::ConfigPayload;
     use crate::{
-        Equipment, EquipmentConfig, EquipmentRegistry, load_versioned, try_save_postcard,
-        try_save_versioned,
+        DetachedEquipment, Equipment, EquipmentConfig, EquipmentRegistry, EquipmentZoneBindings,
+        IdealTarget, load_versioned, try_save_postcard, try_save_versioned,
     };
     use chrono::{FixedOffset, TimeZone};
     use hares_types::{
@@ -2052,9 +2226,10 @@ mod tests {
         CorePerformance, CoreState, DRLevel, ElectricalService, EndUse, EnvironmentState,
         EquipmentDescriptor, EquipmentId, EvConnectionState, ExecutionStage, FuelType, GridState,
         HvacControllerConnectivity, HvacControllerMetadata, HvacControllerUpdate,
-        HvacControllerWiring, IdealCapacityMode, InverterPriority, OperatingMode, PortDeclaration,
-        PortSlots, ProtocolId, RemoteDrAddressability, ResolvedHvacController, SurfaceIrradiance,
-        Telemetry, TelemetryField, WeatherState, ZoneId, ZoneState,
+        HvacControllerWiring, IdealCapacityMode, IdealZoneCapacity, InverterPriority,
+        OperatingMode, PortDeclaration, PortSlots, ProtocolId, RemoteDrAddressability,
+        ResolvedHvacController, SurfaceIrradiance, Telemetry, TelemetryField, ThermostatAxis,
+        WeatherState, ZoneId, ZoneState,
     };
     use serde::ser::Error as _;
     use serde::{Deserialize, Serialize};
@@ -2082,6 +2257,7 @@ mod tests {
         applied_signals: Vec<ControlSignal>,
         ideal_target: Option<(ZoneId, f64)>,
         ideal_band_targets: Option<(ZoneId, f64, f64)>,
+        ideal_capacity_has_delivery: bool,
     }
 
     impl MockEquipment {
@@ -2120,6 +2296,7 @@ mod tests {
                 applied_signals: Vec::new(),
                 ideal_target: None,
                 ideal_band_targets: None,
+                ideal_capacity_has_delivery: false,
             }
         }
     }
@@ -2326,6 +2503,15 @@ mod tests {
 
         fn ideal_band_targets(&self) -> Option<(ZoneId, f64, f64)> {
             self.ideal_band_targets
+        }
+
+        fn ideal_capacity_has_delivery(
+            &self,
+            _env: &EnvironmentState,
+            _target_c: f64,
+            _solved_capacity_w: f64,
+        ) -> bool {
+            self.ideal_capacity_has_delivery
         }
     }
 
@@ -4021,6 +4207,339 @@ mod tests {
             wrapper.hvac_load_to_setpoint(60),
             Some(false),
             "delegate_equipment! must forward a configured non-ideal law"
+        );
+    }
+
+    // -----------------------------------------------------------------
+    // Additive multi-zone trait seams
+    // -----------------------------------------------------------------
+
+    /// The default implementations of the additive multi-zone seams preserve
+    /// single-zone behaviour: descriptor zone, core output, and one declared
+    /// end use.
+    #[test]
+    fn additive_zone_seam_defaults_preserve_single_zone_behaviour() {
+        let env = sample_env();
+        let mut eq = MockEquipment::new(ControlCapabilities::POWER_SETPOINT);
+        eq.descriptor.zone = Some(ZoneId(3));
+        eq.descriptor.end_use = EndUse::HVAC_HEATING;
+        eq.ideal_target = Some((ZoneId(3), 21.5));
+        eq.core_output = CoreOutput {
+            flows: CoreFlows {
+                electric_w: Some(hares_types::ElectricPower::Consumption(250.0)),
+                thermal_output_w: Some(1234.0),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        assert!(!eq.has_multiple_ideal_targets());
+        let mut targets = Vec::new();
+        eq.ideal_targets(&mut targets);
+        assert_eq!(
+            targets,
+            vec![IdealTarget {
+                zone: ZoneId(3),
+                target_c: 21.5,
+                axis: ThermostatAxis::Heating,
+            }]
+        );
+
+        eq.descriptor.end_use = EndUse::HVAC_COOLING;
+        targets.clear();
+        eq.ideal_targets(&mut targets);
+        assert_eq!(
+            targets,
+            vec![IdealTarget {
+                zone: ZoneId(3),
+                target_c: 21.5,
+                axis: ThermostatAxis::Cooling,
+            }]
+        );
+
+        eq.ideal_target = None;
+        targets.clear();
+        eq.ideal_targets(&mut targets);
+        assert!(targets.is_empty());
+        eq.ideal_target = Some((ZoneId(3), 21.5));
+        eq.descriptor.end_use = EndUse::HVAC_HEATING;
+
+        eq.ideal_capacity_has_delivery = true;
+        assert!(eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(9), 21.5, 500.0));
+        eq.ideal_capacity_has_delivery = false;
+        assert!(!eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(3), 21.5, 500.0));
+
+        assert_eq!(eq.zone_bindings(), EquipmentZoneBindings::Single(ZoneId(3)));
+        assert!(eq.serves_hvac_zone(ZoneId(3)));
+        assert!(!eq.serves_hvac_zone(ZoneId(4)));
+        assert_eq!(eq.per_zone_thermal_output_w(ZoneId(3)), Some(1234.0));
+        assert_eq!(eq.per_zone_thermal_output_w(ZoneId(4)), None);
+        assert_eq!(eq.per_zone_hvac_electric_w(ZoneId(3)), Some(250.0));
+        assert_eq!(eq.per_zone_hvac_electric_w(ZoneId(4)), None);
+        assert_eq!(eq.per_zone_unmet_sensible_w(ZoneId(3)), None);
+        assert_eq!(eq.per_zone_setpoints_c(ZoneId(3)), None);
+        assert!(!eq.is_dual_mode_hvac());
+        assert_eq!(
+            eq.declared_end_uses(),
+            std::slice::from_ref(&EndUse::HVAC_HEATING)
+        );
+        assert_eq!(eq.electric_power_for_end_use(&EndUse::HVAC_HEATING), 250.0);
+        assert_eq!(eq.electric_power_for_end_use(&EndUse::HVAC_COOLING), 0.0);
+
+        eq.descriptor.zone = None;
+        assert_eq!(eq.zone_bindings(), EquipmentZoneBindings::None);
+        eq.descriptor.zone = Some(ZoneId(3));
+        eq.descriptor.end_use = EndUse::OTHER;
+        assert!(!eq.serves_hvac_zone(ZoneId(3)));
+    }
+
+    static MANY_ZONES: [ZoneId; 2] = [ZoneId(77), ZoneId(78)];
+    static DECLARED_DUAL_END_USES: [EndUse; 2] = [EndUse::HVAC_HEATING, EndUse::HVAC_COOLING];
+
+    struct NewSeamOverrideMock {
+        inner: MockEquipment,
+    }
+
+    impl Equipment for NewSeamOverrideMock {
+        fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+            self.inner.resolved_parameters()
+        }
+
+        fn descriptor(&self) -> &EquipmentDescriptor {
+            self.inner.descriptor()
+        }
+
+        fn ports(&self) -> &[PortDeclaration] {
+            self.inner.ports()
+        }
+
+        fn init(&mut self, config: &EquipmentConfig, env: &EnvironmentState) -> crate::Result<()> {
+            self.inner.init(config, env)
+        }
+
+        fn update_control(&mut self, env: &EnvironmentState) -> OperatingMode {
+            self.inner.update_control(env)
+        }
+
+        fn step(
+            &mut self,
+            env: &EnvironmentState,
+            dt: Duration,
+            ports: &mut PortSlots,
+        ) -> Result<(), hares_types::HaresError> {
+            self.inner.step(env, dt, ports)
+        }
+
+        fn telemetry(&self) -> &Telemetry {
+            self.inner.telemetry()
+        }
+
+        fn core_output(&self) -> &CoreOutput {
+            self.inner.core_output()
+        }
+
+        fn save_state(&self) -> crate::Result<Vec<u8>> {
+            self.inner.save_state()
+        }
+
+        fn load_state(&mut self, state: &[u8]) -> crate::Result<()> {
+            self.inner.load_state(state)
+        }
+
+        fn rename(&mut self, name: String) {
+            self.inner.rename(name);
+        }
+
+        fn set_equipment_id(&mut self, id: EquipmentId) -> crate::Result<()> {
+            self.inner.set_equipment_id(id)
+        }
+
+        fn apply_signal(&mut self, signal: &ControlSignal) -> crate::Result<()> {
+            self.inner.apply_signal(signal)
+        }
+
+        fn has_multiple_ideal_targets(&self) -> bool {
+            true
+        }
+
+        fn ideal_targets(&self, out: &mut Vec<IdealTarget>) {
+            out.push(IdealTarget {
+                zone: ZoneId(77),
+                target_c: 17.5,
+                axis: ThermostatAxis::Cooling,
+            });
+            out.push(IdealTarget {
+                zone: ZoneId(78),
+                target_c: 22.5,
+                axis: ThermostatAxis::Heating,
+            });
+        }
+
+        fn ideal_capacity_has_delivery_for_zone(
+            &self,
+            _env: &EnvironmentState,
+            zone: ZoneId,
+            _target_c: f64,
+            solved_capacity_w: f64,
+        ) -> bool {
+            zone == ZoneId(77) && solved_capacity_w > 0.0
+        }
+
+        fn zone_bindings(&self) -> EquipmentZoneBindings<'_> {
+            EquipmentZoneBindings::Many(&MANY_ZONES)
+        }
+
+        fn serves_hvac_zone(&self, zone: ZoneId) -> bool {
+            zone == ZoneId(77)
+        }
+
+        fn per_zone_thermal_output_w(&self, zone: ZoneId) -> Option<f64> {
+            (zone == ZoneId(77)).then_some(777.0)
+        }
+
+        fn per_zone_hvac_electric_w(&self, zone: ZoneId) -> Option<f64> {
+            (zone == ZoneId(77)).then_some(88.0)
+        }
+
+        fn per_zone_unmet_sensible_w(&self, zone: ZoneId) -> Option<(f64, f64)> {
+            (zone == ZoneId(77)).then_some((1.5, 2.5))
+        }
+
+        fn per_zone_setpoints_c(&self, zone: ZoneId) -> Option<(f64, f64)> {
+            (zone == ZoneId(77)).then_some((18.0, 26.0))
+        }
+
+        fn is_dual_mode_hvac(&self) -> bool {
+            true
+        }
+
+        fn declared_end_uses(&self) -> &[EndUse] {
+            &DECLARED_DUAL_END_USES
+        }
+
+        fn electric_power_for_end_use(&self, end_use: &EndUse) -> f64 {
+            if *end_use == EndUse::HVAC_COOLING {
+                42.0
+            } else {
+                0.0
+            }
+        }
+    }
+
+    struct WrappedNewSeams {
+        inner: NewSeamOverrideMock,
+    }
+
+    delegate_equipment!(WrappedNewSeams, inner, NewSeamOverrideMock);
+
+    fn assert_new_seams_reach_eq(eq: &dyn Equipment, env: &EnvironmentState) {
+        assert!(eq.has_multiple_ideal_targets());
+        let mut targets = Vec::new();
+        eq.ideal_targets(&mut targets);
+        assert_eq!(
+            targets,
+            vec![
+                IdealTarget {
+                    zone: ZoneId(77),
+                    target_c: 17.5,
+                    axis: ThermostatAxis::Cooling,
+                },
+                IdealTarget {
+                    zone: ZoneId(78),
+                    target_c: 22.5,
+                    axis: ThermostatAxis::Heating,
+                },
+            ]
+        );
+        assert!(eq.ideal_capacity_has_delivery_for_zone(env, ZoneId(77), 20.0, 10.0));
+        assert!(!eq.ideal_capacity_has_delivery_for_zone(env, ZoneId(78), 20.0, 10.0));
+        assert_eq!(eq.zone_bindings(), EquipmentZoneBindings::Many(&MANY_ZONES));
+        assert!(eq.serves_hvac_zone(ZoneId(77)));
+        assert!(!eq.serves_hvac_zone(ZoneId(78)));
+        assert_eq!(eq.per_zone_thermal_output_w(ZoneId(77)), Some(777.0));
+        assert_eq!(eq.per_zone_thermal_output_w(ZoneId(78)), None);
+        assert_eq!(eq.per_zone_hvac_electric_w(ZoneId(77)), Some(88.0));
+        assert_eq!(eq.per_zone_hvac_electric_w(ZoneId(78)), None);
+        assert_eq!(eq.per_zone_unmet_sensible_w(ZoneId(77)), Some((1.5, 2.5)));
+        assert_eq!(eq.per_zone_unmet_sensible_w(ZoneId(78)), None);
+        assert_eq!(eq.per_zone_setpoints_c(ZoneId(77)), Some((18.0, 26.0)));
+        assert_eq!(eq.per_zone_setpoints_c(ZoneId(78)), None);
+        assert!(eq.is_dual_mode_hvac());
+        assert_eq!(eq.declared_end_uses(), &DECLARED_DUAL_END_USES);
+        assert_eq!(eq.electric_power_for_end_use(&EndUse::HVAC_HEATING), 0.0);
+        assert_eq!(eq.electric_power_for_end_use(&EndUse::HVAC_COOLING), 42.0);
+    }
+
+    #[test]
+    fn delegate_equipment_body_forwards_every_new_zone_seam() {
+        let env = sample_env();
+        let wrapper = WrappedNewSeams {
+            inner: NewSeamOverrideMock {
+                inner: MockEquipment::new(ControlCapabilities::empty()),
+            },
+        };
+        assert_new_seams_reach_eq(&wrapper, &env);
+
+        let detached = DetachedEquipment::new(
+            Box::new(NewSeamOverrideMock {
+                inner: MockEquipment::new(ControlCapabilities::empty()),
+            }),
+            Box::new(()),
+        );
+        assert_new_seams_reach_eq(&detached, &env);
+    }
+
+    #[test]
+    fn built_in_legacy_equipment_rejects_zone_scoped_signals() {
+        let zone = ZoneId(1);
+        let signals = [
+            ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                zone,
+                capacity_w: 1200.0,
+                degraded: false,
+            }),
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone,
+                heating_delta_c: Some(1.0),
+                cooling_delta_c: None,
+            },
+            ControlSignal::ZoneModeOverride {
+                zone,
+                mode: Some(OperatingMode::Heating),
+            },
+        ];
+        let registry = EquipmentRegistry::new();
+        let classes = registry.known_names();
+        for class in &classes {
+            let raw_cfg = EquipmentConfig::with_payload(
+                class.to_string(),
+                class.to_string(),
+                ConfigPayload::default(),
+            );
+            let mut eq = registry
+                .create(class, raw_cfg)
+                .expect("every registered legacy class constructs");
+            let caps = eq.descriptor().control_capabilities;
+            assert!(
+                !caps.contains(ControlCapabilities::ZONE_SCOPED_CONTROL),
+                "legacy class '{class}' must not declare ZONE_SCOPED_CONTROL"
+            );
+            for signal in &signals {
+                assert!(
+                    eq.apply_control(signal).is_err(),
+                    "legacy class '{class}' must reject {signal:?}"
+                );
+            }
+        }
+        assert!(
+            !classes.is_empty(),
+            "the registry must expose built-in classes"
         );
     }
 }

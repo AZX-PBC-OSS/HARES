@@ -711,9 +711,10 @@ impl EndUseReach {
     /// curtailment must never switch off a unit that is heating.
     pub(super) fn of(signal: &ControlSignal) -> Self {
         match signal {
-            ControlSignal::ThermalSetpoint { .. } | ControlSignal::ThermalSetpointDelta { .. } => {
-                Self::ThermostatAxis
-            }
+            ControlSignal::ThermalSetpoint { .. }
+            | ControlSignal::ThermalSetpointDelta { .. }
+            | ControlSignal::ZoneThermalSetpoint { .. }
+            | ControlSignal::ZoneThermalSetpointDelta { .. } => Self::ThermostatAxis,
             _ => Self::Label,
         }
     }
@@ -1491,5 +1492,50 @@ mod tests {
                 .message
                 .contains("not remote demand-response addressable")
         );
+    }
+
+    #[test]
+    fn end_use_reach_covers_every_zone_scoped_signal() {
+        let zone = hares_types::ZoneId(2);
+        let thermostat_axis_signals = [
+            ControlSignal::ZoneThermalSetpoint {
+                zone,
+                heating_setpoint_c: Some(20.0),
+                cooling_setpoint_c: None,
+                deadband_c: None,
+            },
+            ControlSignal::ZoneThermalSetpointDelta {
+                zone,
+                heating_delta_c: Some(1.0),
+                cooling_delta_c: None,
+            },
+        ];
+        for signal in &thermostat_axis_signals {
+            assert_eq!(
+                EndUseReach::of(signal),
+                EndUseReach::ThermostatAxis,
+                "{signal:?} must reach a unit on either thermostat axis"
+            );
+        }
+
+        let label_signals = [
+            ControlSignal::IdealCapacityForZone(hares_types::IdealZoneCapacity {
+                zone,
+                capacity_w: 1500.0,
+                degraded: false,
+            }),
+            ControlSignal::ZoneModeOverride {
+                zone,
+                mode: Some(hares_types::OperatingMode::Heating),
+            },
+            ControlSignal::ZoneModeOverride { zone, mode: None },
+        ];
+        for signal in &label_signals {
+            assert_eq!(
+                EndUseReach::of(signal),
+                EndUseReach::Label,
+                "{signal:?} must stay on the label-only reach"
+            );
+        }
     }
 }

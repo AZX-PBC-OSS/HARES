@@ -194,6 +194,14 @@ macro_rules! delegate_equipment_body {
             self.$inner.ideal_band_targets()
         }
 
+        fn has_multiple_ideal_targets(&self) -> bool {
+            self.$inner.has_multiple_ideal_targets()
+        }
+
+        fn ideal_targets(&self, out: &mut Vec<$crate::IdealTarget>) {
+            self.$inner.ideal_targets(out)
+        }
+
         fn preview_hvac_call(&self, env: &hares_types::EnvironmentState) -> bool {
             self.$inner.preview_hvac_call(env)
         }
@@ -213,6 +221,53 @@ macro_rules! delegate_equipment_body {
         ) -> bool {
             self.$inner
                 .ideal_capacity_has_delivery(env, target_c, solved_capacity_w)
+        }
+
+        fn ideal_capacity_has_delivery_for_zone(
+            &self,
+            env: &hares_types::EnvironmentState,
+            zone: hares_types::ZoneId,
+            target_c: f64,
+            solved_capacity_w: f64,
+        ) -> bool {
+            self.$inner
+                .ideal_capacity_has_delivery_for_zone(env, zone, target_c, solved_capacity_w)
+        }
+
+        fn zone_bindings(&self) -> $crate::EquipmentZoneBindings<'_> {
+            self.$inner.zone_bindings()
+        }
+
+        fn serves_hvac_zone(&self, zone: hares_types::ZoneId) -> bool {
+            self.$inner.serves_hvac_zone(zone)
+        }
+
+        fn per_zone_thermal_output_w(&self, zone: hares_types::ZoneId) -> Option<f64> {
+            self.$inner.per_zone_thermal_output_w(zone)
+        }
+
+        fn per_zone_hvac_electric_w(&self, zone: hares_types::ZoneId) -> Option<f64> {
+            self.$inner.per_zone_hvac_electric_w(zone)
+        }
+
+        fn per_zone_unmet_sensible_w(&self, zone: hares_types::ZoneId) -> Option<(f64, f64)> {
+            self.$inner.per_zone_unmet_sensible_w(zone)
+        }
+
+        fn per_zone_setpoints_c(&self, zone: hares_types::ZoneId) -> Option<(f64, f64)> {
+            self.$inner.per_zone_setpoints_c(zone)
+        }
+
+        fn is_dual_mode_hvac(&self) -> bool {
+            self.$inner.is_dual_mode_hvac()
+        }
+
+        fn declared_end_uses(&self) -> &[hares_types::EndUse] {
+            self.$inner.declared_end_uses()
+        }
+
+        fn electric_power_for_end_use(&self, end_use: &hares_types::EndUse) -> f64 {
+            self.$inner.electric_power_for_end_use(end_use)
         }
 
         fn refresh_ideal_capacity_staging(&mut self, env: &hares_types::EnvironmentState) {
