@@ -232,42 +232,75 @@ every range case with its value and verdict. The verdicts are records,
 never tuning targets: an A3 failure is a finding with numbers, and no
 B8 result substitutes for an A3 one or vice versa.
 
-The 2026-12-24 record (the corrected 60/40 gains-split case fixtures and
-the corrected lightweight timber floor; HARES carries annual fixtures for
-600, 640, 650, 900, 920, 950, so each group's submission is incomplete and
-both REFUSE conformance):
+The conformant Section 7 record (non-leap 2023 8760-step year, raised
+floor, `0/0` underfloor insulation, Rough exterior textures, Table A1-1
+site metadata, unified two-sided StarMesh TARP interior convection; HARES
+carries annual fixtures for 600, 640, 650, 900, 920, 950, so each group's
+submission is incomplete and both REFUSE conformance):
 
 | Group | Range cases | Evaluated | Within | Disposition |
 |-------|------------|-----------|--------|-------------|
 | Thermal Fabric Low Mass | 34 (minimum 30) | 8 | 8 | REFUSED (26 without a result) |
-| Thermal Fabric High Mass | 28 (minimum 25) | 7 | 6 | REFUSED (21 without a result) |
+| Thermal Fabric High Mass | 28 (minimum 25) | 7 | 7 | REFUSED (21 without a result) |
 
-Every evaluated range case is WITHIN its range except one:
-
-- **Case 900, July 14 hourly loads: OUTSIDE.** Pearson 0.9776 (above
-  the 0.879 floor) but RMSE 0.1467 kWh against the limit 0.0967 kWh:
-  the shape tracks, the value scaling misses by 1.52x the limit. The
-  finding stands as recorded.
-
-The within-range record, with the B8 example bands beside them:
+Every evaluated range case and every evaluated February 1 and July 14
+time-series comparison is WITHIN its range. The within-range record, with
+the B8 example bands beside them:
 
 | Range case | HARES value | A3 range | B8 example band |
 |------------|-------------|----------|-----------------|
-| Case 600 heating | +4,532.728 kWh | [3,750, 4,980] | [3,993, 4,504] (28.7 over the ceiling, drift-locked) |
-| Case 600 cooling | +5,882.847 kWh | [5,000, 6,830] | [5,432, 6,162] |
-| Case 640 - Case 600 heating | -1,742.234 kWh | [-2,170, -1,220] | - |
-| Case 640 - Case 600 cooling | -255.375 kWh | [-560, 30] | - |
-| Case 650 - Case 600 cooling | -1,150.282 kWh | [-1,540, -950] | - |
-| Case 900 heating | +1,862.976 kWh | [1,040, 2,280] | [1,379, 1,814] (49.0 over the ceiling, drift-locked) |
-| Case 900 cooling | +2,564.344 kWh | [2,350, 2,600] | [2,267, 2,714] |
-| Case 920 - Case 900 heating | +1,746.673 kWh | [1,510, 1,920] | - |
-| Case 920 - Case 900 cooling | +384.962 kWh | [80, 480] | - |
-| Case 950 - Case 900 cooling | -1,742.954 kWh | [-2,000, -1,560] | - |
-| Case 600 February 1 | r 0.9952, RMSE 0.2425 kWh | r > 0.879, RMSE < 0.4194 | - |
-| Case 600 July 14 | r 0.9899, RMSE 0.1540 kWh | r > 0.879, RMSE < 0.1921 | - |
-| Case 640 February 1 | r 0.9915, RMSE 0.2770 kWh | r > 0.879, RMSE < 0.6559 | - |
-| Case 900 February 1 | r 0.9909, RMSE 0.1518 kWh | r > 0.879, RMSE < 0.3716 | - |
-| Case 900 July 14 | r 0.9776, RMSE 0.1467 kWh | r > 0.879, RMSE < 0.0967 | OUTSIDE |
+| Case 600 heating | +4,514.683 kWh | [3,750, 4,980] | [3,993, 4,504] (+10.68 over the ceiling, drift-locked) |
+| Case 600 cooling | +5,963.142 kWh | [5,000, 6,830] | [5,432, 6,162] |
+| Case 640 - Case 600 heating | -1,700.129 kWh | [-2,170, -1,220] | - |
+| Case 640 - Case 600 cooling | -241.026 kWh | [-560, 30] | - |
+| Case 650 - Case 600 cooling | -1,087.395 kWh | [-1,540, -950] | - |
+| Case 900 heating | +1,824.971 kWh | [1,040, 2,280] | [1,379, 1,814] (+10.97 over the ceiling, drift-locked) |
+| Case 900 cooling | +2,421.408 kWh | [2,350, 2,600] | [2,267, 2,714] |
+| Case 920 - Case 900 heating | +1,675.521 kWh | [1,510, 1,920] | - |
+| Case 920 - Case 900 cooling | +370.914 kWh | [80, 480] | - |
+| Case 950 - Case 900 cooling | -1,717.223 kWh | [-2,000, -1,560] | - |
+| Case 600 February 1 | r 0.9994, RMSE 0.1468 kWh | r > 0.879, RMSE < 0.4194 | - |
+| Case 600 July 14 | r 0.9970, RMSE 0.0829 kWh | r > 0.879, RMSE < 0.1921 | - |
+| Case 640 February 1 | r 0.9951, RMSE 0.2639 kWh | r > 0.879, RMSE < 0.6559 | - |
+| Case 900 February 1 | r 0.9912, RMSE 0.1086 kWh | r > 0.879, RMSE < 0.3716 | - |
+| Case 900 July 14 | r 0.9888, RMSE 0.0862 kWh | r > 0.879, RMSE < 0.0967 | - |
+
+The measurement-gated absorbed-zone solar split is skipped on this live
+record: Case 950 annual cooling is 704.185 kWh (at or below the 707 kWh
+ceiling) and Case 900 July 14 RMSE is 0.0862 kWh (below the 0.0967 limit),
+with Case 900 cooling 2,421.408 kWh inside the A3 [2,350, 2,600] hard
+guard. The five heating rows are: Case 600 4,514.683 kWh (over its 4,504
+ceiling), Case 640 2,814.554 kWh energy (over 2,682), Case 900 1,824.971
+kWh (over 1,814), Case 920 3,500.492 kWh (inside [2,956, 3,607]), and
+Case 195 4,069.565 kWh (inside [3,951, 4,217]). Because three rows remain
+outside B8, the heating
+disposition stays open with these measurements and no constant is tuned.
+
+The annual 3,600/900/300 s sweep converges on the conformant tree:
+Case 600 heating 4,514.683 -> 4,513.223 -> 4,520.508 kWh and cooling
+5,963.142 -> 5,989.603 -> 6,012.622 kWh; Case 900 heating 1,824.971 ->
+1,799.168 -> 1,796.192 kWh and cooling 2,421.408 -> 2,413.398 -> 2,420.838
+kWh; Case 650 cooling 4,875.746 -> 4,852.602 -> 4,863.375 kWh; Case 950
+cooling 704.185 -> 693.764 -> 694.150 kWh; Case 600FF peak 67.323 -> 66.666
+-> 66.550 C; and Case 900FF peak 44.827 -> 44.573 -> 44.520 C, every
+refinement within the unchanged 5 percent bound.
+
+**Case 900FF minimum attribution:** the free-float minimum moved from
+0.639857 to 0.427186 C on the conformant corpus. The measured contributors
+are:
+
+| Change | Effect on minimum (K) |
+|--------|-----------------------|
+| Raised-floor boundary, underfloor `0/0` mass, and their interaction | -0.22248 |
+| Rough roof | +0.00637 |
+| Table A1-1 site metadata | +0.00344 |
+| 2023 non-leap 8760-step horizon (minimum at 2023-02-09T06:00) | 0.000000 |
+
+The horizon change moves the peak rather than the minimum. EnergyPlus 25.1
+on the same conformant case reports a minimum of 1.242417 C (1.25 C in the
+Better Building report) and a peak of 44.2922 C. The remaining HARES minimum
+gap is an owned model-physics difference rather than a conformance-input
+effect, and follow-up physics work is tracked in the issue context.
 
 The Section 7 cases without annual fixtures (610, 620, 630, 660, 670,
 680, 685, 695, 910, 930, 940, 960, 980, 985, 995) are the named open

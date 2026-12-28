@@ -820,6 +820,11 @@ class TestTwoStageMultiResolution:
     # July design peak so the two-stage cooler reaches its high stage and lands
     # its low stage mid-bracket at every resolution.
     COOLING_START = "2019-07-15T16:00:00"
+    # The unified two-sided StarMesh TARP interior convection lowered the
+    # design loads; the stage capacities are calibrated to the current physics
+    # so the high stage is still exercised across all three resolutions.
+    HEATING_STAGE_CAPACITIES_W = [5_500.0, 9_000.0]
+    COOLING_STAGE_CAPACITIES_W = [1_200.0, 2_000.0]
 
     @pytest.mark.parametrize(
         "time_res_s", [60, 900, 3600], ids=["60s", "900s", "3600s"]
@@ -830,7 +835,7 @@ class TestTwoStageMultiResolution:
         heater = ASHPHeater(
             "Two Stage Heater",
             autosize=False,
-            stage_capacities_w=[6_000.0, 10_000.0],
+            stage_capacities_w=self.HEATING_STAGE_CAPACITIES_W,
             stage_eirs=[0.40, 0.35],
             backup_capacity_w=10_000.0,
             speed_control_mode="two_speed_setpoint",
@@ -848,7 +853,9 @@ class TestTwoStageMultiResolution:
         dw.initialize()
 
         params = _resolved_parameters(dw, "Two Stage Heater")
-        assert params["rated_capacity_w"] == pytest.approx(10_000.0)
+        assert params["rated_capacity_w"] == pytest.approx(
+            self.HEATING_STAGE_CAPACITIES_W[-1]
+        )
         assert params["rated_eir"] == pytest.approx(0.35)
 
         observations: list[tuple[float, float, float, float, float, float, float]] = []
@@ -903,7 +910,7 @@ class TestTwoStageMultiResolution:
         cooler = ASHPCooler(
             "Two Stage Cooler",
             autosize=False,
-            stage_capacities_w=[1_300.0, 2_100.0],
+            stage_capacities_w=self.COOLING_STAGE_CAPACITIES_W,
             stage_eirs=[0.40, 0.35],
             speed_control_mode="two_speed_setpoint",
         )
@@ -919,7 +926,9 @@ class TestTwoStageMultiResolution:
         dw.initialize()
 
         params = _resolved_parameters(dw, "Two Stage Cooler")
-        assert params["rated_capacity_w"] == pytest.approx(2_100.0)
+        assert params["rated_capacity_w"] == pytest.approx(
+            self.COOLING_STAGE_CAPACITIES_W[-1]
+        )
         assert params["rated_eir"] == pytest.approx(0.35)
 
         observations: list[tuple[float, float, float, float, float, float]] = []

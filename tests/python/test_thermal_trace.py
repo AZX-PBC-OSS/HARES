@@ -487,11 +487,17 @@ TRACE_HEATING_OCHRE_KWH = 47.052
 # mean 0.4836 to 0.4492 C, the overnight worst 1.1470 to 1.1403 C, and the
 # overnight mean 0.4600 to 0.4315 C (the OCHRE side and window solar records
 # are unchanged).
-TRACE_WORST_6H_C = 2.1208
-TRACE_MEAN_48H_C = 0.4492
-TRACE_HEATING_HARES_KWH = 24.8884
-OVERNIGHT_WORST_C = 1.1403
-OVERNIGHT_MEAN_C = 0.4315
+# Re-captured for the unified two-sided StarMesh TARP interior convection:
+# the warmer interior surfaces move the 48 h heating draw 24.8884 to 22.8180
+# kWh, the worst-6 h divergence 2.1208 to 2.2069 C, the 48 h mean 0.4492 to
+# 0.4503 C, the overnight worst divergence 1.1403 to 1.1569 C, and the
+# overnight mean 0.4315 to 0.4523 C (the OCHRE side and window solar records
+# are unchanged).
+TRACE_WORST_6H_C = 2.2069
+TRACE_MEAN_48H_C = 0.4503
+TRACE_HEATING_HARES_KWH = 22.8180
+OVERNIGHT_WORST_C = 1.1569
+OVERNIGHT_MEAN_C = 0.4523
 SOLAR_MEAN_RATIO = 0.7393
 SOLAR_WORST_REL_ERR = 0.3913
 
@@ -499,8 +505,9 @@ ENVELOPE_RESPONSE = (
     "The cause is the two envelope models' thermal response "
     "(OCHRE's fitted RC network, DIVERGENCES D-012's class), with OCHRE's "
     "double-counted duct thermal regain removed on the HARES side "
-    "(DIVERGENCES D-065) and HARES's compact 2D Kiva ground coupling "
-    "(DIVERGENCES D-069); the window-solar column bug and the "
+    "(DIVERGENCES D-065), HARES's compact 2D Kiva ground coupling "
+    "(DIVERGENCES D-069), and the unified two-sided StarMesh TARP interior "
+    "convection; the window-solar column bug and the "
     "step-1 infiltration lead are cleared, and the divergence grows over the "
     "run rather than starting at step 1."
 )

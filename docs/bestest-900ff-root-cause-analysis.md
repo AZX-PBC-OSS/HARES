@@ -1,5 +1,9 @@
 # BESTEST Case 900FF Root Cause Analysis
 
+> **Superseded:** This document records an earlier root-cause analysis. It is
+> superseded by the measured Section 7 conformance attribution in
+> `docs/validation.md` and `docs/PHYSICS_DECISIONS.md`.
+
 **Date**: 2026-04-20
 **Status**: Root cause identified and measured. All major hypotheses tested empirically.
 

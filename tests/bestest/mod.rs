@@ -237,7 +237,12 @@ fn drift_baseline(case_id: &str, metric: BestestMetric) -> Option<f64> {
         // the same Section 7 conformance corrections.
         ("900", AnnualHeatingLoadKwh) => 1824.971036679785,
         // 900FF: minimum 0.427 vs band [0.6, 2.2], below the floor after the
-        // raised floor, underfloor 0/0 mass, and full-year Dec 31 inclusion.
+        // Section 7 conformance corpus: the raised floor and underfloor 0/0
+        // mass with their interaction moved the minimum from 0.639857 to
+        // 0.427186 C, with small Rough-roof and Table A1-1 site offsets; the
+        // 2023 non-leap 8760-step horizon has 0.000000 K effect on it (the
+        // minimum falls at 2023-02-09T06:00, and the peak difference is
+        // horizon/start-year related).
         ("900FF", MinZoneTempC) => 0.42718564452010943,
         _ => return None,
     })
@@ -375,8 +380,12 @@ fn bestest_case_600ff() {
 // assemble their material layers at net opaque area, and outdoor windows
 // use the live site exterior convection and longwave balance. Peak 44.83 C
 // sits inside its B8 band on its zero-ULP pin; the minimum 0.427 C sits below
-// the 0.6 floor after the conformant raised floor, underfloor 0/0 mass, and
-// full-year Dec 31 inclusion and is locked to the measured drift baseline.
+// the 0.6 floor after the conformant Section 7 corpus (raised floor and
+// underfloor 0/0 mass with their interaction, plus small Rough-roof and
+// Table A1-1 site offsets; the 2023 non-leap 8760-step horizon has 0.000000 K
+// effect on the minimum, which falls at 2023-02-09T06:00, while the peak
+// difference is horizon/start-year related) and is locked to the measured
+// drift baseline.
 #[test]
 // Drift lock: see `drift_baseline`.
 fn bestest_case_900ff() {
