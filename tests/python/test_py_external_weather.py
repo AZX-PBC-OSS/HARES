@@ -5,6 +5,7 @@ checkpoint/snapshot counterfactual continuity."""
 from __future__ import annotations
 
 import math
+import pickle
 import struct
 from array import array
 from collections.abc import Buffer, Callable
@@ -1140,6 +1141,20 @@ class TestExternalContinuity:
         restored_building.initialize()
         restored_building.restore_building_state(checkpoint)
         assert restored_building.current_timestamp_unix_s() == START_UNIX_S
+
+    def test_external_dwelling_pickle_resumes_with_fresh_tick(self) -> None:
+        config = _sim_config(900, 2)
+        continuous = _external_dwelling(config)
+        continuous.initialize()
+        continuous.step(weather=_tick(START_UNIX_S))
+        restored = pickle.loads(pickle.dumps(continuous))
+
+        assert restored.current_timestamp_unix_s() == START_UNIX_S + 900
+        with pytest.raises(HaresSimulationError, match="requires a WeatherTick"):
+            restored.step()
+        assert _result_bits(restored.step(weather=_tick(START_UNIX_S + 900))) == _result_bits(
+            continuous.step(weather=_tick(START_UNIX_S + 900))
+        )
 
     def test_file_backed_tick_override_checkpoint_resumes_the_file(
         self, constant_epw: Path

@@ -199,7 +199,7 @@ pub fn humidity_ratio_from_tdp_typed(t_dp: Temperature, p: Pressure) -> f64 {
     humidity_ratio_from_tdp(temperature_to_celsius(t_dp), pressure_to_pascal(p))
 }
 
-/// Humidity ratio [kg/kg dry-air] from dry-bulb [C], relative humidity
+/// Humidity ratio [kg/kg dry-air] from dry-bulb \[C\], relative humidity
 /// fraction (0..=1) and pressure (Pa).
 ///
 /// Uses the exact ASHRAE HOF 2021 saturation-pressure curve on the branch
