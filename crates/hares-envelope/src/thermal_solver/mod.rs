@@ -16246,10 +16246,11 @@ mod tests {
         }
     }
 
-    /// The Woodbury coupling factorization is cached per unchanged step: one
-    /// factorization serves `prepare_inputs`, every ideal-capacity solve, and
-    /// `integrate` while the couplings and active flow model stay fixed, and
-    /// a changed coupling driving temperature or flow-model variant refactors.
+    /// The Woodbury coupling factorization is cached per unchanged operator:
+    /// one factorization serves `prepare_inputs`, every ideal-capacity solve,
+    /// and `integrate` while the coupling operator and active flow model stay
+    /// fixed. An operator change or flow-model change refactors, while a
+    /// forcing-only driving-temperature change reuses the factorization.
     #[test]
     fn woodbury_factorization_is_reused_across_unchanged_step_and_refactors_on_change() {
         let env = env_for_temp(20.0, 0.0);
@@ -16379,6 +16380,12 @@ mod tests {
             reused.woodbury_factorizations, 1,
             "the first coupled prepare must factor once"
         );
+        let target_c = 22.0;
+        let _ = reused.solve_ideal_capacity_for_target(ZoneId(1), target_c);
+        assert_eq!(
+            reused.woodbury_factorizations, 1,
+            "the ideal-capacity coupled tail must reuse the prepared factorization"
+        );
 
         reused.prepare_inputs(&ports, &env_b).unwrap();
         let couplings_b = reused.last_coupling.clone();
@@ -16403,11 +16410,23 @@ mod tests {
             reused.woodbury_factorizations, 1,
             "a forcing-only change must reuse the cached Woodbury factorization"
         );
+        let reused_capacity = reused.solve_ideal_capacity_for_target(ZoneId(1), target_c);
+        assert_eq!(
+            reused.woodbury_factorizations, 1,
+            "the forcing-only ideal-capacity coupled tail must reuse the factorization"
+        );
 
         let mut fresh = linearised_exterior_lwr_solver(&env_b);
         fresh.woodbury_factorizations = 0;
         fresh.prepare_inputs(&ports, &env_b).unwrap();
         assert_eq!(fresh.woodbury_factorizations, 1);
+        let fresh_capacity = fresh.solve_ideal_capacity_for_target(ZoneId(1), target_c);
+        assert_eq!(fresh.woodbury_factorizations, 1);
+        assert_eq!(
+            reused_capacity.to_bits(),
+            fresh_capacity.to_bits(),
+            "forcing-only reuse: ideal-capacity coupled tail differs from a fresh factorization"
+        );
 
         let mut reused_out = DomainUpdate::empty(hares_types::THERMAL);
         let mut fresh_out = DomainUpdate::empty(hares_types::THERMAL);

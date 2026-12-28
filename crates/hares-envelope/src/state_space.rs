@@ -668,10 +668,12 @@ pub struct WoodburyScratch {
     q: Vec<f64>,
     /// Coupling-row sensitivity from the most recent response solve.
     dq: Vec<f64>,
-    /// Active coupling metadata copied at factorization time.
+    /// Active coupling operator identity copied at factorization time.
     state_indices: Vec<usize>,
     input_cols: Vec<usize>,
     conductances: Vec<f64>,
+    /// RHS driving temperatures of the active couplings, refreshed from the
+    /// current couplings whenever the factorization is reused.
     driving_temps: Vec<f64>,
     /// Working `B_d u` from the most recent forward step.
     b_u: DVector<f64>,
