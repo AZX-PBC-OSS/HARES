@@ -245,6 +245,7 @@ pub(crate) fn apply_infiltration_and_ventilation(
 }
 
 /// Airflow solve with the per-zone schedule already evaluated by the caller.
+#[inline(always)]
 #[expect(
     clippy::too_many_arguments,
     reason = "the arguments are the airflow solve's complete input plus its output buffers"

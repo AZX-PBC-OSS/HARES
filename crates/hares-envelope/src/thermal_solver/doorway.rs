@@ -26,6 +26,7 @@ impl ThermalSolver {
     /// Whether the solver models more than one zone or carries configured
     /// doorway connections, i.e. the coupled multi-zone paths are active.
     #[must_use]
+    #[inline]
     pub fn is_multi_zone(&self) -> bool {
         self.config.multi_zone_active()
     }

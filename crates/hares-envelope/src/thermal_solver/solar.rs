@@ -78,11 +78,26 @@ impl ThermalSolver {
         self.ensure_zone_scratch(env);
         let mut total_w = 0.0;
         let mut through_glass_w = 0.0;
+        // Without configured windows no irradiance slot can resolve to a
+        // window, the per-zone buffers stay at their initialized zeros, and
+        // the pass contributes nothing.
+        if self.config.window_properties.is_empty() {
+            return super::config::WindowSolarTotals {
+                injected_w: 0.0,
+                through_glass_w: 0.0,
+            };
+        }
         for (_, value) in &mut self.window_solar_by_zone_buf {
             *value = 0.0;
         }
         for (_, value) in &mut self.window_through_glass_by_zone_buf {
             *value = 0.0;
+        }
+        if !self.resolved_windows.iter().any(Option::is_some) {
+            return super::config::WindowSolarTotals {
+                injected_w: 0.0,
+                through_glass_w: 0.0,
+            };
         }
         let month = env.current_time.month();
         let is_winter = resnet_is_winter(month);

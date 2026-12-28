@@ -1347,7 +1347,9 @@ impl ThermalSolver {
     pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
         use crate::state_space::{ColumnCoupling, coalesce_validated_column_couplings};
 
-        self.invalidate_doorway_operator();
+        if !self.doorway_connections.is_empty() {
+            self.invalidate_doorway_operator();
+        }
         if self.raw_coupling_buf.capacity() < self.max_column_couplings
             || self.coupling_buf.capacity() < self.max_column_couplings
             || self.last_coupling.capacity() < self.max_column_couplings
@@ -2373,7 +2375,9 @@ impl ThermalSolver {
     ) -> Result<(), HaresError> {
         let previous_active_flow_model = self.active_flow_model;
         self.save_lwr_warm_starts();
-        self.save_doorway_mixing();
+        if !self.doorway_connections.is_empty() {
+            self.save_doorway_mixing();
+        }
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_trial_u
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2428,7 +2432,9 @@ impl ThermalSolver {
             .copy_from_slice(&self.ext_temps_save_buf);
 
         self.build_coupling()?;
-        self.refresh_doorway_mixing(env)?;
+        if !self.doorway_connections.is_empty() {
+            self.refresh_doorway_mixing(env)?;
+        }
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
         // zone-column result is the pre-transfer value the integration then
         // projects, so the nonlinear transfer is not counted twice. The raw
@@ -2483,7 +2489,10 @@ impl ThermalSolver {
         self.input_phase = ThermalInputPhase::Prepared;
 
         self.last_u.copy_from(&u);
-        self.last_coupling.clone_from(&self.coupling_buf);
+        self.last_coupling.clear();
+        for &coupling in &self.coupling_buf {
+            self.last_coupling.push(coupling);
+        }
         if let Some(diag) = self.last_diag_coupling.as_mut() {
             diag.clone_from(&self.diag_coupling_buf);
         }
@@ -2509,6 +2518,7 @@ impl ThermalSolver {
     ///
     /// Zero allocation: the couplings and the per-zone report vector update in
     /// place; their lengths and zone order are unchanged.
+    #[inline(always)]
     fn recompute_airflow_diagnostics(&mut self) {
         let indoor_zone = self.config.indoor_zone_id;
         for c in &mut self.infiltration_buf {
@@ -2535,16 +2545,28 @@ impl ThermalSolver {
                 entry.1 = c.q_infiltration_w;
             }
         }
-        for coupling in &self.infiltration_buf {
-            if let Ok(index) = self
-                .component_gains
-                .by_zone
-                .binary_search_by_key(&coupling.zone, |(zone, _)| *zone)
-            {
-                let gains = &mut self.component_gains.by_zone[index].1;
-                gains.infiltration_w = coupling.q_infiltration_w;
-                gains.ventilation_w = coupling.q_forced_vent_w;
-                gains.natural_ventilation_w = coupling.q_natural_vent_w;
+        if self.component_gains.by_zone.len() == 1 {
+            let zone = self.component_gains.by_zone[0].0;
+            for coupling in &self.infiltration_buf {
+                if coupling.zone == zone {
+                    let gains = &mut self.component_gains.by_zone[0].1;
+                    gains.infiltration_w = coupling.q_infiltration_w;
+                    gains.ventilation_w = coupling.q_forced_vent_w;
+                    gains.natural_ventilation_w = coupling.q_natural_vent_w;
+                }
+            }
+        } else {
+            for coupling in &self.infiltration_buf {
+                if let Ok(index) = self
+                    .component_gains
+                    .by_zone
+                    .binary_search_by_key(&coupling.zone, |(zone, _)| *zone)
+                {
+                    let gains = &mut self.component_gains.by_zone[index].1;
+                    gains.infiltration_w = coupling.q_infiltration_w;
+                    gains.ventilation_w = coupling.q_forced_vent_w;
+                    gains.natural_ventilation_w = coupling.q_natural_vent_w;
+                }
             }
         }
         if let Some(c) = self.infiltration_buf.iter().find(|c| c.zone == indoor_zone) {
@@ -2574,7 +2596,9 @@ impl ThermalSolver {
         let previous_active_flow_model = self.active_flow_model;
         let previous_input_phase = self.input_phase;
         self.save_lwr_warm_starts();
-        self.save_doorway_mixing();
+        if !self.doorway_connections.is_empty() {
+            self.save_doorway_mixing();
+        }
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u_save_buf
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2669,7 +2693,7 @@ impl ThermalSolver {
         // below, so the cached `N·x` survives into the step and balance; the
         // step's token check guards a model switch from `build_input_vector`.
         self.invalidate_solve_prefix();
-        if self.input_phase != ThermalInputPhase::Prepared {
+        if self.input_phase != ThermalInputPhase::Prepared && !self.doorway_connections.is_empty() {
             self.refresh_doorway_mixing(env)?;
         }
 
@@ -3102,14 +3126,30 @@ impl ThermalSolver {
         // machine precision.
         if !self.zone_energy_balance_specs.is_empty() {
             let n_states = self.model.state_dim();
-            self.zone_balance_residual_buf.clear();
             let active = self.active_flow_model;
             let rows = match active {
                 Some(idx) => &self.zone_exchange_rows[idx + 1],
                 None => &self.zone_exchange_rows[0],
             };
+            let model = match active {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            let b_eff = model.b_eff();
+            let single_exchange_row = rows.len() == 1;
+            let single_by_zone = self.component_gains.by_zone.len() == 1;
+            let indoor_zone = self.config.indoor_zone_id;
             for &(zone, zone_state_idx, c_zone, zone_input_idx) in &self.zone_energy_balance_specs {
-                let Some(exchange) = rows.iter().find(|(z, _)| *z == zone).map(|(_, r)| r) else {
+                let exchange = if single_exchange_row {
+                    if rows[0].0 == zone {
+                        Some(&rows[0].1)
+                    } else {
+                        None
+                    }
+                } else {
+                    rows.iter().find(|(z, _)| *z == zone).map(|(_, r)| r)
+                };
+                let Some(exchange) = exchange else {
                     continue;
                 };
                 if exchange.row_w.is_empty()
@@ -3150,11 +3190,7 @@ impl ThermalSolver {
                     }
                 }
                 let mut residual = if self.diag_coupling_buf.is_empty() {
-                    let model = match active {
-                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                        None => &self.model,
-                    };
-                    let b_row = model.b_eff().row(zone_state_idx);
+                    let b_row = b_eff.row(zone_state_idx);
                     let committed_q = self.woodbury_scratch.committed_q();
                     let mut q_zone = 0.0;
                     let mut q_other_exchange = 0.0;
@@ -3184,11 +3220,7 @@ impl ThermalSolver {
                         .filter(|&&(idx, _, _)| idx == zone_state_idx)
                         .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_base)))
                         .sum();
-                    let model = match active {
-                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                        None => &self.model,
-                    };
-                    let b_zz = model.b_eff()[(zone_state_idx, zone_input_idx)];
+                    let b_zz = b_eff[(zone_state_idx, zone_input_idx)];
                     let direct_input_w =
                         u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
                     let terms_w = direct_input_w + exchange_w + coupled_w;
@@ -3197,10 +3229,13 @@ impl ThermalSolver {
                 if self.doorway_operator_active {
                     residual -= scale * doorway_response;
                 }
-                self.zone_balance_residual_buf.push((zone, residual));
-            }
-            for &(zone, residual) in &self.zone_balance_residual_buf {
-                if let Ok(index) = self
+                if single_by_zone {
+                    if self.component_gains.by_zone[0].0 == zone {
+                        self.component_gains.by_zone[0]
+                            .1
+                            .zone_air_balance_residual_w = residual;
+                    }
+                } else if let Ok(index) = self
                     .component_gains
                     .by_zone
                     .binary_search_by_key(&zone, |(z, _)| *z)
@@ -3209,7 +3244,7 @@ impl ThermalSolver {
                         .1
                         .zone_air_balance_residual_w = residual;
                 }
-                if zone == self.config.indoor_zone_id {
+                if zone == indoor_zone {
                     self.component_gains.zone_air_balance_residual_w = residual;
                 }
             }
@@ -3420,7 +3455,10 @@ impl ThermalSolver {
         self.input_phase = ThermalInputPhase::Integrated;
 
         self.last_u.copy_from(&u);
-        self.last_coupling.clone_from(&self.coupling_buf);
+        self.last_coupling.clear();
+        for &coupling in &self.coupling_buf {
+            self.last_coupling.push(coupling);
+        }
         if self.config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
             match self.last_diag_coupling.as_mut() {
                 Some(diag) => diag.clone_from(&self.diag_coupling_buf),
@@ -3430,9 +3468,13 @@ impl ThermalSolver {
             self.last_diag_coupling = None;
         }
         self.u_buf = u;
-        self.commit_doorway_sensible_flows();
-        self.apply_doorway_zone_gains();
-        self.recompute_multi_zone_aggregate_gains();
+        if !self.doorway_connections.is_empty() {
+            self.commit_doorway_sensible_flows();
+            self.apply_doorway_zone_gains();
+        }
+        if self.is_multi_zone() {
+            self.recompute_multi_zone_aggregate_gains();
+        }
 
         let y_next = std::mem::replace(&mut self.y_buf, DVector::zeros(0));
         self.format_domain_update(&y_next, latent_by_zone, out);
@@ -3958,7 +4000,9 @@ impl ThermalSolver {
             live.mass_flow_kg_s = save.mass_flow_kg_s;
             live.sensible_conductance_w_k = save.sensible_conductance_w_k;
         }
-        self.invalidate_doorway_operator();
+        if !self.doorway_connections.is_empty() {
+            self.invalidate_doorway_operator();
+        }
         self.non_port_zone_input_buf.clear();
         self.non_hvac_port_input_buf.fill(0.0);
         self.raw_coupling_buf.clear();

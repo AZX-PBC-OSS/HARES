@@ -238,6 +238,7 @@ impl AirflowIdentity {
         clippy::too_many_arguments,
         reason = "the arguments are the cache identity's complete runtime key"
     )]
+    #[inline]
     fn matches(
         &self,
         config: &ThermalSolverConfig,
@@ -259,22 +260,24 @@ impl AirflowIdentity {
             && f64_cache_eq(self.wind_dir_deg, env.weather.wind_dir_deg)
             && self.natural_ventilation_available == env.unavailable_periods.natural_ventilation
             && option_f64_cache_eq(self.scheduled_flow_m3_s, scheduled_flow_m3_s)
-            && self.zone_scheduled_flows_m3_s.len() == zone_scheduled_flows_m3_s.len()
-            && self
-                .zone_scheduled_flows_m3_s
-                .iter()
-                .zip(zone_scheduled_flows_m3_s)
-                .all(|((a_zone, a_flow), (b_zone, b_flow))| {
-                    a_zone == b_zone && f64_cache_eq(*a_flow, *b_flow)
-                })
-            && self.zone_flows_m3_s.len() == config.ventilation.zone_flow_m3_s.len()
-            && self.zone_flows_m3_s.iter().all(|(zone, flow)| {
-                config
-                    .ventilation
-                    .zone_flow_m3_s
-                    .get(zone)
-                    .is_some_and(|current| f64_cache_eq(*current, *flow))
-            })
+            && (self.zone_scheduled_flows_m3_s.is_empty() && zone_scheduled_flows_m3_s.is_empty()
+                || self.zone_scheduled_flows_m3_s.len() == zone_scheduled_flows_m3_s.len()
+                    && self
+                        .zone_scheduled_flows_m3_s
+                        .iter()
+                        .zip(zone_scheduled_flows_m3_s)
+                        .all(|((a_zone, a_flow), (b_zone, b_flow))| {
+                            a_zone == b_zone && f64_cache_eq(*a_flow, *b_flow)
+                        }))
+            && (self.zone_flows_m3_s.is_empty() && config.ventilation.zone_flow_m3_s.is_empty()
+                || self.zone_flows_m3_s.len() == config.ventilation.zone_flow_m3_s.len()
+                    && self.zone_flows_m3_s.iter().all(|(zone, flow)| {
+                        config
+                            .ventilation
+                            .zone_flow_m3_s
+                            .get(zone)
+                            .is_some_and(|current| f64_cache_eq(*current, *flow))
+                    }))
             && self.hvac_active == Self::hvac_bit(config, hvac_active)
             && self.close_windows_for_hvac == close_windows_for_hvac
             && option_f64_cache_eq(self.nv_schedule_fraction, nv_schedule_fraction)
@@ -322,18 +325,22 @@ impl AirflowIdentity {
         self.wind_dir_deg = env.weather.wind_dir_deg;
         self.natural_ventilation_available = env.unavailable_periods.natural_ventilation;
         self.scheduled_flow_m3_s = scheduled_flow_m3_s;
-        self.zone_scheduled_flows_m3_s.clear();
-        self.zone_scheduled_flows_m3_s
-            .extend_from_slice(zone_scheduled_flows_m3_s);
-        self.zone_flows_m3_s.clear();
-        self.zone_flows_m3_s.extend(
-            config
-                .ventilation
-                .zone_flow_m3_s
-                .iter()
-                .map(|(&zone, &flow)| (zone, flow)),
-        );
-        self.zone_flows_m3_s.sort_unstable_by_key(|(zone, _)| *zone);
+        if !zone_scheduled_flows_m3_s.is_empty() || !self.zone_scheduled_flows_m3_s.is_empty() {
+            self.zone_scheduled_flows_m3_s.clear();
+            self.zone_scheduled_flows_m3_s
+                .extend_from_slice(zone_scheduled_flows_m3_s);
+        }
+        if !config.ventilation.zone_flow_m3_s.is_empty() || !self.zone_flows_m3_s.is_empty() {
+            self.zone_flows_m3_s.clear();
+            self.zone_flows_m3_s.extend(
+                config
+                    .ventilation
+                    .zone_flow_m3_s
+                    .iter()
+                    .map(|(&zone, &flow)| (zone, flow)),
+            );
+            self.zone_flows_m3_s.sort_unstable_by_key(|(zone, _)| *zone);
+        }
         self.hvac_active = Self::hvac_bit(config, hvac_active);
         self.close_windows_for_hvac = close_windows_for_hvac;
         self.nv_schedule_fraction = nv_schedule_fraction;

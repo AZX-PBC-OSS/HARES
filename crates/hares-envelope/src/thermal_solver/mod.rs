@@ -473,12 +473,6 @@ impl Clone for ValidationScratch {
 #[derive(Debug)]
 struct CloneScratch<T>(T);
 
-impl<T> CloneScratch<T> {
-    fn into_inner(self) -> T {
-        self.0
-    }
-}
-
 impl<T: Default> Default for CloneScratch<T> {
     fn default() -> Self {
         Self(T::default())
@@ -837,8 +831,9 @@ pub struct ThermalSolver {
     natural_ventilation_open_fraction_override: Option<f64>,
     /// Pre-allocated scratch buffer for per-zone infiltration gains; swapped into component_gains.
     infiltration_by_zone_buf: Vec<(ZoneId, f64)>,
-    /// Pre-allocated scratch buffer for per-zone envelope gains; swapped into
-    /// `component_gains.by_zone` each step.
+    /// Per-zone envelope-gain scratch populated with the window/roster buffers
+    /// for clone-restored solvers; `build_input_vector` updates
+    /// `component_gains.by_zone` in place every step.
     by_zone_gains_buf: CloneScratch<Vec<(ZoneId, ZoneEnvelopeGains)>>,
     /// Pre-allocated buffer for solar distribution absorbed values.
     solar_absorbed_buf: Vec<f64>,
@@ -909,9 +904,6 @@ pub struct ThermalSolver {
     /// Per-model-variant per-zone exchange rows, sorted by zone id:
     /// variant 0 is the base model, variant i+1 its flow-model variant.
     zone_exchange_rows: Arc<Vec<Vec<(ZoneId, ZoneExchangeRow)>>>,
-    /// Reusable per-zone air heat-balance residuals for one step, sorted by
-    /// zone id, published into `component_gains.by_zone` after the loop.
-    zone_balance_residual_buf: CloneScratch<Vec<(ZoneId, f64)>>,
     /// `surface_id` → slot in `env.weather.solar_irradiance`, first-wins on
     /// duplicate ids. Rebuilt by [`Self::refresh_solar_slot_map`] only when
     /// the incoming surface-id sequence changes; capacity is retained across
@@ -4047,9 +4039,6 @@ impl ThermalSolver {
             zone_air_stored_w: HashMap::with_capacity(n_zones_for_latent),
             zone_temps_output_indices,
             zone_energy_residuals_buf: Vec::with_capacity(zone_energy_balance_specs.len()),
-            zone_balance_residual_buf: CloneScratch::from(Vec::with_capacity(
-                zone_energy_balance_specs.len(),
-            )),
             zone_energy_balance_specs,
             zone_coupling_indices,
             zone_sensible_columns,
@@ -4258,6 +4247,7 @@ impl ThermalSolver {
     /// variant and coupling list. Zero allocation, fail-closed: the cache
     /// token is cleared before every factor attempt so a failed factorization
     /// cannot leave stale validity behind.
+    #[inline(always)]
     fn factor_woodbury_couplings(
         &mut self,
         use_last_coupling: bool,
@@ -4538,8 +4528,6 @@ impl ThermalSolver {
             CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
         self.window_through_glass_by_zone_buf =
             CloneScratch::from(zone_ids.iter().map(|&zone| (zone, 0.0)).collect::<Vec<_>>());
-        self.zone_balance_residual_buf =
-            CloneScratch::from(Vec::with_capacity(self.zone_energy_balance_specs.len()));
     }
 
     /// Builds the legacy diagonal tuple list combining the column couplings
@@ -4597,29 +4585,24 @@ impl ThermalSolver {
     /// Run-path checks surfaced here (air density screen) are unconditional
     /// typed errors.
     /// Restores zone-indexed scratch buffers cloned without their allocations.
+    /// Construction and snapshot restore always populate all three buffers
+    /// together, so one check is the sentinel for the whole set.
+    #[inline(always)]
     fn ensure_zone_scratch(&mut self, env: &EnvironmentState) {
-        if self.by_zone_gains_buf.is_empty()
-            || self.window_solar_by_zone_buf.is_empty()
-            || self.window_through_glass_by_zone_buf.is_empty()
-        {
-            let mut zones: Vec<ZoneId> = env.zones.iter().map(|zone| zone.id).collect();
-            zones.sort_unstable();
-            if self.by_zone_gains_buf.is_empty() {
-                self.by_zone_gains_buf.extend(
-                    zones
-                        .iter()
-                        .map(|&zone| (zone, ZoneEnvelopeGains::default())),
-                );
-            }
-            if self.window_solar_by_zone_buf.is_empty() {
-                self.window_solar_by_zone_buf
-                    .extend(zones.iter().map(|&zone| (zone, 0.0)));
-            }
-            if self.window_through_glass_by_zone_buf.is_empty() {
-                self.window_through_glass_by_zone_buf
-                    .extend(zones.iter().map(|&zone| (zone, 0.0)));
-            }
+        if !self.by_zone_gains_buf.is_empty() {
+            return;
         }
+        let mut zones: Vec<ZoneId> = env.zones.iter().map(|zone| zone.id).collect();
+        zones.sort_unstable();
+        self.by_zone_gains_buf.extend(
+            zones
+                .iter()
+                .map(|&zone| (zone, ZoneEnvelopeGains::default())),
+        );
+        self.window_solar_by_zone_buf
+            .extend(zones.iter().map(|&zone| (zone, 0.0)));
+        self.window_through_glass_by_zone_buf
+            .extend(zones.iter().map(|&zone| (zone, 0.0)));
     }
 
     fn build_input_vector(
@@ -5035,44 +5018,84 @@ impl ThermalSolver {
             std::mem::take(&mut self.component_gains.infiltration_by_zone);
         let prev_interior_lwr_by_zone =
             std::mem::take(&mut self.component_gains.interior_lwr_by_zone);
-        let mut by_zone = std::mem::take(&mut self.by_zone_gains_buf).into_inner();
-        for (_, gains) in &mut by_zone {
+        let mut by_zone = std::mem::take(&mut self.component_gains.by_zone);
+        if by_zone.len() == 1 {
+            let zone = by_zone[0].0;
+            let gains = &mut by_zone[0].1;
             *gains = ZoneEnvelopeGains::default();
-        }
-        for coupling in &self.infiltration_buf {
-            if let Ok(index) = by_zone.binary_search_by_key(&coupling.zone, |(zone, _)| *zone) {
-                let gains = &mut by_zone[index].1;
-                gains.infiltration_w = coupling.q_infiltration_w;
-                gains.ventilation_w = coupling.q_forced_vent_w;
-                gains.natural_ventilation_w = coupling.q_natural_vent_w;
+            for coupling in &self.infiltration_buf {
+                if coupling.zone == zone {
+                    gains.infiltration_w = coupling.q_infiltration_w;
+                    gains.ventilation_w = coupling.q_forced_vent_w;
+                    gains.natural_ventilation_w = coupling.q_natural_vent_w;
+                }
+            }
+            for &(source_zone, value) in &self.lwr_by_zone_buf {
+                if source_zone == zone {
+                    gains.interior_lwr_w = value;
+                }
+            }
+            if !self.config.window_properties.is_empty() {
+                for &(source_zone, value) in &self.window_solar_by_zone_buf {
+                    if source_zone == zone {
+                        gains.window_injected_w = value;
+                    }
+                }
+                for &(source_zone, value) in &self.window_through_glass_by_zone_buf {
+                    if source_zone == zone {
+                        gains.window_solar_w = value;
+                    }
+                }
+            }
+            for acc in &ports.thermal {
+                if acc.zone == zone {
+                    gains.hvac_heating_w = acc.sensible_for_category(ThermalCategory::HvacHeating);
+                    gains.hvac_cooling_w = acc.sensible_for_category(ThermalCategory::HvacCooling);
+                    gains.internal_gain_w = acc
+                        .sensible_for_category(ThermalCategory::InternalGain)
+                        + acc.radiant_for_category(ThermalCategory::InternalGain)
+                        + acc.shortwave_gain_w;
+                }
+            }
+        } else {
+            for (_, gains) in &mut by_zone {
+                *gains = ZoneEnvelopeGains::default();
+            }
+            for coupling in &self.infiltration_buf {
+                if let Ok(index) = by_zone.binary_search_by_key(&coupling.zone, |(zone, _)| *zone) {
+                    let gains = &mut by_zone[index].1;
+                    gains.infiltration_w = coupling.q_infiltration_w;
+                    gains.ventilation_w = coupling.q_forced_vent_w;
+                    gains.natural_ventilation_w = coupling.q_natural_vent_w;
+                }
+            }
+            for &(zone, value) in &self.lwr_by_zone_buf {
+                if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
+                    by_zone[index].1.interior_lwr_w = value;
+                }
+            }
+            for &(zone, value) in &self.window_solar_by_zone_buf {
+                if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
+                    by_zone[index].1.window_injected_w = value;
+                }
+            }
+            for &(zone, value) in &self.window_through_glass_by_zone_buf {
+                if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
+                    by_zone[index].1.window_solar_w = value;
+                }
+            }
+            for acc in &ports.thermal {
+                if let Ok(index) = by_zone.binary_search_by_key(&acc.zone, |(zone, _)| *zone) {
+                    let gains = &mut by_zone[index].1;
+                    gains.hvac_heating_w = acc.sensible_for_category(ThermalCategory::HvacHeating);
+                    gains.hvac_cooling_w = acc.sensible_for_category(ThermalCategory::HvacCooling);
+                    gains.internal_gain_w = acc
+                        .sensible_for_category(ThermalCategory::InternalGain)
+                        + acc.radiant_for_category(ThermalCategory::InternalGain)
+                        + acc.shortwave_gain_w;
+                }
             }
         }
-        for &(zone, value) in &self.lwr_by_zone_buf {
-            if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
-                by_zone[index].1.interior_lwr_w = value;
-            }
-        }
-        for &(zone, value) in &self.window_solar_by_zone_buf {
-            if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
-                by_zone[index].1.window_injected_w = value;
-            }
-        }
-        for &(zone, value) in &self.window_through_glass_by_zone_buf {
-            if let Ok(index) = by_zone.binary_search_by_key(&zone, |(zone, _)| *zone) {
-                by_zone[index].1.window_solar_w = value;
-            }
-        }
-        for acc in &ports.thermal {
-            if let Ok(index) = by_zone.binary_search_by_key(&acc.zone, |(zone, _)| *zone) {
-                let gains = &mut by_zone[index].1;
-                gains.hvac_heating_w = acc.sensible_for_category(ThermalCategory::HvacHeating);
-                gains.hvac_cooling_w = acc.sensible_for_category(ThermalCategory::HvacCooling);
-                gains.internal_gain_w = acc.sensible_for_category(ThermalCategory::InternalGain)
-                    + acc.radiant_for_category(ThermalCategory::InternalGain)
-                    + acc.shortwave_gain_w;
-            }
-        }
-        let prev_by_zone = std::mem::take(&mut self.component_gains.by_zone);
         #[cfg(any(debug_assertions, feature = "observe_detailed"))]
         let (ext_surface_diag, int_surface_diag, window_solar_diag) = {
             let ext = std::mem::take(&mut self.component_gains.ext_surface_diag);
@@ -5203,7 +5226,6 @@ impl ThermalSolver {
 
         self.infiltration_by_zone_buf = prev_infiltration_by_zone;
         self.lwr_by_zone_buf = prev_interior_lwr_by_zone;
-        self.by_zone_gains_buf = CloneScratch::from(prev_by_zone);
 
         Ok((u, latent_by_zone))
     }
@@ -5277,7 +5299,13 @@ impl ThermalSolver {
                 }
             }
         }
-        self.publish_interzone_exchanges(out);
+        if self.doorway_connections.is_empty() {
+            if !out.interzone_exchanges.is_empty() {
+                out.interzone_exchanges.clear();
+            }
+        } else {
+            self.publish_interzone_exchanges(out);
+        }
     }
 
     /// Rebuilds the `surface_id` → irradiance-slot lookup and re-resolves the
@@ -5419,20 +5447,29 @@ impl ThermalSolver {
         latent_by_zone: &mut ZoneLatentLoads,
     ) -> std::result::Result<(f64, bool), HaresError> {
         let scheduled_flow = selected_scheduled_flow_m3_s(&self.config, env);
-        let zone_scheduled_flows = selected_zone_scheduled_flows_m3_s(
-            &self.config,
-            env,
-            &mut self.zone_scheduled_flows_buf,
-        );
+        let zone_scheduled_flows_ok = if self.config.ventilation.zone_flow_schedule_cols.is_empty()
+        {
+            if !self.zone_scheduled_flows_buf.is_empty() {
+                self.zone_scheduled_flows_buf.clear();
+            }
+            true
+        } else {
+            selected_zone_scheduled_flows_m3_s(
+                &self.config,
+                env,
+                &mut self.zone_scheduled_flows_buf,
+            )
+            .is_ok()
+        };
         let nv_override = self.natural_ventilation_open_fraction_override;
         let nv_schedule_fraction = natural_ventilation_control::selected_nv_schedule_fraction(
             &self.config,
             env,
             nv_override,
         );
-        if let (Ok(flow), Ok(()), Ok(nv_fraction)) = (
+        if let (Ok(flow), true, Ok(nv_fraction)) = (
             &scheduled_flow,
-            &zone_scheduled_flows,
+            zone_scheduled_flows_ok,
             &nv_schedule_fraction,
         ) && self.airflow_cache.matches_with_zone_flows(
             &self.config,
@@ -5454,7 +5491,7 @@ impl ThermalSolver {
             return Ok((rho, true));
         }
         self.last_prepared_air_density_kg_m3 = None;
-        let rho = if zone_scheduled_flows.is_ok() {
+        let rho = if zone_scheduled_flows_ok {
             apply_infiltration_and_ventilation_with_zone_flows(
                 &self.config,
                 env,
@@ -5484,9 +5521,11 @@ impl ThermalSolver {
         {
             self.airflow_computations += 1;
         }
-        if let (Ok(flow), Ok(()), Ok(nv_fraction)) =
-            (scheduled_flow, zone_scheduled_flows, nv_schedule_fraction)
-        {
+        if let (Ok(flow), true, Ok(nv_fraction)) = (
+            scheduled_flow,
+            zone_scheduled_flows_ok,
+            nv_schedule_fraction,
+        ) {
             self.airflow_cache.store_with_zone_flows(
                 &self.config,
                 env,
