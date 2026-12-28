@@ -11,7 +11,7 @@ mod duct_sealing;
 pub use checkpointing::PreparedDwellingRestore;
 pub(crate) mod conversions;
 mod dispatcher;
-mod envelope_lut;
+pub(crate) mod envelope_lut;
 mod live_spec;
 mod loop_allocator;
 mod premise_zip;
@@ -132,8 +132,8 @@ use crate::health::{RejectionGate, RunHealth};
 use crate::invariants::InvariantChecker;
 use crate::invariants::check_basement_lighting_foundation;
 use crate::observation::{
-    HeatFlowChannel, MissingFieldPolicy, ObservationKind, ObservationPlan, ObservationSource,
-    ObservationSurface, SetpointSide, fractional_hour,
+    AS_ASSEMBLED_THERMAL_EPOCH, HeatFlowChannel, MissingFieldPolicy, ObservationKind,
+    ObservationPlan, ObservationSource, ObservationSurface, SetpointSide, fractional_hour,
 };
 use crate::result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,
@@ -6430,7 +6430,9 @@ impl Dwelling {
             actors: actor_channels.into_iter().collect(),
         };
         let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
-        ObservationPlan::from_surface(&surface, &refs, warned, policy)
+        // A dwelling's plan is resolved against its as-assembled topology;
+        // post-integration replaces this with the live dwelling's epoch.
+        ObservationPlan::from_surface(&surface, &refs, warned, policy, AS_ASSEMBLED_THERMAL_EPOCH)
     }
 
     /// Writes the planned observation into `out`, allocation-free: the

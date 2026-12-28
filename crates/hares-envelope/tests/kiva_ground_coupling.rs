@@ -195,6 +195,7 @@ fn build_solver_with_face_and_tarp(
         exterior: ExteriorTarget::Ground,
         material_layers,
         precomputed_rc: Vec::new(),
+        exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: fallback_r,
         r_film_interior_m2_k_w: if per_step_tarp { 1.0 } else { 0.12 },
         r_film_exterior_m2_k_w: 0.0,

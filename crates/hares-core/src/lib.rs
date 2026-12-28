@@ -24,6 +24,7 @@ pub mod clock;
 pub mod diagnostics;
 pub mod dwelling;
 pub mod engine;
+pub mod envelope_retrofit;
 pub mod environment;
 pub mod health;
 pub mod input_schema;

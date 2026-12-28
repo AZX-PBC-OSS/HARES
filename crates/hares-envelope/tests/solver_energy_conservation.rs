@@ -1188,6 +1188,7 @@ fn massless_window_direct_external_path_closes_energy_accounts() {
         exterior: ExteriorTarget::Outdoor,
         material_layers: Vec::new(),
         precomputed_rc: Vec::<PrecomputedRCLayer>::new(),
+        exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: 0.5,
         r_film_interior_m2_k_w: 0.12,
         r_film_exterior_m2_k_w: 0.03,

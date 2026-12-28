@@ -568,3 +568,319 @@ fn actor_channel_compile_warns_once_per_fleet_batch() {
         "bare actor-telemetry resolution warns once per batch compile, got {bare_warnings}:\n{logs}"
     );
 }
+
+/// A roster pairing the plain base home with the basement-and-garage
+/// home, so the two shells assemble different RC mass-node topologies.
+fn mixed_topology_fleet(dir: &Path) -> SteppableFleet {
+    let homes = vec![
+        roster_home(dir, fixture_hpxml_path(), 1, None),
+        roster_home(
+            dir,
+            sample_fixtures().join("base-foundation-basement-garage.xml"),
+            2,
+            None,
+        ),
+    ];
+    steppable_roster(dir, homes)
+}
+
+/// An RC mass-node id the roster's second home carries and its first does
+/// not: the fixture pair's shells assemble different topologies, so a
+/// field over this id binds on one home and placeholder-resolves on its
+/// sibling. The assertion doubles as the fixture-sanity precondition for
+/// both heterogeneous-topology tests.
+fn discriminating_mass_node(fleet: &SteppableFleet) -> u32 {
+    let first_home_nodes: std::collections::HashSet<_> = fleet.dwellings[0]
+        .thermal_solver()
+        .mass_node_ids()
+        .into_iter()
+        .collect();
+    fleet.dwellings[1]
+        .thermal_solver()
+        .mass_node_ids()
+        .into_iter()
+        .find(|id| !first_home_nodes.contains(id))
+        .expect("the fixture pair must differ in mass-node topology")
+        .0
+}
+
+fn mass_node_field(id: u32) -> String {
+    format!("mass_node_temp[{id}]")
+}
+
+/// A fleet plan over zone and power channels binds no mass node on any
+/// home: no thermal epoch is stamped, the guard reports absent, and the
+/// plan passes the fleet check at every topology age.
+#[test]
+fn fleet_plan_without_mass_node_channels_needs_no_thermal_epoch_guard() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = plain_roster_fleet(dir.path());
+    let fields: Vec<String> = ["zone_temp[Indoor]", "total_power_w"]
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect();
+
+    let plan = fleet
+        .observation_plan(&fields)
+        .expect("the channels resolve on every home");
+    assert!(!plan.has_thermal_epoch_guard());
+    assert_eq!(
+        plan.required_thermal_epochs(),
+        vec![None, None],
+        "no home's plan binds a mass node, so none stamps an epoch"
+    );
+    for currents in [[0_u64, 0].as_slice(), &[0, 42], &[7, 7]] {
+        plan.check_thermal_epochs(currents)
+            .expect("a mass-free fleet plan is epoch-independent");
+    }
+
+    // Restamping a mass-free fleet plan still stamps nothing: there is no
+    // binding an envelope patch could invalidate.
+    let stamped = plan
+        .with_thermal_epochs(&[3, 3])
+        .expect("one entry per home");
+    assert_eq!(stamped.required_thermal_epochs(), vec![None, None]);
+    stamped
+        .check_thermal_epochs(&[100, 0])
+        .expect("the restamped mass-free plan stays epoch-independent");
+}
+
+/// The thermal epoch slices must hold one entry per dwelling, in fleet
+/// order, on both the restamp and the check.
+#[test]
+fn fleet_thermal_epoch_slices_must_match_the_roster_length() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = plain_roster_fleet(dir.path());
+    let fields: Vec<String> = ["zone_temp[Indoor]"]
+        .iter()
+        .map(|field| (*field).to_string())
+        .collect();
+    let plan = fleet
+        .observation_plan(&fields)
+        .expect("the channel resolves on every home");
+
+    let err = plan
+        .check_thermal_epochs(&[0])
+        .expect_err("a short current-epoch slice must fail closed");
+    assert!(
+        matches!(
+            err,
+            FleetError::ObservationThermalEpochLength {
+                expected: 2,
+                got: 1
+            }
+        ),
+        "the error is a structured fleet length error: {err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("1 entries") && message.contains("2 dwelling plans"),
+        "the error names both counts: {message}"
+    );
+
+    let err = plan
+        .with_thermal_epochs(&[0, 0, 0])
+        .expect_err("a long restamp slice must fail closed");
+    assert!(
+        matches!(
+            err,
+            FleetError::ObservationThermalEpochLength {
+                expected: 2,
+                got: 3
+            }
+        ),
+        "the restamp length error is structured: {err}"
+    );
+    assert!(
+        err.to_string().contains("3 entries"),
+        "the error names the restamp slice length: {err}"
+    );
+}
+
+/// The guard is selective per home: under `MissingFieldPolicy::NaN` a
+/// mass-node field the shell does not carry placeholder-resolves and
+/// stamps nothing, while the sibling whose shell carries the node binds
+/// it and fails closed when its topology advances, naming its fleet
+/// index.
+#[test]
+fn thermal_epoch_guard_tracks_only_mass_node_bound_dwellings() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = mixed_topology_fleet(dir.path());
+    let discriminating = discriminating_mass_node(&fleet);
+
+    let fields: Vec<String> = vec!["total_power_w".to_string(), mass_node_field(discriminating)];
+    let plan = fleet
+        .observation_plan(&fields)
+        .expect("the node resolves on the basement-and-garage home");
+
+    // A fresh compile stamps the as-assembled epoch 0, and only on the
+    // home whose shell actually binds the node.
+    assert_eq!(plan.required_thermal_epochs(), vec![None, Some(0)]);
+    assert!(plan.has_thermal_epoch_guard());
+    let batch = plan.batch();
+    assert!(
+        !batch.dwelling_plans()[0].binds_mass_node_temp()
+            && batch.dwelling_plans()[1].binds_mass_node_temp(),
+        "only the second home's shell carries the node"
+    );
+    assert_eq!(
+        batch.dwelling_plans()[0]
+            .field_bindings()
+            .collect::<Vec<_>>(),
+        vec![FieldBinding::Bound, FieldBinding::Missing],
+        "the node is absent from the first home, so its field placeholder-resolves"
+    );
+
+    // Advancing only the unbound home's epoch keeps the fleet plan valid.
+    plan.check_thermal_epochs(&[5, 0])
+        .expect("the unbound home's plan is epoch-independent");
+
+    let err = plan
+        .check_thermal_epochs(&[5, 5])
+        .expect_err("the bound home must fail closed once its topology advances");
+    assert!(
+        matches!(
+            err,
+            FleetError::ObservationThermalEpochMismatch {
+                index: 1,
+                bldg_id: 2,
+                required_epoch: 0,
+                current_epoch: 5,
+            }
+        ),
+        "the error is a structured fleet epoch mismatch: {err}"
+    );
+    let message = err.to_string();
+    assert!(
+        message.contains("dwelling 2 at index 1")
+            && message.contains("thermal epoch 0")
+            && message.contains("epoch 5"),
+        "the error names the dwelling and both epochs: {message}"
+    );
+
+    // Restamping records the rebound: the bound home adopts the new
+    // epoch, the unbound one stays unstamped and passes at any age.
+    let stamped = plan
+        .with_thermal_epochs(&[9, 9])
+        .expect("one entry per home");
+    assert_eq!(stamped.required_thermal_epochs(), vec![None, Some(9)]);
+    assert_eq!(stamped.fleet_id(), fleet.fleet_id());
+    assert_eq!(stamped.batch().fields(), fields.as_slice());
+    stamped
+        .check_fleet(&fleet)
+        .expect("restamping preserves the plan's fleet identity");
+    stamped
+        .check_thermal_epochs(&[100, 9])
+        .expect("the unbound home advances arbitrarily");
+    let err = stamped
+        .check_thermal_epochs(&[100, 100])
+        .expect_err("the rebound epoch is enforced fail-closed");
+    assert!(
+        err.to_string().contains("dwelling 2 at index 1")
+            && err.to_string().contains("thermal epoch 9")
+            && err.to_string().contains("epoch 100"),
+        "the restamped mismatch still names the dwelling and both epochs: {err}"
+    );
+}
+
+/// The batch-level helpers mirror the fleet-level ones on the compiled
+/// layout itself.
+#[test]
+fn batch_plan_stamps_and_checks_thermal_epochs_selectively() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = mixed_topology_fleet(dir.path());
+    let discriminating = discriminating_mass_node(&fleet);
+    let fields: Vec<String> = vec!["total_power_w".to_string(), mass_node_field(discriminating)];
+
+    let batch = BatchObservationPlan::compile(&fleet.dwellings, &fields)
+        .expect("the node resolves on the basement-and-garage home");
+    assert_eq!(batch.required_thermal_epochs(), vec![None, Some(0)]);
+    assert!(batch.has_thermal_epoch_guard());
+
+    let err = batch
+        .clone()
+        .with_thermal_epochs(&[2])
+        .expect_err("a short restamp slice must fail closed");
+    assert!(
+        err.to_string().contains("1 entries") && err.to_string().contains("2 dwelling plans"),
+        "the error names both counts: {err}"
+    );
+
+    let stamped = batch
+        .with_thermal_epochs(&[2, 2])
+        .expect("one entry per dwelling");
+    stamped
+        .check_thermal_epochs(&[8, 2])
+        .expect("the unbound dwelling advances arbitrarily");
+    let err = stamped
+        .check_thermal_epochs(&[8, 8])
+        .expect_err("the bound dwelling must fail closed");
+    assert!(
+        err.to_string().contains("dwelling 2 at index 1")
+            && err.to_string().contains("thermal epoch 2")
+            && err.to_string().contains("epoch 8"),
+        "the error names the dwelling and both epochs: {err}"
+    );
+}
+
+#[test]
+fn check_thermal_epochs_mismatch_identifies_bldg_id_and_roster_index() {
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = mixed_topology_fleet(dir.path());
+    let discriminating = discriminating_mass_node(&fleet);
+    let fields: Vec<String> = vec!["total_power_w".to_string(), mass_node_field(discriminating)];
+
+    let plan = fleet
+        .observation_plan(&fields)
+        .expect("the node resolves on the second home (bldg_id 2 at index 1)");
+    let err = plan
+        .check_thermal_epochs(&[5, 5])
+        .expect_err("advancing the bound home's epoch must fail closed");
+    let message = err.to_string();
+    assert!(
+        matches!(
+            err,
+            FleetError::ObservationThermalEpochMismatch {
+                index: 1,
+                bldg_id: 2,
+                required_epoch: 0,
+                current_epoch: 5,
+            }
+        ),
+        "fleet epoch mismatch must be a structured fleet error: {err}"
+    );
+    assert!(
+        message.contains("dwelling 2 at index 1")
+            && message.contains("thermal epoch 0")
+            && message.contains("epoch 5"),
+        "fleet epoch mismatch must identify the dwelling by bldg_id and roster index: {message}"
+    );
+}
+
+#[test]
+fn thermal_epoch_guard_errors_propagate_through_fleet_result() {
+    fn guard_like(plan: &FleetObservationPlan, epochs: &[u64]) -> crate::fleet::Result<()> {
+        plan.check_thermal_epochs(epochs)?;
+        Ok(())
+    }
+
+    let _exclusive = exclusive();
+    let dir = tempdir().expect("temp dir");
+    let fleet = mixed_topology_fleet(dir.path());
+    let discriminating = discriminating_mass_node(&fleet);
+    let fields: Vec<String> = vec!["total_power_w".to_string(), mass_node_field(discriminating)];
+    let plan = fleet
+        .observation_plan(&fields)
+        .expect("the node resolves on the second home");
+    guard_like(&plan, &[0, 0]).expect("matching epochs propagate cleanly");
+    let err = guard_like(&plan, &[5, 5]).expect_err("mismatch propagates through ?");
+    assert!(
+        matches!(err, FleetError::ObservationThermalEpochMismatch { .. }),
+        "the propagated error keeps its fleet variant: {err}"
+    );
+}

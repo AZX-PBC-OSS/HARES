@@ -714,8 +714,11 @@ pub(crate) fn resolved_envelope(
 /// one is declared, else the row's own), the material layers' effective
 /// resistances (the framing correction the parallel-path method applies)
 /// when it took the material path, and a single layer carrying the
-/// fallback assembly R when no layer stack exists. Kiva-coupled slabs and
-/// below-grade foundation walls report their real construction layer stacks.
+/// fallback assembly R when no layer stack exists. A material boundary with
+/// `exterior_extra_r_m2_k_w > 0.0` reports that massless addition as a
+/// leading exterior layer while keeping `RValueSource::MaterialLayers`.
+/// Kiva-coupled slabs and below-grade foundation walls report their real
+/// construction layer stacks.
 fn resolved_layers(
     input: &BoundaryInput,
     same_zone: bool,
@@ -784,14 +787,19 @@ fn resolved_layers(
             source,
         ));
     };
-    let layers = plan
-        .layers
-        .iter()
-        .map(|l| ResolvedLayer {
-            r_m2k_w: l.thickness_m / l.conductivity_w_m_k,
-            c_j_m2k: l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m,
-        })
-        .collect();
+    let mut layers = Vec::with_capacity(
+        plan.layers.len() + usize::from(!same_zone && input.exterior_extra_r_m2_k_w > 0.0),
+    );
+    if !same_zone && input.exterior_extra_r_m2_k_w > 0.0 {
+        layers.push(ResolvedLayer {
+            r_m2k_w: input.exterior_extra_r_m2_k_w,
+            c_j_m2k: 0.0,
+        });
+    }
+    layers.extend(plan.layers.iter().map(|l| ResolvedLayer {
+        r_m2k_w: l.thickness_m / l.conductivity_w_m_k,
+        c_j_m2k: l.density_kg_m3 * l.specific_heat_j_kg_k * l.thickness_m,
+    }));
     Ok((layers, RValueSource::MaterialLayers))
 }
 
@@ -838,7 +846,9 @@ pub(crate) fn resolved_infiltration(
 
 #[cfg(test)]
 mod tests {
-    use super::{ResolvedLayer, resolved_envelope, resolved_layers, same_zone_kept_layers};
+    use super::{
+        RValueSource, ResolvedLayer, resolved_envelope, resolved_layers, same_zone_kept_layers,
+    };
     use hares_envelope::{BoundaryInput, ExteriorTarget, LayerInput};
 
     fn layer(r_m2k_w: f64, c_j_m2k: f64) -> ResolvedLayer {
@@ -1018,6 +1028,69 @@ mod tests {
     }
 
     #[test]
+    fn material_read_back_prepends_exterior_extra_r_for_band_limited_and_massless_layers() {
+        let material = |thickness_m, conductivity_w_m_k, density, specific_heat| LayerInput {
+            thickness_m,
+            conductivity_w_m_k,
+            density_kg_m3: density,
+            specific_heat_j_kg_k: specific_heat,
+            area_m2: 10.0,
+        };
+        let mut input = BoundaryInput {
+            area_m2: 10.0,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: vec![
+                material(1.0, 0.04, 12.0, 840.0),
+                material(0.10, 0.04, 0.0, 0.0),
+            ],
+            precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 1.25,
+            fallback_r_m2_k_w: 2.5,
+            r_film_interior_m2_k_w: 0.12,
+            r_film_exterior_m2_k_w: 0.03,
+            framing_factor: None,
+            interior_emissivity: 0.9,
+            exterior_emissivity: 0.9,
+            ground_driver: hares_envelope::GroundDriver::legacy_kusuda(0.0),
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        };
+
+        let (layers, source) = resolved_layers(
+            &input,
+            false,
+            &hares_input::hpxml::BoundaryType::Wall,
+            false,
+            false,
+            false,
+        )
+        .expect("material read-back resolves with exterior extra R");
+        assert_eq!(source, RValueSource::MaterialLayers);
+        assert_eq!(layers.len(), 3);
+        assert_eq!(layers[0].r_m2k_w.to_bits(), 1.25f64.to_bits());
+        assert_eq!(layers[0].c_j_m2k.to_bits(), 0.0f64.to_bits());
+        assert!((layers[1].r_m2k_w - 25.0).abs() < 1e-12);
+        assert!((layers[1].c_j_m2k - 12.0 * 840.0).abs() < 1e-9);
+        assert!((layers[2].r_m2k_w - 2.5).abs() < 1e-12);
+        assert_eq!(layers[2].c_j_m2k.to_bits(), 0.0f64.to_bits());
+
+        input.exterior_extra_r_m2_k_w = 0.0;
+        let (layers, source) = resolved_layers(
+            &input,
+            false,
+            &hares_input::hpxml::BoundaryType::Wall,
+            false,
+            false,
+            false,
+        )
+        .expect("material read-back resolves without exterior extra R");
+        assert_eq!(source, RValueSource::MaterialLayers);
+        assert_eq!(layers.len(), 2);
+    }
+
+    #[test]
     fn material_read_back_uses_the_area_weighted_cut() {
         let material = |thickness_m, density, specific_heat, area_m2| LayerInput {
             thickness_m,
@@ -1035,6 +1108,7 @@ mod tests {
                 material(1.0, 100.0, 50.0, 20.0),
             ],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 2.5,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: 0.03,

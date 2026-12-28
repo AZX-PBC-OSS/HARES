@@ -18481,6 +18481,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: vec![layer()],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: r_film_ext,

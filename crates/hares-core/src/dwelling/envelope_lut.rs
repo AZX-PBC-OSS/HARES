@@ -717,6 +717,7 @@ pub(crate) fn convert_building_boundaries_with_site(
             exterior,
             material_layers,
             precomputed_rc,
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: fallback_r,
             r_film_interior_m2_k_w: r_film_int,
             r_film_exterior_m2_k_w: r_film_ext,
@@ -814,7 +815,7 @@ impl BoundaryResistancePath {
 /// The combined OpenStudio-HPXML v1.9 standard air-film resistance
 /// [m^2*K/W] for one boundary, keyed by its actual boundary type, tilt,
 /// `FloorOrCeiling`, and exterior adjacency.
-fn standard_air_film_sum(
+pub(crate) fn standard_air_film_sum(
     bd: &hares_input::hpxml::Boundary,
     exterior_zone_type: &hares_input::hpxml::ZoneType,
 ) -> f64 {
@@ -888,13 +889,13 @@ fn validate_declared_r_above_standard_films(
 
 /// One slab boundary's resolved pure-SI ground inputs plus the horizontal
 /// edge-insulation placement the Kiva domain boundary needs.
-struct SlabGroundResolution {
-    input: SlabGroundInput,
+pub(crate) struct SlabGroundResolution {
+    pub(crate) input: SlabGroundInput,
     /// Real slab build-up resistance returned by the ISO kernel (whole-slab
     /// insulation, concrete and carpet), excluding the interior film.
-    r_floor_m2_k_w: f64,
-    exterior_horizontal_insulation: Option<SlabEdgeInsulation>,
-    under_slab_horizontal_insulation: Option<SlabEdgeInsulation>,
+    pub(crate) r_floor_m2_k_w: f64,
+    pub(crate) exterior_horizontal_insulation: Option<SlabEdgeInsulation>,
+    pub(crate) under_slab_horizontal_insulation: Option<SlabEdgeInsulation>,
 }
 
 /// Resolve one slab boundary's pure-SI [`SlabGroundInput`] from the parsed
@@ -906,7 +907,7 @@ struct SlabGroundResolution {
 /// is rejected fail-closed with the same field-specific validation the ISO
 /// oracle applies, and every declared field is validated through the ISO
 /// kernel so malformed geometry keeps its precise error.
-fn resolve_slab_ground_input(
+pub(crate) fn resolve_slab_ground_input(
     building: &Building,
     bd: &hares_input::hpxml::Boundary,
 ) -> std::result::Result<SlabGroundResolution, hares_physics::ground::SlabGroundError> {
@@ -1023,7 +1024,7 @@ fn slab_horizontal_edge_insulation_candidates(
 /// mass stays thermally coupled to the room. A dirt crawlspace floor
 /// (`slab_thickness_m == 0`) yields no capacitor, and carpet rides a massless
 /// interior layer.
-fn kiva_slab_layers(input: &SlabGroundInput) -> Vec<hares_envelope::PrecomputedRCLayer> {
+pub(crate) fn kiva_slab_layers(input: &SlabGroundInput) -> Vec<hares_envelope::PrecomputedRCLayer> {
     let mut layers = Vec::with_capacity(3);
     if input.whole_slab_insulation_r_m2_k_w > 0.0 {
         layers.push(hares_envelope::PrecomputedRCLayer {

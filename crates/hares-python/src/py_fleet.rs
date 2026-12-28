@@ -613,6 +613,8 @@ fn steppable_error_to_py_err(err: hares_fleet::FleetError) -> PyErr {
         | FleetError::UnresolvedObservationField { .. }
         | FleetError::ObservationPlanRejected { .. }
         | FleetError::PlanFleetMismatch { .. }
+        | FleetError::ObservationThermalEpochLength { .. }
+        | FleetError::ObservationThermalEpochMismatch { .. }
         | FleetError::BatchVoltageLength { .. }
         | FleetError::BatchActionLength { .. }
         | FleetError::BatchOutputLength { .. }
@@ -1942,6 +1944,22 @@ mod tests {
                     "PlanFleetMismatch",
                 ),
                 (
+                    hares_fleet::FleetError::ObservationThermalEpochLength {
+                        expected: 2,
+                        got: 1,
+                    },
+                    "ObservationThermalEpochLength",
+                ),
+                (
+                    hares_fleet::FleetError::ObservationThermalEpochMismatch {
+                        index: 1,
+                        bldg_id: 7,
+                        required_epoch: 0,
+                        current_epoch: 5,
+                    },
+                    "ObservationThermalEpochMismatch",
+                ),
+                (
                     hares_fleet::FleetError::BatchVoltageLength {
                         expected: 2,
                         got: 3,
@@ -1987,6 +2005,33 @@ mod tests {
             ] {
                 assert_maps_to::<PyValueError>(py, err, label);
             }
+
+            let epoch_length =
+                steppable_error_to_py_err(hares_fleet::FleetError::ObservationThermalEpochLength {
+                    expected: 2,
+                    got: 1,
+                });
+            let epoch_length_message = epoch_length.value(py).to_string();
+            assert!(
+                epoch_length_message.contains("1 entries")
+                    && epoch_length_message.contains("2 dwelling plans"),
+                "the message names both counts: {epoch_length_message}"
+            );
+            let epoch_mismatch = steppable_error_to_py_err(
+                hares_fleet::FleetError::ObservationThermalEpochMismatch {
+                    index: 1,
+                    bldg_id: 7,
+                    required_epoch: 0,
+                    current_epoch: 5,
+                },
+            );
+            let epoch_mismatch_message = epoch_mismatch.value(py).to_string();
+            assert!(
+                epoch_mismatch_message.contains("dwelling 7 at index 1")
+                    && epoch_mismatch_message.contains("thermal epoch 0")
+                    && epoch_mismatch_message.contains("epoch 5"),
+                "the message names bldg_id, index, and both epochs: {epoch_mismatch_message}"
+            );
 
             let telemetry = steppable_error_to_py_err(hares_fleet::FleetError::Telemetry {
                 bldg_id: 7,

@@ -707,6 +707,7 @@ mod tests {
             &fields,
             &mut warned,
             MissingFieldPolicy::Error,
+            crate::observation::AS_ASSEMBLED_THERMAL_EPOCH,
         )
         .expect("the new channels plan");
         assert_eq!(
@@ -859,6 +860,7 @@ mod tests {
             &["equipment_power[Battery]"],
             &mut warned,
             MissingFieldPolicy::Error,
+            crate::observation::AS_ASSEMBLED_THERMAL_EPOCH,
         )
         .expect("the equipment field resolves");
         assert!(
@@ -888,6 +890,7 @@ mod tests {
             &["ev_connected", "equipment_power[Absent]"],
             &mut warned,
             MissingFieldPolicy::NaN,
+            crate::observation::AS_ASSEMBLED_THERMAL_EPOCH,
         )
         .expect("the lenient policy resolves the absent bindings");
         assert_eq!(
@@ -925,6 +928,7 @@ mod tests {
                 &[field],
                 &mut warned,
                 MissingFieldPolicy::NaN,
+                crate::observation::AS_ASSEMBLED_THERMAL_EPOCH,
             )
             .err()
             .expect("an ambiguous alias is not an absent binding");
@@ -1396,8 +1400,30 @@ mod tests {
             &fields,
             &mut warned,
             MissingFieldPolicy::Error,
+            7,
         )
         .expect("plan resolves canonical ids");
+        assert!(plan.binds_mass_node_temp());
+        assert_eq!(plan.required_thermal_epoch(), Some(7));
+        plan.check_thermal_epoch(7)
+            .expect("the snapshot plan matches the epoch it was stamped at");
+        assert!(
+            plan.check_thermal_epoch(0).is_err(),
+            "a plan stamped with a rebuilt topology's epoch rejects the as-assembled epoch"
+        );
+        // A plan over channels no envelope patch can renumber stamps
+        // nothing.
+        let mut warned = ObservationWarnOnce::default();
+        let zone_only_plan = crate::observation::ObservationPlan::from_telemetry(
+            &t,
+            &["zone_temp[Indoor]"],
+            &mut warned,
+            MissingFieldPolicy::Error,
+            crate::observation::AS_ASSEMBLED_THERMAL_EPOCH,
+        )
+        .expect("zone-only plan resolves");
+        assert!(!zone_only_plan.binds_mass_node_temp());
+        assert_eq!(zone_only_plan.required_thermal_epoch(), None);
         let mut planned = vec![0.0; fields.len()];
         crate::observation::telemetry_observe_into(&t, &plan, &mut planned).expect("plan reads");
         for (a, b) in direct.iter().zip(&planned) {

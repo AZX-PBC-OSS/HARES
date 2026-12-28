@@ -21,10 +21,12 @@ use super::{FleetError, Result, SteppableFleet};
 
 /// One field list resolved against every dwelling of a fleet: the shared
 /// observation layout a batch step fills row by row.
+#[derive(Clone)]
 pub struct BatchObservationPlan {
     fields: Vec<String>,
     field_units: Vec<Unit>,
     dwelling_plans: Vec<ObservationPlan>,
+    dwelling_bldg_ids: Vec<i64>,
 }
 
 impl BatchObservationPlan {
@@ -52,6 +54,7 @@ impl BatchObservationPlan {
             return Err(FleetError::EmptyObservationPlanDwellings);
         }
         let mut dwelling_plans: Vec<ObservationPlan> = Vec::with_capacity(dwellings.len());
+        let mut dwelling_bldg_ids: Vec<i64> = Vec::with_capacity(dwellings.len());
         let mut resolved_anywhere = vec![false; fields.len()];
         let mut warned = hares_core::ObservationWarnOnce::default();
         for (index, dwelling) in dwellings.iter().enumerate() {
@@ -73,6 +76,7 @@ impl BatchObservationPlan {
                 );
             }
             dwelling_plans.push(plan);
+            dwelling_bldg_ids.push(dwelling.bldg_id);
         }
         if let Some(position) = resolved_anywhere.iter().position(|resolved| !resolved) {
             return Err(FleetError::UnresolvedObservationField {
@@ -84,6 +88,7 @@ impl BatchObservationPlan {
             fields: fields.to_vec(),
             field_units,
             dwelling_plans,
+            dwelling_bldg_ids,
         })
     }
 
@@ -117,6 +122,92 @@ impl BatchObservationPlan {
     #[must_use]
     pub fn dwelling_plans(&self) -> &[ObservationPlan] {
         &self.dwelling_plans
+    }
+
+    /// Whether at least one dwelling's plan carries a thermal-epoch
+    /// requirement: the condition that makes
+    /// [`Self::check_thermal_epochs`] able to reject an epoch mismatch. A
+    /// false guard means every plan passes any topology age for a
+    /// roster-length epoch slice, while a slice-length mismatch still fails
+    /// closed.
+    #[must_use]
+    pub fn has_thermal_epoch_guard(&self) -> bool {
+        self.dwelling_plans
+            .iter()
+            .any(|plan| plan.required_thermal_epoch().is_some())
+    }
+
+    /// Every dwelling plan's required thermal epoch, in fleet order:
+    /// `Some(epoch)` for a home whose plan binds a mass node, `None` for
+    /// a home whose plan reads only patch-independent channels.
+    #[must_use]
+    pub fn required_thermal_epochs(&self) -> Vec<Option<u64>> {
+        self.dwelling_plans
+            .iter()
+            .map(ObservationPlan::required_thermal_epoch)
+            .collect()
+    }
+
+    /// Restamps every dwelling plan's required thermal epoch metadata from
+    /// `thermal_epochs`, in fleet order, for plans freshly rebuilt or
+    /// re-resolved against a new topology. Restamping updates epoch metadata
+    /// only and never rebinds mass-node indices. Plans that bind no mass node
+    /// stay unstamped whatever their entry says.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::ObservationThermalEpochLength`] when `thermal_epochs`
+    /// does not hold one entry per dwelling, naming both counts.
+    pub fn with_thermal_epochs(mut self, thermal_epochs: &[u64]) -> Result<Self> {
+        if thermal_epochs.len() != self.dwelling_plans.len() {
+            return Err(FleetError::ObservationThermalEpochLength {
+                expected: self.dwelling_plans.len(),
+                got: thermal_epochs.len(),
+            });
+        }
+        self.dwelling_plans = self
+            .dwelling_plans
+            .into_iter()
+            .zip(thermal_epochs)
+            .map(|(plan, &epoch)| plan.with_thermal_epoch(epoch))
+            .collect();
+        Ok(self)
+    }
+
+    /// Fails closed when any mass-node-binding dwelling plan predates the
+    /// fleet's current thermal topology. `current_epochs` is indexed in
+    /// fleet order; homes whose plan binds no mass node pass at any
+    /// epoch, so an envelope patch that touched only other homes' shells
+    /// leaves those reads valid.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::ObservationThermalEpochLength`] when `current_epochs`
+    /// does not hold one entry per dwelling, naming both counts, or
+    /// [`FleetError::ObservationThermalEpochMismatch`] naming the mismatched
+    /// dwelling's `bldg_id`, roster index, required epoch, and current epoch.
+    pub fn check_thermal_epochs(&self, current_epochs: &[u64]) -> Result<()> {
+        if current_epochs.len() != self.dwelling_plans.len() {
+            return Err(FleetError::ObservationThermalEpochLength {
+                expected: self.dwelling_plans.len(),
+                got: current_epochs.len(),
+            });
+        }
+        for (index, (plan, &current)) in self.dwelling_plans.iter().zip(current_epochs).enumerate()
+        {
+            let Some(required) = plan.required_thermal_epoch() else {
+                continue;
+            };
+            if required != current {
+                return Err(FleetError::ObservationThermalEpochMismatch {
+                    index,
+                    bldg_id: self.dwelling_bldg_ids[index],
+                    required_epoch: required,
+                    current_epoch: current,
+                });
+            }
+        }
+        Ok(())
     }
 }
 
@@ -201,6 +292,50 @@ impl FleetObservationPlan {
                 fleet: fleet.fleet_id,
             })
         }
+    }
+
+    /// Whether at least one home's plan carries a thermal-epoch
+    /// requirement: the condition that makes the fleet epoch check able to
+    /// reject an epoch mismatch. A false guard still fails closed on a
+    /// slice-length mismatch.
+    #[must_use]
+    pub fn has_thermal_epoch_guard(&self) -> bool {
+        self.inner.has_thermal_epoch_guard()
+    }
+
+    /// Every home's plan's required thermal epoch, in fleet order.
+    #[must_use]
+    pub fn required_thermal_epochs(&self) -> Vec<Option<u64>> {
+        self.inner.required_thermal_epochs()
+    }
+
+    /// Restamps every home's plan's required thermal epoch metadata from
+    /// `thermal_epochs`, in fleet order; see
+    /// [`BatchObservationPlan::with_thermal_epochs`].
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::ObservationThermalEpochLength`] when `thermal_epochs`
+    /// does not hold one entry per dwelling, naming both counts.
+    pub fn with_thermal_epochs(self, thermal_epochs: &[u64]) -> Result<Self> {
+        Ok(Self {
+            fleet_id: self.fleet_id,
+            inner: Arc::new(Arc::unwrap_or_clone(self.inner).with_thermal_epochs(thermal_epochs)?),
+        })
+    }
+
+    /// Fails closed when any mass-node-binding home's plan predates its
+    /// current thermal topology; see
+    /// [`BatchObservationPlan::check_thermal_epochs`].
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::ObservationThermalEpochLength`] when `current_epochs`
+    /// does not hold one entry per dwelling, naming both counts, or
+    /// [`FleetError::ObservationThermalEpochMismatch`] naming the mismatched
+    /// dwelling's `bldg_id`, roster index, and epochs.
+    pub fn check_thermal_epochs(&self, current_epochs: &[u64]) -> Result<()> {
+        self.inner.check_thermal_epochs(current_epochs)
     }
 }
 

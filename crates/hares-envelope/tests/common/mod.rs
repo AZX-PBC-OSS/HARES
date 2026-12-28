@@ -180,6 +180,7 @@ pub fn floor_buoyancy_solver_with_window_column(
                 capacitance_kj_m2_k: 5.0,
             },
         ],
+        exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: 2.5,
         r_film_interior_m2_k_w: r_film_int,
         r_film_exterior_m2_k_w: 0.0,
