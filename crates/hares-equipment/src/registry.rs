@@ -158,6 +158,8 @@ pub const CANONICAL_EQUIPMENT_NAMES: &[&str] = &[
     "WSHP Cooler",
     // HVAC – ideal
     "Ideal HVAC",
+    // HVAC - multi-head / VRF
+    "Multi Head Mini Split",
     // Water heaters
     "Gas Water Heater",
     "Resistance Water Heater",
@@ -246,6 +248,7 @@ impl EquipmentRegistry {
         crate::hvac::dehumidifier::register_with_registry(&mut registry);
         crate::hvac::heat_pump::register_with_registry(&mut registry);
         crate::hvac::ideal_hvac::register_with_registry(&mut registry);
+        crate::hvac::multi_head::register_with_registry(&mut registry);
         crate::water_heater::register_with_registry(&mut registry);
         crate::battery::register_with_registry(&mut registry);
         crate::pv::register_with_registry(&mut registry);

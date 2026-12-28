@@ -26,6 +26,7 @@ pub(super) mod hvac_core;
 pub(super) mod ideal_cooling;
 pub mod ideal_hvac;
 pub(super) mod latent_degradation;
+pub mod multi_head;
 pub mod oa_damper;
 pub(crate) mod reactive;
 pub(super) mod speed_control;

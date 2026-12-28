@@ -161,6 +161,13 @@ pub use hvac::heating_config::{
     DuctConfig, ElectricBaseboardConfig, ElectricBoilerConfig, ElectricFurnaceConfig,
     GasBoilerConfig, GasFurnaceConfig, HvacSetpointConfig, IdealHvacConfig,
 };
+pub use hvac::multi_head::{
+    CapacityAllocationPolicy, CombinationRatioCurveConfig, CondenserType, HeadConfig,
+    MULTI_HEAD_MSHP_CHECKPOINT_VERSION, ModePriority, MultiHeadHeadSummary, MultiHeadMiniSplit,
+    MultiHeadMiniSplitConfig, MultiHeadOutdoorAxisSummary, MultiHeadOutdoorModelKind,
+    MultiHeadStageTable, MultiHeadVrfCurveSummary, MultispeedOutdoorAxisConfig,
+    OutdoorPerformanceModel, VrfSysCurveAxisConfig,
+};
 pub use hvac::{
     AIRFLOW_CENTRAL_AC_M3_S_PER_W, AIRFLOW_HEATING_M3_S_PER_W, AIRFLOW_MSHP_COOLING_M3_S_PER_W,
     AIRFLOW_ROOM_AC_M3_S_PER_W, EquivalentBatteryModel, HvacConfig, HvacControlState,
@@ -3407,6 +3414,39 @@ mod tests {
                 ControlSignal::UsageMultiplier { multiplier: 1.5 },
                 ControlCapabilities::USAGE_MULTIPLIER,
             ),
+            (
+                ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
+                    zone: ZoneId(1),
+                    capacity_w: 1000.0,
+                    degraded: false,
+                }),
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::IDEAL_CAPACITY,
+            ),
+            (
+                ControlSignal::ZoneThermalSetpoint {
+                    zone: ZoneId(1),
+                    heating_setpoint_c: Some(20.0),
+                    cooling_setpoint_c: Some(24.0),
+                    deadband_c: Some(1.0),
+                },
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::THERMAL_SETPOINT,
+            ),
+            (
+                ControlSignal::ZoneThermalSetpointDelta {
+                    zone: ZoneId(1),
+                    heating_delta_c: Some(1.0),
+                    cooling_delta_c: None,
+                },
+                ControlCapabilities::ZONE_SCOPED_CONTROL
+                    | ControlCapabilities::THERMAL_SETPOINT_DELTA,
+            ),
+            (
+                ControlSignal::ZoneModeOverride {
+                    zone: ZoneId(1),
+                    mode: Some(OperatingMode::Heating),
+                },
+                ControlCapabilities::ZONE_SCOPED_CONTROL | ControlCapabilities::MODE_OVERRIDE,
+            ),
         ];
 
         for (signal, required) in representatives {
@@ -4524,8 +4564,15 @@ mod tests {
             );
             let mut eq = registry
                 .create(class, raw_cfg)
-                .expect("every registered legacy class constructs");
+                .expect("every registered class constructs");
             let caps = eq.descriptor().control_capabilities;
+            if *class == "Multi Head Mini Split" {
+                assert!(
+                    caps.contains(ControlCapabilities::ZONE_SCOPED_CONTROL),
+                    "the composite consumer declares ZONE_SCOPED_CONTROL"
+                );
+                continue;
+            }
             assert!(
                 !caps.contains(ControlCapabilities::ZONE_SCOPED_CONTROL),
                 "legacy class '{class}' must not declare ZONE_SCOPED_CONTROL"

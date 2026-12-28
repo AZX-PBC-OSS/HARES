@@ -301,6 +301,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Electric Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Other Electric Power (kW)",
     "nullable": false
   },
@@ -862,6 +867,16 @@
   {
     "arrow_type": "Float64",
     "name": "Microwave Mode (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Mode (-)",
+    "nullable": true
+  },
+  {
+    "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Setpoint (C)",
     "nullable": true
   },
   {

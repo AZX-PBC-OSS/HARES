@@ -301,6 +301,11 @@
   },
   {
     "arrow_type": "Float64",
+    "name": "Multi Head Mini Split Electric Power (kW)",
+    "nullable": false
+  },
+  {
+    "arrow_type": "Float64",
     "name": "Other Electric Power (kW)",
     "nullable": false
   },
