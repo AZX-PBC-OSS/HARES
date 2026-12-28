@@ -1356,7 +1356,8 @@ pub(crate) fn extract_natural_ventilation_control(
 /// selection: the resistance scale multiplies every opaque layer's
 /// resistance and the thermal-mass scale every such layer's capacitance,
 /// on the LUT row's layers, the input's own material layers, and the
-/// single-resistor fallback the no-layer path builds from. The films are
+/// single-resistor fallback the no-layer path builds from, and also scales
+/// the material path's `exterior_extra_r_m2_k_w` addition. The films are
 /// unscaled and the Kiva-coupled slab and below-grade foundation wall models
 /// and the fenestration are outside both scales: the ground models own their
 /// soil resistance, and a window's resistance is its U-factor decomposition's.

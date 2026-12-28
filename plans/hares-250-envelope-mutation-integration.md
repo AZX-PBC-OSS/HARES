@@ -1,9 +1,9 @@
 # Envelope mutation integration contract
 
 Durable technical contracts and post-#101 integration ownership for the
-envelope-mutation foundations on `feat/250-envelope-mutation` (base
-`faca3e82a`; six commits through `8648d93ce`). This record is non-public
-engineering documentation; public `docs/` remain the user-facing contract.
+envelope-mutation foundations on `feat/250-envelope-mutation`. This record is
+non-public engineering documentation; public `docs/` remain the user-facing
+contract.
 
 ## Core types and APIs
 

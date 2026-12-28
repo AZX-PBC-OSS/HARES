@@ -420,6 +420,18 @@ fn composed_patch() -> EnvelopePatch {
         .expect("the two foundation patches compose")
 }
 
+/// Apply `patches` in order to a fresh foundation fixture, returning the
+/// mutated building for sequential-versus-composed comparison.
+fn apply_foundation_patches(patches: &[EnvelopePatch]) -> Building {
+    let mut building = foundation_building();
+    let mut inputs = foundation_inputs();
+    for patch in patches {
+        apply_post_lut_envelope_patch(patch, &mut building, &mut inputs)
+            .expect("the foundation patch applies");
+    }
+    building
+}
+
 /// Set every competing infiltration representation so the ACH50 target's
 /// clearing behaviour is exercised against all of them at once.
 fn seed_competing_infiltration_fields(building: &mut Building) {
@@ -1147,6 +1159,64 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
     assert_eq!(
         sequential_building.windows[0].height,
         clear_building.windows[0].height
+    );
+
+    // Installing an overhang onto an empty window and replacing an earlier
+    // overhang height with a later one agree between sequential and composed
+    // application.
+    let set_shgc_patch = EnvelopePatch {
+        window_shgc: Some(0.3),
+        ..EnvelopePatch::default()
+    };
+    let install_overhang_patch = EnvelopePatch {
+        window_overhang: Some(WindowOverhangPatch {
+            depth_m: 0.7,
+            top_offset_m: 0.15,
+            height_m: Some(1.8),
+        }),
+        ..EnvelopePatch::default()
+    };
+    let sequential_install = apply_foundation_patches(&[set_shgc_patch, install_overhang_patch]);
+    let composed_install_patch = set_shgc_patch
+        .compose(&install_overhang_patch)
+        .expect("an install patch composes onto a base without an overhang");
+    let composed_install = apply_foundation_patches(&[composed_install_patch]);
+    assert_eq!(
+        composed_install.windows[0], sequential_install.windows[0],
+        "installing an overhang onto an empty window must match sequential application"
+    );
+    assert_eq!(
+        composed_install.windows[0].height,
+        Some(WindowHeight::Configured(1.8)),
+        "the installed overhang's height override must configure the aperture height"
+    );
+
+    let replace_height_patch = EnvelopePatch {
+        window_overhang: Some(WindowOverhangPatch {
+            depth_m: 0.9,
+            top_offset_m: 0.2,
+            height_m: Some(2.4),
+        }),
+        ..EnvelopePatch::default()
+    };
+    let sequential_replace_height =
+        apply_foundation_patches(&[install_overhang_patch, replace_height_patch]);
+    let composed_replace_height_patch = install_overhang_patch
+        .compose(&replace_height_patch)
+        .expect("a later overhang height replaces the earlier override");
+    let composed_replace_height = apply_foundation_patches(&[composed_replace_height_patch]);
+    assert_eq!(
+        composed_replace_height.windows[0], sequential_replace_height.windows[0],
+        "replacing an overhang height must match sequential application"
+    );
+    assert_eq!(
+        composed_replace_height.windows[0]
+            .overhang
+            .expect("overhang")
+            .height_m()
+            .to_bits(),
+        2.4f64.to_bits(),
+        "the later overhang height must win"
     );
 }
 

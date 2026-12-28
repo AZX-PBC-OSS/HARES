@@ -29,11 +29,10 @@ use hares_types::{EnvelopePatch, HaresError, WindowOverhangPatch};
 use crate::dwelling::envelope_lut::{
     kiva_slab_layers, resolve_slab_ground_input, standard_air_film_sum,
 };
+use crate::environment::VERTICAL_WINDOW_TILT_TOLERANCE_DEG;
 
 /// The tilt of a vertical window [degrees].
 const VERTICAL_WINDOW_TILT_DEG: f64 = 90.0;
-/// Tolerance matching the live effective-overhang vertical gate [degrees].
-const VERTICAL_WINDOW_TILT_TOLERANCE_DEG: f64 = 1e-3;
 
 // -- Boundary targeting ------------------------------------------------------
 //
@@ -722,6 +721,14 @@ pub fn retrofit_conditioned_slab(
 /// film, and the exterior film stays the site's combined outdoor film for an
 /// outdoor window or takes the Step-1 exterior film for a non-outdoor window.
 /// The window record's `u_factor_w_m2_k` becomes the target U-factor.
+///
+/// # Preconditions
+///
+/// `input` must be on the single-resistor fallback path: `fallback_r_m2_k_w`
+/// is used only when `precomputed_rc` and `material_layers` are both absent.
+/// Solver assembly gives precomputed or material layers precedence, so on an
+/// input that carries them this helper updates the fallback value and window
+/// record without changing the assembled resistance.
 ///
 /// # Errors
 ///
@@ -2057,6 +2064,10 @@ mod tests {
 
     #[test]
     fn door_target_uses_standard_rating_films() {
+        use hares_physics::film_coefficients::{
+            AirFilmBoundaryType, StandardAirFilmBoundary, standard_combined_air_film_r,
+        };
+
         let door = boundary(
             "door",
             BoundaryType::Door,
@@ -2077,9 +2088,17 @@ mod tests {
             expected.to_bits(),
             "door films must come from the boundary's standard combined rating film sum"
         );
-        assert!(
-            films < 0.1585,
-            "the outdoor standard rating films differ from the retired constant: {films}"
+        let convention_films = standard_combined_air_film_r(StandardAirFilmBoundary {
+            boundary_type: AirFilmBoundaryType::Door,
+            tilt_deg: 90.0,
+            floor_or_ceiling: None,
+            exterior_adjacent: true,
+        });
+        assert_eq!(
+            films.to_bits(),
+            convention_films.to_bits(),
+            "the outdoor door film sum must follow the OpenStudio-HPXML standard combined \
+             rating convention"
         );
     }
 
@@ -3348,6 +3367,85 @@ mod tests {
         assert_eq!(
             composed_clear_window.height, sequential_clear.height,
             "clearing through a composed overlay must preserve the same aperture as sequential clearing"
+        );
+
+        let patch_without_overhang = EnvelopePatch {
+            window_shgc: Some(0.3),
+            ..EnvelopePatch::default()
+        };
+        let patch_install = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.7,
+                top_offset_m: 0.15,
+                height_m: Some(1.8),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let mut sequential_install = window_record("win");
+        apply_window_optical_patch(&mut sequential_install, &patch_without_overhang)
+            .expect("a non-overhang patch applies");
+        apply_window_optical_patch(&mut sequential_install, &patch_install)
+            .expect("an overhang installs onto an empty window");
+
+        let mut composed_install_window = window_record("win");
+        let composed_install = patch_without_overhang
+            .compose(&patch_install)
+            .expect("an install patch composes onto a base without an overhang");
+        apply_window_optical_patch(&mut composed_install_window, &composed_install)
+            .expect("the composed install applies");
+        assert_eq!(
+            composed_install_window.overhang, sequential_install.overhang,
+            "installing an overhang onto an empty window must match sequential application"
+        );
+        assert_eq!(composed_install_window.height, sequential_install.height);
+        assert_eq!(
+            composed_install_window.height,
+            Some(WindowHeight::Configured(1.8)),
+            "installing an overhang with height_m must configure the aperture height"
+        );
+
+        let patch_height_override_2 = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.9,
+                top_offset_m: 0.15,
+                height_m: Some(2.4),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let mut sequential_height = window_record("win");
+        apply_window_optical_patch(&mut sequential_height, &patch_override)
+            .expect("the first height override installs");
+        apply_window_optical_patch(&mut sequential_height, &patch_height_override_2)
+            .expect("the later height override installs");
+
+        let mut composed_height_window = window_record("win");
+        let composed_height = patch_override
+            .compose(&patch_height_override_2)
+            .expect("a later height override composes over an earlier one");
+        apply_window_optical_patch(&mut composed_height_window, &composed_height)
+            .expect("the composed height replacement applies");
+        assert_eq!(composed_height_window.height, sequential_height.height);
+        assert_eq!(
+            composed_height_window
+                .overhang
+                .expect("overhang")
+                .height_m()
+                .to_bits(),
+            sequential_height
+                .overhang
+                .expect("overhang")
+                .height_m()
+                .to_bits(),
+            "composed overhang height must match sequential application"
+        );
+        assert_eq!(
+            composed_height_window
+                .overhang
+                .expect("overhang")
+                .height_m()
+                .to_bits(),
+            2.4f64.to_bits(),
+            "the later overhang height must win over the earlier override"
         );
     }
 

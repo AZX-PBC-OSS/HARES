@@ -665,6 +665,87 @@ mod tests {
     }
 
     #[test]
+    fn compose_materializes_relative_fields_from_an_unset_base() {
+        let base = patch_setting("window_shgc", 0.4);
+        let later = EnvelopePatch {
+            attic_r_add_m2_k_w: Some(1.25),
+            floor_r_add_m2_k_w: Some(0.75),
+            wall_r_mult: Some(2.5),
+            ..EnvelopePatch::default()
+        };
+        let composed = base
+            .compose(&later)
+            .expect("relative values must materialize from an unset base");
+        assert_eq!(composed.attic_r_add_m2_k_w, Some(1.25));
+        assert_eq!(composed.floor_r_add_m2_k_w, Some(0.75));
+        assert_eq!(composed.wall_r_mult, Some(2.5));
+        assert_eq!(composed.window_shgc, Some(0.4));
+        composed
+            .validate()
+            .expect("the materialized relative fields stay in-domain");
+    }
+
+    #[test]
+    fn compose_later_overhang_height_replaces_earlier_height() {
+        let earlier = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.6,
+                top_offset_m: 0.1,
+                height_m: Some(1.2),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let later = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.9,
+                top_offset_m: 0.2,
+                height_m: Some(2.4),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let composed = earlier
+            .compose(&later)
+            .expect("a later overhang height must replace the earlier height");
+        assert_eq!(
+            composed.window_overhang,
+            Some(WindowOverhangPatch {
+                depth_m: 0.9,
+                top_offset_m: 0.2,
+                height_m: Some(2.4),
+            }),
+            "later overhang geometry and height must win"
+        );
+        composed.validate().expect("the result stays in-domain");
+    }
+
+    #[test]
+    fn compose_installs_overhang_onto_a_base_without_one() {
+        let base = patch_setting("attic_r_add_m2_k_w", 1.0);
+        let later = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.7,
+                top_offset_m: 0.15,
+                height_m: Some(1.8),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let composed = base
+            .compose(&later)
+            .expect("an overhang install must compose onto a base without one");
+        assert_eq!(
+            composed.window_overhang,
+            Some(WindowOverhangPatch {
+                depth_m: 0.7,
+                top_offset_m: 0.15,
+                height_m: Some(1.8),
+            }),
+            "the later overhang target must install unchanged"
+        );
+        assert_eq!(composed.attic_r_add_m2_k_w, Some(1.0));
+        composed.validate().expect("the result stays in-domain");
+    }
+
+    #[test]
     fn compose_resolves_absolute_targets_last_effective_wins() {
         let base = populated();
         let later = EnvelopePatch {

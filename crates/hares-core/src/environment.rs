@@ -1086,11 +1086,12 @@ pub struct SurfaceGeometry {
     pub overhang: Option<OverhangGeometry>,
 }
 
-/// The tilt tolerance, in degrees, within which a window counts as vertical.
-/// HPXML windows are vertical by construction; a programmatically built
-/// window outside this band is treated as non-vertical and carries no
-/// geometric overhang anywhere.
-const VERTICAL_WINDOW_TILT_TOLERANCE_DEG: f64 = 1e-3;
+/// The tilt tolerance, in degrees, within which a window counts as vertical,
+/// shared by live overhang shading and post-LUT retrofit targeting. HPXML
+/// windows are vertical by construction; a programmatically built window
+/// outside this band is treated as non-vertical and carries no geometric
+/// overhang anywhere.
+pub(crate) const VERTICAL_WINDOW_TILT_TOLERANCE_DEG: f64 = 1e-3;
 
 /// The geometric overhang shading `boundary`, or `None` when it carries none.
 ///
