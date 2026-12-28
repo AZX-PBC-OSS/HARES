@@ -401,6 +401,7 @@ fn make_boundary(
         exterior,
         material_layers,
         precomputed_rc: Vec::new(),
+        exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: 2.5,
         r_film_interior_m2_k_w: 0.12,
         r_film_exterior_m2_k_w: hares_envelope::boundary_rc::R_FILM_EXTERIOR_M2_K_W,

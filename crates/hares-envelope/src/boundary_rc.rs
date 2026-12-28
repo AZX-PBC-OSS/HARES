@@ -533,221 +533,6 @@ pub fn plan_material_layers(
     }))
 }
 
-/// Extend a material-layer boundary's exterior side by `r_add_m2_k_w`
-/// [m2*K/W] without changing its resolved material chain's resistance
-/// distribution, capacitance, or node topology.
-///
-/// The material stack is planned through [`plan_material_layers`] and resolved
-/// through the same sub-layer and band-limited ladder rules as RC assembly,
-/// then normalized into `precomputed_rc`: a leading massless layer carries
-/// the added exterior resistance, followed by layers that reproduce the
-/// resolved chain. The fitted ladder's arbitrary edge resistances are encoded
-/// with massless filler layers that the precomputed assembler merges before
-/// allocating any node, so no placeholder capacitor is created. The raw
-/// material layers are cleared and the framing factor is folded into the
-/// resolved chain.
-///
-/// A zero addition is a bit-for-bit no-op. Same-zone fins, non-finite or
-/// non-physical layers, layers whose effective area differs from the boundary
-/// area, and boundaries that already carry `precomputed_rc` are rejected
-/// without changing `input`.
-///
-/// # Errors
-///
-/// [`HaresError::Envelope`] when `r_add_m2_k_w` is negative or non-finite, or
-/// when the material boundary cannot be represented by the shared-area
-/// precomputed chain exactly.
-pub fn prepend_material_exterior_resistance(
-    input: &mut BoundaryInput,
-    r_add_m2_k_w: f64,
-) -> Result<(), HaresError> {
-    if !r_add_m2_k_w.is_finite() || r_add_m2_k_w < 0.0 {
-        return Err(HaresError::Envelope(format!(
-            "opaque r_add_m2_k_w must be finite and >= 0.0, got {r_add_m2_k_w}"
-        )));
-    }
-    if r_add_m2_k_w == 0.0 {
-        return Ok(());
-    }
-    if !input.precomputed_rc.is_empty() {
-        return Err(HaresError::Envelope(format!(
-            "opaque r_add_m2_k_w {r_add_m2_k_w}: expected a material-layer boundary with no \
-             precomputed layers"
-        )));
-    }
-    if matches!(
-        input.exterior,
-        ExteriorTarget::Zone(zone_idx) if zone_idx == input.interior_zone_idx
-    ) {
-        return Err(HaresError::Envelope(format!(
-            "opaque r_add_m2_k_w {r_add_m2_k_w}: a same-zone material chain has no \
-             exterior-facing resistance to extend"
-        )));
-    }
-    if !input.area_m2.is_finite() || input.area_m2 <= 0.0 {
-        return Err(HaresError::Envelope(format!(
-            "opaque r_add_m2_k_w {r_add_m2_k_w}: material boundary area {} is not finite \
-             and positive",
-            input.area_m2
-        )));
-    }
-    let plan = plan_material_layers(
-        &input.material_layers,
-        input.area_m2,
-        input.framing_factor,
-        false,
-    )?
-    .ok_or_else(|| {
-        HaresError::Envelope(format!(
-            "opaque r_add_m2_k_w {r_add_m2_k_w}: material boundary has no usable layers"
-        ))
-    })?;
-    for layer in &plan.layers {
-        if layer.area_m2 != input.area_m2 {
-            return Err(HaresError::Envelope(format!(
-                "opaque r_add_m2_k_w {r_add_m2_k_w}: material layer area {} m2 differs from \
-                 boundary area {} m2; a precomputed chain shares one area",
-                layer.area_m2, input.area_m2
-            )));
-        }
-        let resistance = layer.thickness_m / layer.conductivity_w_m_k;
-        let capacitance_j_m2_k =
-            layer.density_kg_m3 * layer.specific_heat_j_kg_k * layer.thickness_m;
-        if !layer.thickness_m.is_finite()
-            || layer.thickness_m <= 0.0
-            || !layer.conductivity_w_m_k.is_finite()
-            || layer.conductivity_w_m_k <= 0.0
-            || !layer.density_kg_m3.is_finite()
-            || layer.density_kg_m3 <= 0.0
-            || !layer.specific_heat_j_kg_k.is_finite()
-            || layer.specific_heat_j_kg_k <= 0.0
-            || !resistance.is_finite()
-            || resistance <= 0.0
-            || !capacitance_j_m2_k.is_finite()
-            || capacitance_j_m2_k <= 0.0
-        {
-            return Err(HaresError::Envelope(format!(
-                "opaque r_add_m2_k_w {r_add_m2_k_w}: material layer has non-physical \
-                 thickness {} m, conductivity {} W/(m*K), density {} kg/m3, or specific \
-                 heat {} J/(kg*K)",
-                layer.thickness_m,
-                layer.conductivity_w_m_k,
-                layer.density_kg_m3,
-                layer.specific_heat_j_kg_k
-            )));
-        }
-    }
-    let material_r: f64 = plan
-        .layers
-        .iter()
-        .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
-        .sum();
-    let total_r = material_r + r_add_m2_k_w;
-    if !total_r.is_finite() {
-        return Err(HaresError::Envelope(format!(
-            "opaque r_add_m2_k_w {r_add_m2_k_w} overflows the material resistance {material_r}"
-        )));
-    }
-    let mut ladder_cache = LadderMemo::new();
-    let (chains, _) = resolve_planned_layer_chains(&plan.layers, false, &mut ladder_cache)?;
-    let mut promoted = Vec::new();
-    promoted.push(PrecomputedRCLayer {
-        resistance_m2_k_w: r_add_m2_k_w,
-        capacitance_kj_m2_k: 0.0,
-    });
-    for chain in &chains {
-        encode_material_chain(chain, &mut promoted)?;
-    }
-    input.precomputed_rc = promoted;
-    input.material_layers.clear();
-    input.framing_factor = None;
-    Ok(())
-}
-
-/// Encode one resolved material chain into the precomputed layer sequence.
-///
-/// A directly resolved layer emits its equal sub-layers, which the precomputed
-/// builder's pad-and-average step turns back into the same node-centred chain.
-/// A fitted ladder has arbitrary edge resistances, so each node layer takes the
-/// smaller of its two adjacent edges and positive massless filler layers carry
-/// the remaining edge resistance before, between, and after the nodes. The
-/// precomputed builder merges those zero-capacity fillers before allocating
-/// nodes, reproducing every fitted node capacitance and edge resistance with no
-/// extra capacitor node.
-fn encode_material_chain(
-    chain: &ResolvedLayerChain,
-    out: &mut Vec<PrecomputedRCLayer>,
-) -> Result<(), HaresError> {
-    match chain.encoding {
-        LayerChainEncoding::ResolvedLayer {
-            resistance_m2_k_w,
-            capacitance_j_m2_k,
-            sub_layers,
-        } => {
-            let sub_resistance = resistance_m2_k_w / sub_layers as f64;
-            let sub_capacitance_kj = (capacitance_j_m2_k / sub_layers as f64) / 1000.0;
-            for _ in 0..sub_layers {
-                out.push(PrecomputedRCLayer {
-                    resistance_m2_k_w: sub_resistance,
-                    capacitance_kj_m2_k: sub_capacitance_kj,
-                });
-            }
-        }
-        LayerChainEncoding::BandLimited {
-            edges_areal,
-            caps_areal,
-        } => {
-            let mut node_r = [0.0; MAX_RESOLVED_SUBNODES];
-            for (i, r) in node_r.iter_mut().enumerate() {
-                let candidate = edges_areal[i].min(edges_areal[i + 1]);
-                if !candidate.is_finite() || candidate <= 0.0 {
-                    return Err(HaresError::Envelope(format!(
-                        "band-limited layer ladder has non-positive edge resistances {} and \
-                         {} m2*K/W",
-                        edges_areal[i],
-                        edges_areal[i + 1]
-                    )));
-                }
-                *r = candidate;
-            }
-            let push_filler = |out: &mut Vec<PrecomputedRCLayer>, r: f64| {
-                if r > 0.0 {
-                    out.push(PrecomputedRCLayer {
-                        resistance_m2_k_w: r,
-                        capacitance_kj_m2_k: 0.0,
-                    });
-                }
-            };
-            // Each node layer contributes half its resistance to each adjacent
-            // edge; fillers supply the exact remainder on each edge.
-            push_filler(out, (edges_areal[0] - node_r[0] / 2.0).max(0.0));
-            for i in 0..MAX_RESOLVED_SUBNODES {
-                let capacitance_kj = caps_areal[i] / 1000.0;
-                if !capacitance_kj.is_finite() || capacitance_kj < 0.0 {
-                    return Err(HaresError::Envelope(format!(
-                        "band-limited layer ladder has non-physical capacitance {} J/(m2*K)",
-                        caps_areal[i]
-                    )));
-                }
-                out.push(PrecomputedRCLayer {
-                    resistance_m2_k_w: node_r[i],
-                    capacitance_kj_m2_k: capacitance_kj,
-                });
-                if i + 1 < MAX_RESOLVED_SUBNODES {
-                    let filler = (edges_areal[i + 1] - (node_r[i] + node_r[i + 1]) / 2.0).max(0.0);
-                    push_filler(out, filler);
-                }
-            }
-            let last = MAX_RESOLVED_SUBNODES - 1;
-            push_filler(
-                out,
-                (edges_areal[LADDER_EDGE_COUNT - 1] - node_r[last] / 2.0).max(0.0),
-            );
-        }
-    }
-    Ok(())
-}
-
 // ── The band-limited ladder reduction ───────────────────────────────────────
 //
 // A material layer resolving more than [`MAX_RESOLVED_SUBNODES`] sub-layer
@@ -833,24 +618,6 @@ struct ResolvedLayerChain {
     /// The chain's closing (interior-side) edge per m²: the innermost
     /// node's half-layer resistance, the value `r_inner_half` reports.
     r_last_areal: f64,
-    /// How the chain was resolved, used to reproduce it exactly when a
-    /// material boundary is normalized into precomputed layers.
-    encoding: LayerChainEncoding,
-}
-
-/// The source form of one resolved material layer chain.
-enum LayerChainEncoding {
-    /// A directly resolved layer split into equal node-centred sub-layers.
-    ResolvedLayer {
-        resistance_m2_k_w: f64,
-        capacitance_j_m2_k: f64,
-        sub_layers: usize,
-    },
-    /// A layer condensed to the fitted five-node band-limited ladder.
-    BandLimited {
-        edges_areal: [f64; LADDER_EDGE_COUNT],
-        caps_areal: [f64; MAX_RESOLVED_SUBNODES],
-    },
 }
 
 /// The 2×2 complex heat-transfer matrix (the propagator convention:
@@ -988,11 +755,6 @@ fn sub_layer_chain(
             .collect(),
         r_first_areal: d / (2.0 * k_eff),
         r_last_areal: d / (2.0 * k_eff),
-        encoding: LayerChainEncoding::ResolvedLayer {
-            resistance_m2_k_w: thickness_m / k_eff,
-            capacitance_j_m2_k: density * specific_heat * thickness_m,
-            sub_layers: n,
-        },
     }
 }
 
@@ -1373,6 +1135,13 @@ pub struct BoundaryInput {
     /// Pre-computed RC layers from OCHRE LUT. When non-empty, these take
     /// priority over `material_layers`.
     pub precomputed_rc: Vec<PrecomputedRCLayer>,
+    /// Extra massless exterior resistance `[m²·K/W]` folded outside a
+    /// material-layer boundary's resolved chain, preserving its physical
+    /// layers, framing correction, band-limited ladder, and fit diagnostics.
+    /// `0.0` disables the addition; only valid on a positive-area,
+    /// non-precomputed, non-same-zone boundary that resolves to the
+    /// material-layer path.
+    pub exterior_extra_r_m2_k_w: f64,
     /// Assembly R-value fallback [m²·K/W], used when no valid material layers.
     ///
     /// Dual-role field: for fenestration boundaries (windows, skylights) this
@@ -2000,6 +1769,34 @@ pub fn assemble_building_rc_with_schur_targets(
     let mut floating_exterior_surface_nodes: Vec<(usize, NodeId)> = Vec::new();
 
     for (bd_idx, bd) in boundaries.iter().enumerate() {
+        let extra_r = bd.exterior_extra_r_m2_k_w;
+        if !extra_r.is_finite() || extra_r < 0.0 {
+            return Err(format!(
+                "boundary {bd_idx}: exterior_extra_r_m2_k_w must be finite and >= 0.0, \
+                 got {extra_r}"
+            ));
+        }
+        if extra_r != 0.0 {
+            if bd.area_m2 <= 0.0 {
+                return Err(format!(
+                    "boundary {bd_idx}: exterior_extra_r_m2_k_w {extra_r} requires a \
+                     positive boundary area, got {}",
+                    bd.area_m2
+                ));
+            }
+            if !bd.precomputed_rc.is_empty() {
+                return Err(format!(
+                    "boundary {bd_idx}: exterior_extra_r_m2_k_w {extra_r} is only valid on \
+                     the material-layer path, but the boundary carries precomputed RC layers"
+                ));
+            }
+            if matches!(bd.exterior, ExteriorTarget::Zone(idx) if idx == bd.interior_zone_idx) {
+                return Err(format!(
+                    "boundary {bd_idx}: exterior_extra_r_m2_k_w {extra_r} is not valid on a \
+                     same-zone boundary"
+                ));
+            }
+        }
         if bd.area_m2 <= 0.0 {
             continue;
         }
@@ -2040,6 +1837,7 @@ pub fn assemble_building_rc_with_schur_targets(
             inter_zone,
             r_film_interior: bd.r_film_interior_m2_k_w,
             r_film_exterior: bd.r_film_exterior_m2_k_w,
+            exterior_extra_r_m2_k_w: bd.exterior_extra_r_m2_k_w,
             interior_lwr_method,
         };
 
@@ -2180,6 +1978,13 @@ pub fn assemble_building_rc_with_schur_targets(
             return Err(format!(
                 "boundary {bd_idx}: same-zone material-layer definitions contain no usable \
                  layer; no layer has positive conductivity and thickness"
+            ));
+        }
+        if bd.exterior_extra_r_m2_k_w != 0.0 && plan.is_none() {
+            return Err(format!(
+                "boundary {bd_idx}: exterior_extra_r_m2_k_w {} is only valid on a boundary \
+                 that resolves to the material-layer path, not the fallback-R path",
+                bd.exterior_extra_r_m2_k_w
             ));
         }
 
@@ -3153,10 +2958,6 @@ fn resolve_planned_layer_chains(
                 edges: edges_areal.iter().map(|r| r / area).collect(),
                 r_first_areal: edges_areal[0],
                 r_last_areal: edges_areal[LADDER_EDGE_COUNT - 1],
-                encoding: LayerChainEncoding::BandLimited {
-                    edges_areal,
-                    caps_areal,
-                },
             });
         } else {
             resolved.push(sub_layer_chain(
@@ -3276,10 +3077,18 @@ impl RcGraphState {
         if plan_layers.is_empty() {
             return Ok(BuiltBoundary::empty());
         }
+        let extra_r = params.exterior_extra_r_m2_k_w;
         let r_fin_m2_k_w: f64 = plan_layers
             .iter()
             .map(|l| l.thickness_m / l.conductivity_w_m_k)
-            .sum();
+            .sum::<f64>()
+            + extra_r;
+        if !r_fin_m2_k_w.is_finite() {
+            return Err(HaresError::Envelope(format!(
+                "boundary material resistance overflowed to {r_fin_m2_k_w} m²·K/W with \
+                 exterior_extra_r_m2_k_w {extra_r}"
+            )));
+        }
 
         let (resolved, fit_exceedances) =
             resolve_planned_layer_chains(plan_layers, params.same_zone, ladder_cache)?;
@@ -3310,6 +3119,18 @@ impl RcGraphState {
             edges_abs.extend_from_slice(&chain.edges[1..own_last]);
             edges_abs.push(chain.edges[own_last]);
             r_inner_half = chain.r_last_areal;
+        }
+        if extra_r != 0.0 {
+            let outer_area = plan_layers[0].area_m2;
+            let extra_abs = extra_r / outer_area;
+            if !extra_abs.is_finite() {
+                return Err(HaresError::Envelope(format!(
+                    "exterior_extra_r_m2_k_w {extra_r} divided by layer area {outer_area} is \
+                     not finite"
+                )));
+            }
+            edges_abs[0] += extra_abs;
+            r_outer_half += extra_r;
         }
         // A kept massless layer carries resistance but no capacitor. Merge
         // it exactly as the precomputed path does, after cut and subdivision,
@@ -3788,6 +3609,9 @@ struct BoundaryParams {
     inter_zone: bool,
     r_film_interior: f64,
     r_film_exterior: f64,
+    /// Extra massless exterior resistance on the material-layer path
+    /// [m²·K/W], folded outside the resolved material chain.
+    exterior_extra_r_m2_k_w: f64,
     interior_lwr_method: InteriorLwrMethod,
 }
 
@@ -3910,6 +3734,7 @@ mod tests {
             exterior,
             material_layers: layers,
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: fallback_r,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -5294,6 +5119,7 @@ mod tests {
             exterior,
             material_layers: Vec::new(),
             precomputed_rc: precomputed,
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: fallback_r,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -6701,6 +6527,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: raw_layers,
             precomputed_rc: precomputed,
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 2.5,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -6763,6 +6590,7 @@ mod tests {
             exterior: ExteriorTarget::Zone(0),
             material_layers: vec![],
             precomputed_rc: precomputed,
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 2.5,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -8161,6 +7989,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: vec![layer.clone()],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 2.5,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -8182,6 +8011,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: vec![layer],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 2.5,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -8454,6 +8284,7 @@ mod tests {
             exterior: ExteriorTarget::Ground,
             material_layers: layers,
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: r_film_int,
             r_film_exterior_m2_k_w: 0.0,
@@ -8506,6 +8337,7 @@ mod tests {
             exterior: ExteriorTarget::Ground,
             material_layers: vec![concrete],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: r_film_int,
             r_film_exterior_m2_k_w: 0.0,
@@ -8558,6 +8390,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: Vec::new(),
             precomputed_rc: precomputed,
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -8609,6 +8442,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: vec![concrete],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -8659,6 +8493,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: vec![insulation, concrete_inner],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -8704,6 +8539,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: vec![concrete, insulation, plasterboard],
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 0.0,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: r_film_ext,
@@ -8772,6 +8608,7 @@ mod tests {
                 exterior: ExteriorTarget::Outdoor,
                 material_layers: layers.clone(),
                 precomputed_rc: Vec::new(),
+                exterior_extra_r_m2_k_w: 0.0,
                 fallback_r_m2_k_w: 2.5,
                 r_film_interior_m2_k_w: 0.12,
                 r_film_exterior_m2_k_w: R_FILM_EXTERIOR_M2_K_W,
@@ -9646,7 +9483,7 @@ mod tests {
         const SLAB_INSULATION: (f64, f64, f64, f64) = (1.007, 0.040, 12.0, 840.0);
 
         #[test]
-        fn prepend_material_exterior_resistance_preserves_the_reduced_chain() {
+        fn exterior_extra_r_preserves_reduced_material_chain_and_massless_layers() {
             let area = 10.0;
             let caps = vec![100_000.0];
             let layers = vec![
@@ -9670,19 +9507,9 @@ mod tests {
                 .expect("baseline interior edge");
             let baseline_cap = baseline_node.capacitance_j_k;
 
-            let mut neutral = baseline.clone();
-            prepend_material_exterior_resistance(&mut neutral, 0.0)
-                .expect("zero addition is a no-op");
-            assert_eq!(
-                neutral.material_layers.len(),
-                baseline.material_layers.len()
-            );
-            assert!(neutral.precomputed_rc.is_empty());
-
-            prepend_material_exterior_resistance(&mut baseline, 1.25)
-                .expect("band-limited material boundary extends");
-            assert!(baseline.material_layers.is_empty());
-            assert_eq!(baseline.framing_factor, None);
+            baseline.exterior_extra_r_m2_k_w = 1.25;
+            assert_eq!(baseline.material_layers.len(), 2);
+            assert!(baseline.precomputed_rc.is_empty());
             let (extended_rc, extended_diag) =
                 assemble_building_rc(&[baseline], 1, &caps, InteriorLwrMethod::ScriptF)
                     .expect("extended boundary assembles");
@@ -9705,6 +9532,11 @@ mod tests {
                 extended_node.capacitance_j_k
             );
             assert_eq!(
+                extended_node.path,
+                RCPath::MaterialLayer,
+                "the material path and its read-back source stay intact"
+            );
+            assert_eq!(
                 extended_rc.node_capacitances.len(),
                 baseline_rc.node_capacitances.len()
             );
@@ -9713,10 +9545,6 @@ mod tests {
                     .node_capacitances
                     .get(node)
                     .expect("the existing material node remains");
-                assert!(
-                    (extended_cap - baseline_cap).abs() < 1e-9,
-                    "material node {node:?} capacitance {extended_cap} vs {baseline_cap}"
-                );
                 assert_eq!(
                     extended_cap.to_bits(),
                     baseline_cap.to_bits(),
@@ -9747,27 +9575,247 @@ mod tests {
                     "RC edge {edge:?} resistance {extended_r} vs {expected}"
                 );
             }
-        }
 
-        #[test]
-        fn prepend_material_exterior_resistance_rejects_non_physical_layers() {
-            let area = 10.0;
-            let mut bd = make_boundary(
+            // StarMesh splits the exterior film into a floating surface node;
+            // the extra resistance still lands on the edge between that node
+            // and the outermost material node.
+            let mut star_baseline = make_boundary(
                 area,
                 0,
                 ExteriorTarget::Outdoor,
-                vec![make_layer(0.1, 0.5, 0.0, 800.0, area)],
+                vec![make_layer(0.02, 0.16, 900.0, 1000.0, area)],
                 0.0,
             );
-            let original_layer = bd.material_layers[0].clone();
-            let err = prepend_material_exterior_resistance(&mut bd, 1.25)
-                .expect_err("zero heat capacity layer cannot preserve the material chain");
-            assert!(err.to_string().contains("non-physical"));
-            assert!(bd.precomputed_rc.is_empty());
-            assert_eq!(bd.material_layers.len(), 1);
+            let star_caps = vec![100_000.0];
+            let (_, star_before) = assemble_building_rc(
+                std::slice::from_ref(&star_baseline),
+                1,
+                &star_caps,
+                InteriorLwrMethod::StarMesh,
+            )
+            .expect("baseline StarMesh boundary assembles");
+            star_baseline.exterior_extra_r_m2_k_w = 1.25;
+            let (_, star_after) = assemble_building_rc(
+                std::slice::from_ref(&star_baseline),
+                1,
+                &star_caps,
+                InteriorLwrMethod::StarMesh,
+            )
+            .expect("extended StarMesh boundary assembles");
+            assert!(
+                (star_after.boundaries[0].r_total_m2_k_w
+                    - star_before.boundaries[0].r_total_m2_k_w
+                    - 1.25)
+                    .abs()
+                    < 1e-9,
+                "StarMesh total resistance gains the exterior addition"
+            );
+            assert!(
+                (star_after.boundaries[0]
+                    .r_outer_half_m2_k_w
+                    .expect("StarMesh outer half")
+                    - star_before.boundaries[0]
+                        .r_outer_half_m2_k_w
+                        .expect("StarMesh outer half")
+                    - 1.25)
+                    .abs()
+                    < 1e-9,
+                "StarMesh outer half gains the exterior addition"
+            );
+
+            // A past-bound band-limited fit stays counted on the material path.
+            let mut band_limited = make_boundary(
+                12.0,
+                0,
+                ExteriorTarget::Outdoor,
+                vec![make_layer(0.15, 0.075, 2400.0, 880.0, 12.0)],
+                0.0,
+            );
+            let (_, baseline_diag) = assemble_building_rc(
+                std::slice::from_ref(&band_limited),
+                1,
+                &[1.0e6],
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("baseline band-limited assembly succeeds");
+            assert_eq!(baseline_diag.reduction_fit_exceedance_count, 1);
+            band_limited.exterior_extra_r_m2_k_w = 1.25;
+            let (_, patched_diag) = assemble_building_rc(
+                std::slice::from_ref(&band_limited),
+                1,
+                &[1.0e6],
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("patched band-limited assembly succeeds");
             assert_eq!(
-                bd.material_layers[0].density_kg_m3.to_bits(),
-                original_layer.density_kg_m3.to_bits()
+                patched_diag.reduction_fit_exceedance_count, 1,
+                "the material path keeps its fit-exceedance diagnostic"
+            );
+
+            // A documented massless layer still assembles through the live
+            // material path with the exterior addition folded in.
+            let mut massless = make_boundary(
+                12.0,
+                0,
+                ExteriorTarget::Outdoor,
+                vec![make_layer(0.10, 0.04, 0.0, 0.0, 12.0)],
+                0.0,
+            );
+            let (baseline_rc, baseline_diag) = assemble_building_rc(
+                std::slice::from_ref(&massless),
+                1,
+                &[1.0e6],
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("baseline massless material layer assembles");
+            assert_eq!(baseline_diag.boundaries[0].n_rc_nodes, 1);
+            massless.exterior_extra_r_m2_k_w = 1.25;
+            let (patched_rc, patched_diag) = assemble_building_rc(
+                std::slice::from_ref(&massless),
+                1,
+                &[1.0e6],
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("massless material layer with exterior addition assembles");
+            assert_eq!(
+                patched_diag.boundaries[0].n_rc_nodes,
+                baseline_diag.boundaries[0].n_rc_nodes
+            );
+            assert_eq!(
+                patched_rc.node_capacitances.len(),
+                baseline_rc.node_capacitances.len()
+            );
+        }
+
+        #[test]
+        fn exterior_extra_r_rejects_invalid_or_unsupported_boundaries() {
+            let caps = vec![100_000.0];
+            let error = |mut bd: BoundaryInput, value: f64| {
+                bd.exterior_extra_r_m2_k_w = value;
+                assemble_building_rc(
+                    std::slice::from_ref(&bd),
+                    1,
+                    &caps,
+                    InteriorLwrMethod::ScriptF,
+                )
+                .err()
+                .expect("invalid exterior_extra_r_m2_k_w must fail closed")
+            };
+
+            let material = || {
+                make_boundary(
+                    10.0,
+                    0,
+                    ExteriorTarget::Outdoor,
+                    vec![make_layer(0.1, 0.5, 900.0, 1000.0, 10.0)],
+                    0.0,
+                )
+            };
+            for value in [f64::NAN, f64::INFINITY, -0.1] {
+                let err = error(material(), value);
+                assert!(
+                    err.contains("boundary 0") && err.contains("exterior_extra_r_m2_k_w"),
+                    "error names boundary and field: {err}"
+                );
+            }
+
+            let zero_area = make_boundary(
+                0.0,
+                0,
+                ExteriorTarget::Outdoor,
+                vec![make_layer(0.1, 0.5, 900.0, 1000.0, 0.0)],
+                0.0,
+            );
+            let err = error(zero_area, 1.25);
+            assert!(
+                err.contains("boundary 0") && err.contains("positive boundary area"),
+                "{err}"
+            );
+
+            let mut precomputed = material();
+            precomputed.precomputed_rc = vec![PrecomputedRCLayer {
+                resistance_m2_k_w: 1.0,
+                capacitance_kj_m2_k: 10.0,
+            }];
+            let err = error(precomputed, 1.25);
+            assert!(
+                err.contains("boundary 0") && err.contains("precomputed RC layers"),
+                "{err}"
+            );
+
+            let same_zone = make_boundary(
+                10.0,
+                0,
+                ExteriorTarget::Zone(0),
+                vec![make_layer(0.1, 0.5, 900.0, 1000.0, 10.0)],
+                0.0,
+            );
+            let err = error(same_zone, 1.25);
+            assert!(
+                err.contains("boundary 0") && err.contains("same-zone boundary"),
+                "{err}"
+            );
+
+            let fallback = make_boundary(10.0, 0, ExteriorTarget::Outdoor, Vec::new(), 2.5);
+            let err = error(fallback, 1.25);
+            assert!(
+                err.contains("boundary 0") && err.contains("fallback-R path"),
+                "{err}"
+            );
+        }
+
+        #[test]
+        fn exterior_extra_r_uses_the_outer_material_area_on_a_net_area_stack() {
+            let boundary_area = 20.0;
+            let outer_area = 10.0;
+            let caps = vec![100_000.0];
+            let mut boundary = make_boundary(
+                boundary_area,
+                0,
+                ExteriorTarget::Outdoor,
+                vec![
+                    make_layer(0.1, 0.5, 900.0, 1000.0, outer_area),
+                    make_layer(0.1, 0.2, 900.0, 1000.0, boundary_area),
+                ],
+                0.0,
+            );
+            let (baseline_rc, baseline_diag) = assemble_building_rc(
+                std::slice::from_ref(&boundary),
+                1,
+                &caps,
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("the net-area material stack assembles");
+            let outer_node = baseline_rc.layer_info[&0].outer_node;
+            let outdoor = NodeId(OUTDOOR_NODE_ID);
+            let exterior_edge = if outdoor < outer_node {
+                (outdoor, outer_node)
+            } else {
+                (outer_node, outdoor)
+            };
+            let baseline_edge = baseline_rc.resistances[&exterior_edge];
+
+            boundary.exterior_extra_r_m2_k_w = 1.25;
+            let (extended_rc, extended_diag) = assemble_building_rc(
+                std::slice::from_ref(&boundary),
+                1,
+                &caps,
+                InteriorLwrMethod::ScriptF,
+            )
+            .expect("exterior resistance is valid on a net-area material stack");
+
+            assert!(
+                (extended_diag.boundaries[0].r_total_m2_k_w
+                    - baseline_diag.boundaries[0].r_total_m2_k_w
+                    - 1.25)
+                    .abs()
+                    < 1e-12,
+                "the areal resistance gains the exterior addition"
+            );
+            assert!(
+                (extended_rc.resistances[&exterior_edge] - baseline_edge - 1.25 / outer_area).abs()
+                    < 1e-12,
+                "the absolute exterior edge uses the outer material layer's effective area"
             );
         }
 

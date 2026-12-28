@@ -1393,6 +1393,7 @@ pub(crate) fn apply_envelope_scales(
             layer.density_kg_m3 *= scales.thermal_mass_scale;
         }
         input.fallback_r_m2_k_w *= scales.opaque_r_scale;
+        input.exterior_extra_r_m2_k_w *= scales.opaque_r_scale;
     }
 }
 
@@ -2663,7 +2664,8 @@ pub(super) mod tests {
     use hares_types::FuelType;
 
     use super::{
-        apply_hvac_load_fraction_overrides_for_autosize, apply_spec_bag_to_typed_config,
+        apply_envelope_scales, apply_hvac_load_fraction_overrides_for_autosize,
+        apply_spec_bag_to_typed_config,
         boundary_endpoint_zone_types, boundary_is_indoor_interzone, building_to_boundary_inputs,
         building_to_zone_inputs, chrono_to_std_duration, derive_partition_finish_layers,
         duration_to_u32_secs, equipment_config_from_spec, merged_equipment_config,
@@ -2730,6 +2732,45 @@ pub(super) mod tests {
             heating_setpoint_c: None,
             cooling_setpoint_c: None,
         }
+    }
+
+    #[test]
+    fn envelope_scales_multiply_material_exterior_extra_resistance() {
+        use hares_envelope::{BoundaryInput, ExteriorTarget, GroundDriver};
+
+        let building = minimal_building(
+            Vec::new(),
+            vec![furniture_boundary("wall", ZoneType::Conditioned)],
+        );
+        let mut inputs = vec![BoundaryInput {
+            area_m2: 10.0,
+            interior_zone_idx: 0,
+            exterior: ExteriorTarget::Outdoor,
+            material_layers: Vec::new(),
+            precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.5,
+            fallback_r_m2_k_w: 2.0,
+            r_film_interior_m2_k_w: 0.12,
+            r_film_exterior_m2_k_w: 0.03,
+            framing_factor: None,
+            interior_emissivity: 0.9,
+            exterior_emissivity: 0.9,
+            ground_driver: GroundDriver::legacy_kusuda(0.0),
+            reported_r_total_m2_k_w: None,
+            #[cfg(feature = "observe")]
+            used_default_r: false,
+        }];
+        let scales = hares_input::EnvelopeScales {
+            opaque_r_scale: 2.0,
+            thermal_mass_scale: 1.0,
+            ..hares_input::EnvelopeScales::default()
+        };
+        apply_envelope_scales(&building, &mut inputs, &scales);
+        assert_eq!(
+            inputs[0].exterior_extra_r_m2_k_w.to_bits(),
+            1.0f64.to_bits()
+        );
+        assert_eq!(inputs[0].fallback_r_m2_k_w.to_bits(), 4.0f64.to_bits());
     }
 
     // ── zone capacitance multiplier tests ──────────────────────────────

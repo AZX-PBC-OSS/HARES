@@ -255,6 +255,19 @@ pub enum FleetError {
          roster it was compiled over"
     )]
     PlanFleetMismatch { plan: u64, fleet: u64 },
+    #[error("the thermal epoch slice holds {got} entries for {expected} dwelling plans")]
+    ObservationThermalEpochLength { expected: usize, got: usize },
+    #[error(
+        "dwelling {bldg_id} at index {index} requires thermal epoch {required_epoch}, but its \
+         thermal topology is at epoch {current_epoch}; rebuild the fleet observation plan after \
+         the envelope patch"
+    )]
+    ObservationThermalEpochMismatch {
+        index: usize,
+        bldg_id: i64,
+        required_epoch: u64,
+        current_epoch: u64,
+    },
     #[error(
         "batch grid voltages hold {got} values for {expected} dwellings: one per-unit voltage \
          per dwelling"

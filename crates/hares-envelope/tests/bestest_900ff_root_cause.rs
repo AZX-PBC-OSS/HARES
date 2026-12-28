@@ -182,6 +182,7 @@ fn heavyweight_concrete_wall_produces_three_rc_sub_layers() {
             },
         ],
         precomputed_rc: vec![],
+        exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: 2.0,
         r_film_interior_m2_k_w: 0.12,
         r_film_exterior_m2_k_w: 0.03,

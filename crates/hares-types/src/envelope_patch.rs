@@ -11,10 +11,13 @@
 //! Patches compose deterministically: relative R additions accumulate
 //! additively, the wall R multiplier accumulates multiplicatively, and every
 //! absolute target (window U-factor and SHGC, door U-factor or R-value,
-//! exterior shading, overhang, ACH50) resolves to the last patch that set it.
-//! Composing a later door U-factor over an earlier door R-value (or vice
-//! versa) clears the superseded representation so the mutual exclusion holds
-//! after any number of compositions.
+//! exterior shading, ACH50) resolves to the last patch that set it. The
+//! overhang target merges field-wise: `depth_m` and `top_offset_m` are
+//! last-effective-wins, while `height_m` carries the earlier patch's value
+//! when the later patch leaves it `None`, including across a clearing overhang
+//! target. Composing a later door U-factor over an earlier door R-value (or
+//! vice versa) clears the superseded representation so the mutual exclusion
+//! holds after any number of compositions.
 
 use serde::{Deserialize, Serialize};
 
@@ -24,7 +27,9 @@ use crate::HaresError;
 ///
 /// `depth_m == 0.0` is meaningful: it clears an existing overhang, so a patch
 /// carrying `Some(WindowOverhangPatch::default())` is an effective patch, not
-/// a no-op.
+/// a no-op. Composition merges the target field-wise: `depth_m` and
+/// `top_offset_m` resolve to the later patch, while `height_m` carries the
+/// earlier override when the later patch omits it, including across a clear.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowOverhangPatch {
     /// Overhang projection depth outward from the window plane `[m]`; `0.0`
@@ -34,7 +39,8 @@ pub struct WindowOverhangPatch {
     /// underside at the wall `[m]`; `0.0` places the overhang at the top edge.
     pub top_offset_m: f64,
     /// Overhang height along the wall, when the installation constrains it
-    /// `[m]`; `None` lets the geometry derive it.
+    /// `[m]`; `None` lets the geometry derive it in a single patch, and in a
+    /// composition carries the earlier patch's override unchanged.
     pub height_m: Option<f64>,
 }
 
@@ -79,8 +85,9 @@ impl WindowOverhangPatch {
 /// R-value are mutually exclusive representations of the same retrofit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct EnvelopePatch {
-    /// Added attic/floor assembly R-value for conditioned attic-edge
-    /// surfaces `[m2 K/W]`; accumulates additively.
+    /// Added attic/floor assembly R-value for conditioned attic-edge floors
+    /// and conditioned roofs facing outdoors `[m2 K/W]`; accumulates
+    /// additively.
     pub attic_r_add_m2_k_w: Option<f64>,
     /// Multiplier on above-grade conditioned wall and rim-joist effective
     /// R-value `[dimensionless]`; accumulates multiplicatively.
@@ -223,9 +230,12 @@ impl EnvelopePatch {
     ///
     /// Relative R additions accumulate additively, `wall_r_mult` accumulates
     /// multiplicatively, and absolute targets take `later`'s value when set,
-    /// keeping `self`'s otherwise. A later door U-factor clears an earlier
-    /// door R-value and vice versa, so the mutual exclusion holds after any
-    /// composition chain. A neutral `later` patch returns `self` unchanged.
+    /// keeping `self`'s otherwise. The overhang target merges field-wise:
+    /// `depth_m` and `top_offset_m` take `later`'s values while `height_m`
+    /// keeps `self`'s override when `later` omits it, including across a
+    /// clear. A later door U-factor clears an earlier door R-value and vice
+    /// versa, so the mutual exclusion holds after any composition chain. A
+    /// neutral `later` patch returns `self` unchanged.
     /// `later` must be valid; `self` is expected to be valid (any composition
     /// output, or a patch that passed [`EnvelopePatch::validate`]).
     ///
@@ -260,6 +270,14 @@ impl EnvelopePatch {
             (None, Some(r_value)) => (None, Some(r_value)),
             (None, None) => (self.door_u_w_m2_k, self.door_r_m2_k_w),
         };
+        let window_overhang = match (self.window_overhang, later.window_overhang) {
+            (Some(earlier), Some(later_overhang)) => Some(WindowOverhangPatch {
+                depth_m: later_overhang.depth_m,
+                top_offset_m: later_overhang.top_offset_m,
+                height_m: later_overhang.height_m.or(earlier.height_m),
+            }),
+            (earlier, later_overhang) => later_overhang.or(earlier),
+        };
         let composed = Self {
             attic_r_add_m2_k_w,
             wall_r_mult,
@@ -274,7 +292,7 @@ impl EnvelopePatch {
             window_exterior_shading_winter: later
                 .window_exterior_shading_winter
                 .or(self.window_exterior_shading_winter),
-            window_overhang: later.window_overhang.or(self.window_overhang),
+            window_overhang,
             ach50_new: later.ach50_new.or(self.ach50_new),
         };
         composed.validate()?;
@@ -675,7 +693,7 @@ mod tests {
             Some(WindowOverhangPatch {
                 depth_m: 0.0,
                 top_offset_m: 0.0,
-                height_m: None,
+                height_m: Some(1.2),
             })
         );
         assert_eq!(composed.ach50_new, Some(1.5));
@@ -686,6 +704,55 @@ mod tests {
         assert_eq!(composed.attic_r_add_m2_k_w, base.attic_r_add_m2_k_w);
         assert_eq!(composed.wall_r_mult, base.wall_r_mult);
         assert_eq!(composed.floor_r_add_m2_k_w, base.floor_r_add_m2_k_w);
+    }
+
+    #[test]
+    fn compose_preserves_overhang_height_override_across_replacement_and_clear() {
+        let with_height = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.8,
+                top_offset_m: 0.1,
+                height_m: Some(1.6),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let replace_without_height = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 1.0,
+                top_offset_m: 0.2,
+                height_m: None,
+            }),
+            ..EnvelopePatch::default()
+        };
+        let composed_replace = with_height
+            .compose(&replace_without_height)
+            .expect("overhang replacement must compose");
+        assert_eq!(
+            composed_replace.window_overhang,
+            Some(WindowOverhangPatch {
+                depth_m: 1.0,
+                top_offset_m: 0.2,
+                height_m: Some(1.6),
+            }),
+            "replacing depth/offset without height_m must carry the earlier height override"
+        );
+
+        let clear = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch::default()),
+            ..EnvelopePatch::default()
+        };
+        let composed_clear = with_height
+            .compose(&clear)
+            .expect("overhang clear must compose");
+        assert_eq!(
+            composed_clear.window_overhang,
+            Some(WindowOverhangPatch {
+                depth_m: 0.0,
+                top_offset_m: 0.0,
+                height_m: Some(1.6),
+            }),
+            "clearing an overhang without height_m must carry the earlier height override"
+        );
     }
 
     #[test]
@@ -811,10 +878,28 @@ mod tests {
             assert_eq!(decoded, patch);
         }
         // The unpatched state is the common case on the checkpoint path, so it
-        // must stay a single byte in the non-self-describing codec.
+        // must stay a single byte in the non-self-describing codec; the
+        // populated encoding is pinned so field-order or serde-attribute drift
+        // fails loudly rather than silently changing the wire bytes.
         let encoded =
             postcard::to_allocvec(&None::<EnvelopePatch>).expect("postcard serialize None");
-        assert_eq!(encoded.len(), 1, "None must encode in one postcard byte");
+        assert_eq!(encoded, [0x00], "None must encode in one postcard byte");
+        let encoded =
+            postcard::to_allocvec(&Some(populated())).expect("postcard serialize populated");
+        assert_eq!(
+            encoded,
+            [
+                0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x08, 0x40, 0x01, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xf8, 0x3f,
+                0x01, 0xcd, 0xcc, 0xcc, 0xcc, 0xcc, 0xcc, 0xfc, 0x3f, 0x01, 0x9a, 0x99, 0x99, 0x99,
+                0x99, 0x99, 0xd9, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x34, 0x40, 0x00,
+                0x01, 0x66, 0x66, 0x66, 0x66, 0x66, 0x66, 0xe6, 0x3f, 0x01, 0xcd, 0xcc, 0xcc, 0xcc,
+                0xcc, 0xcc, 0xec, 0x3f, 0x01, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0xe3, 0x3f, 0x9a,
+                0x99, 0x99, 0x99, 0x99, 0x99, 0xb9, 0x3f, 0x01, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
+                0xf3, 0x3f, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x40,
+            ],
+            "the populated patch encoding must stay stable across field-order changes"
+        );
     }
 
     #[test]

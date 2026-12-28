@@ -14,28 +14,26 @@
 //! multiplier, or an all-neutral patch leaves the inputs bit-for-bit
 //! untouched.
 
-use hares_envelope::boundary_rc::prepend_material_exterior_resistance;
-use hares_envelope::{BoundaryInput, LayerInput, PrecomputedRCLayer, parallel_path_conductivity};
-use hares_input::EnvelopeLookup;
-use hares_input::hpxml::{
-    Boundary, BoundaryType, Building, SlabThermalSpec, Window, WindowHeight, ZoneType,
+use hares_envelope::{
+    BoundaryInput, ExteriorTarget, LayerInput, NaturalVentilationConfig, PrecomputedRCLayer,
+    parallel_path_conductivity,
 };
-use hares_physics::constants::{CONCRETE_CP_J_KG_K, CONCRETE_DENSITY_KG_M3};
+use hares_input::hpxml::{Boundary, BoundaryType, Building, Window, WindowHeight, ZoneType};
 use hares_physics::ground::{
-    ISO13370_CONCRETE_CONDUCTIVITY_W_M_K, ISO13370_DEFAULT_SLAB_THICKNESS_M,
-    ISO13370_DEFAULT_WALL_THICKNESS_M, ISO13370_R_SI_M2_K_W, SlabEdgeInsulation, SlabGroundError,
-    SlabGroundInput, iso13370_slab_ground,
+    ISO13370_R_SI_M2_K_W, SlabEdgeInsulation, SlabGroundError, SlabGroundInput,
+    iso13370_slab_ground,
 };
 use hares_physics::solar::{OverhangGeometry, window_u_factor_decomposition};
-use hares_physics::units::length_ft_to_m;
 use hares_types::{EnvelopePatch, HaresError, WindowOverhangPatch};
+
+use crate::dwelling::envelope_lut::{
+    kiva_slab_layers, resolve_slab_ground_input, standard_air_film_sum,
+};
 
 /// The tilt of a vertical window [degrees].
 const VERTICAL_WINDOW_TILT_DEG: f64 = 90.0;
 /// Tolerance matching the live effective-overhang vertical gate [degrees].
 const VERTICAL_WINDOW_TILT_TOLERANCE_DEG: f64 = 1e-3;
-/// OpenStudio-HPXML's default window aperture height [ft].
-const DEFAULT_WINDOW_HEIGHT_FT: f64 = 4.0;
 
 // -- Boundary targeting ------------------------------------------------------
 //
@@ -177,16 +175,17 @@ fn resistance_path(input: &BoundaryInput) -> ResistancePath {
 /// On the precomputed-RC path the addition is a leading
 /// `PrecomputedRCLayer { resistance_m2_k_w: r_add, capacitance_kj_m2_k: 0.0 }`
 /// that the precomputed assembler merges into the exterior-most resistor. On
-/// the material-layer path the RC assembler normalizes the resolved material
-/// chain, including its fitted band-limited ladder when present, and prepends
-/// the massless exterior layer outside that chain. A zero addition is a
-/// bit-for-bit no-op.
+/// the material-layer path the addition accumulates in the boundary's
+/// `exterior_extra_r_m2_k_w` scalar, which the RC assembler folds outside the
+/// resolved material chain including its fitted band-limited ladder, leaving
+/// the physical material layers and framing correction untouched. A zero
+/// addition is a bit-for-bit no-op.
 ///
 /// # Errors
 ///
 /// [`HaresError::Envelope`] when `r_add_m2_k_w` is negative or non-finite,
-/// when the resulting resistance overflows, or when the material path cannot
-/// preserve its resolved chain.
+/// when the resulting resistance overflows, or when a material boundary is
+/// same-zone or has a non-positive area.
 pub fn prepend_opaque_r_add(
     input: &mut BoundaryInput,
     r_add_m2_k_w: f64,
@@ -222,7 +221,46 @@ pub fn prepend_opaque_r_add(
             );
         }
         ResistancePath::Material => {
-            prepend_material_exterior_resistance(input, r_add_m2_k_w)?;
+            if matches!(
+                input.exterior,
+                ExteriorTarget::Zone(zone_idx) if zone_idx == input.interior_zone_idx
+            ) {
+                return Err(HaresError::Envelope(format!(
+                    "opaque r_add_m2_k_w {r_add_m2_k_w}: a same-zone material chain has no \
+                     exterior-facing resistance to extend"
+                )));
+            }
+            if !input.area_m2.is_finite() || input.area_m2 <= 0.0 {
+                return Err(HaresError::Envelope(format!(
+                    "opaque r_add_m2_k_w {r_add_m2_k_w}: material boundary area {} is not finite \
+                     and positive",
+                    input.area_m2
+                )));
+            }
+            let existing = input.exterior_extra_r_m2_k_w;
+            if !existing.is_finite() || existing < 0.0 {
+                return Err(HaresError::Envelope(format!(
+                    "exterior_extra_r_m2_k_w must be finite and >= 0.0, got {existing}"
+                )));
+            }
+            let material_r: f64 = input
+                .material_layers
+                .iter()
+                .filter(|layer| layer.is_usable())
+                .map(|layer| {
+                    layer.thickness_m
+                        / parallel_path_conductivity(layer.conductivity_w_m_k, input.framing_factor)
+                })
+                .sum();
+            let updated_extra = existing + r_add_m2_k_w;
+            let total_r = material_r + updated_extra;
+            if !updated_extra.is_finite() || !total_r.is_finite() {
+                return Err(HaresError::Envelope(format!(
+                    "opaque r_add_m2_k_w {r_add_m2_k_w} overflows the material resistance \
+                     {material_r}"
+                )));
+            }
+            input.exterior_extra_r_m2_k_w = updated_extra;
         }
         ResistancePath::Fallback => {
             let total = input.fallback_r_m2_k_w + r_add_m2_k_w;
@@ -300,8 +338,27 @@ fn scale_boundary_material_resistance(
         }
         ResistancePath::Material => {
             let framing_factor = input.framing_factor;
+            let existing_extra = input.exterior_extra_r_m2_k_w;
+            if !existing_extra.is_finite() || existing_extra < 0.0 {
+                return Err(HaresError::Envelope(format!(
+                    "{context}: exterior_extra_r_m2_k_w must be finite and >= 0.0, got \
+                     {existing_extra}"
+                )));
+            }
+            let scaled_extra = existing_extra * factor;
+            if !scaled_extra.is_finite() || (existing_extra > 0.0 && scaled_extra <= 0.0) {
+                return Err(HaresError::Envelope(format!(
+                    "{context}: exterior extra resistance {existing_extra} scaled by {factor} \
+                     became {scaled_extra}"
+                )));
+            }
             let mut scaled_conductivities = Vec::with_capacity(input.material_layers.len());
-            let mut scaled_total = 0.0;
+            let mut scaled_total = scaled_extra;
+            if !scaled_total.is_finite() {
+                return Err(HaresError::Envelope(format!(
+                    "{context}: scaled resistance total became {scaled_total}"
+                )));
+            }
             for layer in &input.material_layers {
                 if !layer.is_usable() {
                     scaled_conductivities.push(None);
@@ -337,6 +394,7 @@ fn scale_boundary_material_resistance(
                     layer.conductivity_w_m_k = conductivity;
                 }
             }
+            input.exterior_extra_r_m2_k_w = scaled_extra;
             input.framing_factor = None;
         }
         ResistancePath::Fallback => {
@@ -372,6 +430,12 @@ fn current_material_resistance(input: &BoundaryInput) -> Result<f64, HaresError>
             Ok(total)
         }
         ResistancePath::Material => {
+            let extra = input.exterior_extra_r_m2_k_w;
+            if !extra.is_finite() || extra < 0.0 {
+                return Err(HaresError::Envelope(format!(
+                    "exterior_extra_r_m2_k_w must be finite and >= 0.0, got {extra}"
+                )));
+            }
             let total: f64 = input
                 .material_layers
                 .iter()
@@ -380,7 +444,8 @@ fn current_material_resistance(input: &BoundaryInput) -> Result<f64, HaresError>
                     layer.thickness_m
                         / parallel_path_conductivity(layer.conductivity_w_m_k, input.framing_factor)
                 })
-                .sum();
+                .sum::<f64>()
+                + extra;
             if !total.is_finite() || total <= 0.0 {
                 return Err(HaresError::Envelope(format!(
                     "material layer resistances sum to {total} m2*K/W; a positive material \
@@ -407,13 +472,15 @@ fn current_material_resistance(input: &BoundaryInput) -> Result<f64, HaresError>
 /// Resolve the door retrofit target to the material resistance above the door
 /// air films, or `None` when `patch` sets no door target.
 ///
-/// A loaded construction table supplies the `"Door"` convention film
-/// resistance; only when no table is loaded does the resolved input's
-/// interior plus exterior films supply it. The target U-factor or R-value is
-/// the whole assembly resistance including films, so a target at or below the
-/// film resistance fails closed rather than producing a non-physical material
-/// resistance. This keeps low-R uninsulated metal doors whose assembly
-/// resistance sits just above the films representable.
+/// The film resistance is the boundary's OpenStudio-HPXML standard combined
+/// rating film sum, the same owner live conversion strips from a declared
+/// assembly R-value. Runtime boundary films are convection-only (roughly
+/// `1 / 3.076` per face on an inter-zone surface), so subtracting them would
+/// exceed the whole-assembly resistance of valid rated doors. The target
+/// U-factor or R-value is the whole assembly resistance including films, so a
+/// target at or below the film resistance fails closed rather than producing
+/// a non-physical material resistance. This keeps low-R uninsulated metal
+/// doors whose assembly resistance sits just above the films representable.
 ///
 /// # Errors
 ///
@@ -422,9 +489,7 @@ fn current_material_resistance(input: &BoundaryInput) -> Result<f64, HaresError>
 /// below the film resistance.
 pub fn door_target_material_resistance(
     boundary: &Boundary,
-    input: &BoundaryInput,
     patch: &EnvelopePatch,
-    lut: Option<&EnvelopeLookup>,
 ) -> Result<Option<f64>, HaresError> {
     let (assembly_r, field) = match (patch.door_u_w_m2_k, patch.door_r_m2_k_w) {
         (Some(_), Some(_)) => {
@@ -453,10 +518,7 @@ pub fn door_target_material_resistance(
         }
         (None, None) => return Ok(None),
     };
-    let films = match lut {
-        Some(lut) => lut.convention_films("Door"),
-        None => input.r_film_interior_m2_k_w + input.r_film_exterior_m2_k_w,
-    };
+    let films = standard_air_film_sum(boundary);
     if !assembly_r.is_finite() || assembly_r <= films {
         return Err(HaresError::Envelope(format!(
             "door boundary '{}': {field} target assembly resistance {assembly_r} m2*K/W is \
@@ -487,10 +549,8 @@ pub fn apply_door_retrofit(
     boundary: &Boundary,
     input: &mut BoundaryInput,
     patch: &EnvelopePatch,
-    lut: Option<&EnvelopeLookup>,
 ) -> Result<bool, HaresError> {
-    let Some(target_material_r) = door_target_material_resistance(boundary, input, patch, lut)?
-    else {
+    let Some(target_material_r) = door_target_material_resistance(boundary, patch)? else {
         return Ok(false);
     };
     let current = current_material_resistance(input)?;
@@ -540,159 +600,30 @@ impl ConditionedSlabRetrofit {
     }
 }
 
-/// Build the slab ground input for `boundary`, mirroring the live
-/// `resolve_slab_ground_input` contract and validating through the ISO kernel.
-fn slab_ground_input_for_boundary(
-    building: &Building,
-    boundary: &Boundary,
-) -> Result<
-    (
-        SlabGroundInput,
-        Option<SlabEdgeInsulation>,
-        Option<SlabEdgeInsulation>,
-    ),
-    HaresError,
-> {
-    let soil_conductivity_w_m_k = building.soil_conductivity_w_m_k;
-    let soil_diffusivity_m2_per_day = building.soil_diffusivity_m2_per_day;
-    let mut input = match &boundary.slab_spec {
-        Some(spec) => {
-            let vertical_edge_insulation = (spec.perimeter_insulation_r_m2_k_w != 0.0
-                || spec.perimeter_insulation_depth_m != 0.0)
-                .then_some(SlabEdgeInsulation {
-                    extent_m: spec.perimeter_insulation_depth_m,
-                    r_m2_k_w: spec.perimeter_insulation_r_m2_k_w,
-                });
-            let whole_slab_insulation_r_m2_k_w = if spec.under_slab_insulation_spans_entire_slab {
-                spec.under_slab_insulation_r_m2_k_w
-            } else {
-                0.0
-            };
-            SlabGroundInput {
-                area_m2: boundary.area_m2,
-                exposed_perimeter_m: spec.exposed_perimeter_m,
-                burial_depth_m: spec.burial_depth_m,
-                soil_conductivity_w_m_k,
-                soil_diffusivity_m2_per_day,
-                wall_thickness_m: spec.wall_thickness_m,
-                slab_thickness_m: spec.thickness_m,
-                carpet_fraction: spec.carpet_fraction,
-                carpet_r_m2_k_w: spec.carpet_r_m2_k_w,
-                whole_slab_insulation_r_m2_k_w,
-                vertical_edge_insulation,
-                horizontal_edge_insulation: None,
-            }
-        }
-        None => SlabGroundInput {
-            area_m2: boundary.area_m2,
-            exposed_perimeter_m: boundary
-                .perimeter_m
-                .unwrap_or_else(|| 4.0 * boundary.area_m2.sqrt()),
-            burial_depth_m: boundary.foundation_depth_m.unwrap_or(0.0),
-            soil_conductivity_w_m_k,
-            soil_diffusivity_m2_per_day,
-            wall_thickness_m: ISO13370_DEFAULT_WALL_THICKNESS_M,
-            slab_thickness_m: ISO13370_DEFAULT_SLAB_THICKNESS_M,
-            carpet_fraction: 0.0,
-            carpet_r_m2_k_w: 0.0,
-            whole_slab_insulation_r_m2_k_w: boundary.perimeter_insulation_r_m2_k_w.unwrap_or(0.0),
-            vertical_edge_insulation: None,
-            horizontal_edge_insulation: None,
-        },
-    };
-    let (exterior, under_slab) = boundary
-        .slab_spec
-        .as_ref()
-        .map_or((None, None), slab_horizontal_edge_insulation_candidates);
-    if let (Some(exterior), Some(under_slab)) = (exterior, under_slab) {
-        let mut under_input = input;
-        under_input.horizontal_edge_insulation = Some(under_slab);
-        iso13370_slab_ground(&under_input).map_err(|err| slab_ground_error(boundary, &err))?;
-        input.horizontal_edge_insulation = Some(exterior);
-        iso13370_slab_ground(&input).map_err(|err| slab_ground_error(boundary, &err))?;
-        return Err(slab_ground_error(
-            boundary,
-            &SlabGroundError::UnsupportedHorizontalEdgeInsulationCombination,
-        ));
-    }
-    input.horizontal_edge_insulation = exterior.or(under_slab);
-    iso13370_slab_ground(&input).map_err(|err| slab_ground_error(boundary, &err))?;
-    Ok((input, exterior, under_slab))
-}
-
-fn slab_horizontal_edge_insulation_candidates(
-    spec: &SlabThermalSpec,
-) -> (Option<SlabEdgeInsulation>, Option<SlabEdgeInsulation>) {
-    let exterior = (spec.exterior_horizontal_insulation_r_m2_k_w != 0.0
-        || spec.exterior_horizontal_insulation_width_m != 0.0)
-        .then_some(SlabEdgeInsulation {
-            extent_m: spec.exterior_horizontal_insulation_width_m,
-            r_m2_k_w: spec.exterior_horizontal_insulation_r_m2_k_w,
-        });
-    let under_slab = (!spec.under_slab_insulation_spans_entire_slab
-        && (spec.under_slab_insulation_r_m2_k_w != 0.0
-            || spec.under_slab_insulation_width_m != 0.0))
-        .then_some(SlabEdgeInsulation {
-            extent_m: spec.under_slab_insulation_width_m,
-            r_m2_k_w: spec.under_slab_insulation_r_m2_k_w,
-        });
-    (exterior, under_slab)
-}
-
 fn slab_ground_error(boundary: &Boundary, err: &SlabGroundError) -> HaresError {
     HaresError::Envelope(format!("slab boundary '{}': {err}", boundary.id))
-}
-
-/// The exterior-to-interior Kiva slab RC layers: massless whole-slab
-/// insulation on the cold side of the concrete mass, then a massless carpet
-/// layer. Mirrors the live slab layer order so the coupled 2D soil domain
-/// keeps owning soil heat flow.
-fn kiva_slab_layers(input: &SlabGroundInput) -> Vec<PrecomputedRCLayer> {
-    let mut layers = Vec::with_capacity(3);
-    if input.whole_slab_insulation_r_m2_k_w > 0.0 {
-        layers.push(PrecomputedRCLayer {
-            resistance_m2_k_w: input.whole_slab_insulation_r_m2_k_w,
-            capacitance_kj_m2_k: 0.0,
-        });
-    }
-    let r_concrete = if input.slab_thickness_m > 0.0 {
-        input.slab_thickness_m / ISO13370_CONCRETE_CONDUCTIVITY_W_M_K
-    } else {
-        0.0
-    };
-    if r_concrete > 0.0 {
-        let capacitance_kj_m2_k =
-            CONCRETE_DENSITY_KG_M3 * CONCRETE_CP_J_KG_K * input.slab_thickness_m / 1000.0;
-        layers.push(PrecomputedRCLayer {
-            resistance_m2_k_w: r_concrete,
-            capacitance_kj_m2_k,
-        });
-    }
-    let r_carpet = input.carpet_fraction * input.carpet_r_m2_k_w;
-    if r_carpet > 0.0 {
-        layers.push(PrecomputedRCLayer {
-            resistance_m2_k_w: r_carpet,
-            capacitance_kj_m2_k: 0.0,
-        });
-    }
-    layers
 }
 
 /// Compute the Kiva-aligned retrofit for one conditioned slab, adding
 /// `floor_r_add_m2_k_w` to the slab's whole-slab insulation while preserving
 /// partial edge insulation and the spec's whole-slab span flag.
 ///
-/// Returns `Ok(None)` when the addition is zero, the boundary is not a
-/// conditioned slab target, or the slab has zero area. The spec itself is
-/// never mutated.
+/// `current_precomputed_rc` is the slab boundary input's canonical Kiva layer
+/// stack: the current accumulated whole-slab insulation is derived from its
+/// leading massless insulation layers ahead of the exact concrete/carpet tail,
+/// so sequential retrofits accumulate without duplicating state or mutating
+/// the slab spec. Returns `Ok(None)` when the addition is zero, the boundary
+/// is not a conditioned slab target, or the slab has zero area.
 ///
 /// # Errors
 ///
-/// [`HaresError::Envelope`] when the addition is negative or non-finite, or
-/// when the base or updated slab input fails ISO 13370 validation.
+/// [`HaresError::Envelope`] when the addition is negative or non-finite, when
+/// a non-empty current layer stack does not match the base Kiva stack, or when
+/// the updated slab input fails ISO 13370 validation.
 pub fn retrofit_conditioned_slab(
     building: &Building,
     boundary: &Boundary,
+    current_precomputed_rc: &[PrecomputedRCLayer],
     floor_r_add_m2_k_w: f64,
 ) -> Result<Option<ConditionedSlabRetrofit>, HaresError> {
     if !floor_r_add_m2_k_w.is_finite() || floor_r_add_m2_k_w < 0.0 {
@@ -707,17 +638,76 @@ pub fn retrofit_conditioned_slab(
     {
         return Ok(None);
     }
-    let (mut input, exterior_horizontal_insulation, under_slab_horizontal_insulation) =
-        slab_ground_input_for_boundary(building, boundary)?;
-    input.whole_slab_insulation_r_m2_k_w += floor_r_add_m2_k_w;
+    let base = resolve_slab_ground_input(building, boundary)
+        .map_err(|err| slab_ground_error(boundary, &err))?;
+    let base_whole = base.input.whole_slab_insulation_r_m2_k_w;
+    let base_layers = kiva_slab_layers(&base.input);
+    let expected_tail = kiva_slab_layers(&SlabGroundInput {
+        whole_slab_insulation_r_m2_k_w: 0.0,
+        ..base.input
+    });
+    let current_whole = if current_precomputed_rc.is_empty() {
+        base_whole
+    } else {
+        let mismatch = || {
+            HaresError::Envelope(format!(
+                "slab boundary '{}': precomputed RC layers do not match the base Kiva slab \
+                 stack for accumulating floor_r_add_m2_k_w",
+                boundary.id
+            ))
+        };
+        if current_precomputed_rc.len() < base_layers.len()
+            || current_precomputed_rc.len() < expected_tail.len()
+        {
+            return Err(mismatch());
+        }
+        let tail_start = current_precomputed_rc.len() - expected_tail.len();
+        for (actual, expected) in current_precomputed_rc[tail_start..]
+            .iter()
+            .zip(&expected_tail)
+        {
+            if actual.resistance_m2_k_w.to_bits() != expected.resistance_m2_k_w.to_bits()
+                || actual.capacitance_kj_m2_k.to_bits() != expected.capacitance_kj_m2_k.to_bits()
+            {
+                return Err(mismatch());
+            }
+        }
+        let mut whole = 0.0_f64;
+        for layer in &current_precomputed_rc[..tail_start] {
+            if !layer.resistance_m2_k_w.is_finite()
+                || layer.resistance_m2_k_w <= 0.0
+                || layer.capacitance_kj_m2_k.to_bits() != 0.0f64.to_bits()
+            {
+                return Err(mismatch());
+            }
+            whole += layer.resistance_m2_k_w;
+            if !whole.is_finite() {
+                return Err(mismatch());
+            }
+        }
+        if whole < base_whole {
+            return Err(mismatch());
+        }
+        whole
+    };
+    let updated_whole = current_whole + floor_r_add_m2_k_w;
+    if !updated_whole.is_finite() || updated_whole < 0.0 {
+        return Err(HaresError::Envelope(format!(
+            "slab boundary '{}': floor_r_add_m2_k_w {floor_r_add_m2_k_w} overflows the current \
+             whole-slab insulation {current_whole}",
+            boundary.id
+        )));
+    }
+    let mut input = base.input;
+    input.whole_slab_insulation_r_m2_k_w = updated_whole;
     let thermal = iso13370_slab_ground(&input).map_err(|err| slab_ground_error(boundary, &err))?;
     let layers = kiva_slab_layers(&input);
     Ok(Some(ConditionedSlabRetrofit {
         input,
         r_floor_m2_k_w: thermal.r_floor_m2_k_w,
         layers,
-        exterior_horizontal_insulation,
-        under_slab_horizontal_insulation,
+        exterior_horizontal_insulation: base.exterior_horizontal_insulation,
+        under_slab_horizontal_insulation: base.under_slab_horizontal_insulation,
     }))
 }
 
@@ -763,7 +753,9 @@ pub fn apply_window_u_factor(
 /// The prospective overhang mutation for one window.
 enum PreparedOverhang {
     Unchanged,
-    Clear,
+    Clear {
+        height_override: Option<f64>,
+    },
     Install {
         geometry: OverhangGeometry,
         height_override: Option<f64>,
@@ -779,14 +771,16 @@ fn prepare_overhang(
     };
     overhang.validate()?;
     if overhang.depth_m == 0.0 {
-        // A zero-depth target clears the geometric overhang and leaves the
-        // window's aperture height unchanged.
-        return Ok(PreparedOverhang::Clear);
+        // A zero-depth target clears the geometric overhang while preserving
+        // any aperture-height override carried through composition.
+        return Ok(PreparedOverhang::Clear {
+            height_override: overhang.height_m,
+        });
     }
     let height = match overhang.height_m {
         Some(height) => height,
-        None => window.height.map_or_else(
-            || length_ft_to_m(DEFAULT_WINDOW_HEIGHT_FT),
+        None => window.height.map_or(
+            NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M,
             WindowHeight::metres,
         ),
     };
@@ -811,9 +805,10 @@ fn prepare_overhang(
 /// overhang, deriving its height from the window's existing aperture height
 /// (or the OpenStudio-HPXML default when none is declared) unless the target
 /// supplies `height_m`, in which case the window's height is overridden to
-/// that value. A zero-depth target clears the overhang and preserves the
-/// aperture height. All targets are validated and the overhang geometry is
-/// built before the window is mutated.
+/// that value. A zero-depth target clears the overhang, preserves the
+/// aperture height, and re-establishes any composed `height_m` override as a
+/// configured aperture height. All targets are validated and the overhang
+/// geometry is built before the window is mutated.
 ///
 /// # Errors
 ///
@@ -863,11 +858,14 @@ pub fn apply_window_optical_patch(
     }
     match overhang {
         PreparedOverhang::Unchanged => {}
-        PreparedOverhang::Clear => {
+        PreparedOverhang::Clear { height_override } => {
             window.overhang = None;
             // HPXML's zero-depth form retains the aperture for natural
-            // ventilation while surface geometry returns to the default height.
-            if let Some(WindowHeight::Overhang(height)) = window.height {
+            // ventilation while surface geometry returns to the default
+            // height; a composed height override stays configured.
+            if let Some(height) = height_override {
+                window.height = Some(WindowHeight::Configured(height));
+            } else if let Some(WindowHeight::Overhang(height)) = window.height {
                 window.height = Some(WindowHeight::NonPositiveOverhang(height));
             }
         }
@@ -938,7 +936,6 @@ pub fn apply_post_lut_envelope_patch(
     patch: &EnvelopePatch,
     building: &mut Building,
     inputs: &mut [BoundaryInput],
-    lut: Option<&EnvelopeLookup>,
 ) -> Result<Vec<(usize, ConditionedSlabRetrofit)>, HaresError> {
     patch.validate()?;
     if patch.is_no_op() {
@@ -991,7 +988,12 @@ pub fn apply_post_lut_envelope_patch(
         for (index, boundary) in building.boundaries.iter().enumerate() {
             if boundary.boundary_type == BoundaryType::Slab
                 && targets_floor_r_add(boundary)
-                && let Some(retrofit) = retrofit_conditioned_slab(building, boundary, floor_r_add)?
+                && let Some(retrofit) = retrofit_conditioned_slab(
+                    building,
+                    boundary,
+                    &inputs[index].precomputed_rc,
+                    floor_r_add,
+                )?
             {
                 slab_retrofits.push((index, retrofit));
             }
@@ -1026,7 +1028,7 @@ pub fn apply_post_lut_envelope_patch(
             apply_wall_r_mult(input, wall_r_mult)?;
         }
         if targets_door_retrofit(boundary) {
-            apply_door_retrofit(boundary, input, patch, lut)?;
+            apply_door_retrofit(boundary, input, patch)?;
         }
         let targets_optical = touches_window_optical && targets_outdoor_vertical_window(boundary);
         if (touches_window_thermal && targets_vertical_window(boundary)) || targets_optical {
@@ -1061,13 +1063,11 @@ pub fn apply_post_lut_envelope_patch(
 
 #[cfg(test)]
 mod tests {
-    use std::sync::OnceLock;
-
-    use hares_envelope::boundary_rc::split_rc_layer_count;
     use hares_envelope::{
         ExteriorTarget, GroundDriver, InteriorLwrMethod, assemble_building_rc, plan_material_layers,
     };
-    use hares_input::hpxml::{Site, Window};
+    use hares_input::hpxml::{Site, SlabThermalSpec, Window};
+    use hares_physics::ground::ISO13370_DEFAULT_WALL_THICKNESS_M;
 
     use super::*;
 
@@ -1195,6 +1195,7 @@ mod tests {
             exterior: ExteriorTarget::Outdoor,
             material_layers: Vec::new(),
             precomputed_rc: Vec::new(),
+            exterior_extra_r_m2_k_w: 0.0,
             fallback_r_m2_k_w: 2.5,
             r_film_interior_m2_k_w: 0.12,
             r_film_exterior_m2_k_w: 0.04,
@@ -1245,6 +1246,10 @@ mod tests {
         assert_eq!(
             actual.r_film_exterior_m2_k_w.to_bits(),
             expected.r_film_exterior_m2_k_w.to_bits()
+        );
+        assert_eq!(
+            actual.exterior_extra_r_m2_k_w.to_bits(),
+            expected.exterior_extra_r_m2_k_w.to_bits()
         );
         assert_eq!(
             actual.framing_factor.map(f64::to_bits),
@@ -1325,14 +1330,6 @@ mod tests {
             (layer.density_kg_m3 * layer.specific_heat_j_kg_k * layer.thickness_m).to_bits()
         })
         .collect()
-    }
-
-    fn shipped_envelope_lut() -> &'static EnvelopeLookup {
-        static LUT: OnceLock<EnvelopeLookup> = OnceLock::new();
-        LUT.get_or_init(|| {
-            EnvelopeLookup::load(&crate::shipped_defaults_dir().join("envelope"))
-                .expect("the shipped envelope LUT loads")
-        })
     }
 
     fn assert_close(actual: f64, expected: f64, label: &str) {
@@ -1465,6 +1462,27 @@ mod tests {
         let door = boundary("door", BoundaryType::Door, conditioned(), ZoneType::Outdoor);
         assert!(!targets_wall_r_mult(&door));
         assert!(targets_door_retrofit(&door));
+        let garage_service_door = boundary(
+            "garage-door",
+            BoundaryType::Door,
+            conditioned(),
+            ZoneType::Garage,
+        );
+        assert!(targets_door_retrofit(&garage_service_door));
+        let garage_overhead_door = boundary(
+            "overhead-door",
+            BoundaryType::Door,
+            ZoneType::Garage,
+            ZoneType::Outdoor,
+        );
+        assert!(!targets_door_retrofit(&garage_overhead_door));
+        let same_zone_door = boundary(
+            "partition-door",
+            BoundaryType::Door,
+            conditioned(),
+            conditioned(),
+        );
+        assert!(!targets_door_retrofit(&same_zone_door));
 
         let window = boundary(
             "window",
@@ -1616,87 +1634,67 @@ mod tests {
     }
 
     #[test]
-    fn material_r_add_preserves_resolved_material_chain_with_exterior_resistance() {
+    fn material_r_add_keeps_physical_layers_and_accumulates_exterior_resistance() {
         let mut input = input(10.0);
         input.framing_factor = Some(0.25);
         input.material_layers = vec![
             material_layer(0.02, 0.16, 900.0, 1000.0),
             material_layer(0.14, 0.045, 20.0, 1000.0),
         ];
-        let old_layers = input.material_layers.clone();
-        let old_plan = plan_material_layers(&old_layers, input.area_m2, Some(0.25), false)
-            .expect("old plan")
-            .expect("usable");
-        let old_resistance: f64 = old_plan
-            .layers
-            .iter()
-            .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
-            .sum();
-        let mut expected_promoted = Vec::new();
-        for layer in &old_plan.layers {
-            let resistance = layer.thickness_m / layer.conductivity_w_m_k;
-            let capacitance_j_m2_k =
-                layer.density_kg_m3 * layer.specific_heat_j_kg_k * layer.thickness_m;
-            let sub_layers = split_rc_layer_count(resistance, capacitance_j_m2_k);
-            for _ in 0..sub_layers {
-                expected_promoted.push((
-                    resistance / sub_layers as f64,
-                    (capacitance_j_m2_k / sub_layers as f64) / 1000.0,
-                ));
-            }
-        }
         let original = input.clone();
+        let old_resistance: f64 = plan_material_layers(
+            &input.material_layers,
+            input.area_m2,
+            input.framing_factor,
+            false,
+        )
+        .expect("old plan")
+        .expect("usable")
+        .layers
+        .iter()
+        .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
+        .sum();
 
         let mut neutral = input.clone();
         prepend_opaque_r_add(&mut neutral, 0.0).expect("zero r_add is a no-op");
         assert_input_bitwise_eq(&neutral, &original);
 
-        prepend_opaque_r_add(&mut input, 1.25).expect("valid r_add promotes material chain");
-
-        assert!(input.material_layers.is_empty());
-        assert_eq!(input.framing_factor, None);
-        assert_eq!(input.precomputed_rc.len(), expected_promoted.len() + 1);
-        assert_eq!(
-            input.precomputed_rc[0].resistance_m2_k_w.to_bits(),
-            1.25f64.to_bits()
-        );
-        assert_eq!(
-            input.precomputed_rc[0].capacitance_kj_m2_k.to_bits(),
-            0.0f64.to_bits()
-        );
-        for (actual, (resistance, capacitance_kj)) in
-            input.precomputed_rc[1..].iter().zip(&expected_promoted)
-        {
+        prepend_opaque_r_add(&mut input, 1.25).expect("valid r_add accumulates exterior R");
+        assert_eq!(input.exterior_extra_r_m2_k_w.to_bits(), 1.25f64.to_bits());
+        assert_eq!(input.framing_factor, Some(0.25));
+        assert!(input.precomputed_rc.is_empty());
+        assert_eq!(input.material_layers.len(), original.material_layers.len());
+        for (actual, expected) in input.material_layers.iter().zip(&original.material_layers) {
+            assert_eq!(actual.thickness_m.to_bits(), expected.thickness_m.to_bits());
             assert_eq!(
-                actual.resistance_m2_k_w.to_bits(),
-                resistance.to_bits(),
-                "material sub-layer resistance stays bit-for-bit unchanged"
+                actual.conductivity_w_m_k.to_bits(),
+                expected.conductivity_w_m_k.to_bits()
             );
             assert_eq!(
-                actual.capacitance_kj_m2_k.to_bits(),
-                capacitance_kj.to_bits(),
-                "material sub-layer capacitance stays bit-for-bit unchanged"
+                actual.density_kg_m3.to_bits(),
+                expected.density_kg_m3.to_bits()
+            );
+            assert_eq!(
+                actual.specific_heat_j_kg_k.to_bits(),
+                expected.specific_heat_j_kg_k.to_bits()
             );
         }
-        let new_resistance: f64 = input
-            .precomputed_rc
-            .iter()
-            .map(|layer| layer.resistance_m2_k_w)
-            .sum();
+
+        // A second addition accumulates on the scalar, and the assembled
+        // material path closes on the full material plus exterior resistance.
+        prepend_opaque_r_add(&mut input, 0.75).expect("second addition accumulates");
+        assert_eq!(input.exterior_extra_r_m2_k_w.to_bits(), 2.0f64.to_bits());
+        let (_, diagnostics) = assemble_building_rc(
+            std::slice::from_ref(&input),
+            1,
+            &[100_000.0],
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("material boundary with exterior addition assembles");
         assert_close(
-            new_resistance,
-            old_resistance + 1.25,
-            "material resistance closure",
-        );
-        let new_capacitance_j_m2_k: f64 = input
-            .precomputed_rc
-            .iter()
-            .map(|layer| layer.capacitance_kj_m2_k * 1000.0)
-            .sum();
-        assert_close(
-            new_capacitance_j_m2_k,
-            old_plan.full_capacitance_j_k / input.area_m2,
-            "material capacitance closure",
+            diagnostics.boundaries[0].r_total_m2_k_w,
+            old_resistance + 2.0 + input.r_film_interior_m2_k_w + input.r_film_exterior_m2_k_w,
+            "material resistance closure including the exterior addition",
         );
     }
 
@@ -1730,7 +1728,6 @@ mod tests {
             },
             &mut building,
             &mut retrofitted_inputs,
-            None,
         )
         .expect("a valid band-limited material retrofit applies");
         let (retrofitted_rc, retrofitted_diagnostics) = assemble_building_rc(
@@ -1796,7 +1793,6 @@ mod tests {
             },
             &mut building,
             &mut retrofitted_inputs,
-            None,
         )
         .expect("valid attic R addition applies");
         let (retrofitted_rc, retrofitted_diagnostics) = assemble_building_rc(
@@ -1871,7 +1867,6 @@ mod tests {
             },
             &mut building,
             &mut retrofitted_inputs,
-            None,
         )
         .expect("valid attic R addition applies");
         let (_, retrofitted_diagnostics) = assemble_building_rc(
@@ -2061,39 +2056,35 @@ mod tests {
     // -- Door target ---------------------------------------------------------
 
     #[test]
-    fn door_target_uses_convention_films_when_a_lut_is_loaded() {
-        let lut = shipped_envelope_lut();
+    fn door_target_uses_standard_rating_films() {
         let door = boundary(
             "door",
             BoundaryType::Door,
             ZoneType::Conditioned,
             ZoneType::Outdoor,
         );
-        let input = input(2.0);
         let patch = EnvelopePatch {
             door_u_w_m2_k: Some(2.5),
             ..EnvelopePatch::default()
         };
-        let target = door_target_material_resistance(&door, &input, &patch, Some(lut))
+        let target = door_target_material_resistance(&door, &patch)
             .expect("a valid door U-factor resolves")
             .expect("a door target is present");
-        let expected = 1.0 / 2.5 - lut.convention_films("Door");
+        let films = standard_air_film_sum(&door);
+        let expected = 1.0 / 2.5 - films;
         assert_eq!(
             target.to_bits(),
             expected.to_bits(),
-            "LUT door films must come from convention_films(\"Door\")"
+            "door films must come from the boundary's standard combined rating film sum"
         );
-        assert_eq!(lut.convention_films("Door").to_bits(), 0.1585f64.to_bits());
-        // The input's own runtime films differ from the LUT convention film,
-        // proving the LUT path does not fall back to them.
-        assert_ne!(
-            (input.r_film_interior_m2_k_w + input.r_film_exterior_m2_k_w).to_bits(),
-            lut.convention_films("Door").to_bits()
+        assert!(
+            films < 0.1585,
+            "the outdoor standard rating films differ from the retired constant: {films}"
         );
     }
 
     #[test]
-    fn door_target_falls_back_to_input_films_only_without_a_lut() {
+    fn door_target_ignores_runtime_convection_films() {
         let door = boundary(
             "door",
             BoundaryType::Door,
@@ -2101,25 +2092,32 @@ mod tests {
             ZoneType::Outdoor,
         );
         let mut input = input(2.0);
-        input.r_film_interior_m2_k_w = 0.11;
-        input.r_film_exterior_m2_k_w = 0.05;
+        input.r_film_interior_m2_k_w = 0.325;
+        input.r_film_exterior_m2_k_w = 0.650;
         let patch = EnvelopePatch {
-            door_r_m2_k_w: Some(0.6),
+            door_r_m2_k_w: Some(1.0),
             ..EnvelopePatch::default()
         };
-        let target = door_target_material_resistance(&door, &input, &patch, None)
+        let target = door_target_material_resistance(&door, &patch)
             .expect("a valid door R-value resolves")
             .expect("a door target is present");
         assert_eq!(
             target.to_bits(),
-            (0.6_f64 - (0.11_f64 + 0.05_f64)).to_bits(),
-            "without a LUT the input's interior and exterior films are subtracted"
+            (1.0_f64 - standard_air_film_sum(&door)).to_bits(),
+            "runtime convection films must not be subtracted from the target"
         );
+        assert!(apply_door_retrofit(&door, &mut input, &patch).expect("door retrofit applies"));
+        assert_close(
+            input.fallback_r_m2_k_w,
+            target,
+            "door material resistance reaches the standard-film target",
+        );
+        assert_eq!(input.r_film_interior_m2_k_w.to_bits(), 0.325f64.to_bits());
+        assert_eq!(input.r_film_exterior_m2_k_w.to_bits(), 0.650f64.to_bits());
     }
 
     #[test]
     fn door_retrofit_scales_material_resistance_and_accepts_low_r_metal_doors() {
-        let lut = shipped_envelope_lut();
         let door = boundary(
             "steel-door",
             BoundaryType::Door,
@@ -2131,15 +2129,15 @@ mod tests {
         let old_capacitance = input.precomputed_rc[0].capacitance_kj_m2_k;
         let old_films = (input.r_film_interior_m2_k_w, input.r_film_exterior_m2_k_w);
         // U = 6.0 gives an assembly R of 1/6 = 0.1667, just above the
-        // convention film resistance 0.1585: a low-R uninsulated metal door.
+        // outdoor standard rating film sum: a low-R uninsulated metal door.
         let patch = EnvelopePatch {
             door_u_w_m2_k: Some(6.0),
             ..EnvelopePatch::default()
         };
-        let applied = apply_door_retrofit(&door, &mut input, &patch, Some(lut))
+        let applied = apply_door_retrofit(&door, &mut input, &patch)
             .expect("a low-R metal door above the films must apply");
         assert!(applied);
-        let target_material = 1.0 / 6.0 - lut.convention_films("Door");
+        let target_material = 1.0 / 6.0 - standard_air_film_sum(&door);
         assert!(target_material > 0.0);
         assert_close(
             input.precomputed_rc[0].resistance_m2_k_w,
@@ -2164,28 +2162,59 @@ mod tests {
             ..EnvelopePatch::default()
         };
         assert!(
-            !apply_door_retrofit(&door, &mut input, &no_target_patch, Some(lut))
+            !apply_door_retrofit(&door, &mut input, &no_target_patch)
                 .expect("no door target is a no-op")
         );
     }
 
     #[test]
+    fn door_retrofit_scales_explicit_material_layers_and_exterior_addition() {
+        let door = boundary(
+            "material-door",
+            BoundaryType::Door,
+            ZoneType::Conditioned,
+            ZoneType::Outdoor,
+        );
+        let mut input = input(2.0);
+        input.material_layers = vec![material_layer(0.04, 0.2, 900.0, 1000.0)];
+        input.exterior_extra_r_m2_k_w = 0.1;
+        let patch = EnvelopePatch {
+            door_u_w_m2_k: Some(2.0),
+            ..EnvelopePatch::default()
+        };
+        let target_material = 1.0 / 2.0 - standard_air_film_sum(&door);
+        assert!(apply_door_retrofit(&door, &mut input, &patch).expect("material door scales"));
+        assert_close(
+            current_material_resistance(&input).expect("material resistance includes extra"),
+            target_material,
+            "explicit material layers plus exterior addition reach the door target",
+        );
+        assert!(
+            input.material_layers[0].conductivity_w_m_k < 0.2,
+            "the explicit material layer resistance scales with the target"
+        );
+        assert!(
+            input.exterior_extra_r_m2_k_w > 0.1 && input.exterior_extra_r_m2_k_w.is_finite(),
+            "the exterior addition scales with the material resistance"
+        );
+        assert!(input.precomputed_rc.is_empty());
+    }
+
+    #[test]
     fn door_target_fails_closed_when_assembly_resistance_is_at_or_below_films() {
-        let lut = shipped_envelope_lut();
-        let films = lut.convention_films("Door");
         let door = boundary(
             "door",
             BoundaryType::Door,
             ZoneType::Conditioned,
             ZoneType::Outdoor,
         );
-        let input = input(2.0);
+        let films = standard_air_film_sum(&door);
 
         let at_films = EnvelopePatch {
             door_r_m2_k_w: Some(films),
             ..EnvelopePatch::default()
         };
-        let err = door_target_material_resistance(&door, &input, &at_films, Some(lut))
+        let err = door_target_material_resistance(&door, &at_films)
             .expect_err("an assembly R at the films fails closed");
         let message = err.to_string();
         assert!(
@@ -2197,7 +2226,7 @@ mod tests {
             door_u_w_m2_k: Some(8.0),
             ..EnvelopePatch::default()
         };
-        let err = door_target_material_resistance(&door, &input, &below_films, Some(lut))
+        let err = door_target_material_resistance(&door, &below_films)
             .expect_err("an assembly R below the films fails closed");
         assert!(err.to_string().contains("at or below"));
 
@@ -2206,7 +2235,7 @@ mod tests {
             door_r_m2_k_w: Some(1.0),
             ..EnvelopePatch::default()
         };
-        let err = door_target_material_resistance(&door, &input, &conflicting, Some(lut))
+        let err = door_target_material_resistance(&door, &conflicting)
             .expect_err("mutually exclusive door fields fail closed");
         assert!(err.to_string().contains("mutually exclusive"));
     }
@@ -2246,7 +2275,7 @@ mod tests {
         slab.slab_spec = Some(spec.clone());
         let building = test_building(vec![slab.clone()], Vec::new());
 
-        let retrofit = retrofit_conditioned_slab(&building, &slab, 1.0)
+        let retrofit = retrofit_conditioned_slab(&building, &slab, &[], 1.0)
             .expect("valid slab retrofit resolves")
             .expect("conditioned slab is targeted");
 
@@ -2338,7 +2367,7 @@ mod tests {
         slab.slab_spec = Some(slab_spec(false));
         let building = test_building(vec![slab.clone()], Vec::new());
 
-        let retrofit = retrofit_conditioned_slab(&building, &slab, 1.0)
+        let retrofit = retrofit_conditioned_slab(&building, &slab, &[], 1.0)
             .expect("valid slab retrofit resolves")
             .expect("conditioned slab is targeted");
         assert_eq!(
@@ -2352,7 +2381,7 @@ mod tests {
         );
 
         assert!(
-            retrofit_conditioned_slab(&building, &slab, 0.0)
+            retrofit_conditioned_slab(&building, &slab, &[], 0.0)
                 .expect("zero addition is neutral")
                 .is_none()
         );
@@ -2363,10 +2392,273 @@ mod tests {
             ZoneType::Ground,
         );
         assert!(
-            retrofit_conditioned_slab(&building, &unconditioned, 1.0)
+            retrofit_conditioned_slab(&building, &unconditioned, &[], 1.0)
                 .expect("unconditioned slab is not targeted")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn conditioned_slab_retrofit_shares_live_lut_resolution_and_rejects_malformed_stack() {
+        let mut slab = boundary(
+            "slab",
+            BoundaryType::Slab,
+            ZoneType::Conditioned,
+            ZoneType::Ground,
+        );
+        slab.area_m2 = 100.0;
+        slab.tilt_deg = Some(180.0);
+        slab.slab_spec = Some(slab_spec(true));
+        let building = test_building(vec![slab.clone()], Vec::new());
+
+        let shared = resolve_slab_ground_input(&building, &slab)
+            .expect("the shared live slab resolver resolves the fixture");
+        let retrofit = retrofit_conditioned_slab(&building, &slab, &[], 1.0)
+            .expect("valid slab retrofit resolves")
+            .expect("conditioned slab is targeted");
+        assert_eq!(
+            retrofit.input.horizontal_edge_insulation, shared.input.horizontal_edge_insulation,
+            "the retrofit reuses the live resolver's edge placement"
+        );
+        assert_eq!(
+            retrofit.input.whole_slab_insulation_r_m2_k_w.to_bits(),
+            (shared.input.whole_slab_insulation_r_m2_k_w + 1.0).to_bits()
+        );
+        let expected_layers = kiva_slab_layers(&retrofit.input);
+        assert_eq!(retrofit.layers.len(), expected_layers.len());
+        for (actual, expected) in retrofit.layers.iter().zip(&expected_layers) {
+            assert_eq!(
+                actual.resistance_m2_k_w.to_bits(),
+                expected.resistance_m2_k_w.to_bits()
+            );
+            assert_eq!(
+                actual.capacitance_kj_m2_k.to_bits(),
+                expected.capacitance_kj_m2_k.to_bits()
+            );
+        }
+        let updated_thermal =
+            iso13370_slab_ground(&retrofit.input).expect("updated slab input validates");
+        assert_eq!(
+            retrofit.r_floor_m2_k_w.to_bits(),
+            updated_thermal.r_floor_m2_k_w.to_bits()
+        );
+
+        let mut spanning_slab = boundary(
+            "spanning-slab",
+            BoundaryType::Slab,
+            ZoneType::Conditioned,
+            ZoneType::Ground,
+        );
+        spanning_slab.area_m2 = 100.0;
+        spanning_slab.tilt_deg = Some(180.0);
+        spanning_slab.slab_spec = Some(slab_spec(false));
+        let spanning_building = test_building(vec![spanning_slab.clone()], Vec::new());
+        let spanning_shared = resolve_slab_ground_input(&spanning_building, &spanning_slab)
+            .expect("the shared live resolver resolves the spanning fixture");
+        let spanning_retrofit =
+            retrofit_conditioned_slab(&spanning_building, &spanning_slab, &[], 1.0)
+                .expect("spanning slab retrofit resolves")
+                .expect("spanning slab is targeted");
+        assert_eq!(
+            spanning_retrofit
+                .input
+                .whole_slab_insulation_r_m2_k_w
+                .to_bits(),
+            (spanning_shared.input.whole_slab_insulation_r_m2_k_w + 1.0).to_bits(),
+            "the spanning fixture builds on the shared resolver's whole-slab insulation"
+        );
+        assert_eq!(spanning_retrofit.input.horizontal_edge_insulation, None);
+
+        let base_layers = kiva_slab_layers(&shared.input);
+        let mut wrong_tail = base_layers.clone();
+        if let Some(last) = wrong_tail.last_mut() {
+            last.resistance_m2_k_w += 0.5;
+        }
+        let err = retrofit_conditioned_slab(&building, &slab, &wrong_tail, 1.0)
+            .expect_err("a non-Kiva layer tail fails closed");
+        assert!(
+            err.to_string().contains("slab boundary 'slab'")
+                && err.to_string().contains("Kiva slab stack"),
+            "{err}"
+        );
+
+        let mut massive_leading = vec![precomputed_layer(0.25, 5.0)];
+        massive_leading.extend_from_slice(&base_layers);
+        let err = retrofit_conditioned_slab(&building, &slab, &massive_leading, 1.0)
+            .expect_err("a capacitance-bearing leading layer fails closed");
+        assert!(err.to_string().contains("Kiva slab stack"), "{err}");
+    }
+
+    #[test]
+    fn conditioned_slab_retrofit_accumulates_spanning_whole_slab_insulation() {
+        let mut slab = boundary(
+            "spanning-slab",
+            BoundaryType::Slab,
+            ZoneType::Conditioned,
+            ZoneType::Ground,
+        );
+        slab.area_m2 = 100.0;
+        slab.tilt_deg = Some(180.0);
+        slab.slab_spec = Some(slab_spec(false));
+        let mut building = test_building(vec![slab.clone()], Vec::new());
+        let mut inputs = vec![input(100.0)];
+        let first = EnvelopePatch {
+            floor_r_add_m2_k_w: Some(0.5),
+            ..EnvelopePatch::default()
+        };
+        let second = EnvelopePatch {
+            floor_r_add_m2_k_w: Some(1.0),
+            ..EnvelopePatch::default()
+        };
+        let first_retrofits = apply_post_lut_envelope_patch(&first, &mut building, &mut inputs)
+            .expect("first spanning-slab patch applies");
+        assert_eq!(
+            first_retrofits[0]
+                .1
+                .input
+                .whole_slab_insulation_r_m2_k_w
+                .to_bits(),
+            (1.5f64 + 0.5).to_bits(),
+            "the base spanning whole-slab insulation is the starting point"
+        );
+        let second_retrofits = apply_post_lut_envelope_patch(&second, &mut building, &mut inputs)
+            .expect("second spanning-slab patch applies");
+        assert_eq!(
+            second_retrofits[0]
+                .1
+                .input
+                .whole_slab_insulation_r_m2_k_w
+                .to_bits(),
+            (1.5f64 + 0.5 + 1.0).to_bits(),
+            "sequential spanning-slab additions accumulate"
+        );
+
+        let building = test_building(vec![slab.clone()], Vec::new());
+        let base = resolve_slab_ground_input(&building, &slab).expect("shared resolution");
+        let tail = kiva_slab_layers(&SlabGroundInput {
+            whole_slab_insulation_r_m2_k_w: 0.0,
+            ..base.input
+        });
+        let mut below_base = vec![precomputed_layer(1.0, 0.0)];
+        below_base.extend_from_slice(&tail);
+        let err = retrofit_conditioned_slab(&building, &slab, &below_base, 1.0)
+            .expect_err("a current whole-slab resistance below the base stack fails closed");
+        assert!(err.to_string().contains("Kiva slab stack"), "{err}");
+
+        let mut bad_building = test_building(vec![slab.clone()], Vec::new());
+        let original_boundaries = bad_building.boundaries.clone();
+        let mut bad_inputs = vec![input(100.0)];
+        bad_inputs[0].precomputed_rc = vec![precomputed_layer(0.5, 0.0)];
+        let original_bad_input = bad_inputs[0].clone();
+        let err = apply_post_lut_envelope_patch(
+            &EnvelopePatch {
+                floor_r_add_m2_k_w: Some(1.0),
+                ..EnvelopePatch::default()
+            },
+            &mut bad_building,
+            &mut bad_inputs,
+        )
+        .expect_err("a malformed slab stack fails the whole patch before mutation");
+        assert!(err.to_string().contains("Kiva slab stack"), "{err}");
+        assert_input_bitwise_eq(&bad_inputs[0], &original_bad_input);
+        assert_eq!(bad_building.boundaries, original_boundaries);
+    }
+
+    #[test]
+    fn post_lut_patch_targets_non_slab_floors_and_conditioned_roofs() {
+        let cases: [(&str, Boundary, f64); 5] = [
+            (
+                "floor-foundation",
+                boundary(
+                    "floor-foundation",
+                    BoundaryType::Floor,
+                    ZoneType::Conditioned,
+                    ZoneType::Foundation,
+                ),
+                1.0_f64,
+            ),
+            (
+                "floor-garage",
+                boundary(
+                    "floor-garage",
+                    BoundaryType::Floor,
+                    ZoneType::Conditioned,
+                    ZoneType::Garage,
+                ),
+                1.0_f64,
+            ),
+            (
+                "floor-outdoor",
+                boundary(
+                    "floor-outdoor",
+                    BoundaryType::Floor,
+                    ZoneType::Conditioned,
+                    ZoneType::Outdoor,
+                ),
+                1.0_f64,
+            ),
+            (
+                "attic-ceiling",
+                boundary(
+                    "attic-ceiling",
+                    BoundaryType::Floor,
+                    ZoneType::Conditioned,
+                    ZoneType::Attic,
+                ),
+                0.5_f64,
+            ),
+            (
+                "conditioned-roof",
+                boundary(
+                    "conditioned-roof",
+                    BoundaryType::Roof,
+                    ZoneType::Conditioned,
+                    ZoneType::Outdoor,
+                ),
+                0.5_f64,
+            ),
+        ];
+        let mut boundaries: Vec<Boundary> = cases.iter().map(|(_, b, _)| b.clone()).collect();
+        let garage_roof = boundary(
+            "garage-roof",
+            BoundaryType::Roof,
+            ZoneType::Garage,
+            ZoneType::Outdoor,
+        );
+        boundaries.push(garage_roof);
+        let mut building = test_building(boundaries, Vec::new());
+        let mut inputs: Vec<BoundaryInput> =
+            building.boundaries.iter().map(|_| input(10.0)).collect();
+        for input in &mut inputs {
+            input.precomputed_rc = vec![precomputed_layer(0.5, 20.0)];
+        }
+        let original_inputs = inputs.clone();
+        let patch = EnvelopePatch {
+            attic_r_add_m2_k_w: Some(0.5),
+            floor_r_add_m2_k_w: Some(1.0),
+            ..EnvelopePatch::default()
+        };
+        apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)
+            .expect("non-slab floor and conditioned-roof patch applies");
+        for (index, (id, _, expected_add)) in cases.iter().enumerate() {
+            assert_eq!(
+                inputs[index].precomputed_rc.len(),
+                2,
+                "{id} gains one exterior layer"
+            );
+            assert_eq!(
+                inputs[index].precomputed_rc[0].resistance_m2_k_w.to_bits(),
+                (*expected_add).to_bits(),
+                "{id} receives the expected R addition"
+            );
+            assert_eq!(
+                inputs[index].precomputed_rc[0]
+                    .capacitance_kj_m2_k
+                    .to_bits(),
+                0.0f64.to_bits()
+            );
+        }
+        assert_input_bitwise_eq(&inputs[cases.len()], &original_inputs[cases.len()]);
     }
 
     #[test]
@@ -2385,7 +2677,7 @@ mod tests {
         slab.slab_spec = Some(spec);
         let building = test_building(vec![slab.clone()], Vec::new());
 
-        let retrofit = retrofit_conditioned_slab(&building, &slab, 1.0)
+        let retrofit = retrofit_conditioned_slab(&building, &slab, &[], 1.0)
             .expect("valid slab retrofit resolves")
             .expect("conditioned slab is targeted");
 
@@ -2484,7 +2776,6 @@ mod tests {
             },
             &mut no_windows_building,
             &mut [],
-            None,
         )
         .expect_err("an impossible window U target fails even with no windows");
         assert!(err.to_string().contains("MAX_WINDOW_U_W_M2_K"));
@@ -2529,7 +2820,7 @@ mod tests {
             ..EnvelopePatch::default()
         };
 
-        apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs, None)
+        apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)
             .expect("non-outdoor thermal retrofit applies");
 
         let (_, _, r_ext) = window_u_factor_decomposition(1.8).expect("decomposition succeeds");
@@ -2628,7 +2919,7 @@ mod tests {
         let geometry = record.overhang.expect("overhang installed");
         assert_eq!(
             geometry.height_m().to_bits(),
-            length_ft_to_m(DEFAULT_WINDOW_HEIGHT_FT).to_bits()
+            NaturalVentilationConfig::DEFAULT_WINDOW_HEIGHT_M.to_bits()
         );
         assert_eq!(record.height, None);
     }
@@ -2691,7 +2982,7 @@ mod tests {
             ach50_new: Some(1.5),
             ..EnvelopePatch::default()
         };
-        apply_post_lut_envelope_patch(&patch, &mut building, &mut [], None)
+        apply_post_lut_envelope_patch(&patch, &mut building, &mut [])
             .expect("ach50 target applies");
         assert_eq!(building.infiltration_ach50, Some(1.5));
         assert_eq!(building.infiltration_cfm50, None);
@@ -2791,13 +3082,8 @@ mod tests {
             ach50_new: Some(2.0),
             ..EnvelopePatch::default()
         };
-        apply_post_lut_envelope_patch(
-            &patch,
-            &mut building,
-            &mut inputs,
-            Some(shipped_envelope_lut()),
-        )
-        .expect("compound patch applies");
+        apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)
+            .expect("compound patch applies");
 
         assert_eq!(inputs[0].precomputed_rc.len(), 2);
         assert_eq!(
@@ -2836,7 +3122,7 @@ mod tests {
         assert_input_bitwise_eq(&inputs[5], &original_inputs[5]);
         assert_eq!(building.skylights[0], original_skylight);
 
-        let door_target = 1.0 / 4.0 - shipped_envelope_lut().convention_films("Door");
+        let door_target = 1.0 / 4.0 - standard_air_film_sum(&building.boundaries[6]);
         assert_close(
             inputs[6].precomputed_rc[0].resistance_m2_k_w,
             door_target,
@@ -2875,7 +3161,7 @@ mod tests {
             ..EnvelopePatch::default()
         };
         assert!(patch.is_no_op());
-        let retrofits = apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs, None)
+        let retrofits = apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)
             .expect("neutral patch short-circuits");
         assert!(retrofits.is_empty());
         assert_eq!(building, original_building);
@@ -2901,7 +3187,7 @@ mod tests {
             wall_r_mult: Some(1.5),
             ..EnvelopePatch::default()
         };
-        let err = apply_post_lut_envelope_patch(&patch, &mut building, &mut [], None)
+        let err = apply_post_lut_envelope_patch(&patch, &mut building, &mut [])
             .expect_err("misaligned inputs fail closed");
         assert!(err.to_string().contains("boundary inputs"));
 
@@ -2911,18 +3197,23 @@ mod tests {
             window_shgc: Some(0.3),
             ..EnvelopePatch::default()
         };
-        let err = apply_post_lut_envelope_patch(
-            &window_patch,
-            &mut window_building,
-            &mut window_inputs,
-            None,
-        )
-        .expect_err("a targeted window without a window record fails closed");
+        let err =
+            apply_post_lut_envelope_patch(&window_patch, &mut window_building, &mut window_inputs)
+                .expect_err("a targeted window without a window record fails closed");
         assert!(err.to_string().contains("no Window record"));
         assert_input_bitwise_eq(&window_inputs[0], &input(4.0));
 
-        // Keep the wall fixture used so the fixture helper stays exercised.
-        assert!(targets_wall_r_mult(&wall));
+        let mut wall_inputs = vec![input(10.0)];
+        let original_wall_input = wall_inputs[0].clone();
+        let invalid_wall_patch = EnvelopePatch {
+            wall_r_mult: Some(0.0),
+            ..EnvelopePatch::default()
+        };
+        let err =
+            apply_post_lut_envelope_patch(&invalid_wall_patch, &mut building, &mut wall_inputs)
+                .expect_err("an invalid wall multiplier fails closed on the wall fixture");
+        assert!(err.to_string().contains("wall_r_mult"));
+        assert_input_bitwise_eq(&wall_inputs[0], &original_wall_input);
     }
 
     #[test]
@@ -2947,16 +3238,11 @@ mod tests {
         let original_inputs = inputs.clone();
         let patch = EnvelopePatch {
             wall_r_mult: Some(2.0),
-            door_r_m2_k_w: Some(shipped_envelope_lut().convention_films("Door")),
+            door_r_m2_k_w: Some(standard_air_film_sum(&building.boundaries[1])),
             ..EnvelopePatch::default()
         };
-        let err = apply_post_lut_envelope_patch(
-            &patch,
-            &mut building,
-            &mut inputs,
-            Some(shipped_envelope_lut()),
-        )
-        .expect_err("a door target at the films fails the whole patch");
+        let err = apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)
+            .expect_err("a door target at the films fails the whole patch");
         assert!(err.to_string().contains("at or below"));
         assert_eq!(building, original_building);
         for (actual, expected) in inputs.iter().zip(&original_inputs) {
@@ -2977,12 +3263,11 @@ mod tests {
         slab.slab_spec = Some(slab_spec(true));
         let mut building = test_building(vec![slab], Vec::new());
         let mut inputs = vec![input(100.0)];
-        inputs[0].precomputed_rc = vec![precomputed_layer(0.077_39, 214.0)];
         let patch = EnvelopePatch {
             floor_r_add_m2_k_w: Some(1.5),
             ..EnvelopePatch::default()
         };
-        let retrofits = apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs, None)
+        let retrofits = apply_post_lut_envelope_patch(&patch, &mut building, &mut inputs)
             .expect("slab patch applies");
         assert_eq!(retrofits.len(), 1);
         let (index, retrofit) = &retrofits[0];
@@ -2999,6 +3284,306 @@ mod tests {
         assert_eq!(
             inputs[0].precomputed_rc[0].capacitance_kj_m2_k.to_bits(),
             0.0f64.to_bits()
+        );
+    }
+
+    #[test]
+    fn overhang_height_override_survives_composition_and_clear_like_sequential_application() {
+        let patch_override = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 0.8,
+                top_offset_m: 0.1,
+                height_m: Some(1.6),
+            }),
+            ..EnvelopePatch::default()
+        };
+        let patch_replace_without_height = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch {
+                depth_m: 1.0,
+                top_offset_m: 0.1,
+                height_m: None,
+            }),
+            ..EnvelopePatch::default()
+        };
+
+        let mut sequential = window_record("win");
+        apply_window_optical_patch(&mut sequential, &patch_override).expect("override installs");
+        apply_window_optical_patch(&mut sequential, &patch_replace_without_height)
+            .expect("replacement installs");
+
+        let mut composed_window = window_record("win");
+        let composed = patch_override
+            .compose(&patch_replace_without_height)
+            .expect("patches compose");
+        apply_window_optical_patch(&mut composed_window, &composed).expect("composed installs");
+
+        assert_eq!(
+            composed_window.height, sequential.height,
+            "a second overhang target without height_m must keep the earlier aperture height"
+        );
+        assert_eq!(
+            composed_window
+                .overhang
+                .expect("overhang")
+                .height_m()
+                .to_bits(),
+            sequential.overhang.expect("overhang").height_m().to_bits(),
+            "composed overhang geometry height must match sequential application"
+        );
+
+        let clear = EnvelopePatch {
+            window_overhang: Some(WindowOverhangPatch::default()),
+            ..EnvelopePatch::default()
+        };
+        let mut sequential_clear = window_record("win");
+        apply_window_optical_patch(&mut sequential_clear, &patch_override)
+            .expect("override installs");
+        apply_window_optical_patch(&mut sequential_clear, &clear).expect("clear applies");
+
+        let mut composed_clear_window = window_record("win");
+        let composed_clear = patch_override.compose(&clear).expect("clear composes");
+        apply_window_optical_patch(&mut composed_clear_window, &composed_clear)
+            .expect("composed clear applies");
+        assert_eq!(composed_clear_window.overhang, None);
+        assert_eq!(
+            composed_clear_window.height, sequential_clear.height,
+            "clearing through a composed overlay must preserve the same aperture as sequential clearing"
+        );
+    }
+
+    #[test]
+    fn door_target_uses_standard_rating_films_for_real_converted_door_inputs() {
+        use hares_physics::film_coefficients::{
+            AirFilmBoundaryType, StandardAirFilmBoundary, SurfaceRoughness, ZoneLabel,
+            film_resistances, standard_combined_air_film_r,
+        };
+
+        let (r_int_garage, _) = film_resistances(
+            90.0,
+            ZoneLabel::Conditioned,
+            ZoneLabel::Garage,
+            3.0,
+            10.0,
+            10.0,
+            SurfaceRoughness::MediumRough,
+        );
+        let garage_door = boundary(
+            "garage-door",
+            BoundaryType::Door,
+            ZoneType::Conditioned,
+            ZoneType::Garage,
+        );
+        let mut garage_input = input(2.0);
+        garage_input.r_film_interior_m2_k_w = r_int_garage;
+        garage_input.r_film_exterior_m2_k_w = r_int_garage;
+        let garage_patch = EnvelopePatch {
+            door_u_w_m2_k: Some(2.0),
+            ..EnvelopePatch::default()
+        };
+        let garage_target = door_target_material_resistance(&garage_door, &garage_patch)
+            .expect("a U-2.0 garage service door target is physically representable")
+            .expect("a door target is present");
+        let garage_standard_films = standard_combined_air_film_r(StandardAirFilmBoundary {
+            boundary_type: AirFilmBoundaryType::Door,
+            tilt_deg: 90.0,
+            floor_or_ceiling: None,
+            exterior_adjacent: false,
+        });
+        assert_close(
+            garage_target,
+            1.0 / 2.0 - garage_standard_films,
+            "garage door target subtracts the inter-zone standard rating film sum",
+        );
+        let mut garage_applied = garage_input.clone();
+        assert!(
+            apply_door_retrofit(&garage_door, &mut garage_applied, &garage_patch)
+                .expect("real converted garage door input scales")
+        );
+        assert_close(
+            garage_applied.fallback_r_m2_k_w,
+            garage_target,
+            "real converted garage door input reaches the target material resistance",
+        );
+
+        let (r_int_out, r_ext_out) = film_resistances(
+            90.0,
+            ZoneLabel::Conditioned,
+            ZoneLabel::Outdoor,
+            3.0,
+            10.0,
+            10.0,
+            SurfaceRoughness::MediumRough,
+        );
+        let outdoor_door = boundary(
+            "outdoor-door",
+            BoundaryType::Door,
+            ZoneType::Conditioned,
+            ZoneType::Outdoor,
+        );
+        let mut outdoor_input = input(2.0);
+        outdoor_input.r_film_interior_m2_k_w = r_int_out;
+        outdoor_input.r_film_exterior_m2_k_w = r_ext_out;
+        let metal_patch = EnvelopePatch {
+            door_u_w_m2_k: Some(6.0),
+            ..EnvelopePatch::default()
+        };
+        let outdoor_target = door_target_material_resistance(&outdoor_door, &metal_patch)
+            .expect("a U-6.0 outdoor metal door target is physically representable")
+            .expect("a door target is present");
+        let outdoor_standard_films = standard_combined_air_film_r(StandardAirFilmBoundary {
+            boundary_type: AirFilmBoundaryType::Door,
+            tilt_deg: 90.0,
+            floor_or_ceiling: None,
+            exterior_adjacent: true,
+        });
+        assert_close(
+            outdoor_target,
+            1.0 / 6.0 - outdoor_standard_films,
+            "outdoor door target subtracts the outdoor standard rating film sum",
+        );
+        let mut outdoor_applied = outdoor_input.clone();
+        assert!(
+            apply_door_retrofit(&outdoor_door, &mut outdoor_applied, &metal_patch)
+                .expect("real converted outdoor door input scales")
+        );
+        assert_close(
+            outdoor_applied.fallback_r_m2_k_w,
+            outdoor_target,
+            "real converted outdoor metal door input reaches the target material resistance",
+        );
+    }
+
+    #[test]
+    fn sequential_slab_retrofits_accumulate_floor_r_additions_like_composed_patch() {
+        let mut slab = boundary(
+            "slab",
+            BoundaryType::Slab,
+            ZoneType::Conditioned,
+            ZoneType::Ground,
+        );
+        slab.area_m2 = 100.0;
+        slab.tilt_deg = Some(180.0);
+        slab.slab_spec = Some(slab_spec(true));
+
+        let first = EnvelopePatch {
+            floor_r_add_m2_k_w: Some(1.5),
+            ..EnvelopePatch::default()
+        };
+        let second = EnvelopePatch {
+            floor_r_add_m2_k_w: Some(1.0),
+            ..EnvelopePatch::default()
+        };
+        let composed = first.compose(&second).expect("slab patches compose");
+
+        let mut seq_building = test_building(vec![slab.clone()], Vec::new());
+        let mut seq_inputs = vec![input(100.0)];
+        apply_post_lut_envelope_patch(&first, &mut seq_building, &mut seq_inputs)
+            .expect("first slab patch applies");
+        let seq_retrofits =
+            apply_post_lut_envelope_patch(&second, &mut seq_building, &mut seq_inputs)
+                .expect("second slab patch applies");
+
+        let mut comp_building = test_building(vec![slab], Vec::new());
+        let mut comp_inputs = vec![input(100.0)];
+        let comp_retrofits =
+            apply_post_lut_envelope_patch(&composed, &mut comp_building, &mut comp_inputs)
+                .expect("composed slab patch applies");
+
+        assert_eq!(seq_retrofits.len(), 1);
+        assert_eq!(comp_retrofits.len(), 1);
+        assert_close(
+            seq_retrofits[0].1.input.whole_slab_insulation_r_m2_k_w,
+            2.5,
+            "sequential slab additions must accumulate whole-slab insulation",
+        );
+        assert_eq!(
+            seq_retrofits[0]
+                .1
+                .input
+                .whole_slab_insulation_r_m2_k_w
+                .to_bits(),
+            comp_retrofits[0]
+                .1
+                .input
+                .whole_slab_insulation_r_m2_k_w
+                .to_bits()
+        );
+        assert_input_bitwise_eq(&seq_inputs[0], &comp_inputs[0]);
+    }
+
+    #[test]
+    fn material_r_add_preserves_fit_exceedance_and_massless_layer_assembly() {
+        let zone_caps = vec![1.0e6];
+
+        let mut band_limited = input(12.0);
+        band_limited.material_layers = vec![LayerInput {
+            thickness_m: 0.15,
+            conductivity_w_m_k: 0.075,
+            density_kg_m3: 2400.0,
+            specific_heat_j_kg_k: 880.0,
+            area_m2: 12.0,
+        }];
+        let (_, baseline_diag) = assemble_building_rc(
+            std::slice::from_ref(&band_limited),
+            1,
+            &zone_caps,
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("baseline band-limited assembly succeeds");
+        assert_eq!(baseline_diag.reduction_fit_exceedance_count, 1);
+
+        prepend_opaque_r_add(&mut band_limited, 1.25)
+            .expect("adding exterior R to a band-limited material boundary succeeds");
+        let (_, patched_diag) = assemble_building_rc(
+            std::slice::from_ref(&band_limited),
+            1,
+            &zone_caps,
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("patched band-limited assembly succeeds");
+        assert_eq!(
+            patched_diag.reduction_fit_exceedance_count, 1,
+            "adding exterior R must keep the material boundary's fit exceedance diagnostic"
+        );
+        assert!(
+            !band_limited.material_layers.is_empty() && band_limited.precomputed_rc.is_empty(),
+            "adding exterior R must keep physical material layers on the material path"
+        );
+
+        let mut massless = input(12.0);
+        massless.material_layers = vec![LayerInput {
+            thickness_m: 0.10,
+            conductivity_w_m_k: 0.04,
+            density_kg_m3: 0.0,
+            specific_heat_j_kg_k: 0.0,
+            area_m2: 12.0,
+        }];
+        let (baseline_rc, baseline_massless_diag) = assemble_building_rc(
+            std::slice::from_ref(&massless),
+            1,
+            &zone_caps,
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("baseline massless material layer assembles");
+        assert_eq!(baseline_massless_diag.boundaries[0].n_rc_nodes, 1);
+
+        prepend_opaque_r_add(&mut massless, 1.25).expect(
+            "adding exterior R must preserve a massless material layer that live assembly accepts",
+        );
+        let (patched_rc, patched_massless_diag) = assemble_building_rc(
+            std::slice::from_ref(&massless),
+            1,
+            &zone_caps,
+            InteriorLwrMethod::ScriptF,
+        )
+        .expect("patched massless material layer assembles");
+        assert_eq!(
+            patched_massless_diag.boundaries[0].n_rc_nodes,
+            baseline_massless_diag.boundaries[0].n_rc_nodes
+        );
+        assert_eq!(
+            patched_rc.node_capacitances.len(),
+            baseline_rc.node_capacitances.len()
         );
     }
 }

@@ -19,7 +19,6 @@
 //! no internal doubles, no wall-clock dependence.
 
 use std::path::PathBuf;
-use std::sync::OnceLock;
 
 use chrono::{DateTime, Duration};
 use hares_core::envelope_retrofit::apply_post_lut_envelope_patch;
@@ -33,13 +32,16 @@ use hares_envelope::{
     GroundDriver, InteriorLwrMethod, LayerInput, PrecomputedRCLayer, ZoneInput,
     assemble_building_rc, derive_zone_capacitances,
 };
-use hares_fleet::SteppableFleet;
+use hares_fleet::{FleetError, SteppableFleet};
 use hares_input::hpxml::building::XmlNode;
 use hares_input::hpxml::{
-    Boundary, BoundaryType, Building, Site, SlabThermalSpec, Window, ZoneType,
+    Boundary, BoundaryType, Building, Site, SlabThermalSpec, Window, WindowHeight, ZoneType,
 };
-use hares_input::{DefaultsSource, EnvelopeLookup, InputSource, WeatherInput};
+use hares_input::{DefaultsSource, InputSource, WeatherInput};
 use hares_physics::constants::{CONCRETE_CP_J_KG_K, CONCRETE_DENSITY_KG_M3};
+use hares_physics::film_coefficients::{
+    AirFilmBoundaryType, StandardAirFilmBoundary, standard_combined_air_film_r,
+};
 use hares_physics::ground::ISO13370_CONCRETE_CONDUCTIVITY_W_M_K;
 use hares_physics::solar::{OverhangGeometry, window_u_factor_decomposition};
 use hares_types::{EnvelopePatch, HaresError, WindowOverhangPatch};
@@ -70,16 +72,6 @@ const N_ZONES: usize = 3;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
-
-/// The shipped construction-table lookup, loaded once for the door
-/// convention-film path.
-fn shipped_envelope_lut() -> &'static EnvelopeLookup {
-    static LUT: OnceLock<EnvelopeLookup> = OnceLock::new();
-    LUT.get_or_init(|| {
-        EnvelopeLookup::load(&hares_core::shipped_defaults_dir().join("envelope"))
-            .expect("the shipped envelope LUT loads")
-    })
 }
 
 fn test_building(boundaries: Vec<Boundary>, windows: Vec<Window>) -> Building {
@@ -285,6 +277,14 @@ fn foundation_building() -> Building {
                 2.0,
                 90.0,
             ),
+            boundary(
+                "garage-floor",
+                BoundaryType::Floor,
+                ZoneType::Conditioned,
+                ZoneType::Garage,
+                10.0,
+                180.0,
+            ),
         ],
         vec![window_record("win")],
     );
@@ -304,6 +304,7 @@ fn boundary_input(
         exterior,
         material_layers: Vec::new(),
         precomputed_rc: Vec::new(),
+        exterior_extra_r_m2_k_w: 0.0,
         fallback_r_m2_k_w: 2.5,
         r_film_interior_m2_k_w: INTERIOR_FILM_R_M2_K_W,
         r_film_exterior_m2_k_w: SITE_OUTDOOR_FILM_R_M2_K_W,
@@ -357,20 +358,22 @@ fn foundation_inputs() -> Vec<BoundaryInput> {
         boundary_input(4.0, 0, ExteriorTarget::Outdoor),
         boundary_input(4.0, 0, ExteriorTarget::Outdoor),
         boundary_input(2.0, 0, ExteriorTarget::Outdoor),
+        boundary_input(10.0, 0, ExteriorTarget::Zone(2)),
     ];
     inputs[0].precomputed_rc = vec![precomputed_layer(0.5, 20.0)];
     inputs[1].material_layers = vec![
         material_layer(0.02, 0.16, 900.0, 1000.0),
         material_layer(0.14, 0.045, 20.0, 1000.0),
     ];
-    inputs[2].precomputed_rc = vec![
-        precomputed_layer(0.077, 0.0),
-        precomputed_layer(concrete_r_m2_k_w, concrete_cap_kj_m2_k),
-    ];
+    inputs[2].precomputed_rc = vec![precomputed_layer(concrete_r_m2_k_w, concrete_cap_kj_m2_k)];
     inputs[3].precomputed_rc = vec![precomputed_layer(0.3, 12.0)];
     inputs[4].fallback_r_m2_k_w = 0.3;
     inputs[5].fallback_r_m2_k_w = 0.5;
     inputs[6].precomputed_rc = vec![precomputed_layer(0.2, 8.0)];
+    inputs[7].material_layers = vec![
+        material_layer(0.02, 0.16, 900.0, 1000.0),
+        material_layer(0.10, 0.045, 20.0, 1000.0),
+    ];
     inputs
 }
 
@@ -382,7 +385,13 @@ fn first_patch() -> EnvelopePatch {
     EnvelopePatch {
         attic_r_add_m2_k_w: Some(0.5),
         wall_r_mult: Some(1.5),
+        floor_r_add_m2_k_w: Some(0.5),
         window_shgc: Some(0.35),
+        window_overhang: Some(WindowOverhangPatch {
+            depth_m: 0.5,
+            top_offset_m: 0.1,
+            height_m: Some(1.5),
+        }),
         ..EnvelopePatch::default()
     }
 }
@@ -391,14 +400,14 @@ fn second_patch() -> EnvelopePatch {
     EnvelopePatch {
         attic_r_add_m2_k_w: Some(0.75),
         wall_r_mult: Some(2.0),
-        floor_r_add_m2_k_w: Some(1.5),
+        floor_r_add_m2_k_w: Some(1.0),
         window_u_w_m2_k: Some(1.8),
         door_u_w_m2_k: Some(4.0),
         window_exterior_shading_summer: Some(0.5),
         window_overhang: Some(WindowOverhangPatch {
             depth_m: 0.75,
             top_offset_m: 0.125,
-            height_m: Some(1.5),
+            height_m: None,
         }),
         ach50_new: Some(2.0),
         ..EnvelopePatch::default()
@@ -447,6 +456,10 @@ fn assert_input_bitwise_eq(actual: &BoundaryInput, expected: &BoundaryInput) {
     assert_eq!(
         actual.r_film_exterior_m2_k_w.to_bits(),
         expected.r_film_exterior_m2_k_w.to_bits()
+    );
+    assert_eq!(
+        actual.exterior_extra_r_m2_k_w.to_bits(),
+        expected.exterior_extra_r_m2_k_w.to_bits()
     );
     assert_eq!(
         actual.framing_factor.map(f64::to_bits),
@@ -712,13 +725,8 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
     let unretrofitted_inputs = inputs.clone();
     let unretrofitted_building = building.clone();
 
-    let retrofits = apply_post_lut_envelope_patch(
-        &composed,
-        &mut building,
-        &mut inputs,
-        Some(shipped_envelope_lut()),
-    )
-    .expect("the composed foundation patch applies");
+    let retrofits = apply_post_lut_envelope_patch(&composed, &mut building, &mut inputs)
+        .expect("the composed foundation patch applies");
 
     // Exactly the conditioned slab is resolved into Kiva retrofit inputs, and
     // its partial under-slab edge insulation survives.
@@ -796,6 +804,16 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
         );
     }
 
+    // The conditioned floor over the garage takes the material-path exterior
+    // R addition while keeping its physical layers and framing untouched.
+    assert_eq!(
+        inputs[7].exterior_extra_r_m2_k_w.to_bits(),
+        1.5f64.to_bits(),
+        "the floor addition accumulates on the material-path exterior scalar"
+    );
+    assert_eq!(inputs[7].material_layers.len(), 2);
+    assert!(inputs[7].precomputed_rc.is_empty());
+
     // The garage roof deck receives nothing.
     assert_input_bitwise_eq(&inputs[3], &unretrofitted_inputs[3]);
 
@@ -826,6 +844,8 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
         overhang.top_offset_m().to_bits(),
         expected_overhang.top_offset_m().to_bits()
     );
+    assert_eq!(overhang.height_m().to_bits(), 1.5f64.to_bits());
+    assert_eq!(window.height, Some(WindowHeight::Configured(1.5)));
 
     // The skylight's thermal input and record are untouched by every window
     // field.
@@ -833,8 +853,13 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
     assert_eq!(building.skylights[0], unretrofitted_building.skylights[0]);
 
     // The steel door's material resistance reaches the U-factor target above
-    // the LUT's convention films, capacitance preserved.
-    let door_films = shipped_envelope_lut().convention_films("Door");
+    // the boundary's standard combined rating films, capacitance preserved.
+    let door_films = standard_combined_air_film_r(StandardAirFilmBoundary {
+        boundary_type: AirFilmBoundaryType::Door,
+        tilt_deg: 90.0,
+        floor_or_ceiling: None,
+        exterior_adjacent: true,
+    });
     let door_target = 1.0 / 4.0 - door_films;
     assert_close(
         inputs[6].precomputed_rc[0].resistance_m2_k_w,
@@ -866,14 +891,12 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
         &first_patch(),
         &mut sequential_building,
         &mut sequential_inputs,
-        Some(shipped_envelope_lut()),
     )
     .expect("the first patch applies");
-    apply_post_lut_envelope_patch(
+    let sequential_second_retrofits = apply_post_lut_envelope_patch(
         &second_patch(),
         &mut sequential_building,
         &mut sequential_inputs,
-        Some(shipped_envelope_lut()),
     )
     .expect("the second patch applies");
     assert_close(
@@ -886,8 +909,245 @@ fn composed_patches_round_trip_and_drive_the_post_lut_retrofit() {
         door_target,
         "sequential application matches the composed door retrofit",
     );
-    assert_eq!(sequential_building.infiltration_ach50, Some(2.0));
-    assert_eq!(sequential_building.windows[0].shgc, Some(0.35));
+    let sequential_overhang = sequential_building.windows[0]
+        .overhang
+        .expect("sequential overhang installs");
+    assert_eq!(
+        sequential_overhang.depth_m().to_bits(),
+        overhang.depth_m().to_bits()
+    );
+    assert_eq!(
+        sequential_overhang.top_offset_m().to_bits(),
+        overhang.top_offset_m().to_bits()
+    );
+    assert_eq!(
+        sequential_overhang.height_m().to_bits(),
+        overhang.height_m().to_bits()
+    );
+    assert_eq!(sequential_building.windows[0].height, window.height);
+    assert_eq!(
+        sequential_building.windows[0]
+            .height
+            .map(WindowHeight::metres)
+            .map(f64::to_bits),
+        window.height.map(WindowHeight::metres).map(f64::to_bits),
+        "sequential and composed applications agree on the configured aperture height"
+    );
+    assert_input_bitwise_eq(&sequential_inputs[2], &inputs[2]);
+    assert_eq!(
+        sequential_second_retrofits[0]
+            .1
+            .input
+            .whole_slab_insulation_r_m2_k_w
+            .to_bits(),
+        retrofit.input.whole_slab_insulation_r_m2_k_w.to_bits(),
+        "sequential slab retrofits reach the composed whole-slab insulation"
+    );
+    assert_eq!(
+        sequential_second_retrofits[0].1.layers.len(),
+        retrofit.layers.len()
+    );
+    for (sequential_layer, composed_layer) in sequential_second_retrofits[0]
+        .1
+        .layers
+        .iter()
+        .zip(&retrofit.layers)
+    {
+        assert_eq!(
+            sequential_layer.resistance_m2_k_w.to_bits(),
+            composed_layer.resistance_m2_k_w.to_bits()
+        );
+        assert_eq!(
+            sequential_layer.capacitance_kj_m2_k.to_bits(),
+            composed_layer.capacitance_kj_m2_k.to_bits()
+        );
+    }
+    assert_input_bitwise_eq(&sequential_inputs[7], &inputs[7]);
+    assert_eq!(
+        sequential_building.infiltration_ach50,
+        building.infiltration_ach50
+    );
+    assert_eq!(
+        sequential_building.infiltration_cfm50,
+        building.infiltration_cfm50
+    );
+    assert_eq!(
+        sequential_building.infiltration_ela_cm2,
+        building.infiltration_ela_cm2
+    );
+    assert_eq!(
+        sequential_building.infiltration_constant_ach,
+        building.infiltration_constant_ach
+    );
+    assert_eq!(
+        sequential_building.infiltration_ach_natural,
+        building.infiltration_ach_natural
+    );
+    assert_eq!(
+        sequential_building.infiltration_cfm_natural,
+        building.infiltration_cfm_natural
+    );
+
+    let (composed_rc, composed_diag) = assemble(&inputs);
+    let (sequential_rc, sequential_diag) = assemble(&sequential_inputs);
+    assert_eq!(
+        sequential_diag.boundaries.len(),
+        composed_diag.boundaries.len()
+    );
+    assert_eq!(
+        sequential_diag.reduction_fit_exceedance_count,
+        composed_diag.reduction_fit_exceedance_count
+    );
+    assert_eq!(
+        sequential_diag.zone_capacitances_j_k.len(),
+        composed_diag.zone_capacitances_j_k.len()
+    );
+    for (sequential, composed) in sequential_diag
+        .zone_capacitances_j_k
+        .iter()
+        .zip(&composed_diag.zone_capacitances_j_k)
+    {
+        assert_eq!(sequential.to_bits(), composed.to_bits());
+    }
+    assert_close(
+        sequential_diag.total_ua_w_per_k,
+        composed_diag.total_ua_w_per_k,
+        "assembled total UA",
+    );
+    #[cfg(feature = "observe")]
+    {
+        assert_eq!(
+            sequential_diag.default_r_fallback_count,
+            composed_diag.default_r_fallback_count
+        );
+        assert_eq!(
+            sequential_diag.min_capacitance_clamp_count,
+            composed_diag.min_capacitance_clamp_count
+        );
+    }
+    for (sequential, composed) in sequential_diag
+        .boundaries
+        .iter()
+        .zip(&composed_diag.boundaries)
+    {
+        assert_eq!(sequential.boundary_idx, composed.boundary_idx);
+        assert_eq!(sequential.n_rc_nodes, composed.n_rc_nodes);
+        assert_eq!(sequential.path, composed.path);
+        assert_eq!(sequential.interior_zone_idx, composed.interior_zone_idx);
+        assert_eq!(sequential.exterior_target, composed.exterior_target);
+        assert_eq!(sequential.area_m2.to_bits(), composed.area_m2.to_bits());
+        assert_eq!(
+            sequential.r_film_int_m2_k_w.to_bits(),
+            composed.r_film_int_m2_k_w.to_bits()
+        );
+        assert_eq!(
+            sequential.r_film_ext_m2_k_w.to_bits(),
+            composed.r_film_ext_m2_k_w.to_bits()
+        );
+        assert_eq!(
+            sequential.interior_emissivity.to_bits(),
+            composed.interior_emissivity.to_bits()
+        );
+        assert_eq!(sequential.ground_driver, composed.ground_driver);
+        assert_eq!(
+            sequential.capacitance_j_k.to_bits(),
+            composed.capacitance_j_k.to_bits()
+        );
+        assert_close(sequential.ua_w_per_k, composed.ua_w_per_k, "assembled UA");
+        assert_close(
+            sequential.r_total_m2_k_w,
+            composed.r_total_m2_k_w,
+            "assembled R total",
+        );
+        for (left, right, label) in [
+            (
+                sequential.r_zone_to_inner_m2_k_w,
+                composed.r_zone_to_inner_m2_k_w,
+                "r_zone_to_inner",
+            ),
+            (
+                sequential.r_outer_half_m2_k_w,
+                composed.r_outer_half_m2_k_w,
+                "r_outer_half",
+            ),
+            (
+                sequential.r_inner_half_m2_k_w,
+                composed.r_inner_half_m2_k_w,
+                "r_inner_half",
+            ),
+        ] {
+            match (left, right) {
+                (Some(left), Some(right)) => assert_close(left, right, label),
+                (None, None) => {}
+                _ => panic!("{label} differs between sequential and composed assembly"),
+            }
+        }
+    }
+    assert_eq!(
+        sequential_rc.node_capacitances.len(),
+        composed_rc.node_capacitances.len()
+    );
+    for (node, composed_capacitance) in &composed_rc.node_capacitances {
+        assert_eq!(
+            sequential_rc
+                .node_capacitances
+                .get(node)
+                .expect("the sequential assembly keeps every composed node")
+                .to_bits(),
+            composed_capacitance.to_bits(),
+            "assembled node capacitance map matches for node {node:?}"
+        );
+    }
+
+    // Clearing the overhang after the height override: sequential clearing
+    // through a fresh patch must match a composed override -> replace -> clear
+    // overlay on a fresh building.
+    let clear_patch = EnvelopePatch {
+        window_overhang: Some(WindowOverhangPatch {
+            depth_m: 0.0,
+            top_offset_m: 0.0,
+            height_m: None,
+        }),
+        ..EnvelopePatch::default()
+    };
+    apply_post_lut_envelope_patch(
+        &clear_patch,
+        &mut sequential_building,
+        &mut sequential_inputs,
+    )
+    .expect("sequential clear applies");
+    let composed_clear = composed_patch()
+        .compose(&clear_patch)
+        .expect("clear composes onto the composed overlay");
+    let mut clear_building = unretrofitted_building.clone();
+    seed_competing_infiltration_fields(&mut clear_building);
+    let mut clear_inputs = foundation_inputs();
+    apply_post_lut_envelope_patch(&composed_clear, &mut clear_building, &mut clear_inputs)
+        .expect("composed clear applies");
+    assert_eq!(sequential_building.windows[0].overhang, None);
+    assert_eq!(clear_building.windows[0].overhang, None);
+    assert_eq!(
+        sequential_building.windows[0].height,
+        Some(WindowHeight::Configured(1.5))
+    );
+    assert_eq!(
+        clear_building.windows[0].height,
+        Some(WindowHeight::Configured(1.5))
+    );
+    assert_eq!(
+        sequential_building.windows[0]
+            .height
+            .map(WindowHeight::metres)
+            .map(f64::to_bits),
+        clear_building.windows[0]
+            .height
+            .map(WindowHeight::metres)
+            .map(f64::to_bits)
+    );
+    assert_eq!(
+        sequential_building.windows[0].height,
+        clear_building.windows[0].height
+    );
 }
 
 fn inputs_material_resistance(input: &BoundaryInput) -> f64 {
@@ -895,7 +1155,8 @@ fn inputs_material_resistance(input: &BoundaryInput) -> f64 {
         .material_layers
         .iter()
         .map(|layer| layer.thickness_m / layer.conductivity_w_m_k)
-        .sum()
+        .sum::<f64>()
+        + input.exterior_extra_r_m2_k_w
 }
 
 /// Real before/after `assemble_building_rc` assembly of the unretrofitted and
@@ -910,13 +1171,8 @@ fn retrofitted_window_assembly_matches_the_decomposition_and_leaves_the_skylight
     let mut inputs = foundation_inputs();
     let before = assemble(&inputs);
 
-    apply_post_lut_envelope_patch(
-        &composed_patch(),
-        &mut building,
-        &mut inputs,
-        Some(shipped_envelope_lut()),
-    )
-    .expect("the composed foundation patch applies");
+    apply_post_lut_envelope_patch(&composed_patch(), &mut building, &mut inputs)
+        .expect("the composed foundation patch applies");
     let after = assemble(&inputs);
 
     // The window's assembled RC conductance: the decomposition's glass and
@@ -971,13 +1227,8 @@ fn thermal_state_remaps_across_the_retrofit_with_bitwise_preservation_and_exact_
     let old_provenance = thermal_provenance(&before_rc, &before_diagnostics);
     let old_state = fixture_old_state(&old_provenance);
 
-    apply_post_lut_envelope_patch(
-        &composed_patch(),
-        &mut building,
-        &mut inputs,
-        Some(shipped_envelope_lut()),
-    )
-    .expect("the composed foundation patch applies");
+    apply_post_lut_envelope_patch(&composed_patch(), &mut building, &mut inputs)
+        .expect("the composed foundation patch applies");
     let (after_rc, after_diagnostics) = assemble(&inputs);
     let new_provenance = thermal_provenance(&after_rc, &after_diagnostics);
 
@@ -1174,7 +1425,7 @@ fn neutral_patch_short_circuits_the_building_its_inputs_and_the_assembled_rc() {
         neutral.is_no_op(),
         "the all-neutral fields are a no-op patch"
     );
-    let retrofits = apply_post_lut_envelope_patch(&neutral, &mut building, &mut inputs, None)
+    let retrofits = apply_post_lut_envelope_patch(&neutral, &mut building, &mut inputs)
         .expect("a neutral patch short-circuits");
     assert!(
         retrofits.is_empty(),
@@ -1432,13 +1683,21 @@ fn fleet_observation_plan_guard_is_selective_across_a_heterogeneous_roster() {
         .check_thermal_epochs(&[1, 0])
         .expect_err("a bound home whose topology advanced must fail the fleet check");
     assert!(
-        matches!(error, HaresError::Control(_)),
-        "the mismatch is a control error: {error}"
+        matches!(
+            error,
+            FleetError::ObservationThermalEpochMismatch {
+                index: 0,
+                bldg_id: 11,
+                required_epoch: 0,
+                current_epoch: 1,
+            }
+        ),
+        "the mismatch names the roster index, bldg_id, and epochs: {error}"
     );
     let message = error.to_string();
     assert!(
-        message.contains("dwelling 0") && message.contains("epoch 1"),
-        "the error names the mismatched dwelling index and epochs: {message}"
+        message.contains("dwelling 11 at index 0") && message.contains("epoch 1"),
+        "the error names the mismatched dwelling and epochs: {message}"
     );
 
     // A slice that does not cover the roster fails closed.

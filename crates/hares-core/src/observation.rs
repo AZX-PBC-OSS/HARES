@@ -666,6 +666,10 @@ impl ObservationLookup for DwellingTelemetry {
     }
 }
 
+/// The thermal topology epoch an as-assembled dwelling carries: no envelope
+/// patch has rebuilt its RC network yet.
+pub(crate) const AS_ASSEMBLED_THERMAL_EPOCH: u64 = 0;
+
 /// The frozen per-step observation layout: every field's typed source,
 /// resolved once.
 #[derive(Clone)]
@@ -678,11 +682,12 @@ pub struct ObservationPlan {
     /// resolved against: `Some(epoch)` iff the plan binds at least one
     /// `mass_node_temp[...]` channel, `None` when every source reads zone,
     /// equipment, power, weather, or heat-flow state that an envelope
-    /// patch does not renumber. Stamped `Some(0)` at plan build (the
-    /// epoch every as-assembled dwelling carries) and restamped through
-    /// [`Self::with_thermal_epoch`] when a caller deliberately rebinds
-    /// the plan after a patch; [`Self::check_thermal_epoch`] fails closed
-    /// once the living topology has moved on.
+    /// patch does not renumber. Stamped to the caller-supplied current
+    /// epoch at plan build ([`AS_ASSEMBLED_THERMAL_EPOCH`] for a freshly
+    /// assembled dwelling) and restamped through
+    /// [`Self::with_thermal_epoch`] only on a freshly rebuilt or
+    /// re-resolved plan; [`Self::check_thermal_epoch`] fails closed once the
+    /// living topology has moved on.
     required_thermal_epoch: Option<u64>,
 }
 
@@ -696,6 +701,7 @@ impl ObservationPlan {
         fields: &[&str],
         warned: &mut ObservationWarnOnce,
         policy: MissingFieldPolicy,
+        current_thermal_epoch: u64,
     ) -> Result<Self, HaresError> {
         let mut sources = Vec::with_capacity(fields.len());
         for &field in fields {
@@ -709,7 +715,7 @@ impl ObservationPlan {
         let required_thermal_epoch = sources
             .iter()
             .any(ObservationSource::binds_mass_node_temp)
-            .then_some(0);
+            .then_some(current_thermal_epoch);
         Ok(Self {
             sources,
             actor_order,
@@ -728,6 +734,7 @@ impl ObservationPlan {
         fields: &[&str],
         warned: &mut ObservationWarnOnce,
         policy: MissingFieldPolicy,
+        current_thermal_epoch: u64,
     ) -> Result<Self, HaresError> {
         let mut sources = Vec::with_capacity(fields.len());
         for &field in fields {
@@ -745,7 +752,7 @@ impl ObservationPlan {
         let required_thermal_epoch = sources
             .iter()
             .any(ObservationSource::binds_mass_node_temp)
-            .then_some(0);
+            .then_some(current_thermal_epoch);
         Ok(Self {
             sources,
             actor_order,
@@ -835,10 +842,13 @@ impl ObservationPlan {
         self.required_thermal_epoch
     }
 
-    /// Restamps the plan's required thermal epoch to `thermal_epoch`.
-    /// A plan that binds no mass-node channel stays unstamped (`None`):
-    /// there is nothing an envelope patch can invalidate, so recording
-    /// an epoch for it would fail reads that are still correct.
+    /// Restamps the plan's required thermal epoch metadata to
+    /// `thermal_epoch`. This updates epoch metadata only; it never rebinds
+    /// mass-node indices, so call it only on a plan freshly rebuilt or
+    /// re-resolved against the new topology. A plan that binds no mass-node
+    /// channel stays unstamped (`None`): there is nothing an envelope patch
+    /// can invalidate, so recording an epoch for it would fail reads that are
+    /// still correct.
     #[must_use]
     pub fn with_thermal_epoch(self, thermal_epoch: u64) -> Self {
         Self {
@@ -850,7 +860,8 @@ impl ObservationPlan {
     /// Fails closed when the plan's mass-node bindings predate the
     /// dwelling's current thermal topology: an envelope patch rebuilds
     /// the RC network, so a plan that still names the old node ids must
-    /// be rebuilt rather than read. A plan that binds no mass-node
+    /// be rebuilt rather than read. Checks the stamped epoch metadata only
+    /// (it never rebinds node indices); a plan that binds no mass-node
     /// channel passes at every epoch.
     ///
     /// # Errors
@@ -1461,9 +1472,9 @@ fn time_feature(telemetry: &DwellingTelemetry, cos: bool) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::{
-        FieldBinding, HEAT_FLOW_CHANNEL_COUNT, HeatFlowChannel, MissingFieldPolicy,
-        ObservationKind, ObservationPlan, ObservationSource, ObservationSurface,
-        ObservationWarnOnce, parse_canonical_node_id, resolve_field,
+        AS_ASSEMBLED_THERMAL_EPOCH, FieldBinding, HEAT_FLOW_CHANNEL_COUNT, HeatFlowChannel,
+        MissingFieldPolicy, ObservationKind, ObservationPlan, ObservationSource,
+        ObservationSurface, ObservationWarnOnce, parse_canonical_node_id, resolve_field,
     };
     use hares_envelope::NodeId;
     use hares_types::{EquipmentId, HaresError, Unit, ZoneId};
@@ -1592,8 +1603,14 @@ mod tests {
 
     fn plan_over(surface: &ObservationSurface<'_>, fields: &[&str]) -> ObservationPlan {
         let mut warned = ObservationWarnOnce::default();
-        ObservationPlan::from_surface(surface, fields, &mut warned, MissingFieldPolicy::Error)
-            .expect("the fields resolve on the surface")
+        ObservationPlan::from_surface(
+            surface,
+            fields,
+            &mut warned,
+            MissingFieldPolicy::Error,
+            AS_ASSEMBLED_THERMAL_EPOCH,
+        )
+        .expect("the fields resolve on the surface")
     }
 
     /// Plans reading only zone, equipment, power, weather and heat-flow
@@ -1678,6 +1695,30 @@ mod tests {
         );
     }
 
+    /// The constructor requires a caller-supplied epoch and stamps that
+    /// value on mass-node-binding plans, so a caller cannot silently inherit
+    /// an as-assembled epoch for a plan rebuilt after a patch.
+    #[test]
+    fn mass_node_plan_stamps_the_constructor_supplied_epoch() {
+        let surface = surface_with_mass_node();
+        let mut warned = ObservationWarnOnce::default();
+        let plan = ObservationPlan::from_surface(
+            &surface,
+            &["mass_node_temp[5]"],
+            &mut warned,
+            MissingFieldPolicy::Error,
+            17,
+        )
+        .expect("the mass-node field resolves");
+        assert_eq!(plan.required_thermal_epoch(), Some(17));
+        plan.check_thermal_epoch(17)
+            .expect("the supplied epoch matches");
+        let err = plan
+            .check_thermal_epoch(AS_ASSEMBLED_THERMAL_EPOCH)
+            .expect_err("the as-assembled epoch is stale for a rebuilt plan");
+        assert!(err.to_string().contains("thermal epoch 17"), "{err}");
+    }
+
     /// Under `MissingFieldPolicy::NaN` a mass-node field whose node the
     /// dwelling does not carry resolves to `Missing`: it binds no mass
     /// node on that dwelling, so it must stamp no thermal epoch and pass
@@ -1691,6 +1732,7 @@ mod tests {
             &["mass_node_temp[999]"],
             &mut warned,
             MissingFieldPolicy::NaN,
+            AS_ASSEMBLED_THERMAL_EPOCH,
         )
         .expect("the absent node resolves to the placeholder under the NaN policy");
         assert_eq!(

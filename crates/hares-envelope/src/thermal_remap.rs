@@ -1051,6 +1051,11 @@ fn verify_chain_closure(
             new_energy_j,
             tolerance_j,
         },
+        ThermalRemapError::NonFiniteResult { stage, .. } => ThermalRemapError::NonFiniteResult {
+            boundary_idx: Some(old_chain.boundary_idx),
+            layer_idx: Some(old_chain.layer_idx),
+            stage,
+        },
         other => other,
     })
 }
@@ -1379,15 +1384,17 @@ fn validate_input_provenance(provenance: &ThermalInputProvenance) -> Result<(), 
 /// new input layout by semantic channel provenance.
 ///
 /// Matched channels copy bit-for-bit from their old column to their new
-/// column without re-evaluating any forcing input. Columns sharing a key
-/// mapping must remain coherently split or merged; duplicate keys, missing or
-/// unexpected keys, and conflicting column mappings fail closed.
+/// column without re-evaluating any forcing input. The channel mapping must
+/// be a one-to-one bijection between old and new columns: duplicate keys,
+/// missing or unexpected keys, out-of-bounds or unmapped columns, and any
+/// column split or merge fail closed rather than interpolating or sharing a
+/// source value across columns.
 ///
 /// # Errors
 ///
 /// [`ThermalRemapError`] for length mismatches, non-finite input values,
 /// duplicate/missing/unexpected keys, out-of-bounds or unmapped columns, and
-/// incompatible column splits or merges.
+/// column splits or merges.
 pub fn remap_thermal_input_vector(
     old_input: &[f64],
     old_provenance: &ThermalInputProvenance,
@@ -2092,12 +2099,30 @@ mod tests {
             })
         ));
 
-        let overflowing_old = chain(0, 0, &[f64::MAX, f64::MAX], 1, 0, None, None);
-        let overflowing_new = chain(0, 0, &[f64::MAX, f64::MAX], 2, 0, None, None);
+        let overflowing_old = chain(4, 2, &[f64::MAX, f64::MAX], 1, 0, None, None);
+        let overflowing_new = chain(4, 2, &[f64::MAX, f64::MAX], 2, 0, None, None);
         assert!(matches!(
             remap_boundary_chain(&overflowing_old, &[20.0, 21.0], &overflowing_new),
             Err(ThermalRemapError::NonFiniteResult { .. })
         ));
+        let err = verify_chain_closure(
+            &overflowing_old,
+            &[20.0, 21.0],
+            &overflowing_new,
+            &[20.0, 21.0],
+        )
+        .expect_err("chain energy overflow fails closed");
+        assert!(
+            matches!(
+                err,
+                ThermalRemapError::NonFiniteResult {
+                    boundary_idx: Some(4),
+                    layer_idx: Some(2),
+                    ..
+                }
+            ),
+            "chain overflow error carries chain context: {err:?}"
+        );
     }
 
     #[test]
