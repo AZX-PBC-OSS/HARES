@@ -70,6 +70,7 @@ fn config(hpxml: &Path, overrides: Option<serde_json::Value>) -> DwellingConfig 
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

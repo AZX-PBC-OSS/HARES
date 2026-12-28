@@ -25,8 +25,11 @@ mod surface_geometry;
 mod synthetic;
 #[cfg(test)]
 mod testing;
+mod ventilation_roster;
 mod warmup;
 mod warnings;
+mod zone_labels;
+pub use zone_labels::{ZoneLabelCache, ZoneLabelEntry, ZoneSummary};
 
 pub use warnings::{WarningLog, WarningLogSnapshot};
 
@@ -105,9 +108,9 @@ use hares_types::rng::RngStream;
 use hares_types::{
     ALL_FUEL_TYPES, BmsMode, BusId, ChargingStrategy, ControlSignal, DomainSolver,
     ElectricalService, ElectricalSummary, EndUse, EnvironmentState, EquipmentId, ExecutionStage,
-    GridState, HaresError, HealthEvent, OperatingMode, PortContribution, PortDeclaration,
-    PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning, ZoneId, ZoneMap,
-    ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
+    GridState, HaresError, HealthEvent, OccupancyAssignment, OperatingMode, PortContribution,
+    PortDeclaration, PortSlots, ScheduleSource, ThermalAccumulator, ThermalCategory, Warning,
+    ZoneId, ZoneMap, ZoneRole, ZoneState, telemetry_keys as tk, validate_core_contract,
 };
 use hares_types::{
     ControlCapabilities, CoreOutput, validate_port_core_electrical_consistency,
@@ -177,7 +180,7 @@ use solver_builder::build_default_solvers;
 use synthetic::current_process_hwm_kb;
 use synthetic::{
     SyntheticTomlConfig, build_synthetic_building, build_synthetic_schedule,
-    build_synthetic_weather, synthetic_natural_ventilation_control,
+    build_synthetic_weather, synthetic_natural_ventilation_control, synthetic_zone_manifest,
 };
 
 /// The admitted grid-frequency override band, in Hz.
@@ -308,49 +311,164 @@ fn initialize_equipment(
     Ok(())
 }
 
+/// Resolve the building's explicit per-zone occupancy bindings into runtime
+/// assignments with concrete zone ids and schedule column indices.
+fn resolve_occupancy_assignments(
+    building: &hares_input::Building,
+    environment: &crate::environment::EnvironmentManager,
+    occupancy_column_idx: Option<usize>,
+) -> Result<Vec<OccupancyAssignment>> {
+    if building.occupancy_bindings.is_empty() {
+        return Ok(Vec::new());
+    }
+    let columns = &environment.schedule().column_index;
+    let resolve_column = |binding: &hares_input::ManifestOccupancy| -> Result<usize> {
+        match binding.schedule_column.as_deref() {
+            None => occupancy_column_idx.ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "occupancy assignment for zone '{}' needs an occupancy schedule column, but the schedule carries none",
+                    binding.zone_key
+                ))
+            }),
+            Some(name) => {
+                if let Some(&idx) = columns.get(name) {
+                    return Ok(idx);
+                }
+                if let Some((_, idx)) = columns
+                    .iter()
+                    .find(|(column, _)| column.eq_ignore_ascii_case(name))
+                {
+                    return Ok(*idx);
+                }
+                if matches!(name, "occupants" | "occupancy")
+                    && let Some(idx) = occupancy_column_idx
+                {
+                    return Ok(idx);
+                }
+                Err(HaresError::Dwelling(format!(
+                    "occupancy assignment for zone '{}': schedule column '{name}' is not present in the schedule",
+                    binding.zone_key
+                )))
+            }
+        }
+    };
+    let mut assignments = Vec::with_capacity(building.occupancy_bindings.len());
+    let mut sum = 0.0;
+    for binding in &building.occupancy_bindings {
+        let idx = building
+            .zone_index_by_key(&binding.zone_key)
+            .ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "occupancy assignment references unknown zone '{}'",
+                    binding.zone_key
+                ))
+            })?;
+        let zone = &building.zones[idx];
+        if zone.kind != hares_types::SpaceKind::Indoor {
+            return Err(HaresError::Dwelling(format!(
+                "occupancy assignment targets non-indoor zone '{}'",
+                binding.zone_key
+            )));
+        }
+        if !binding.share.is_finite() || !(0.0..=1.0).contains(&binding.share) {
+            return Err(HaresError::Dwelling(format!(
+                "occupancy assignment for zone '{}': share must be finite and in [0, 1], got {}",
+                binding.zone_key, binding.share
+            )));
+        }
+        sum += binding.share;
+        assignments.push(OccupancyAssignment {
+            zone_id: ZoneId(u16::try_from(idx + 1).map_err(|_| {
+                HaresError::Dwelling(format!("zone '{}' id overflow", binding.zone_key))
+            })?),
+            schedule_column: resolve_column(binding)?,
+            share: binding.share,
+        });
+    }
+    if (sum - 1.0).abs() > hares_input::OCCUPANCY_SHARE_TOLERANCE {
+        return Err(HaresError::Dwelling(format!(
+            "occupancy assignment shares must sum to 1.0 within {}, got {sum}",
+            hares_input::OCCUPANCY_SHARE_TOLERANCE
+        )));
+    }
+    Ok(assignments)
+}
+
 /// The zone-to-role map for equipment auto-routing: semantic roles
 /// (Indoor, Garage, Basement, etc.) to concrete `ZoneId`s derived from the
-/// building's sorted zone list. The last zone of a role wins, the same rule
-/// `hares_input`'s `appliance_site` resolves an appliance's zone by, so the
-/// two never name different zones for one role.
-fn zone_role_map(building: &hares_input::Building) -> ZoneMap {
+/// building's sorted zone list. A role claimed by more than one zone stays
+/// ambiguous and fails closed through [`ZoneMap::require`]; no role is
+/// overwritten or silently won by insertion order.
+fn zone_role_map(building: &hares_input::Building) -> Result<ZoneMap> {
+    use hares_types::ZoneRecord;
+
     let mut map = ZoneMap::new();
     for (idx, zone) in building.zones.iter().enumerate() {
         let id = ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX));
-        match &zone.zone_type {
-            hares_input::hpxml::ZoneType::Conditioned => {
-                map.insert(ZoneRole::Indoor, id);
-            }
-            hares_input::hpxml::ZoneType::Garage => {
-                map.insert(ZoneRole::Garage, id);
-            }
-            hares_input::hpxml::ZoneType::Foundation => {
-                map.insert(ZoneRole::Basement, id);
-                map.insert(ZoneRole::Crawlspace, id);
-            }
-            hares_input::hpxml::ZoneType::Attic => {
-                map.insert(ZoneRole::Attic, id);
-            }
-            // Not modelled thermal zones, intentionally excluded from ZoneMap.
-            hares_input::hpxml::ZoneType::Outdoor
-            | hares_input::hpxml::ZoneType::Ground
-            | hares_input::hpxml::ZoneType::Adjacent => {}
-            hares_input::hpxml::ZoneType::Other(_) => {}
-        }
+        map.insert(ZoneRecord {
+            id,
+            key: zone.key.clone(),
+            kind: zone.kind,
+            conditioning: zone.conditioning,
+            display_name: zone.display_name.clone(),
+            floor_area_m2: zone.floor_area_m2.unwrap_or(0.0),
+            additional_roles: Vec::new(),
+        })
+        .map_err(|err| HaresError::Dwelling(format!("zone map: {err}")))?;
     }
     // A conditioned foundation merged into the conditioned space (a
     // finished basement) has no zone of its own: its role is served by
     // the conditioned zone, so equipment and loads named for it
     // ("Basement Lighting", an HPWH's location) route there. OS-HPXML
     // merges every conditioned location into the one conditioned space
-    // (geometry.rb `create_or_get_space`, 1704-1716).
-    if building.conditioned_foundation_merged
-        && let Some(indoor) = map.get(ZoneRole::Indoor)
-    {
-        map.insert(ZoneRole::Basement, indoor);
-        map.insert(ZoneRole::Crawlspace, indoor);
+    // (geometry.rb `create_or_get_space`, 1704-1716). An ambiguous Indoor
+    // role fails closed instead of binding the foundation to an arbitrary
+    // zone. With no Indoor role, the foundation roles stay missing too, so
+    // any consumer fails closed at its own lookup.
+    if building.conditioned_foundation_merged {
+        match map.require(ZoneRole::Indoor, "conditioned foundation merge") {
+            Ok(indoor) => {
+                map.assign_role(ZoneRole::Basement, indoor)
+                    .map_err(|err| HaresError::Dwelling(format!("zone map: {err}")))?;
+                map.assign_role(ZoneRole::Crawlspace, indoor)
+                    .map_err(|err| HaresError::Dwelling(format!("zone map: {err}")))?;
+            }
+            Err(hares_types::ZoneMapError::MissingZoneRole { .. }) => {}
+            Err(err) => {
+                return Err(HaresError::Dwelling(format!("zone map: {err}")));
+            }
+        }
     }
-    map
+    Ok(map)
+}
+
+/// The zone capacitance an equipment config receives for its served zone.
+/// An explicit zone binding takes precedence over the unique Indoor role.
+fn equipment_zone_capacitance_j_per_k(
+    config: &EquipmentConfig,
+    end_use: &hares_types::EndUse,
+    zone_map: &ZoneMap,
+    zone_capacitances: &HashMap<ZoneId, f64>,
+) -> Result<Option<f64>> {
+    if *end_use != hares_types::EndUse::HVAC_HEATING
+        && *end_use != hares_types::EndUse::HVAC_COOLING
+    {
+        return Ok(None);
+    }
+    let zone_id = match config.zone_id()? {
+        Some(zone) => Some(zone),
+        None => match zone_map.require(ZoneRole::Indoor, "equipment zone capacitance") {
+            Ok(zone_id) => Some(zone_id),
+            Err(hares_types::ZoneMapError::MissingZoneRole { .. }) => None,
+            Err(err) => {
+                return Err(HaresError::Dwelling(format!(
+                    "equipment '{}': {err}",
+                    config.name
+                )));
+            }
+        },
+    };
+    Ok(zone_id.and_then(|zone| zone_capacitances.get(&zone).copied()))
 }
 
 /// The initialization config a host equipment receives: its own descriptor
@@ -516,6 +634,10 @@ pub struct DwellingConfig {
     /// construction error naming the path. No caller falls back to a
     /// working-directory guess.
     pub defaults: DefaultsSource,
+    /// Optional canonical [`hares_input::ZoneManifest`] sidecar. `None`
+    /// keeps the legacy single-zone construction untouched.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone_manifest: Option<InputSource>,
     /// The run's settings: everything the config carries but its inputs.
     pub settings: DwellingSettings,
 }
@@ -583,6 +705,18 @@ impl hares_types::DescribeFields for DwellingConfig {
                 bounds: None,
                 description: Some(
                     "the defaults tree: a directory, with optional per-file replacements"
+                        .to_string(),
+                ),
+            },
+            FieldSchema {
+                name: "zone_manifest".to_string(),
+                value_type: ValueType::String,
+                unit: None,
+                default: serde_json::Value::Null,
+                bounds: None,
+                description: Some(
+                    "the optional ZoneManifest sidecar: a path or content; None keeps the \
+                     legacy single-zone construction"
                         .to_string(),
                 ),
             },
@@ -1900,6 +2034,11 @@ pub struct Dwelling {
     /// The blueprint the dwelling was built from: the shared parsed-input
     /// handles and the frozen state every build of the blueprint clones.
     blueprint: Arc<DwellingBlueprint>,
+    /// The dwelling-owned per-zone labels and precomputed temperature keys,
+    /// derived once from the building's `ZoneMap` at assembly. Output columns,
+    /// per-zone metrics, and Python step dictionaries read this one cache so
+    /// their zone labels agree.
+    zone_labels: Arc<ZoneLabelCache>,
     /// The resolved-parameter read-back: the parameters the physics
     /// actually uses, computed at assembly after defaults, autosizing and
     /// overrides and before warm-up. Read through
@@ -1944,6 +2083,17 @@ pub struct Dwelling {
     /// against this solver's geometry, so it is read through
     /// [`Self::thermal_solver`] and changed only by the dwelling.
     thermal_solver: ThermalSolver,
+    /// The target's current declared ventilation roster: initialized from the
+    /// assembled solver configuration and replaced when a live equipment
+    /// roster change installs a ventilation update. Non-serialized; steps
+    /// never mutate it, so `restore_building_state` on a started or finished
+    /// target reinstalls declared rated flows rather than last-step dynamics.
+    declared_ventilation_roster: hares_envelope::VentilationRosterUpdate,
+    /// The immutable fan-free ventilation baseline and manifest-owned zone
+    /// flows assembly captured before installing any fan. Live fan mutations
+    /// overlay onto this baseline so static manifest flows survive, and it
+    /// also owns the manifest-zone exclusivity check.
+    ventilation_baseline: ventilation_roster::VentilationBaseline,
     pub humidity_solver: HumiditySolver,
     pub electrical_solver: ElectricalSolver,
     pub fluid_solver: FluidSolver,
@@ -2197,6 +2347,9 @@ pub struct Dwelling {
     /// Schedule column index for the occupancy time series, or `None` if the
     /// schedule does not include an occupancy column.
     occupancy_column_idx: Option<usize>,
+    /// Explicit per-zone occupancy assignments. Empty on legacy single-zone
+    /// dwellings, which keep the scalar occupancy path bit-for-bit.
+    occupancy_assignments: Vec<OccupancyAssignment>,
     /// Scale factor applied to the raw occupancy schedule fraction (0–1) to
     /// convert it to a person count.  Equals `number_of_occupants` from the
     /// Occupancy equipment spec (defaults to 1.0 when unspecified).
@@ -2615,6 +2768,7 @@ impl Dwelling {
             weather: WeatherInput::Path(weather_path.to_path_buf()),
             defaults: DefaultsSource::directory(defaults_path),
             settings: DwellingSettings::new(sim_config, overrides, 0, None),
+            zone_manifest: None,
         };
         Self::from_config(config)
     }
@@ -2743,11 +2897,13 @@ impl Dwelling {
             .map_err(|err| HaresError::Io(err.to_string()))?;
 
         let schedule_result = build_synthetic_schedule(&config)?;
+        let zone_manifest = synthetic_zone_manifest(&config)?;
         let hpxml_building = build_synthetic_building(
             &config,
             schedule_result.event_window_schedule_col,
             schedule_result.event_probability_schedule_col,
             schedule_result.ventilation_flow_schedule_col,
+            zone_manifest.as_ref(),
         )?;
         let weather = build_synthetic_weather(&config, path)?;
         // The `[natural_ventilation]` table, resolved into the canonical
@@ -2793,6 +2949,7 @@ impl Dwelling {
             // the field records the empty base no file is read from.
             defaults: hares_input::DefaultsSource::directory(PathBuf::new()),
             settings,
+            zone_manifest: None,
         };
 
         // The synthetic dwelling's inputs are fully explicit: its envelope
@@ -2802,7 +2959,7 @@ impl Dwelling {
         // store through a missing file: a defaults load failure is an
         // error naming the path.
         let effective_zone = hpxml_building.climate_zone_iecc.clone();
-        let inputs = hares_input::ParsedInputs::from_parts_with_zone(
+        let mut inputs = hares_input::ParsedInputs::from_parts_with_zone(
             Arc::new(hares_input::ParsedHpxml::from_building(hpxml_building)),
             Arc::new(hares_input::ParsedSchedule::from_series(
                 schedule_result.schedule,
@@ -2811,6 +2968,7 @@ impl Dwelling {
             Arc::new(hares_input::ParsedDefaults::empty()),
             effective_zone,
         );
+        inputs.zone_manifest = zone_manifest.map(Arc::new);
         let builder = DwellingBlueprintBuilder::new(inputs, dwelling_config.settings.clone())?;
         // The method override exists only behind the study's feature; the
         // production path freezes the builder's StarMesh default (the
@@ -2833,6 +2991,12 @@ impl Dwelling {
     /// Returns an empty map when no panel specs were loaded.
     pub fn pv_panel_defaults(&self) -> &HashMap<String, PvPanelDefaults> {
         &self.pv_panel_defaults
+    }
+
+    /// The multi-zone manifest overlaid on this dwelling's building, if any.
+    #[must_use]
+    pub fn zone_manifest(&self) -> Option<&std::sync::Arc<hares_input::ZoneManifest>> {
+        self.blueprint.zone_manifest()
     }
 
     /// The blueprint the dwelling was built from: the parsed-input handles
@@ -2938,7 +3102,9 @@ fn resolved_zones(
             crate::resolved::ResolvedZone {
                 id: env_zone.id,
                 name: String::new(),
-                is_conditioned: zone_type.is_conditioned(),
+                is_conditioned: building_zones
+                    .get(idx)
+                    .is_none_or(hares_input::hpxml::Zone::is_conditioned),
                 zone_type,
                 volume_m3: env_zone.volume_m3,
                 floor_area_m2: building_zones.get(idx).and_then(|zone| zone.floor_area_m2),
@@ -3356,6 +3522,7 @@ fn assemble_from_blueprint_with_seed(
             natural_ventilation: natural_ventilation.as_ref(),
             site_elevation_m: site_location.elevation_m,
             envelope_scales: &envelope_scales,
+            schedule_column_index: &environment.schedule().column_index,
             interior_lwr_method,
         },
         warnings,
@@ -3391,8 +3558,6 @@ fn assemble_from_blueprint_with_seed(
         )
         .map_err(|e| HaresError::Dwelling(format!("autosizing: duct DSE parameters: {e}")))?;
 
-        let indoor_zone = solvers.thermal.config().indoor_zone_id;
-
         let ctx = crate::dwelling::autosize::AutosizeContext {
             design_conditions: bp.design_conditions,
             weather_lat: site_location.latitude_deg,
@@ -3408,7 +3573,6 @@ fn assemble_from_blueprint_with_seed(
             &solvers.thermal,
             &ctx,
             &bp.building,
-            indoor_zone,
             &override_root,
         )?;
     }
@@ -3592,13 +3756,27 @@ fn assemble_from_blueprint_with_seed(
         return Err(HaresError::Dwelling(detail.into()));
     }
 
-    // Build zone-to-role map for equipment auto-routing.
-    // Maps semantic zone roles (Indoor, Garage, Basement, etc.) to concrete
-    // ZoneId values derived from the sorted building zone list. The last
-    // zone of a role wins: `appliance_site` in hares-input resolves an
-    // appliance's zone by the same rule, so the two never name different
-    // zones for one role.
-    let zone_map = zone_role_map(&bp.building);
+    let occupancy_assignments =
+        resolve_occupancy_assignments(&bp.building, &environment, occupancy_column_idx)?;
+    if bp.building.is_multi_zone()
+        && occupancy_assignments.is_empty()
+        && occupancy_column_idx.is_some()
+    {
+        return Err(HaresError::Dwelling(format!(
+            "dwelling {} is multi-zone and carries an occupancy schedule column, but no explicit per-zone occupancy assignments; declare [[occupancy]] shares in the zone manifest (or disable occupancy) so occupant gains are never broadcast to one primary room",
+            config.bldg_id
+        )));
+    }
+
+    // Build the append-only zone-to-role map for equipment auto-routing from
+    // the sorted building zone list. Ambiguous or missing role lookups fail
+    // closed through `ZoneMap::require`.
+    let zone_map = zone_role_map(&bp.building)?;
+    let zone_labels = Arc::new(ZoneLabelCache::from_zone_map(
+        &zone_map,
+        solvers.thermal.config().indoor_zone_id,
+        solvers.thermal.is_multi_zone(),
+    ));
 
     // Invariant: after zone map construction, verify that every Attic zone's
     // `vented` flag is consistent. By default (no `<Attics>` group in HPXML),
@@ -3615,7 +3793,7 @@ fn assemble_from_blueprint_with_seed(
     #[cfg(debug_assertions)]
     {
         for zone in &bp.building.zones {
-            if zone.zone_type == hares_input::hpxml::ZoneType::Attic {
+            if zone.kind == hares_types::SpaceKind::Attic {
                 tracing::debug!(
                     vented = zone.vented,
                     floor_area_m2 = zone.floor_area_m2,
@@ -3771,14 +3949,13 @@ fn assemble_from_blueprint_with_seed(
             }
             merged_cfg.rng_stream = Some(rng_stream);
         }
-        // The served zone as HVAC resolves it: the config's zone_id, else
-        // the conditioned zone. Only HVAC's equivalent battery model reads
-        // the capacitance.
-        if let Some(zone_id) = merged_cfg
-            .zone_id()?
-            .or_else(|| zone_map.get(ZoneRole::Indoor))
-            && let Some(&cap) = zone_cap_j_per_k.get(&zone_id)
-        {
+        // Only HVAC's equivalent battery model reads the capacitance.
+        if let Some(cap) = equipment_zone_capacitance_j_per_k(
+            &merged_cfg,
+            &eq.descriptor().end_use,
+            &zone_map,
+            &zone_cap_j_per_k,
+        )? {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
         let init_result =
@@ -3963,6 +4140,18 @@ fn assemble_from_blueprint_with_seed(
             boundaries: resolved_boundaries,
             windows: resolved_windows,
         } = solvers.resolved_envelope;
+        let resolved_doorways = solvers
+            .thermal
+            .config()
+            .doorways
+            .iter()
+            .map(|doorway| crate::resolved::ResolvedDoorway {
+                connection_id: doorway.connection_id.clone(),
+                zone_a: doorway.zone_a,
+                zone_b: doorway.zone_b,
+                sizing_open_fraction: doorway.sizing_open_fraction,
+            })
+            .collect();
         let step_secs = conversions::duration_to_u32_secs(config.sim_config.time_res)?;
         crate::resolved::ResolvedModel {
             electrical_service,
@@ -3975,6 +4164,7 @@ fn assemble_from_blueprint_with_seed(
             boundaries: resolved_boundaries,
             windows: resolved_windows,
             infiltration: solvers.resolved_infiltration.clone(),
+            doorways: resolved_doorways,
             natural_ventilation: solvers.resolved_natural_ventilation.clone(),
             site: bp.site_location,
             // Filled after assembly finishes (including actor
@@ -4058,12 +4248,16 @@ fn assemble_from_blueprint_with_seed(
         .collect();
 
     let initial_thermal_state = solvers.thermal.state_vector().to_vec();
+    let declared_ventilation_roster =
+        hares_envelope::VentilationRosterUpdate::from_solver_config(solvers.thermal.config());
     let initial_mains_temp_c = initial_env.weather.mains_temp_c;
 
+    let zone_count = initial_env.zones.len();
     let mut dwelling = Dwelling {
         bldg_id: config.bldg_id,
         dwelling_id: next_dwelling_id(),
         blueprint: Arc::clone(bp),
+        zone_labels,
         resolved,
         electrical_service,
         hvac_stage_tables,
@@ -4091,6 +4285,8 @@ fn assemble_from_blueprint_with_seed(
         equipment_id_by_name,
         next_equipment_id,
         thermal_solver: solvers.thermal,
+        declared_ventilation_roster,
+        ventilation_baseline: solvers.ventilation_baseline,
         humidity_solver: solvers.humidity,
         electrical_solver: solvers.electrical,
         // The port tables, the fluid loop-type map, the recorder and the
@@ -4141,10 +4337,15 @@ fn assemble_from_blueprint_with_seed(
         run_result: None,
         tariff_record: None,
         script: None,
-        replay_blockers: if bp.blueprint_edited {
-            vec![hares_types::ReplayBlocker::BlueprintEdited]
-        } else {
-            Vec::new()
+        replay_blockers: {
+            let mut blockers = Vec::new();
+            if bp.blueprint_edited {
+                blockers.push(hares_types::ReplayBlocker::BlueprintEdited);
+            }
+            if bp.zone_manifest.is_some() {
+                blockers.push(hares_types::ReplayBlocker::ZoneManifest);
+            }
+            blockers
         },
         custom_domain_solvers: Vec::new(),
         custom_solver_slots: Vec::new(),
@@ -4158,6 +4359,7 @@ fn assemble_from_blueprint_with_seed(
         #[cfg(all(test, feature = "observe"))]
         observe_allocations: ObserveAllocations::default(),
         occupancy_column_idx,
+        occupancy_assignments,
         occupancy_scale,
         occupancy_multiplier: 1.0,
         prev_humidity_ratios: init_humidity_ratios,
@@ -4174,8 +4376,8 @@ fn assemble_from_blueprint_with_seed(
         step_close_windows_for_hvac: false,
         step_hvac_delivery_call: false,
         hvac_interlock_snapshot: Vec::new(),
-        prev_zone_temps: HashMap::new(),
-        prior_zone_temps: HashMap::new(),
+        prev_zone_temps: HashMap::with_capacity(zone_count),
+        prior_zone_temps: HashMap::with_capacity(zone_count),
         prev_price_signal: PriceSignal::default(),
         prev_equipment_modes: HashMap::new(),
         invariant_checker: InvariantChecker::new(),
@@ -4202,7 +4404,7 @@ fn assemble_from_blueprint_with_seed(
             bp.building
                 .zones
                 .iter()
-                .map(|z| z.zone_type.is_conditioned())
+                .map(|z| z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned())
                 .collect()
         },
         island_unserved_w: 0.0,
@@ -5001,6 +5203,46 @@ impl Dwelling {
     #[must_use]
     pub fn resolved_model(&self) -> &crate::resolved::ResolvedModel {
         &self.resolved
+    }
+
+    /// The dwelling-owned zone label cache shared by output columns, metrics,
+    /// and the Python bindings. The handle is cheap to clone and immutable
+    /// after assembly because the zone roster is fixed at construction.
+    #[must_use]
+    pub fn zone_labels(&self) -> Arc<ZoneLabelCache> {
+        Arc::clone(&self.zone_labels)
+    }
+
+    /// The dwelling's zones as deterministic read-back metadata: canonical
+    /// identity, display label, space kind, conditioning, resolved floor area
+    /// and volume, and the primary legacy routing alias where one applies.
+    /// Ordered by ascending [`ZoneId`].
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::InvalidState`] when a resolved zone is missing from the
+    /// label cache, which construction makes unreachable.
+    pub fn zones(&self) -> Result<Vec<ZoneSummary>> {
+        let mut zones = Vec::with_capacity(self.resolved.zones.len());
+        for zone in &self.resolved.zones {
+            let entry = self.zone_labels.entry(zone.id).ok_or_else(|| {
+                HaresError::InvalidState(format!(
+                    "zone {} is missing from the zone label cache",
+                    zone.id.0
+                ))
+            })?;
+            zones.push(ZoneSummary {
+                id: zone.id,
+                key: entry.key.0.clone(),
+                display_name: entry.label.clone(),
+                kind: entry.kind,
+                conditioning: entry.conditioning,
+                floor_area_m2: zone.floor_area_m2,
+                volume_m3: zone.volume_m3,
+                legacy_alias: entry.legacy_alias,
+            });
+        }
+        Ok(zones)
     }
 
     /// The live panel headroom from the current service, raw utility voltage,
@@ -7123,6 +7365,25 @@ impl Dwelling {
     /// a step, the column with an absent payload cannot occur: the step's own
     /// gains read the same payload and would have failed it.
     fn scheduled_occupants(&self) -> f64 {
+        if !self.occupancy_assignments.is_empty() {
+            let Some(payload) = self
+                .latest_env
+                .domains
+                .schedule
+                .get()
+                .and_then(|u| u.custom_payload.as_ref())
+            else {
+                return f64::NAN;
+            };
+            let mut total = 0.0;
+            for assignment in &self.occupancy_assignments {
+                let Some(fraction) = payload.get(assignment.schedule_column) else {
+                    return f64::NAN;
+                };
+                total += self.scaled_occupancy_count(*fraction) * assignment.share;
+            }
+            return total;
+        }
         let Some(col_idx) = self.occupancy_column_idx else {
             return 0.0;
         };
@@ -7136,9 +7397,9 @@ impl Dwelling {
     }
 
     /// Reads the current occupancy count from the schedule payload carried in
-    /// `latest_env`'s schedule slot, then deposits gains into the **conditioned
-    /// (indoor) zone only** — matching OCHRE behaviour where occupant heat is
-    /// applied solely to the `indoor_zone`:
+    /// `latest_env`'s schedule slot, then deposits gains into each explicitly
+    /// assigned zone. The legacy single-zone path deposits into the conditioned
+    /// indoor zone, matching OCHRE's `indoor_zone` behavior:
     ///   - sensible convective: `n_occupants × OCCUPANT_SENSIBLE_GAIN_W × OCCUPANT_CONVECTIVE_FRACTION`
     ///   - sensible radiative:  `n_occupants × OCCUPANT_SENSIBLE_GAIN_W × OCCUPANT_RADIATIVE_FRACTION`
     ///   - latent:              `n_occupants × OCCUPANT_LATENT_GAIN_W`
@@ -7149,6 +7410,75 @@ impl Dwelling {
     /// so a `None` column index here indicates an intentionally unoccupied dwelling
     /// (e.g. BESTEST base cases with `occupants_present: false`).
     fn apply_occupancy_gains(&mut self) -> Result<()> {
+        if !self.occupancy_assignments.is_empty() {
+            for index in 0..self.occupancy_assignments.len() {
+                let assignment = self.occupancy_assignments[index];
+                let fraction = {
+                    let payload = self
+                        .latest_env
+                        .domains
+                        .schedule
+                        .get()
+                        .and_then(|u| u.custom_payload.as_ref())
+                        .ok_or_else(|| {
+                            HaresError::Simulation(
+                                "occupancy assignments read the schedule payload before the schedule domain was published"
+                                    .to_string(),
+                            )
+                        })?;
+                    *payload.get(assignment.schedule_column).ok_or_else(|| {
+                        HaresError::Simulation(format!(
+                            "occupancy assignment schedule column {} is missing from the payload",
+                            assignment.schedule_column
+                        ))
+                    })?
+                };
+                let n_occupants = self.scaled_occupancy_count(fraction) * assignment.share;
+                if !n_occupants.is_finite() {
+                    return Err(HaresError::Simulation(format!(
+                        "dwelling {} occupancy gains produced a non-finite occupant count {n_occupants}: schedule fraction {fraction} x occupancy_scale {} x occupancy_multiplier {} x share {}",
+                        self.bldg_id,
+                        self.occupancy_scale,
+                        self.occupancy_multiplier,
+                        assignment.share
+                    )));
+                }
+                if n_occupants <= 0.0 {
+                    continue;
+                }
+                let sensible_w =
+                    n_occupants * OCCUPANT_SENSIBLE_GAIN_W * OCCUPANT_CONVECTIVE_FRACTION;
+                let radiant_w =
+                    n_occupants * OCCUPANT_SENSIBLE_GAIN_W * OCCUPANT_RADIATIVE_FRACTION;
+                let latent_w = n_occupants * OCCUPANT_LATENT_GAIN_W;
+                for (channel, value) in [
+                    ("convective sensible", sensible_w),
+                    ("radiant sensible", radiant_w),
+                    ("latent", latent_w),
+                ] {
+                    if !value.is_finite() {
+                        return Err(HaresError::Simulation(format!(
+                            "dwelling {} occupancy gains produced a non-finite {channel} gain {value} for occupant count {n_occupants}",
+                            self.bldg_id
+                        )));
+                    }
+                }
+                self.ports.accumulate(&PortContribution::Thermal {
+                    zone: assignment.zone_id,
+                    sensible_gain_w: sensible_w,
+                    radiant_gain_w: radiant_w,
+                    latent_gain_w: latent_w,
+                    category: ThermalCategory::InternalGain,
+                })?;
+            }
+            return Ok(());
+        }
+        if self.thermal_solver.is_multi_zone() && self.occupancy_column_idx.is_some() {
+            return Err(HaresError::Simulation(format!(
+                "dwelling {} is multi-zone and carries an occupancy schedule column without explicit per-zone assignments; no primary-room broadcast is permitted",
+                self.bldg_id
+            )));
+        }
         let Some(col_idx) = self.occupancy_column_idx else {
             return Ok(());
         };
@@ -7989,26 +8319,44 @@ impl Dwelling {
             let gains = self.thermal_solver.component_gains();
             let step = self.clock.current_step();
             let dt_h = dt_s / SECONDS_PER_HOUR;
-            let (heating_w, cooling_w) = {
-                #[cfg(any(test, debug_assertions))]
-                {
-                    if self.test_hvac_negative_energy_failure {
-                        // Test seam: inject deliberately negative delivered-energy
-                        // values so the invariant checks always produce
-                        // NegativeDeliveredEnergy.
-                        self.test_hvac_negative_energy_failure = false;
-                        (-1000.0, -500.0)
-                    } else {
-                        (gains.hvac_heating_w, gains.hvac_cooling_w)
+            let mut seam_injected = false;
+            #[cfg(any(test, debug_assertions))]
+            if self.test_hvac_negative_energy_failure {
+                self.test_hvac_negative_energy_failure = false;
+                seam_injected = true;
+            }
+            if self.thermal_solver.is_multi_zone() {
+                // Every conditioned zone is checked, using its own per-zone
+                // delivered-energy record. Unconditioned zones and floating
+                // rooms cannot deliver space-conditioning HVAC.
+                for (idx, zone) in self.latest_env.zones.iter().enumerate() {
+                    if !self.zone_is_conditioned.get(idx).copied().unwrap_or(false) {
+                        continue;
                     }
+                    let (heating_w, cooling_w) = if seam_injected && zone.id == indoor_zone {
+                        seam_injected = false;
+                        (-1000.0, -500.0)
+                    } else if let Some((_, zoned)) = gains
+                        .by_zone
+                        .iter()
+                        .find(|(candidate, _)| *candidate == zone.id)
+                    {
+                        (zoned.hvac_heating_w, zoned.hvac_cooling_w)
+                    } else {
+                        (0.0, 0.0)
+                    };
+                    checker.check_heating_accumulator(step, zone.id, heating_w, cooling_w, dt_h)?;
+                    checker.check_hvac_power_non_negative(step, zone.id, heating_w, cooling_w)?;
                 }
-                #[cfg(not(any(test, debug_assertions)))]
-                {
+            } else {
+                let (heating_w, cooling_w) = if seam_injected {
+                    (-1000.0, -500.0)
+                } else {
                     (gains.hvac_heating_w, gains.hvac_cooling_w)
-                }
-            };
-            checker.check_heating_accumulator(step, indoor_zone, heating_w, cooling_w, dt_h)?;
-            checker.check_hvac_power_non_negative(step, indoor_zone, heating_w, cooling_w)?;
+                };
+                checker.check_heating_accumulator(step, indoor_zone, heating_w, cooling_w, dt_h)?;
+                checker.check_hvac_power_non_negative(step, indoor_zone, heating_w, cooling_w)?;
+            }
         }
 
         // Moisture balance: mass conservation across the humidity solver.
@@ -8059,7 +8407,34 @@ impl Dwelling {
                 }
             }
         }
+        let mut network_interzone_moisture_kg = 0.0_f64;
         for zone in &self.latest_env.zones {
+            let interzone_net_rate: f64 = self
+                .latest_env
+                .domains
+                .humidity
+                .get()
+                .map(|update| {
+                    update
+                        .interzone_exchanges
+                        .iter()
+                        .filter_map(|exchange| {
+                            exchange.moisture_mass_flow_kg_s.map(|rate| {
+                                (
+                                    exchange.to_zone == zone.id,
+                                    exchange.from_zone == zone.id,
+                                    rate,
+                                )
+                            })
+                        })
+                        .map(|(into_to, out_of_from, rate)| {
+                            (if into_to { rate } else { 0.0 })
+                                - (if out_of_from { rate } else { 0.0 })
+                        })
+                        .sum::<f64>()
+                })
+                .unwrap_or(0.0);
+            network_interzone_moisture_kg += dt_s * interzone_net_rate;
             let w_new = self.humidity_solver.humidity_ratio(zone.id);
             let w_old = self
                 .prev_humidity_ratios
@@ -8092,18 +8467,30 @@ impl Dwelling {
 
             // Independently tracked moisture sources and sinks from equipment ports.
             // The thermal port's latent_gain_w is the primary moisture accounting
-            // channel: all equipment that moves moisture (dehumidifiers, ACs with
-            // latent cooling, ideal HVAC) writes its moisture effect as a signed
-            // latent gain in the thermal port. The humidity port is a supplementary
-            // channel used by the solver to bypass the h_fg round-trip, not an
-            // additional independent source/sink. Subtracting both would cancel
-            // equipment contributions from the independent physical mass.
+            // channel. Dual-port equipment also writes its mass flow and records
+            // the already-paired latent power on the humidity port; a direct-only
+            // humidity source carries no paired latent and is an independent
+            // source/sink. The balance below counts each contribution exactly once.
             let independent_latent_w: f64 = self
                 .ports
                 .thermal
                 .iter()
                 .filter(|e| e.zone == zone.id)
                 .map(|e| e.latent_gain_w)
+                .sum();
+            let moisture_port_mass_flow_kg_s: f64 = self
+                .ports
+                .humidity
+                .iter()
+                .filter(|e| e.zone == zone.id)
+                .map(|e| e.moisture_mass_flow_kg_s)
+                .sum();
+            let paired_latent_gain_w: f64 = self
+                .ports
+                .humidity
+                .iter()
+                .filter(|e| e.zone == zone.id)
+                .map(|e| e.paired_latent_gain_w)
                 .sum();
             let h_fg = hares_physics::constants::LATENT_HEAT_VAPORISATION_0C_J_KG;
 
@@ -8121,7 +8508,8 @@ impl Dwelling {
 
             // Compute independent physical net moisture mass (without buffering multiplier).
             // All equipment moisture effects are tracked through the thermal port's
-            // latent_gain_w, converted to mass via h_fg.
+            // latent_gain_w, converted to mass via h_fg, plus any explicit humidity-port
+            // mass flow whose paired thermal latent is excluded from the thermal remainder.
             //
             // For semi-implicit infiltration, the solver's unclamped humidity change is:
             //   w_raw - w_old = dt * L / (h_fg * rho * V * M * (1 + alpha))
@@ -8136,18 +8524,35 @@ impl Dwelling {
             // For the explicit case (alpha = 0), this simplifies to:
             //   independent_physical_kg = dt * L / h_fg
             //   expected_balance_kg = dt * L / (h_fg * M)
-            let total_latent = independent_latent_w + latent_from_infiltration;
-            let independent_physical_kg = if m_dot_inf > 0.0 {
-                // Semi-implicit infiltration: the (1+alpha) denominator from the solver's
-                // implicit coupling. Without it, the explicit approximation diverges from
-                // the solver output — especially when condensation reduces w_new below w_sat
-                // and the explicit m_dot*(w_outdoor - w_new)*dt expression differs from
-                // the solver's implicit w_{n+1} usage.
-                let alpha = m_dot_inf * dt_s / (rho_air * zone.volume_m3 * moisture_mult);
-                total_latent * dt_s / (h_fg * (1.0 + alpha))
+            let alpha = if m_dot_inf > 0.0 {
+                m_dot_inf * dt_s / (rho_air * zone.volume_m3 * moisture_mult)
             } else {
-                // Explicit (no significant infiltration coupling).
-                total_latent * dt_s / h_fg
+                0.0
+            };
+            let total_latent = independent_latent_w + latent_from_infiltration;
+            let independent_physical_kg = if moisture_port_mass_flow_kg_s == 0.0
+                && paired_latent_gain_w == 0.0
+            {
+                if m_dot_inf > 0.0 {
+                    // Semi-implicit infiltration: the (1+alpha) denominator from the solver's
+                    // implicit coupling. Without it, the explicit approximation diverges from
+                    // the solver output -- especially when condensation reduces w_new below w_sat
+                    // and the explicit m_dot*(w_outdoor - w_new)*dt expression differs from
+                    // the solver's implicit w_{n+1} usage.
+                    total_latent * dt_s / (h_fg * (1.0 + alpha))
+                } else {
+                    // Explicit (no significant infiltration coupling).
+                    total_latent * dt_s / h_fg
+                }
+            } else {
+                let unpaired_latent_w =
+                    independent_latent_w - paired_latent_gain_w + latent_from_infiltration;
+                let source_mass_rate_kg_s = moisture_port_mass_flow_kg_s + unpaired_latent_w / h_fg;
+                if m_dot_inf > 0.0 {
+                    source_mass_rate_kg_s * dt_s / (1.0 + alpha)
+                } else {
+                    source_mass_rate_kg_s * dt_s
+                }
             };
 
             // Expected balanced moisture mass: the independent physical mass with
@@ -8155,7 +8560,8 @@ impl Dwelling {
             // formula: actual_dW = total_moisture_effect / (rho * V * M).
             // For the semi-implicit case the relationship still holds because all
             // moisture effect terms go through the same effective mass denominator.
-            let expected_balance_kg = independent_physical_kg / moisture_mult;
+            let expected_balance_kg = independent_physical_kg / moisture_mult
+                + dt_s * interzone_net_rate / (moisture_mult * (1.0 + alpha));
 
             checker.check_moisture(
                 independent_physical_kg,
@@ -8196,6 +8602,16 @@ impl Dwelling {
                     condensation_kg,
                 });
             }
+        }
+        // Whole-network inter-zone moisture conservation: every connection's
+        // signed moisture flow enters one zone and leaves the other, so the
+        // network sum over all zones and connections is zero.
+        if network_interzone_moisture_kg.abs() > 1e-14 {
+            return Err(HaresError::InvariantViolation {
+                check_name: "moisture_interzone_network".to_string(),
+                value: network_interzone_moisture_kg,
+                tolerance: 1e-14,
+            });
         }
         Ok(())
     }
@@ -8617,6 +9033,7 @@ destination = "memory"
                     1,
                     None,
                 ),
+                zone_manifest: None,
             })
             .expect("dwelling builds")
         };
@@ -9250,6 +9667,7 @@ destination = "memory"
                 1,
                 None,
             ),
+            zone_manifest: None,
         })
         .expect("the actor-bearing fixture dwelling builds")
     }
@@ -9683,6 +10101,7 @@ destination = "memory"
             .skip(1)
             .map(|f| f.name().clone())
             .collect();
+        let multi_zone = dwelling.thermal_solver().is_multi_zone();
         dwelling.roster.recording.bindings = build_output_row_bindings(
             &bindings_schema,
             &hares_output::recording::build_output_column_index(&bindings_schema),
@@ -9691,6 +10110,7 @@ destination = "memory"
             &expected,
             dwelling.roster.bus_topology.buses(),
             dwelling.roster.bus_topology.components(),
+            multi_zone,
         )
         .expect("test helper: producer bindings must resolve against the frozen schema");
         dwelling
@@ -14374,6 +14794,7 @@ occupancy = 1.0
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![],
                 custom_payload: Some(vec![0.5]),
+                interzone_exchanges: Vec::new(),
             });
 
         // Zero thermal ports so we can measure the contribution.
@@ -14498,6 +14919,7 @@ occupancy = 1.0
                     domain_id: SCHEDULE_DOMAIN_ID,
                     zone_temperatures_c: vec![],
                     custom_payload: Some(vec![0.5]),
+                    interzone_exchanges: Vec::new(),
                 });
             for thermal in &mut dwelling.ports.thermal {
                 thermal.zero();
@@ -14621,6 +15043,7 @@ occupancy = 1.0
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![],
                 custom_payload: Some(vec![0.5]),
+                interzone_exchanges: Vec::new(),
             });
         for _ in 0..2 {
             for thermal in &mut dwelling.ports.thermal {
@@ -14673,6 +15096,7 @@ occupancy = 1.0
                     domain_id: SCHEDULE_DOMAIN_ID,
                     zone_temperatures_c: vec![],
                     custom_payload: Some(vec![fraction]),
+                    interzone_exchanges: Vec::new(),
                 });
             let indoor_zone = dwelling.thermal_solver.config().indoor_zone_id;
             for thermal in &mut dwelling.ports.thermal {
@@ -14766,6 +15190,7 @@ occupancy = 1.0
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: vec![],
                 custom_payload: Some(vec![0.5]),
+                interzone_exchanges: Vec::new(),
             });
 
         let indoor_zone = dwelling.thermal_solver.config().indoor_zone_id;
@@ -14812,8 +15237,8 @@ occupancy = 1.0
             "600.toml must have occupants_present = false"
         );
 
-        let mut building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let mut building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
         let schedule_result = build_synthetic_schedule(&config).expect("build schedule");
         let weather = build_synthetic_weather(&config, &base_path).expect("build weather");
 
@@ -14945,6 +15370,7 @@ occupancy = 1.0
                 config.building_id.unwrap_or(0),
                 None,
             ),
+            zone_manifest: None,
         };
 
         let inputs = hares_input::ParsedInputs::from_parts_with_zone(
@@ -15062,6 +15488,7 @@ occupancy = 1.0
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         let base_cfg = equipment_config_from_spec(&spec).expect("raw spec conversion must succeed");
@@ -15101,6 +15528,7 @@ occupancy = 1.0
         let input = hares_output::CatalogueInput {
             equipment: Vec::new(),
             zones: Vec::new(),
+            zone_metrics: Vec::new(),
             actors: actor_refs
                 .iter()
                 .map(|a| hares_output::CatalogueActor {
@@ -15111,6 +15539,8 @@ occupancy = 1.0
             buses: Vec::new(),
             island_components: Vec::new(),
             has_immediate_transfer: false,
+            multi_zone: false,
+            doorways: Vec::new(),
         };
         let catalogue = hares_output::build_catalogue(&input).expect("the actor catalogue builds");
         let extended = hares_output::build_schema(&catalogue, 0, false);
@@ -15174,8 +15604,8 @@ occupancy = 1.0
         use chrono::TimeZone;
         use hares_equipment::scheduled_load::ScheduledLoad;
         use hares_input::hpxml::building::XmlNode;
-        use hares_input::hpxml::{Site, Zone, ZoneType};
-        use hares_types::{EndUse, ZoneMap, ZoneRole};
+        use hares_input::hpxml::{Site, Zone};
+        use hares_types::{EndUse, ZoneRole};
         use std::collections::HashMap;
 
         // Construct a multi-zone building: Conditioned, Garage, Foundation, Attic.
@@ -15193,7 +15623,11 @@ occupancy = 1.0
             },
             zones: vec![
                 Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(100.0),
                     volume_m3: Some(250.0),
                     attached_wall_ids: vec![],
@@ -15203,9 +15637,18 @@ occupancy = 1.0
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Garage,
+                    key: hares_types::ZoneKey::from("garage"),
+                    kind: hares_types::SpaceKind::Garage,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(40.0),
                     volume_m3: Some(90.0),
                     attached_wall_ids: vec![],
@@ -15215,9 +15658,18 @@ occupancy = 1.0
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Foundation,
+                    key: hares_types::ZoneKey::from("foundation"),
+                    kind: hares_types::SpaceKind::Foundation,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(50.0),
                     volume_m3: Some(120.0),
                     attached_wall_ids: vec![],
@@ -15227,9 +15679,18 @@ occupancy = 1.0
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Attic,
+                    key: hares_types::ZoneKey::from("attic"),
+                    kind: hares_types::SpaceKind::Attic,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: Some(60.0),
                     volume_m3: Some(150.0),
                     attached_wall_ids: vec![],
@@ -15239,6 +15700,11 @@ occupancy = 1.0
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
             ],
             boundaries: vec![],
@@ -15288,30 +15754,14 @@ occupancy = 1.0
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
-        // Build ZoneMap from building zones (same logic as from_preparsed()).
-        let mut zone_map = ZoneMap::new();
-        for (idx, zone) in building.zones.iter().enumerate() {
-            let id = ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX));
-            match &zone.zone_type {
-                ZoneType::Conditioned => {
-                    zone_map.insert(ZoneRole::Indoor, id);
-                }
-                ZoneType::Garage => {
-                    zone_map.insert(ZoneRole::Garage, id);
-                }
-                ZoneType::Foundation => {
-                    zone_map.insert(ZoneRole::Basement, id);
-                    zone_map.insert(ZoneRole::Crawlspace, id);
-                }
-                ZoneType::Attic => {
-                    zone_map.insert(ZoneRole::Attic, id);
-                }
-                ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent => {}
-                ZoneType::Other(_) => {}
-            }
-        }
+        let zone_map = super::zone_role_map(&building).expect("building zones form one zone map");
 
         // Verify ZoneMap has correct role-to-ZoneId mappings.
         assert_eq!(
@@ -15941,6 +16391,7 @@ master_seed = 0
                 weather: WeatherInput::Path(home.join("weather.epw")),
                 defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
                 settings: DwellingSettings::new(sim_config.clone(), None, 1, None),
+                zone_manifest: None,
             })
             .expect("dwelling builds")
         };
@@ -18838,6 +19289,7 @@ destination = "memory"
                 1,
                 None,
             ),
+            zone_manifest: None,
         })
         .expect("dwelling builds")
     }
@@ -23705,6 +24157,7 @@ latent_gain_fraction = 0.08
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
     fn bestest_fixture_path(fixture_name: &str) -> PathBuf {
@@ -24032,6 +24485,7 @@ latent_gain_fraction = 0.08
                 weather: WeatherInput::Path(root.join("data/examples/USA_CO_Denver.epw")),
                 defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
                 settings: DwellingSettings::new(sim_config, None, 1, None),
+                zone_manifest: None,
             }
         };
         let candidates: Vec<(&str, DwellingConfig)> = vec![
@@ -26013,6 +26467,7 @@ occupancy = 0.0
             .skip(1)
             .map(|f| f.name().clone())
             .collect();
+        let multi_zone = dwelling.thermal_solver().is_multi_zone();
         let bindings = build_output_row_bindings(
             &schema,
             &hares_output::recording::build_output_column_index(&schema),
@@ -26021,6 +26476,7 @@ occupancy = 0.0
             &expected,
             dwelling.roster.bus_topology.buses(),
             dwelling.roster.bus_topology.components(),
+            multi_zone,
         )
         .expect("bindings resolve");
 
@@ -26129,6 +26585,7 @@ occupancy = 0.0
             &hares_output::SchemaSurface::new(&schema),
         )
         .expect("plan builds");
+        let multi_zone = dwelling.thermal_solver().is_multi_zone();
         let bindings = build_output_row_bindings(
             &schema,
             &golden_columns,
@@ -26137,6 +26594,7 @@ occupancy = 0.0
             &golden_columns.keys().cloned().collect(),
             dwelling.roster.bus_topology.buses(),
             dwelling.roster.bus_topology.components(),
+            multi_zone,
         )
         .expect("bindings resolve");
 
@@ -26676,6 +27134,7 @@ destination = "memory"
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -26746,6 +27205,7 @@ destination = "memory"
             weather: WeatherInput::Path(weather_path.clone()),
             defaults: DefaultsSource::directory(shipped_defaults_dir()),
             settings: cz4a_summer_settings(),
+            zone_manifest: None,
         };
         let blueprint = DwellingBlueprint::from_config(config).expect("the blueprint builds");
         let shared_profile_before = blueprint
@@ -26994,6 +27454,174 @@ destination = "memory"
                 w.source.as_ref() == "hpxml" && w.message.contains("no Foundation thermal zone")
             }),
             "the construction-time warning must reach RunResult.warnings"
+        );
+    }
+
+    fn parsed_building_with_zones(zones: Vec<hares_input::hpxml::Zone>) -> Building {
+        let path = repo_root().join("tests/fixtures/parity/cz4a_ashp_hpwh/building.xml");
+        let mut building = hares_input::parse_hpxml(&path).expect("fixture parses");
+        building.zones = zones;
+        building
+    }
+
+    fn test_indoor_zone(
+        key: &str,
+        conditioning: hares_types::Conditioning,
+    ) -> hares_input::hpxml::Zone {
+        hares_input::hpxml::Zone {
+            key: hares_types::ZoneKey::from(key),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+        }
+    }
+
+    #[test]
+    fn explicit_equipment_zone_bypasses_ambiguous_indoor_capacitance_fallback() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("conditioned", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("bedroom", hares_types::Conditioning::Conditioned),
+        ]);
+        let zone_map = super::zone_role_map(&building).expect("zone map builds");
+        let mut raw = HashMap::new();
+        raw.insert("zone_id".to_string(), ConfigValue::Float(2.0));
+        let config =
+            EquipmentConfig::raw("Bedroom HVAC".to_string(), "Ideal HVAC".to_string(), raw);
+        let capacitances = HashMap::from([(ZoneId(1), 1_000_000.0), (ZoneId(2), 500_000.0)]);
+        assert_eq!(
+            super::equipment_zone_capacitance_j_per_k(
+                &config,
+                &hares_types::EndUse::HVAC_HEATING,
+                &zone_map,
+                &capacitances
+            )
+            .expect("an explicit zone needs no Indoor role fallback"),
+            Some(500_000.0)
+        );
+
+        let unbound = EquipmentConfig::raw(
+            "Unbound HVAC".to_string(),
+            "Ideal HVAC".to_string(),
+            HashMap::new(),
+        );
+        let err = super::equipment_zone_capacitance_j_per_k(
+            &unbound,
+            &hares_types::EndUse::HVAC_HEATING,
+            &zone_map,
+            &capacitances,
+        )
+        .expect_err("an unbound HVAC unit still fails closed on the ambiguous role");
+        assert!(err.to_string().contains("ambiguous zone role Indoor"));
+        assert_eq!(
+            super::equipment_zone_capacitance_j_per_k(
+                &unbound,
+                &hares_types::EndUse::WATER_HEATING,
+                &zone_map,
+                &capacitances,
+            )
+            .expect("a non-HVAC unit never needs the zone capacitance"),
+            None
+        );
+    }
+
+    #[test]
+    fn resolved_zones_read_conditioning_from_the_canonical_zone() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("living", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("sunroom", hares_types::Conditioning::Unconditioned),
+        ]);
+        let zone_types: Vec<_> = building
+            .zones
+            .iter()
+            .map(hares_input::hpxml::Zone::derived_zone_type)
+            .collect();
+        let env_zones = vec![
+            ZoneState::new(ZoneId(1), 21.0, 0.008, 250.0),
+            ZoneState::new(ZoneId(2), 18.0, 0.008, 250.0),
+        ];
+        let resolved = super::resolved_zones(&env_zones, &zone_types, &building.zones);
+        assert!(resolved[0].is_conditioned);
+        assert!(
+            !resolved[1].is_conditioned,
+            "a floating indoor room derives the conditioned film lookup type without becoming conditioned"
+        );
+    }
+
+    #[test]
+    fn zone_role_map_assigns_indoor_only_to_the_conditioned_indoor_zone() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("living", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("sunroom", hares_types::Conditioning::Unconditioned),
+        ]);
+        assert!(building.is_multi_zone());
+        let map = super::zone_role_map(&building).expect("zone map builds");
+        assert_eq!(map.get(ZoneRole::Indoor), Some(ZoneId(1)));
+        assert_eq!(map.get_all(ZoneRole::Indoor), &[ZoneId(1)]);
+        assert_eq!(
+            map.require(ZoneRole::Indoor, "test routing")
+                .expect("one conditioned indoor zone"),
+            ZoneId(1)
+        );
+        let indoor: Vec<&str> = map
+            .indoor_zones()
+            .map(|record| record.key.as_str())
+            .collect();
+        assert_eq!(indoor, vec!["living", "sunroom"]);
+        let conditioned: Vec<&str> = map
+            .conditioned_zones()
+            .map(|record| record.key.as_str())
+            .collect();
+        assert_eq!(conditioned, vec!["living"]);
+        assert_eq!(
+            map.id(&hares_types::ZoneKey::from("sunroom")),
+            Some(ZoneId(2)),
+            "the floating indoor room stays addressable by its canonical key"
+        );
+    }
+
+    #[test]
+    fn zone_role_map_refuses_ambiguous_indoor_and_missing_roles() {
+        let building = parsed_building_with_zones(vec![
+            test_indoor_zone("living_a", hares_types::Conditioning::Conditioned),
+            test_indoor_zone("living_b", hares_types::Conditioning::Conditioned),
+        ]);
+        let map = super::zone_role_map(&building).expect("zone map builds");
+        assert_eq!(map.get(ZoneRole::Indoor), None);
+        let err = map
+            .require(ZoneRole::Indoor, "equipment zone routing")
+            .expect_err("two conditioned indoor zones make the role ambiguous");
+        assert_eq!(
+            err,
+            hares_types::ZoneMapError::AmbiguousZoneRole {
+                role: ZoneRole::Indoor,
+                candidates: vec![ZoneId(1), ZoneId(2)],
+                consumer: "equipment zone routing",
+            }
+        );
+        let missing = map
+            .require(ZoneRole::Garage, "garage lighting")
+            .expect_err("no garage zone claims the role");
+        assert_eq!(
+            missing,
+            hares_types::ZoneMapError::MissingZoneRole {
+                role: ZoneRole::Garage,
+                consumer: "garage lighting",
+            }
         );
     }
 }

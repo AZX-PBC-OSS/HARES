@@ -124,6 +124,7 @@ fn pv_battery_dwelling() -> hares_core::Dwelling {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     hares_core::Dwelling::from_config(config).expect("the pv-battery dwelling assembles")
 }

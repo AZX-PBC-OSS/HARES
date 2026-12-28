@@ -226,6 +226,7 @@ mod tests {
                 100,
                 None,
             ),
+            zone_manifest: None,
         };
 
         let result = engine.run(config).expect("engine.run should succeed");
@@ -440,6 +441,7 @@ mod tests {
                 200,
                 None,
             ),
+            zone_manifest: None,
         };
 
         let engine = SimulationEngine::new();
@@ -560,6 +562,7 @@ mod tests {
                 200,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 

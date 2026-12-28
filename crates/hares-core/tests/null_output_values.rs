@@ -95,6 +95,7 @@ fn cz4a_dwelling_with_overrides(
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("cz4a dwelling builds")
 }

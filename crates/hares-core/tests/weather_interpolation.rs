@@ -197,6 +197,7 @@ fn hourly_step_reads_the_record_of_the_hour_it_ends() {
             project_root().join("python/hares/defaults"),
         ),
         settings: DwellingSettings::new(cfg, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the dwelling builds");
     let result = dwelling.simulate().expect("the run completes");
@@ -281,6 +282,7 @@ fn first_hour_run_frame(first_hour: hares_input::FirstHour) -> Vec<u64> {
             project_root().join("python/hares/defaults"),
         ),
         settings: DwellingSettings::new(cfg, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the dwelling builds");
     let result = dwelling.simulate().expect("the run completes");

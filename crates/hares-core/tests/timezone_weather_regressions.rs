@@ -5,7 +5,7 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{Dwelling, DwellingConfig, DwellingSettings, EnvironmentManager, SimClock};
 use hares_input::hpxml::building::XmlNode;
-use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
+use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone};
 use hares_input::schedule::ColumnAggregation;
 use hares_input::{
     DaylightSavingMode, DefaultsSource, InputSource, ScheduleColumn, ScheduleTimeSeries,
@@ -45,7 +45,11 @@ fn minimal_building() -> hares_input::Building {
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(244.0),
             attached_wall_ids: vec![],
@@ -55,6 +59,11 @@ fn minimal_building() -> hares_input::Building {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries: vec![Boundary {
             id: "wall".to_string(),
@@ -63,8 +72,8 @@ fn minimal_building() -> hares_input::Building {
             azimuth_deg: Some(180.0),
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![],
             construction_type: None,
             finish_type: None,
@@ -76,6 +85,7 @@ fn minimal_building() -> hares_input::Building {
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -125,6 +135,11 @@ fn minimal_building() -> hares_input::Building {
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
         unavailable_periods: Vec::new(),
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     }
 }
 
@@ -887,6 +902,7 @@ fn cz4a_config_paths(
         weather: WeatherInput::Path(weather),
         defaults: DefaultsSource::directory(repo_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     }
 }
 

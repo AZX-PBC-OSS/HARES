@@ -96,6 +96,7 @@ fn base_xml_config(duration_s: i64, scales: Option<(f64, f64)>) -> DwellingConfi
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -683,7 +684,7 @@ fn slab_resolves_through_kiva_ground_model() {
 /// valid domain/face driver mapping.
 fn assert_ground_group_assembles_kiva_domains(config: DwellingConfig) {
     use hares_envelope::GroundDriver;
-    use hares_input::hpxml::{BoundaryType, ZoneType};
+    use hares_input::hpxml::BoundaryType;
     use hares_physics::kiva_2d::FoundationFace;
 
     let InputSource::Path(path) = &config.hpxml else {
@@ -710,7 +711,7 @@ fn assert_ground_group_assembles_kiva_domains(config: DwellingConfig) {
     let mut ground_walls = 0usize;
     for (boundary, input) in building.boundaries.iter().zip(&conversion.inputs) {
         let is_ground_wall = boundary.boundary_type == BoundaryType::FoundationWall
-            && boundary.exterior_zone == Some(ZoneType::Ground)
+            && boundary.exterior == hares_types::ZoneRef::Ground
             && boundary.area_m2 > 0.0;
         if boundary.boundary_type == BoundaryType::Slab {
             ground_slabs += 1;

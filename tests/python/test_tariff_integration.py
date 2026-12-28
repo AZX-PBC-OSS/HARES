@@ -229,7 +229,7 @@ class TestThermalBehavior:
         temps = []
         for step in sim_result["steps"]:
             r = step["result"]
-            t = r.get("Temperature - Zone_1 (C)")
+            t = r.get("Temperature - Indoor (C)")
             if t is not None:
                 temps.append(t)
 
@@ -273,7 +273,7 @@ class TestHvacActiveCooling:
             dw.apply_control("Air Conditioner", cool_signal)
             r = dw.step()
             cool_kwh += r.get("hvac_cooling_w", 0) * TIME_RES_S / 3_600_000
-            z1 = r.get("Temperature - Zone_1 (C)", 0)
+            z1 = r.get("Temperature - Indoor (C)", 0)
             t_max = max(t_max, z1)
 
         assert cool_kwh > 1.0, (
@@ -292,8 +292,8 @@ class TestHvacActiveCooling:
             dt = SIM_START + timedelta(seconds=i * TIME_RES_S)
             if 13 <= dt.hour <= 17:
                 r = step["result"]
-                z1 = r.get("Temperature - Zone_1 (C)")
-                z2 = r.get("Temperature - Zone_2 (C)")
+                z1 = r.get("Temperature - Indoor (C)")
+                z2 = r.get("Temperature - Attic (C)")
                 if z1 is not None and z2 is not None:
                     afternoon_deltas.append(z2 - z1)
 

@@ -12,6 +12,26 @@
 
 use hares_types::FluidType;
 
+// --- Gravity and Airflow ---
+
+/// Standard gravitational acceleration [m/s^2].
+///
+/// International System of Units standard gravity, exact by definition
+/// (CGPM 1901): 9.80665 m/s^2. Used by buoyancy-driven airflow models,
+/// including the Brown and Solvason doorway exchange and the natural
+/// ventilation AirflowNetwork aperture integration.
+pub const GRAVITY_STANDARD_M_S2: f64 = 9.80665;
+
+/// Default sharp-edged doorway discharge coefficient [-].
+///
+/// Brown and Solvason (1962), NRC Paper No. 170 / International Journal of
+/// Heat and Mass Transfer 5(9):859-868, p. 861: the discharge coefficient
+/// "ranges from about 0.6 for sharp-edged orifices to 0.8 for short tubes,
+/// and up to 0.98 for trumpet shapes". A residential doorway is a
+/// sharp-edged orifice, so the default is 0.60; callers may configure a
+/// different value in (0.0, 1.0].
+pub const DEFAULT_DOORWAY_DISCHARGE_COEFF: f64 = 0.60;
+
 // --- Dry Air ---
 
 /// Specific gas constant for dry air [J/(kg·K)].

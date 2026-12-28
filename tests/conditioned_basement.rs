@@ -91,6 +91,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -180,7 +181,7 @@ mod tests {
             !building
                 .zones
                 .iter()
-                .any(|z| z.zone_type == hares_input::hpxml::ZoneType::Foundation),
+                .any(|z| z.kind == hares_types::SpaceKind::Foundation),
             "base.xml's conditioned basement must not build a separate (unheated) \
              Foundation zone: OS-HPXML merges it into the conditioned space"
         );
@@ -189,8 +190,8 @@ mod tests {
                 || b.id.to_ascii_lowercase().contains("slab");
             if names_basement {
                 assert_eq!(
-                    b.interior_zone,
-                    Some(hares_input::hpxml::ZoneType::Conditioned),
+                    b.interior,
+                    hares_types::ZoneRef::modelled("conditioned"),
                     "boundary {} (interior adjacent to the conditioned basement) must be a \
                      conditioned-zone surface",
                     b.id

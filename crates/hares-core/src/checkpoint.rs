@@ -271,7 +271,15 @@ use serde::{Deserialize, Serialize};
 /// a restored run resumes the two-way soil-ground coupling bit-for-bit and a
 /// same-shaped domain reordering fails closed. Checkpoints written by v40 and
 /// older builds are rejected by the version gate.
-pub const CHECKPOINT_VERSION: u32 = 41;
+///
+/// v42: the thermal snapshot (schema v11) carries the step-start frozen
+/// doorway mixing records and the per-zone mechanical ventilation forced
+/// flows sorted by zone, and the metrics plan/accumulator section carries
+/// per-zone inputs and per-zone accumulators, so multi-zone runs resume with
+/// identical doorway exchange, per-zone ventilation flows, per-zone metrics,
+/// and first post-restore ideal capacities. Checkpoints written by v41 and
+/// older builds are rejected by the version gate.
+pub const CHECKPOINT_VERSION: u32 = 42;
 
 /// One equipment's checkpointed state, identity-keyed.
 ///
@@ -1242,10 +1250,30 @@ impl DwellingCheckpoint {
                     .add(pending);
             }
         }
+        let last_mixing = self
+            .thermal
+            .last_mixing
+            .iter()
+            .fold(0usize, |total, record| {
+                total.saturating_add(record.connection_id.len().saturating_add(260))
+            });
         estimate = estimate.add(
             thermal_scalar_element_count(&self.thermal)
                 .saturating_mul(17)
                 .saturating_add(self.thermal.last_coupling.len().saturating_mul(80))
+                .saturating_add(last_mixing)
+                .saturating_add(
+                    self.thermal
+                        .zone_ventilation_flow_m3_s
+                        .len()
+                        .saturating_mul(48),
+                )
+                .saturating_add(
+                    self.thermal
+                        .ideal_capacity_failure_counts
+                        .len()
+                        .saturating_mul(40),
+                )
                 .saturating_add(380),
         );
         estimate = estimate
@@ -1303,11 +1331,27 @@ impl DwellingCheckpoint {
                     .buffer
                     .len()
                     .saturating_mul(16);
+                let zone_inputs = metrics.plan.zone_inputs.iter().fold(0usize, |total, zone| {
+                    total.saturating_add(
+                        zone.zone_key
+                            .len()
+                            .saturating_add(zone.display_name.len())
+                            .saturating_add(1024),
+                    )
+                });
+                let zone_accumulators = metrics.accumulators.zone_accumulators.iter().fold(
+                    0usize,
+                    |total, accumulator| {
+                        total.saturating_add(accumulator.zone_key.len().saturating_add(1400))
+                    },
+                );
                 1300usize
                     .saturating_add(columns)
                     .saturating_add(energy)
                     .saturating_add(peaks)
                     .saturating_add(ring)
+                    .saturating_add(zone_inputs)
+                    .saturating_add(zone_accumulators)
             }
         });
         if self.reports.is_empty() {
@@ -1403,10 +1447,21 @@ impl DwellingCheckpoint {
             }
             estimate = estimate.add(1);
         }
+        let last_mixing = thermal.last_mixing.iter().fold(0usize, |total, record| {
+            total.saturating_add(record.connection_id.len().saturating_add(64))
+        });
         estimate = estimate.add(
             thermal_scalar_element_count(thermal)
                 .saturating_mul(8)
                 .saturating_add(thermal.last_coupling.len().saturating_mul(18))
+                .saturating_add(last_mixing)
+                .saturating_add(thermal.zone_ventilation_flow_m3_s.len().saturating_mul(20))
+                .saturating_add(
+                    thermal
+                        .ideal_capacity_failure_counts
+                        .len()
+                        .saturating_mul(20),
+                )
                 .saturating_add(64),
         );
         estimate = estimate
@@ -1471,11 +1526,27 @@ impl DwellingCheckpoint {
                     .buffer
                     .len()
                     .saturating_mul(8);
+                let zone_inputs = metrics.plan.zone_inputs.iter().fold(0usize, |total, zone| {
+                    total.saturating_add(
+                        zone.zone_key
+                            .len()
+                            .saturating_add(zone.display_name.len())
+                            .saturating_add(320),
+                    )
+                });
+                let zone_accumulators = metrics.accumulators.zone_accumulators.iter().fold(
+                    0usize,
+                    |total, accumulator| {
+                        total.saturating_add(accumulator.zone_key.len().saturating_add(260))
+                    },
+                );
                 200usize
                     .saturating_add(columns)
                     .saturating_add(energy)
                     .saturating_add(peaks)
                     .saturating_add(ring)
+                    .saturating_add(zone_inputs)
+                    .saturating_add(zone_accumulators)
             }
         });
         if self.reports.is_empty() {
@@ -1835,9 +1906,13 @@ mod tests {
             last_coupling: vec![],
             last_diag_coupling: None,
             active_flow_model: None,
+            ventilation_balanced: false,
+            ventilation_direction:
+                hares_physics::duct_model::MechanicalVentilationDirection::Unknown,
             sensible_recovery_efficiency: 0.0,
             latent_recovery_efficiency: 0.0,
             ventilation_flow_m3_s: 0.0,
+            zone_ventilation_flow_m3_s: vec![],
             ideal_capacity_failure_counts: vec![],
             last_good_capacity_w: vec![],
             non_hvac_zone_input_w: vec![],
@@ -1847,6 +1922,7 @@ mod tests {
             input_phase: hares_envelope::ThermalInputPhase::Unprepared,
             natural_ventilation_open_fraction_override: None,
             ground_domains: vec![],
+            last_mixing: vec![],
         }
     }
 
@@ -1901,9 +1977,13 @@ mod tests {
                 ],
                 last_diag_coupling: Some(vec![(0, 0.5, 1.25), (1, 0.0, -0.5)]),
                 active_flow_model: Some(1),
+                ventilation_balanced: true,
+                ventilation_direction:
+                    hares_physics::duct_model::MechanicalVentilationDirection::Supply,
                 sensible_recovery_efficiency: 0.34,
                 latent_recovery_efficiency: 0.12,
                 ventilation_flow_m3_s: 0.0175,
+                zone_ventilation_flow_m3_s: vec![(ZoneId(1), 0.015625), (ZoneId(2), 0.0625)],
                 ideal_capacity_failure_counts: vec![(ZoneId(1), 2)],
                 last_good_capacity_w: vec![(ZoneId(1), 5537.98)],
                 non_hvac_zone_input_w: vec![(ZoneId(1), 412.5)],
@@ -1913,6 +1993,7 @@ mod tests {
                 input_phase: hares_envelope::ThermalInputPhase::Integrated,
                 natural_ventilation_open_fraction_override: Some(0.4),
                 ground_domains: vec![],
+                last_mixing: vec![],
             },
             humidity_states: vec![(ZoneId(1), 0.005)],
             fluid_states: vec![1.0, 2.0, 3.0],
@@ -1969,6 +2050,7 @@ mod tests {
                     hvac_heating_kw_slot: Some(2),
                     hvac_cooling_kw_slot: None,
                     battery_kw_slot: None,
+                    zone_inputs: Vec::new(),
                 },
                 accumulators: hares_output::MetricsAccumulatorsSnapshot {
                     total_electric_energy_j: 14.829_037_328_432_975,
@@ -2013,6 +2095,7 @@ mod tests {
                     setpoint_partial_row_count: 3,
                     saw_setpoint_value: true,
                     nan_step_count: 1,
+                    zone_accumulators: Vec::new(),
                 },
             }),
             reports: vec![ReportSection {
@@ -2109,9 +2192,9 @@ mod tests {
     /// The checkpoint schema `PINNED_VERSION` reads, as the SHA-256 of
     /// [`type_schema_with`] over `DwellingCheckpoint`, its nested enums
     /// traced before the root so every variant is recorded.
-    const PINNED_VERSION: u32 = 41;
+    const PINNED_VERSION: u32 = 42;
     const PINNED_SCHEMA_SHA256: &str =
-        "3ef5893e4f0d722103d4d5b972f4b8fce0db68232ef401620d2b00a7f7f9e3cf";
+        "cf795616134e9061c4c16b2816bc3ec5c47bffd753ea8fc91646e7eb0b778168";
 
     /// The checkpoint's serde schema, including the embedded
     /// `ThermalSnapshot` and every type it nests, is the one pinned for the
@@ -2154,6 +2237,9 @@ mod tests {
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<hares_physics::kiva_2d::FoundationFace>()
+                .map(|_| ())?;
+            tracer
+                .trace_simple_type::<hares_physics::duct_model::MechanicalVentilationDirection>()
                 .map(|_| ())?;
             tracer
                 .trace_simple_type::<DwellingCheckpoint>()
@@ -3680,6 +3766,96 @@ occupancy = 0.0
         assert!(
             result.is_err(),
             "save() should return Err for a non-writable path, but returned Ok"
+        );
+    }
+
+    /// Both serialized-length estimates cover every multi-zone section the
+    /// checkpoint can carry, including the doorway mixing records, per-zone
+    /// ventilation flows, ideal-capacity failure counts, zone metric inputs
+    /// and zone accumulators.
+    #[test]
+    fn checkpoint_estimates_cover_every_multi_zone_section() {
+        let mut checkpoint = populated_checkpoint();
+        checkpoint.thermal.last_mixing = vec![
+            hares_envelope::MixingSnapshotRecord {
+                connection_id: "living-bedroom-arch".into(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                h_mix_w_k: 32.5,
+                mass_flow_kg_s: 0.0625,
+                volume_flow_m3_s: 0.052083333333333336,
+                open_fraction: 1.0,
+            },
+            hares_envelope::MixingSnapshotRecord {
+                connection_id: "bedroom-sunroom-door".into(),
+                from_zone: ZoneId(2),
+                to_zone: ZoneId(3),
+                h_mix_w_k: 12.0,
+                mass_flow_kg_s: 0.025,
+                volume_flow_m3_s: 0.020833333333333332,
+                open_fraction: 0.5,
+            },
+        ];
+        checkpoint.thermal.zone_ventilation_flow_m3_s =
+            vec![(ZoneId(1), 0.015625), (ZoneId(2), 0.0625)];
+        checkpoint.thermal.ideal_capacity_failure_counts = vec![(ZoneId(1), 2), (ZoneId(2), 1)];
+        let metrics = checkpoint
+            .metrics
+            .as_mut()
+            .expect("the populated checkpoint carries metrics");
+        let zone_input = |key: &str, display: &str, id: u16| hares_output::ZoneMetricInputs {
+            zone_key: key.to_string(),
+            display_name: display.to_string(),
+            zone_id: ZoneId(id),
+            floor_area_m2: 24.0,
+            is_conditioned: true,
+            served_by_hvac: true,
+            deadband_c: 0.0,
+            temperature_slot: 4,
+            heating: hares_output::AxisSetpointSnapshot {
+                scheduled_slot: Some(5),
+                runtime_slot: None,
+            },
+            cooling: hares_output::AxisSetpointSnapshot {
+                scheduled_slot: Some(6),
+                runtime_slot: None,
+            },
+            envelope: hares_output::ZoneEnvelopeSlots {
+                wall: Some(7),
+                ..hares_output::ZoneEnvelopeSlots::default()
+            },
+        };
+        metrics.plan.zone_inputs = vec![
+            zone_input("living", "Living", 1),
+            zone_input("bedroom", "Bedroom", 2),
+        ];
+        metrics.accumulators.zone_accumulators = vec![
+            hares_output::ZoneMetricAccumulatorSnapshot {
+                zone_key: "living".into(),
+                sum_temp_c: 42.5,
+                ..hares_output::ZoneMetricAccumulatorSnapshot::default()
+            },
+            hares_output::ZoneMetricAccumulatorSnapshot {
+                zone_key: "bedroom".into(),
+                sum_temp_c: 39.0,
+                ..hares_output::ZoneMetricAccumulatorSnapshot::default()
+            },
+        ];
+
+        let json = serde_json::to_vec(&checkpoint).expect("the checkpoint serializes to JSON");
+        let postcard = postcard::to_allocvec(&checkpoint)
+            .expect("the checkpoint serializes to postcard bytes");
+        assert!(
+            checkpoint.estimated_json_len() >= json.len(),
+            "JSON estimate {} must cover {} serialized bytes",
+            checkpoint.estimated_json_len(),
+            json.len()
+        );
+        assert!(
+            checkpoint.estimated_postcard_len() >= postcard.len(),
+            "postcard estimate {} must cover {} serialized bytes",
+            checkpoint.estimated_postcard_len(),
+            postcard.len()
         );
     }
 }

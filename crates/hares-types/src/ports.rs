@@ -140,6 +140,11 @@ pub enum PortContribution {
     Humidity {
         zone: ZoneId,
         moisture_mass_flow_kg_s: f64,
+        /// Thermal latent power `[W]` the same contributor already reported on
+        /// its thermal port for this moisture flow, or `0.0` for a
+        /// direct-only humidity source.
+        #[serde(default)]
+        paired_latent_gain_w: f64,
     },
 }
 
@@ -715,6 +720,11 @@ impl CustomAccumulator {
 pub struct HumidityAccumulator {
     pub zone: ZoneId,
     pub moisture_mass_flow_kg_s: f64,
+    /// Thermal latent power `[W]` already reported on the thermal port for
+    /// the same contributor's moisture flow; `0.0` for direct-only humidity
+    /// sources.
+    #[serde(default)]
+    pub paired_latent_gain_w: f64,
 }
 
 impl HumidityAccumulator {
@@ -722,15 +732,22 @@ impl HumidityAccumulator {
         Self {
             zone,
             moisture_mass_flow_kg_s: 0.0,
+            paired_latent_gain_w: 0.0,
         }
     }
 
     pub fn add(&mut self, moisture_mass_flow_kg_s: f64) {
+        self.add_paired(moisture_mass_flow_kg_s, 0.0);
+    }
+
+    pub fn add_paired(&mut self, moisture_mass_flow_kg_s: f64, paired_latent_gain_w: f64) {
         self.moisture_mass_flow_kg_s += moisture_mass_flow_kg_s;
+        self.paired_latent_gain_w += paired_latent_gain_w;
     }
 
     pub fn zero(&mut self) {
         self.moisture_mass_flow_kg_s = 0.0;
+        self.paired_latent_gain_w = 0.0;
     }
 }
 
@@ -1318,9 +1335,10 @@ impl PortSlots {
             PortContribution::Humidity {
                 zone,
                 moisture_mass_flow_kg_s,
+                paired_latent_gain_w,
             } => {
                 if let Some(total) = self.humidity.iter_mut().find(|entry| entry.zone == *zone) {
-                    total.add(*moisture_mass_flow_kg_s);
+                    total.add_paired(*moisture_mass_flow_kg_s, *paired_latent_gain_w);
                 } else {
                     return Err(HaresError::Equipment(format!(
                         "undeclared humidity zone: {zone:?}"
@@ -1561,6 +1579,7 @@ mod tests {
             humidity: vec![HumidityAccumulator {
                 zone: ZoneId(1),
                 moisture_mass_flow_kg_s: 0.001,
+                paired_latent_gain_w: 0.0,
             }],
             electrical_sub_buses: Vec::new(),
         };
@@ -2355,16 +2374,19 @@ mod tests {
             .accumulate(&PortContribution::Humidity {
                 zone,
                 moisture_mass_flow_kg_s: -0.000_5,
+                paired_latent_gain_w: -100.0,
             })
             .unwrap();
         slots
             .accumulate(&PortContribution::Humidity {
                 zone,
                 moisture_mass_flow_kg_s: -0.000_3,
+                paired_latent_gain_w: -50.0,
             })
             .unwrap();
 
         approx_eq(slots.humidity[0].moisture_mass_flow_kg_s, -0.000_8);
+        approx_eq(slots.humidity[0].paired_latent_gain_w, -150.0);
     }
 
     #[test]
@@ -2373,6 +2395,7 @@ mod tests {
         let result = slots.accumulate(&PortContribution::Humidity {
             zone: ZoneId(99),
             moisture_mass_flow_kg_s: 0.001,
+            paired_latent_gain_w: 0.0,
         });
         assert!(result.is_err());
     }
@@ -2394,10 +2417,12 @@ mod tests {
     fn humidity_accumulator_zero_clears_flow() {
         let mut acc = HumidityAccumulator::new(ZoneId(1));
         acc.add(-0.001);
-        acc.add(0.0005);
+        acc.add_paired(0.0005, 25.0);
         approx_eq(acc.moisture_mass_flow_kg_s, -0.0005);
+        approx_eq(acc.paired_latent_gain_w, 25.0);
         acc.zero();
         approx_eq(acc.moisture_mass_flow_kg_s, 0.0);
+        approx_eq(acc.paired_latent_gain_w, 0.0);
     }
 
     // =======================================================================
@@ -2614,6 +2639,7 @@ mod tests {
             .accumulate(&PortContribution::Humidity {
                 zone: ZoneId(1),
                 moisture_mass_flow_kg_s: 0.002,
+                paired_latent_gain_w: 0.0,
             })
             .unwrap();
         slots

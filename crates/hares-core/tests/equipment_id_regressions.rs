@@ -141,6 +141,7 @@ fn dwelling_config(
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, overrides, 100, None),
+        zone_manifest: None,
     }
 }
 
@@ -320,6 +321,7 @@ fn fixture_dwelling_config(
                 100,
                 None,
             ),
+            zone_manifest: None,
         },
         tmp,
     )
@@ -508,6 +510,7 @@ impl Equipment for IdentityFixtureEquipment {
             ports.accumulate(&hares_types::PortContribution::Humidity {
                 zone,
                 moisture_mass_flow_kg_s: 1.0e-4,
+                paired_latent_gain_w: 0.0,
             })?;
         }
         if self.electric_load_kw > 0.0 {
@@ -741,6 +744,7 @@ fn dehumidifier_spec(instance: &str, equipment_id: u32) -> hares_input::Equipmen
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     }
 }
 
@@ -925,6 +929,7 @@ fn bms_actor_observes_its_own_battery_through_real_assembly() {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     SimulationEngine::new().run(config).expect("engine.run");
 
@@ -1047,6 +1052,7 @@ fn nightly_strategy_keeps_ev_charged_on_a_second_fixture() {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     SimulationEngine::new()
         .run(config)
@@ -2088,6 +2094,7 @@ fn midrun_equipment_removal_keeps_actor_columns_attributed() {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
 
@@ -2474,6 +2481,7 @@ fn actor_rebinds_to_replacement_equipment_after_replace() {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
 
@@ -2690,6 +2698,7 @@ fn user_added_actor_resolves_its_equipment_binding_on_add() {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("dwelling builds");
 

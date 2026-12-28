@@ -480,21 +480,19 @@ def test_batch_step_refuses_cross_column_invalid_control_before_stepping():
         assert dwelling.health().clamped_actions == 0
         assert bytes(dwelling.save_state()) == before_state
 
-# The multi-zone fixture: the PV+battery example's home resolves to zones
-# 1 and 2 and no zone 0, so a step dict's zone keys are the two Zone_N
-# keys in zone order and no "Temperature - Indoor (C)" at all: the list a
-# single-zone dwelling's cache build would produce is absent, so a cache
-# built from the wrong dwelling's shape fails the pin. The battery's
-# bms_mode is the declaration its HPXML omits (a construction error
-# without it).
+# The two-zone fixture: the PV+battery example's home resolves to a
+# conditioned indoor zone and an unconditioned attic, so a step dict's zone
+# keys are the canonical "Indoor" and "Attic" ZoneMap labels in zone order.
+# The battery's bms_mode is the declaration its HPXML omits (a construction
+# error without it).
 _PV_BATTERY_HPXML = ROOT / "data" / "examples" / "pv_battery_example.xml"
 _BATTERY_BMS_MODE = (
     '{"SelfConsumption": {"min_soc": 0.1, "max_soc": 1.0, '
     '"solar_only_charging": false, "surplus_deadband_w": 0}}'
 )
 _ZONE_KEYS = [
-    "Temperature - Zone_1 (C)",
-    "Temperature - Zone_2 (C)",
+    "Temperature - Indoor (C)",
+    "Temperature - Attic (C)",
 ]
 
 
@@ -519,16 +517,15 @@ def _multi_zone_dwelling():
     return dwelling
 
 
-def test_batch_step_zone_keys_cache_on_a_two_zone_batch():
+def test_batch_step_zone_keys_share_dwelling_cache_on_a_two_zone_batch():
     """The per-dwelling zone-key cache is shared by the batch and the
-    single-step dict builds: a two-dwelling multi-zone batch carries the
-    full zone key list in zone order, the same dwelling's single step()
-    taken after the batch filled its cache carries the same keys, and the
-    batch row's zone values are the step's own (a fresh copy's first
-    single step, taken through its own cache, is byte-identical to the
-    batch's row). A cache indexed by anything other than the dwelling, a
-    single-zone key build, or a rebuild that reorders the keys fails this
-    pin."""
+    single-step dict builds: a two-dwelling batch carries the full zone key
+    list in zone order, the same dwelling's single step() after the batch
+    reads the same cache, and the batch row's zone values are the step's
+    own (a fresh copy's first single step, taken through its own cache, is
+    byte-identical to the batch's row). A cache indexed by anything other
+    than the dwelling, a single-zone key build, or a rebuild that reorders
+    the keys fails this pin."""
     from hares._hares import batch_step
 
     first, second, fresh = (
@@ -541,8 +538,7 @@ def test_batch_step_zone_keys_cache_on_a_two_zone_batch():
         assert row["step"] is not None
         assert list(row["step"].keys())[-len(_ZONE_KEYS):] == _ZONE_KEYS
 
-    # The shared-cache sequence the single-zone pins never run: the batch
-    # built this dwelling's cache, the single step() reuses it.
+    # The single step reads the same dwelling-owned cache as the batch row.
     after = first.step()
     assert list(after.keys())[-len(_ZONE_KEYS):] == _ZONE_KEYS
 
@@ -2592,7 +2588,7 @@ def test_assembled_checkpoint_restore_reports_nan_until_the_next_step():
         assert math.isfinite(row[field]), field
 
     checkpoint = dwelling.save_checkpoint()
-    assert json.loads(checkpoint)["format_version"] == 41
+    assert json.loads(checkpoint)["format_version"] == 42
 
     # Move the pack without naming any bounds, then restore. The hard
     # discharge after the restore is unbounded too: landing on the saved

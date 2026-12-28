@@ -61,7 +61,8 @@ pub use dwelling::COLLECTOR_AREA_PER_W;
 pub use dwelling::{
     BatteryLutData, CustomEquipmentFactory, Dwelling, DwellingBlueprint, DwellingBlueprintBuilder,
     DwellingConfig, DwellingSettings, HpxmlInputs, PremiseZip, PreparedDwellingRestore, StepResult,
-    building_to_boundary_inputs, building_to_zone_inputs, shipped_defaults_dir,
+    ZoneLabelCache, ZoneLabelEntry, ZoneSummary, building_to_boundary_inputs,
+    building_to_zone_inputs, shipped_defaults_dir,
 };
 pub use engine::{KernelTimer, SimulationEngine};
 pub use environment::{
@@ -75,10 +76,11 @@ pub use hares_equipment::{
 pub use hares_input::HvacStageTable;
 pub use hares_input::SimulationConfig;
 pub use hares_input::{InputRecord, InputRecordSource, InputRecords};
+pub use hares_output::metrics::ZoneEnvelopeLoadsKwh;
 pub use hares_types::{
     DuctDistributionMode, DuctSealingUpdate, HvacControllerConnectivity, HvacControllerMetadata,
-    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, RemoteDrAddressability,
-    ResolvedDuctDistribution, ResolvedHvacController,
+    HvacControllerSnapshot, HvacControllerUpdate, HvacControllerWiring, OccupancyAssignment,
+    RemoteDrAddressability, ResolvedDuctDistribution, ResolvedHvacController,
 };
 #[cfg(feature = "profiling")]
 pub use health::{ActorTiming, ActorTimings};
@@ -94,10 +96,10 @@ pub use observation::{FieldBinding, MissingFieldPolicy, ObservationPlan};
 pub use rand_chacha::ChaCha8Rng;
 pub use replay::{RecordedBuild, Replay};
 pub use resolved::{
-    RValueSource, ResolvedBoundary, ResolvedClock, ResolvedEnvelope, ResolvedEquipment,
-    ResolvedInfiltration, ResolvedLayer, ResolvedModel, ResolvedNaturalVentilation,
-    ResolvedOpening, ResolvedOverhang, ResolvedWindow, ResolvedZone, SideRatioSource,
-    WindowHeightSource,
+    RValueSource, ResolvedBoundary, ResolvedClock, ResolvedDoorway, ResolvedEnvelope,
+    ResolvedEquipment, ResolvedInfiltration, ResolvedLayer, ResolvedModel,
+    ResolvedNaturalVentilation, ResolvedOpening, ResolvedOverhang, ResolvedWindow, ResolvedZone,
+    SideRatioSource, WindowHeightSource,
 };
 pub use result::{
     BuildInfo, EquipmentProvenance, Provenance, ReportOutput, ReportResult, RunMetrics, RunResult,

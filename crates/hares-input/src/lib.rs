@@ -32,6 +32,7 @@ pub mod tmy3;
 pub mod unavailable_periods;
 pub mod weather;
 pub mod wsf;
+pub mod zone_manifest;
 
 pub use config::{
     ConfigError, DEFAULT_LOADS_TOLERANCE, DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
@@ -144,4 +145,12 @@ pub use weather::{
 pub use weather::{
     WeatherFormat, detect_weather_format, parse_weather, parse_weather_with_elevation,
     parse_weather_with_location, read_weather_meta,
+};
+pub use zone_manifest::{
+    CONDITIONED_AREA_TOLERANCE,
+    DEFAULT_DOORWAY_DISCHARGE_COEFF as MANIFEST_DOORWAY_DISCHARGE_COEFF, ManifestDoorway,
+    ManifestHvacBinding, ManifestMaterialLayer, ManifestOccupancy, ManifestPartition, ManifestZone,
+    ManifestZoneLoad, ManifestZoneSetpoints, OCCUPANCY_SHARE_TOLERANCE,
+    ZONE_MANIFEST_SCHEMA_VERSION, ZoneManifest, apply_zone_manifest, parse_zone_manifest,
+    parse_zone_manifest_str,
 };

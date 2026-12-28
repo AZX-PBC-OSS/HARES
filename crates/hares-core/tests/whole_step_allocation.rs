@@ -108,6 +108,9 @@ mod hvac_assembled;
 #[path = "../../../tests/support/ducted_hpxml.rs"]
 mod ducted_hpxml;
 
+#[path = "../../../tests/support/multizone_fixture.rs"]
+mod multizone_fixture;
+
 #[global_allocator]
 static GLOBAL: CountingAllocator = CountingAllocator;
 
@@ -171,6 +174,7 @@ fn window_config(
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
         settings: DwellingSettings::new(sim_config, overrides, bldg_id, None),
+        zone_manifest: None,
     }
 }
 
@@ -842,6 +846,7 @@ fn coordinated_hybrid_dwelling(steps: usize) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("../../python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the coordinated hybrid dwelling builds")
 }
@@ -1029,6 +1034,7 @@ fn sequential_multi_system_dwelling(steps: usize) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("../../python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the multi-system dwelling builds")
 }
@@ -1819,6 +1825,7 @@ fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the conditioned-basement dwelling builds");
     let domains = &dwelling.thermal_solver().config().ground_domains;
@@ -1849,5 +1856,484 @@ fn the_kiva_conditioned_basement_step_allocates_nothing_in_steady_state() {
     assert!(
         state.cell_temperatures_c.iter().all(|t| t.is_finite()),
         "the coupled soil state stays finite"
+    );
+}
+
+/// The assembled multi-zone open-doorway dwelling's steady-state allocation
+/// witness: two conditioned zones and one floating unconditioned indoor room
+/// with a closed multi-layer partition, an open doorway, a Kiva 2D ground
+/// domain, simultaneous per-zone ideal HVAC, metrics, and a memory report.
+/// After first-step initialization, the full step path (thermal solver,
+/// humidity solver, joint ideal-HVAC solve, recording, and metrics) allocates
+/// nothing.
+#[test]
+fn the_multizone_open_doorway_step_allocates_nothing_in_steady_state() {
+    let mut dwelling =
+        multizone_fixture::multizone_dwelling(32, true, vec![multizone_fixture::frame_report(6)]);
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 1, "multizone warm-in");
+
+    let mut active_doorway_steps = 0usize;
+    for step in 0..31 {
+        let before = thread_allocations().expect("the counting allocator is installed");
+        dwelling
+            .step_into(&mut step_result)
+            .unwrap_or_else(|err| panic!("multizone asserted step {step} must succeed: {err:?}"));
+        let after = thread_allocations().expect("the counting allocator is installed");
+        assert_eq!(
+            after - before,
+            0,
+            "multi-zone steady-state step {step} allocated {} times after first-step \
+             initialization; thermal, humidity, simultaneous ideal HVAC, recording, and \
+             metrics must stay allocation-free",
+            after - before,
+        );
+        let doorway_active = dwelling
+            .latest_env()
+            .domains
+            .thermal
+            .get()
+            .is_some_and(|update| {
+                update
+                    .interzone_exchanges
+                    .iter()
+                    .any(|exchange| exchange.mass_flow_kg_s > 0.0)
+            });
+        active_doorway_steps += usize::from(doorway_active);
+        assert!(
+            step_result.hvac_heating_w > 1e-6 && step_result.hvac_cooling_w > 1e-6,
+            "step {step} must exercise simultaneous heating and cooling delivery: \
+             heating={} W, cooling={} W",
+            step_result.hvac_heating_w,
+            step_result.hvac_cooling_w,
+        );
+    }
+    assert_eq!(
+        active_doorway_steps, 31,
+        "the asserted window must carry live open-doorway mixing on every step"
+    );
+}
+
+/// Exact allocation counts for a live ventilation roster mutation: the
+/// rebuilt solver zone-flow map, the roster name/id/dispatch maps, the
+/// rebuilt catalogue and the output cache planning. The live update moves its
+/// declaration in place and applies it by reference, so no extra roster map
+/// clone is part of the count. Debug builds also run the project's
+/// `debug_assertions`-gated checks, which account for the small debug/release
+/// delta.
+#[cfg(debug_assertions)]
+const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 7235;
+#[cfg(not(debug_assertions))]
+const LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS: u64 = 6887;
+#[cfg(debug_assertions)]
+const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7440;
+#[cfg(not(debug_assertions))]
+const LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS: u64 = 7080;
+
+#[test]
+fn the_first_step_after_a_live_ventilation_roster_change_allocates_nothing() {
+    // Verbosity 0 keeps the report active without the removed fan's
+    // per-equipment columns, whose first null would materialise a validity
+    // bitmap unrelated to the solver scratch this test pins.
+    let mut dwelling =
+        multizone_fixture::multizone_dwelling(32, true, vec![multizone_fixture::frame_report(0)]);
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 2, "multizone warm-in");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    dwelling
+        .step_into(&mut step_result)
+        .expect("steady-state precondition step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "precondition: steady-state multi-zone step is allocation-free"
+    );
+
+    let name = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.ventilation_roster_physics().is_some())
+        .map(|eq| eq.descriptor().name.clone())
+        .expect("the fixture carries a ventilation fan");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let removed = dwelling.remove_equipment(&name).expect("fan removes");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let mutation_allocations = after - before;
+    drop(removed);
+    assert!(
+        !dwelling
+            .equipment()
+            .iter()
+            .any(|eq| eq.ventilation_roster_physics().is_some()),
+        "precondition: the ventilation fan was removed from the live roster"
+    );
+    assert!(
+        !dwelling.thermal_solver().config().ventilation.balanced,
+        "precondition: removing the last fan restores the unbalanced no-fan baseline flag"
+    );
+    assert_eq!(
+        mutation_allocations, LIVE_VENTILATION_REMOVE_EQUIPMENT_ALLOCATIONS,
+        "remove_equipment allocated {mutation_allocations} times; expected the pinned exact count"
+    );
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    dwelling
+        .step_into(&mut step_result)
+        .expect("first post-roster-change step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the first step after a live ventilation roster change allocated {} times; \
+         a live roster update must preserve the solver's retained scratch capacity",
+        after - before,
+    );
+}
+
+#[test]
+fn the_first_step_after_a_ventilation_recovery_change_allocates_nothing() {
+    let mut dwelling =
+        multizone_fixture::multizone_dwelling(32, true, vec![multizone_fixture::frame_report(0)]);
+    let mut step_result = StepResult::default();
+    step_n(&mut dwelling, &mut step_result, 2, "multizone warm-in");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    dwelling
+        .step_into(&mut step_result)
+        .expect("steady-state precondition step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(after - before, 0, "steady-state precondition");
+
+    let name = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.ventilation_roster_physics().is_some())
+        .map(|eq| eq.descriptor().name.clone())
+        .expect("the fixture carries a ventilation fan");
+    let replacement = multizone_fixture::live_ventilation_fan(
+        &dwelling,
+        &name,
+        hares_types::ZoneId(1),
+        "hrv",
+        Some(0.75),
+    );
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let evicted = dwelling
+        .replace_equipment(&name, replacement)
+        .expect("the exhaust fan becomes an HRV");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let mutation_allocations = after - before;
+    drop(evicted);
+    assert!(
+        dwelling.thermal_solver().config().ventilation.balanced
+            && dwelling
+                .thermal_solver()
+                .config()
+                .ventilation
+                .sensible_recovery_efficiency
+                == 0.75,
+        "the measured step must exercise changed recovery physics"
+    );
+    assert_eq!(
+        mutation_allocations, LIVE_VENTILATION_REPLACE_EQUIPMENT_ALLOCATIONS,
+        "replace_equipment allocated {mutation_allocations} times; expected the pinned exact count"
+    );
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    dwelling
+        .step_into(&mut step_result)
+        .expect("first post-recovery-change step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the first step after a non-empty roster update allocated {} times; changed recovery \
+         physics must reuse the retained solver scratch",
+        after - before,
+    );
+}
+
+#[test]
+fn the_first_step_after_a_multizone_checkpoint_restore_allocates_nothing() {
+    let mut source =
+        multizone_fixture::multizone_dwelling(32, true, vec![multizone_fixture::frame_report(0)]);
+    let mut step_result = StepResult::default();
+    step_n(&mut source, &mut step_result, 3, "multizone restore source");
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+    // This warmed-target window pins the steady-state load_checkpoint path.
+    // The fresh-target tests below pin the cold solver restore scratch without
+    // warming away construction-time capacity resets.
+    let mut restored =
+        multizone_fixture::multizone_dwelling(32, true, vec![multizone_fixture::frame_report(0)]);
+    step_n(
+        &mut restored,
+        &mut step_result,
+        3,
+        "multizone restore target warm-in",
+    );
+    restored
+        .load_checkpoint(checkpoint)
+        .expect("multizone checkpoint restores");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    restored
+        .step_into(&mut step_result)
+        .expect("first post-restore step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "the first step after a multi-zone checkpoint restore allocated {} times; \
+         restore must rehydrate the solver's retained scratch capacity",
+        after - before,
+    );
+}
+
+#[test]
+fn fresh_solver_restore_allocates_nothing_on_first_prepare_and_resolve() {
+    use hares_types::{DomainSolver, DomainUpdate, InterzoneExchange, THERMAL};
+    let mut source = multizone_fixture::multizone_dwelling(32, false, Vec::new());
+    let mut step_result = StepResult::default();
+    step_n(&mut source, &mut step_result, 3, "multizone restore source");
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+    let target = multizone_fixture::multizone_dwelling(32, false, Vec::new());
+    let env = target.latest_env().clone();
+
+    let mut solver = target.thermal_solver().clone();
+    solver
+        .restore_state(&checkpoint.thermal)
+        .expect("fresh solver thermal state restores");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    solver
+        .prepare_inputs(&hares_types::PortSlots::default(), &env)
+        .expect("fresh restored solver's first prepare succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "a fresh restored solver's first prepare allocated {} times; restore must rehydrate          every construction-reserved scratch, backup, and cache capacity",
+        after - before,
+    );
+
+    let mut solver = target.thermal_solver().clone();
+    solver
+        .restore_state(&checkpoint.thermal)
+        .expect("fresh solver thermal state restores");
+    let n_zones = env.zones.len();
+    let mut out = DomainUpdate::empty(THERMAL);
+    out.zone_temperatures_c = Vec::with_capacity(n_zones);
+    out.custom_payload = Some(Vec::with_capacity(n_zones * 5));
+    out.interzone_exchanges = (0..solver.config().doorways.len())
+        .map(|_| InterzoneExchange {
+            connection_id: String::with_capacity(64),
+            from_zone: hares_types::ZoneId(0),
+            to_zone: hares_types::ZoneId(0),
+            open_fraction: 0.0,
+            volume_flow_m3_s: 0.0,
+            mass_flow_kg_s: 0.0,
+            sensible_w: 0.0,
+            moisture_mass_flow_kg_s: None,
+        })
+        .collect();
+    let dt = std::time::Duration::from_secs_f64(env.time_step_secs());
+    let before = thread_allocations().expect("the counting allocator is installed");
+    solver
+        .resolve(&hares_types::PortSlots::default(), &env, dt, &mut out)
+        .expect("fresh restored solver's first full step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "a fresh restored solver's first full step allocated {} times; prepare, integrate,          and environment-cache adoption must reuse rehydrated scratch capacities",
+        after - before,
+    );
+}
+
+#[test]
+fn fresh_restore_rehydrates_secondary_zone_roster_scratch() {
+    use hares_types::PortSlots;
+
+    let fresh_config = || {
+        let mut config = multizone_fixture::multizone_config(32, false, Vec::new());
+        let InputSource::Text(xml) = &config.hpxml else {
+            panic!("the multi-zone fixture carries text HPXML");
+        };
+        config.hpxml = InputSource::Text(std::sync::Arc::from(xml.replace(
+            "</VentilationFan>",
+            r#"</VentilationFan><VentilationFan>
+                  <SystemIdentifier id='SecondVentilationFan'/>
+                  <FanType>exhaust only</FanType>
+                  <RatedFlowRate>30.0</RatedFlowRate>
+                  <HoursInOperation>24.0</HoursInOperation>
+                  <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>
+                  <AttachedToZone idref="sunroom"/>
+                  <FanPower>10.0</FanPower>
+                </VentilationFan>"#,
+        )));
+        config
+    };
+    let mut donor = multizone_fixture::multizone_dwelling(32, false, Vec::new());
+    let mut step_result = StepResult::default();
+    step_n(
+        &mut donor,
+        &mut step_result,
+        3,
+        "secondary-roster restore donor",
+    );
+    let checkpoint = donor.save_checkpoint().expect("checkpoint saves");
+    let target = Dwelling::from_config(fresh_config()).expect("fresh target builds");
+    let fresh_roster = hares_envelope::VentilationRosterUpdate::from_solver_config(
+        target.thermal_solver().config(),
+    );
+    assert!(
+        fresh_roster.zone_flows_m3_s.len() > checkpoint.thermal.zone_ventilation_flow_m3_s.len(),
+        "the fresh target carries a secondary-zone flow the donor lacks"
+    );
+    let env = target.latest_env().clone();
+    let mut solver = target.thermal_solver().clone();
+    solver
+        .restore_state(&checkpoint.thermal)
+        .expect("donor thermal state restores");
+    solver
+        .apply_ventilation_roster(fresh_roster)
+        .expect("fresh secondary-zone roster applies");
+
+    let before = thread_allocations().expect("the counting allocator is installed");
+    solver
+        .prepare_inputs(&PortSlots::default(), &env)
+        .expect("first prepare with the fresh secondary roster succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        0,
+        "restoring the donor before applying the fresh secondary roster allocated {} times; \
+         the final roster, not the donor's smaller roster, must size the airflow cache",
+        after - before,
+    );
+}
+
+#[test]
+fn fresh_target_first_step_after_building_restore_adds_no_allocations() {
+    let mut step_result = StepResult::default();
+    let mut baseline = multizone_fixture::multizone_dwelling(32, false, Vec::new());
+    let before = thread_allocations().expect("the counting allocator is installed");
+    baseline
+        .step_into(&mut step_result)
+        .expect("fresh baseline step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let fresh_first_step = after - before;
+
+    let mut source = multizone_fixture::multizone_dwelling(32, false, Vec::new());
+    step_n(&mut source, &mut step_result, 3, "multizone restore source");
+    let checkpoint = source.save_checkpoint().expect("checkpoint saves");
+
+    let mut restored = multizone_fixture::multizone_dwelling(32, false, Vec::new());
+    restored
+        .restore_building_state(&checkpoint)
+        .expect("multizone building state restores");
+    let before = thread_allocations().expect("the counting allocator is installed");
+    restored
+        .step_into(&mut step_result)
+        .expect("first post-restore step succeeds");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    let restored_first_step = after - before;
+    assert!(
+        restored_first_step <= fresh_first_step,
+        "a fresh restore target's first step allocated {restored_first_step} times; an \
+         un-restored fresh dwelling's first step already pays {fresh_first_step} unrelated \
+         component first-step allocations, so restore must add none (fresh solver prepare and \
+         full-step scratch are pinned separately)"
+    );
+}
+
+#[test]
+fn synthetic_flow_schedule_with_defrost_varying_hrv_allocates_nothing_in_steady_state() {
+    use hares_equipment::config::ConfigPayload;
+    use hares_equipment::ventilation::Ventilation;
+    use hares_equipment::{Equipment, EquipmentConfig};
+
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let epw = root.join("data/examples/USA_CO_Denver.Intl.AP.725650_TMY3.epw");
+    let schedule = (0..24)
+        .map(|h| if h < 12 { "0.05" } else { "0.08" })
+        .collect::<Vec<_>>()
+        .join(", ");
+    let toml = format!(
+        r#"building_id = 650
+
+[simulation]
+start_time = "2023-01-15T00:00:00-07:00"
+time_res = 900
+duration = 86400
+output_chunk_size = 1000
+master_seed = 0
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "none"
+
+[weather]
+epw_path = "{}"
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+
+[ventilation]
+flow_schedule_m3_s = [{schedule}]
+"#,
+        epw.to_str().expect("utf8 path")
+    );
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("hrv_flow_schedule.toml");
+    std::fs::write(&path, toml).expect("write synthetic toml");
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("dwelling builds");
+
+    let data = serde_json::json!({
+        "zone_id": 1,
+        "flow_rate_m3_s": 0.035,
+        "fan_power_w": 50.0,
+        "ventilation_type": "hrv",
+        "balanced": true,
+        "sensible_effectiveness": 0.70,
+        "latent_effectiveness": 0.0,
+        "defrost_temp_c": 12.0
+    });
+    let config = EquipmentConfig::with_payload(
+        "HRV Fan".to_string(),
+        "HRV Fan".to_string(),
+        ConfigPayload::Typed {
+            type_name: "Ventilation".to_string(),
+            version: 1,
+            data,
+        },
+    );
+    let env = dwelling.latest_env().clone();
+    let mut fan = Ventilation::new(config.clone());
+    fan.init(&config, &env).expect("fan init");
+    dwelling.add_equipment(Box::new(fan)).expect("add fan");
+
+    let mut result = StepResult::default();
+    step_n(&mut dwelling, &mut result, 2, "hrv flow-schedule warm-in");
+
+    let before = thread_allocations().expect("counting allocator");
+    step_n(&mut dwelling, &mut result, 24, "hrv flow-schedule asserted");
+    let allocations = thread_allocations().expect("counting allocator") - before;
+    assert_eq!(
+        allocations, 0,
+        "scheduled-flow dwelling with defrost-varying HRV must allocate nothing in steady state; \
+         allocated {allocations} times over 24 steps"
     );
 }

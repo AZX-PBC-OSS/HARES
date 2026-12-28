@@ -78,6 +78,7 @@ fn der_pv_battery_900s() -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, Some(serde_json::Value::Object(overrides)), 1, None),
+        zone_manifest: None,
     })
     .expect("the der_pv_battery_900s dwelling builds")
 }
@@ -134,6 +135,7 @@ fn billing_totals_accumulate_in_si() {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the cz2a dwelling builds");
     let tariff: hares_tariff::ElectricTariff =
@@ -272,6 +274,7 @@ fn scheduled_load_gas_rate_enters_in_watts() {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the dwelling builds");
     let env = dwelling.latest_env().clone();
@@ -329,6 +332,7 @@ fn the_removed_gas_constant_key_names_its_replacement() {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, Some(serde_json::Value::Object(overrides)), 1, None),
+        zone_manifest: None,
     }) else {
         panic!("the pre-rename gas key must be rejected");
     };

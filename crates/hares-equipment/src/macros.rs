@@ -461,12 +461,20 @@ macro_rules! delegate_equipment_body {
             self.$inner.rng_stream_state()
         }
 
+        fn ventilation_roster_physics(&self) -> Option<$crate::VentilationRosterPhysics> {
+            self.$inner.ventilation_roster_physics()
+        }
+
         fn effective_ventilation_effectiveness(&self) -> Option<(f64, f64)> {
             self.$inner.effective_ventilation_effectiveness()
         }
 
         fn effective_ventilation_flow_m3_s(&self) -> Option<f64> {
             self.$inner.effective_ventilation_flow_m3_s()
+        }
+
+        fn declared_ventilation_flow_m3_s(&self) -> Option<f64> {
+            self.$inner.declared_ventilation_flow_m3_s()
         }
 
         fn expected_mean_power_w(&self) -> Option<$crate::ExpectedMeanPower> {

@@ -6,7 +6,7 @@ use hares_equipment::water_heater::gas::GasWH;
 use hares_equipment::water_heater::heat_pump_wh::HeatPumpWH;
 use hares_equipment::water_heater::resistance::ResistanceWH;
 use hares_equipment::{Equipment, StateTransferPolicy};
-use hares_input::hpxml::building::{ZoneType, parse_building};
+use hares_input::hpxml::building::parse_building;
 use hares_types::{
     DayFilter, DistributionKind, EndUse, HaresError, ScheduleSourceConfig, TimeWindow, ZoneId,
     telemetry_keys as tk,
@@ -657,7 +657,7 @@ fn garage_sited_heat_pump_water_heater_preserve_keeps_host_zone_evaporator_coupl
     let garage_idx = building
         .zones
         .iter()
-        .position(|zone| zone.zone_type == ZoneType::Garage)
+        .position(|zone| zone.kind == hares_types::SpaceKind::Garage)
         .expect("the fixture models a garage zone");
     let garage = ZoneId(u16::try_from(garage_idx + 1).expect("zone index fits u16"));
 

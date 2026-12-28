@@ -501,6 +501,7 @@ fn pv_battery_dwelling_with_overrides_and_warmup(
         ),
         defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: hares_core::DwellingSettings::new(sim, Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the pv-battery dwelling builds")
 }
@@ -556,6 +557,7 @@ fn hybrid_dwelling_with_overrides_at(
         ),
         defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: hares_core::DwellingSettings::new(sim, Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the hybrid dwelling builds")
 }
@@ -2383,6 +2385,7 @@ fn backup_reserve_charge_cap_limits_hybrid_pack_without_curtailing_pv() {
         ),
         defaults: hares_input::DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: hares_core::DwellingSettings::new(sim, Some(full_overrides), 0, None),
+        zone_manifest: None,
     })
     .expect("the hybrid dwelling builds");
 
@@ -2537,6 +2540,7 @@ fn hpxml_panel_config(
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 1, None),
+        zone_manifest: None,
     }
 }
 

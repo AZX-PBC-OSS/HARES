@@ -143,6 +143,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -380,14 +381,24 @@ mod tests {
         eprintln!("[{mode_name}] Initial equipment: {initial_equipment:?}");
 
         if use_ideal {
-            // Ideal mode: replace all equipment with IdealHvac.
+            // Ideal mode: replace all non-ventilation equipment with IdealHvac.
             // IdealHvac uses solver back-calculation (IdealCapacityMode::On)
-            // to compute exact capacity needed to track setpoint.
+            // to compute exact capacity needed to track setpoint. The HPXML
+            // whole-building ventilation fan stays so the mechanical
+            // ventilation load matches the OCHRE fixture.
             let (heating_c, cooling_c) = beopt_setpoints_c();
 
-            dwelling
-                .clear_equipment()
-                .expect("clear must refresh caches");
+            let non_ventilation: Vec<String> = dwelling
+                .equipment()
+                .iter()
+                .filter(|eq| eq.descriptor().end_use != EndUse::VENTILATION)
+                .map(|eq| eq.descriptor().name.clone())
+                .collect();
+            for name in non_ventilation {
+                dwelling
+                    .remove_equipment(&name)
+                    .expect("non-ventilation equipment removal must refresh caches");
+            }
 
             let ideal_config = create_ideal_hvac_config(ZoneId(1), &heating_c, &cooling_c);
             let registry = EquipmentRegistry::new();
@@ -423,14 +434,15 @@ mod tests {
             //
             // HARES physically correctly models all equipment from HPXML, including
             // internal gains (328 W mean for BEopt). OCHRE's fixture strips these,
-            // so we strip them here for a fair comparison.
+            // so we strip them here for a fair comparison. The whole-building
+            // ventilation fan stays because its mechanical ventilation load is
+            // part of both fixtures.
             let stripped = dwelling
                 .remove_equipment_by_end_use(&[
                     EndUse::WATER_HEATING,
                     EndUse::LIGHTING,
                     EndUse::PLUG_LOADS,
                     EndUse::REFRIGERATION,
-                    EndUse::VENTILATION,
                     EndUse::EV,
                     EndUse::BATTERY,
                     EndUse::PV,
@@ -503,7 +515,12 @@ mod tests {
         for step_index in 0..n_steps {
             dwelling.step().expect("dwelling.step");
             // Read IdealHvac telemetry after each step
-            if use_ideal && let Some(eq) = dwelling.equipment().first() {
+            if use_ideal
+                && let Some(eq) = dwelling
+                    .equipment()
+                    .iter()
+                    .find(|eq| eq.descriptor().name == "Ideal HVAC")
+            {
                 let t = eq.telemetry();
                 step_telemetry.push(StepTelemetry {
                     mode: t.get("operating_mode").unwrap_or(f64::NAN),
@@ -588,7 +605,11 @@ mod tests {
 
             // Also dump interior LWR by zone.
             for (zid, lwr) in &solver.envelope_gains.interior_lwr_by_zone {
-                eprintln!("    Zone {:?} interior LWR total: {:.1} W", zid, lwr);
+                eprintln!(
+                    "    Zone {:?
+} interior LWR total: {:.1} W",
+                    zid, lwr
+                );
             }
         }
 

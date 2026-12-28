@@ -28,7 +28,7 @@ const MAX_BISECTION_ITERATIONS: usize = 80;
 /// direction cannot be established. The dynamic duct model fails closed on
 /// `Unknown` because the mechanical imbalance equation needs a directional
 /// baseline.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum MechanicalVentilationDirection {
     /// Balanced supply and exhaust flows.
     Balanced,

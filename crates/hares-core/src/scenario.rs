@@ -666,6 +666,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let err = match Dwelling::from_config(config) {
             Ok(_) => panic!("an override field the equipment cannot take must fail the build"),
@@ -764,6 +765,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let dwelling = Dwelling::from_config(config).expect("the scenario dwelling builds");
         let resolved = dwelling.resolved_model();
@@ -884,6 +886,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let dwelling = Dwelling::from_config(config).expect("the scenario dwelling builds");
         let resolved = dwelling.resolved_model();
@@ -952,6 +955,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let dwelling = Dwelling::from_config(config).expect("the scenario dwelling builds");
         let resolved = dwelling.resolved_model();
@@ -1016,6 +1020,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let control = Dwelling::from_config(dwelling_config(DwellingSettings::new(
             test_sim_config(),
@@ -1102,6 +1107,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let scaled =
             Dwelling::from_config(config_for(settings)).expect("the scaled dwelling builds");
@@ -1177,6 +1183,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let dwelling =
             Dwelling::from_config(config_for(settings)).expect("the sampled dwelling builds");
@@ -1232,6 +1239,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         // The multiplier the built load resolves: base.xml's two plug
         // loads ("MELs" and "TV") are raw-parameter loads that read the
@@ -1345,6 +1353,7 @@ mod tests {
                 project_root().join("python/hares/defaults"),
             ),
             settings,
+            zone_manifest: None,
         };
         let electric_w = |dwelling: &Dwelling, load: &str| -> f64 {
             let output = dwelling

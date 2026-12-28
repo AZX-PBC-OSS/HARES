@@ -1018,6 +1018,7 @@ dependencies = [
  "hares-fleet",
  "hares-input",
  "hares-output",
+ "hares-physics",
  "hares-types",
  "parquet",
  "postcard",

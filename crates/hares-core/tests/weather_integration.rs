@@ -11,7 +11,7 @@ use std::time::Duration as StdDuration;
 use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{EnvironmentInitOptions, EnvironmentManager, SimClock};
 use hares_input::hpxml::building::XmlNode;
-use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
+use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone};
 use hares_input::schedule::ColumnAggregation;
 use hares_input::{
     ScheduleColumn, ScheduleTimeSeries, ScheduleTimestampOrigin, WeatherDstDates, WeatherMeta,
@@ -181,7 +181,11 @@ fn minimal_building() -> hares_input::Building {
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(244.0),
             attached_wall_ids: vec![],
@@ -191,6 +195,11 @@ fn minimal_building() -> hares_input::Building {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries: vec![
             Boundary {
@@ -200,8 +209,8 @@ fn minimal_building() -> hares_input::Building {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -213,6 +222,7 @@ fn minimal_building() -> hares_input::Building {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -228,8 +238,8 @@ fn minimal_building() -> hares_input::Building {
                 azimuth_deg: Some(0.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -241,6 +251,7 @@ fn minimal_building() -> hares_input::Building {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -291,6 +302,11 @@ fn minimal_building() -> hares_input::Building {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     }
 }
 
@@ -677,7 +693,11 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(100.0),
                 volume_m3: Some(244.0),
                 attached_wall_ids: vec![],
@@ -687,6 +707,11 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![Boundary {
                 id: "wall".to_string(),
@@ -695,8 +720,8 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 azimuth_deg: Some(180.0),
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -708,6 +733,7 @@ fn leap_year_dec31_reads_correct_weather_row() {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -757,6 +783,11 @@ fn leap_year_dec31_reads_correct_weather_row() {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     };
 
@@ -900,7 +931,11 @@ fn wall_missing_azimuth_constructs_with_warning() {
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(244.0),
             attached_wall_ids: vec![],
@@ -910,6 +945,11 @@ fn wall_missing_azimuth_constructs_with_warning() {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         // azimuth_deg is None — exterior wall with unknown orientation.
         // Valid HPXML: wall azimuth is optional.
@@ -920,8 +960,8 @@ fn wall_missing_azimuth_constructs_with_warning() {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![],
             construction_type: None,
             finish_type: None,
@@ -933,6 +973,7 @@ fn wall_missing_azimuth_constructs_with_warning() {
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -982,6 +1023,11 @@ fn wall_missing_azimuth_constructs_with_warning() {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
 
     let start = ts(0);
@@ -1028,7 +1074,11 @@ fn roof_missing_azimuth_constructs_successfully() {
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(244.0),
             attached_wall_ids: vec![],
@@ -1038,6 +1088,11 @@ fn roof_missing_azimuth_constructs_successfully() {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         // Roof with no azimuth: valid HPXML for hip/flat roofs.
         boundaries: vec![Boundary {
@@ -1047,8 +1102,8 @@ fn roof_missing_azimuth_constructs_successfully() {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![],
             construction_type: None,
             finish_type: None,
@@ -1060,6 +1115,7 @@ fn roof_missing_azimuth_constructs_successfully() {
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1109,6 +1165,11 @@ fn roof_missing_azimuth_constructs_successfully() {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
 
     let start = ts(0);
@@ -1152,7 +1213,11 @@ fn window_missing_azimuth_returns_error() {
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(244.0),
             attached_wall_ids: vec![],
@@ -1162,6 +1227,11 @@ fn window_missing_azimuth_returns_error() {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries: vec![Boundary {
             id: "window-no-azimuth".to_string(),
@@ -1170,8 +1240,8 @@ fn window_missing_azimuth_returns_error() {
             azimuth_deg: None,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: vec![],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![],
             construction_type: None,
             finish_type: None,
@@ -1183,6 +1253,7 @@ fn window_missing_azimuth_returns_error() {
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1232,6 +1303,11 @@ fn window_missing_azimuth_returns_error() {
         eri_calculation_version: None,
         ventilation_flow_schedule_col: None,
         ventilation_flow_schedule_values: Vec::new(),
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
 
     let start = ts(0);

@@ -154,7 +154,7 @@ class TestSolarOverrideNumpy:
         for _ in range(n_steps):
             base_results.append(dw_base.step())
 
-        temp_key = "Temperature - Zone_1 (C)"
+        temp_key = "Temperature - Indoor (C)"
         t_solar = results[-1][temp_key]
         t_base = base_results[-1][temp_key]
         assert t_solar > t_base, (
@@ -277,7 +277,7 @@ class TestSolarOverrideClear:
         # the Perez model resumes, so step_after_clear should be closer to the
         # no-override baseline than to the zero-override step for at least the
         # indoor temperature.
-        temp_key = "Temperature - Zone_1 (C)"
+        temp_key = "Temperature - Indoor (C)"
         t_without = step_without_override[temp_key]
         t_with = step_with_override[temp_key]
         t_after = step_after_clear[temp_key]
@@ -434,7 +434,7 @@ class TestSolarOverridePVProduction:
 
         # With 800 W/m2 irradiance vs zero, at least one measurable quantity
         # must differ: indoor temperature and/or HVAC power.
-        temp_key = "Temperature - Zone_1 (C)"
+        temp_key = "Temperature - Indoor (C)"
         temp_zero = result_zero[temp_key]
         temp_high = result_high[temp_key]
         power_zero = result_zero["net_electric_power_w"]

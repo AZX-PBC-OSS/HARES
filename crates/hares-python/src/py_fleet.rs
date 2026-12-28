@@ -28,6 +28,7 @@ use crate::py_control::PyControlSignal;
 use crate::py_dwelling::HaresSimulationError;
 use crate::py_enums::PyResStockVersion;
 use crate::py_equipment::PyEquipmentDescriptor;
+use crate::py_metrics::PyZoneMetrics;
 use crate::py_report::{PyFrequency, PySelection};
 use crate::py_telemetry::PyTelemetry;
 use crate::utils::check_unexpected_kwargs;
@@ -451,6 +452,43 @@ impl PyFleetResult {
         self.result.peak_live_home_results
     }
 
+    /// The per-zone metrics of every home that requested metrics, as a nested
+    /// mapping keyed by building id then canonical zone key. Homes without a
+    /// metrics request are absent; a single-zone run's home maps to an empty
+    /// zone map. The homes, aggregate, and covered-weight tables are
+    /// unchanged. Duplicate building ids with metrics are rejected because
+    /// one nested mapping entry cannot represent both homes.
+    #[getter]
+    pub fn zone_metrics(&self, py: Python<'_>) -> PyResult<Py<PyDict>> {
+        let outer = PyDict::new(py);
+        for home in &self.result.homes {
+            let Some(metrics) = &home.metrics else {
+                continue;
+            };
+            if outer.contains(home.bldg_id)? {
+                return Err(PyValueError::new_err(format!(
+                    "FleetResult.zone_metrics cannot represent duplicate building id {}; \
+                     use unique building ids when reading per-zone metrics",
+                    home.bldg_id
+                )));
+            }
+            let inner = PyDict::new(py);
+            for (zone_key, zone_metrics) in &metrics.zone_metrics {
+                inner.set_item(
+                    zone_key,
+                    Py::new(
+                        py,
+                        PyZoneMetrics {
+                            inner: zone_metrics.clone(),
+                        },
+                    )?,
+                )?;
+            }
+            outer.set_item(home.bldg_id, inner)?;
+        }
+        Ok(outer.unbind())
+    }
+
     fn __repr__(&self) -> String {
         format!(
             "FleetResult(aggregate_rows={}, homes={}, n_succeeded={}, peak_live_home_results={})",
@@ -707,6 +745,7 @@ struct PyFleetStepData {
 struct PyFleetStepEntry {
     bldg_id: i64,
     reactive_power_var: Result<f64, String>,
+    zone_labels: Arc<hares_core::ZoneLabelCache>,
     result: Result<PyFleetStepData, String>,
 }
 
@@ -1063,6 +1102,9 @@ impl PySteppableFleet {
                             .map_err(|err| err.to_string())
                     })
                     .collect();
+                let zone_labels: Vec<Arc<hares_core::ZoneLabelCache>> = (0..fleet.len())
+                    .map(|idx| fleet.zone_labels(idx).map_err(SteppableCallError::Fleet))
+                    .collect::<std::result::Result<_, _>>()?;
                 // The per-dwelling step data is copied out into owned
                 // Rust values while both locks are held, and the dicts
                 // are built from those copies under the GIL below. The
@@ -1079,22 +1121,26 @@ impl PySteppableFleet {
                 let entries: Vec<PyFleetStepEntry> = bldg_ids
                     .into_iter()
                     .zip(reactive_power_var)
+                    .zip(zone_labels)
                     .zip(results.iter())
-                    .map(|((bldg_id, reactive_power_var), entry)| PyFleetStepEntry {
-                        bldg_id,
-                        reactive_power_var,
-                        result: match entry {
-                            Ok(step) => Ok(PyFleetStepData {
-                                timestamp: step.timestamp,
-                                net_electric_power_w: step.net_electric_power_w,
-                                hvac_heating_w: step.hvac_heating_w,
-                                hvac_cooling_w: step.hvac_cooling_w,
-                                gas_power_w: step.gas_power_w,
-                                zone_temperatures_c: step.zone_temperatures_c.clone(),
-                            }),
-                            Err(err) => Err(err.to_string()),
+                    .map(
+                        |(((bldg_id, reactive_power_var), zone_labels), entry)| PyFleetStepEntry {
+                            bldg_id,
+                            reactive_power_var,
+                            zone_labels,
+                            result: match entry {
+                                Ok(step) => Ok(PyFleetStepData {
+                                    timestamp: step.timestamp,
+                                    net_electric_power_w: step.net_electric_power_w,
+                                    hvac_heating_w: step.hvac_heating_w,
+                                    hvac_cooling_w: step.hvac_cooling_w,
+                                    gas_power_w: step.gas_power_w,
+                                    zone_temperatures_c: step.zone_temperatures_c.clone(),
+                                }),
+                                Err(err) => Err(err.to_string()),
+                            },
                         },
-                    })
+                    )
                     .collect();
                 Ok(entries)
             },
@@ -1119,11 +1165,12 @@ impl PySteppableFleet {
                     result.set_item("gas_power_w", step.gas_power_w)?;
                     result.set_item("reactive_power_var", *reactive_power_var)?;
                     for (zone_id, temp_c) in &step.zone_temperatures_c {
-                        let key = if zone_id.0 == 0 {
-                            "Temperature - Indoor (C)".to_string()
-                        } else {
-                            format!("Temperature - Zone_{} (C)", zone_id.0)
-                        };
+                        let key = entry.zone_labels.temperature_key(*zone_id).ok_or_else(|| {
+                            PyRuntimeError::new_err(format!(
+                                "zone {} is missing from the dwelling's zone label cache",
+                                zone_id.0
+                            ))
+                        })?;
                         result.set_item(key, *temp_c)?;
                     }
                     item.set_item("ok", true)?;
@@ -1882,6 +1929,7 @@ mod tests {
                     home.bldg_id,
                     None,
                 ),
+                zone_manifest: None,
             })
             .collect();
         let weights: Vec<f64> = manifest

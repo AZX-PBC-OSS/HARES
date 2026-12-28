@@ -36,6 +36,9 @@ from ._hares_types import (
     BusbarRuleName as BusbarRuleName,
 )
 from ._hares_types import (
+    ConditioningName as ConditioningName,
+)
+from ._hares_types import (
     Der1547CategoryName as Der1547CategoryName,
 )
 from ._hares_types import (
@@ -148,6 +151,9 @@ from ._hares_types import (
     ServicePhaseName as ServicePhaseName,
 )
 from ._hares_types import (
+    SpaceKindName as SpaceKindName,
+)
+from ._hares_types import (
     SpeedControlModeName as SpeedControlModeName,
 )
 from ._hares_types import (
@@ -173,6 +179,15 @@ from ._hares_types import (
 )
 from ._hares_types import (
     ZipOverride as ZipOverride,
+)
+from ._hares_types import (
+    ZoneInfoDict as ZoneInfoDict,
+)
+from ._hares_types import (
+    ZoneManifestDict as ZoneManifestDict,
+)
+from ._hares_types import (
+    ZoneRoleName as ZoneRoleName,
 )
 
 # Thermostat switching band bounds [°C]: the sensor-resolution floor of a
@@ -4604,6 +4619,8 @@ class DwellingConfig:
     handle has no source and raises ``ValueError``; pass ``schedule=None`` to
     generate for this config, or use the handle-based ``Dwelling`` or
     ``DwellingBlueprint`` constructor to reuse the generated series.
+    ``zone_manifest`` accepts a manifest file path, inline TOML/JSON text, or
+    a ``ZoneManifestDict`` mapping validated through the canonical schema.
     """
 
     def __init__(
@@ -4616,6 +4633,7 @@ class DwellingConfig:
         bldg_id: int = ...,
         defaults: str | ParsedDefaults | None = ...,
         overrides: dict[str, Any] | None = ...,
+        zone_manifest: str | ZoneManifestDict | None = ...,
         **unexpected: object,
     ) -> None: ...
     @property
@@ -4624,6 +4642,8 @@ class DwellingConfig:
     def schedule(self) -> str | None: ...
     @property
     def weather(self) -> str: ...
+    @property
+    def zone_manifest(self) -> str | None: ...
     @property
     def config(self) -> SimulationConfig: ...
     @property
@@ -4766,6 +4786,65 @@ class Variable:
     def description(self) -> str: ...
     def __repr__(self) -> str: ...
 
+class ZoneEnvelopeLoadsKwh:
+    @property
+    def window_solar_kwh(self) -> float: ...
+    @property
+    def window_conduction_kwh(self) -> float: ...
+    @property
+    def opaque_conduction_kwh(self) -> float: ...
+    @property
+    def interior_lwr_kwh(self) -> float: ...
+    @property
+    def infiltration_kwh(self) -> float: ...
+    @property
+    def ventilation_kwh(self) -> float: ...
+    @property
+    def hvac_heating_kwh(self) -> float: ...
+    @property
+    def hvac_cooling_kwh(self) -> float: ...
+    @property
+    def internal_gains_kwh(self) -> float: ...
+    @property
+    def internal_mass_kwh(self) -> float: ...
+    @property
+    def interzone_partition_kwh(self) -> float: ...
+    @property
+    def interzone_sensible_kwh(self) -> float: ...
+    def __repr__(self) -> str: ...
+
+class ZoneMetrics:
+    """One zone's metrics on a multi-zone run."""
+
+    @property
+    def zone_key(self) -> str: ...
+    @property
+    def display_name(self) -> str: ...
+    @property
+    def floor_area_m2(self) -> float: ...
+    @property
+    def is_conditioned(self) -> bool: ...
+    @property
+    def served_by_hvac(self) -> bool: ...
+    @property
+    def mean_temp_c(self) -> float | None: ...
+    @property
+    def min_temp_c(self) -> float | None: ...
+    @property
+    def max_temp_c(self) -> float | None: ...
+    @property
+    def comfort_hours(self) -> float | None: ...
+    @property
+    def unmet_load_hours(self) -> float | None: ...
+    @property
+    def unmet_heating_hours(self) -> float | None: ...
+    @property
+    def unmet_cooling_hours(self) -> float | None: ...
+    @property
+    def envelope_loads_kwh(self) -> ZoneEnvelopeLoadsKwh | None: ...
+    def __eq__(self, other: object) -> bool: ...
+    def __repr__(self) -> str: ...
+
 class RunMetrics:
     @property
     def total_energy_kwh(self) -> TotalEnergyKwh: ...
@@ -4783,6 +4862,10 @@ class RunMetrics:
     def envelope_loads_kwh(self) -> EnvelopeComponentLoadsKwh | None: ...
     @property
     def efficiency(self) -> EfficiencyMetrics: ...
+    # Fraction of rows where at least one scored setpoint chain/axis
+    # (building-level or a conditioned zone's setpoint columns) carried
+    # valid non-finite telemetry, counted once per row; None when no scored
+    # setpoint surface is configured.
     @property
     def rows_with_partial_setpoint_data_fraction(self) -> float | None: ...
     @property
@@ -4797,6 +4880,10 @@ class RunMetrics:
     def combined_total_energy_kwh(self) -> float: ...
     @property
     def gas_energy(self) -> GasEnergyMetrics | None: ...
+    @property
+    def zone_metrics(self) -> dict[str, ZoneMetrics]: ...
+    @property
+    def worst_zone_unmet_load_hours(self) -> float | None: ...
     def __repr__(self) -> str: ...
 
 # ---------------------------------------------------------------------------
@@ -5415,6 +5502,8 @@ class FleetResult:
     def n_failed(self) -> int: ...
     @property
     def peak_live_home_results(self) -> int: ...
+    @property
+    def zone_metrics(self) -> dict[int, dict[str, ZoneMetrics]]: ...
     def __repr__(self) -> str: ...
 
 # ---------------------------------------------------------------------------
@@ -5529,6 +5618,7 @@ class DwellingBlueprint:
         bldg_id: int = ...,
         defaults: str | ParsedDefaults | None = ...,
         overrides: dict[str, Any] | None = ...,
+        zone_manifest: str | ZoneManifestDict | None = ...,
         natural_ventilation: NaturalVentilationConfig | None = ...,
         **unexpected: object,
     ) -> DwellingBlueprint:
@@ -5548,7 +5638,9 @@ class DwellingBlueprint:
         object defaults) while retaining the HPXML conductivity. Combining
         ``"energyplus_parity"`` with
         ``soil_volumetric_heat_capacity_j_m3_k`` fails closed naming both
-        fields, and unknown tokens fail closed at assembly."""
+        fields, and unknown tokens fail closed at assembly. ``zone_manifest``
+        accepts a manifest file path, inline TOML/JSON text, or a
+        ``ZoneManifestDict`` mapping."""
         ...
     def equipment_names(self) -> list[str]: ...
     def hvac_stage_table(self, name: str) -> HvacStageTable | None:
@@ -5609,6 +5701,7 @@ class Dwelling:
         bldg_id: int = ...,
         defaults: str | ParsedDefaults | None = ...,
         overrides: dict[str, Any] | None = ...,
+        zone_manifest: str | ZoneManifestDict | None = ...,
         natural_ventilation: NaturalVentilationConfig | None = ...,
         scenario_sample: ScenarioSample | None = ...,
         **unexpected: object,
@@ -5635,11 +5728,16 @@ class Dwelling:
     # ``1842.3 * 418.7 = 771,371.01 J/(m^3*K)``, not the EnergyPlus IDD
     # object defaults, with the HPXML conductivity); combining the parity mode
     # with the numeric capacity fails closed naming both fields.
+    # ``zone_manifest`` accepts a multi-zone manifest file path, inline
+    # TOML/JSON text, or a ``ZoneManifestDict`` mapping, validated through the
+    # canonical ``ZoneManifest`` schema before the dwelling builds.
     # ``scenario_sample`` is the pairing handle ``ScenarioSpec.sample_record``
     # returns: its overrides apply after the draw-key check, and a
     # mismatched (master seed, scenario id, building id) is refused before
     # any home runs.
     def blueprint(self) -> DwellingBlueprintRef: ...
+    @property
+    def zones(self) -> list[ZoneInfoDict]: ...
     def initialize(self) -> None: ...
     def timesteps(self) -> TimestepsIter: ...
     def catalogue(self) -> Catalogue: ...
@@ -5662,7 +5760,9 @@ class Dwelling:
         uniform seven-key ``ResolvedElectricalServiceDict``, refreshed by
         ``upgrade_panel`` and ``set_electrical_service``), ``windows``
         (each entry's ``overhang`` as a ``ResolvedOverhangDict`` or
-        ``None``), ``infiltration``,
+        ``None``), ``infiltration``, ``doorways`` (each configured doorway's
+        ``connection_id``, modelled endpoint zone ids and resolved design-day
+        ``sizing_open_fraction``),
         ``natural_ventilation``
         (the resolved AFN configuration and per-aperture geometry/provenance
         as a ``ResolvedNaturalVentilationDict``, or ``None`` when the dwelling
@@ -6317,6 +6417,14 @@ def build_control_signal(
 # (Float32 under Float64) is reinterpreted by the Arrow C stream interface
 # itself (pyarrow's pa.table behaves identically); the guarantee covers
 # schema-level mismatches (verified caught).
+# Multi-zone scoring requires `Total Electric Power (kW)`, every modelled
+# zone's `Temperature - {label} (C)` column (emitted from report verbosity
+# 2), and, for each conditioned zone with a declared setpoint axis, at
+# least one scheduled or runtime setpoint column for that axis (all
+# per-zone setpoint columns are emitted from verbosity 7). Missing required
+# columns raise HaresSimulationError naming the zone, label, and minimum
+# verbosity; a verbosity-7 report carries every required column and scores
+# bit-identically to `RunResult.metrics`.
 def metrics_from_table(
     table: ArrowStreamExportable,
     catalogue: Catalogue,

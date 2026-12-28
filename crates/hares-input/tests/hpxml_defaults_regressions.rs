@@ -13,7 +13,7 @@ use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::{EquipmentSpec, build_typed_spec, resolve_equipment};
 use hares_input::hpxml::resolve_hvac::{DuctDseParams, rebuild_hvac_typed_config};
 use hares_input::hpxml::validation::validate_hpxml_schema;
-use hares_input::hpxml::{BoundaryType, ZoneType, parse_hpxml_str};
+use hares_input::hpxml::{BoundaryType, parse_hpxml_str};
 use hares_types::{
     EnvironmentState, FuelType, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator,
     WeatherState, ZoneId, ZoneState, telemetry_keys as tk, validate_core_contract,
@@ -74,7 +74,7 @@ fn base_fixture_preserves_summary_fields_and_imperial_unit_defaults() {
     let conditioned = building
         .zones
         .iter()
-        .find(|zone| matches!(zone.zone_type, ZoneType::Conditioned))
+        .find(|zone| zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned())
         .expect("conditioned zone expected");
     let floor_area_m2 = conditioned
         .floor_area_m2
@@ -154,7 +154,7 @@ fn garage_basement_fixture_preserves_explicit_zone_adjacency() {
         building
             .zones
             .iter()
-            .any(|zone| matches!(zone.zone_type, ZoneType::Garage)),
+            .any(|zone| zone.kind == hares_types::SpaceKind::Garage),
         "garage zone should be created from explicit garage adjacencies"
     );
     // The fixture's basement is declared conditioned: OS-HPXML merges it
@@ -164,7 +164,7 @@ fn garage_basement_fixture_preserves_explicit_zone_adjacency() {
         building
             .zones
             .iter()
-            .all(|zone| !matches!(zone.zone_type, ZoneType::Foundation)),
+            .all(|zone| zone.kind != hares_types::SpaceKind::Foundation),
         "a conditioned basement must merge into the conditioned space, not build \
          a separate unheated Foundation zone"
     );
@@ -181,12 +181,12 @@ fn garage_basement_fixture_preserves_explicit_zone_adjacency() {
         })
         .expect("Wall3 should exist in garage fixture");
     assert!(
-        matches!(wall_to_garage.interior_zone, Some(ZoneType::Conditioned)),
+        wall_to_garage.interior == hares_types::ZoneRef::modelled("conditioned"),
         "Wall3 interior adjacency (the conditioned basement) should map to the \
          conditioned zone it merged into"
     );
     assert!(
-        matches!(wall_to_garage.exterior_zone, Some(ZoneType::Garage)),
+        wall_to_garage.exterior == hares_types::ZoneRef::modelled("garage"),
         "Wall3 exterior adjacency should stay mapped to garage rather than defaulting to outdoor"
     );
 }

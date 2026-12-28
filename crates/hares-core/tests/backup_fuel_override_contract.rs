@@ -75,6 +75,7 @@ fn sample_config(sample: &str, overrides: Option<serde_json::Value>) -> Dwelling
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

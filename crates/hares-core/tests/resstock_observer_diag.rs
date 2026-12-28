@@ -122,6 +122,7 @@ mod tests {
                 300,
                 None,
             ),
+            zone_manifest: None,
         };
 
         let engine = SimulationEngine::new();

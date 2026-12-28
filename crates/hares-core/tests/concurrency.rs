@@ -89,6 +89,7 @@ fn base_blueprint() -> Arc<DwellingBlueprint> {
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     })
     .expect("the blueprint builds")
 }
@@ -343,6 +344,7 @@ fn rt5_spawned_process_child() {
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     })
     .expect("the blueprint builds");
     let mut dwelling = blueprint.build().expect("the build");

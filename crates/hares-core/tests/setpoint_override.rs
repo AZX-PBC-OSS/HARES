@@ -79,6 +79,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the dwelling builds")
 }
@@ -260,6 +261,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
     let run = dwelling.simulate().expect("the run completes");
@@ -394,6 +396,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     match Dwelling::from_config(config) {
         Err(err) => err,
@@ -451,6 +454,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
     dwelling.simulate().expect("the run completes");
@@ -813,6 +817,7 @@ destination = "memory"
             1,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the bldg0352714 dwelling builds")
 }

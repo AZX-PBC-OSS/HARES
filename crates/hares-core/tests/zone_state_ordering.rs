@@ -248,3 +248,176 @@ fn humidity_solver_produces_valid_output_across_multiple_steps() {
         );
     }
 }
+
+/// A multi-zone synthetic TOML with the declared zone order and per-zone
+/// setpoints. The conditioned zones start at distinct setpoints (cooling mode
+/// at 22 C outdoor), the floating indoor zone starts at outdoor temperature,
+/// and the foundation starts at ground temperature.
+fn write_multi_zone_initialization_toml(path: &Path, reverse_zones: bool, deadband_c: f64) {
+    let living = r#"[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 18.0
+cooling_setpoint_c = 21.0
+"#;
+    let bedroom = r#"[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Bedroom"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 24.0
+cooling_setpoint_c = 27.0
+"#;
+    let sunroom = r#"[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+"#;
+    let attic = r#"[[zones]]
+key = "attic"
+kind = "attic"
+conditioning = "unconditioned"
+display_name = "Attic"
+floor_area_m2 = 10.0
+volume_m3 = 27.0
+"#;
+    let zones = if reverse_zones {
+        [attic, sunroom, bedroom, living].join("\n")
+    } else {
+        [living, bedroom, sunroom, attic].join("\n")
+    };
+    let content = format!(
+        r#"schema_version = 1
+
+{zones}
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.75
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.25
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 7200
+output_chunk_size = 64
+master_seed = 7
+setpoint_deadband_c = {deadband_c}
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 58.0
+zone_volume_m3 = 156.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 26.0
+
+[weather]
+outdoor_temp_c = 22.0
+dew_point_c = 8.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#
+    );
+    fs::write(path, content).expect("write multi-zone TOML");
+}
+
+#[test]
+fn multi_zone_initial_temperatures_follow_zone_setpoints_and_conditioning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("multi_zone.toml");
+    write_multi_zone_initialization_toml(&path, false, 0.0);
+    let dwelling = Dwelling::from_toml_config(&path).expect("multi-zone dwelling builds");
+    let env = dwelling.latest_env();
+    let temp_of = |id: u16| -> f64 {
+        env.zones
+            .iter()
+            .find(|zone| zone.id.0 == id)
+            .unwrap_or_else(|| panic!("zone {id} in environment"))
+            .temperature_c
+    };
+    // Sorted canonical zone order: bedroom (id 1), living (id 2), sunroom
+    // (id 3).
+    assert_eq!(env.zones.len(), 4);
+    assert_eq!(
+        temp_of(1),
+        27.0,
+        "bedroom starts at its own 27 C cooling setpoint"
+    );
+    assert_eq!(
+        temp_of(2),
+        21.0,
+        "living starts at its own 21 C cooling setpoint"
+    );
+    assert_eq!(
+        temp_of(3),
+        22.0,
+        "floating sunroom starts at outdoor temperature"
+    );
+    assert_eq!(
+        temp_of(4),
+        22.0,
+        "unconditioned attic starts at the outdoor temperature"
+    );
+}
+
+#[test]
+fn multi_zone_initialization_is_identical_across_canonicalized_zone_orders() {
+    let first_dir = tempfile::tempdir().expect("tempdir");
+    let second_dir = tempfile::tempdir().expect("tempdir");
+    let first_path = first_dir.path().join("ordered.toml");
+    let second_path = second_dir.path().join("reversed.toml");
+    write_multi_zone_initialization_toml(&first_path, false, 1.0);
+    write_multi_zone_initialization_toml(&second_path, true, 1.0);
+    let first = Dwelling::from_toml_config(&first_path).expect("first builds");
+    let second = Dwelling::from_toml_config(&second_path).expect("second builds");
+    let first_temps: Vec<(u16, u64)> = first
+        .latest_env()
+        .zones
+        .iter()
+        .map(|zone| (zone.id.0, zone.temperature_c.to_bits()))
+        .collect();
+    let second_temps: Vec<(u16, u64)> = second
+        .latest_env()
+        .zones
+        .iter()
+        .map(|zone| (zone.id.0, zone.temperature_c.to_bits()))
+        .collect();
+    assert_eq!(
+        first_temps, second_temps,
+        "equivalent canonicalized zone declarations must initialize identically"
+    );
+}

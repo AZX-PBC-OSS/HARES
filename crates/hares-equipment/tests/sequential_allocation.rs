@@ -19,7 +19,7 @@ use hares_equipment::hvac::heating_config::IdealCapacityModeConfig;
 use hares_equipment::{ConfigPayload, Equipment, EquipmentConfig, EquipmentRegistry};
 use hares_types::{
     ControlSignal, FluidAccumulator, FluidType, HumidityAccumulator, LoopId, OperatingMode,
-    PortSlots, ThermalAccumulator, ZoneId, ZoneMap, ZoneRole,
+    PortSlots, ThermalAccumulator, ZoneId, ZoneMap,
 };
 
 /// Every built-in class whose `Equipment` implementation carries the
@@ -51,7 +51,14 @@ fn config_with_rank(class: &str, rank: Option<u32>) -> EquipmentConfig {
     let mut cfg = hares_equipment::sample_config::sample_config_for_class(class)
         .unwrap_or_else(|| panic!("no sample config for {class}"));
     let mut zone_map = ZoneMap::new();
-    zone_map.insert(ZoneRole::Indoor, ZoneId(1));
+    zone_map
+        .insert(hares_types::ZoneRecord::new(
+            ZoneId(1),
+            "conditioned",
+            hares_types::SpaceKind::Indoor,
+            hares_types::Conditioning::Conditioned,
+        ))
+        .expect("unique zone record");
     cfg.zone_map = Some(zone_map);
     cfg.hvac_sequence_rank = rank;
     cfg

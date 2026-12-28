@@ -34,7 +34,7 @@
 //! to the local wind speed at each surface's centroid.
 
 use hares_input::hpxml::infiltration_geometry as infil_geom;
-use hares_input::hpxml::{Boundary, BoundaryType, Building, WindowHeight, ZoneType};
+use hares_input::hpxml::{Boundary, BoundaryType, Building, WindowHeight};
 use hares_physics::film_coefficients::SurfaceRoughness;
 use hares_physics::infiltration::{TerrainClass, terrain_wind_speed_for_class};
 use hares_physics::units::length_ft_to_m;
@@ -106,7 +106,7 @@ impl BuildingHeights {
 /// Whether the boundary contacts grade on its exterior side.
 fn is_ground_contact(boundary: &Boundary) -> bool {
     boundary.boundary_type == BoundaryType::Slab
-        || boundary.exterior_zone.as_ref() == Some(&ZoneType::Ground)
+        || boundary.exterior == hares_types::ZoneRef::Ground
 }
 
 /// Exterior surface centroid height above grade [m] for `boundary`.
@@ -139,11 +139,13 @@ pub(crate) fn exterior_surface_centroid_height_m(
             pitched_plane_centroid_height_m(boundary, roof_tilt_deg, heights)
         }
         BoundaryType::Floor => {
-            let adjacent_to_attic =
-                |zone: &Option<ZoneType>| zone.as_ref() == Some(&ZoneType::Attic);
-            if adjacent_to_attic(&boundary.interior_zone)
-                || adjacent_to_attic(&boundary.exterior_zone)
-            {
+            let adjacent_to_attic = |zone_ref: &hares_types::ZoneRef| {
+                zone_ref
+                    .as_modelled_key()
+                    .and_then(|key| building.zone_by_key(key))
+                    .is_some_and(|zone| zone.kind == hares_types::SpaceKind::Attic)
+            };
+            if adjacent_to_attic(&boundary.interior) || adjacent_to_attic(&boundary.exterior) {
                 heights.walls_top_m
             } else {
                 heights.foundation_top_m

@@ -243,6 +243,7 @@ pub fn cz4a_config(diagnostics: bool, output: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -299,6 +300,7 @@ pub fn build_dwelling_config(
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -357,6 +359,7 @@ pub fn dynamic_duct_config(dir: &Path, duration: Duration) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

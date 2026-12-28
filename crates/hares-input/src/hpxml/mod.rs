@@ -9,6 +9,7 @@ use thiserror::Error;
 pub mod building;
 pub mod climate_zone;
 pub mod data_patches;
+mod declared_zones;
 mod electric_panels;
 pub mod elements;
 pub mod equipment;
@@ -16,7 +17,7 @@ mod foundation_wall_thermal;
 mod hvac_sequence;
 mod hvac_values;
 pub mod infiltration_geometry;
-mod partition_wall_mass;
+pub(crate) mod partition_wall_mass;
 mod resolve_der;
 pub mod resolve_hvac;
 mod resolve_loads;
@@ -24,11 +25,13 @@ mod resolve_pool;
 mod resolve_water_heater;
 mod site_soil;
 mod slab_thermal;
+pub(crate) mod thermal_mass;
 pub mod validation;
 mod ventilation;
 pub mod water_heater_ua;
 mod wet_appliance;
 pub(crate) mod xml_helpers;
+mod zone_controls;
 mod zone_geometry;
 
 #[cfg(test)]
@@ -42,9 +45,9 @@ use hares_types::Warning;
 use validation::{ValidationError, validate_building_ranges, validate_hpxml_schema_node};
 
 pub use building::{
-    Boundary, BoundaryType, Building, DefrostModelType, DuctLocation, DuctSystem, DuctType,
-    MaterialLayer, MultipleConditionedZones, ShieldingOfHome, Site, SiteType, Window, WindowHeight,
-    Zone, ZoneType, read_site,
+    Boundary, BoundaryType, Building, ConductiveDoorLink, DefrostModelType, Doorway,
+    DoorwayOpening, DuctLocation, DuctSystem, DuctType, MaterialLayer, MultipleConditionedZones,
+    ShieldingOfHome, Site, SiteType, Window, WindowHeight, Zone, ZoneType, read_site,
 };
 pub use data_patches::HpxmlDataPatches;
 pub use electric_panels::ElectricPanel;
@@ -66,6 +69,9 @@ pub use resolve_loads::{
 pub use resolve_water_heater::{extract_bedroom_count, rebuild_wh_typed_config};
 pub use slab_thermal::SlabThermalSpec;
 pub use validation::{ValidationReport, ValidationWarning};
+pub use zone_controls::{
+    apply_zone_hvac_control_profile, is_hvac_setpoint_equipment, validate_zone_hvac_bindings,
+};
 
 /// Structured parse error carrying position and element context.
 ///

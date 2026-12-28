@@ -69,6 +69,7 @@ fn run_fixture(hpxml_name: &str) -> Arc<RunResult> {
             100,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling =
         Dwelling::from_config(config).unwrap_or_else(|err| panic!("assemble {hpxml_name}: {err}"));
@@ -321,6 +322,7 @@ fn dual_fuel_heat_pump_backup_reconciles_step_and_frame_gas_totals() {
                 100,
                 None,
             ),
+            zone_manifest: None,
         };
         let mut dwelling = Dwelling::from_config(config)
             .unwrap_or_else(|err| panic!("assemble dual-fuel ({fuel_label}): {err}"));
@@ -492,6 +494,7 @@ fn build_dwelling_with_overrides(
             100,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("assemble the hybrid dwelling")
 }

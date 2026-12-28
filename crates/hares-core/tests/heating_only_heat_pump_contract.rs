@@ -103,6 +103,7 @@ fn build_sample(sample: &str, month: u32) -> Dwelling {
         ),
         // No schedule file: the dwelling generates the schedule from the
         // defaults profiles, the sweep's generated-schedule condition.
+        zone_manifest: None,
     };
     Dwelling::from_config(config)
         .unwrap_or_else(|err| panic!("{sample} must build with autosized capacities: {err}"))

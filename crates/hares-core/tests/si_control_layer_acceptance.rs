@@ -94,6 +94,7 @@ fn der_pv_battery_with(
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(cfg, Some(serde_json::Value::Object(overrides)), 1, None),
+        zone_manifest: None,
     })
     .expect("the der_pv_battery dwelling builds")
 }

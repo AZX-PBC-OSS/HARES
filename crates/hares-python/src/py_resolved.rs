@@ -216,7 +216,8 @@ fn resolved_der_1547_to_py<'py>(
 /// the live `electrical_service` (the uniform seven-key
 /// `ResolvedElectricalServiceDict`), every boundary's RC parameters, layers,
 /// provenance and LUT selection, the windows and their overhangs, the
-/// infiltration block, the resolved natural-ventilation openings, each
+/// infiltration block, each configured doorway's resolved design-day sizing
+/// open fraction, the resolved natural-ventilation openings, each
 /// equipment's typed parameters, active setpoint labels and live metadata
 /// (`inverter_capacity_va`, `der_1547` and `hvac_controller`), the active
 /// setpoint sources, and the assembly's construction-time warnings.
@@ -333,6 +334,17 @@ pub(crate) fn resolved_model_to_py(
         model.infiltration.shielding.map(shielding_label),
     )?;
     dict.set_item("infiltration", infiltration)?;
+
+    let doorways = PyList::empty(py);
+    for doorway in &model.doorways {
+        let entry = PyDict::new(py);
+        entry.set_item("connection_id", &doorway.connection_id)?;
+        entry.set_item("zone_a", doorway.zone_a.0)?;
+        entry.set_item("zone_b", doorway.zone_b.0)?;
+        entry.set_item("sizing_open_fraction", doorway.sizing_open_fraction)?;
+        doorways.append(entry)?;
+    }
+    dict.set_item("doorways", doorways)?;
 
     // The resolved AFN natural-ventilation read-back: the scalar configuration
     // the physics received and, per aperture, its geometry and provenance.

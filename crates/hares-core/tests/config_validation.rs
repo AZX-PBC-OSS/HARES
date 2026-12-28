@@ -51,6 +51,7 @@ fn dwelling_config(root: &Path, sim_config: SimulationConfig) -> DwellingConfig 
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 100, None),
+        zone_manifest: None,
     }
 }
 

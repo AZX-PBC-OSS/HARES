@@ -56,6 +56,7 @@ fn cz2a_config(defaults: PathBuf) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn unreadable_ventilation_config_fails_the_build() {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         })
         .expect("add spec");
     let err = builder

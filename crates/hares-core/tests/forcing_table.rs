@@ -102,6 +102,7 @@ fn cz4a_config(
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -390,6 +391,7 @@ fn resstock_config_at_step(step_s: i64) -> DwellingConfig {
             bldg_id: 176_227,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -415,6 +417,7 @@ fn subhourly_config(
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -514,6 +517,7 @@ fn actual_year_interior_missing_record_fails_the_forcing_build() {
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     };
     let err = match Dwelling::from_config(config) {
         Ok(_) => panic!("the interior gap must fail the build"),
@@ -965,6 +969,7 @@ fn base_config(hpxml_path: &Path, inputs: &SharedInputs) -> DwellingConfig {
             bldg_id: 1,
             patches: None,
         },
+        zone_manifest: None,
     }
 }
 
@@ -1098,6 +1103,7 @@ fn dropped_dwellings_drop_their_forcing_tables() {
                 bldg_id: i64::try_from(variant + 1).unwrap_or(1),
                 patches: None,
             },
+            zone_manifest: None,
         };
         dwellings.push(Dwelling::from_config(config).expect("build"));
     }

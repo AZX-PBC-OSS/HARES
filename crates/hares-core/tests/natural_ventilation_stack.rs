@@ -72,8 +72,7 @@ fn natural_ventilation(dwelling: &Dwelling) -> &NaturalVentilationConfig {
     dwelling
         .thermal_solver()
         .config()
-        .natural_ventilation
-        .as_ref()
+        .primary_natural_ventilation()
         .expect("the fixture dwelling declares natural ventilation")
 }
 

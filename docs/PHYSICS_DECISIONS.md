@@ -369,14 +369,17 @@ every single-system golden and every OCHRE parity fixture is unchanged.
 `space_fraction <= 0.0` still resolves to `OperatingMode::Standby` with
 zero draw and delivery.
 
-Fraction-aware autosizing (`crates/hares-core/src/dwelling/autosize.rs`)
-scales the raw zone design heating, cooling, and backup loads by the axis
-fraction before the ACCA Manual S oversizing factors and the
-`<AutosizingLimits>` clamps, matching OpenStudio-HPXML
-(`hvac_sizing.rb:1694-1711`). A partial system is therefore sized once to
-`f * Q_design` and delivers up to its whole autosized nameplate, with no
-`f^2` starvation; a resolved fraction of `0.0` skips the design-day solve
-and keeps the positive-capacity floor while runtime stays in `Standby`.
+Legacy single-zone autosizing
+(`crates/hares-core/src/dwelling/autosize.rs`) scales the raw zone design
+heating, cooling, and backup loads by the axis fraction before the ACCA
+Manual S oversizing factors and the `<AutosizingLimits>` clamps, matching
+OpenStudio-HPXML (`hvac_sizing.rb:1694-1711`). A partial single-zone system
+is therefore sized once to `f * Q_design` and delivers up to its whole
+autosized nameplate, with no `f^2` starvation. Simultaneous multi-zone
+autosizing keeps the raw zone load unscaled and leaves the fraction to the
+runtime delivery plan. On either path, a resolved fraction of `0.0` skips
+the design-day solve and keeps the positive-capacity floor while runtime
+stays in `Standby`.
 
 ## A declared assembly R-value sets the resistance of the LUT layers
 
@@ -3628,11 +3631,23 @@ variant whose continuous matrices carry that rate's sensible conductance on
 the indoor zone's air row (and its outdoor driving column) before the
 zero-order-hold discretization. The step selects the variant by exact bit
 match with the schedule's per-step read; the per-step full-column Woodbury
-airflow coupling keeps only the residual (the operating density's ratio and the
-infiltration and natural-ventilation shares). The constants' ventilation
+airflow coupling keeps only the residual (the recovery offset, the operating
+density's ratio, and the infiltration and natural-ventilation shares). The
+constants' ventilation
 path (no declared schedule column) keeps the same split: its whole
 conductance rides the per-step coupling as before, now through the
 full-column Woodbury operator rather than the legacy diagonal blend.
+Every variant is discretized at the recovery-independent unrecovered
+operating-density conductance, so construction, live recovery updates, and
+snapshot restore all share the same variant matrices. Recovery effectiveness
+(`-eta * g_vent`) rides the full-column Woodbury coupling: a live ventilation
+recovery or balance change (live fan roster update or per-step HRV
+bypass/defrost effectiveness) updates the affected couplings in place from
+the retained airflow density without re-discretizing the variants or
+replacing the live thermal or ground-domain state. The thermal snapshot
+carries the live roster's shared balance and direction as well as its flows
+and recovery efficiencies, so restoring after a live roster change resumes
+the written configuration rather than the rebuilding solver's defaults.
 
 The form the variant replaces: the fan's conductance rode only the zone
 air row's post-step diagonal (`x_next[zone] = ((N·x + B_eff·u)[zone] +
@@ -4803,11 +4818,11 @@ interior finish; exterior and interior insulation `<Layer>` intervals
 intersect the strip's height range, preserving exterior-versus-interior
 mass ordering. The above-grade strip is the declared wall height minus the
 burial depth, and it is emitted as a second `FoundationWall` boundary whose
-`exterior_zone` is outdoor. A connected slab's `exposed_fraction =
+`exterior` is outdoor. A connected slab's `exposed_fraction =
 min(sum(connected slab exposed perimeter) / sum(connected ground wall gross
 length), 1.0)` apportions the ground-coupled area before the split, so a
 garage-adjacent or walkout wall carries only its exposed share. Only a wall
-whose `exterior_zone` is ground is split or scaled; a non-ground interzonal
+whose `exterior` is ground is split or scaled; a non-ground interzonal
 or party wall keeps its full area and adjacency. Basement windows and doors
 are reattached to the outdoor above-grade sibling so the natural-ventilation
 openings keep an outdoor parent.
@@ -4968,21 +4983,24 @@ unconditioned zone and the DST manifest re-capture; `fleet_same_offset_300s`
 (no enclosed unconditioned zone) and `resstock_2025_fleet` stay bitwise
 identical. The measured movements are in `docs/python.md`.
 
-The enclosed-zone predicate `include_interior_lwr` now also matches
+The enclosed-zone predicate `include_interior_lwr` also matches
 `ZoneType::Garage`, so a garage joins the attic and the foundation as an
 enclosed zone. In the experimental `ScriptF` path this wires the garage's
 material nodes and its inter-zone exterior faces, so its radiant and solar
 gain distributes area-weighted to its surfaces. Production `StarMesh`
-keeps its conditioned-only surface wiring: an unconditioned zone's
-surfaces share the zone sensible input, so the runtime internal-gain
-distribution still lands on the zone air input there and the production
-`last_u` layout is unchanged. The experimental `ScriptF` interior-LWR path
-is completed alongside: unconditioned material nodes receive their
-`inner_wiring` and inter-zone boundaries their `outer_wiring` `B_c` columns
-and `surfaces_by_zone` registration; and
+keeps its indoor-only material-node surface wiring: an enclosed
+unconditioned zone's surfaces (attic, garage, foundation) share the zone
+sensible input and its `last_u` layout is unchanged, while every
+`SpaceKind::Indoor` zone (conditioned or floating unconditioned) and both
+faces of an indoor-to-indoor `InterzonePartition` participate in interior
+convection, LWR, and interior solar distribution. The experimental
+`ScriptF` interior-LWR path is completed alongside: unconditioned material
+nodes receive their `inner_wiring` and inter-zone boundaries their
+`outer_wiring` `B_c` columns and `surfaces_by_zone` registration; and
 `BoundaryDiagnosticInfo::RCNode`, `interior_convection_injections`, and
-`schur_slabs` guard explicitly on `is_conditioned_interior` so the extended
-wiring never leaks unconditioned surfaces into conditioned diagnostics.
+`schur_slabs` guard explicitly on `is_indoor_interior` so the extended
+wiring never leaks unconditioned enclosed-zone surfaces into indoor
+diagnostics.
 
 ## Ducted ideal-mode equipment sizes from the pre-DSE demand
 
@@ -5825,7 +5843,7 @@ direction. `CHECKPOINT_VERSION = 36`, `THERMAL_SNAPSHOT_SCHEMA_VERSION = 5`,
 and `HARESFS\0 ENVELOPE_VERSION = 3` are unchanged.
 
 Measured direction of the delta against `dd5cd4c8a`: all 12 committed golden
-manifests were re-captured from a clean detached worktree (`git_dirty: false`
+manifests were re-captured from a clean committed checkout (`git_dirty: false`
 at `59c7892db`, identical under default and `-F dst` `compare-all`);
 representative movements are `full_year_hourly` gross consumption `9233.0695`
 to `9332.7577 kWh` and cooling COP `1.3234` to `1.4565` (comfort `8552.0` and
@@ -6687,11 +6705,15 @@ mutation. In human-readable JSON the ground-domain temperature vectors encode
 as packed little-endian `f64` bit patterns in padded standard base64 and fail
 closed on non-finite values, while binary postcard and the schema-reflection
 trace keep the plain `Vec<f64>` encoding. `THERMAL_SNAPSHOT_SCHEMA_VERSION` is
-10 and `CHECKPOINT_VERSION` is 41 (`HARESFS\0 ENVELOPE_VERSION` stays 3); the
+11 and `CHECKPOINT_VERSION` is 42 (`HARESFS\0 ENVELOPE_VERSION` stays 3); the
 air-conditioner and
 heat-pump-heater checkpoints advance from versions 9 and 10 to 10 and 11 to
 persist `startup_reset_count`; checkpoints written by earlier builds are
-rejected at load with a version-mismatch error and no migration path. Full-year bitwise checkpoint save and restore continuity, zero
+rejected at load with a version-mismatch error and no migration path. The
+global versions advanced to 11 and 42 to persist sorted step-start doorway
+mixing records, per-zone metrics plan/accumulators, per-zone mechanical
+ventilation flows, and the live ventilation roster's shared balance and
+direction, with the operator factorization rebuilt on restore. Full-year bitwise checkpoint save and restore continuity, zero
 hot-loop allocation, and the fail-closed snapshot validation are pinned in
 `crates/hares-core/tests/checkpoint_resume.rs`,
 `crates/hares-core/tests/whole_step_allocation.rs`,
@@ -6847,3 +6869,290 @@ Case 900 July 14 RMSE) stay on their measured drift baselines or records
 with no band widened. The OCHRE reference runner, synced to the same floor
 row, moves to 4402.01 kWh heating inside [3993, 4504] and 5475.98 kWh
 cooling inside [5432, 6162].
+
+## Doorway buoyancy mixing couples simultaneously through the thermal, humidity, and ideal-HVAC solves
+
+Open interior doorways exchange air by buoyancy through the Brown and Solvason
+(1962) vertical-opening law, `W. G. Brown and K. R. Solvason, "Natural
+convection through rectangular openings in partitions - I: Vertical
+partitions", International Journal of Heat and Mass Transfer 5(9):859-868,
+NRC Paper No. 170, p. 861 Eq. (6)`, with the sharp-edged discharge coefficient
+`DEFAULT_DOORWAY_DISCHARGE_COEFF = 0.60` and standard gravity `9.80665 m/s^2`.
+The one-way exchange is `Q_vol = (1/3) * C_D * W_eff * H^(3/2) *
+sqrt(g * |dT| / T_avg)` with `W_eff = open_fraction * W`, dry-air mass flow
+`m_dot = rho_da * Q_vol`, and sensible conductance `h_mix = rho_da * c_p *
+Q_vol`. The temperature-only ideal-gas/Boussinesq approximation evaluates the
+mean absolute temperature from the two zone temperatures and the dry-air
+density at the two-zone mean temperature and humidity ratio, so humidity
+changes the air density but not the buoyancy pressure difference. The
+sensible conductance is evaluated directly from `Q_vol`, never by dividing by
+`|dT|`, so equal zone temperatures give exact zero flow and conductance with no
+singularity; the same dry-air mass flow carries water vapour.
+
+The conductance is frozen once at step start (a single pass, no Picard
+iteration). The thermal step composes the doorway exchange with the live
+full-column Woodbury operator, or with the experimental `PerStepTarp` diagonal
+operator when that path is selected, through the fixed operator's Green's
+response so infiltration-versus-doorway and conduction-versus-doorway splitting
+errors are eliminated and the committed sensible flows are pairwise equal and
+opposite. The humidity solver consumes those shared dry-air mass flows in a
+simultaneous symmetric positive-definite M-matrix solve with a preallocated
+flat Cholesky factor, publishes each exchange's moisture mass flow, and clamps
+zone humidity ratios to saturation only after the solve. The joint `K x K`
+ideal-HVAC solve forms its zone-temperature sensitivity matrix from the same
+fixed-plus-doorway operator and reuses the step's factorization, so every
+conditioned zone target is reached in one step under conductive partitions and
+doorway mixing. Identical same-zone requests deduplicate, conflicting same-zone
+targets fail closed, a singular or ill-conditioned sensitivity matrix fails
+closed, and a non-degenerate comfort band resolves its active heating or
+cooling bound without delivering while the free response sits inside the band.
+Single-zone dwellings with no doorway connections keep the untouched scalar
+paths bit for bit.
+
+Doorway sizing uses the assembly-resolved `sizing_open_fraction`: an explicit
+override wins, a permanent opening keeps its declared fraction, and a closeable
+door defaults to `0.0` for Manual J room isolation. The design-day solve uses
+sea-level dry air because the design day carries no humidity or pressure state.
+`ResolvedModel.doorways` and the Python resolved-model read-back expose that
+sizing state.
+
+Pinning tests: `crates/hares-envelope/src/interzone_mixing.rs`,
+`crates/hares-envelope/tests/multi_zone_coupling/doorway.rs`,
+`crates/hares-envelope/tests/design_day_autosizing.rs`,
+`crates/hares-core/src/actors/solver_feedback.rs`,
+`crates/hares-core/tests/resolved_model.rs`, and
+`crates/hares-core/tests/multizone_end_to_end.rs`.
+
+## Inter-zone partitions keep their full RC stack and never take the adiabatic party-surface cut
+
+Every boundary endpoint is an explicit `ZoneRef`: `Modelled(ZoneKey)` for a
+declared zone, or `Adiabatic`, `Outdoor`, or `Ground` for a boundary condition.
+Only `ZoneRef::Adiabatic` and same-key `Modelled(a)` to `Modelled(a)` boundaries
+take the EnergyPlus adiabatic zero-flux-plane cut (the party-surface rule that
+splits the stack into an ISO 13786 diurnal sub-layer chain). A boundary joining
+two distinct modelled indoor zones resolves as
+`BoundaryCategory::InterzonePartition` and retains its full reduced multi-layer
+RC chain, so the explicit partition construction is never misclassified as
+same-zone internal mass and never cut at the adiabatic plane.
+
+Both partition faces receive orientation-aware interior still-air films (the
+adjacent face uses the flipped normal), a floating outer surface node in
+StarMesh mode, interior longwave and solar distribution registration, TARP
+metadata, and per-zone diagnostics. Conditioned and floating unconditioned
+indoor zones alike participate in interior convection, longwave radiation, and
+interior solar distribution; enclosed non-indoor spaces keep their existing
+wiring. Explicit partitions subtract twice their area from the auto-generated
+partition wall mass budget, overdraw fails closed, and the remaining mass is
+distributed deterministically by floor area unless explicit per-zone residual
+areas are declared. A linked conductive door scales its effective conductive
+area by `1 - open_fraction` for a constant opening fraction and fails closed
+when its fraction is scheduled.
+
+Pinning tests: `crates/hares-input/src/hpxml/building.rs`,
+`crates/hares-envelope/src/boundary_rc.rs`,
+`crates/hares-core/src/dwelling/solver_builder.rs`,
+`crates/hares-core/tests/envelope_assembly_r.rs`, and
+`crates/hares-core/tests/multizone_end_to_end.rs`.
+
+## HPXML v4.2 zones and the canonical ZoneManifest sidecar declare multi-zone identity and fail-closed bindings
+
+HPXML v4.2 `<Zones>/<Zone>/<Spaces>/<Space>` declarations carry canonical zone
+keys from `SystemIdentifier`, optional `ZoneName` display names, strict
+conditioned/unconditioned `ZoneType`, per-space `FloorArea`, `Volume`, and
+`CeilingHeight`, and surface ownership through `AttachedToSpace`; HVAC,
+dehumidifiers, loads, and per-zone `HVACControl` profiles bind through
+`AttachedToZone`, which the schema declares at the HVAC, HVACControl,
+Appliance, and VentilationFan positions the parser reads. Malformed declarations, duplicate zone or space identities,
+ambiguous `living space` adjacency with multiple conditioned zones, and
+floating unconditioned zones without geometry fail closed. A space's explicit
+`Volume` must agree with `FloorArea * CeilingHeight` within the shared geometry
+tolerance, and when `ConditionedBuildingVolume` is declared the summed
+conditioned `Space` volumes must agree with it within the one-percent
+conditioned-area tolerance.
+
+The canonical `ZoneManifest` (`schema_version = 1`, `deny_unknown_fields`, TOML
+or JSON) is shared by `DwellingConfig.zone_manifest` and `SyntheticTomlConfig`.
+It declares zones (key, kind, conditioning, display name, geometry, and
+setpoints, plus optional infiltration weights, residual partition-mass areas,
+and ventilation flows on indoor zones), explicit two-sided partitions with
+exactly one of a construction name, an effective R-value, or explicit material
+layers (conflicting forms fail closed), doorways with constant
+or stateless-schedule opening fractions, per-zone HVAC bindings, occupancy
+assignments, and zone-load bindings. Unknown fields, unsupported schema
+versions, duplicate keys, dangling references, duplicate doorway connections,
+invalid conductive-door links, occupancy shares that do not sum to one,
+incomplete infiltration-weight sets, and indoor-only fields declared on
+non-indoor zones fail closed. `conditioning = "conditioned"` on a
+non-indoor manifest zone is rejected as well: a zone is conditioned only
+when it is an indoor zone declared conditioned, matching HPXML (which merges
+a conditioned attic or garage into the conditioned indoor space) and keeping
+the solver, autosizing, equipment binding, and metrics consumers on one
+invariant. Sidecar area accounting permits additional
+non-indoor zones and indoor-to-non-indoor reclassification that preserves
+total area, while indoor-area growth or total-area loss beyond one percent
+fails closed. One-zone
+HPXML `<Zones>`, sidecar, and synthetic declarations normalize to the legacy
+`"conditioned"` identity together with their building and resolved bindings, so
+an equivalent one-zone input executes the legacy single-zone path. A
+one-zone overlay derives volume from an explicitly declared height and height
+from an explicitly declared volume before inheriting geometry, and rescales an
+inherited height by a changed floor area so the resolved dimensions stay
+consistent; the final resolved area/height/volume triple is revalidated
+within the same geometry tolerance, so an inconsistent inherited override
+fails closed before the building is mutated; an overlay with no geometry
+override preserves the inherited dimensions exactly. Zone setpoints
+(`heating_setpoint_c`, `cooling_setpoint_c`, or the nested `setpoints` block)
+are accepted only on conditioned indoor zones; declaring any of them on a
+non-indoor or unconditioned indoor zone fails closed, and a non-empty manifest
+must declare at least one indoor zone. The overlay is atomic: a staged clone
+carries every mutation and fallible check (duplicate explicit non-empty
+partition ids, boundary-id collisions, doorway door links, partition wall-mass
+overdraw, occupancy resolution), and the building is replaced only after all of
+them succeed, so a rejected overlay leaves it untouched. On every successful
+non-empty overlay the building conditioned totals are derived from the
+resolved `SpaceKind::Indoor && Conditioning::Conditioned` zones:
+`conditioned_volume_m3` is the sum of their volumes and `ceiling_height_m` is
+that volume over their summed floor area, failing closed before commit when no
+conditioned indoor zone exists or the derived totals are non-finite or
+non-positive. Infiltration weighting, AIM-2/CFM50 normalization, duct
+DSE volume, autosizing floor area, and the infiltration and surface height
+estimates therefore read the same conditioned geometry the manifest declared,
+including when a former indoor zone is reclassified as unconditioned.
+
+`apportion_by_floor_area` is an opt-in expansion helper for a single-zone HPXML
+source split by a sidecar: it derives occupancy shares by floor area, splits
+unbound raw zone-heat loads into per-zone instances scaled by floor area, and
+binds a single-instance water heater, dehumidifier, or ventilation fan to the
+conditioned host zone. It is rejected on synthetic TOML and on an already
+multi-zone HPXML source. Multi-zone runtime occupancy, HVAC, dehumidifier, and
+ventilation bindings must name their zone explicitly; unbound whole-building
+controls fail closed instead of falling back to the default thermostat.
+Multiple coreless ventilation fans may serve distinct zones when they share
+the same balanced/direction/recovery configuration. Duplicate fans in one zone,
+mixed recovery models, or more than one heat-recovery fan fail closed because
+the coupled solver has one flow per zone and one shared, dynamically derated
+recovery model. The same roster invariants are enforced at assembly and on
+every live equipment add or replacement; a replacement is validated against the
+surviving roster with the evicted fan excluded. Live fan addition, removal, and
+replacement atomically reconcile the solver's shared recovery model and
+per-zone effective flows, so a removed fan leaves no stale ventilation load;
+removing the last fan restores the construction-time fan-free mechanical
+direction baseline instead of leaving the removed fan's direction in place.
+When a scheduled ventilation flow is configured, the variants stay on their
+recovery-independent unrecovered operating-density discretization and a live
+recovery or balance change updates the affected couplings in place while
+preserving the live thermal state and ground-domain state. The dwelling keeps
+the target's current declared ventilation roster beside the live solver
+configuration: assembly captures the construction configuration, and a live
+roster change moves its declaration update in place and applies it by
+reference, taking each fan's declared rated flow rather than its last-step
+effective flow. `restore_building_state` on a started or finished target
+reinstalls that target's current declared roster (rated flows and declared
+shared physics, including live equipment changes) instead of the prior run's
+last-step dynamic flows, while `load_checkpoint` and
+`prepare_checkpoint_restore` keep restoring the checkpoint's dynamic live
+roster. Full initial
+recovery is valid: the recovery offset cancels the fused conductance through
+the full-column coupling without changing the variant matrices, so later
+bypass or defrost derating stays consistent.
+A manifest may bypass HPXML controls only when it
+supplies heating and cooling setpoints for every conditioned indoor zone. The
+append-only deterministic
+`ZoneMap` is the single identity registry, and role lookup fails closed with
+candidate context when a role is missing or ambiguous.
+
+Pinning tests: `crates/hares-input/src/hpxml/declared_zones.rs`,
+`crates/hares-input/src/zone_manifest/mod.rs`,
+`crates/hares-core/src/dwelling/blueprint.rs`,
+`crates/hares-core/tests/blueprint_validate.rs`,
+`crates/hares-core/tests/multizone_blueprint_validate.rs`, and
+`crates/hares-core/tests/equipment_zone_resolution.rs`.
+
+## Multi-zone design-day autosizing solves every conditioned zone simultaneously
+
+When HPXML omits `HeatingCapacity` or `CoolingCapacity`, the multi-zone
+autosizing pass resolves each equipment spec's own `zone_key`/`zone_id` and
+runs one coupled `K x K` design day for all conditioned zones: every
+conditioned zone is held at its own design setpoint while floating
+unconditioned rooms float, and each zone records its own directional peak load. Opposite-mode
+demand from a neighbouring zone does not become capacity for the active design
+day. Doorway mixing during sizing uses the assembly-resolved
+`sizing_open_fraction` with sea-level dry air, and cooling adds each zone's own
+Manual J sensible internal gain.
+
+Multi-zone equipment receives the raw zone design load without scaling by its
+runtime load-served fraction: the fraction remains a runtime sequential
+delivery share, not a nameplate multiplier. Legacy single-zone autosizing keeps
+its scalar loop and axis-fraction scaling before the ACCA Manual S oversizing
+factors and `<AutosizingLimits>` clamps. Parsed space- and building-level
+Manual J internal gains now feed that loop; other single-zone inputs stay bit
+identical. A zero axis fraction skips the
+design-day solve on both paths and leaves the positive capacity floor while the
+runtime holds the unit in `Standby`. Space-level HPXML `<ManualJInputs>` must
+declare sensible, latent, and occupant values consistently across conditioned
+spaces and are rejected fail-closed when mixed; whole-building inputs are the
+explicit fallback and are apportioned by conditioned floor area only in
+multi-zone sizing.
+
+Pinning tests: `crates/hares-core/src/dwelling/autosize.rs`,
+`crates/hares-envelope/tests/design_day_autosizing.rs`,
+`crates/hares-core/tests/autosize_from_config.rs`, and
+`crates/hares-core/tests/multizone_end_to_end.rs`.
+
+## Multi-zone persistence and the Python zone-label fix are versioned at thermal snapshot 11 and checkpoint 42
+
+`ThermalSnapshot` schema version `11` persists the sorted step-start doorway
+mixing records (connection identity, endpoints, frozen sensible conductance,
+dry-air mass flow, volumetric flow, and open fraction), the sorted per-zone
+mechanical ventilation forced flows, the live roster's shared balance and
+direction, and the solver-owned Kiva ground domain states beside the existing
+coupling and input-phase state. Restore validates
+the records and flows before mutating state and rebuilds the doorway operator
+factorization deterministically, so the first post-restore simultaneous
+ideal-HVAC solve reproduces the continuous run bit for bit.
+`DwellingCheckpoint` version `42` carries that snapshot together with the
+roster-frozen per-zone metrics plan and accumulators, with the pinned
+checkpoint schema digest re-pinned and the fuzz checkpoint seeds refreshed;
+`THERMAL_SNAPSHOT_SCHEMA_VERSION = 11` and `CHECKPOINT_VERSION = 42`, while
+`HARESFS\0 ENVELOPE_VERSION` stays `3` and no per-equipment checkpoint version
+changes for multi-zone state. Checkpoints written at thermal schema 10 or
+earlier or checkpoint version 41 or earlier are rejected with a
+version-mismatch error and no migration path. Per-zone metrics key every modelled zone by canonical key, keep
+floating unconditioned indoor zones out of comfort and unmet accounting, score
+unserved conditioned zones with zero available capacity, and report
+`worst_zone_unmet_load_hours` as the maximum eligible conditioned zone's
+unmet-load hours.
+
+On a multi-zone report the legacy building-wide `Scheduled/Runtime
+{Heating,Cooling} Setpoint (C)` and `Unmet HVAC Load (C)` columns are present
+but null: mixing a single unit's setpoint with the conditioned-floor-area
+weighted mean `Temperature - Indoor (C)` across conditioned indoor zones would
+hide other zones' unmet loads. The per-zone setpoint columns (verbosity 7) and
+per-zone metrics are the multi-zone surface, and `Temperature - Indoor (C)`
+remains the conditioned-floor-area weighted mean of the conditioned indoor
+zones only. Partial-setpoint scoring on a multi-zone run counts conditioned
+zones with declared setpoint columns only and ignores the legacy building-level
+chain; single-zone runs keep scoring the building-level chain unchanged.
+
+The Python step dictionaries previously special-cased `zone_id.0 == 0` in both
+`py_dwelling.rs` and `py_fleet.rs`, emitting `Temperature - Zone_1 (C)` for the
+first zone while the Rust output roster used `Temperature - Indoor (C)`. That
+dead branch is removed from both paths and both now read the dwelling-owned
+`ZoneLabelCache` derived once from the `ZoneMap`: single-zone homes emit
+`Temperature - Indoor (C)`, `Temperature - Attic (C)`, and
+`Temperature - Zone_N (C)` keys, while multi-zone homes emit each zone's unique
+display name or canonical key through the same label rule as the Rust output
+columns. This is a user-visible key migration recorded in the release notes:
+callers reading the old `Temperature - Zone_1 (C)` key must read
+`Temperature - Indoor (C)`, and a legacy attic zone's old
+`Temperature - Zone_2 (C)` key must read `Temperature - Attic (C)`.
+
+Pinning tests: `crates/hares-envelope/src/thermal_solver/snapshot.rs`,
+`crates/hares-core/tests/checkpoint_resume.rs`,
+`crates/hares-core/tests/metrics_comfort_hours.rs`,
+`crates/hares-core/tests/multizone_end_to_end.rs`,
+`crates/hares-core/tests/whole_step_allocation.rs`,
+`crates/hares-core/src/dwelling/zone_labels.rs`,
+`crates/hares-python/src/py_dwelling.rs`,
+`crates/hares-python/src/py_fleet.rs`, and
+`tests/python/test_gym_batch_step.py`.

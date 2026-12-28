@@ -203,6 +203,7 @@ fn summer_dwelling(bldg: &str, weather: &str, utc_offset_hours: i32) -> Dwelling
             100,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the committed summer dwelling must build")
 }

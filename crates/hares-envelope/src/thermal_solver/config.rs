@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::NodeId;
 use crate::boundary_rc::GroundDriver;
@@ -8,7 +8,7 @@ use hares_physics::infiltration::TerrainClass;
 use hares_physics::kiva_2d::{DailyWeather, GroundDomain2DConfig, HarmonicWeather};
 use hares_physics::natural_ventilation::{DEFAULT_DISCHARGE_COEFFICIENT, OpeningSpec};
 use hares_physics::solar::{GlazingCurve, OverhangGeometry};
-use hares_types::{ScheduleSource, ZoneId};
+use hares_types::{HaresError, ScheduleSource, ZoneId};
 use thiserror::Error;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -18,6 +18,10 @@ pub enum BoundaryCategory {
     Roof,
     Window,
     InternalMass,
+    /// A two-sided partition between two distinct modelled indoor zones.
+    /// Neither face is sky-exposed; each face exchanges heat with its own
+    /// zone and the partition's conductive and radiative paths span both.
+    InterzonePartition,
 }
 
 /// Per-boundary info needed for conduction heat flow diagnostics.
@@ -45,6 +49,9 @@ pub enum BoundaryDiagnosticInfo {
     /// `Q = h_tarp(ΔT) × area × (T_surface - T_zone)`  [per-step TARP, not frozen R_film]
     RCNode {
         inner_state_index: usize,
+        /// Zone whose air temperature drives the interior convection of this
+        /// face. Each face of an inter-zone partition names its own zone.
+        zone_id: ZoneId,
         area_m2: f64,
         /// Surface tilt from horizontal [°]; 0° = horizontal roof, 90° = vertical wall.
         /// Used to select the correct TARP natural convection formula branch.
@@ -277,8 +284,7 @@ impl Default for InfiltrationMethod {
 /// Distinct from the equipment-level `VentilationConfig` in `hares-equipment`, which owns
 /// the full ERV/HRV specification. This struct holds only the parameters the infiltration
 /// solver needs: flow distribution per zone, whether the system is balanced, recovery
-/// efficiencies, and the config-only mechanical direction the live duct step context
-/// carries.
+/// efficiencies, and the mechanical direction the live duct step context carries.
 ///
 /// # Default recovery efficiencies
 ///
@@ -301,14 +307,21 @@ pub struct MechanicalVentilationParams {
     /// default when no column is declared. `None` (the default) is the
     /// constant-driven configuration.
     pub flow_schedule_col: Option<usize>,
+    /// Per-zone scheduled mechanical ventilation columns: each entry maps a
+    /// zone to the schedule column carrying its forced flow in m3/s. The
+    /// legacy `flow_schedule_col` continues to govern the primary indoor
+    /// zone bit-for-bit; this list extends scheduled coupling to additional
+    /// zones of a multi-zone building through the same diagonal semi-implicit
+    /// coupling.
+    pub zone_flow_schedule_cols: Vec<(ZoneId, usize)>,
     /// Whether the ventilation system is balanced (ERV, HRV, or balanced fan).
     /// Recovery efficiencies are only applied for balanced systems.
     /// Unbalanced fans use quadrature combination with infiltration.
     pub balanced: bool,
     /// Direction classification of the mechanical ventilation system,
-    /// derived from configuration at assembly. Config-only and never
-    /// checkpointed: a restored solver keeps its configuration, and each
-    /// prepare captures the live context afresh.
+    /// derived from configuration at assembly and updated by live roster
+    /// replacement. The thermal snapshot carries it so restore resumes the
+    /// written roster rather than the rebuilding solver's configuration.
     pub mechanical_direction: MechanicalVentilationDirection,
     /// Sensible heat recovery efficiency [0.0–1.0].
     /// Reduces the sensible ventilation load for balanced systems.
@@ -318,14 +331,40 @@ pub struct MechanicalVentilationParams {
     pub latent_recovery_efficiency: f64,
     /// Discretized model variants for the scheduled flow's distinct values,
     /// built by the solver builder when the configuration declares a
-    /// `flow_schedule_m3_s` column. Each variant's continuous matrices carry
-    /// that flow's sensible conductance on the zone air node before
-    /// discretization, so the step's within-step dynamics move the surface
-    /// nodes against the fan-pinned zone air; the per-step full-column
-    /// Woodbury coupling then carries only the residual. Empty (the default)
-    /// on the constants' path, where the whole airflow conductance rides the
+    /// `flow_schedule_m3_s` column. Each variant bakes the recovery-independent
+    /// `unrecovered_conductance_w_k` into its continuous matrices on the zone
+    /// air node before discretization, so the step's within-step dynamics
+    /// move the surface nodes against the fan-pinned zone air; the per-step
+    /// full-column Woodbury coupling carries the recovery offset and every
+    /// operating-density/infiltration/natural-ventilation residual. A live
+    /// recovery or balance change updates the affected couplings in place
+    /// without re-discretizing the variants. Empty (the default) on the
+    /// constants' path, where the whole airflow conductance rides the
     /// per-step coupling.
     pub flow_models: Vec<VentilationFlowModel>,
+}
+
+impl MechanicalVentilationParams {
+    /// The sensible effectiveness factor multiplying the scheduled airflow
+    /// conductance: `1 - sensible_recovery_efficiency` for a balanced system
+    /// with recovery, `1` for an unbalanced system. The scheduled-flow
+    /// variants stay on the recovery-independent conductance; this factor
+    /// scales the net airflow coupling that carries the recovery offset.
+    #[must_use]
+    pub fn forced_sensible_factor(&self) -> f64 {
+        Self::forced_sensible_factor_for(self.balanced, self.sensible_recovery_efficiency)
+    }
+
+    /// [`Self::forced_sensible_factor`] for a candidate balance/recovery pair
+    /// before it is installed on the configuration.
+    #[must_use]
+    pub fn forced_sensible_factor_for(balanced: bool, sensible_recovery_efficiency: f64) -> f64 {
+        if balanced {
+            1.0 - sensible_recovery_efficiency
+        } else {
+            1.0
+        }
+    }
 }
 
 /// The validated control policy for natural ventilation through operable
@@ -488,6 +527,125 @@ pub struct AirflowControl {
     /// failsafe. Never part of the airflow cache key: it only resolves which
     /// equipment owns the already-present actual port.
     pub actual_dehumidifier_active: Option<bool>,
+}
+
+/// How a doorway's runtime opening fraction is produced for each step.
+///
+/// The manifest contract admits either an explicit constant fraction or a
+/// stateless schedule column whose evaluated value is the fraction.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DoorwayOpenFraction {
+    /// Constant fraction in `[0, 1]`.
+    Constant(f64),
+    /// Stateless schedule source whose step value is the fraction in `[0, 1]`.
+    Schedule(Box<ScheduleSource>),
+}
+
+impl DoorwayOpenFraction {
+    /// Evaluates the opening fraction for one step, rejecting a schedule read
+    /// failure or a value outside `[0, 1]` fail-closed.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError`] when the schedule source is stateful or its value is out
+    /// of range, or when the constant fraction is outside `[0, 1]`.
+    pub fn evaluate(
+        &self,
+        env: &hares_types::EnvironmentState,
+    ) -> std::result::Result<f64, HaresError> {
+        match self {
+            Self::Constant(fraction) => {
+                if fraction.is_finite() && (0.0..=1.0).contains(fraction) {
+                    Ok(*fraction)
+                } else {
+                    Err(HaresError::Envelope(format!(
+                        "doorway constant open fraction must be finite and in [0, 1], got \
+                         {fraction}"
+                    )))
+                }
+            }
+            Self::Schedule(schedule) => schedule.value_at_stateless(env),
+        }
+    }
+
+    /// Whether this opening-fraction source is constant or stateless.
+    #[must_use]
+    pub fn is_stateless(&self) -> bool {
+        match self {
+            Self::Constant(_) => true,
+            Self::Schedule(schedule) => schedule.is_stateless(),
+        }
+    }
+}
+
+/// One doorway or open partition connecting two modelled thermal zones.
+///
+/// The connection carries the physical opening geometry and discharge
+/// coefficient; its runtime flow and frozen sensible conductance are
+/// evaluated from the step-start zone temperatures.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DoorwayConfig {
+    /// Stable connection identifier, echoed in [`hares_types::InterzoneExchange`].
+    pub connection_id: String,
+    /// Zone on the from side of the connection.
+    pub zone_a: ZoneId,
+    /// Zone on the to side of the connection.
+    pub zone_b: ZoneId,
+    /// Opening width `[m]`, finite and positive.
+    pub width_m: f64,
+    /// Opening height `[m]`, finite and positive.
+    pub height_m: f64,
+    /// Discharge coefficient in `(0, 1]`, default 0.60 for a sharp-edged door.
+    pub discharge_coefficient: f64,
+    /// Runtime opening fraction source.
+    pub open_fraction: DoorwayOpenFraction,
+    /// Opening fraction used during design-day autosizing, in `[0, 1]`.
+    ///
+    /// Resolved once at assembly from the doorway's explicit sizing
+    /// override, a permanent opening's declared constant fraction, or the
+    /// Manual J room-isolation default of `0.0` for a closeable interior
+    /// door.
+    pub sizing_open_fraction: f64,
+}
+
+impl DoorwayConfig {
+    /// A doorway with the Brown and Solvason sharp-edged default discharge
+    /// coefficient `0.60` and a constant opening fraction.
+    ///
+    /// The sizing fraction defaults to the constant runtime fraction, or
+    /// `0.0` (Manual J room isolation) for a scheduled opening; production
+    /// assembly sets the resolved sizing state explicitly.
+    #[must_use]
+    pub fn new(
+        connection_id: impl Into<String>,
+        zone_a: ZoneId,
+        zone_b: ZoneId,
+        width_m: f64,
+        height_m: f64,
+        open_fraction: DoorwayOpenFraction,
+    ) -> Self {
+        let sizing_open_fraction = match &open_fraction {
+            DoorwayOpenFraction::Constant(fraction) => *fraction,
+            DoorwayOpenFraction::Schedule(_) => 0.0,
+        };
+        Self {
+            connection_id: connection_id.into(),
+            zone_a,
+            zone_b,
+            width_m,
+            height_m,
+            discharge_coefficient: hares_physics::constants::DEFAULT_DOORWAY_DISCHARGE_COEFF,
+            open_fraction,
+            sizing_open_fraction,
+        }
+    }
+
+    /// Sets the doorway's resolved design-day sizing open fraction.
+    #[must_use]
+    pub fn with_sizing_open_fraction(mut self, sizing_open_fraction: f64) -> Self {
+        self.sizing_open_fraction = sizing_open_fraction;
+        self
+    }
 }
 
 /// Configuration for natural ventilation through operable windows.
@@ -1058,7 +1216,8 @@ pub struct ThermalSolverConfig {
     pub window_properties: HashMap<u32, WindowSolarProperties>,
     /// Map from window surface_id to the zone it belongs to.
     /// Used by the interior solar distribution to route transmitted solar
-    /// to the correct zone's interior surfaces.
+    /// to the correct zone's interior surfaces. Every multi-zone window must
+    /// have a wired owning zone so per-zone and aggregate solar stay complete.
     pub window_zone_ids: HashMap<u32, ZoneId>,
     /// The window surface ids, sorted ascending. The diffuse distribution's
     /// window shares accumulate in this order: a HashMap's per-process
@@ -1095,8 +1254,24 @@ pub struct ThermalSolverConfig {
     pub return_duct_leakage_m3_s: f64,
     pub ventilation_flow_m3_s: f64,
     pub ventilation: MechanicalVentilationParams,
-    /// Natural ventilation through operable windows. `None` disables the feature (default).
-    pub natural_ventilation: Option<NaturalVentilationConfig>,
+    /// Natural ventilation through operable windows, keyed by the served zone.
+    /// Empty disables the feature (default). The legacy single-zone build
+    /// populates only `indoor_zone_id`; later multi-zone AFN support populates
+    /// additional zones without changing this seam.
+    pub natural_ventilation: Vec<(ZoneId, NaturalVentilationConfig)>,
+    /// Inter-zone doorway buoyancy connections. Empty disables doorway mixing
+    /// (default) and preserves the untouched single-zone and closed-partition
+    /// solver paths bit-for-bit.
+    pub doorways: Vec<DoorwayConfig>,
+    /// Whether the dwelling has multi-zone conditioned or floating indoor
+    /// spaces. Legacy single-indoor-zone buildings without configured
+    /// doorways (including those carrying an attic, garage, or foundation
+    /// zone) keep this false and execute the untouched single-zone fast
+    /// paths. A configured doorway always activates the coupled multi-zone
+    /// paths, even when this flag is unset; read
+    /// [`crate::ThermalSolver::is_multi_zone`] rather than this field to
+    /// decide whether the multi-zone paths are active.
+    pub multi_zone: bool,
     /// Per-boundary conduction diagnostics for BESTEST per-component heat gain tracking.
     pub boundary_diagnostics: Vec<BoundaryDiagnosticInfo>,
     /// Interior longwave radiation method.
@@ -1148,6 +1323,13 @@ pub struct ThermalSolverConfig {
 }
 
 impl ThermalSolverConfig {
+    /// Whether the coupled multi-zone paths are active: the explicit
+    /// multi-zone flag or any configured doorway connection.
+    #[must_use]
+    pub(crate) fn multi_zone_active(&self) -> bool {
+        self.multi_zone || !self.doorways.is_empty()
+    }
+
     /// Validates structural invariants that are otherwise only discoverable
     /// by reading two files side by side. Called by [`crate::ThermalSolver::new`]
     /// with the assembled model's dimensions so mis-wiring fails fast with
@@ -1434,6 +1616,76 @@ impl ThermalSolverConfig {
                 ));
             }
         }
+        {
+            let mut seen_nv_zones = HashSet::new();
+            for (zone, _) in &self.natural_ventilation {
+                if !seen_nv_zones.insert(*zone) {
+                    return Err(format!(
+                        "natural ventilation registers zone {} more than once",
+                        zone.0
+                    ));
+                }
+            }
+        }
+        {
+            let mut seen_connections = HashSet::new();
+            for (index, doorway) in self.doorways.iter().enumerate() {
+                if doorway.connection_id.trim().is_empty() {
+                    return Err(format!("doorway {index}: connection_id must not be empty"));
+                }
+                if !seen_connections.insert(doorway.connection_id.as_str()) {
+                    return Err(format!(
+                        "duplicate doorway connection_id '{}'",
+                        doorway.connection_id
+                    ));
+                }
+                if doorway.zone_a == doorway.zone_b {
+                    return Err(format!(
+                        "doorway '{}': connects zone {} to itself",
+                        doorway.connection_id, doorway.zone_a.0
+                    ));
+                }
+                if !doorway.width_m.is_finite() || doorway.width_m <= 0.0 {
+                    return Err(format!(
+                        "doorway '{}': width_m must be finite and positive, got {}",
+                        doorway.connection_id, doorway.width_m
+                    ));
+                }
+                if !doorway.height_m.is_finite() || doorway.height_m <= 0.0 {
+                    return Err(format!(
+                        "doorway '{}': height_m must be finite and positive, got {}",
+                        doorway.connection_id, doorway.height_m
+                    ));
+                }
+                if !doorway.discharge_coefficient.is_finite()
+                    || doorway.discharge_coefficient <= 0.0
+                    || doorway.discharge_coefficient > 1.0
+                {
+                    return Err(format!(
+                        "doorway '{}': discharge_coefficient must be finite and in (0, 1], got {}",
+                        doorway.connection_id, doorway.discharge_coefficient
+                    ));
+                }
+                match &doorway.open_fraction {
+                    DoorwayOpenFraction::Constant(fraction) => {
+                        if !fraction.is_finite() || !(0.0..=1.0).contains(fraction) {
+                            return Err(format!(
+                                "doorway '{}': open_fraction must be finite and in [0, 1], got {fraction}",
+                                doorway.connection_id
+                            ));
+                        }
+                    }
+                    DoorwayOpenFraction::Schedule(schedule) => {
+                        if !schedule.is_stateless() {
+                            return Err(format!(
+                                "doorway '{}': open_fraction schedule must be stateless",
+                                doorway.connection_id
+                            ));
+                        }
+                    }
+                }
+            }
+        }
         if self.film_coefficient_model == FilmCoefficientModel::PerStepTarp
             && !self.ground_interfaces.is_empty()
         {
@@ -1448,6 +1700,24 @@ impl ThermalSolverConfig {
 }
 
 impl ThermalSolverConfig {
+    /// The natural-ventilation configuration serving `zone_id`, when one is
+    /// registered. The legacy single-zone build populates only its primary
+    /// indoor zone.
+    #[must_use]
+    pub fn natural_ventilation_for(&self, zone_id: ZoneId) -> Option<&NaturalVentilationConfig> {
+        self.natural_ventilation
+            .iter()
+            .find(|(zone, _)| *zone == zone_id)
+            .map(|(_, config)| config)
+    }
+
+    /// The natural-ventilation configuration serving the legacy primary zone
+    /// (`indoor_zone_id`), when one is registered.
+    #[must_use]
+    pub fn primary_natural_ventilation(&self) -> Option<&NaturalVentilationConfig> {
+        self.natural_ventilation_for(self.indoor_zone_id)
+    }
+
     /// A solver configuration around `indoor_zone_id`, the conditioned
     /// zone, with no surfaces, infiltration or ventilation registered yet.
     #[must_use]
@@ -1465,7 +1735,9 @@ impl ThermalSolverConfig {
             return_duct_leakage_m3_s: 0.0,
             ventilation_flow_m3_s: 0.0,
             ventilation: MechanicalVentilationParams::default(),
-            natural_ventilation: None,
+            natural_ventilation: Vec::new(),
+            doorways: Vec::new(),
+            multi_zone: false,
             boundary_diagnostics: Vec::new(),
             interior_lwr_method: crate::boundary_rc::InteriorLwrMethod::StarMesh,
             film_coefficient_model: FilmCoefficientModel::default(),
@@ -1566,6 +1838,29 @@ pub enum ThermalSolverError {
     /// A caller-supplied thermal state vector that does not match the solver.
     #[error("invalid thermal state vector: {0}")]
     InvalidStateVector(String),
+    /// One zone was requested to hit two different ideal-capacity targets.
+    #[error("conflicting ideal-capacity targets for zone {zone:?}: {first:?} and {second:?}")]
+    ConflictingIdealCapacityTargets {
+        zone: ZoneId,
+        first: super::ideal_multi_zone::IdealCapacityTarget,
+        second: super::ideal_multi_zone::IdealCapacityTarget,
+    },
+    /// A comfort band's cooling bound does not exceed its heating bound.
+    #[error(
+        "invalid ideal-capacity comfort band for zone {zone:?}: cooling bound {cooling_c} \
+         must exceed heating bound {heating_c}"
+    )]
+    InvalidIdealCapacityBand {
+        zone: ZoneId,
+        heating_c: f64,
+        cooling_c: f64,
+    },
+    /// An ideal-capacity target named a zone absent from the solver wiring.
+    #[error("ideal-capacity target zone {zone:?} is not registered in the solver wiring")]
+    IdealCapacityZoneNotRegistered { zone: ZoneId },
+    /// The coupled multi-zone ideal-capacity solve failed closed.
+    #[error("coupled ideal-capacity solve failed: {detail}")]
+    IdealCapacitySolveFailed { detail: String },
 }
 
 pub type Result<T> = std::result::Result<T, ThermalSolverError>;
@@ -1586,6 +1881,38 @@ pub struct WindowSolarTotals {
     /// `area × transmittance × POA` per window, before the interior
     /// distribution's leave-back-out share.
     pub through_glass_w: f64,
+}
+
+/// Per-zone envelope component gains (W) for one modelled zone.
+///
+/// Values use the same sign convention as [`EnvelopeComponentGains`]:
+/// positive means heat flowing into the zone. `interzone_heat_gain_w` is the
+/// committed doorway buoyancy sensible exchange net into this zone, and
+/// `interzone_partition_heat_gain_w` is the inside-face convection from closed
+/// inter-zone partitions into this zone.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ZoneEnvelopeGains {
+    /// Through-glass transmitted solar only, matching the legacy output
+    /// column and per-zone envelope-load metric.
+    pub window_solar_w: f64,
+    /// Transmitted solar plus the inward-flowing glass-absorbed share, the
+    /// energy-conserving injection into this zone.
+    pub window_injected_w: f64,
+    pub wall_heat_gain_w: f64,
+    pub floor_heat_gain_w: f64,
+    pub roof_heat_gain_w: f64,
+    pub window_heat_gain_w: f64,
+    pub internal_mass_heat_gain_w: f64,
+    pub interzone_partition_heat_gain_w: f64,
+    pub interzone_heat_gain_w: f64,
+    pub infiltration_w: f64,
+    pub ventilation_w: f64,
+    pub natural_ventilation_w: f64,
+    pub interior_lwr_w: f64,
+    pub internal_gain_w: f64,
+    pub hvac_heating_w: f64,
+    pub hvac_cooling_w: f64,
+    pub zone_air_balance_residual_w: f64,
 }
 
 /// Per-timestep envelope component gains (W) for output/diagnostics.
@@ -1707,6 +2034,11 @@ pub struct EnvelopeComponentGains {
     /// Per-zone interior LWR total exchange activity (W) (Σ|q_i|/2 per zone).
     /// See [`Self::interior_lwr_w`] for the physical meaning.
     pub interior_lwr_by_zone: Vec<(ZoneId, f64)>,
+    /// Per-zone envelope component gains, sorted by zone id. The legacy
+    /// fields mirrored by these records remain indoor aliases on single-zone
+    /// models and sum only the conditioned zones on multi-zone models when
+    /// the solver was built with a conditioned-zone list.
+    pub by_zone: Vec<(ZoneId, ZoneEnvelopeGains)>,
     /// Net sensible heat delivered from wall-boundary interior surfaces to
     /// zone air (W) -- the inside-face convection term (EnergyPlus ERM 26.1 --
     /// "Inside Heat Balance": Interior Convection; TARP per Walton 1983),
@@ -1729,9 +2061,11 @@ pub struct EnvelopeComponentGains {
     /// `stored_w - scale * ((A_d - I)[zone, :] x_prev + B_eff[zone, :] u_eff)`
     /// with `stored_w = C_zone * (T_next - T_prev) / dt`, `scale = C_zone / dt`,
     /// and the effective input `u_eff = u + sum_k q_k e_{c_k}` on the Woodbury
-    /// path. On the legacy `PerStepTarp` path the direct zone input is
+    /// path, plus the committed doorway response `G f` when mixing is active.
+    /// On the legacy `PerStepTarp` path the direct zone input is
     /// `u[zone_in] + (scale * B_eff[zone, zone_in] - 1) * u[zone_in]`, plus
-    /// the diagonal terms `scale * (f - d * (T_prev + T_next))`. The matrix
+    /// the diagonal terms `scale * (f - d * (T_prev + T_base))`, where `T_base`
+    /// is the fixed-operator state before the doorway response. The matrix
     /// exchange uses the active model's discrete state equation
     /// (A_d - I row + environmental B_d columns). The coupling terms read the
     /// committed corrections that actually stepped, so the zone closes to
@@ -1888,6 +2222,7 @@ impl Clone for EnvelopeComponentGains {
             residual_ideal_hvac_w: self.residual_ideal_hvac_w,
             infiltration_by_zone: self.infiltration_by_zone.clone(),
             interior_lwr_by_zone: self.interior_lwr_by_zone.clone(),
+            by_zone: self.by_zone.clone(),
             wall_heat_gain_w: self.wall_heat_gain_w,
             floor_heat_gain_w: self.floor_heat_gain_w,
             roof_heat_gain_w: self.roof_heat_gain_w,
@@ -1981,6 +2316,7 @@ impl Clone for EnvelopeComponentGains {
             .clone_from(&source.infiltration_by_zone);
         self.interior_lwr_by_zone
             .clone_from(&source.interior_lwr_by_zone);
+        self.by_zone.clone_from(&source.by_zone);
         self.wall_heat_gain_w = source.wall_heat_gain_w;
         self.floor_heat_gain_w = source.floor_heat_gain_w;
         self.roof_heat_gain_w = source.roof_heat_gain_w;
@@ -2520,6 +2856,7 @@ mod tests {
         let params = MechanicalVentilationParams {
             zone_flow_m3_s: HashMap::from([(ZoneId(1), 0.035)]),
             flow_schedule_col: None,
+            zone_flow_schedule_cols: Vec::new(),
             flow_models: Vec::new(),
             balanced: true,
             mechanical_direction:

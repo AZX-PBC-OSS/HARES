@@ -78,10 +78,9 @@ def _free_float_trajectory(
 
 
 def _indoor_temperature(step: StepResult) -> float:
-    for key in ("Temperature - Indoor (C)", "Temperature - Zone_1 (C)"):
-        if key in step:
-            return float(step[key])
-    raise AssertionError(f"no indoor temperature key in step keys: {sorted(step)}")
+    key = "Temperature - Indoor (C)"
+    assert key in step, f"missing canonical indoor temperature key in {sorted(step)}"
+    return float(step[key])
 
 
 @pytest.mark.parametrize("constructor", ["dwelling", "blueprint"])

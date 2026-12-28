@@ -33,6 +33,7 @@ use hares_types::{
     EnvironmentState, FuelType, GridState, HumidityAccumulator, PortSlots, ThermalAccumulator,
     WeatherState, ZoneId, ZoneState,
 };
+use hares_types::{SpaceKind, ZoneRef};
 use serde_json::json;
 use std::collections::HashMap;
 
@@ -2753,8 +2754,8 @@ fn multifamily_shared_boiler_fixture_resolves_equipment() {
 
 /// Multifamily fixtures with "other housing unit" walls must not produce
 /// false exterior adjacency. The `ExteriorAdjacentTo="other housing unit"`
-/// label is rewritten to `ZoneType::Adjacent`, which is then rewritten to
-/// same-zone adiabatic boundaries (Conditioned→Conditioned).
+/// label becomes an explicit `ZoneRef::Adiabatic` endpoint and resolves to
+/// the owning zone only during boundary conversion.
 #[test]
 fn multifamily_fixture_zone_adjacent_to_other_housing_unit_is_adiabatic() {
     let xml = ochre_fixture_xml("base-bldgtype-multifamily.xml");
@@ -2768,29 +2769,22 @@ fn multifamily_fixture_zone_adjacent_to_other_housing_unit_is_adiabatic() {
         .find(|bd| bd.id.contains("Wall2"))
         .expect("Wall2 (other housing unit wall) should be present");
 
-    // After rewriting, the "other housing unit" adjacency becomes a
-    // Conditioned→Conditioned internal boundary (adiabatic).
+    // The "other housing unit" adjacency stays an explicit adiabatic
+    // endpoint, distinct from a same-key modelled zone pair.
     assert_eq!(
-        wall2.interior_zone,
-        Some(ZoneType::Conditioned),
-        "Wall2 interior must be Conditioned"
+        wall2.interior,
+        ZoneRef::modelled("conditioned"),
+        "Wall2 interior must be the conditioned zone"
     );
     assert_eq!(
-        wall2.exterior_zone,
-        Some(ZoneType::Conditioned),
-        "Wall2 exterior must be Conditioned (adiabatic to adjacent unit)"
+        wall2.exterior,
+        ZoneRef::Adiabatic,
+        "Wall2 exterior must be the explicit adiabatic condition"
     );
-
-    // No boundary should have ZoneType::Adjacent surviving the rewrite.
     for bd in &building.boundaries {
         assert!(
-            !matches!(bd.interior_zone, Some(ZoneType::Adjacent)),
-            "boundary '{}' has unresolved Adjacent interior_zone",
-            bd.id
-        );
-        assert!(
-            !matches!(bd.exterior_zone, Some(ZoneType::Adjacent)),
-            "boundary '{}' has unresolved Adjacent exterior_zone",
+            !matches!(bd.interior, ZoneRef::Other(_)) && !matches!(bd.exterior, ZoneRef::Other(_)),
+            "boundary '{}' carries an unrecognised zone endpoint",
             bd.id
         );
     }
@@ -2807,7 +2801,7 @@ fn multifamily_fixture_produces_single_conditioned_zone() {
     let conditioned_zones: Vec<_> = building
         .zones
         .iter()
-        .filter(|z| z.zone_type == ZoneType::Conditioned)
+        .filter(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         .collect();
 
     assert_eq!(
@@ -2867,7 +2861,7 @@ fn multifamily_non_cavity_declarations_produce_no_phantom_zones_or_warnings() {
         !building
             .zones
             .iter()
-            .any(|z| matches!(z.zone_type, ZoneType::Attic | ZoneType::Foundation)),
+            .any(|z| matches!(z.kind, SpaceKind::Attic | SpaceKind::Foundation)),
         "the below-apartment attic and above-apartment foundation name no zones"
     );
     assert!(
@@ -2965,11 +2959,26 @@ fn resolved_boundary_name(
         .iter()
         .find(|b| b.id == id)
         .unwrap_or_else(|| panic!("'{id}' is in the parsed boundaries"));
+    let legacy_type = |zone_ref: &ZoneRef| match zone_ref {
+        ZoneRef::Modelled(key) => match key.0.as_str() {
+            "conditioned" => Some(ZoneType::Conditioned),
+            "attic" => Some(ZoneType::Attic),
+            "garage" => Some(ZoneType::Garage),
+            "foundation" => Some(ZoneType::Foundation),
+            _ => None,
+        },
+        ZoneRef::Outdoor => Some(ZoneType::Outdoor),
+        ZoneRef::Ground => Some(ZoneType::Ground),
+        ZoneRef::Adiabatic => Some(ZoneType::Adjacent),
+        ZoneRef::Other(raw) => Some(ZoneType::Other(raw.clone())),
+    };
+    let interior = legacy_type(&bd.interior);
+    let exterior = legacy_type(&bd.exterior);
     bd.lut_boundary_name.clone().or_else(|| {
         lut.resolve_name(
             &bd.boundary_type,
-            bd.interior_zone.as_ref(),
-            bd.exterior_zone.as_ref(),
+            interior.as_ref(),
+            exterior.as_ref(),
             bd.floor_or_ceiling,
         )
         .map(str::to_string)
@@ -3143,8 +3152,9 @@ fn committed_resstock_party_wall_doors_are_skipped() {
             .iter()
             .filter(|bd| {
                 bd.boundary_type == hares_input::hpxml::building::BoundaryType::Wall
-                    && bd.interior_zone.is_some()
-                    && bd.interior_zone == bd.exterior_zone
+                    && (bd.interior == bd.exterior
+                        || matches!(bd.interior, ZoneRef::Adiabatic)
+                        || matches!(bd.exterior, ZoneRef::Adiabatic))
             })
             .map(|bd| bd.id.clone())
             .collect();
@@ -3630,7 +3640,7 @@ fn conditioned_floor_area_m2(building: &hares_input::Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| z.zone_type == ZoneType::Conditioned)
+        .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         .and_then(|z| z.floor_area_m2)
         .expect("the conditioned zone carries a floor area")
 }

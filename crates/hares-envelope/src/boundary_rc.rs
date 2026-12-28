@@ -1353,6 +1353,15 @@ pub struct SurfaceLayerInfo {
     pub surface_node: Option<NodeId>,
     /// Interior zone index (0-based) that this boundary belongs to.
     pub interior_zone_idx: usize,
+    /// Floating exterior surface node in StarMesh mode for a non-same-zone
+    /// inter-zone boundary: it sits between the adjacent zone's convective
+    /// film and the outermost material node, and joins the adjacent zone's
+    /// radiation star. `None` for every other boundary.
+    pub outer_surface_node: Option<NodeId>,
+    /// Adjacent zone index (0-based) on the exterior side when the exterior
+    /// endpoint is a different modelled zone. `None` for outdoor, ground, and
+    /// same-zone boundaries.
+    pub exterior_zone_idx: Option<usize>,
 }
 
 /// Result of assembling the building RC network.
@@ -1810,6 +1819,11 @@ pub fn assemble_building_rc_with_schur_targets(
                         inner_node: inner,
                         surface_node: built.surface_node,
                         interior_zone_idx: bd.interior_zone_idx,
+                        outer_surface_node: built.outer_surface_node,
+                        exterior_zone_idx: match bd.exterior {
+                            ExteriorTarget::Zone(idx) if idx != bd.interior_zone_idx => Some(idx),
+                            _ => None,
+                        },
                     },
                 );
             }
@@ -1944,6 +1958,11 @@ pub fn assemble_building_rc_with_schur_targets(
                         inner_node: inner,
                         surface_node: built.surface_node,
                         interior_zone_idx: bd.interior_zone_idx,
+                        outer_surface_node: built.outer_surface_node,
+                        exterior_zone_idx: match bd.exterior {
+                            ExteriorTarget::Zone(idx) if idx != bd.interior_zone_idx => Some(idx),
+                            _ => None,
+                        },
                     },
                 );
             }
@@ -6067,7 +6086,7 @@ mod tests {
             2.5,
         );
         boundary.r_film_exterior_m2_k_w = r_film_exterior;
-        let (_rc, diag) = assemble_building_rc(
+        let (rc, diag) = assemble_building_rc(
             &[boundary, inter_zone_guard_surface()],
             2,
             &caps,
@@ -6075,6 +6094,15 @@ mod tests {
         )
         .unwrap();
         assert_eq!(diag.boundaries[0].n_rc_nodes, 2);
+        let info = rc
+            .layer_info
+            .get(&0)
+            .expect("the inter-zone partition has layer info");
+        assert_eq!(info.exterior_zone_idx, Some(1));
+        assert!(
+            info.outer_surface_node.is_some(),
+            "StarMesh inter-zone partition carries the floating exterior surface node"
+        );
         // Step 2 averages the padded resistances: the exterior-facing half is
         // r0 / 2, with the exterior film excluded because it was split out.
         assert!(
@@ -9258,6 +9286,8 @@ mod tests {
             inner_node: NodeId(LAYER_NODE_BASE + 9998),
             surface_node: None,
             interior_zone_idx: 0,
+            outer_surface_node: None,
+            exterior_zone_idx: None,
         };
         let mut layer_info: HashMap<usize, SurfaceLayerInfo> = HashMap::new();
         layer_info.insert(0, info);

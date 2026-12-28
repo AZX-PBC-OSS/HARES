@@ -232,8 +232,8 @@ fn commit_prepared_restore_with_post_update_der_state_allocates_nothing() {
     let names = multi_der_names(&source);
     update_all_ders(&mut source, &names);
     let checkpoint = source.save_checkpoint().expect("save the checkpoint");
-    assert_eq!(checkpoint.format_version, 41);
-    assert_eq!(hares_core::CHECKPOINT_VERSION, 41);
+    assert_eq!(checkpoint.format_version, 42);
+    assert_eq!(hares_core::CHECKPOINT_VERSION, 42);
 
     let expected_resolved = resolved_der_metadata(&source);
     let expected_live = live_der_metadata(&source);
@@ -543,6 +543,7 @@ fn kiva_fixture_config(hpxml: &str, simulation_toml: &str) -> hares_core::Dwelli
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: hares_core::DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     }
 }
 
@@ -942,5 +943,142 @@ fn kiva_thermal_snapshot_validation_allocates_nothing_and_restore_matches_source
         checkpoint.thermal.ground_domains.len(),
         checkpoint.thermal.interior_surface_temps.len(),
         checkpoint.thermal.last_coupling.len()
+    );
+}
+
+#[path = "../../../tests/support/multizone_fixture.rs"]
+mod multizone_fixture;
+
+/// A multi-zone checkpoint carrying doorway mixing, a secondary-zone fan
+/// flow, metrics, and a memory report still serializes in one allocation on
+/// both codecs: the payload fits its reserved tier and the postcard capacity
+/// equals the checkpoint's own initial tier.
+#[test]
+fn multi_zone_checkpoint_json_and_postcard_fit_their_reserved_tiers_in_one_allocation() {
+    use multizone_fixture::{frame_report, multizone_config};
+
+    let mut config = multizone_config(2, true, vec![frame_report(7)]);
+    let hares_input::InputSource::Text(xml) = &config.hpxml else {
+        panic!("the fixture carries text HPXML");
+    };
+    let second_fan = r#"<VentilationFan>
+                  <SystemIdentifier id='SecondVentilationFan'/>
+                  <FanType>exhaust only</FanType>
+                  <RatedFlowRate>30.0</RatedFlowRate>
+                  <HoursInOperation>24.0</HoursInOperation>
+                  <UsedForWholeBuildingVentilation>true</UsedForWholeBuildingVentilation>
+                  <AttachedToZone idref="sunroom"/>
+                  <FanPower>10.0</FanPower>
+                </VentilationFan>"#;
+    let patched_xml = xml.replace(
+        "</VentilationFans>",
+        &format!("{second_fan}\n            </VentilationFans>"),
+    );
+    assert_ne!(
+        patched_xml,
+        xml.as_ref(),
+        "the fixture carries VentilationFans"
+    );
+    config.hpxml = hares_input::InputSource::Text(Arc::from(patched_xml));
+
+    let hares_input::InputSource::Text(manifest) = config
+        .zone_manifest
+        .as_ref()
+        .expect("the fixture carries a manifest")
+    else {
+        panic!("the fixture manifest is inline text");
+    };
+    let patched_manifest = format!(
+        "{manifest}\n[[hvac_bindings]]\nequipment = \"SecondVentilationFan\"\nzone_key = \"sunroom\"\n"
+    );
+    config.zone_manifest = Some(hares_input::InputSource::Text(Arc::from(patched_manifest)));
+
+    let mut dwelling = Dwelling::from_config(config).expect("the multi-zone dwelling builds");
+    for _ in 0..2 {
+        dwelling.step().expect("the multi-zone dwelling steps");
+    }
+    let checkpoint = dwelling
+        .save_checkpoint()
+        .expect("the multi-zone checkpoint saves");
+    assert!(
+        !checkpoint.thermal.last_mixing.is_empty(),
+        "precondition: the open doorway records mixing state"
+    );
+    assert!(
+        !checkpoint.thermal.zone_ventilation_flow_m3_s.is_empty(),
+        "precondition: the secondary-zone fan records a per-zone flow"
+    );
+    let metrics = checkpoint
+        .metrics
+        .as_ref()
+        .expect("precondition: the run requested metrics");
+    assert!(!metrics.plan.zone_inputs.is_empty());
+    assert!(!metrics.accumulators.zone_accumulators.is_empty());
+    assert_eq!(
+        checkpoint.reports.len(),
+        1,
+        "precondition: the checkpoint carries the configured memory report"
+    );
+
+    let warm_json = checkpoint
+        .to_json_bytes()
+        .expect("the multi-zone checkpoint serializes to JSON");
+    assert!(
+        warm_json.len() <= warm_json.capacity(),
+        "JSON payload {} bytes must fit its reserved capacity {}",
+        warm_json.len(),
+        warm_json.capacity()
+    );
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let json = checkpoint
+        .to_json_bytes()
+        .expect("the multi-zone checkpoint serializes to JSON");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "JSON serialization allocated {} times; the reserved tier must need only the output buffer",
+        after - before
+    );
+    assert_eq!(json, warm_json);
+    assert!(
+        json.len() <= json.capacity(),
+        "JSON payload {} bytes must fit its reserved capacity {}",
+        json.len(),
+        json.capacity()
+    );
+    assert_eq!(json.capacity(), warm_json.capacity());
+
+    let warm_postcard = checkpoint
+        .to_postcard_payload()
+        .expect("the multi-zone checkpoint serializes to postcard");
+    assert!(
+        warm_postcard.len() <= warm_postcard.capacity(),
+        "postcard payload {} bytes must fit its reserved capacity {}",
+        warm_postcard.len(),
+        warm_postcard.capacity()
+    );
+    let before = thread_allocations().expect("the counting allocator is installed");
+    let postcard = checkpoint
+        .to_postcard_payload()
+        .expect("the multi-zone checkpoint serializes to postcard");
+    let after = thread_allocations().expect("the counting allocator is installed");
+    assert_eq!(
+        after - before,
+        1,
+        "postcard serialization allocated {} times; the reserved tier must need only the output buffer",
+        after - before
+    );
+    assert_eq!(postcard, warm_postcard);
+    assert!(
+        postcard.len() <= postcard.capacity(),
+        "postcard payload {} bytes must fit its reserved capacity {}",
+        postcard.len(),
+        postcard.capacity()
+    );
+    assert_eq!(
+        postcard.capacity(),
+        checkpoint.postcard_initial_capacity(0),
+        "postcard serialization must reserve exactly the checkpoint's initial capacity tier"
     );
 }

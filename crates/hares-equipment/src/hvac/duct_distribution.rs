@@ -1430,6 +1430,7 @@ impl HvacEquipment {
                     ports.accumulate(&PortContribution::Humidity {
                         zone,
                         moisture_mass_flow_kg_s: delivery.served_latent_w * fraction / h_fg,
+                        paired_latent_gain_w: delivery.served_latent_w * fraction,
                     })?;
                 }
             }
@@ -1448,6 +1449,7 @@ impl HvacEquipment {
                 ports.accumulate(&PortContribution::Humidity {
                     zone: duct_zone,
                     moisture_mass_flow_kg_s: delivery.duct_zone_latent_w / h_fg,
+                    paired_latent_gain_w: delivery.duct_zone_latent_w,
                 })?;
             }
         }

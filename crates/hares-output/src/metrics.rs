@@ -19,6 +19,19 @@
 //! only, so a table truncated at either end passes it: there is no
 //! start anchor. The caller owns the table's extent; the coverage year
 //! reads the first `Time` value.
+//!
+//! # Multi-zone table scoring contract
+//!
+//! `Total Electric Power (kW)` is always required. A multi-zone table must
+//! also carry every modelled zone's `Temperature - {label} (C)` column
+//! (emitted from report verbosity 2) and, for each conditioned zone with a
+//! declared setpoint axis, at least one scheduled or runtime setpoint column
+//! for that axis (the per-zone setpoint columns are emitted from verbosity
+//! 7). A missing required column fails closed with
+//! [`MetricsError::MissingRequiredColumn`] naming the zone, label, and
+//! minimum verbosity. A verbosity-7 report carries every required column and
+//! scores bit-identically to the in-run metrics; a verbosity-2 report lacks
+//! setpoints and is refused.
 
 use std::collections::BTreeMap;
 
@@ -31,9 +44,9 @@ use thiserror::Error;
 use hares_physics::constants::{
     BTU_PER_HR_PER_W, COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C, HOURS_PER_YEAR,
 };
-use hares_types::EndUse;
 use hares_types::Unit;
 use hares_types::si_units::energy::therm as therm_marker;
+use hares_types::{EndUse, ZoneId};
 use uom::si::energy::{joule as joule_marker, kilowatt_hour as kilowatt_hour_marker};
 use uom::si::f64::Energy;
 
@@ -95,6 +108,8 @@ pub enum MetricsError {
     InconsistentBatches { batch: usize, column: String },
     #[error("the evolved metrics input plan is incompatible with the live accumulators: {0}")]
     IncompatiblePlan(String),
+    #[error("multi-zone metrics eligible area is invalid: {0}")]
+    InvalidEligibleArea(String),
 }
 
 /// Total accumulated electric energy over the simulation period.
@@ -173,7 +188,7 @@ pub struct GasEnergyMetrics {
 /// fields. [`Self::interior_lwr_kwh`] is a gross exchange
 /// metric, and [`Self::duct_loss_kwh`] reports deposition into modeled
 /// unconditioned duct zones; neither belongs in the conditioned-zone balance.
-#[derive(Debug, Clone, PartialEq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct EnvelopeComponentLoadsKwh {
     /// Window transmitted (through-glass) solar gain only.
     pub window_solar_kwh: f64,
@@ -216,6 +231,44 @@ pub struct EnvelopeComponentLoadsKwh {
     /// (heat redistributed between zone air and thermal mass), not an
     /// exterior envelope load.
     pub internal_mass_kwh: f64,
+}
+
+/// Per-zone envelope component loads (kWh) over the simulation period.
+///
+/// Mirrors [`EnvelopeComponentLoadsKwh`] for one zone and adds the two
+/// inter-zone transfer columns the per-zone surface emits. Per-zone duct
+/// loss is not emitted as a per-zone column (building-level duct loss lives
+/// on [`EnvelopeComponentLoadsKwh::duct_loss_kwh`]), so this struct carries no
+/// `duct_loss_kwh` field rather than presenting unavailable duct loss as a
+/// measured `0.0 kWh`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ZoneEnvelopeLoadsKwh {
+    /// Window transmitted (through-glass) solar gain only.
+    pub window_solar_kwh: f64,
+    /// Window conduction into the zone.
+    pub window_conduction_kwh: f64,
+    /// Net conduction from the opaque envelope (wall + floor + roof).
+    pub opaque_conduction_kwh: f64,
+    /// Interior longwave radiation exchange activity (gross metric).
+    pub interior_lwr_kwh: f64,
+    /// Infiltration sensible load.
+    pub infiltration_kwh: f64,
+    /// Ventilation sensible load (forced plus natural).
+    pub ventilation_kwh: f64,
+    /// HVAC heating delivered to the zone.
+    pub hvac_heating_kwh: f64,
+    /// HVAC cooling delivered to the zone.
+    pub hvac_cooling_kwh: f64,
+    /// Internal gains (occupants, equipment, lighting).
+    pub internal_gains_kwh: f64,
+    /// Net convection from internal-mass surfaces to zone air.
+    pub internal_mass_kwh: f64,
+    /// Inter-zone partition heat transfer integrated from the zone's
+    /// `Interzone Partition Heat Gain` column.
+    pub interzone_partition_kwh: f64,
+    /// Inter-zone doorway sensible transfer integrated from the zone's
+    /// `Interzone Sensible Heat Gain` column.
+    pub interzone_sensible_kwh: f64,
 }
 
 /// Seasonal HVAC COP guard thresholds: the low-load and minimum-runtime
@@ -332,19 +385,147 @@ impl Reliability {
     }
 }
 
+/// Per-zone simulation metrics on a multi-zone model.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoneMetrics {
+    /// Canonical zone key.
+    pub zone_key: String,
+    /// Human-readable zone label used in output columns.
+    pub display_name: String,
+    /// Declared zone floor area [m^2], populated across conditioned and
+    /// unconditioned zones.
+    pub floor_area_m2: f64,
+    /// Whether the zone is declared conditioned, distinct from
+    /// `served_by_hvac`.
+    pub is_conditioned: bool,
+    /// Whether a space-conditioning unit serves this zone.
+    pub served_by_hvac: bool,
+    /// Mean zone air temperature in degrees Celsius over the run. `None`
+    /// when no finite temperature sample was recorded for the zone.
+    pub mean_temp_c: Option<f64>,
+    /// Minimum zone air temperature in degrees Celsius over the run. `None`
+    /// when no finite temperature sample was recorded for the zone.
+    pub min_temp_c: Option<f64>,
+    /// Maximum zone air temperature in degrees Celsius over the run. `None`
+    /// when no finite temperature sample was recorded for the zone.
+    pub max_temp_c: Option<f64>,
+    /// Hours inside the zone's setpoint band. `None` for floating
+    /// unconditioned zones and zones without finite setpoint data.
+    pub comfort_hours: Option<f64>,
+    /// Hours outside the zone's setpoint band.
+    pub unmet_load_hours: Option<f64>,
+    /// Hours below the zone's heating bound.
+    pub unmet_heating_hours: Option<f64>,
+    /// Hours above the zone's cooling bound.
+    pub unmet_cooling_hours: Option<f64>,
+    /// Per-zone envelope component loads, when the per-zone columns exist.
+    pub envelope_loads_kwh: Option<ZoneEnvelopeLoadsKwh>,
+}
+
+/// Input metadata for one multi-zone metrics entry, supplied by the dwelling
+/// at roster freeze.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ZoneMetricSpec {
+    pub zone_key: String,
+    pub display_name: String,
+    pub zone_id: ZoneId,
+    pub floor_area_m2: f64,
+    pub is_conditioned: bool,
+    pub served_by_hvac: bool,
+    /// Whether this zone has a declared or equipment-supplied heating setpoint.
+    pub has_heating_setpoint: bool,
+    /// Whether this zone has a declared or equipment-supplied cooling setpoint.
+    pub has_cooling_setpoint: bool,
+}
+
+/// Resolved per-zone envelope input slots for a multi-zone metrics plan.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct ZoneEnvelopeSlots {
+    pub window_solar: Option<usize>,
+    pub wall: Option<usize>,
+    pub floor: Option<usize>,
+    pub roof: Option<usize>,
+    pub window: Option<usize>,
+    pub internal_mass: Option<usize>,
+    pub infiltration: Option<usize>,
+    pub forced_ventilation: Option<usize>,
+    pub natural_ventilation: Option<usize>,
+    pub interior_lwr: Option<usize>,
+    pub internal_gains: Option<usize>,
+    pub hvac_heating: Option<usize>,
+    pub hvac_cooling: Option<usize>,
+    /// Per-zone `Interzone Partition Heat Gain` column.
+    #[serde(default)]
+    pub interzone_partition: Option<usize>,
+    /// Per-zone `Interzone Sensible Heat Gain` column.
+    #[serde(default)]
+    pub interzone_sensible: Option<usize>,
+}
+
+/// Resolved per-zone metrics inputs, frozen at roster freeze.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ZoneMetricInputs {
+    pub zone_key: String,
+    pub display_name: String,
+    pub zone_id: ZoneId,
+    pub floor_area_m2: f64,
+    pub is_conditioned: bool,
+    pub served_by_hvac: bool,
+    pub deadband_c: f64,
+    pub temperature_slot: usize,
+    pub heating: AxisSetpointSnapshot,
+    pub cooling: AxisSetpointSnapshot,
+    pub envelope: ZoneEnvelopeSlots,
+}
+
+/// Per-zone metrics accumulator state, one entry per resolved zone input.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ZoneMetricAccumulatorSnapshot {
+    /// Canonical zone key this accumulator belongs to.
+    #[serde(default)]
+    pub zone_key: String,
+    pub sum_temp_c: f64,
+    pub min_temp_c: Option<f64>,
+    pub max_temp_c: Option<f64>,
+    pub temp_count: u64,
+    pub comfort_step_count: f64,
+    pub unmet_step_count: f64,
+    pub unmet_heating_step_count: f64,
+    pub unmet_cooling_step_count: f64,
+    pub saw_setpoint_value: bool,
+    pub envelope_window_solar_j: f64,
+    pub envelope_wall_j: f64,
+    pub envelope_floor_j: f64,
+    pub envelope_roof_j: f64,
+    pub envelope_window_j: f64,
+    pub envelope_internal_mass_j: f64,
+    pub envelope_infiltration_j: f64,
+    pub envelope_ventilation_j: f64,
+    pub envelope_interior_lwr_j: f64,
+    pub envelope_internal_gains_j: f64,
+    pub envelope_hvac_heating_j: f64,
+    pub envelope_hvac_cooling_j: f64,
+    #[serde(default)]
+    pub envelope_interzone_partition_j: f64,
+    #[serde(default)]
+    pub envelope_interzone_sensible_j: f64,
+}
+
 /// Final simulation metrics.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct SimulationMetrics {
     pub total_energy_kwh: TotalEnergyKwh,
     pub peak_power_kw: PeakPowerKw,
-    /// Hours the indoor temperature stayed inside every active setpoint
-    /// band. `None` until the run writes a finite setpoint value (a
-    /// free-floating home with no HVAC never does); `Some(0.0)` when every
-    /// setpoint axis is disabled.
+    /// Hours inside the active setpoint band, as a conditioned-floor-area
+    /// weighted mean across the eligible population: conditioned zones whose
+    /// setpoint columns carry at least one finite value. `None` when no zone
+    /// is eligible (a free-floating home with no HVAC never writes one), and
+    /// `Some(0.0)` when every setpoint axis is disabled.
     pub comfort_hours: Option<f64>,
-    /// Hours the indoor temperature sat outside an active setpoint band.
-    /// `None` under the same rule as [`Self::comfort_hours`]; the band
-    /// evaluation carries no capacity, power, or delivery gate.
+    /// Hours the indoor temperature sat outside an active setpoint band,
+    /// using the same conditioned-floor-area weighted mean and eligible
+    /// population as [`Self::comfort_hours`]; the band evaluation carries no
+    /// capacity, power, or delivery gate.
     pub unmet_load_hours: Option<f64>,
     /// Fraction of the gross load (consumption behind the meter) covered by
     /// PV generation. Can exceed 1.0 when generation exceeds load (net-positive
@@ -357,8 +538,12 @@ pub struct SimulationMetrics {
     pub efficiency: EfficiencyMetrics,
     /// Fraction of rows that carried a valid but non-finite (NaN or
     /// infinite) setpoint value, so one axis could not be resolved and was
-    /// scored on the remaining axes only. `None` if setpoints are not
-    /// configured.
+    /// scored on the remaining axes only. A row counts once when any scored
+    /// setpoint surface carried partial telemetry: on a single-zone run the
+    /// building-level chain when present, and on a multi-zone run only
+    /// conditioned zones with declared per-zone setpoint columns (the legacy
+    /// building-level chain is ignored). `None` when no scored setpoint
+    /// surface is configured.
     pub rows_with_partial_setpoint_data_fraction: Option<f64>,
     /// Actual simulation duration in hours as computed from accumulated rows.
     pub simulation_duration_hours: f64,
@@ -369,6 +554,13 @@ pub struct SimulationMetrics {
     pub nan_step_count: u64,
     /// Reliability status: `Degraded` if any power timesteps were skipped.
     pub metrics_reliability: Reliability,
+    /// Per-zone metrics keyed by canonical zone key. Empty for single-zone
+    /// models and serialized only when populated.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub zone_metrics: BTreeMap<String, ZoneMetrics>,
+    /// Worst eligible conditioned zone's unmet-load hours.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worst_zone_unmet_load_hours: Option<f64>,
 }
 
 /// Extended metrics returned by [`MetricsCalculator::finish`], including gas tracking.
@@ -592,6 +784,8 @@ pub struct MetricsInputPlan {
     hvac_cooling_kw_slot: Option<usize>,
     battery_kw_slot: Option<usize>,
 
+    /// Resolved per-zone metrics inputs. Empty for single-zone plans.
+    pub zone_inputs: Vec<ZoneMetricInputs>,
     #[cfg(feature = "observe")]
     end_use_equipment_counts: BTreeMap<String, usize>,
 }
@@ -617,6 +811,23 @@ impl MetricsInputPlan {
         Self::build_from_names(available, config.setpoint_deadband_c, equipment_end_uses)
     }
 
+    /// Builds the plan with explicit multi-zone metadata resolved at roster
+    /// freeze. Empty `zones` keeps the single-zone plan and legacy metrics
+    /// path unchanged.
+    pub fn build_with_zones(
+        available: &[String],
+        config: &SimulationConfig,
+        equipment_end_uses: &[(String, EndUse)],
+        zones: &[ZoneMetricSpec],
+    ) -> Result<Self, MetricsError> {
+        Self::build_from_names_with_zones(
+            available,
+            config.setpoint_deadband_c,
+            equipment_end_uses,
+            zones,
+        )
+    }
+
     /// Builds the plan from column names, with the thermostat deadband
     /// given directly: the table feed's constructor, carrying the config
     /// field's value the caller read (`None` resolves to
@@ -634,6 +845,16 @@ impl MetricsInputPlan {
         available: &[String],
         setpoint_deadband_c: Option<f64>,
         equipment_end_uses: &[(String, EndUse)],
+    ) -> Result<Self, MetricsError> {
+        Self::build_from_names_with_zones(available, setpoint_deadband_c, equipment_end_uses, &[])
+    }
+
+    /// Builds the plan from column names with explicit multi-zone metadata.
+    pub fn build_from_names_with_zones(
+        available: &[String],
+        setpoint_deadband_c: Option<f64>,
+        equipment_end_uses: &[(String, EndUse)],
+        zones: &[ZoneMetricSpec],
     ) -> Result<Self, MetricsError> {
         let total_electric_power_slot = required_slot(available, TOTAL_ELECTRIC_POWER_KW)?;
         let total_gas_power_slot = optional_slot(available, &[TOTAL_GAS_POWER_THERMS])?;
@@ -712,6 +933,9 @@ impl MetricsInputPlan {
             }
         }
 
+        let deadband_c = setpoint_deadband_c.unwrap_or(DEFAULT_SETPOINT_DEADBAND_C);
+        let zone_inputs = build_zone_metric_inputs(available, zones, deadband_c)?;
+
         Ok(Self {
             total_electric_power_slot,
             total_gas_power_slot,
@@ -719,6 +943,7 @@ impl MetricsInputPlan {
             pv_power_slot,
             end_use_columns,
             setpoints,
+            zone_inputs,
             window_solar_w_slot,
             infiltration_w_slot,
             interior_lwr_w_slot,
@@ -779,6 +1004,7 @@ impl MetricsInputPlan {
             hvac_heating_kw_slot: self.hvac_heating_kw_slot,
             hvac_cooling_kw_slot: self.hvac_cooling_kw_slot,
             battery_kw_slot: self.battery_kw_slot,
+            zone_inputs: self.zone_inputs.clone(),
         }
     }
 
@@ -982,6 +1208,39 @@ impl MetricsInputPlan {
             }
             (None, _) => {}
         }
+        if !self.zone_inputs.is_empty() || !next.zone_inputs.is_empty() {
+            if self.zone_inputs.len() != next.zone_inputs.len() {
+                return Err(MetricsError::IncompatiblePlan(format!(
+                    "zone metrics inputs changed from {} to {} zones",
+                    self.zone_inputs.len(),
+                    next.zone_inputs.len()
+                )));
+            }
+            for (old, new) in self.zone_inputs.iter().zip(&next.zone_inputs) {
+                if old.zone_key != new.zone_key
+                    || old.display_name != new.display_name
+                    || old.zone_id != new.zone_id
+                    || old.floor_area_m2.to_bits() != new.floor_area_m2.to_bits()
+                    || old.is_conditioned != new.is_conditioned
+                    || old.deadband_c.to_bits() != new.deadband_c.to_bits()
+                {
+                    return Err(MetricsError::IncompatiblePlan(format!(
+                        "zone metrics metadata changed for zone '{}'",
+                        old.zone_key
+                    )));
+                }
+                if old.temperature_slot != new.temperature_slot
+                    || old.heating != new.heating
+                    || old.cooling != new.cooling
+                    || old.envelope != new.envelope
+                {
+                    return Err(MetricsError::IncompatiblePlan(format!(
+                        "zone metrics input slots changed for zone '{}'",
+                        old.zone_key
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 }
@@ -997,6 +1256,8 @@ pub struct MetricsPlanSnapshot {
     pub grid_power_slot: usize,
     pub pv_power_slot: Option<usize>,
     pub end_use_columns: Vec<(String, usize)>,
+    /// The legacy building-level setpoint chain, scored only on single-zone
+    /// runs (multi-zone runs score conditioned zones with setpoint columns).
     pub setpoints: Option<MetricsSetpointSnapshot>,
     pub window_solar_w_slot: Option<usize>,
     pub infiltration_w_slot: Option<usize>,
@@ -1013,6 +1274,8 @@ pub struct MetricsPlanSnapshot {
     pub hvac_heating_kw_slot: Option<usize>,
     pub hvac_cooling_kw_slot: Option<usize>,
     pub battery_kw_slot: Option<usize>,
+    /// Resolved per-zone inputs and area weights, empty for single-zone runs.
+    pub zone_inputs: Vec<ZoneMetricInputs>,
 }
 
 /// The setpoint inputs' resolved slots, as part of [`MetricsPlanSnapshot`].
@@ -1074,9 +1337,15 @@ pub struct MetricsAccumulatorsSnapshot {
     pub battery_energy_in_j: f64,
     pub battery_energy_out_j: f64,
     pub total_row_count: u64,
+    /// Rows where at least one scored setpoint chain/axis carried partial
+    /// (valid but non-finite) telemetry; counted once per row. Scored chains
+    /// are the single-zone building-level chain when present, or multi-zone
+    /// conditioned zones with declared setpoint columns only.
     pub setpoint_partial_row_count: u64,
     pub saw_setpoint_value: bool,
     pub nan_step_count: u64,
+    /// Per-zone accumulators, parallel to the plan's `zone_inputs`.
+    pub zone_accumulators: Vec<ZoneMetricAccumulatorSnapshot>,
 }
 
 /// The rolling peak buffer's ring state, as part of
@@ -1198,6 +1467,60 @@ impl MetricsSnapshot {
                 )));
             }
         }
+        for (i, zone) in restored.zone_accumulators.iter().enumerate() {
+            for (field, value) in [
+                ("sum_temp_c", zone.sum_temp_c),
+                ("comfort_step_count", zone.comfort_step_count),
+                ("unmet_step_count", zone.unmet_step_count),
+                ("unmet_heating_step_count", zone.unmet_heating_step_count),
+                ("unmet_cooling_step_count", zone.unmet_cooling_step_count),
+                ("envelope_window_solar_j", zone.envelope_window_solar_j),
+                ("envelope_wall_j", zone.envelope_wall_j),
+                ("envelope_floor_j", zone.envelope_floor_j),
+                ("envelope_roof_j", zone.envelope_roof_j),
+                ("envelope_window_j", zone.envelope_window_j),
+                ("envelope_internal_mass_j", zone.envelope_internal_mass_j),
+                ("envelope_infiltration_j", zone.envelope_infiltration_j),
+                ("envelope_ventilation_j", zone.envelope_ventilation_j),
+                ("envelope_interior_lwr_j", zone.envelope_interior_lwr_j),
+                ("envelope_internal_gains_j", zone.envelope_internal_gains_j),
+                ("envelope_hvac_heating_j", zone.envelope_hvac_heating_j),
+                ("envelope_hvac_cooling_j", zone.envelope_hvac_cooling_j),
+                (
+                    "envelope_interzone_partition_j",
+                    zone.envelope_interzone_partition_j,
+                ),
+                (
+                    "envelope_interzone_sensible_j",
+                    zone.envelope_interzone_sensible_j,
+                ),
+            ] {
+                if !value.is_finite() {
+                    return Err(MetricsError::Snapshot(format!(
+                        "zone_accumulators[{i}].{field} is not finite: {value}"
+                    )));
+                }
+            }
+            for (field, value) in [
+                ("min_temp_c", zone.min_temp_c),
+                ("max_temp_c", zone.max_temp_c),
+            ] {
+                if value.is_some_and(|value| !value.is_finite()) {
+                    return Err(MetricsError::Snapshot(format!(
+                        "zone_accumulators[{i}].{field} is not finite"
+                    )));
+                }
+            }
+            if zone
+                .min_temp_c
+                .zip(zone.max_temp_c)
+                .is_some_and(|(min, max)| min > max)
+            {
+                return Err(MetricsError::Snapshot(format!(
+                    "zone_accumulators[{i}] minimum temperature exceeds maximum"
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -1222,6 +1545,7 @@ pub struct MetricsCalculator {
     end_use_bindings: Vec<(usize, usize)>,
     comfort_step_count: f64,
     unmet_step_count: f64,
+    zone_accumulators: Vec<ZoneMetricAccumulatorSnapshot>,
     rolling_peak: RollingPeakBuffer,
 
     // Envelope component load accumulators [W -> J over the step]
@@ -1408,6 +1732,14 @@ impl MetricsCalculator {
         let rolling_peak = RollingPeakBuffer::new(timestep_h);
 
         let has_envelope_columns = plan.has_envelope_columns();
+        let zone_accumulators: Vec<ZoneMetricAccumulatorSnapshot> = plan
+            .zone_inputs
+            .iter()
+            .map(|zone| ZoneMetricAccumulatorSnapshot {
+                zone_key: zone.zone_key.clone(),
+                ..ZoneMetricAccumulatorSnapshot::default()
+            })
+            .collect();
 
         Ok(Self {
             timestep_h,
@@ -1426,6 +1758,7 @@ impl MetricsCalculator {
             end_use_bindings,
             comfort_step_count: 0.0,
             unmet_step_count: 0.0,
+            zone_accumulators,
             rolling_peak,
             envelope_window_solar_j: 0.0,
             envelope_opaque_conduction_j: 0.0,
@@ -1520,6 +1853,7 @@ impl MetricsCalculator {
                 setpoint_partial_row_count: self.setpoint_partial_row_count,
                 saw_setpoint_value: self.saw_setpoint_value,
                 nan_step_count: self.nan_step_count,
+                zone_accumulators: self.zone_accumulators.clone(),
             },
         }
     }
@@ -1553,6 +1887,47 @@ impl MetricsCalculator {
         }
         snapshot.validate_finite()?;
         let restored = &snapshot.accumulators;
+        if restored.zone_accumulators.len() != self.zone_accumulators.len() {
+            return Err(MetricsError::Snapshot(format!(
+                "the checkpoint's zone accumulators hold {} entries, this run's plan has {} zone inputs",
+                restored.zone_accumulators.len(),
+                self.zone_accumulators.len()
+            )));
+        }
+        for (i, zone) in restored.zone_accumulators.iter().enumerate() {
+            let expected_key = &self.plan.zone_inputs[i].zone_key;
+            if zone.zone_key != *expected_key {
+                return Err(MetricsError::Snapshot(format!(
+                    "zone_accumulators[{i}] names zone '{}', expected '{expected_key}'",
+                    zone.zone_key
+                )));
+            }
+            if zone.temp_count > restored.total_row_count {
+                return Err(MetricsError::Snapshot(format!(
+                    "zone_accumulators[{i}] temp_count {} exceeds total row count {}",
+                    zone.temp_count, restored.total_row_count
+                )));
+            }
+            let configured_steps = zone.comfort_step_count + zone.unmet_step_count;
+            if zone.comfort_step_count < 0.0
+                || zone.unmet_step_count < 0.0
+                || zone.unmet_heating_step_count < 0.0
+                || zone.unmet_cooling_step_count < 0.0
+                || configured_steps > restored.total_row_count as f64
+            {
+                return Err(MetricsError::Snapshot(format!(
+                    "zone_accumulators[{i}] step counts do not fit {} rows",
+                    restored.total_row_count
+                )));
+            }
+            if zone.unmet_heating_step_count > zone.unmet_step_count
+                || zone.unmet_cooling_step_count > zone.unmet_step_count
+            {
+                return Err(MetricsError::Snapshot(format!(
+                    "zone_accumulators[{i}] unmet heating/cooling counts exceed the zone's unmet total"
+                )));
+            }
+        }
         let ring_len = self.rolling_peak.buffer.len();
         if restored.rolling_peak.buffer.len() != ring_len {
             return Err(MetricsError::Snapshot(format!(
@@ -1690,6 +2065,8 @@ impl MetricsCalculator {
         self.setpoint_partial_row_count = restored.setpoint_partial_row_count;
         self.saw_setpoint_value = restored.saw_setpoint_value;
         self.nan_step_count = restored.nan_step_count;
+        self.zone_accumulators
+            .clone_from(&restored.zone_accumulators);
         Ok(())
     }
 
@@ -1837,6 +2214,7 @@ impl MetricsCalculator {
     /// build profile: a NaN power value contaminated the totals.
     fn accumulate(&mut self, values: &RowView<'_>) -> Result<(), MetricsError> {
         self.total_row_count += 1;
+        let mut partial_row = false;
 
         // The row plan's producer slots hold the reporting unit of their
         // column; each read converts to SI once here (the run feed's
@@ -1915,7 +2293,9 @@ impl MetricsCalculator {
             }
         }
 
-        if let Some(inputs) = &self.plan.setpoints {
+        if self.plan.zone_inputs.is_empty()
+            && let Some(inputs) = &self.plan.setpoints
+        {
             let heating_runtime = read_axis_slot(values, inputs.heating.runtime_slot);
             let heating_scheduled = read_axis_slot(values, inputs.heating.scheduled_slot);
             let cooling_runtime = read_axis_slot(values, inputs.cooling.runtime_slot);
@@ -1935,9 +2315,7 @@ impl MetricsCalculator {
                 cooling_scheduled,
                 COOLING_DISABLED_SETPOINT_C,
             );
-            if heating_partial || cooling_partial {
-                self.setpoint_partial_row_count += 1;
-            }
+            partial_row |= heating_partial || cooling_partial;
 
             if let SlotValue::Finite(indoor_c) = values.slot(inputs.zone_temperature_slot) {
                 let evaluation =
@@ -1950,6 +2328,128 @@ impl MetricsCalculator {
                     }
                 }
             }
+        }
+
+        // Per-zone metrics accumulation on multi-zone plans.
+        for (zone, accumulator) in self
+            .plan
+            .zone_inputs
+            .iter()
+            .zip(self.zone_accumulators.iter_mut())
+        {
+            if let SlotValue::Finite(temp_c) = values.slot(zone.temperature_slot) {
+                accumulator.sum_temp_c += temp_c;
+                accumulator.temp_count += 1;
+                accumulator.min_temp_c = Some(
+                    accumulator
+                        .min_temp_c
+                        .map_or(temp_c, |current| current.min(temp_c)),
+                );
+                accumulator.max_temp_c = Some(
+                    accumulator
+                        .max_temp_c
+                        .map_or(temp_c, |current| current.max(temp_c)),
+                );
+            }
+            if zone.is_conditioned && zone_has_setpoint_columns(zone) {
+                let heating_runtime = read_axis_slot(values, zone.heating.runtime_slot);
+                let heating_scheduled = read_axis_slot(values, zone.heating.scheduled_slot);
+                let cooling_runtime = read_axis_slot(values, zone.cooling.runtime_slot);
+                let cooling_scheduled = read_axis_slot(values, zone.cooling.scheduled_slot);
+                accumulator.saw_setpoint_value |= is_finite_slot(heating_runtime)
+                    || is_finite_slot(heating_scheduled)
+                    || is_finite_slot(cooling_runtime)
+                    || is_finite_slot(cooling_scheduled);
+                let (heating_c, heating_partial) = effective_axis_setpoint(
+                    heating_runtime,
+                    heating_scheduled,
+                    HEATING_DISABLED_SETPOINT_C,
+                );
+                let (cooling_c, cooling_partial) = effective_axis_setpoint(
+                    cooling_runtime,
+                    cooling_scheduled,
+                    COOLING_DISABLED_SETPOINT_C,
+                );
+                partial_row |= heating_partial || cooling_partial;
+                if let SlotValue::Finite(temp_c) = values.slot(zone.temperature_slot) {
+                    let evaluation =
+                        evaluate_setpoint_band(temp_c, zone.deadband_c, heating_c, cooling_c);
+                    if evaluation.unmet_load_c.is_some() {
+                        if evaluation.is_comfortable {
+                            accumulator.comfort_step_count += 1.0;
+                        } else {
+                            accumulator.unmet_step_count += 1.0;
+                            let half_band = zone.deadband_c / 2.0;
+                            if heating_c.is_some_and(|heating| temp_c < heating - half_band) {
+                                accumulator.unmet_heating_step_count += 1.0;
+                            }
+                            if cooling_c.is_some_and(|cooling| temp_c > cooling + half_band) {
+                                accumulator.unmet_cooling_step_count += 1.0;
+                            }
+                        }
+                    }
+                }
+            }
+            let dt = self.timestep_s;
+            let accumulate_slot = |slot: Option<usize>, target: &mut f64| {
+                if let Some(slot) = slot
+                    && let Some(value) = values.finite(slot)
+                {
+                    *target += value * dt;
+                }
+            };
+            let envelope = zone.envelope;
+            accumulate_slot(
+                envelope.window_solar,
+                &mut accumulator.envelope_window_solar_j,
+            );
+            accumulate_slot(envelope.wall, &mut accumulator.envelope_wall_j);
+            accumulate_slot(envelope.floor, &mut accumulator.envelope_floor_j);
+            accumulate_slot(envelope.roof, &mut accumulator.envelope_roof_j);
+            accumulate_slot(envelope.window, &mut accumulator.envelope_window_j);
+            accumulate_slot(
+                envelope.internal_mass,
+                &mut accumulator.envelope_internal_mass_j,
+            );
+            accumulate_slot(
+                envelope.infiltration,
+                &mut accumulator.envelope_infiltration_j,
+            );
+            accumulate_slot(
+                envelope.forced_ventilation,
+                &mut accumulator.envelope_ventilation_j,
+            );
+            accumulate_slot(
+                envelope.natural_ventilation,
+                &mut accumulator.envelope_ventilation_j,
+            );
+            accumulate_slot(
+                envelope.interior_lwr,
+                &mut accumulator.envelope_interior_lwr_j,
+            );
+            accumulate_slot(
+                envelope.internal_gains,
+                &mut accumulator.envelope_internal_gains_j,
+            );
+            accumulate_slot(
+                envelope.hvac_heating,
+                &mut accumulator.envelope_hvac_heating_j,
+            );
+            accumulate_slot(
+                envelope.hvac_cooling,
+                &mut accumulator.envelope_hvac_cooling_j,
+            );
+            accumulate_slot(
+                envelope.interzone_partition,
+                &mut accumulator.envelope_interzone_partition_j,
+            );
+            accumulate_slot(
+                envelope.interzone_sensible,
+                &mut accumulator.envelope_interzone_sensible_j,
+            );
+        }
+        if partial_row {
+            self.setpoint_partial_row_count += 1;
         }
 
         // Envelope component loads [W → J over the step].
@@ -2132,7 +2632,15 @@ impl MetricsCalculator {
             }
         });
 
-        let rows_with_partial_setpoint_data_fraction = self.plan.setpoints.as_ref().map(|_| {
+        let has_scored_setpoint_surface = if self.plan.zone_inputs.is_empty() {
+            self.plan.setpoints.is_some()
+        } else {
+            self.plan
+                .zone_inputs
+                .iter()
+                .any(|zone| zone.is_conditioned && zone_has_setpoint_columns(zone))
+        };
+        let rows_with_partial_setpoint_data_fraction = has_scored_setpoint_surface.then(|| {
             if self.total_row_count > 0 {
                 self.setpoint_partial_row_count as f64 / self.total_row_count as f64
             } else {
@@ -2308,6 +2816,133 @@ impl MetricsCalculator {
         );
         let hvac_cooling_seasonal_eer = hvac_cooling_cop.map(|cop| cop * BTU_PER_HR_PER_W);
 
+        // Per-zone metrics for multi-zone plans. Single-zone plans carry no
+        // zone inputs, leaving the legacy map empty and the legacy comfort
+        // and unmet fields untouched.
+        let mut zone_metrics: BTreeMap<String, ZoneMetrics> = BTreeMap::new();
+        let mut worst_zone_unmet_load_hours: Option<f64> = None;
+        let mut summary_comfort: Option<f64> = None;
+        let mut summary_unmet: Option<f64> = None;
+        if !self.plan.zone_inputs.is_empty() {
+            let mut eligible_area = 0.0;
+            let mut weighted_comfort = 0.0;
+            let mut weighted_unmet = 0.0;
+            let mut eligible_zones = 0usize;
+            let mut worst: Option<f64> = None;
+            for (zone, accumulator) in self.plan.zone_inputs.iter().zip(&self.zone_accumulators) {
+                let (mean_temp_c, min_temp_c, max_temp_c) = if accumulator.temp_count > 0 {
+                    let mean = accumulator.sum_temp_c / accumulator.temp_count as f64;
+                    (
+                        Some(mean),
+                        Some(accumulator.min_temp_c.unwrap_or(mean)),
+                        Some(accumulator.max_temp_c.unwrap_or(mean)),
+                    )
+                } else {
+                    (None, None, None)
+                };
+                let score_comfort = zone.is_conditioned
+                    && zone_has_setpoint_columns(zone)
+                    && accumulator.saw_setpoint_value;
+                let comfort_hours =
+                    score_comfort.then_some(accumulator.comfort_step_count * self.timestep_h);
+                let unmet_load_hours =
+                    score_comfort.then_some(accumulator.unmet_step_count * self.timestep_h);
+                let unmet_heating_hours =
+                    score_comfort.then_some(accumulator.unmet_heating_step_count * self.timestep_h);
+                let unmet_cooling_hours =
+                    score_comfort.then_some(accumulator.unmet_cooling_step_count * self.timestep_h);
+                let has_envelope_columns = [
+                    zone.envelope.window_solar,
+                    zone.envelope.wall,
+                    zone.envelope.floor,
+                    zone.envelope.roof,
+                    zone.envelope.window,
+                    zone.envelope.internal_mass,
+                    zone.envelope.infiltration,
+                    zone.envelope.forced_ventilation,
+                    zone.envelope.natural_ventilation,
+                    zone.envelope.interior_lwr,
+                    zone.envelope.internal_gains,
+                    zone.envelope.hvac_heating,
+                    zone.envelope.hvac_cooling,
+                    zone.envelope.interzone_partition,
+                    zone.envelope.interzone_sensible,
+                ]
+                .iter()
+                .any(Option::is_some);
+                let kwh = |j: f64| Energy::new::<joule_marker>(j).get::<kilowatt_hour_marker>();
+                let envelope_loads_kwh = has_envelope_columns.then(|| ZoneEnvelopeLoadsKwh {
+                    window_solar_kwh: kwh(accumulator.envelope_window_solar_j),
+                    window_conduction_kwh: kwh(accumulator.envelope_window_j),
+                    opaque_conduction_kwh: kwh(accumulator.envelope_wall_j
+                        + accumulator.envelope_floor_j
+                        + accumulator.envelope_roof_j),
+                    interior_lwr_kwh: kwh(accumulator.envelope_interior_lwr_j),
+                    infiltration_kwh: kwh(accumulator.envelope_infiltration_j),
+                    ventilation_kwh: kwh(accumulator.envelope_ventilation_j),
+                    hvac_heating_kwh: kwh(accumulator.envelope_hvac_heating_j),
+                    hvac_cooling_kwh: kwh(accumulator.envelope_hvac_cooling_j),
+                    internal_gains_kwh: kwh(accumulator.envelope_internal_gains_j),
+                    internal_mass_kwh: kwh(accumulator.envelope_internal_mass_j),
+                    interzone_partition_kwh: kwh(accumulator.envelope_interzone_partition_j),
+                    interzone_sensible_kwh: kwh(accumulator.envelope_interzone_sensible_j),
+                });
+                if zone.is_conditioned && comfort_hours.is_some() && unmet_load_hours.is_some() {
+                    if !zone.floor_area_m2.is_finite() || zone.floor_area_m2 < 0.0 {
+                        return Err(MetricsError::InvalidEligibleArea(format!(
+                            "zone '{}' has invalid eligible floor area {}",
+                            zone.zone_key, zone.floor_area_m2
+                        )));
+                    }
+                    eligible_area += zone.floor_area_m2;
+                    weighted_comfort += zone.floor_area_m2 * comfort_hours.unwrap_or(0.0);
+                    weighted_unmet += zone.floor_area_m2 * unmet_load_hours.unwrap_or(0.0);
+                    eligible_zones += 1;
+                    let unmet = unmet_load_hours.unwrap_or(0.0);
+                    worst = Some(worst.map_or(unmet, |current: f64| current.max(unmet)));
+                }
+                zone_metrics.insert(
+                    zone.zone_key.clone(),
+                    ZoneMetrics {
+                        zone_key: zone.zone_key.clone(),
+                        display_name: zone.display_name.clone(),
+                        floor_area_m2: zone.floor_area_m2,
+                        is_conditioned: zone.is_conditioned,
+                        served_by_hvac: zone.served_by_hvac,
+                        mean_temp_c,
+                        min_temp_c,
+                        max_temp_c,
+                        comfort_hours,
+                        unmet_load_hours,
+                        unmet_heating_hours,
+                        unmet_cooling_hours,
+                        envelope_loads_kwh,
+                    },
+                );
+            }
+            if eligible_zones > 0 {
+                if !eligible_area.is_finite() || eligible_area <= 0.0 {
+                    return Err(MetricsError::InvalidEligibleArea(format!(
+                        "total eligible conditioned floor area must be positive, got {eligible_area}"
+                    )));
+                }
+                summary_comfort = Some(weighted_comfort / eligible_area);
+                summary_unmet = Some(weighted_unmet / eligible_area);
+                worst_zone_unmet_load_hours = worst;
+            }
+        }
+
+        let final_comfort_hours = if self.plan.zone_inputs.is_empty() {
+            self.setpoint_metric(self.comfort_step_count)
+        } else {
+            summary_comfort
+        };
+        let final_unmet_load_hours = if self.plan.zone_inputs.is_empty() {
+            self.setpoint_metric(self.unmet_step_count)
+        } else {
+            summary_unmet
+        };
+
         Ok(FullSimulationMetrics {
             metrics: SimulationMetrics {
                 total_energy_kwh: TotalEnergyKwh {
@@ -2332,8 +2967,8 @@ impl MetricsCalculator {
                     per_end_use: peak_by_end_use_kw,
                     rolling: self.rolling_peak.finish(),
                 },
-                comfort_hours: self.setpoint_metric(self.comfort_step_count),
-                unmet_load_hours: self.setpoint_metric(self.unmet_step_count),
+                comfort_hours: final_comfort_hours,
+                unmet_load_hours: final_unmet_load_hours,
                 renewable_energy_fraction,
                 grid_interaction_metrics: GridInteractionMetrics {
                     peak_import_kw: Unit::Kilowatt.from_si(self.peak_import_w.max(0.0)),
@@ -2393,6 +3028,8 @@ impl MetricsCalculator {
                 coverage,
                 nan_step_count,
                 metrics_reliability,
+                zone_metrics,
+                worst_zone_unmet_load_hours,
             },
             gas_energy,
         })
@@ -2491,7 +3128,18 @@ fn naive_local_clock(local_ms: i64) -> String {
 /// A table the run itself recorded therefore scores the run's metrics on
 /// bits. The seasonal COP guard thresholds default to
 /// [`HvacCopGuards::default`]; a caller overriding them uses
-/// [`metrics_from_table_with_guards`].
+/// [`metrics_from_table_with_guards`]. Multi-zone tables also read the
+/// catalogue's roster-frozen zone conditioning, floor-area, HVAC-service and
+/// setpoint-axis metadata; a multi-zone catalogue without that metadata is refused rather
+/// than silently scored through the legacy single-zone summary. Multi-zone
+/// scoring also requires every modelled zone's `Temperature - {label} (C)`
+/// column (emitted from verbosity 2) and, for each conditioned zone with a
+/// declared setpoint axis, at least one scheduled or runtime setpoint column
+/// for that axis (the per-zone setpoint columns are emitted from verbosity
+/// 7); a missing required column returns
+/// [`MetricsError::MissingRequiredColumn`] naming the zone, label, and
+/// minimum verbosity. A verbosity-7 report carries every required column and
+/// scores bit-identically to the in-run metrics.
 ///
 /// # Errors
 ///
@@ -2682,10 +3330,17 @@ pub fn metrics_from_table_with_guards(
         .iter()
         .map(|&index| schema.field(index).name().clone())
         .collect();
-    let plan = MetricsInputPlan::build_from_names(
+    if catalogue.is_multi_zone() && catalogue.zone_metric_specs().is_empty() {
+        return Err(MetricsError::MissingRequiredColumn(
+            "multi-zone zone metadata (conditioning, floor area, HVAC service, and setpoint axes)"
+                .to_string(),
+        ));
+    }
+    let plan = MetricsInputPlan::build_from_names_with_zones(
         &names,
         setpoint_deadband_c,
         catalogue.equipment_end_uses(),
+        catalogue.zone_metric_specs(),
     )?;
     let mut calculator = MetricsCalculator::for_coverage_year_with_guards(
         plan,
@@ -2733,6 +3388,147 @@ pub fn metrics_from_table_with_guards(
         }
     }
     calculator.finish()
+}
+
+/// Whether a resolved zone input carries at least one per-zone setpoint
+/// column (scheduled or runtime, heating or cooling).
+fn zone_has_setpoint_columns(zone: &ZoneMetricInputs) -> bool {
+    zone.heating.scheduled_slot.is_some()
+        || zone.heating.runtime_slot.is_some()
+        || zone.cooling.scheduled_slot.is_some()
+        || zone.cooling.runtime_slot.is_some()
+}
+
+/// Resolves each multi-zone metric input's columns against the producer
+/// surface. Missing per-zone temperature (emitted from verbosity 2) or
+/// required setpoint telemetry (emitted from verbosity 7) for an eligible
+/// zone is a typed plan error naming the zone, label, and minimum verbosity
+/// rather than a silent zero.
+fn build_zone_metric_inputs(
+    available: &[String],
+    zones: &[ZoneMetricSpec],
+    deadband_c: f64,
+) -> Result<Vec<ZoneMetricInputs>, MetricsError> {
+    let mut inputs = Vec::with_capacity(zones.len());
+    for zone in zones {
+        let label = &zone.display_name;
+        let temperature_slot = required_slot(available, &format!("Temperature - {label} (C)"))
+            .map_err(|_| {
+                MetricsError::MissingRequiredColumn(format!(
+                    "per-zone temperature for zone '{}' (Temperature - {label} (C), emitted from verbosity 2)",
+                    zone.zone_key
+                ))
+            })?;
+        let heating = AxisSetpointSnapshot {
+            scheduled_slot: optional_slot(
+                available,
+                &[&format!("Scheduled Heating Setpoint - {label} (C)")],
+            )?,
+            runtime_slot: optional_slot(
+                available,
+                &[&format!("Runtime Heating Setpoint - {label} (C)")],
+            )?,
+        };
+        let cooling = AxisSetpointSnapshot {
+            scheduled_slot: optional_slot(
+                available,
+                &[&format!("Scheduled Cooling Setpoint - {label} (C)")],
+            )?,
+            runtime_slot: optional_slot(
+                available,
+                &[&format!("Runtime Cooling Setpoint - {label} (C)")],
+            )?,
+        };
+        let envelope = ZoneEnvelopeSlots {
+            window_solar: optional_slot(
+                available,
+                &[&format!("Window Transmitted Solar Gain - {label} (W)")],
+            )?,
+            wall: optional_slot(available, &[&format!("Wall Heat Gain - {label} (W)")])?,
+            floor: optional_slot(available, &[&format!("Floor Heat Gain - {label} (W)")])?,
+            roof: optional_slot(available, &[&format!("Roof Heat Gain - {label} (W)")])?,
+            window: optional_slot(available, &[&format!("Window Heat Gain - {label} (W)")])?,
+            internal_mass: optional_slot(
+                available,
+                &[&format!("Internal Mass Heat Gain - {label} (W)")],
+            )?,
+            infiltration: optional_slot(
+                available,
+                &[&format!("Infiltration Heat Gain - {label} (W)")],
+            )?,
+            forced_ventilation: optional_slot(
+                available,
+                &[&format!("Forced Ventilation Heat Gain - {label} (W)")],
+            )?,
+            natural_ventilation: optional_slot(
+                available,
+                &[&format!("Natural Ventilation Heat Gain - {label} (W)")],
+            )?,
+            interior_lwr: optional_slot(
+                available,
+                &[&format!("Interior LWR Exchange - {label} (W)")],
+            )?,
+            internal_gains: optional_slot(
+                available,
+                &[&format!("Internal Heat Gain - {label} (W)")],
+            )?,
+            hvac_heating: optional_slot(
+                available,
+                &[&format!("HVAC Heating Delivered - {label} (W)")],
+            )?,
+            hvac_cooling: optional_slot(
+                available,
+                &[&format!("HVAC Cooling Delivered - {label} (W)")],
+            )?,
+            interzone_partition: optional_slot(
+                available,
+                &[&format!("Interzone Partition Heat Gain - {label} (W)")],
+            )?,
+            interzone_sensible: optional_slot(
+                available,
+                &[&format!("Interzone Sensible Heat Gain - {label} (W)")],
+            )?,
+        };
+        // Each declared axis is required independently. Accepting whichever
+        // axis survives a report projection would silently score a dual-axis
+        // zone against an incomplete band.
+        for (axis, required, scheduled, runtime) in [
+            (
+                "heating",
+                zone.has_heating_setpoint,
+                heating.scheduled_slot,
+                heating.runtime_slot,
+            ),
+            (
+                "cooling",
+                zone.has_cooling_setpoint,
+                cooling.scheduled_slot,
+                cooling.runtime_slot,
+            ),
+        ] {
+            if zone.is_conditioned && required && scheduled.is_none() && runtime.is_none() {
+                return Err(MetricsError::MissingRequiredColumn(format!(
+                    "per-zone {axis} setpoint for conditioned zone '{}' (no scheduled or runtime {axis} setpoint column for label '{label}'; emitted from verbosity 7)",
+                    zone.zone_key
+                )));
+            }
+        }
+        inputs.push(ZoneMetricInputs {
+            zone_key: zone.zone_key.clone(),
+            display_name: zone.display_name.clone(),
+            zone_id: zone.zone_id,
+            floor_area_m2: zone.floor_area_m2,
+            is_conditioned: zone.is_conditioned,
+            served_by_hvac: zone.served_by_hvac,
+            deadband_c,
+            temperature_slot,
+            heating,
+            cooling,
+            envelope,
+        });
+    }
+    inputs.sort_by_key(|input| input.zone_id);
+    Ok(inputs)
 }
 
 fn discover_end_use_slots(
@@ -3558,6 +4354,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let schema = crate::build_schema_for_specs(&specs, 1, &[]);
         let result = plan_for(&schema, &test_config(None));
@@ -6450,5 +7247,709 @@ mod tests {
             mutate(&mut bad);
             assert_snapshot_refused(&mut source, &bad, "non-finite");
         }
+    }
+
+    fn zone_metric_test_specs() -> Vec<ZoneMetricSpec> {
+        vec![
+            ZoneMetricSpec {
+                zone_key: "living".to_string(),
+                display_name: "Living".to_string(),
+                zone_id: ZoneId(1),
+                floor_area_m2: 100.0,
+                is_conditioned: true,
+                served_by_hvac: true,
+                has_heating_setpoint: true,
+                has_cooling_setpoint: true,
+            },
+            ZoneMetricSpec {
+                zone_key: "study".to_string(),
+                display_name: "Study".to_string(),
+                zone_id: ZoneId(2),
+                floor_area_m2: 50.0,
+                is_conditioned: true,
+                served_by_hvac: false,
+                has_heating_setpoint: true,
+                has_cooling_setpoint: true,
+            },
+            ZoneMetricSpec {
+                zone_key: "sunroom".to_string(),
+                display_name: "Sunroom".to_string(),
+                zone_id: ZoneId(3),
+                floor_area_m2: 25.0,
+                is_conditioned: false,
+                served_by_hvac: false,
+                has_heating_setpoint: false,
+                has_cooling_setpoint: false,
+            },
+        ]
+    }
+
+    fn zone_metric_test_columns() -> Vec<&'static str> {
+        vec![
+            TOTAL_ELECTRIC_POWER_KW,
+            "Temperature - Living (C)",
+            "Temperature - Study (C)",
+            "Temperature - Sunroom (C)",
+            "Scheduled Heating Setpoint - Living (C)",
+            "Scheduled Cooling Setpoint - Living (C)",
+            "Scheduled Heating Setpoint - Study (C)",
+            "Scheduled Cooling Setpoint - Study (C)",
+            "Scheduled Heating Setpoint - Sunroom (C)",
+            "Scheduled Cooling Setpoint - Sunroom (C)",
+            "Wall Heat Gain - Living (W)",
+        ]
+    }
+
+    fn zone_metric_calculator(specs: &[ZoneMetricSpec]) -> MetricsCalculator {
+        let available: Vec<String> = zone_metric_test_columns()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        let plan = MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], specs)
+            .expect("zone metrics plan builds");
+        let config = test_config(Some(0.0));
+        MetricsCalculator::new(plan, 3600, &config).expect("calculator builds")
+    }
+
+    #[test]
+    fn secondary_zone_partial_setpoint_counts_the_row_once() {
+        let specs = zone_metric_test_specs();
+        let mut calculator = zone_metric_calculator(&specs);
+        let row = |study_heat: f64| {
+            vec![
+                0.0,
+                21.0,
+                22.0,
+                f64::NAN,
+                20.0,
+                24.0,
+                study_heat,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+            ]
+        };
+        calculator.accumulate_row(&row(20.0)).unwrap();
+        calculator.accumulate_row(&row(f64::NAN)).unwrap();
+        let snapshot = calculator.snapshot();
+        assert_eq!(snapshot.accumulators.setpoint_partial_row_count, 1);
+        let metrics = calculator.finish().unwrap();
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.5));
+        let study = metrics.zone_metrics.get("study").expect("study metrics");
+        assert_eq!(study.comfort_hours, Some(2.0));
+        assert_eq!(study.unmet_load_hours, Some(0.0));
+    }
+
+    #[test]
+    fn multi_zone_ignores_legacy_partial_rows_and_counts_zone_partial_rows() {
+        let specs = zone_metric_test_specs();
+        let mut available: Vec<String> = vec![
+            TOTAL_ELECTRIC_POWER_KW.to_string(),
+            INDOOR_TEMPERATURE_C.to_string(),
+            SCHEDULED_HEATING_SETPOINT_COL.to_string(),
+            SCHEDULED_COOLING_SETPOINT_COL.to_string(),
+        ];
+        available.extend(zone_metric_test_columns().into_iter().map(str::to_string));
+        let plan =
+            MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                .expect("mixed plan builds");
+        let mut calculator =
+            MetricsCalculator::new(plan, 3600, &test_config(Some(0.0))).expect("calculator builds");
+        let mut row = vec![0.0; available.len()];
+        // Slot 0 total power, 1 indoor temp, 2 legacy heating, 3 legacy cooling.
+        row[0] = 1.0;
+        row[1] = 21.0;
+        row[2] = f64::NAN;
+        row[3] = 24.0;
+        // Offset 4 holds the zone metric columns.
+        row[4] = 0.0;
+        row[5] = 21.0;
+        row[6] = 22.0;
+        row[7] = f64::NAN;
+        row[8] = 20.0;
+        row[9] = 24.0;
+        row[10] = 20.0;
+        row[11] = 24.0;
+        calculator.accumulate_row(&row).unwrap();
+        assert_eq!(
+            calculator
+                .snapshot()
+                .accumulators
+                .setpoint_partial_row_count,
+            0,
+            "a multi-zone plan ignores the legacy building-level chain entirely"
+        );
+
+        let mut zone_partial = vec![0.0; available.len()];
+        zone_partial[0] = 1.0;
+        zone_partial[1] = 21.0;
+        zone_partial[2] = 20.0;
+        zone_partial[3] = 24.0;
+        zone_partial[4] = 0.0;
+        zone_partial[5] = 21.0;
+        zone_partial[6] = 22.0;
+        zone_partial[7] = 20.0;
+        zone_partial[8] = 20.0;
+        zone_partial[9] = 24.0;
+        zone_partial[10] = f64::NAN;
+        zone_partial[11] = 24.0;
+        calculator.accumulate_row(&zone_partial).unwrap();
+        assert_eq!(
+            calculator
+                .snapshot()
+                .accumulators
+                .setpoint_partial_row_count,
+            1,
+            "a multi-zone row with a partial conditioned-zone axis counts once"
+        );
+        let metrics = calculator.finish().unwrap();
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.5));
+    }
+
+    #[test]
+    fn zone_setpoint_column_shapes_match_finish_scoring() {
+        let shapes: [(&str, Vec<&str>, bool, bool, bool); 5] = [
+            (
+                "scheduled",
+                vec![
+                    "Scheduled Heating Setpoint - Living (C)",
+                    "Scheduled Cooling Setpoint - Living (C)",
+                ],
+                true,
+                true,
+                true,
+            ),
+            (
+                "runtime",
+                vec![
+                    "Runtime Heating Setpoint - Living (C)",
+                    "Runtime Cooling Setpoint - Living (C)",
+                ],
+                true,
+                true,
+                true,
+            ),
+            (
+                "heating-only",
+                vec!["Scheduled Heating Setpoint - Living (C)"],
+                true,
+                false,
+                true,
+            ),
+            (
+                "cooling-only",
+                vec!["Runtime Cooling Setpoint - Living (C)"],
+                false,
+                true,
+                true,
+            ),
+            ("none", Vec::new(), false, false, false),
+        ];
+        for (label, extra_columns, has_heating, has_cooling, expected) in shapes {
+            let specs = vec![ZoneMetricSpec {
+                zone_key: "living".to_string(),
+                display_name: "Living".to_string(),
+                zone_id: ZoneId(1),
+                floor_area_m2: 100.0,
+                is_conditioned: true,
+                served_by_hvac: true,
+                has_heating_setpoint: has_heating,
+                has_cooling_setpoint: has_cooling,
+            }];
+            let mut available: Vec<String> = vec![
+                TOTAL_ELECTRIC_POWER_KW.to_string(),
+                "Temperature - Living (C)".to_string(),
+            ];
+            available.extend(extra_columns.into_iter().map(str::to_string));
+            let plan =
+                MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                    .unwrap_or_else(|err| panic!("{label}: the plan builds: {err}"));
+            let zone = &plan.zone_inputs[0];
+            assert_eq!(
+                zone_has_setpoint_columns(zone),
+                expected,
+                "{label}: the shared helper reports whether the zone carries any setpoint slot"
+            );
+            let slots = (
+                zone.temperature_slot,
+                zone.heating.scheduled_slot,
+                zone.heating.runtime_slot,
+                zone.cooling.scheduled_slot,
+                zone.cooling.runtime_slot,
+            );
+            let mut calculator = MetricsCalculator::new(plan, 3600, &test_config(Some(0.0)))
+                .expect("calculator builds");
+            let mut row = vec![0.0; available.len()];
+            row[0] = 1.0;
+            row[slots.0] = 21.0;
+            if let Some(slot) = slots.1.or(slots.2) {
+                row[slot] = 20.0;
+            }
+            if let Some(slot) = slots.3.or(slots.4) {
+                row[slot] = 24.0;
+            }
+            calculator.accumulate_row(&row).expect("row accumulates");
+            let metrics = calculator.finish().expect("metrics finish");
+            let living = metrics.zone_metrics.get("living").expect("living metrics");
+            assert_eq!(
+                living.comfort_hours.is_some(),
+                expected,
+                "{label}: finish scores a conditioned zone exactly when the helper finds setpoint columns"
+            );
+        }
+    }
+
+    #[test]
+    fn null_sentinel_and_unconditioned_zone_setpoints_are_not_partial() {
+        let specs = zone_metric_test_specs();
+        let mut calculator = zone_metric_calculator(&specs);
+        accumulate_row_opt(
+            &mut calculator,
+            &[
+                Some(0.0),
+                Some(21.0),
+                Some(22.0),
+                Some(50.0),
+                Some(HEATING_DISABLED_SETPOINT_C),
+                Some(COOLING_DISABLED_SETPOINT_C),
+                None,
+                Some(24.0),
+                Some(f64::NAN),
+                Some(f64::NAN),
+                Some(0.0),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            calculator
+                .snapshot()
+                .accumulators
+                .setpoint_partial_row_count,
+            0
+        );
+        let metrics = calculator.finish().unwrap();
+        assert_eq!(metrics.rows_with_partial_setpoint_data_fraction, Some(0.0));
+    }
+
+    #[test]
+    fn partial_setpoint_fraction_presence_follows_scored_setpoint_surfaces() {
+        // Per-zone only (no legacy setpoint columns): configured -> Some(0.0).
+        let specs = zone_metric_test_specs();
+        let mut zoned = zone_metric_calculator(&specs);
+        zoned
+            .accumulate_row(&[
+                0.0,
+                21.0,
+                22.0,
+                50.0,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+            ])
+            .unwrap();
+        assert_eq!(
+            zoned
+                .finish()
+                .unwrap()
+                .rows_with_partial_setpoint_data_fraction,
+            Some(0.0)
+        );
+
+        // No scored setpoint surface at all -> None.
+        let schema = schema_from_columns(&[TOTAL_ELECTRIC_POWER_KW, INDOOR_TEMPERATURE_C]);
+        let mut legacy = calc_for(&schema, 3600, &test_config(None));
+        legacy.accumulate_row(&[1.0, 21.0]).unwrap();
+        assert_eq!(
+            legacy
+                .finish()
+                .unwrap()
+                .rows_with_partial_setpoint_data_fraction,
+            None
+        );
+
+        // Unconditioned-zone setpoint columns only -> None.
+        let unconditioned = vec![ZoneMetricSpec {
+            zone_key: "sunroom".to_string(),
+            display_name: "Sunroom".to_string(),
+            zone_id: ZoneId(3),
+            floor_area_m2: 25.0,
+            is_conditioned: false,
+            served_by_hvac: false,
+            has_heating_setpoint: false,
+            has_cooling_setpoint: false,
+        }];
+        let mut only_unconditioned = zone_metric_calculator(&unconditioned);
+        only_unconditioned
+            .accumulate_row(&[
+                0.0,
+                21.0,
+                22.0,
+                50.0,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+            ])
+            .unwrap();
+        assert_eq!(
+            only_unconditioned
+                .finish()
+                .unwrap()
+                .rows_with_partial_setpoint_data_fraction,
+            None
+        );
+    }
+
+    #[test]
+    fn partial_setpoint_snapshot_round_trip_matches_the_continuous_finish() {
+        let specs = zone_metric_test_specs();
+        let mut continuous = zone_metric_calculator(&specs);
+        let mut interrupted = zone_metric_calculator(&specs);
+        let partial_row = [
+            0.0,
+            21.0,
+            22.0,
+            f64::NAN,
+            20.0,
+            24.0,
+            f64::NAN,
+            24.0,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+        ];
+        let clean_row = [
+            0.0,
+            21.0,
+            22.0,
+            f64::NAN,
+            20.0,
+            24.0,
+            20.0,
+            24.0,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+        ];
+        continuous.accumulate_row(&partial_row).unwrap();
+        interrupted.accumulate_row(&partial_row).unwrap();
+        let snapshot = continuous.snapshot();
+        let json = serde_json::to_string(&snapshot).expect("snapshot serializes");
+        let decoded: MetricsSnapshot = serde_json::from_str(&json).expect("snapshot decodes");
+        interrupted
+            .apply_snapshot(&decoded)
+            .expect("snapshot applies");
+        continuous.accumulate_row(&clean_row).unwrap();
+        interrupted.accumulate_row(&clean_row).unwrap();
+        let a = continuous.finish().unwrap();
+        let b = interrupted.finish().unwrap();
+        assert_eq!(
+            serde_json::to_string(&a).expect("metrics encode"),
+            serde_json::to_string(&b).expect("metrics encode")
+        );
+        assert_eq!(a.rows_with_partial_setpoint_data_fraction, Some(0.5));
+    }
+
+    #[test]
+    fn multi_zone_metrics_score_eligible_zones_and_weight_the_summary_by_area() {
+        let specs = zone_metric_test_specs();
+        let mut calculator = zone_metric_calculator(&specs);
+        let rows = [
+            [21.0, 22.0, 50.0],
+            [26.0, 18.0, 51.0],
+            [30.0, 18.0, 52.0],
+            [21.0, 18.0, 53.0],
+        ];
+        for (row_index, [living, study, sunroom]) in rows.into_iter().enumerate() {
+            let row = vec![
+                0.0,
+                living,
+                study,
+                sunroom,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                if row_index == 0 { 1000.0 } else { 0.0 },
+            ];
+            calculator.accumulate_row(&row).expect("row accumulates");
+        }
+        let metrics = calculator.finish().expect("metrics finish");
+        let living = metrics.zone_metrics.get("living").expect("living entry");
+        assert_eq!(living.display_name, "Living");
+        assert_eq!(living.floor_area_m2, 100.0);
+        assert!(living.is_conditioned);
+        assert!(living.served_by_hvac);
+        assert_eq!(living.comfort_hours, Some(2.0));
+        assert_eq!(living.unmet_load_hours, Some(2.0));
+        assert_eq!(living.unmet_heating_hours, Some(0.0));
+        assert_eq!(living.unmet_cooling_hours, Some(2.0));
+        assert_eq!(living.mean_temp_c, Some(24.5));
+        assert_eq!(living.min_temp_c, Some(21.0));
+        assert_eq!(living.max_temp_c, Some(30.0));
+        let living_envelope = living
+            .envelope_loads_kwh
+            .as_ref()
+            .expect("living envelope loads");
+        assert!((living_envelope.opaque_conduction_kwh - 1.0).abs() < 1e-12);
+
+        let study = metrics.zone_metrics.get("study").expect("study entry");
+        assert!(study.is_conditioned);
+        assert!(!study.served_by_hvac);
+        assert_eq!(study.comfort_hours, Some(1.0));
+        assert_eq!(study.unmet_load_hours, Some(3.0));
+        assert_eq!(study.unmet_heating_hours, Some(3.0));
+        assert_eq!(study.unmet_cooling_hours, Some(0.0));
+
+        let sunroom = metrics.zone_metrics.get("sunroom").expect("sunroom entry");
+        assert!(!sunroom.is_conditioned);
+        assert_eq!(sunroom.comfort_hours, None);
+        assert_eq!(sunroom.unmet_load_hours, None);
+        assert_eq!(sunroom.unmet_heating_hours, None);
+        assert_eq!(sunroom.unmet_cooling_hours, None);
+
+        let expected_comfort = (100.0 * 2.0 + 50.0 * 1.0) / 150.0;
+        let expected_unmet = (100.0 * 2.0 + 50.0 * 3.0) / 150.0;
+        assert!((metrics.comfort_hours.unwrap() - expected_comfort).abs() < 1e-12);
+        assert!((metrics.unmet_load_hours.unwrap() - expected_unmet).abs() < 1e-12);
+        assert_eq!(metrics.worst_zone_unmet_load_hours, Some(3.0));
+    }
+
+    #[test]
+    fn multi_zone_metrics_plan_rejects_missing_zone_temperature_telemetry() {
+        let available: Vec<String> = vec![
+            TOTAL_ELECTRIC_POWER_KW.to_string(),
+            "Temperature - Living (C)".to_string(),
+            "Scheduled Heating Setpoint - Living (C)".to_string(),
+            "Scheduled Cooling Setpoint - Living (C)".to_string(),
+            "Scheduled Heating Setpoint - Study (C)".to_string(),
+            "Scheduled Cooling Setpoint - Study (C)".to_string(),
+            "Scheduled Heating Setpoint - Sunroom (C)".to_string(),
+            "Scheduled Cooling Setpoint - Sunroom (C)".to_string(),
+        ];
+        let err = MetricsInputPlan::build_from_names_with_zones(
+            &available,
+            Some(0.0),
+            &[],
+            &zone_metric_test_specs(),
+        )
+        .expect_err("missing per-zone temperature must fail");
+        assert!(matches!(err, MetricsError::MissingRequiredColumn(_)));
+        assert!(err.to_string().contains("Study"));
+    }
+
+    #[test]
+    fn multi_zone_conditioned_zones_without_setpoints_report_no_band_metrics() {
+        let mut specs = zone_metric_test_specs();
+        for zone in &mut specs {
+            zone.has_heating_setpoint = false;
+            zone.has_cooling_setpoint = false;
+        }
+        let available: Vec<String> = [
+            TOTAL_ELECTRIC_POWER_KW,
+            "Temperature - Living (C)",
+            "Temperature - Study (C)",
+            "Temperature - Sunroom (C)",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let plan =
+            MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                .expect("setpoint-free zones do not require setpoint columns");
+        let config = test_config(Some(0.0));
+        let mut calculator =
+            MetricsCalculator::new(plan, 3600, &config).expect("calculator builds");
+        calculator
+            .accumulate_row(&[0.0, 21.0, 22.0, 50.0])
+            .expect("row accumulates");
+
+        let metrics = calculator.finish().expect("metrics finish");
+        assert_eq!(metrics.zone_metrics["living"].comfort_hours, None);
+        assert_eq!(metrics.zone_metrics["living"].unmet_load_hours, None);
+        assert_eq!(metrics.zone_metrics["study"].comfort_hours, None);
+        assert_eq!(metrics.zone_metrics["study"].unmet_load_hours, None);
+        assert_eq!(metrics.comfort_hours, None);
+        assert_eq!(metrics.unmet_load_hours, None);
+        assert_eq!(metrics.worst_zone_unmet_load_hours, None);
+    }
+
+    #[test]
+    fn multi_zone_metrics_reject_a_non_positive_eligible_area() {
+        let mut specs = zone_metric_test_specs();
+        specs[0].floor_area_m2 = 0.0;
+        specs[1].floor_area_m2 = 0.0;
+        let mut calculator = zone_metric_calculator(&specs);
+        let row = vec![
+            0.0,
+            21.0,
+            22.0,
+            50.0,
+            20.0,
+            24.0,
+            20.0,
+            24.0,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+        ];
+        calculator.accumulate_row(&row).expect("row accumulates");
+        let err = calculator
+            .finish()
+            .expect_err("zero eligible area must fail closed");
+        assert!(matches!(err, MetricsError::InvalidEligibleArea(_)));
+    }
+
+    #[test]
+    fn multi_zone_metrics_snapshot_round_trips_zone_plan_and_accumulators() {
+        let specs = zone_metric_test_specs();
+        let mut source = zone_metric_calculator(&specs);
+        let row = vec![
+            0.0,
+            21.0,
+            22.0,
+            50.0,
+            20.0,
+            24.0,
+            20.0,
+            24.0,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+        ];
+        source.accumulate_row(&row).expect("row accumulates");
+        let snapshot = source.snapshot();
+        assert_eq!(snapshot.plan.zone_inputs.len(), 3);
+        assert_eq!(snapshot.accumulators.zone_accumulators.len(), 3);
+        let restored = source.restored(&snapshot).expect("snapshot restores");
+        assert_eq!(restored.snapshot(), snapshot);
+        assert_eq!(
+            restored.finish().expect("restored metrics finish"),
+            source.finish().expect("source metrics finish")
+        );
+    }
+
+    #[test]
+    fn multi_zone_metrics_snapshot_rejects_unmet_breakdowns_above_the_zone_total() {
+        let specs = zone_metric_test_specs();
+        let mut source = zone_metric_calculator(&specs);
+        let row = vec![
+            0.0,
+            21.0,
+            18.0,
+            50.0,
+            20.0,
+            24.0,
+            20.0,
+            24.0,
+            f64::NAN,
+            f64::NAN,
+            0.0,
+        ];
+        source.accumulate_row(&row).expect("row accumulates");
+        let snapshot = source.snapshot();
+        let before = snapshot.clone();
+
+        for mutate in [
+            (|zone: &mut ZoneMetricAccumulatorSnapshot| {
+                zone.unmet_heating_step_count = 2.0;
+            }) as fn(&mut ZoneMetricAccumulatorSnapshot),
+            |zone| {
+                zone.unmet_cooling_step_count = 2.0;
+            },
+        ] {
+            let mut bad = snapshot.clone();
+            mutate(&mut bad.accumulators.zone_accumulators[1]);
+            let err = source
+                .restored(&bad)
+                .expect_err("an unmet breakdown cannot exceed the zone's unmet total");
+            assert!(
+                err.to_string().contains("unmet"),
+                "the refusal names the invalid unmet counters: {err}"
+            );
+            assert_eq!(
+                source.snapshot(),
+                before,
+                "a rejected zone metrics restore leaves the calculator unchanged"
+            );
+        }
+    }
+    #[test]
+    fn zone_envelope_loads_integrate_interzone_transfer_columns() {
+        let specs = zone_metric_test_specs();
+        let mut available: Vec<String> = zone_metric_test_columns()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        available.push("Interzone Partition Heat Gain - Living (W)".to_string());
+        available.push("Interzone Sensible Heat Gain - Living (W)".to_string());
+        let plan =
+            MetricsInputPlan::build_from_names_with_zones(&available, Some(0.0), &[], &specs)
+                .expect("plan builds with interzone columns");
+        let mut calculator =
+            MetricsCalculator::new(plan, 3600, &test_config(Some(0.0))).expect("calculator builds");
+        for _ in 0..2 {
+            let row = vec![
+                0.0,
+                21.0,
+                18.0,
+                50.0,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+                400.0,
+                -100.0,
+            ];
+            calculator.accumulate_row(&row).expect("row accumulates");
+        }
+        let metrics = calculator.finish().expect("metrics finish");
+        let living = metrics
+            .zone_metrics
+            .get("living")
+            .and_then(|zone| zone.envelope_loads_kwh.as_ref())
+            .expect("living per-zone envelope loads");
+        assert!((living.interzone_partition_kwh - 0.8).abs() < 1e-12);
+        assert!((living.interzone_sensible_kwh + 0.2).abs() < 1e-12);
+    }
+
+    #[test]
+    fn zone_metrics_report_none_temperature_when_no_sample_is_finite() {
+        let specs = zone_metric_test_specs();
+        let mut calculator = zone_metric_calculator(&specs);
+        for _ in 0..2 {
+            let row = vec![
+                0.0,
+                f64::NAN,
+                f64::NAN,
+                f64::NAN,
+                20.0,
+                24.0,
+                20.0,
+                24.0,
+                f64::NAN,
+                f64::NAN,
+                0.0,
+            ];
+            calculator.accumulate_row(&row).expect("row accumulates");
+        }
+        let metrics = calculator.finish().expect("metrics finish");
+        let living = metrics.zone_metrics.get("living").expect("living entry");
+        assert_eq!(living.mean_temp_c, None);
+        assert_eq!(living.min_temp_c, None);
+        assert_eq!(living.max_temp_c, None);
     }
 }

@@ -117,6 +117,7 @@ mod tests {
                 300,
                 None,
             ),
+            zone_manifest: None,
         };
 
         // ── 1. Build dwelling (warmup runs internally) ─────────────────────

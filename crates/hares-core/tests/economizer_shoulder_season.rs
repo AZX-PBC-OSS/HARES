@@ -92,6 +92,7 @@ fn built_dwelling(economizer: bool, without_ventilation: bool) -> Dwelling {
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let mut builder = hares_core::dwelling::DwellingBlueprintBuilder::from_config(config)
         .expect("blueprint builds");

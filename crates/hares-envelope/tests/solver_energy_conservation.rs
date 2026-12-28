@@ -234,6 +234,7 @@ fn build_airflow_solver_at(
         config.ventilation.flow_models = vec![VentilationFlowModel {
             flow_m3_s,
             forced_conductance_w_k,
+            unrecovered_conductance_w_k: forced_conductance_w_k,
             model: variant_model,
         }];
     }
@@ -582,7 +583,7 @@ fn zone_air_balance_residual_closes_across_airflow_configurations() {
                 min_outdoor_temp_c: None,
                 max_outdoor_temp_c: None,
             };
-            config.natural_ventilation = Some(nv);
+            config.natural_ventilation = vec![(ZONE, nv)];
         }
 
         let mut solver =
@@ -904,9 +905,9 @@ fn negative_scheduled_flow_residual_preserves_dc_and_improves_dynamics() {
     assert!(solver.component_gains().zone_air_balance_residual_w.abs() < 1e-10);
 }
 
-/// Full runtime heat recovery can reduce the current sensible airflow to zero
-/// while the scheduled variant still carries its construction-time fan
-/// conductance. The residual must remain present to cancel that baked share.
+/// Full runtime heat recovery reduces the current sensible airflow to zero.
+/// The variant keeps its recovery-independent discretization and the step
+/// carries the cancelling negative residual coupling.
 #[test]
 fn zero_sensible_airflow_cancels_the_scheduled_variant_conductance() {
     let flow_m3_s = 0.4731;
@@ -922,6 +923,10 @@ fn zero_sensible_airflow_cancels_the_scheduled_variant_conductance() {
         ..ThermalSolverConfig::new(ZONE)
     };
     let mut solver = build_airflow_solver_at(&env, 22.0, DT_S, config, true, Some(flow_m3_s));
+    let construction_n_mat = solver.config().ventilation.flow_models[0]
+        .model
+        .n_mat()
+        .clone();
     let previous = DVector::from_vec(solver.state_vector().to_vec());
     solver.set_ventilation_recovery(1.0, 0.0).unwrap();
 
@@ -948,6 +953,11 @@ fn zero_sensible_airflow_cancels_the_scheduled_variant_conductance() {
     assert_eq!(solver.component_gains().combined_airflow_sensible_w, 0.0);
 
     let active_model = &solver.config().ventilation.flow_models[0].model;
+    assert_eq!(
+        active_model.n_mat(),
+        &construction_n_mat,
+        "the recovery update must leave the scheduled variant discretization invariant"
+    );
     let input = DVector::from_vec(solver.last_u_debug().to_vec());
     let mut expected = DVector::zeros(previous.len());
     let mut scratch = hares_envelope::WoodburyScratch::new(previous.len(), 1);

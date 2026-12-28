@@ -567,6 +567,7 @@ mod tests {
                 weather: WeatherInput::Path(home.join("weather.epw")),
                 defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
                 settings: crate::DwellingSettings::new(sim_config, None, 1, None),
+                zone_manifest: None,
             };
             let dwelling = crate::Dwelling::from_config(config).expect("the assembly runs");
             assert!(

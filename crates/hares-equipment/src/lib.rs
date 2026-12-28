@@ -185,7 +185,7 @@ pub use registry::{
     unavailable_period_gated_classes, unavailable_period_rows,
     unavailable_period_rows_for_equipment,
 };
-pub use ventilation::VentilationConfig;
+pub use ventilation::{VentilationConfig, VentilationRosterPhysics};
 pub use water_heater::wh_config::{
     BranchCircuitConfig, ElectricResistanceWaterHeaterConfig, GasWaterHeaterConfig,
     HeatPumpWaterHeaterConfig, IndirectTankConfig, TanklessWaterHeaterConfig,
@@ -1444,6 +1444,15 @@ pub trait Equipment: Send + Sync {
         None
     }
 
+    /// The configured balance, mechanical direction, and rated recovery
+    /// efficiencies this ventilation device contributes to the solver-wide
+    /// multi-zone ventilation roster, or `None` for non-ventilation
+    /// equipment. Live roster validation compares this profile against the
+    /// assembled fans' shared invariant.
+    fn ventilation_roster_physics(&self) -> Option<VentilationRosterPhysics> {
+        None
+    }
+
     /// Returns the per-timestep effective ventilation recovery efficiencies
     /// `(sensible, latent)` if this equipment is a ventilation device.
     ///
@@ -1462,6 +1471,15 @@ pub trait Equipment: Send + Sync {
     /// equipment.
     fn effective_ventilation_flow_m3_s(&self) -> Option<f64> {
         None
+    }
+
+    /// Returns the ventilation device's declared rated forced flow (m^3/s),
+    /// independent of schedule fraction, bypass, and defrost derating.
+    /// Equipment families without a separate rated declaration fall back to
+    /// [`Self::effective_ventilation_flow_m3_s`]. `None` for non-ventilation
+    /// equipment.
+    fn declared_ventilation_flow_m3_s(&self) -> Option<f64> {
+        self.effective_ventilation_flow_m3_s()
     }
 
     /// Read-only preview of the ventilation device's effective forced flow

@@ -764,8 +764,8 @@ class TestLiveRosterCheckpointRoundTrip:
         continuous = _live_spec_checkpoint_dwelling()
         checkpoint = bytes(continuous.save_checkpoint())
         snapshot = bytes(continuous.snapshot_state())
-        assert json.loads(checkpoint)["format_version"] == 41
-        assert json.loads(snapshot)["format_version"] == 41
+        assert json.loads(checkpoint)["format_version"] == 42
+        assert json.loads(snapshot)["format_version"] == 42
         forward = [_bitwise_step(continuous.step()) for _ in range(2)]
 
         restored_cp = _live_spec_checkpoint_dwelling()

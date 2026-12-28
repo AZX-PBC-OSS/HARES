@@ -1178,6 +1178,7 @@ mod tests {
                 home.bldg_id,
                 None,
             ),
+            zone_manifest: None,
         };
         let mut dwelling = Dwelling::from_config(config).expect("the dwelling builds");
         let result = SimulationEngine::new()
@@ -1406,6 +1407,7 @@ mod tests {
                 .expect("the sim config builds"),
                 0,
                 Some(PyString::new(py, defaults.to_str().expect("utf8")).as_any()),
+                None,
                 None,
                 None,
                 None,

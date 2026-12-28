@@ -122,6 +122,7 @@ pub fn sample_spec(class: &str) -> Option<hares_input::EquipmentSpec> {
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     })
 }
 
@@ -900,5 +901,28 @@ mod tests {
                 "the schema's HPXML elements list the choice child {name}"
             );
         }
+        let attached = schema
+            .hpxml_elements
+            .iter()
+            .find(|element| element.name == "AttachedToZone")
+            .expect("the schema publishes AttachedToZone");
+        for context in [
+            "BuildingDetails/Systems/HVAC/*/AttachedToZone",
+            "BuildingDetails/Systems/HVAC/HVACControl/AttachedToZone",
+            "BuildingDetails/Appliances/*/AttachedToZone",
+            "BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/AttachedToZone",
+        ] {
+            assert!(
+                attached.context.contains(context),
+                "AttachedToZone declares every parser context including {context}: {}",
+                attached.context
+            );
+        }
+        let description = attached.description.to_ascii_lowercase();
+        assert!(
+            description.contains("appliance") && description.contains("ventilation fan"),
+            "AttachedToZone's description names appliances and ventilation fans: {}",
+            attached.description
+        );
     }
 }

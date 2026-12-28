@@ -287,6 +287,7 @@ pub fn floor_buoyancy_solver_with_window_column(
         window_ids_sorted: vec![99],
         boundary_diagnostics: vec![BoundaryDiagnosticInfo::RCNode {
             inner_state_index: rc.node_index[&rc.layer_info[&0].inner_node],
+            zone_id: ZONE,
             area_m2,
             tilt_deg,
             radiation_frac: 0.5,

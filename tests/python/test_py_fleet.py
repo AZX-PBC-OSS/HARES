@@ -2,10 +2,17 @@
 
 import datetime
 from pathlib import Path
+from typing import assert_type
 
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from conftest import (
+    SCHEDULE,
+    WEATHER,
+    multizone_hpxml,
+    multizone_manifest,
+)
 
 from hares import (
     Destination,
@@ -743,3 +750,98 @@ def test_local_clock_alignment_runs_the_mixed_offset_fleet() -> None:
         "the first Time is the homes' shared local wall clock, a naive "
         "datetime (the fleet's Time is a naive Timestamp, B-12)"
     )
+
+
+def test_fleet_result_zone_metrics_maps_building_to_zone_records() -> None:
+    """A fleet home built through ``DwellingConfig.zone_manifest`` runs
+    multi-zone and exposes its per-zone metrics under its building id, while
+    the homes table and coverage stay unchanged."""
+    from hares import FleetReport, Frequency, Selection, ZoneMetrics
+
+    config = DwellingConfig(
+        hpxml=multizone_hpxml(),
+        schedule=SCHEDULE,
+        weather=WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=600,
+            warmup=None,
+            metrics=True,
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=5,
+        zone_manifest=multizone_manifest(),
+    )
+    fleet = PyFleet.from_buildings([config])
+    results = fleet.simulate(FleetReport(Selection.verbosity(0), Frequency.hourly()))
+
+    assert results.n_succeeded == 1
+    assert results.coverage.weight_ok == 1.0
+    assert results.homes.table().height == 1
+    assert_type(results.zone_metrics, dict[int, dict[str, ZoneMetrics]])
+    zone_metrics = results.zone_metrics
+    assert list(zone_metrics) == [5]
+    assert list(zone_metrics[5]) == ["attic", "living", "sunroom"]
+    living = zone_metrics[5]["living"]
+    assert isinstance(living, ZoneMetrics)
+    assert living.display_name == "Living"
+    assert living.comfort_hours is not None
+    assert zone_metrics[5]["sunroom"].comfort_hours is None
+    assert zone_metrics[5]["attic"].comfort_hours is None
+
+    no_metrics = DwellingConfig(
+        hpxml=multizone_hpxml(),
+        schedule=SCHEDULE,
+        weather=WEATHER,
+        config=SimulationConfig(
+            start_time="2019-01-01T00:00:00",
+            duration=600,
+            time_res=600,
+            warmup=None,
+            metrics=False,
+        ),
+        defaults=str(HARES_DEFAULTS),
+        bldg_id=6,
+        zone_manifest=multizone_manifest(),
+    )
+    assert PyFleet.from_buildings([no_metrics]).simulate(
+        FleetReport(Selection.verbosity(0), Frequency.hourly())
+    ).zone_metrics == {}
+
+
+def test_fleet_result_zone_metrics_rejects_duplicate_building_ids() -> None:
+    """Two homes may share a building id, but one nested mapping entry cannot
+    represent both homes' metrics; the read-back fails rather than dropping one."""
+    from hares import FleetReport, Frequency, Selection
+
+    manifests = [multizone_manifest(), multizone_manifest()]
+    second_zones = manifests[1].get("zones")
+    assert second_zones is not None
+    second_zones[0]["display_name"] = "Bedroom"
+    configs = [
+        DwellingConfig(
+            hpxml=multizone_hpxml(),
+            schedule=SCHEDULE,
+            weather=WEATHER,
+            config=SimulationConfig(
+                start_time="2019-01-01T00:00:00",
+                duration=600,
+                time_res=600,
+                warmup=None,
+                metrics=True,
+            ),
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=5,
+            zone_manifest=manifest,
+        )
+        for manifest in manifests
+    ]
+    results = PyFleet.from_buildings(configs).simulate(
+        FleetReport(Selection.verbosity(0), Frequency.hourly())
+    )
+
+    assert results.n_succeeded == 2
+    assert results.homes.table().height == 2
+    with pytest.raises(ValueError, match="duplicate building id 5"):
+        _ = results.zone_metrics

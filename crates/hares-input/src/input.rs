@@ -57,11 +57,14 @@ impl InputRecord {
     }
 }
 
-/// Every input a run read, recorded when it was parsed. A schedule
-/// generated from the HPXML has no record of its own: its inputs are the
-/// config and the profiles CSV, both recorded (the HPXML record, and the
-/// profiles file in the defaults digest). The defaults digest runs over
-/// every defaults file the load read, in load order.
+/// The parsed file inputs a run read: the HPXML, the schedule when it is a
+/// file, the weather with its resolved format, and the defaults files. A
+/// schedule generated from the HPXML has no record of its own: its inputs
+/// are the config and the profiles CSV, both recorded (the HPXML record,
+/// and the profiles file in the defaults digest). The defaults digest runs
+/// over every defaults file the load read, in load order. A `ZoneManifest`
+/// overlay is not recorded here; runs with a manifest carry
+/// `ReplayBlocker::ZoneManifest` and fail closed on replay.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InputRecords {
     pub hpxml: InputRecord,

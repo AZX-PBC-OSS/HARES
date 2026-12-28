@@ -4,7 +4,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{DomainId, EnvironmentState, HaresError, PortSlots, ZoneId};
+use crate::{DomainId, EnvironmentState, HaresError, InterzoneExchange, PortSlots, ZoneId};
 
 pub const THERMAL: DomainId = DomainId(0);
 pub const ELECTRICAL: DomainId = DomainId(1);
@@ -33,6 +33,12 @@ pub struct DomainUpdate {
     pub domain_id: DomainId,
     pub zone_temperatures_c: Vec<(ZoneId, f64)>,
     pub custom_payload: Option<Vec<f64>>,
+    /// Air exchanges between modelled zones evaluated for this step, when the
+    /// domain computes any. Empty for single-zone runs and omitted from the
+    /// serialized payload when empty, leaving the existing thermal and
+    /// humidity payload layouts untouched.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interzone_exchanges: Vec<InterzoneExchange>,
 }
 
 impl Clone for DomainUpdate {
@@ -41,17 +47,20 @@ impl Clone for DomainUpdate {
             domain_id: self.domain_id,
             zone_temperatures_c: self.zone_temperatures_c.clone(),
             custom_payload: self.custom_payload.clone(),
+            interzone_exchanges: self.interzone_exchanges.clone(),
         }
     }
 
-    /// Copies `source` over `self` in place: both vectors are reused
-    /// (`Vec::clone_from` keeps their capacity when it suffices), so a
+    /// Copies `source` over `self` in place: every vector is reused
+    /// (`Vec::clone_from` keeps its capacity when it suffices), so a
     /// steady-state write allocates nothing.
     fn clone_from(&mut self, source: &Self) {
         self.domain_id = source.domain_id;
         self.zone_temperatures_c
             .clone_from(&source.zone_temperatures_c);
         self.custom_payload.clone_from(&source.custom_payload);
+        self.interzone_exchanges
+            .clone_from(&source.interzone_exchanges);
     }
 }
 
@@ -90,7 +99,7 @@ impl DomainSlot {
 
     /// Copies `source` over the slot's retained update in place and
     /// marks the slot written. The copy goes through the hand-written
-    /// `DomainUpdate::clone_from`, which reuses both vectors, so a
+    /// `DomainUpdate::clone_from`, which reuses every vector, so a
     /// steady-state write allocates nothing.
     pub fn set_from(&mut self, source: &DomainUpdate) {
         self.update.clone_from(source);
@@ -215,6 +224,7 @@ impl DomainUpdate {
             domain_id,
             zone_temperatures_c: Vec::new(),
             custom_payload: None,
+            interzone_exchanges: Vec::new(),
         }
     }
 
@@ -224,6 +234,7 @@ impl DomainUpdate {
         if let Some(ref mut p) = self.custom_payload {
             p.clear();
         }
+        self.interzone_exchanges.clear();
     }
 }
 
@@ -261,5 +272,87 @@ pub trait DomainSolver: Send + Sync {
         let mut out = DomainUpdate::empty(self.domain_id());
         self.resolve(ports, env, dt, &mut out)?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{InterzoneExchange, ZoneId};
+
+    #[test]
+    fn serialization_omits_empty_interzone_exchanges() {
+        let mut update = DomainUpdate::empty(THERMAL);
+        update.zone_temperatures_c.push((ZoneId(1), 21.0));
+        update.custom_payload = Some(vec![1.0, 2.0]);
+        let value = serde_json::to_value(&update).expect("serialize domain update");
+        let object = value
+            .as_object()
+            .expect("domain update serializes as an object");
+        assert!(
+            !object.contains_key("interzone_exchanges"),
+            "an update with no exchanges must omit the field: {value}"
+        );
+        let round_trip: DomainUpdate =
+            serde_json::from_value(value).expect("deserialize domain update");
+        assert!(round_trip.interzone_exchanges.is_empty());
+        assert_eq!(round_trip.zone_temperatures_c, update.zone_temperatures_c);
+        assert_eq!(round_trip.custom_payload, update.custom_payload);
+    }
+
+    #[test]
+    fn serialization_carries_non_empty_interzone_exchanges() {
+        let exchange = InterzoneExchange {
+            connection_id: "hall-arch".to_string(),
+            from_zone: ZoneId(1),
+            to_zone: ZoneId(2),
+            open_fraction: 0.5,
+            volume_flow_m3_s: 0.2,
+            mass_flow_kg_s: 0.24,
+            sensible_w: 12.0,
+            moisture_mass_flow_kg_s: None,
+        };
+        let mut update = DomainUpdate::empty(THERMAL);
+        update.interzone_exchanges.push(exchange.clone());
+        let value = serde_json::to_value(&update).expect("serialize domain update");
+        assert_eq!(
+            value["interzone_exchanges"],
+            serde_json::to_value(vec![&exchange]).expect("serialize exchanges")
+        );
+        let round_trip: DomainUpdate =
+            serde_json::from_value(value).expect("deserialize domain update");
+        assert_eq!(round_trip.interzone_exchanges, vec![exchange]);
+    }
+
+    #[test]
+    fn deserialization_of_an_update_without_the_field_yields_no_exchanges() {
+        let legacy = serde_json::json!({
+            "domain_id": THERMAL,
+            "zone_temperatures_c": [[1, 21.0]],
+            "custom_payload": null
+        });
+        let update: DomainUpdate =
+            serde_json::from_value(legacy).expect("legacy update payload deserializes");
+        assert!(update.interzone_exchanges.is_empty());
+    }
+
+    #[test]
+    fn clear_retains_interzone_exchange_capacity() {
+        let exchange = InterzoneExchange {
+            connection_id: "door".to_string(),
+            from_zone: ZoneId(1),
+            to_zone: ZoneId(2),
+            open_fraction: 1.0,
+            volume_flow_m3_s: 0.1,
+            mass_flow_kg_s: 0.12,
+            sensible_w: 3.0,
+            moisture_mass_flow_kg_s: None,
+        };
+        let mut update = DomainUpdate::empty(THERMAL);
+        update.interzone_exchanges.extend(vec![exchange; 4]);
+        let capacity = update.interzone_exchanges.capacity();
+        update.clear();
+        assert!(update.interzone_exchanges.is_empty());
+        assert_eq!(update.interzone_exchanges.capacity(), capacity);
     }
 }

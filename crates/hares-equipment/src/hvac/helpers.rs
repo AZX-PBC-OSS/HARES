@@ -55,21 +55,23 @@ pub(crate) fn resolve_served_zone(
     config: &EquipmentConfig,
     current: Option<ZoneId>,
 ) -> crate::Result<ZoneId> {
-    zone_id_from_config(config)?
-        .or(current)
-        .or_else(|| {
-            config
-                .zone_map
-                .as_ref()
-                .and_then(|map| map.get(hares_types::ZoneRole::Indoor))
-        })
-        .ok_or_else(|| {
-            HaresError::Equipment(format!(
-                "{}: no zone_id and no conditioned zone in the dwelling zone map; \
-                 the unit has no zone to serve",
-                config.name
-            ))
-        })
+    if let Some(zone) = zone_id_from_config(config)?.or(current) {
+        return Ok(zone);
+    }
+    if let Some(map) = config.zone_map.as_ref() {
+        match map.require(hares_types::ZoneRole::Indoor, "hvac served zone") {
+            Ok(zone) => return Ok(zone),
+            Err(hares_types::ZoneMapError::MissingZoneRole { .. }) => {}
+            Err(err) => {
+                return Err(HaresError::Equipment(format!("{}: {err}", config.name)));
+            }
+        }
+    }
+    Err(HaresError::Equipment(format!(
+        "{}: no zone_id and no conditioned zone in the dwelling zone map; \
+         the unit has no zone to serve",
+        config.name
+    )))
 }
 
 /// `leading` followed by the served zone's thermal (and, for units that

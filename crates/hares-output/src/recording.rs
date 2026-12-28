@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet};
 use arrow::datatypes::Schema;
 use hares_equipment::Equipment;
 use hares_types::{
-    EndUse, HaresError, Sampling, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId,
+    EndUse, HaresError, Sampling, SpaceKind, Telemetry, TelemetrySlotCache, ThermostatAxis, ZoneId,
     telemetry_keys as tk,
 };
 
@@ -653,8 +653,10 @@ pub struct DwellingColumns {
     /// The first equipment whose thermostat serves the heating axis: the
     /// scheduled and runtime heating setpoint columns and the heating half
     /// of the unmet-load band read this unit's typed setpoint state. `None`
-    /// when no roster unit serves heating. A water heater never binds (its
-    /// `thermostat_axes` is `None`).
+    /// when no roster unit serves heating or on a multi-zone report, where
+    /// the legacy building-wide setpoint and unmet columns are left null and
+    /// the per-zone setpoint columns are the multi-zone surface. A water
+    /// heater never binds (its `thermostat_axes` is `None`).
     pub heating_setpoint_source: Option<usize>,
     /// The cooling twin of [`Self::heating_setpoint_source`].
     pub cooling_setpoint_source: Option<usize>,
@@ -899,6 +901,10 @@ fn serves_axis(equipment: &dyn Equipment, axis: ThermostatAxis) -> bool {
 /// freeze-time resolution (the same index the dwelling-side envelope
 /// freeze resolves against); nothing downstream of this construction can
 /// look a column name up.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the freeze-time binding plan resolves every producer surface in one call; a parameter struct would have no other reader"
+)]
 pub fn build_output_row_bindings(
     schema: &Schema,
     column_index: &HashMap<String, usize>,
@@ -907,13 +913,24 @@ pub fn build_output_row_bindings(
     expected: &HashSet<String>,
     buses: &[hares_types::BusId],
     island_components: &[hares_types::BusId],
+    multi_zone: bool,
 ) -> Result<OutputRowBindings, HaresError> {
-    let heating_setpoint_source = equipment
-        .iter()
-        .position(|eq| serves_axis(*eq, ThermostatAxis::Heating));
-    let cooling_setpoint_source = equipment
-        .iter()
-        .position(|eq| serves_axis(*eq, ThermostatAxis::Cooling));
+    // Multi-zone reports leave the legacy building-wide setpoint and unmet
+    // columns null: a single unit's setpoint against the conditioned-area
+    // weighted mean indoor temperature would mix zones. The per-zone
+    // setpoint columns are the multi-zone surface.
+    let (heating_setpoint_source, cooling_setpoint_source) = if multi_zone {
+        (None, None)
+    } else {
+        (
+            equipment
+                .iter()
+                .position(|eq| serves_axis(*eq, ThermostatAxis::Heating)),
+            equipment
+                .iter()
+                .position(|eq| serves_axis(*eq, ThermostatAxis::Cooling)),
+        )
+    };
     let dwelling = build_dwelling_columns(
         column_index,
         heating_setpoint_source,
@@ -1145,6 +1162,49 @@ fn resolve_v8_columns(
     (state, flow)
 }
 
+/// The per-zone envelope-gain columns bound for one zone on a multi-zone
+/// model. Each slot is `None` when the frozen schema does not carry it.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZoneEnvelopeColumns {
+    pub window_solar: Option<usize>,
+    pub wall_heat_gain: Option<usize>,
+    pub floor_heat_gain: Option<usize>,
+    pub roof_heat_gain: Option<usize>,
+    pub window_heat_gain: Option<usize>,
+    pub internal_mass_heat_gain: Option<usize>,
+    pub interzone_partition_heat_gain: Option<usize>,
+    pub interzone_sensible_heat_gain: Option<usize>,
+    pub internal_gain: Option<usize>,
+    pub ventilation: Option<usize>,
+    pub natural_ventilation: Option<usize>,
+    pub zone_air_balance_residual: Option<usize>,
+}
+
+/// The per-zone thermostat setpoint-chain columns bound for one zone on a
+/// multi-zone model.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ZoneSetpointColumns {
+    pub scheduled_heating: Option<usize>,
+    pub scheduled_cooling: Option<usize>,
+    pub runtime_heating: Option<usize>,
+    pub runtime_cooling: Option<usize>,
+    /// Zone-declared constant heating setpoint used when no serving
+    /// equipment publishes a thermostat chain (an unserved conditioned zone).
+    pub fixed_heating_c: Option<f64>,
+    /// Cooling counterpart of [`Self::fixed_heating_c`].
+    pub fixed_cooling_c: Option<f64>,
+}
+
+/// The per-connection doorway columns bound for one configured connection.
+#[derive(Debug, Clone, Default)]
+pub struct DoorwayColumns {
+    pub connection_id: String,
+    pub volume_flow: Option<usize>,
+    pub mass_flow: Option<usize>,
+    pub sensible_w: Option<usize>,
+    pub moisture_flow: Option<usize>,
+}
+
 /// Pre-resolved zone column indices for `record_step`: the per-zone
 /// infiltration, interior-LWR and HVAC attribution columns, each a table
 /// of `(zone, column)` pairs sorted by zone id so a lookup is a binary
@@ -1176,6 +1236,24 @@ pub struct ZoneColumnCaches {
     /// evaluation reads the indoor temperature through this position, so
     /// it never falls back to a ground or attic temperature.
     pub indoor_zone_index: Option<usize>,
+    /// Whether this roster carries the multi-zone output surface.
+    pub is_multi_zone: bool,
+    /// The legacy `"Temperature - Indoor (C)"` column, written with the
+    /// conditioned-floor-area-weighted mean on multi-zone models.
+    pub indoor_temperature_column: Option<usize>,
+    /// Conditioned floor area (m2) per entry in `sorted_zone_ids`, zero for
+    /// zones excluded from the area-weighted indoor summary.
+    pub zone_floor_areas: Vec<f64>,
+    /// `(zone, column)` humidity-ratio columns, sorted by zone id.
+    pub humidity_columns: Vec<(ZoneId, usize)>,
+    /// `(zone, column)` relative-humidity columns, sorted by zone id.
+    pub relative_humidity_columns: Vec<(ZoneId, usize)>,
+    /// `(zone, columns)` per-zone thermostat setpoint chains, sorted by zone.
+    pub setpoint_columns: Vec<(ZoneId, ZoneSetpointColumns)>,
+    /// `(zone, columns)` per-zone envelope gains, sorted by zone id.
+    pub envelope_columns: Vec<(ZoneId, ZoneEnvelopeColumns)>,
+    /// Per-connection doorway flow columns in configured order.
+    pub doorway_columns: Vec<DoorwayColumns>,
 }
 
 impl ZoneColumnCaches {
@@ -1195,6 +1273,16 @@ impl ZoneColumnCaches {
     pub fn hvac_thermal_columns(&self, zone: ZoneId) -> Option<(usize, usize)> {
         lookup_zone_column(&self.hvac_columns, zone).copied()
     }
+
+    /// The humidity-ratio column of `zone`, or `None` when it has none.
+    pub fn humidity_column(&self, zone: ZoneId) -> Option<usize> {
+        lookup_zone_column(&self.humidity_columns, zone).copied()
+    }
+
+    /// The relative-humidity column of `zone`, or `None` when it has none.
+    pub fn relative_humidity_column(&self, zone: ZoneId) -> Option<usize> {
+        lookup_zone_column(&self.relative_humidity_columns, zone).copied()
+    }
 }
 
 /// Binary-searches a `(zone, value)` table sorted by zone id.
@@ -1205,27 +1293,70 @@ fn lookup_zone_column<T>(table: &[(ZoneId, T)], zone: ZoneId) -> Option<&T> {
         .map(|index| &table[index].1)
 }
 
-/// The zone's output column label: the indoor zone by its role, an attic
-/// by its typed zone type, every other zone by its id. The zone-column
-/// builders' single naming site, shared with the schema builders.
-pub fn zone_display_name(
-    zone: ZoneId,
-    indoor_zone: ZoneId,
-    zone_type: Option<&hares_input::hpxml::ZoneType>,
-) -> String {
+/// The legacy single-zone label rule: the primary indoor zone is `"Indoor"`,
+/// an attic is `"Attic"`, every other zone is `"Zone_N"`. This is the single
+/// implementation of the legacy naming rule.
+pub fn legacy_zone_label(zone: ZoneId, indoor_zone: ZoneId, kind: Option<SpaceKind>) -> String {
     if zone == indoor_zone {
         "Indoor".to_string()
-    } else if matches!(zone_type, Some(hares_input::hpxml::ZoneType::Attic)) {
+    } else if kind == Some(SpaceKind::Attic) {
         "Attic".to_string()
     } else {
         format!("Zone_{}", zone.0)
     }
 }
 
-pub fn build_zone_column_caches(
+/// Per-zone metadata the output column caches bind at roster freeze: the
+/// display label, conditioned floor-area weight, and declared setpoint
+/// fallback for one modelled zone.
+#[derive(Debug, Clone, Default)]
+pub struct ZoneColumnMeta {
+    pub zone_id: ZoneId,
+    pub label: String,
+    pub conditioned_floor_area_m2: f64,
+    pub heating_setpoint_c: Option<f64>,
+    pub cooling_setpoint_c: Option<f64>,
+}
+
+#[cfg(test)]
+fn build_zone_column_caches(
     zones: &[hares_types::ZoneState],
     zone_types: &[hares_input::hpxml::ZoneType],
     indoor_zone: ZoneId,
+    column_index: &HashMap<String, usize>,
+) -> ZoneColumnCaches {
+    let meta: Vec<ZoneColumnMeta> = zones
+        .iter()
+        .enumerate()
+        .map(|(idx, zone)| ZoneColumnMeta {
+            zone_id: zone.id,
+            label: legacy_zone_label(
+                zone.id,
+                indoor_zone,
+                matches!(
+                    zone_types.get(idx),
+                    Some(hares_input::hpxml::ZoneType::Attic)
+                )
+                .then_some(SpaceKind::Attic),
+            ),
+            conditioned_floor_area_m2: 0.0,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+        })
+        .collect();
+    build_zone_column_caches_with_meta(zones, &meta, indoor_zone, false, &[], column_index)
+}
+
+/// Builds the zone column caches with explicit per-zone metadata, the
+/// multi-zone flag and configured doorway ids. The legacy single-zone wrapper
+/// above passes legacy labels and `multi_zone = false`, so legacy schemas and
+/// bindings are unchanged.
+pub fn build_zone_column_caches_with_meta(
+    zones: &[hares_types::ZoneState],
+    meta: &[ZoneColumnMeta],
+    indoor_zone: ZoneId,
+    multi_zone: bool,
+    doorway_ids: &[String],
     column_index: &HashMap<String, usize>,
 ) -> ZoneColumnCaches {
     let mut sorted_zone_ids: Vec<ZoneId> = zones.iter().map(|z| z.id).collect();
@@ -1234,20 +1365,29 @@ pub fn build_zone_column_caches(
     let mut infiltration_columns = Vec::new();
     let mut lwr_columns = Vec::new();
     let mut hvac_columns = Vec::new();
+    let mut humidity_columns = Vec::new();
+    let mut relative_humidity_columns = Vec::new();
+    let mut setpoint_columns = Vec::new();
+    let mut envelope_columns = Vec::new();
     let mut zone_env_indices = Vec::with_capacity(sorted_zone_ids.len());
     let mut zone_temp_col_indices = Vec::with_capacity(sorted_zone_ids.len());
+    let mut zone_floor_areas = Vec::with_capacity(sorted_zone_ids.len());
     let indoor_zone_index = sorted_zone_ids.iter().position(|&id| id == indoor_zone);
+
+    let resolve = |name: String| column_index.get(&name).copied();
 
     // `sorted_zone_ids` is sorted, so each table is built in ascending
     // zone-id order: the lookup helpers' binary search precondition.
     for &zone_id in &sorted_zone_ids {
         // Pre-compute the index of this zone in the zones slice for O(1) hot-loop access.
         let env_idx = zones.iter().position(|z| z.id == zone_id);
-        let zone_type = env_idx.and_then(|idx| zone_types.get(idx));
-        let label = zone_display_name(zone_id, indoor_zone, zone_type);
+        let zone_meta = meta.iter().find(|entry| entry.zone_id == zone_id);
+        let label = zone_meta
+            .map(|entry| entry.label.clone())
+            .unwrap_or_else(|| format!("Zone_{}", zone_id.0));
         let temp_key = format!("Temperature - {label} (C)");
         let temp_col = column_index.get(&temp_key).copied();
-        if zone_id != indoor_zone {
+        if multi_zone || zone_id != indoor_zone {
             let inf_key = format!("Infiltration Heat Gain - {label} (W)");
             if let Some(&idx) = column_index.get(&inf_key) {
                 infiltration_columns.push((zone_id, idx));
@@ -1264,9 +1404,80 @@ pub fn build_zone_column_caches(
         {
             hvac_columns.push((zone_id, (heat_idx, cool_idx)));
         }
+        if multi_zone {
+            let hum_key = format!("Humidity Ratio - {label} (kg/kg)");
+            if let Some(&idx) = column_index.get(&hum_key) {
+                humidity_columns.push((zone_id, idx));
+            }
+            let rh_key = format!("Relative Humidity - {label} (%)");
+            if let Some(&idx) = column_index.get(&rh_key) {
+                relative_humidity_columns.push((zone_id, idx));
+            }
+            let (fixed_heating_c, fixed_cooling_c) = zone_meta
+                .map(|entry| (entry.heating_setpoint_c, entry.cooling_setpoint_c))
+                .unwrap_or((None, None));
+            setpoint_columns.push((
+                zone_id,
+                ZoneSetpointColumns {
+                    scheduled_heating: resolve(format!("Scheduled Heating Setpoint - {label} (C)")),
+                    scheduled_cooling: resolve(format!("Scheduled Cooling Setpoint - {label} (C)")),
+                    runtime_heating: resolve(format!("Runtime Heating Setpoint - {label} (C)")),
+                    runtime_cooling: resolve(format!("Runtime Cooling Setpoint - {label} (C)")),
+                    fixed_heating_c,
+                    fixed_cooling_c,
+                },
+            ));
+            envelope_columns.push((
+                zone_id,
+                ZoneEnvelopeColumns {
+                    window_solar: resolve(format!("Window Transmitted Solar Gain - {label} (W)")),
+                    wall_heat_gain: resolve(format!("Wall Heat Gain - {label} (W)")),
+                    floor_heat_gain: resolve(format!("Floor Heat Gain - {label} (W)")),
+                    roof_heat_gain: resolve(format!("Roof Heat Gain - {label} (W)")),
+                    window_heat_gain: resolve(format!("Window Heat Gain - {label} (W)")),
+                    internal_mass_heat_gain: resolve(format!(
+                        "Internal Mass Heat Gain - {label} (W)"
+                    )),
+                    interzone_partition_heat_gain: resolve(format!(
+                        "Interzone Partition Heat Gain - {label} (W)"
+                    )),
+                    interzone_sensible_heat_gain: resolve(format!(
+                        "Interzone Sensible Heat Gain - {label} (W)"
+                    )),
+                    internal_gain: resolve(format!("Internal Heat Gain - {label} (W)")),
+                    ventilation: resolve(format!("Forced Ventilation Heat Gain - {label} (W)")),
+                    natural_ventilation: resolve(format!(
+                        "Natural Ventilation Heat Gain - {label} (W)"
+                    )),
+                    zone_air_balance_residual: resolve(format!(
+                        "Zone Air Heat Balance Residual - {label} (W)"
+                    )),
+                },
+            ));
+        }
+        zone_floor_areas.push(
+            zone_meta
+                .map(|entry| entry.conditioned_floor_area_m2)
+                .unwrap_or(0.0),
+        );
         zone_env_indices.push(env_idx);
         zone_temp_col_indices.push(temp_col);
     }
+
+    let doorway_columns = if multi_zone {
+        doorway_ids
+            .iter()
+            .map(|connection_id| DoorwayColumns {
+                connection_id: connection_id.clone(),
+                volume_flow: resolve(format!("Doorway {connection_id} Volume Flow (m3/s)")),
+                mass_flow: resolve(format!("Doorway {connection_id} Mass Flow (kg/s)")),
+                sensible_w: resolve(format!("Doorway {connection_id} Sensible Heat Flow (W)")),
+                moisture_flow: resolve(format!("Doorway {connection_id} Moisture Flow (kg/s)")),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     ZoneColumnCaches {
         infiltration_columns,
@@ -1276,6 +1487,18 @@ pub fn build_zone_column_caches(
         zone_env_indices,
         zone_temp_col_indices,
         indoor_zone_index,
+        is_multi_zone: multi_zone,
+        indoor_temperature_column: if multi_zone {
+            resolve("Temperature - Indoor (C)".to_string())
+        } else {
+            None
+        },
+        zone_floor_areas,
+        humidity_columns,
+        relative_humidity_columns,
+        setpoint_columns,
+        envelope_columns,
+        doorway_columns,
     }
 }
 
@@ -1472,6 +1695,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -1513,6 +1737,7 @@ mod tests {
             .collect(),
             &[],
             &[],
+            false,
         )
         .expect_err("schema drift for a known equipment must be a typed error");
         assert!(
@@ -1551,6 +1776,7 @@ mod tests {
                 .collect(),
             &[],
             &[],
+            false,
         )
         .expect("reserved-aggregate shadowing must not error");
         let cols = &bindings.equipment[0];
@@ -1593,6 +1819,7 @@ mod tests {
                 &expected,
                 &[],
                 &[],
+                false,
             )
             .expect("the roster binds")
             .dwelling
@@ -1623,6 +1850,50 @@ mod tests {
         let water_heater_only = bind(vec![Box::new(TestEquipment::new("Water Heater"))]);
         assert_eq!(water_heater_only.heating_setpoint_source, None);
         assert_eq!(water_heater_only.cooling_setpoint_source, None);
+    }
+
+    /// A multi-zone report leaves both legacy building-wide setpoint sources
+    /// unbound even when the roster carries per-axis units; the single-zone
+    /// report keeps selecting the first unit serving each axis.
+    #[test]
+    fn multi_zone_bindings_leave_legacy_setpoint_sources_unbound() {
+        use std::collections::HashSet;
+
+        use ThermostatAxes::{Both, One};
+        use ThermostatAxis::Cooling;
+
+        let schema = Schema::new(vec![
+            Field::new("Time", DataType::Utf8, false),
+            Field::new("Total Electric Power (kW)", DataType::Float64, true),
+        ]);
+        let column_index = build_output_column_index(&schema);
+        let expected = HashSet::new();
+        let bind = |equipment: Vec<Box<dyn Equipment>>, multi_zone: bool| {
+            build_output_row_bindings(
+                &schema,
+                &column_index,
+                &equipment_refs(&equipment),
+                &[],
+                &expected,
+                &[],
+                &[],
+                multi_zone,
+            )
+            .expect("the roster binds")
+            .dwelling
+        };
+        let roster = || -> Vec<Box<dyn Equipment>> {
+            vec![
+                Box::new(TestEquipment::new("AC").serving(One(Cooling))),
+                Box::new(TestEquipment::new("Ideal").serving(Both)),
+            ]
+        };
+        let multi_zone = bind(roster(), true);
+        assert_eq!(multi_zone.heating_setpoint_source, None);
+        assert_eq!(multi_zone.cooling_setpoint_source, None);
+        let single_zone = bind(roster(), false);
+        assert_eq!(single_zone.heating_setpoint_source, Some(1));
+        assert_eq!(single_zone.cooling_setpoint_source, Some(0));
     }
 
     /// At verbosity 7, all per-equipment column indices for applicable equipment
@@ -2055,10 +2326,13 @@ mod tests {
                 })
                 .collect(),
             zones: Vec::new(),
+            zone_metrics: Vec::new(),
             actors: Vec::new(),
             buses: Vec::new(),
             island_components: Vec::new(),
             has_immediate_transfer: false,
+            multi_zone: false,
+            doorways: Vec::new(),
         };
         crate::build_catalogue(&input).expect("the test catalogue builds")
     }
@@ -2151,10 +2425,13 @@ mod tests {
                 })
                 .collect(),
             zones,
+            zone_metrics: Vec::new(),
             actors: Vec::new(),
             buses: Vec::new(),
             island_components: Vec::new(),
             has_immediate_transfer: false,
+            multi_zone: false,
+            doorways: Vec::new(),
         };
         let catalogue = crate::build_catalogue(&input).expect("the specs catalogue builds");
         let schema = crate::build_schema(&catalogue, 8, false);

@@ -29,12 +29,120 @@ use hares_input::hpxml::building::parse_building;
 use hares_input::hpxml::equipment::resolve_equipment;
 use hares_types::{EndUse, EnvironmentState, LoopId, PortType, ZoneId};
 
+mod common;
+
+#[path = "../../../tests/support/multizone_fixture.rs"]
+mod multizone_fixture;
 #[path = "../../../tests/support/tracing_capture.rs"]
 mod tracing_capture;
 use tracing_capture::WarningCapture;
 
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+}
+
+fn floating_room_zone_id(dwelling: &Dwelling) -> ZoneId {
+    dwelling
+        .zone_labels()
+        .entries()
+        .iter()
+        .find(|entry| entry.key.as_str() == "sunroom")
+        .expect("the assembled fixture has a floating sunroom")
+        .id
+}
+
+#[test]
+fn multi_zone_hvac_spec_uses_a_numeric_zone_id_without_a_zone_key() {
+    let config = multizone_fixture::multizone_config(1, false, Vec::new());
+    let mut builder = hares_core::DwellingBlueprintBuilder::from_config(config)
+        .expect("the multi-zone blueprint builder initializes");
+    let bedroom_id = builder
+        .building()
+        .zone_index_by_key(&hares_types::ZoneKey::from("bedroom"))
+        .map(|index| ZoneId((index + 1) as u16))
+        .expect("the conditioned bedroom has a dense zone id");
+    let mut spec = common::sample_equipment_spec(
+        "Electric Baseboard",
+        "Bedroom Baseboard",
+        serde_json::json!({ "zone_id": bedroom_id.0, "fraction_load_served": 0.0 }),
+    );
+    // The bedroom already has one heating system; a second same-zone system
+    // needs the required primary designation to pass per-zone validation.
+    spec.primary_role = Some("heating".to_string());
+    builder
+        .add_equipment_spec(spec)
+        .expect("the numeric zone binding is structurally valid");
+
+    let dwelling = builder
+        .build()
+        .expect("an explicit numeric zone id binds without a manifest zone key");
+    let zone = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| equipment.descriptor().name == "Bedroom Baseboard")
+        .and_then(|equipment| equipment.descriptor().zone);
+    assert_eq!(zone, Some(bedroom_id));
+}
+
+#[test]
+fn multi_zone_hvac_spec_cannot_target_a_floating_room_by_numeric_zone_id() {
+    let config = multizone_fixture::multizone_config(1, false, Vec::new());
+    let mut builder = hares_core::DwellingBlueprintBuilder::from_config(config)
+        .expect("the multi-zone blueprint builder initializes");
+    let floating_id = builder
+        .building()
+        .zone_index_by_key(&hares_types::ZoneKey::from("sunroom"))
+        .map(|index| ZoneId((index + 1) as u16))
+        .expect("the floating room has a dense zone id");
+    let spec = common::sample_equipment_spec(
+        "Electric Baseboard",
+        "Sunroom Baseboard",
+        serde_json::json!({ "zone_id": floating_id.0 }),
+    );
+    builder
+        .add_equipment_spec(spec)
+        .expect("the numeric zone binding is structurally valid");
+
+    let err = match builder.build() {
+        Ok(_) => panic!("HVAC must not serve an unconditioned floating room"),
+        Err(err) => err,
+    };
+    assert!(
+        err.to_string().contains("unconditioned") && err.to_string().contains("Sunroom Baseboard"),
+        "the rejection names the equipment and invalid zone conditioning: {err}"
+    );
+}
+
+#[test]
+fn multi_zone_added_hvac_cannot_target_a_floating_room() {
+    let mut dwelling = multizone_fixture::multizone_dwelling(2, false, Vec::new());
+    let floating_id = floating_room_zone_id(&dwelling);
+    let config = EquipmentConfig::from_typed(
+        "Added Sunroom Baseboard".to_string(),
+        "Electric Baseboard".to_string(),
+        ElectricBaseboardConfig {
+            zone_id: Some(floating_id.0),
+            capacity_w: 1_500.0,
+            eir: 1.0,
+            ..ElectricBaseboardConfig::default()
+        },
+    )
+    .expect("the baseboard config is structurally valid");
+    let mut equipment = EquipmentRegistry::new()
+        .create("Electric Baseboard", config.clone())
+        .expect("the baseboard constructs");
+    equipment
+        .init(&config, dwelling.latest_env())
+        .expect("the floating zone exists in the environment");
+
+    let err = dwelling
+        .add_equipment(equipment)
+        .expect_err("adding HVAC for an unconditioned floating room must fail closed");
+    assert!(
+        err.to_string().contains("unconditioned")
+            && err.to_string().contains("Added Sunroom Baseboard"),
+        "the rejection names the added equipment and invalid zone conditioning: {err}"
+    );
 }
 
 fn bldg0000007_config() -> DwellingConfig {
@@ -81,6 +189,7 @@ fn bldg0000007_config() -> DwellingConfig {
             100,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

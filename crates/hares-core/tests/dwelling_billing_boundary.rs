@@ -78,6 +78,7 @@ fn dwelling() -> Dwelling {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the cz2a dwelling builds");
 

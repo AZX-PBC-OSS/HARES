@@ -103,6 +103,7 @@ fn generated_schedule_config(schedule_path: Option<PathBuf>) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

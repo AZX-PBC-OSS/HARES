@@ -93,6 +93,7 @@ fn pv_battery_config_on(
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+        zone_manifest: None,
     }
 }
 

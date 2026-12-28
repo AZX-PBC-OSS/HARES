@@ -182,6 +182,7 @@ fn built_consumer_shape_home() -> (Dwelling, tempfile::TempDir) {
             home["bldg_id"].as_integer().expect("bldg id"),
             None,
         ),
+        zone_manifest: None,
     };
     let dwelling = Dwelling::from_config(config).expect("dwelling builds from the golden inputs");
     (dwelling, defaults_guard)
@@ -350,6 +351,7 @@ fn bldg0176775_dwelling(schedule_path: &Path) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 176_775, None),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config).expect("dwelling builds from bldg0176775");
     dwelling.step().expect("a step of the ResStock home runs");
@@ -422,6 +424,7 @@ master_seed = 0
             1,
             None,
         ),
+        zone_manifest: None,
     };
     let mut dwelling = Dwelling::from_config(config)
         .expect("the schedule-injected Microwave must build with its override");

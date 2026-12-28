@@ -707,6 +707,7 @@ pub fn load(dir: &Path, defaults_base: &Path) -> Result<Replay, HaresError> {
             weather,
             defaults,
             settings,
+            zone_manifest: None,
         },
         tariff,
         recorded_build: manifest.build,

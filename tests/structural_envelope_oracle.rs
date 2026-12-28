@@ -63,7 +63,7 @@ mod tests {
             boundary_type,
             tilt_deg,
             floor_or_ceiling,
-            exterior_adjacent: bd.exterior_zone.as_ref() == Some(&ZoneType::Outdoor),
+            exterior_adjacent: bd.exterior == hares_types::ZoneRef::Outdoor,
         })
     }
 
@@ -192,8 +192,32 @@ mod tests {
         building
             .zones
             .iter()
-            .position(|z| z.zone_type == zone_type)
+            .position(|z| match zone_type {
+                ZoneType::Conditioned => {
+                    z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned()
+                }
+                ZoneType::Attic => z.kind == hares_types::SpaceKind::Attic,
+                ZoneType::Garage => z.kind == hares_types::SpaceKind::Garage,
+                ZoneType::Foundation => z.kind == hares_types::SpaceKind::Foundation,
+                _ => false,
+            })
             .unwrap_or_else(|| panic!("zone type {zone_type:?} not found in building"))
+    }
+
+    fn legacy_zone_type(zone_ref: &hares_types::ZoneRef) -> Option<ZoneType> {
+        match zone_ref {
+            hares_types::ZoneRef::Modelled(key) => match key.0.as_str() {
+                "conditioned" => Some(ZoneType::Conditioned),
+                "attic" => Some(ZoneType::Attic),
+                "garage" => Some(ZoneType::Garage),
+                "foundation" => Some(ZoneType::Foundation),
+                _ => None,
+            },
+            hares_types::ZoneRef::Outdoor => Some(ZoneType::Outdoor),
+            hares_types::ZoneRef::Ground => Some(ZoneType::Ground),
+            hares_types::ZoneRef::Adiabatic => Some(ZoneType::Adjacent),
+            hares_types::ZoneRef::Other(raw) => Some(ZoneType::Other(raw.clone())),
+        }
     }
 
     // ── Test 1: HPXML parse correctness ──────────────────────────────────
@@ -211,12 +235,12 @@ mod tests {
         let conditioned = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Conditioned)
+            .find(|z| z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned())
             .expect("conditioned zone must exist");
         let attic = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Attic)
+            .find(|z| z.kind == hares_types::SpaceKind::Attic)
             .expect("attic zone must exist");
 
         // Zone volumes
@@ -316,7 +340,7 @@ mod tests {
         // Solar absorptance -- must be present on HPXML-parsed exterior walls.
         let living_walls: Vec<_> = hpxml_walls
             .iter()
-            .filter(|b| b.interior_zone.as_ref() == Some(&ZoneType::Conditioned))
+            .filter(|b| b.interior.is_modelled("conditioned"))
             .collect();
         for w in &living_walls {
             let abs = w.solar_absorptance.unwrap_or_else(|| {
@@ -679,11 +703,13 @@ mod tests {
             .expect("envelope LUT must be loaded");
         eprintln!("\n=== LUT Resolution per Boundary ===");
         for bd in &building.boundaries {
+            let interior = legacy_zone_type(&bd.interior);
+            let exterior = legacy_zone_type(&bd.exterior);
             let name = bd.lut_boundary_name.as_deref().or_else(|| {
                 resolve_boundary_name(
                     &bd.boundary_type,
-                    bd.interior_zone.as_ref(),
-                    bd.exterior_zone.as_ref(),
+                    interior.as_ref(),
+                    exterior.as_ref(),
                     bd.floor_or_ceiling,
                 )
             });
@@ -844,7 +870,7 @@ mod tests {
             .zip(&exterior_conditions)
             .zip(&boundary_inputs)
         {
-            if bd.exterior_zone.as_ref() != Some(&ZoneType::Outdoor) {
+            if bd.exterior != hares_types::ZoneRef::Outdoor {
                 continue;
             }
             let is_fenestration = matches!(
@@ -852,16 +878,17 @@ mod tests {
                 BoundaryType::Window | BoundaryType::Skylight
             );
             use hares_physics::film_coefficients::{ZoneLabel, film_resistances};
-            let interior = match bd.interior_zone.as_ref() {
-                Some(ZoneType::Attic) => ZoneLabel::Attic,
-                Some(ZoneType::Garage) => ZoneLabel::Garage,
-                Some(ZoneType::Foundation) => ZoneLabel::Foundation,
-                Some(ZoneType::Ground) => ZoneLabel::Ground,
-                Some(ZoneType::Conditioned)
-                | Some(ZoneType::Outdoor)
-                | Some(ZoneType::Adjacent)
-                | Some(ZoneType::Other(_))
-                | None => ZoneLabel::Conditioned,
+            let interior = match &bd.interior {
+                hares_types::ZoneRef::Modelled(key) if key.0 == "attic" => ZoneLabel::Attic,
+                hares_types::ZoneRef::Modelled(key) if key.0 == "garage" => ZoneLabel::Garage,
+                hares_types::ZoneRef::Modelled(key) if key.0 == "foundation" => {
+                    ZoneLabel::Foundation
+                }
+                hares_types::ZoneRef::Ground => ZoneLabel::Ground,
+                hares_types::ZoneRef::Modelled(_)
+                | hares_types::ZoneRef::Outdoor
+                | hares_types::ZoneRef::Adiabatic
+                | hares_types::ZoneRef::Other(_) => ZoneLabel::Conditioned,
             };
             let tilt_deg = bd.tilt_deg.unwrap_or(90.0);
             let local_wind_m_s = 2.0 * conditions.local_wind_factor;
@@ -894,14 +921,16 @@ mod tests {
         let mut hares_by_name: std::collections::HashMap<String, AggregatedBoundary> =
             std::collections::HashMap::new();
         for (bd, diag_bd) in building.boundaries.iter().zip(diag.boundaries.iter()) {
+            let interior = legacy_zone_type(&bd.interior);
+            let exterior = legacy_zone_type(&bd.exterior);
             let name = bd
                 .lut_boundary_name
                 .clone()
                 .or_else(|| {
                     resolve_boundary_name(
                         &bd.boundary_type,
-                        bd.interior_zone.as_ref(),
-                        bd.exterior_zone.as_ref(),
+                        interior.as_ref(),
+                        exterior.as_ref(),
                         bd.floor_or_ceiling,
                     )
                     .map(|s| s.to_string())

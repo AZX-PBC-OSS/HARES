@@ -80,6 +80,7 @@ fn dwelling_config(
         weather: WeatherInput::Path(weather_path),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim, None, 100, None),
+        zone_manifest: None,
     }
 }
 

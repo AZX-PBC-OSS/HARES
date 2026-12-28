@@ -12,10 +12,14 @@ use hares_envelope::boundary_rc::{
     BoundaryInput, ExteriorTarget, LayerInput, TEMPERATURE_CAPACITANCE_MULTIPLIER_DEFAULT,
     ZoneInput, assemble_building_rc, derive_zone_capacitances, skin_rad_coupling,
 };
-use hares_envelope::thermal_solver::{BoundaryCategory, ExteriorSurfaceInfo, InfiltrationMethod};
+use hares_envelope::thermal_solver::{
+    BoundaryCategory, BoundaryDiagnosticInfo, DoorwayConfig, DoorwayOpenFraction, DrivingTemp,
+    ExteriorSurfaceInfo, InfiltrationMethod, NaturalVentilationConfig,
+};
 use hares_envelope::{
-    InteriorLwrMethod, InteriorLwrZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel,
-    StateSpaceWiring, ThermalSolver, ThermalSolverConfig,
+    HumiditySolver, HumiditySolverConfig, IdealCapacityRequest, InteriorLwrMethod,
+    InteriorLwrZoneConfig, InteriorSurfaceInfo, OutputMapping, StateSpaceModel, StateSpaceWiring,
+    ThermalSolver, ThermalSolverConfig, ThermalSolverError,
 };
 use hares_physics::film_coefficients::{
     AirFilmBoundaryType, AirFilmFloorOrCeiling, StandardAirFilmBoundary, SurfaceRoughness,
@@ -25,11 +29,15 @@ use hares_physics::infiltration::{
     ShieldingClass, TerrainClass, attic_ela_coefficients, terrain_wind_speed_for_class,
 };
 use hares_physics::units::r_value_ip_to_si;
+use hares_types::alloc_count::{CountingAllocator, thread_allocations};
 use hares_types::{
-    DomainSolver, EnvironmentState, GridState, PortSlots, SurfaceIrradiance, ThermalAccumulator,
-    ThermalCategory, WeatherState, ZoneId, ZoneState,
+    DomainSolver, DomainUpdate, EnvironmentState, GridState, PortSlots, SurfaceIrradiance,
+    ThermalAccumulator, ThermalCategory, WeatherState, ZoneId, ZoneState,
 };
 use nalgebra::DMatrix;
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -174,6 +182,33 @@ fn build_two_zone_solver(
         .expect("ThermalSolver construction must succeed")
 }
 
+fn zero_zone2_gain_model() -> (StateSpaceModel, StateSpaceWiring) {
+    let n = 2usize;
+    let caps = [300_000.0, 250_000.0];
+    let mut a_c = DMatrix::zeros(n, n);
+    let mut b_c = DMatrix::zeros(n, n + 1);
+    for (i, &c) in caps.iter().enumerate() {
+        a_c[(i, i)] = -40.0 / c;
+        b_c[(i, 0)] = 40.0 / c;
+    }
+    b_c[(0, 1)] = 1.0 / caps[0];
+    let mapping = OutputMapping {
+        output_count: n,
+        node_to_output: vec![(0, 0, 1.0), (1, 1, 1.0)],
+        input_to_output: vec![],
+    };
+    let model = StateSpaceModel::from_continuous(&a_c, &b_c, 60.0, &mapping).unwrap();
+    let wiring = StateSpaceWiring {
+        zone_state_indices: HashMap::from([(ZONE1, 0), (ZONE2, 1)]),
+        zone_output_indices: HashMap::from([(ZONE1, 0), (ZONE2, 1)]),
+        zone_sensible_input_indices: HashMap::from([(ZONE1, 1), (ZONE2, 2)]),
+        outdoor_temp_input_indices: vec![0],
+        c_zone_j_k: HashMap::from([(ZONE1, caps[0]), (ZONE2, caps[1])]),
+        ..Default::default()
+    };
+    (model, wiring)
+}
+
 fn two_zone_ports() -> PortSlots {
     PortSlots {
         thermal: vec![
@@ -187,6 +222,108 @@ fn two_zone_ports() -> PortSlots {
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
+
+#[test]
+fn empty_conditioned_zone_filter_excludes_every_legacy_aggregate_gain() {
+    let env = two_zone_env(20.0, 20.0, 10.0);
+    let (model, wiring) = zero_zone2_gain_model();
+    let config = ThermalSolverConfig {
+        multi_zone: true,
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver =
+        ThermalSolver::new_with_conditioned_zones(model, wiring, config, 60.0, &env, 20.0, &[])
+            .expect("an explicitly empty conditioned-zone set is valid for a floating model");
+    let mut zone1_gain = ThermalAccumulator::new(ZONE1);
+    zone1_gain.add(100.0, 0.0, 0.0, ThermalCategory::InternalGain);
+    let ports = PortSlots {
+        thermal: vec![zone1_gain, ThermalAccumulator::new(ZONE2)],
+        ..Default::default()
+    };
+
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .expect("the floating model steps");
+
+    let gains = solver.component_gains();
+    assert!(
+        gains.by_zone.iter().any(|(zone, zone_gains)| *zone == ZONE1
+            && (zone_gains.internal_gain_w - 100.0).abs() < 1e-9),
+        "the per-zone diagnostic must retain the floating zone's gain"
+    );
+    assert_eq!(
+        gains.internal_gain_w, 0.0,
+        "no zone belongs in the legacy conditioned aggregate when the conditioned set is empty"
+    );
+}
+
+#[test]
+fn natural_ventilation_rejects_a_non_primary_zone_configuration() {
+    let env = two_zone_env(20.0, 26.0, 10.0);
+    let (model, wiring) = zero_zone2_gain_model();
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        natural_ventilation: vec![(ZONE2, NaturalVentilationConfig::from_window_area(1.0))],
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let err = ThermalSolver::new(model, wiring, config, 60.0, &env, 20.0)
+        .expect_err("only the primary zone may configure natural ventilation in this slice");
+    assert!(
+        err.to_string().contains("zone 2") && err.to_string().contains("primary indoor zone 1"),
+        "error must name the rejected and primary zones: {err}"
+    );
+}
+
+#[test]
+fn multi_zone_aggregate_gains_sum_all_zones() {
+    let env = two_zone_env(24.0, 18.0, 5.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        infiltration: vec![
+            (ZONE1, InfiltrationMethod::Ach { ach: 0.5 }),
+            (ZONE2, InfiltrationMethod::Ach { ach: 0.25 }),
+        ],
+        ventilation_flow_m3_s: 0.08,
+        ventilation: hares_envelope::thermal_solver::MechanicalVentilationParams {
+            zone_flow_m3_s: HashMap::from([(ZONE2, 0.04)]),
+            ..Default::default()
+        },
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, 24.0, config);
+    let mut ports = two_zone_ports();
+    ports.thermal[0].add(100.0, 0.0, 0.0, ThermalCategory::HvacDehumidification);
+    ports.thermal[1].add(250.0, 0.0, 0.0, ThermalCategory::HvacDehumidification);
+    ports.thermal[0].add(30.0, 0.0, 0.0, ThermalCategory::ResidualIdealHvac);
+    ports.thermal[1].add(-40.0, 0.0, 0.0, ThermalCategory::ResidualIdealHvac);
+    ports.thermal[0].add(1_000.0, 200.0, 0.0, ThermalCategory::InternalGain);
+    ports.thermal[1].add(2_000.0, 400.0, 0.0, ThermalCategory::InternalGain);
+    ports.thermal[0].shortwave_gain_w = 50.0;
+    ports.thermal[1].shortwave_gain_w = 75.0;
+
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .expect("the ventilated multi-zone step resolves");
+
+    let gains = solver.component_gains();
+    assert_eq!(gains.hvac_dehumidification_w, 350.0);
+    assert_eq!(gains.residual_ideal_hvac_w, -10.0);
+    assert_eq!(gains.port_convective_w, 3_340.0);
+    assert_eq!(gains.port_radiant_w, 600.0);
+    assert_eq!(gains.port_shortwave_w, 125.0);
+    let zone_sum: f64 = gains
+        .by_zone
+        .iter()
+        .map(|(_, zone)| zone.infiltration_w + zone.ventilation_w + zone.natural_ventilation_w)
+        .sum();
+    assert!(
+        (gains.combined_airflow_sensible_w - zone_sum).abs() < 1e-9,
+        "the aggregate combined airflow gain must cover every zone: aggregate={} W, zone sum={zone_sum} W, primary={} W",
+        gains.combined_airflow_sensible_w,
+        gains.infiltration_w + gains.ventilation_w + gains.natural_ventilation_w,
+    );
+}
 
 /// Zone 1 at 25 C, zone 2 at 15 C, connected by a wall. After one step,
 /// zone 1 must have cooled and zone 2 must have warmed (heat flows hot to cold).
@@ -247,6 +384,80 @@ fn test_two_zone_coupled_wall_heat_direction() {
     assert!(
         t2_after < t1_init,
         "zone 2 must remain below zone 1 initial: t2={t2_after}, t1_init={t1_init}"
+    );
+}
+
+#[test]
+fn interzone_partition_convection_is_not_reported_as_internal_mass() {
+    let t1_init = 25.0;
+    let t2_init = 15.0;
+    let outdoor = 10.0;
+    let env = two_zone_env(t1_init, t2_init, outdoor);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        multi_zone: true,
+        boundary_diagnostics: vec![
+            BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZONE1,
+                ua_w_k: 32.0,
+                driving_temp: DrivingTemp::Zone(ZONE2),
+                category: BoundaryCategory::InterzonePartition,
+                surface_id: None,
+            },
+            BoundaryDiagnosticInfo::SteadyState {
+                zone_id: ZONE2,
+                ua_w_k: 32.0,
+                driving_temp: DrivingTemp::Zone(ZONE1),
+                category: BoundaryCategory::InterzonePartition,
+                surface_id: None,
+            },
+        ],
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, t1_init, config);
+    let mut snap = solver.snapshot_state();
+    snap.x[1] = t2_init;
+    solver.restore_state(&snap).expect("restore must succeed");
+
+    let ports = two_zone_ports();
+    solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .expect("partition-only step resolves");
+
+    let gains = solver.component_gains();
+    let zone1 = gains
+        .by_zone
+        .iter()
+        .find(|(id, _)| *id == ZONE1)
+        .map(|(_, g)| g)
+        .expect("zone 1 gains present");
+    let zone2 = gains
+        .by_zone
+        .iter()
+        .find(|(id, _)| *id == ZONE2)
+        .map(|(_, g)| g)
+        .expect("zone 2 gains present");
+    assert_eq!(
+        gains.internal_mass_heat_gain_w, 0.0,
+        "inter-zone partition flux must not be reported in aggregate internal mass heat gain"
+    );
+    assert_eq!(
+        zone1.internal_mass_heat_gain_w, 0.0,
+        "inter-zone partition flux must not be reported in zone 1 internal mass heat gain"
+    );
+    assert_eq!(
+        zone2.internal_mass_heat_gain_w, 0.0,
+        "inter-zone partition flux must not be reported in zone 2 internal mass heat gain"
+    );
+    assert!(
+        zone1.interzone_partition_heat_gain_w < 0.0,
+        "hot zone 1 must lose heat through the inter-zone partition: {}",
+        zone1.interzone_partition_heat_gain_w
+    );
+    assert!(
+        zone2.interzone_partition_heat_gain_w > 0.0,
+        "cold zone 2 must gain heat through the inter-zone partition: {}",
+        zone2.interzone_partition_heat_gain_w
     );
 }
 
@@ -1496,3 +1707,128 @@ fn multi_zone_infiltration_balance_is_timestep_independent() {
         coarse.t_conditioned_c
     );
 }
+
+#[test]
+fn doorway_mixing_cools_hot_zone_and_publishes_typed_exchange() {
+    let env = two_zone_env(30.0, 20.0, 20.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        doorways: vec![DoorwayConfig::new(
+            "living_door",
+            ZONE1,
+            ZONE2,
+            0.9,
+            2.1,
+            DoorwayOpenFraction::Constant(1.0),
+        )],
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, 30.0, config);
+    let mut snap = solver.snapshot_state();
+    snap.x[0] = 30.0;
+    snap.x[1] = 20.0;
+    solver.restore_state(&snap).unwrap();
+    let ports = two_zone_ports();
+    let update = solver
+        .resolve_new(&ports, &env, Duration::from_secs(60))
+        .unwrap();
+    assert_eq!(update.interzone_exchanges.len(), 1);
+    let exchange = &update.interzone_exchanges[0];
+    assert_eq!(exchange.connection_id, "living_door");
+    assert_eq!(exchange.from_zone, ZONE1);
+    assert_eq!(exchange.to_zone, ZONE2);
+    assert!(exchange.open_fraction == 1.0);
+    assert!(
+        exchange.volume_flow_m3_s > 0.1,
+        "flow={}",
+        exchange.volume_flow_m3_s
+    );
+    assert!(exchange.mass_flow_kg_s > 0.0);
+    assert!(
+        exchange.sensible_w > 0.0,
+        "sensible={}",
+        exchange.sensible_w
+    );
+    assert!(exchange.moisture_mass_flow_kg_s.is_none());
+    let t1 = update
+        .zone_temperatures_c
+        .iter()
+        .find(|(z, _)| *z == ZONE1)
+        .unwrap()
+        .1;
+    let t2 = update
+        .zone_temperatures_c
+        .iter()
+        .find(|(z, _)| *z == ZONE2)
+        .unwrap()
+        .1;
+    assert!(t1 < 30.0 && t2 > 20.0, "t1={t1}, t2={t2}");
+    assert!(t1 > t2, "mixing should not overshoot: t1={t1}, t2={t2}");
+    let (gains, stored, loss) = solver.thermal_balance_terms();
+    let residual = gains.iter().sum::<f64>() - stored - loss;
+    assert!(residual.abs() < 1e-8, "balance residual {residual}");
+    assert!(!solver.last_mixing().is_empty());
+}
+
+#[test]
+fn simultaneous_ideal_targets_hit_distinct_coupled_zone_targets() {
+    let env = two_zone_env(20.0, 26.0, 20.0);
+    let config = ThermalSolverConfig {
+        indoor_zone_id: ZONE1,
+        doorways: vec![DoorwayConfig::new(
+            "living_door",
+            ZONE1,
+            ZONE2,
+            0.9,
+            2.1,
+            DoorwayOpenFraction::Constant(1.0),
+        )],
+        ..ThermalSolverConfig::new(ZONE1)
+    };
+    let mut solver = build_two_zone_solver(&env, 20.0, config);
+    let mut snap = solver.snapshot_state();
+    snap.x[0] = 20.0;
+    snap.x[1] = 26.0;
+    solver.restore_state(&snap).unwrap();
+    let ports = two_zone_ports();
+    solver.prepare_inputs(&ports, &env).unwrap();
+    let requests = [
+        IdealCapacityRequest::fixed(ZONE1, 22.0),
+        IdealCapacityRequest::fixed(ZONE2, 24.0),
+    ];
+    let mut capacities = Vec::new();
+    solver
+        .solve_ideal_capacities_for_targets(&requests, &mut capacities)
+        .unwrap();
+    assert_eq!(capacities.len(), 2);
+    let q1 = capacities.iter().find(|(z, _)| *z == ZONE1).unwrap().1;
+    let q2 = capacities.iter().find(|(z, _)| *z == ZONE2).unwrap().1;
+    let mut delivery = two_zone_ports();
+    for (acc, q) in delivery.thermal.iter_mut().zip([q1, q2]) {
+        if q >= 0.0 {
+            acc.add(q, 0.0, 0.0, ThermalCategory::HvacHeating);
+        } else {
+            acc.add(q, 0.0, 0.0, ThermalCategory::HvacCooling);
+        }
+    }
+    let update = solver
+        .resolve_new(&delivery, &env, Duration::from_secs(60))
+        .unwrap();
+    let t1 = update
+        .zone_temperatures_c
+        .iter()
+        .find(|(z, _)| *z == ZONE1)
+        .unwrap()
+        .1;
+    let t2 = update
+        .zone_temperatures_c
+        .iter()
+        .find(|(z, _)| *z == ZONE2)
+        .unwrap()
+        .1;
+    assert!((t1 - 22.0).abs() < 1e-9, "t1={t1}, q1={q1}");
+    assert!((t2 - 24.0).abs() < 1e-9, "t2={t2}, q2={q2}");
+}
+
+#[path = "multi_zone_coupling/doorway.rs"]
+mod doorway;

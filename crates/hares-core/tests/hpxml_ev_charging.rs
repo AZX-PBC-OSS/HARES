@@ -118,6 +118,7 @@ fn config(hpxml: &Path, overrides: Option<Value>) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

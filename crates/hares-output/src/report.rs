@@ -884,10 +884,13 @@ mod tests {
         let catalogue = crate::catalogue::build_catalogue(&crate::catalogue::CatalogueInput {
             equipment: Vec::new(),
             zones: Vec::new(),
+            zone_metrics: Vec::new(),
             actors: Vec::new(),
             buses: Vec::new(),
             island_components: Vec::new(),
             has_immediate_transfer: false,
+            multi_zone: false,
+            doorways: Vec::new(),
         })
         .expect("empty dwelling catalogue builds");
 

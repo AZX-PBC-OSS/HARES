@@ -6,7 +6,7 @@ use chrono::{DateTime, Duration, FixedOffset};
 use hares_physics::solar::{ENERGYPLUS_SIMPLE_WINDOW_MAX_U_W_M2_K, MAX_WINDOW_U_W_M2_K};
 use hares_physics::units as conv;
 
-use super::building::{Building, Window, ZoneType, parse_xml_document};
+use super::building::{Building, Window, parse_xml_document};
 use super::elements::*;
 use crate::hvac_rating::HvacRatingKind;
 use crate::schedule::{ScheduleTimeSeries, normalize_column_name};
@@ -323,7 +323,8 @@ pub fn validate_building_ranges(building: &Building) -> ValidationReport {
     let mut report = ValidationReport::default();
 
     for zone in &building.zones {
-        if matches!(zone.zone_type, ZoneType::Conditioned)
+        if zone.kind == hares_types::SpaceKind::Indoor
+            && zone.is_conditioned()
             && let Some(area_m2) = zone.floor_area_m2
             && !(20.0..=1_000.0).contains(&area_m2)
         {
@@ -1296,7 +1297,7 @@ mod tests {
         let conditioned = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, crate::hpxml::building::ZoneType::Conditioned))
+            .find(|z| z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned())
             .expect("should have conditioned zone");
         // 1800 ft² → 167.225 m²
         let area_m2 = conditioned.floor_area_m2.expect("should have area");

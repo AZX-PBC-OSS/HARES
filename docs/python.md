@@ -353,7 +353,7 @@ any state changes. `upgrade_panel` rejects Python `bool` ampacities with
 replay blocker. Effective changes reach installed
 equipment, dynamically added or replaced equipment, and
 `estimate_pv_capacity` without a `service` override, and are persisted in
-checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 41).
+checkpoints and `SteppableFleet` snapshots (`CHECKPOINT_VERSION` 42).
 
 Both mutations pre-flight the candidate read-only against every installed
 unit before committing. A resistance water heater whose retained
@@ -392,7 +392,15 @@ column and, for each nullable variable, a `<name> [valid steps]` column
 counting the steps that contributed a value.
 
 `step()`'s dict carries `"timestamp"` as a naive `datetime` equal to the
-row's `Time`. A schedule row maps to a step by the step's local time of
+row's `Time`. Per-zone temperatures ride the step dict under
+`"Temperature - {label} (C)"` using the dwelling's ZoneMap labels: legacy
+single-zone homes keep `Indoor`, `Attic`, and `Zone_N`, and multi-zone
+homes use each zone's unique display name or canonical key; `Dwelling.step`,
+the batch step, and `SteppableFleet.step` share the same dwelling-owned
+label cache. This shared label contract is the versioned replacement for the
+former `zone_id.0 == 0` special case that emitted `Temperature - Zone_1 (C)`
+for the first zone; the release notes record the key migration for callers.
+A schedule row maps to a step by the step's local time of
 year divided by the step length, over a 365-day year: dates after
 February 28 in a leap year take their non-leap ordinal. The local time
 is the step's civil time under the run's resolved daylight-saving rule:
@@ -454,12 +462,15 @@ assert first == datetime(2023, 1, 1, 0, 0), "the first Time is start_time's wall
 
 ## Equipment zones
 
-Every HVAC unit, water heater and ventilation unit runs in a zone it can
-name; a unit that names none fails when the dwelling is built.
+Every HVAC unit, water heater and ventilation unit resolves to a zone at
+assembly; an unresolved zone fails when the dwelling is built.
 
 - HVAC equipment (furnaces, boilers, baseboards, air conditioners, heat
   pumps, ideal HVAC), dehumidifiers and ventilation serve the zone given by
-  `zone_id`, or the dwelling's conditioned zone when `zone_id` is omitted.
+  `zone_id` or an HPXML/manifest zone binding. A single-zone dwelling falls
+  back to its conditioned zone when the binding is omitted; every such unit
+  in a multi-zone dwelling requires an explicit binding and fails closed
+  without one.
 - Water heaters need a `zone_id` (or, from HPXML, a `Location`). The
   Python water heater classes take it as a required keyword argument, so a
   heater built without one raises `TypeError` at construction. HPXML
@@ -480,10 +491,13 @@ name; a unit that names none fails when the dwelling is built.
 
 ## Resolved zone metadata
 
-Every dwelling read-back names its zones the same way, so a consumer can
-tell conditioned living zones from unconditioned spaces (attics, garages,
-foundations) without re-deriving the rule. `Dwelling.resolved_model()` and
-`DwellingBlueprint.validate()` carry a `zones` list sorted by ascending
+The resolved, environment, and telemetry read-backs name their zones the
+same way, so a consumer can tell conditioned living zones from
+unconditioned spaces (attics, garages, foundations) without re-deriving the
+rule. The output-label and step-key read-back is `Dwelling.zones`, described
+under "Multi-zone configuration and read-back" below.
+`Dwelling.resolved_model()` and `DwellingBlueprint.validate()` carry a
+`zones` list sorted by ascending
 zone id, one entry per zone with its `id`, canonical `name`
 (`"Indoor"` for the conditioned zone, `"Zone<N>"` otherwise), `zone_type`
 label, `is_conditioned` flag, assembled `volume_m3` and resolved
@@ -492,10 +506,90 @@ declares nor derives one). The same identity
 rides `Dwelling.latest_env()["zones"]` (`zone_type` and `is_conditioned`
 looked up by id from the resolved model) and `Telemetry.zone()`, whose
 `ids`, `zone_types` and `is_conditioned` vectors align index-for-index
-with `names` and the per-zone `temperature_c`. A conditioned attic,
-garage or foundation merges into the conditioned zone at parse, so only
-the `Conditioned` zone type reports `is_conditioned == True`.
+with `names` and the per-zone `temperature_c`. HPXML parsing merges a
+conditioned attic, garage or foundation into the conditioned zone; an
+explicitly modelled manifest zone is conditioned only when it is an indoor
+zone declared `conditioning = "conditioned"`; `conditioning = "conditioned"`
+on an attic, garage, or foundation manifest zone is rejected at validation,
+so `is_conditioned` is never true for a non-indoor manifest zone. Every
+configured inter-zone doorway is reported under
+`resolved_model()["doorways"]` with its `connection_id`, modelled `zone_a`
+and `zone_b` zone ids, and the resolved design-day `sizing_open_fraction`
+(`0.0` for a closeable interior door, the declared fraction for a permanent
+archway, or the explicit override).
 
+## Multi-zone configuration and read-back
+
+`DwellingConfig`, `Dwelling.from_hpxml`, and `DwellingBlueprint.from_hpxml`
+accept a `zone_manifest` keyword carrying a manifest file path, inline
+TOML/JSON text, or a `ZoneManifestDict` mapping (`schema_version = 1`).
+Mappings and inline text are validated through the same canonical
+`ZoneManifest` schema as the Rust config path, so unknown keys, unsupported
+schema versions, duplicate zones, dangling references, and non-finite
+geometry fail closed with `ValueError` (`HaresConfigError` for manifest
+parser and assembly errors); an inline or mapping manifest fails at
+construction, while a path is parsed with the dwelling's inputs. Zone
+setpoints are accepted only on conditioned indoor zones, a non-empty manifest
+must declare at least one indoor zone, and the overlay is atomic so a rejected
+manifest leaves the building unchanged. On a successful overlay the building
+conditioned volume and ceiling height are derived from the conditioned indoor
+zones, so reclassifying an indoor zone as unconditioned shrinks the conditioned
+totals consumed by infiltration, autosizing, and height estimates.
+The `DwellingConfig.zone_manifest` getter reports the retained source
+(path, or `<content text>` for inline/mapping input).
+
+`Dwelling.zones` returns one `ZoneInfoDict` per modelled zone in ascending
+zone-id order: `id`, canonical `key`, the `display_name` used in output
+columns and step keys, `kind`, `conditioning`, resolved `floor_area_m2`,
+assembled `volume_m3`, and the primary legacy routing `legacy_alias` where
+one applies (`None` for a floating unconditioned indoor zone).
+`RunMetrics.zone_metrics` maps canonical zone key to `ZoneMetrics` records
+(mean/min/max temperature, floor area, conditioning and HVAC service flags,
+per-axis comfort and unmet hours, and per-zone envelope loads); join a
+`Dwelling.zones` entry to its `RunMetrics.zone_metrics` record by the shared
+canonical `key` (its `ZoneInfoDict.key` is the metrics mapping key, and the
+record carries the same `zone_key`). Mean, minimum, and maximum zone
+temperatures are `None` when the zone recorded no finite temperature sample
+rather than a fabricated `0.0 C`. Per-zone envelope loads use
+`ZoneEnvelopeLoadsKwh`, which integrates each zone's envelope columns
+including the inter-zone partition and doorway sensible columns and carries
+no per-zone `duct_loss_kwh` field (building-level duct loss lives on
+`RunMetrics.envelope_loads_kwh.duct_loss_kwh`).
+`RunMetrics.worst_zone_unmet_load_hours` is the largest eligible
+conditioned zone's unmet-load hours. Floating unconditioned indoor zones and
+unconditioned non-indoor attic/garage/foundation spaces report `None` band
+metrics and are excluded from the dwelling summaries; the top-level
+`RunMetrics.comfort_hours` and `RunMetrics.unmet_load_hours` are the
+conditioned-floor-area weighted mean over eligible conditioned zones (those
+with finite setpoint data), matching the eligible-zone rule above.
+`FleetResult.zone_metrics` nests the same per-zone records by building id
+and zone key for homes that requested metrics, without changing the `homes`,
+`aggregate`, or `covered_weight` tables. Reading it with duplicate building
+ids carrying metrics raises `ValueError` rather than silently dropping one
+home's records.
+
+
+`RunMetrics` multi-zone table scoring (`metrics_from_table`) requires the
+table's `Total Electric Power (kW)` column plus every modelled zone's
+`Temperature - {label} (C)` column (emitted from report verbosity 2) and,
+for each conditioned zone with a declared setpoint axis, at least one
+scheduled or runtime setpoint column for that axis (all per-zone setpoint
+columns are emitted from verbosity 7). Missing required columns raise a
+`HaresSimulationError` naming the zone, label, and minimum verbosity; a
+verbosity-7 report carries every required column and scores bit-identically
+to `RunResult.metrics`.
+On a multi-zone report the legacy building-wide `Scheduled Heating Setpoint
+(C)`, `Scheduled Cooling Setpoint (C)`, `Runtime Heating Setpoint (C)`,
+`Runtime Cooling Setpoint (C)`, and `Unmet HVAC Load (C)` columns are present
+but null; the per-zone setpoint columns (verbosity 7) and per-zone metrics are
+the multi-zone surface, while `Temperature - Indoor (C)` remains the
+conditioned-floor-area weighted mean of the conditioned indoor zones only.
+`RunMetrics.rows_with_partial_setpoint_data_fraction` is the fraction of
+rows where at least one scored setpoint chain/axis carried valid but
+non-finite telemetry, counting each row once: the single-zone building-level
+chain when present, or on a multi-zone run only conditioned zones with
+declared setpoint columns (the legacy chain is ignored). It is `None` when no
+scored setpoint surface is configured.
 
 ## Ground-coupled foundations
 
@@ -546,7 +640,7 @@ temperature; non-annual weather history takes an
 explicitly labeled approximate harmonic fallback and emits one structured
 `WarningLog` entry naming the day count and fallback. Checkpoints and `SteppableFleet` snapshots
 persist soil temperatures and pending interface state under
-`CHECKPOINT_VERSION` 41 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 10; in JSON the
+`CHECKPOINT_VERSION` 42 and `THERMAL_SNAPSHOT_SCHEMA_VERSION` 11; in JSON the
 two ground-domain temperature vectors are packed little-endian `f64` bit
 patterns in padded standard base64, while postcard keeps the plain binary
 encoding, and checkpoints written by earlier builds are rejected with a
@@ -622,7 +716,16 @@ Every typed equipment config class can enter a roster from Python:
   first step and mid-run.
 - `Dwelling.replace_equipment(name, equipment, *, transfer_state=False)`
   replaces the named live unit, initializing it fresh from the supplied
-  configuration by default. Passing `transfer_state=True` preserves supported
+  configuration by default. In a multi-zone dwelling, live equipment addition
+  and replacement enforce the same ventilation-fan roster invariants as build
+  assembly: at most one fan per zone, one shared balance/direction/recovery
+  configuration, and at most one heat-recovery fan, checked against the
+  surviving roster when a replacement evicts a fan. Fan additions, removals,
+  and replacements also update the solver's per-zone flows, shared recovery
+  model, and fan-free mechanical baseline atomically; when a scheduled
+  ventilation flow is configured, the affected full-column couplings are
+  updated in place while the recovery-independent scheduled-flow variants
+  stay invariant. Passing `transfer_state=True` preserves supported
   first-law continuity from the evicted unit before the roster commits: a
   storage water heater replacement carries the volume-weighted mean tank
   temperature and draw-schedule positions, a battery carries its stored energy
@@ -928,9 +1031,10 @@ full `save_checkpoint`/`restore_state` round trips, and a fully restored
 dwelling resumes the same trajectory as the continuous run.
 `restore_building_state` is deliberately different: it keeps the current
 equipment roster and its controller metadata instead of restoring equipment
-blobs, resets the building shell state, and clears the transient
+blobs, reinstalls the target's declared ventilation roster (rated flows, not
+last-step dynamics), resets the building shell state, and clears the transient
 non-addressable count. The six HVAC per-equipment checkpoint versions persist the controller and
-band fields; the current global `CHECKPOINT_VERSION` is `41`.
+band fields; the current global `CHECKPOINT_VERSION` is `42`.
 
 ```python
 dw.queue_end_use_control(
@@ -1920,7 +2024,10 @@ A full restore requires the same equipment roster and report/metrics layout;
 restored equipment may extend the live thermal and humidity port layout to
 match its checkpointed declarations. Reports must use memory destinations. The
 prior-segment `restore_building_state` keeps live equipment state and resets
-the clock to step 0 and is not a resume contract.
+the clock to step 0 and is not a resume contract; on a started or finished
+target it reinstalls the target's current declared ventilation roster (rated
+flows and declared shared physics, including live equipment changes), not the
+prior run's last-step dynamic flows.
 
 ## SteppableFleet
 
@@ -2211,6 +2318,38 @@ Maturin builds against the Python in the active virtualenv. Verify with
 `uv run python --version`: it should be 3.12.x or 3.13.x.
 
 ## Numeric changes
+
+- 2026-12-26: Multi-zone conditioned spaces and floating unconditioned indoor
+  rooms. HPXML v4.2 `<Zones>/<Spaces>` and the canonical `ZoneManifest` sidecar
+  declare multiple modelled zones with explicit multi-layer inter-zone
+  partitions, Brown and Solvason doorway buoyancy mixing, Kiva 2D ground
+  domains planned per connected foundation group, per-zone simultaneous
+  design-day autosizing, per-zone outputs, and per-zone `ZoneMetrics` with
+  `worst_zone_unmet_load_hours`. The thermal step composes doorway mixing
+  exactly with the full-column Woodbury operator (and the experimental
+  `PerStepTarp` diagonal path), the humidity solver consumes the same dry-air
+  mass flow in a simultaneous SPD M-matrix solve, and the joint `K x K`
+  ideal-HVAC solve reuses the step factorization. `THERMAL_SNAPSHOT_SCHEMA_VERSION`
+  advances from `10` to `11` to persist sorted step-start doorway mixing
+  records, per-zone mechanical ventilation flows, and the live ventilation
+  roster's shared balance and direction, and `CHECKPOINT_VERSION`
+  from `41` to `42` to persist the per-zone metrics plan and accumulators,
+  with the pinned schema digest re-pinned and the fuzz checkpoint seeds
+  refreshed; `HARESFS\0 ENVELOPE_VERSION` stays `3`
+  and no additional per-equipment checkpoint version changes for multi-zone
+  state. Python step dictionaries drop the dead `zone_id.0 == 0` branch in both
+  the dwelling and fleet paths and share one `ZoneLabelCache` with the output
+  roster, so the first zone's key moves from `Temperature - Zone_1 (C)` to
+  `Temperature - Indoor (C)` and a legacy attic zone's key moves from
+  `Temperature - Zone_2 (C)` to `Temperature - Attic (C)`; multi-zone step
+  keys use each zone's unique display name or canonical key. `Dwelling.zones`,
+  `RunMetrics.zone_metrics`, `RunMetrics.worst_zone_unmet_load_hours`, and
+  `FleetResult.zone_metrics` expose the same canonical identity, and
+  `zone_manifest` is accepted on `DwellingConfig`, `Dwelling.from_hpxml`, and
+  `DwellingBlueprint.from_hpxml`. Single-zone inputs keep the legacy scalar
+  solver path and Rust output columns, with parsed Manual J design gains now
+  feeding cooling autosizing; Python step dictionaries adopt the canonical
+  single-zone keys described above.
 
 - 2026-12-26: Combined 2D Kiva ground and live exterior-window tree. All twelve
   committed golden manifests were re-captured cleanly from the clean committed
@@ -2905,7 +3044,7 @@ Maturin builds against the Python in the active virtualenv. Verify with
   (`36`, `5`, `3`) are unchanged.
 
   All 12 committed golden manifests moved relative to `dd5cd4c8a` and were
-  re-captured cleanly from a detached worktree at `59c7892db` (`git_dirty:
+  re-captured cleanly from a clean committed checkout at `59c7892db` (`git_dirty:
   false`, identical under default and `-F dst` `compare-all`):
   `consumer_shape_900s` (gross `12153.7531` to `12291.6335 kWh`, net
   `2215.4388` to `2353.3192 kWh`, cooling COP `2.3863` to `2.4299`, comfort
@@ -3547,9 +3686,9 @@ Maturin builds against the Python in the active virtualenv. Verify with
   enclosed-zone predicate now also includes `Garage`, which completes the
   experimental `ScriptF` wiring: in ScriptF the garage's material nodes are
   wired and its radiant and solar gain distributes area-weighted to its
-  surfaces. Production StarMesh keeps its conditioned-only surface wiring,
-  so an unconditioned zone's internal gain still lands on the zone air
-  input there, exactly as for the attic and the foundation.
+  surfaces. Production StarMesh keeps its indoor-only material-node surface
+  wiring, so an unconditioned enclosed zone's internal gain still lands on
+  the zone air input there, exactly as for the attic and the foundation.
 
   Nine of the eleven default manifests re-capture against the v34 tree:
   `consumer_shape_900s`, `der_pv_battery_900s`,
@@ -3651,11 +3790,12 @@ Maturin builds against the Python in the active virtualenv. Verify with
   real unit's latent delivery followed its own coil physics and the
   virtual remainder carried no latent (the 2026-12-19 entry above adds the
   current 10 C residual condensation). A single full-fraction system keeps the
-  untouched legacy path bit for bit. Fraction-aware autosizing now scales
-  the raw zone design heating, cooling, and backup loads by the axis
-  fraction before ACCA Manual S oversizing and `<AutosizingLimits>`
-  clamps, so a partial system is sized once to `f * Q_design` and
-  delivers up to its whole nameplate with no `f^2` starvation; a resolved
+  untouched legacy path bit for bit. On that legacy single-zone path,
+  fraction-aware autosizing scales the raw zone design heating, cooling,
+  and backup loads by the axis fraction before ACCA Manual S oversizing
+  and `<AutosizingLimits>` clamps, so a partial system is sized once to
+  `f * Q_design` and delivers up to its whole nameplate with no `f^2`
+  starvation; a resolved
   fraction of `0.0` skips sizing and keeps the positive-capacity floor
   while runtime stays in `Standby`.
 

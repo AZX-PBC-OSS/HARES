@@ -10,6 +10,8 @@ use hares_types::{
     DomainId, DomainSolver, DomainUpdate, EnvironmentState, HUMIDITY, HaresError, PortSlots, ZoneId,
 };
 
+use crate::interzone_mixing::{InlineCholesky, MixingEdge, assemble_mixing_laplacian};
+
 /// Number of `f64` values each zone contributes to the humidity domain's
 /// [`DomainUpdate::custom_payload`].
 ///
@@ -76,6 +78,18 @@ pub struct HumiditySolver {
     /// Negative = frost/sublimation (moisture added to air by clamping at zero).
     /// Reset each timestep at the start of `resolve`.
     condensation_kg: HashMap<ZoneId, f64>,
+    /// Flat coupled-solve scratch, sized to the zone count at construction so
+    /// an open-doorway step allocates nothing in steady state.
+    coupled_rho_air: Vec<f64>,
+    coupled_m_eff: Vec<f64>,
+    coupled_w_old: Vec<f64>,
+    coupled_alpha: Vec<f64>,
+    coupled_diag: Vec<f64>,
+    coupled_matrix: Vec<f64>,
+    coupled_rhs: Vec<f64>,
+    coupled_raw_w: Vec<f64>,
+    coupled_edges: Vec<MixingEdge>,
+    coupled_cholesky: InlineCholesky,
 }
 
 impl HumiditySolver {
@@ -92,6 +106,16 @@ impl HumiditySolver {
             humidity_ratios,
             zone_scratch: Vec::with_capacity(n_zones),
             condensation_kg: HashMap::with_capacity(n_zones),
+            coupled_rho_air: vec![0.0; n_zones],
+            coupled_m_eff: vec![0.0; n_zones],
+            coupled_w_old: vec![0.0; n_zones],
+            coupled_alpha: vec![0.0; n_zones],
+            coupled_diag: vec![0.0; n_zones],
+            coupled_matrix: vec![0.0; n_zones * n_zones],
+            coupled_rhs: vec![0.0; n_zones],
+            coupled_raw_w: vec![0.0; n_zones],
+            coupled_edges: Vec::with_capacity(n_zones),
+            coupled_cholesky: InlineCholesky::new(n_zones),
         }
     }
 
@@ -141,6 +165,302 @@ impl HumiditySolver {
     #[must_use]
     pub fn condensation_occurred(&self, zone_id: ZoneId) -> bool {
         self.condensation_mass_kg(zone_id).abs() > f64::EPSILON
+    }
+}
+
+impl HumiditySolver {
+    /// Simultaneous Z x Z SPD M-matrix moisture solve for an active
+    /// inter-zone doorway exchange.
+    ///
+    /// The matrix rows are `M_eff_i + dt * m_dot_inf_i + dt * sum_j m_dot_ij`
+    /// on the diagonal and `-dt * m_dot_ij` off the diagonal, with right-hand
+    /// side `M_eff_i * W_i^n + dt * m_dot_inf_i * W_out + dt * S_i`. The solve
+    /// reuses preallocated flat scratch buffers; saturation clamping and
+    /// condensation accounting run strictly after it, and each exchange
+    /// publishes the moisture mass flow `m_dot_ij * (W_j_raw - W_i_raw)`.
+    fn resolve_coupled(
+        &mut self,
+        ports: &PortSlots,
+        env: &EnvironmentState,
+        dt_s: f64,
+        p_pa: f64,
+        update_condensation_in_place: bool,
+        out: &mut DomainUpdate,
+    ) -> Result<(), HaresError> {
+        let n_zones = env.zones.len();
+        if self.coupled_rho_air.len() != n_zones {
+            self.coupled_rho_air.resize(n_zones, 0.0);
+            self.coupled_m_eff.resize(n_zones, 0.0);
+            self.coupled_w_old.resize(n_zones, 0.0);
+            self.coupled_alpha.resize(n_zones, 0.0);
+            self.coupled_diag.resize(n_zones, 0.0);
+            self.coupled_rhs.resize(n_zones, 0.0);
+            self.coupled_raw_w.resize(n_zones, 0.0);
+            self.coupled_matrix.resize(n_zones * n_zones, 0.0);
+            self.coupled_cholesky.ensure_capacity(n_zones);
+        }
+        let thermal_update = env.domains.thermal.get().ok_or_else(|| {
+            HaresError::Envelope(
+                "humidity solver coupled path requires the thermal update".to_string(),
+            )
+        })?;
+
+        // Assemble per-zone diagonal inventory/source terms and the doorway
+        // edge conductances in one pass.
+        for zone_idx in 0..n_zones {
+            let zone = &env.zones[zone_idx];
+            let zone_id = zone.id;
+            let scratch = self.zone_scratch[zone_idx];
+            let port_latent_gain_w = ports
+                .thermal
+                .iter()
+                .filter(|entry| entry.zone == zone_id)
+                .map(|entry| entry.latent_gain_w)
+                .sum::<f64>()
+                + scratch.latent_w;
+            let moisture_mass_flow_kg_s = ports
+                .humidity
+                .iter()
+                .filter(|entry| entry.zone == zone_id)
+                .map(|entry| entry.moisture_mass_flow_kg_s)
+                .sum::<f64>();
+            let paired_latent_gain_w = ports
+                .humidity
+                .iter()
+                .filter(|entry| entry.zone == zone_id)
+                .map(|entry| entry.paired_latent_gain_w)
+                .sum::<f64>();
+            let unpaired_latent_gain_w = port_latent_gain_w - paired_latent_gain_w;
+            let w_old = self
+                .humidity_ratios
+                .iter()
+                .find(|&(&z, _)| z == zone_id)
+                .map(|(_, &w)| w)
+                .unwrap_or_else(|| {
+                    debug_assert!(
+                        false,
+                        "humidity_ratios must contain every zone after init; \
+                         fallback to env.zones is dead code in steady-state"
+                    );
+                    zone.humidity_ratio
+                });
+            let volume_m3 = self
+                .config
+                .zone_volumes_m3
+                .iter()
+                .find(|&(&z, _)| z == zone_id)
+                .map(|(_, &v)| v)
+                .unwrap_or(zone.volume_m3);
+            let rho_air = moist_air_density_kg_m3(p_pa, scratch.temp_c, w_old);
+            let m_eff =
+                rho_air * volume_m3 * self.config.moisture_buffering_multiplier.max(f64::EPSILON);
+            if !m_eff.is_finite() || m_eff <= 0.0 {
+                return Err(HaresError::Envelope(format!(
+                    "humidity solver zone {}: effective moisture inventory must be finite and \
+                     positive, got {m_eff}",
+                    zone_id.0
+                )));
+            }
+            let m_dot_inf = scratch.m_dot_inf_kg_s;
+            let alpha = if m_dot_inf > 0.0 {
+                m_dot_inf * dt_s / m_eff
+            } else {
+                0.0
+            };
+            // Source mass rate [kg/s]. Semi-implicit infiltration removes the
+            // explicit infiltration latent from the source so the matrix
+            // diagonal and outdoor right-hand term carry it. A humidity port
+            // contributes its explicit mass flow directly; its paired thermal
+            // latent is excluded from the thermal remainder so it is counted
+            // once.
+            let q_inf_latent = if m_dot_inf > 0.0 {
+                m_dot_inf * self.config.h_fg_j_kg * (scratch.w_outdoor - w_old)
+            } else {
+                0.0
+            };
+            // A dual-port source whose explicit humidity mass flow mirrors
+            // its thermal latent power is already fully represented by
+            // `port_latent_gain_w`; keep the original arithmetic for that
+            // case so untouched legacy trajectories stay bit-identical.
+            let paired_consistent = paired_latent_gain_w != 0.0
+                && moisture_mass_flow_kg_s != 0.0
+                && (paired_latent_gain_w - moisture_mass_flow_kg_s * self.config.h_fg_j_kg).abs()
+                    <= 1.0e-9 * paired_latent_gain_w.abs().max(1.0);
+            let source_rate = if paired_consistent
+                || (moisture_mass_flow_kg_s == 0.0 && paired_latent_gain_w == 0.0)
+            {
+                if m_dot_inf > 0.0 {
+                    (port_latent_gain_w - q_inf_latent) / self.config.h_fg_j_kg
+                } else {
+                    port_latent_gain_w / self.config.h_fg_j_kg
+                }
+            } else {
+                moisture_mass_flow_kg_s
+                    + (unpaired_latent_gain_w - q_inf_latent) / self.config.h_fg_j_kg
+            };
+            self.coupled_rho_air[zone_idx] = rho_air;
+            self.coupled_m_eff[zone_idx] = m_eff;
+            self.coupled_w_old[zone_idx] = w_old;
+            self.coupled_alpha[zone_idx] = alpha;
+            self.coupled_diag[zone_idx] = m_eff + dt_s * m_dot_inf;
+            self.coupled_rhs[zone_idx] =
+                m_eff * w_old + dt_s * m_dot_inf * scratch.w_outdoor + dt_s * source_rate;
+        }
+
+        self.coupled_edges.clear();
+        for exchange in &thermal_update.interzone_exchanges {
+            let from_idx = self
+                .zone_scratch
+                .iter()
+                .position(|slot| slot.zone_id == exchange.from_zone)
+                .ok_or_else(|| {
+                    HaresError::Envelope(format!(
+                        "interzone exchange '{}' names from_zone {} absent from the humidity \
+                         solver zone set",
+                        exchange.connection_id, exchange.from_zone.0
+                    ))
+                })?;
+            let to_idx = self
+                .zone_scratch
+                .iter()
+                .position(|slot| slot.zone_id == exchange.to_zone)
+                .ok_or_else(|| {
+                    HaresError::Envelope(format!(
+                        "interzone exchange '{}' names to_zone {} absent from the humidity \
+                         solver zone set",
+                        exchange.connection_id, exchange.to_zone.0
+                    ))
+                })?;
+            if !exchange.mass_flow_kg_s.is_finite() || exchange.mass_flow_kg_s < 0.0 {
+                return Err(HaresError::Envelope(format!(
+                    "interzone exchange '{}': mass flow must be finite and non-negative, got {}",
+                    exchange.connection_id, exchange.mass_flow_kg_s
+                )));
+            }
+            if from_idx == to_idx {
+                return Err(HaresError::Envelope(format!(
+                    "interzone exchange '{}' connects zone {} to itself",
+                    exchange.connection_id, exchange.from_zone.0
+                )));
+            }
+            let conductance = dt_s * exchange.mass_flow_kg_s;
+            if conductance != 0.0 {
+                self.coupled_edges.push(MixingEdge {
+                    zone_a: from_idx,
+                    zone_b: to_idx,
+                    conductance,
+                });
+            }
+        }
+        assemble_mixing_laplacian(
+            n_zones,
+            &self.coupled_diag,
+            &self.coupled_edges,
+            &mut self.coupled_matrix,
+        )
+        .map_err(|err| HaresError::Envelope(format!("humidity mixing matrix assembly: {err}")))?;
+        self.coupled_cholesky
+            .factor(n_zones, &self.coupled_matrix)
+            .map_err(|err| HaresError::Envelope(format!("humidity mixing factorization: {err}")))?;
+        self.coupled_raw_w[..n_zones].copy_from_slice(&self.coupled_rhs[..n_zones]);
+        self.coupled_cholesky
+            .solve(n_zones, &mut self.coupled_raw_w[..n_zones])
+            .map_err(|err| HaresError::Envelope(format!("humidity mixing solve: {err}")))?;
+
+        // Publish the same connection records with the moisture flow evaluated
+        // from the raw coupled solution, strictly before saturation clamping.
+        out.interzone_exchanges
+            .clone_from(&thermal_update.interzone_exchanges);
+        for exchange in &mut out.interzone_exchanges {
+            let from_idx = self
+                .zone_scratch
+                .iter()
+                .position(|slot| slot.zone_id == exchange.from_zone)
+                .ok_or_else(|| {
+                    HaresError::Envelope(format!(
+                        "interzone exchange '{}' names from_zone {} absent from the humidity \
+                         solver zone set",
+                        exchange.connection_id, exchange.from_zone.0
+                    ))
+                })?;
+            let to_idx = self
+                .zone_scratch
+                .iter()
+                .position(|slot| slot.zone_id == exchange.to_zone)
+                .ok_or_else(|| {
+                    HaresError::Envelope(format!(
+                        "interzone exchange '{}' names to_zone {} absent from the humidity \
+                         solver zone set",
+                        exchange.connection_id, exchange.to_zone.0
+                    ))
+                })?;
+            let w_from = self.coupled_raw_w[from_idx];
+            let w_to = self.coupled_raw_w[to_idx];
+            exchange.moisture_mass_flow_kg_s = Some(exchange.mass_flow_kg_s * (w_from - w_to));
+        }
+
+        out.domain_id = HUMIDITY;
+        out.zone_temperatures_c.clear();
+        let payload = out.custom_payload.get_or_insert_with(Vec::new);
+        payload.clear();
+        payload.reserve(n_zones * HUMIDITY_PAYLOAD_STRIDE);
+        for (zone_idx, zone) in env.zones.iter().enumerate() {
+            let zone_id = zone.id;
+            let scratch = self.zone_scratch[zone_idx];
+            let t_zone_c = scratch.temp_c;
+            let rho_air = self.coupled_rho_air[zone_idx];
+            let volume_m3 = self
+                .config
+                .zone_volumes_m3
+                .iter()
+                .find(|&(&z, _)| z == zone_id)
+                .map(|(_, &v)| v)
+                .unwrap_or(zone.volume_m3);
+            let w_raw = self.coupled_raw_w[zone_idx];
+            let w_sat = humidity_ratio_from_tdp(t_zone_c, p_pa);
+            #[cfg(feature = "observe")]
+            if !(0.0..=w_sat).contains(&w_raw) {
+                hares_types::clamp_census::record(
+                    hares_types::clamp_census::ClampSite::ZoneHumiditySaturation,
+                );
+            }
+            let w_new = w_raw.clamp(0.0, w_sat);
+            if let Some((_, val)) = self
+                .humidity_ratios
+                .iter_mut()
+                .find(|&(&z, _)| z == zone_id)
+            {
+                *val = w_new;
+            } else {
+                self.humidity_ratios.insert(zone_id, w_new);
+            }
+            let condensation_mass_kg = (w_raw - w_new) * rho_air * volume_m3;
+            let condensation_occurred_flag = if condensation_mass_kg.abs() > f64::EPSILON {
+                1.0_f64
+            } else {
+                0.0_f64
+            };
+            if update_condensation_in_place
+                && let Some((_, val)) = self
+                    .condensation_kg
+                    .iter_mut()
+                    .find(|&(&z, _)| z == zone_id)
+            {
+                *val = condensation_mass_kg;
+            } else {
+                self.condensation_kg.insert(zone_id, condensation_mass_kg);
+            }
+            out.zone_temperatures_c.push((zone_id, t_zone_c));
+            let mut record = [0.0_f64; HUMIDITY_PAYLOAD_STRIDE];
+            record[HUMIDITY_PAYLOAD_ZONE_ID_OFFSET] = f64::from(zone_id.0);
+            record[HUMIDITY_PAYLOAD_W_NEW_OFFSET] = w_new;
+            record[HUMIDITY_PAYLOAD_ALPHA_OFFSET] = self.coupled_alpha[zone_idx];
+            record[HUMIDITY_PAYLOAD_CONDENSATION_MASS_KG_OFFSET] = condensation_mass_kg;
+            record[HUMIDITY_PAYLOAD_CONDENSATION_FLAG_OFFSET] = condensation_occurred_flag;
+            payload.extend_from_slice(&record);
+        }
+        out.zone_temperatures_c.sort_by_key(|(zone_id, _)| *zone_id);
+        Ok(())
     }
 }
 
@@ -220,6 +540,16 @@ impl DomainSolver for HumiditySolver {
             }
         }
 
+        if env
+            .domains
+            .thermal
+            .get()
+            .is_some_and(|update| !update.interzone_exchanges.is_empty())
+        {
+            return self.resolve_coupled(ports, env, dt_s, p_pa, update_condensation_in_place, out);
+        }
+        out.interzone_exchanges.clear();
+
         out.domain_id = HUMIDITY;
         out.zone_temperatures_c.clear();
         let payload = out.custom_payload.get_or_insert_with(Vec::new);
@@ -240,6 +570,12 @@ impl DomainSolver for HumiditySolver {
                 .filter(|entry| entry.zone == zone_id)
                 .map(|entry| entry.moisture_mass_flow_kg_s)
                 .sum::<f64>();
+            let paired_latent_gain_w = ports
+                .humidity
+                .iter()
+                .filter(|entry| entry.zone == zone_id)
+                .map(|entry| entry.paired_latent_gain_w)
+                .sum::<f64>();
 
             let latent_gain_w = ports
                 .thermal
@@ -248,6 +584,16 @@ impl DomainSolver for HumiditySolver {
                 .map(|entry| entry.latent_gain_w)
                 .sum::<f64>()
                 + scratch.latent_w;
+            // A paired humidity flow whose latent power matches the mirrored
+            // thermal latent within rounding represents one dual-port source
+            // already counted in `latent_gain_w`. Keep the original arithmetic
+            // for that case; direct-only or genuinely split sources use the
+            // explicit mass + unpaired-latent balance below.
+            let paired_consistent = paired_latent_gain_w != 0.0
+                && moisture_mass_flow_kg_s != 0.0
+                && (paired_latent_gain_w - moisture_mass_flow_kg_s * self.config.h_fg_j_kg).abs()
+                    <= 1.0e-9 * paired_latent_gain_w.abs().max(1.0);
+            let unpaired_latent_gain_w = latent_gain_w - paired_latent_gain_w;
 
             let t_zone_c = scratch.temp_c;
             let w_old = self
@@ -281,10 +627,10 @@ impl DomainSolver for HumiditySolver {
             // When infiltration mass flow data is available from the thermal domain,
             // the infiltration moisture exchange is treated semi-implicitly:
             //   C_eff * dW/dt = m_dot_inf * h_fg * (W_out - W) + Q_other
-            // with W_{n+1} on both sides → unconditional stability.
+            // with W_{n+1} on both sides -> unconditional stability.
             // EnergyPlus Engineering Reference, "Moisture Predictor-Corrector":
-            // ṁ_inf enters the implicit denominator coefficient A, just as
-            // ṁ_inf*Cp does for sensible heat in "Basis for the Zone and Air
+            // m_dot_inf enters the implicit denominator coefficient A, just as
+            // m_dot_inf*Cp does for sensible heat in "Basis for the Zone and Air
             // System Integration".
             let m_dot_inf_kg_s = scratch.m_dot_inf_kg_s;
             let w_outdoor = scratch.w_outdoor;
@@ -305,12 +651,26 @@ impl DomainSolver for HumiditySolver {
 
                 // Split latent gain into infiltration (semi-implicit) and other (explicit).
                 let q_inf_latent = m_dot_inf_kg_s * self.config.h_fg_j_kg * (w_outdoor - w_old);
-                let q_other = latent_gain_w - q_inf_latent;
+                let q_other = if paired_consistent {
+                    latent_gain_w - q_inf_latent
+                } else {
+                    unpaired_latent_gain_w - q_inf_latent
+                };
 
                 // Semi-implicit update:
-                //   numerator = W_old + alpha * W_out + dt/C_eff * Q_other
+                //   numerator = W_old + alpha * W_out
+                //       + dt / m_eff * moisture_mass_flow + dt/C_eff * Q_other
                 //   denominator = 1 + alpha
-                let numerator = w_old + alpha * w_outdoor + dt_s / c_eff * q_other;
+                let numerator = if paired_consistent
+                    || (moisture_mass_flow_kg_s == 0.0 && paired_latent_gain_w == 0.0)
+                {
+                    w_old + alpha * w_outdoor + dt_s / c_eff * q_other
+                } else {
+                    w_old
+                        + alpha * w_outdoor
+                        + dt_s / m_eff * moisture_mass_flow_kg_s
+                        + dt_s / c_eff * q_other
+                };
                 let denominator = 1.0 + alpha;
 
                 tracing::debug!(
@@ -323,26 +683,19 @@ impl DomainSolver for HumiditySolver {
                 );
 
                 (numerator / denominator, alpha)
-            } else if moisture_mass_flow_kg_s.abs() > 0.0 {
+            } else if moisture_mass_flow_kg_s.abs() > 0.0 || paired_latent_gain_w.abs() > 0.0 {
                 // The humidity port's moisture_mass_flow_kg_s provides a direct
                 // mass-transfer signal (e.g., dehumidifier condensation rate).
-                // The thermal port's latent_gain_w independently carries moisture
-                // contributions from sources that only write the thermal port
-                // (occupants, process gains). Convert the humidity port's mass
-                // flow to an equivalent latent power, subtract it from the total
-                // latent_gain_w to avoid double-counting equipment that writes
-                // both ports, and handle the remainder through the latent-gain
-                // path. This ensures all moisture sources and sinks — not just
-                // the humidity-port contributor — are accounted for.
-                let mass_flow_latent_equiv_w = moisture_mass_flow_kg_s * self.config.h_fg_j_kg;
-                let remaining_latent_gain_w = latent_gain_w - mass_flow_latent_equiv_w;
-
+                // Any thermal latent reported for the same flow rides the
+                // accumulator's paired_latent_gain_w provenance, so the
+                // unpaired thermal remainder carries only sources that write
+                // the thermal port alone (occupants, process gains).
                 tracing::debug!(
                     zone = zone_id.0,
                     moisture_mass_flow_kg_s,
-                    mass_flow_latent_equiv_w,
-                    remaining_latent_gain_w,
-                    "humidity solver using explicit moisture_mass_flow_kg_s + remaining latent"
+                    paired_latent_gain_w,
+                    unpaired_latent_gain_w,
+                    "humidity solver using explicit moisture_mass_flow_kg_s + unpaired latent"
                 );
 
                 let d_w_mass = humidity_ratio_increment_from_mass_flow(
@@ -353,7 +706,11 @@ impl DomainSolver for HumiditySolver {
                     self.config.moisture_buffering_multiplier,
                 );
                 let d_w_latent = humidity_ratio_increment(
-                    remaining_latent_gain_w,
+                    if paired_consistent {
+                        latent_gain_w - moisture_mass_flow_kg_s * self.config.h_fg_j_kg
+                    } else {
+                        unpaired_latent_gain_w
+                    },
                     dt_s,
                     self.config.h_fg_j_kg,
                     rho_air,
@@ -470,11 +827,12 @@ mod tests {
     use std::time::Duration;
 
     use chrono::{FixedOffset, TimeZone};
-    use hares_physics::psychrometrics::relative_humidity;
+    use hares_physics::air_properties::moist_air_density_kg_m3;
+    use hares_physics::psychrometrics::{humidity_ratio_from_tdp, relative_humidity};
     use hares_types::{
-        DomainSolver, DomainUpdate, EnvironmentState, GridState, HumidityAccumulator, PortSlots,
-        SurfaceIrradiance, THERMAL, THERMAL_CATEGORY_COUNT, ThermalAccumulator, WeatherState,
-        ZoneId, ZoneState,
+        DomainSolver, DomainUpdate, EnvironmentState, GridState, HUMIDITY, HumidityAccumulator,
+        PortSlots, SurfaceIrradiance, THERMAL, THERMAL_CATEGORY_COUNT, ThermalAccumulator,
+        WeatherState, ZoneId, ZoneState,
     };
 
     use crate::humidity_solver::{
@@ -599,6 +957,7 @@ mod tests {
             domain_id: THERMAL,
             zone_temperatures_c: vec![(ZoneId(1), 23.0)],
             custom_payload: None,
+            interzone_exchanges: Vec::new(),
         });
         let mut solver = HumiditySolver::new(HumiditySolverConfig::default(), &env);
         let ports = PortSlots {
@@ -666,6 +1025,7 @@ mod tests {
                 w_outdoor,
                 0.0,
             ]),
+            interzone_exchanges: Vec::new(),
         });
         let config = HumiditySolverConfig::default();
         let mut solver = HumiditySolver::new(config.clone(), &env);
@@ -876,6 +1236,7 @@ mod tests {
             domain_id: THERMAL,
             zone_temperatures_c: vec![(zone_id, 22.0)],
             custom_payload: Some(vec![f64::from(zone_id.0), q_latent_w, 0.0, 0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         // Use multiplier=1.0 so the full latent energy maps directly to moisture mass,
@@ -953,6 +1314,7 @@ mod tests {
                 0.0,
                 0.0, // residual zone 2
             ]),
+            interzone_exchanges: Vec::new(),
         });
 
         let ports = PortSlots::default();
@@ -1752,6 +2114,7 @@ mod tests {
             humidity: vec![HumidityAccumulator {
                 zone: zone_id,
                 moisture_mass_flow_kg_s: -water_removal_kg_s,
+                paired_latent_gain_w: -water_removal_kg_s * 2_501_000.0,
             }],
             ..PortSlots::default()
         };
@@ -1829,6 +2192,7 @@ mod tests {
             humidity: vec![HumidityAccumulator {
                 zone: zone_id,
                 moisture_mass_flow_kg_s: dehum_mass_flow_kg_s,
+                paired_latent_gain_w: dehum_latent_w,
             }],
             ..PortSlots::default()
         };
@@ -1908,6 +2272,7 @@ mod tests {
                     w_outdoor,
                     0.0,
                 ]),
+                interzone_exchanges: Vec::new(),
             });
             let ports = PortSlots::default();
             let _ = solver.resolve_new(&ports, &env_step, Duration::from_secs(dt_s as u64));
@@ -1972,6 +2337,7 @@ mod tests {
                 w_outdoor,
                 0.0,
             ]),
+            interzone_exchanges: Vec::new(),
         });
         let ports = PortSlots::default();
         let _ = solver_semi.resolve_new(&ports, &env_semi, Duration::from_secs(dt_s as u64));
@@ -1982,6 +2348,7 @@ mod tests {
             domain_id: THERMAL,
             zone_temperatures_c: vec![(zone_id, t_c)],
             custom_payload: Some(vec![f64::from(zone_id.0), q_latent_w, 0.0, 0.0, 0.0]),
+            interzone_exchanges: Vec::new(),
         });
         let mut solver_explicit = HumiditySolver::new(config, &env);
         let _ =
@@ -2036,6 +2403,7 @@ mod tests {
                 w_outdoor,
                 0.0,
             ]),
+            interzone_exchanges: Vec::new(),
         });
         let ports = PortSlots {
             thermal: vec![ThermalAccumulator {
@@ -2184,5 +2552,588 @@ mod tests {
         let env = env_with_zone(22.0, 0.008);
         let solver = HumiditySolver::new(config, &env);
         let _ = solver.humidity_ratio(ZoneId(999));
+    }
+
+    #[test]
+    fn coupled_doorway_solve_moves_moisture_and_publishes_flows() {
+        let mut env = env_with_zone(25.0, 0.012);
+        env.zones.push(ZoneState {
+            id: ZoneId(2),
+            temperature_c: 20.0,
+            humidity_ratio: 0.004,
+            volume_m3: 200.0,
+        });
+        env.domains.thermal.set_from(&DomainUpdate {
+            domain_id: THERMAL,
+            zone_temperatures_c: vec![(ZoneId(1), 25.0), (ZoneId(2), 20.0)],
+            custom_payload: None,
+            interzone_exchanges: vec![hares_types::InterzoneExchange {
+                connection_id: "door".to_string(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                open_fraction: 1.0,
+                volume_flow_m3_s: 0.1,
+                mass_flow_kg_s: 0.12,
+                sensible_w: 0.0,
+                moisture_mass_flow_kg_s: None,
+            }],
+        });
+        let mut solver = HumiditySolver::new(HumiditySolverConfig::default(), &env);
+        let update = solver
+            .resolve_new(&PortSlots::default(), &env, Duration::from_secs(60))
+            .unwrap();
+        let w1 = solver.humidity_ratio(ZoneId(1));
+        let w2 = solver.humidity_ratio(ZoneId(2));
+        assert!(w1 < 0.012, "w1={w1}");
+        assert!(w2 > 0.004, "w2={w2}");
+        assert_eq!(update.interzone_exchanges.len(), 1);
+        let flow = update.interzone_exchanges[0]
+            .moisture_mass_flow_kg_s
+            .expect("humidity fills moisture flow");
+        assert!(
+            flow > 0.0,
+            "flow from wet to dry should be positive: {flow}"
+        );
+        // Pairwise effective inventory conservation (no sources or air exchange
+        // to outdoors in this fixture).
+        let rho1 = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            25.0,
+            0.012,
+        );
+        let rho2 = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            20.0,
+            0.004,
+        );
+        let m = solver.config.moisture_buffering_multiplier;
+        let before = rho1 * 200.0 * m * 0.012 + rho2 * 200.0 * m * 0.004;
+        let after = rho1 * 200.0 * m * w1 + rho2 * 200.0 * m * w2;
+        assert!(
+            (after - before).abs() < 1e-14,
+            "before={before}, after={after}"
+        );
+    }
+
+    fn multi_zone_env(
+        temps: &[f64],
+        humidity_ratios: &[f64],
+        volumes: &[f64],
+        exchanges: Vec<hares_types::InterzoneExchange>,
+    ) -> EnvironmentState {
+        let mut env = env_with_zone(temps[0], humidity_ratios[0]);
+        env.zones = (0..temps.len())
+            .map(|i| ZoneState {
+                id: ZoneId(i as u16 + 1),
+                temperature_c: temps[i],
+                humidity_ratio: humidity_ratios[i],
+                volume_m3: volumes[i],
+            })
+            .collect();
+        env.domains.thermal.set_from(&DomainUpdate {
+            domain_id: THERMAL,
+            zone_temperatures_c: temps
+                .iter()
+                .enumerate()
+                .map(|(i, &t)| (ZoneId(i as u16 + 1), t))
+                .collect(),
+            custom_payload: None,
+            interzone_exchanges: exchanges,
+        });
+        env
+    }
+
+    #[test]
+    fn coupled_doorway_solve_reduces_to_scalar_when_exchange_flow_is_zero() {
+        let temps = [22.0, 20.0];
+        let w = [0.010, 0.006];
+        let volumes = [200.0, 150.0];
+        let env_scalar = multi_zone_env(&temps, &w, &volumes, Vec::new());
+        let env_zero = multi_zone_env(
+            &temps,
+            &w,
+            &volumes,
+            vec![hares_types::InterzoneExchange {
+                connection_id: "closed".to_string(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                open_fraction: 0.0,
+                volume_flow_m3_s: 0.0,
+                mass_flow_kg_s: 0.0,
+                sensible_w: 0.0,
+                moisture_mass_flow_kg_s: None,
+            }],
+        );
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: 250.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        let mut scalar = HumiditySolver::new(HumiditySolverConfig::default(), &env_scalar);
+        let mut coupled = HumiditySolver::new(HumiditySolverConfig::default(), &env_zero);
+        scalar
+            .resolve(
+                &ports,
+                &env_scalar,
+                Duration::from_secs(300),
+                &mut DomainUpdate::empty(HUMIDITY),
+            )
+            .unwrap();
+        coupled
+            .resolve(
+                &ports,
+                &env_zero,
+                Duration::from_secs(300),
+                &mut DomainUpdate::empty(HUMIDITY),
+            )
+            .unwrap();
+        for id in [ZoneId(1), ZoneId(2)] {
+            let a = scalar.humidity_ratio(id);
+            let b = coupled.humidity_ratio(id);
+            assert!(
+                (a - b).abs() < 1e-14,
+                "zone {id:?}: scalar={a}, coupled={b}"
+            );
+        }
+    }
+
+    #[test]
+    fn coupled_doorway_solve_is_stable_and_conservative_for_stiff_n_zone_graphs() {
+        for n in [2usize, 4, 8, 12] {
+            let temps: Vec<f64> = (0..n).map(|i| 22.0 + (i % 3) as f64).collect();
+            let w: Vec<f64> = (0..n)
+                .map(|i| if i % 2 == 0 { 0.012 } else { 0.004 })
+                .collect();
+            let volumes: Vec<f64> = (0..n).map(|i| 1.5 + 0.25 * (i % 3) as f64).collect();
+            let exchanges: Vec<hares_types::InterzoneExchange> = (0..n - 1)
+                .map(|i| hares_types::InterzoneExchange {
+                    connection_id: format!("edge_{i}"),
+                    from_zone: ZoneId(i as u16 + 1),
+                    to_zone: ZoneId(i as u16 + 2),
+                    open_fraction: 1.0,
+                    volume_flow_m3_s: 1.0,
+                    mass_flow_kg_s: 1.0,
+                    sensible_w: 0.0,
+                    moisture_mass_flow_kg_s: None,
+                })
+                .collect();
+            let env = multi_zone_env(&temps, &w, &volumes, exchanges);
+            let config = HumiditySolverConfig::default();
+            let mut solver = HumiditySolver::new(config.clone(), &env);
+            let dt_s = 3600.0;
+            let update = solver
+                .resolve_new(
+                    &PortSlots::default(),
+                    &env,
+                    Duration::from_secs(dt_s as u64),
+                )
+                .unwrap();
+            let p_pa = env.weather.pressure_pa();
+            let mut before_effective = 0.0_f64;
+            let mut after_effective = 0.0_f64;
+            for i in 0..n {
+                let id = ZoneId(i as u16 + 1);
+                let w_new = solver.humidity_ratio(id);
+                assert!(
+                    (0.004 - 1e-12..=0.012 + 1e-12).contains(&w_new),
+                    "n={n}: zone {i} humidity left convex hull: {w_new}"
+                );
+                let rho = moist_air_density_kg_m3(p_pa, temps[i], w[i]);
+                let m_eff =
+                    rho * volumes[i] * config.moisture_buffering_multiplier.max(f64::EPSILON);
+                assert!(
+                    dt_s * 1.0 / m_eff > 50.0,
+                    "n={n}: fixture must be in extreme stiffness"
+                );
+                before_effective += m_eff * w[i];
+                after_effective += m_eff * w_new;
+            }
+            assert!(
+                (before_effective - after_effective).abs() < 1e-14,
+                "n={n}: moisture effective inventory changed by {} kg",
+                before_effective - after_effective
+            );
+            assert_eq!(update.interzone_exchanges.len(), n - 1);
+            for exchange in &update.interzone_exchanges {
+                let rate = exchange
+                    .moisture_mass_flow_kg_s
+                    .expect("coupled humidity solves publish moisture flows");
+                assert!(rate.is_finite());
+                let from_w = solver.humidity_ratio(exchange.from_zone);
+                let to_w = solver.humidity_ratio(exchange.to_zone);
+                let expected = exchange.mass_flow_kg_s * (from_w - to_w);
+                assert!(
+                    (rate - expected).abs() < 1e-14,
+                    "n={n}: exchange moisture mismatch {rate} vs {expected}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn coupled_doorway_solve_clamps_saturation_after_the_linear_solve() {
+        let temps = [30.0, 20.0];
+        let p_pa = 101_325.0;
+        let w_sat_hot = humidity_ratio_from_tdp(30.0, p_pa);
+        let w_old = [w_sat_hot * 0.98, 0.004];
+        let volumes = [50.0, 50.0];
+        let env = multi_zone_env(
+            &temps,
+            &w_old,
+            &volumes,
+            vec![hares_types::InterzoneExchange {
+                connection_id: "door".to_string(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                open_fraction: 1.0,
+                volume_flow_m3_s: 0.05,
+                mass_flow_kg_s: 0.06,
+                sensible_w: 0.0,
+                moisture_mass_flow_kg_s: None,
+            }],
+        );
+        let config = HumiditySolverConfig::default();
+        let mut solver = HumiditySolver::new(config, &env);
+        // Large latent gain drives zone 1's raw coupled ratio above saturation.
+        let ports = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: 5_000_000.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        let update = solver
+            .resolve_new(&ports, &env, Duration::from_secs(60))
+            .unwrap();
+        let w1 = solver.humidity_ratio(ZoneId(1));
+        assert!(
+            (w1 - w_sat_hot).abs() < 1e-12,
+            "zone 1 must clamp to saturation after the solve: {w1} vs {w_sat_hot}"
+        );
+        assert!(solver.condensation_mass_kg(ZoneId(1)) > 0.0);
+        let w2 = solver.humidity_ratio(ZoneId(2));
+        assert!(w2 > w_old[1], "zone 2 must still gain moisture");
+        let flow = update.interzone_exchanges[0]
+            .moisture_mass_flow_kg_s
+            .expect("moisture flow published");
+        let clamped_flow_estimate = 0.06 * (w1 - w2);
+        assert!(
+            flow > clamped_flow_estimate + 1e-6,
+            "published moisture flow must use the pre-clamp raw ratio: {flow} vs {clamped_flow_estimate}"
+        );
+    }
+
+    #[test]
+    fn coupled_doorway_solve_allocates_nothing_in_steady_state() {
+        let temps = [24.0, 18.0];
+        let w = [0.012, 0.005];
+        let volumes = [100.0, 80.0];
+        let env = multi_zone_env(
+            &temps,
+            &w,
+            &volumes,
+            vec![hares_types::InterzoneExchange {
+                connection_id: "door".to_string(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                open_fraction: 1.0,
+                volume_flow_m3_s: 0.2,
+                mass_flow_kg_s: 0.24,
+                sensible_w: 0.0,
+                moisture_mass_flow_kg_s: None,
+            }],
+        );
+        let mut solver = HumiditySolver::new(HumiditySolverConfig::default(), &env);
+        let mut out = DomainUpdate::empty(HUMIDITY);
+        let ports = PortSlots::default();
+        for _ in 0..3 {
+            solver
+                .resolve(&ports, &env, Duration::from_secs(60), &mut out)
+                .unwrap();
+        }
+        let before = hares_types::alloc_count::thread_allocations()
+            .expect("the envelope test binary installs the counting allocator");
+        for _ in 0..50 {
+            solver
+                .resolve(&ports, &env, Duration::from_secs(60), &mut out)
+                .unwrap();
+        }
+        let after = hares_types::alloc_count::thread_allocations()
+            .expect("the envelope test binary installs the counting allocator");
+        assert_eq!(
+            after - before,
+            0,
+            "coupled humidity resolve allocated {} times over 50 steady-state steps",
+            after - before
+        );
+    }
+
+    #[test]
+    fn coupled_humidity_solver_honors_direct_humidity_port_mass_flow() {
+        let temps = [22.0, 22.0];
+        let w = [0.008, 0.008];
+        let volumes = [100.0, 100.0];
+        let env = multi_zone_env(
+            &temps,
+            &w,
+            &volumes,
+            vec![hares_types::InterzoneExchange {
+                connection_id: "door".to_string(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                open_fraction: 0.0,
+                volume_flow_m3_s: 0.0,
+                mass_flow_kg_s: 0.0,
+                sensible_w: 0.0,
+                moisture_mass_flow_kg_s: None,
+            }],
+        );
+        let mut solver = HumiditySolver::new(
+            HumiditySolverConfig {
+                moisture_buffering_multiplier: 1.0,
+                ..HumiditySolverConfig::default()
+            },
+            &env,
+        );
+        let ports = PortSlots {
+            humidity: vec![hares_types::HumidityAccumulator {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: 0.002,
+                paired_latent_gain_w: 0.0,
+            }],
+            ..Default::default()
+        };
+        solver
+            .resolve_new(&ports, &env, Duration::from_secs(60))
+            .expect("coupled humidity resolve succeeds");
+        let w1 = solver.humidity_ratio(ZoneId(1));
+        assert!(
+            w1 > w[0] + 1e-4,
+            "direct humidity-port mass flow must raise zone 1 humidity ratio: w1={w1} vs initial={}",
+            w[0]
+        );
+    }
+    fn scalar_increment_for(ports: &PortSlots, env: &EnvironmentState, dt_s: f64) -> f64 {
+        let config = HumiditySolverConfig {
+            moisture_buffering_multiplier: 1.0,
+            ..HumiditySolverConfig::default()
+        };
+        let w_old = env.zones[0].humidity_ratio;
+        let mut solver = HumiditySolver::new(config, env);
+        solver
+            .resolve_new(ports, env, Duration::from_secs(dt_s as u64))
+            .expect("resolve succeeds");
+        solver.humidity_ratio(ZoneId(1)) - w_old
+    }
+
+    #[test]
+    fn scalar_direct_humidity_port_matches_equivalent_latent_sources() {
+        let env = env_with_zone(22.0, 0.008);
+        let h_fg = HumiditySolverConfig::default().h_fg_j_kg;
+        let moisture = 0.002_f64;
+        let dt_s = 60.0;
+        let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            22.0,
+            0.008,
+        );
+        let m_eff = rho * env.zones[0].volume_m3;
+        let direct = PortSlots {
+            humidity: vec![hares_types::HumidityAccumulator {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: moisture,
+                paired_latent_gain_w: 0.0,
+            }],
+            ..Default::default()
+        };
+        let latent_equiv = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: moisture * h_fg,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        let direct_delta = scalar_increment_for(&direct, &env, dt_s);
+        let latent_delta = scalar_increment_for(&latent_equiv, &env, dt_s);
+        assert!(
+            (direct_delta - moisture * dt_s / m_eff).abs() < 1e-12
+                && (direct_delta - latent_delta).abs() < 1e-12,
+            "direct={direct_delta} latent={latent_delta} expected={}",
+            moisture * dt_s / m_eff
+        );
+
+        let combined = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: 100.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            humidity: vec![hares_types::HumidityAccumulator {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: moisture,
+                paired_latent_gain_w: 0.0,
+            }],
+            ..Default::default()
+        };
+        let combined_delta = scalar_increment_for(&combined, &env, dt_s);
+        let expected = (moisture + 100.0 / h_fg) * dt_s / m_eff;
+        assert!((combined_delta - expected).abs() < 1e-12);
+
+        let dual = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: -25.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            humidity: vec![
+                hares_types::HumidityAccumulator {
+                    zone: ZoneId(1),
+                    moisture_mass_flow_kg_s: -100.0 / h_fg,
+                    paired_latent_gain_w: -100.0,
+                },
+                hares_types::HumidityAccumulator {
+                    zone: ZoneId(1),
+                    moisture_mass_flow_kg_s: moisture,
+                    paired_latent_gain_w: 0.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let dual_delta = scalar_increment_for(&dual, &env, dt_s);
+        let expected = (-100.0 / h_fg + moisture + 75.0 / h_fg) * dt_s / m_eff;
+        assert!(
+            (dual_delta - expected).abs() < 1e-12,
+            "dual={dual_delta} expected={expected}"
+        );
+    }
+
+    #[test]
+    fn semi_implicit_infiltration_direct_humidity_matches_equivalent_latent() {
+        let dt_s = 60.0;
+        let h_fg = HumiditySolverConfig::default().h_fg_j_kg;
+        let moisture = 0.002_f64;
+        let mut env = env_with_zone(22.0, 0.008);
+        env.domains.thermal.set_from(&DomainUpdate {
+            domain_id: THERMAL,
+            zone_temperatures_c: vec![(ZoneId(1), 22.0)],
+            custom_payload: Some(vec![1.0, 0.0, 0.05, 0.012, 0.0]),
+            interzone_exchanges: Vec::new(),
+        });
+        let direct = PortSlots {
+            humidity: vec![hares_types::HumidityAccumulator {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: moisture,
+                paired_latent_gain_w: 0.0,
+            }],
+            ..Default::default()
+        };
+        let latent_equiv = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: moisture * h_fg,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            ..Default::default()
+        };
+        let direct_delta = scalar_increment_for(&direct, &env, dt_s);
+        let latent_delta = scalar_increment_for(&latent_equiv, &env, dt_s);
+        assert!(
+            (direct_delta - latent_delta).abs() < 1e-12 && direct_delta > 0.0,
+            "direct={direct_delta} latent={latent_delta}"
+        );
+    }
+
+    #[test]
+    fn coupled_direct_and_dual_port_humidity_do_not_cancel() {
+        let h_fg = HumiditySolverConfig::default().h_fg_j_kg;
+        let moisture = 0.002_f64;
+        let dt_s = 60.0;
+        let temps = [22.0, 22.0];
+        let w = [0.008, 0.008];
+        let volumes = [100.0, 100.0];
+        let env = multi_zone_env(
+            &temps,
+            &w,
+            &volumes,
+            vec![hares_types::InterzoneExchange {
+                connection_id: "door".to_string(),
+                from_zone: ZoneId(1),
+                to_zone: ZoneId(2),
+                open_fraction: 0.0,
+                volume_flow_m3_s: 0.0,
+                mass_flow_kg_s: 0.0,
+                sensible_w: 0.0,
+                moisture_mass_flow_kg_s: None,
+            }],
+        );
+        let rho = hares_physics::air_properties::moist_air_density_kg_m3(
+            env.weather.pressure_pa(),
+            22.0,
+            w[0],
+        );
+        let m_eff = rho * volumes[0];
+        let solve = |ports: &PortSlots| -> f64 {
+            let config = HumiditySolverConfig {
+                moisture_buffering_multiplier: 1.0,
+                ..HumiditySolverConfig::default()
+            };
+            let mut solver = HumiditySolver::new(config, &env);
+            solver
+                .resolve_new(ports, &env, Duration::from_secs(dt_s as u64))
+                .expect("coupled resolve succeeds");
+            solver.humidity_ratio(ZoneId(1)) - w[0]
+        };
+
+        let combined = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: 100.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            humidity: vec![hares_types::HumidityAccumulator {
+                zone: ZoneId(1),
+                moisture_mass_flow_kg_s: moisture,
+                paired_latent_gain_w: 0.0,
+            }],
+            ..Default::default()
+        };
+        let combined_delta = solve(&combined);
+        let expected = (moisture + 100.0 / h_fg) * dt_s / m_eff;
+        assert!(
+            (combined_delta - expected).abs() < 1e-12,
+            "coupled direct+thermal={combined_delta} expected={expected}"
+        );
+
+        let dual = PortSlots {
+            thermal: vec![ThermalAccumulator {
+                zone: ZoneId(1),
+                latent_gain_w: -25.0,
+                ..ThermalAccumulator::new(ZoneId(1))
+            }],
+            humidity: vec![
+                hares_types::HumidityAccumulator {
+                    zone: ZoneId(1),
+                    moisture_mass_flow_kg_s: -100.0 / h_fg,
+                    paired_latent_gain_w: -100.0,
+                },
+                hares_types::HumidityAccumulator {
+                    zone: ZoneId(1),
+                    moisture_mass_flow_kg_s: moisture,
+                    paired_latent_gain_w: 0.0,
+                },
+            ],
+            ..Default::default()
+        };
+        let dual_delta = solve(&dual);
+        let expected = (-100.0 / h_fg + moisture + 75.0 / h_fg) * dt_s / m_eff;
+        assert!(
+            (dual_delta - expected).abs() < 1e-12,
+            "coupled dual+direct={dual_delta} expected={expected}"
+        );
     }
 }

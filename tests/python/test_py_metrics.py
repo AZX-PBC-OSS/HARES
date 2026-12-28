@@ -1,11 +1,16 @@
 """Tests for Python-side simulation metrics exposure."""
 
 import math
+import re
 from pathlib import Path
-from typing import Any
+from typing import Any, assert_type
 
 import pytest
-from conftest import as_float
+from conftest import (
+    as_float,
+    multizone_hpxml,
+    multizone_manifest,
+)
 
 ROOT = Path(__file__).resolve().parents[2]
 HARES_DEFAULTS = ROOT / "python" / "hares" / "defaults"
@@ -80,6 +85,12 @@ class TestMetrics:
         metrics = result.metrics
 
         assert isinstance(metrics, RunMetrics)
+        assert (
+            metrics.zone_metrics == {}
+        ), "a single-zone run carries no per-zone metric records"
+        assert (
+            metrics.worst_zone_unmet_load_hours is None
+        ), "a single-zone run has no per-zone worst unmet-load hours"
 
         annual = metrics.total_energy_kwh
         assert annual.net_energy_kwh > 0, (
@@ -747,3 +758,151 @@ class TestSeasonalCopGuards:
             metrics_min_hvac_runtime_fraction=1.0,
         )
         assert from_table == metrics
+
+
+class TestMultiZoneMetrics:
+    def _simulate_multi_zone(
+        self, verbosity: int = 0
+    ) -> tuple[RunResult, dict[str, Any]]:
+        dw = Dwelling.from_hpxml(
+            multizone_hpxml(),
+            SCHEDULE,
+            WEATHER,
+            defaults=str(HARES_DEFAULTS),
+            bldg_id=11,
+            zone_manifest=multizone_manifest(),
+            config=_base_config(
+                verbosity=verbosity,
+                start_time="2019-01-01T00:00:00",
+                duration=3600,
+                time_res=3600,
+                warmup=None,
+                master_seed=0,
+            ),
+        )
+        zones_by_key = {zone["key"]: zone for zone in dw.zones}
+        dw.initialize()
+        return dw.simulate(), zones_by_key
+
+    def test_zone_metrics_and_worst_zone_expose_per_zone_records(self) -> None:
+        """A multi-zone run exposes every modelled zone's metrics keyed by
+        canonical zone key: eligible conditioned zones carry band metrics,
+        floating and attic zones report ``None`` bands, the dwelling summary
+        matches the single eligible zone, and the worst-zone summary is its
+        unmet-load hours."""
+        from hares import ZoneEnvelopeLoadsKwh, ZoneMetrics
+
+        run, zones_by_key = self._simulate_multi_zone()
+        metrics = _run_metrics(run)
+        assert_type(metrics.zone_metrics, dict[str, ZoneMetrics])
+        assert_type(metrics.worst_zone_unmet_load_hours, float | None)
+
+        assert list(metrics.zone_metrics) == ["attic", "living", "sunroom"]
+        for key, zone in metrics.zone_metrics.items():
+            assert isinstance(zone, ZoneMetrics)
+            assert zone.zone_key == key
+            assert zone.display_name == zones_by_key[key]["display_name"]
+            assert zone.floor_area_m2 == zones_by_key[key]["floor_area_m2"]
+            assert zone.is_conditioned == (zones_by_key[key]["conditioning"] == "conditioned")
+            assert zone.mean_temp_c is not None and math.isfinite(zone.mean_temp_c)
+            assert (
+                zone.min_temp_c is not None
+                and zone.mean_temp_c is not None
+                and zone.max_temp_c is not None
+                and zone.min_temp_c <= zone.mean_temp_c <= zone.max_temp_c
+            )
+            assert isinstance(zone.envelope_loads_kwh, ZoneEnvelopeLoadsKwh)
+            assert math.isfinite(zone.envelope_loads_kwh.interzone_partition_kwh)
+            assert math.isfinite(zone.envelope_loads_kwh.interzone_sensible_kwh)
+            assert not hasattr(zone.envelope_loads_kwh, "duct_loss_kwh")
+
+        living = metrics.zone_metrics["living"]
+        assert living.is_conditioned is True
+        assert living.served_by_hvac is True
+        assert living.comfort_hours is not None
+        assert living.unmet_load_hours is not None
+        assert living.comfort_hours + living.unmet_load_hours == pytest.approx(1.0)
+        assert metrics.comfort_hours == pytest.approx(living.comfort_hours)
+        assert metrics.unmet_load_hours == pytest.approx(living.unmet_load_hours)
+        assert metrics.worst_zone_unmet_load_hours == living.unmet_load_hours
+
+        sunroom = metrics.zone_metrics["sunroom"]
+        assert sunroom.is_conditioned is False
+        assert sunroom.served_by_hvac is False
+        assert sunroom.comfort_hours is None
+        assert sunroom.unmet_load_hours is None
+        assert sunroom.unmet_heating_hours is None
+        assert sunroom.unmet_cooling_hours is None
+
+        attic = metrics.zone_metrics["attic"]
+        assert attic.comfort_hours is None
+        assert attic.unmet_load_hours is None
+        assert metrics.zone_metrics["living"] != metrics.zone_metrics["attic"]
+        assert metrics.zone_metrics["living"] != metrics.zone_metrics["sunroom"]
+
+    def test_zone_temperatures_are_none_when_every_sample_is_null(self) -> None:
+        import polars as pl
+
+        run, _ = self._simulate_multi_zone()
+        frame = run.reports[0].table().with_columns(
+            pl.lit(None, dtype=pl.Float64).alias("Temperature - Living (C)"),
+            pl.lit(25.0, dtype=pl.Float64).alias("Temperature - Sunroom (C)"),
+            pl.lit(10.0, dtype=pl.Float64).alias("Temperature - attic (C)"),
+            pl.lit(20.0, dtype=pl.Float64).alias("Scheduled Heating Setpoint - Living (C)"),
+            pl.lit(27.0, dtype=pl.Float64).alias("Scheduled Cooling Setpoint - Living (C)"),
+        )
+        metrics = metrics_from_table(frame, run.catalogue, 3600)
+        living = metrics.zone_metrics["living"]
+        assert living.mean_temp_c is None
+        assert living.min_temp_c is None
+        assert living.max_temp_c is None
+        text = repr(living)
+        assert "mean_temp_c=None" in text
+        assert re.search(r"comfort_hours=-?\d", text)
+        assert "Some(" not in text
+        sunroom = metrics.zone_metrics["sunroom"]
+        sunroom_text = repr(sunroom)
+        assert "comfort_hours=None" in sunroom_text
+        assert "unmet_load_hours=None" in sunroom_text
+        assert "Some(" not in sunroom_text
+
+    def test_table_feed_requires_the_verbosity_seven_columns(self) -> None:
+        from hares._hares import HaresSimulationError
+
+        run_two, _ = self._simulate_multi_zone(verbosity=2)
+        with pytest.raises(HaresSimulationError, match="verbosity 7") as excinfo:
+            metrics_from_table(run_two.reports[0].arrow(), run_two.catalogue, 3600)
+        message = str(excinfo.value)
+        for expected in (
+            "zone",
+            "conditioned zone 'living'",
+            "label 'Living'",
+            "heating",
+        ):
+            assert expected in message, f"the refusal names {expected!r}: {message}"
+        run_seven, _ = self._simulate_multi_zone(verbosity=7)
+        from_table = metrics_from_table(
+            run_seven.reports[0].arrow(), run_seven.catalogue, 3600
+        )
+        assert from_table == run_seven.metrics
+        assert "Some(" not in repr(from_table.zone_metrics["living"])
+
+    def test_multi_zone_frames_leave_the_legacy_setpoint_and_unmet_columns_null(
+        self,
+    ) -> None:
+        run, _ = self._simulate_multi_zone(verbosity=7)
+        frame = run.reports[0].table()
+        for column in (
+            "Scheduled Heating Setpoint (C)",
+            "Scheduled Cooling Setpoint (C)",
+            "Runtime Heating Setpoint (C)",
+            "Runtime Cooling Setpoint (C)",
+            "Unmet HVAC Load (C)",
+        ):
+            assert column in frame.columns, f"the frame carries the legacy {column} column"
+            assert frame[column].null_count() == frame.height, (
+                f"multi-zone frames leave the legacy {column} column null"
+            )
+        assert frame["Scheduled Heating Setpoint - Living (C)"].null_count() == 0
+        assert frame["Scheduled Cooling Setpoint - Living (C)"].null_count() == 0
+        assert frame["Temperature - Indoor (C)"].null_count() == 0

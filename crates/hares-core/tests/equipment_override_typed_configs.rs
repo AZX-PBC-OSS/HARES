@@ -76,6 +76,7 @@ fn config(hpxml: &Path, overrides: Option<Value>, start_hour: u32) -> DwellingCo
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -916,6 +917,7 @@ fn blueprint_added_pv_applies_the_spec_bag_override() {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         blueprint.add_equipment_spec(spec).expect("add PV spec");
         let mut dwelling = blueprint.build().expect("the dwelling must build");
@@ -1122,6 +1124,7 @@ fn unreadable_battery_config_fails_the_build_naming_the_battery() {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         })
         .expect("add the battery spec");
 

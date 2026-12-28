@@ -93,6 +93,7 @@ fn dwelling() -> Dwelling {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("cz4a dwelling builds");
     // The monthly cycle closes on the start's day anniversary, so a
@@ -119,6 +120,7 @@ fn furnace_and_ac_dwelling() -> Dwelling {
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("cz2a dwelling builds")
 }
@@ -898,6 +900,7 @@ fn ducted_hvac_dwelling() -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the ducted base dwelling builds");
     dwelling
@@ -1167,6 +1170,7 @@ fn kiva_full_year_dwelling(kind: &str) -> Dwelling {
         weather: WeatherInput::Path(weather),
         defaults,
         settings: DwellingSettings::new(full_year_kiva_sim_config(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("the full-year Kiva dwelling builds");
     let domains = &dwelling.thermal_solver().config().ground_domains;
@@ -1196,9 +1200,9 @@ fn full_year_kiva_foundation_checkpoint_resume_is_bitwise_continuous() {
         let checkpoint = continuous
             .save_checkpoint()
             .unwrap_or_else(|err| panic!("{kind}: checkpoint save failed: {err}"));
-        assert_eq!(checkpoint.format_version, 41, "{kind}: checkpoint version");
+        assert_eq!(checkpoint.format_version, 42, "{kind}: checkpoint version");
         assert_eq!(
-            checkpoint.thermal.schema_version, 10,
+            checkpoint.thermal.schema_version, 11,
             "{kind}: snapshot schema"
         );
         assert_eq!(
@@ -1314,7 +1318,7 @@ fn kiva_full_year_rejects_a_v40_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=40")
-            && message.contains("expected=41"),
+            && message.contains("expected=42"),
         "the refusal names both versions: {message}"
     );
     assert_eq!(
@@ -1333,7 +1337,263 @@ fn kiva_full_year_rejects_a_v40_checkpoint_at_the_version_gate() {
     assert!(
         message.contains("version mismatch")
             && message.contains("file=40")
-            && message.contains("expected=41"),
+            && message.contains("expected=42"),
         "the JSON gate names both versions: {message}"
     );
+}
+
+/// A multi-zone open-doorway synthetic TOML with metrics and a memory report.
+fn write_multi_zone_doorway_toml(dir: &std::path::Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 23.0
+
+[[zones]]
+key = "study"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Study"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = 8.0
+volume_m3 = 21.6
+
+[[partitions]]
+id = "living-sunroom-partition"
+zone_a = "living"
+zone_b = "sunroom"
+area_m2 = 6.0
+r_value_m2_k_w = 0.65
+
+[[doorways]]
+connection_id = "living-sunroom-door"
+zone_a = "living"
+zone_b = "sunroom"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 1.0
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.5
+
+[[occupancy]]
+zone_key = "study"
+share = 0.25
+
+[[occupancy]]
+zone_key = "sunroom"
+share = 0.25
+
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 14400
+output_chunk_size = 64
+master_seed = 13
+metrics = true
+warmup = "disabled"
+
+[[simulation.reports]]
+name = "frame"
+selection = { verbosity = 6 }
+destination = "memory"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 129.6
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 24.0
+
+[weather]
+outdoor_temp_c = 18.0
+dew_point_c = 6.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.5
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write multi-zone checkpoint TOML");
+    path
+}
+
+#[test]
+fn multi_zone_doorway_checkpoint_resume_is_bitwise_continuous() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = write_multi_zone_doorway_toml(dir.path(), "multi_zone.toml");
+    let mut continuous = Dwelling::from_toml_config(&path).expect("continuous builds");
+    for step in 0..2 {
+        continuous
+            .step()
+            .unwrap_or_else(|err| panic!("continuous pre-checkpoint step {step}: {err}"));
+    }
+    let checkpoint = continuous.save_checkpoint().expect("checkpoint saves");
+    assert_eq!(checkpoint.format_version, hares_core::CHECKPOINT_VERSION);
+    assert_eq!(
+        checkpoint.thermal.schema_version,
+        hares_envelope::THERMAL_SNAPSHOT_SCHEMA_VERSION
+    );
+    assert_eq!(
+        checkpoint.thermal.last_mixing.len(),
+        1,
+        "the saved snapshot carries the doorway mixing record"
+    );
+    assert!(checkpoint.thermal.last_mixing[0].h_mix_w_k >= 0.0);
+    assert!(
+        checkpoint.metrics.is_some(),
+        "the metrics snapshot rides the checkpoint"
+    );
+    assert!(
+        checkpoint
+            .metrics
+            .as_ref()
+            .is_some_and(|metrics| !metrics.plan.zone_inputs.is_empty()
+                && !metrics.accumulators.zone_accumulators.is_empty()),
+        "the saved metrics snapshot carries per-zone plan and accumulators"
+    );
+
+    let json_decoded = hares_core::DwellingCheckpoint::deserialize_gated(
+        &checkpoint
+            .to_json_bytes()
+            .expect("the saved checkpoint encodes as JSON"),
+    )
+    .expect("the JSON checkpoint decodes");
+    let postcard_decoded = hares_core::DwellingCheckpoint::from_postcard_payload(
+        &checkpoint
+            .to_postcard_payload()
+            .expect("the saved checkpoint encodes as postcard"),
+    )
+    .expect("the postcard checkpoint decodes");
+    assert_eq!(
+        json_decoded, checkpoint,
+        "the JSON round-trip preserves every checkpoint section"
+    );
+    assert_eq!(
+        postcard_decoded, checkpoint,
+        "the postcard round-trip preserves every checkpoint section"
+    );
+
+    let mut restored_json =
+        Dwelling::from_toml_config(&path).expect("the JSON-restored target builds");
+    restored_json
+        .load_checkpoint(json_decoded)
+        .expect("the JSON checkpoint restores");
+    let mut restored_postcard =
+        Dwelling::from_toml_config(&path).expect("the postcard-restored target builds");
+    restored_postcard
+        .load_checkpoint(postcard_decoded)
+        .expect("the postcard checkpoint restores");
+
+    for step in 2..4 {
+        let expected = continuous
+            .step()
+            .unwrap_or_else(|err| panic!("continuous step {step}: {err}"));
+        let continuous_exchange = continuous
+            .latest_env()
+            .domains
+            .thermal
+            .get()
+            .and_then(|update| update.interzone_exchanges.first())
+            .expect("continuous publishes doorway exchange");
+        for (label, restored) in [
+            ("json", &mut restored_json),
+            ("postcard", &mut restored_postcard),
+        ] {
+            let actual = restored
+                .step()
+                .unwrap_or_else(|err| panic!("{label} restored step {step}: {err}"));
+            assert_step_bitwise(
+                &actual,
+                &expected,
+                &format!("{label} post-restore step {step}"),
+            );
+            let restored_exchange = restored
+                .latest_env()
+                .domains
+                .thermal
+                .get()
+                .and_then(|update| update.interzone_exchanges.first())
+                .expect("restored publishes doorway exchange");
+            assert_eq!(
+                restored_exchange.volume_flow_m3_s.to_bits(),
+                continuous_exchange.volume_flow_m3_s.to_bits()
+            );
+            assert_eq!(
+                restored_exchange.mass_flow_kg_s.to_bits(),
+                continuous_exchange.mass_flow_kg_s.to_bits()
+            );
+            assert_eq!(
+                restored_exchange.sensible_w.to_bits(),
+                continuous_exchange.sensible_w.to_bits()
+            );
+            for (a, b) in restored
+                .latest_env()
+                .zones
+                .iter()
+                .zip(&continuous.latest_env().zones)
+            {
+                assert_eq!(a.temperature_c.to_bits(), b.temperature_c.to_bits());
+                assert_eq!(a.humidity_ratio.to_bits(), b.humidity_ratio.to_bits());
+            }
+        }
+    }
+
+    let continuous_result = continuous.finish().expect("continuous finishes");
+    for (label, mut restored) in [("json", restored_json), ("postcard", restored_postcard)] {
+        let restored_result = restored.finish().expect("restored finishes");
+        assert_eq!(
+            metrics_digest(&restored_result),
+            metrics_digest(&continuous_result),
+            "{label} post-resume per-zone metrics must be bitwise continuous"
+        );
+        assert_eq!(
+            restored_result
+                .metrics
+                .as_ref()
+                .expect("metrics")
+                .zone_metrics
+                .len(),
+            3
+        );
+    }
 }

@@ -41,6 +41,7 @@ fn base_pv_dwelling(overrides: serde_json::Value) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the base-pv dwelling builds")
 }
@@ -59,6 +60,7 @@ fn dwelling_from_hpxml(xml: &str, overrides: serde_json::Value) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the HPXML dwelling builds")
 }
@@ -383,6 +385,7 @@ fn base_pv_battery_dwelling(overrides: serde_json::Value) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(), Some(overrides), 1, None),
+        zone_manifest: None,
     })
     .expect("the base-pv-battery dwelling builds")
 }

@@ -1027,10 +1027,16 @@ fn legacy_snapshot_payload_reports_version_mismatch() {
     let live_before = solver.snapshot_state();
     let mut legacy = serde_json::to_value(&live_before).expect("serialize current snapshot");
     legacy["schema_version"] = serde_json::json!(9);
-    legacy
-        .as_object_mut()
-        .expect("snapshot JSON object")
-        .remove("ground_domains");
+    let obj = legacy.as_object_mut().expect("snapshot JSON object");
+    for field in [
+        "ground_domains",
+        "ventilation_balanced",
+        "ventilation_direction",
+        "zone_ventilation_flow_m3_s",
+        "last_mixing",
+    ] {
+        obj.remove(field);
+    }
 
     let snapshot: ThermalSnapshot = serde_json::from_value(legacy)
         .expect("a v9 payload must remain parseable so restore can report its version");
@@ -1038,7 +1044,7 @@ fn legacy_snapshot_payload_reports_version_mismatch() {
 
     assert!(
         err.to_string()
-            .contains("schema version: got 9, expected 10"),
+            .contains("schema version: got 9, expected 11"),
         "the old payload must produce an actionable version error: {err}"
     );
     assert_snapshot_bitwise_eq(&solver.snapshot_state(), &live_before);

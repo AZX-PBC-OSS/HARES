@@ -76,6 +76,7 @@ fn cz2a_config(
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

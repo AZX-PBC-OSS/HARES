@@ -12,13 +12,16 @@ hares-envelope/src/
 ├── thermal_solver/
 │   ├── mod.rs           ThermalSolver struct, DomainSolver impl, resolve() dispatch,
 │   │                    build_input_vector() (environment and port input passes)
-│   ├── config.rs        Config types, EnvelopeComponentGains, wiring indices
+|   +-- config.rs        Config types, DoorwayConfig, EnvelopeComponentGains, wiring indices
 │   ├── initialization.rs Steady-state initialization from outdoor conditions
 │   ├── stepping.rs      resolve_internal() ZOH step, full-column Woodbury coupling
+|   +-- doorway.rs       Step-start doorway mixing operator and InterzoneExchange publication
+|   +-- ideal_multi_zone.rs  Coupled K x K ideal-HVAC back-solve over the step operator
 │   ├── longwave.rs      Exterior iterative + interior linearized LWR application
 │   ├── ports.rs         Thermal-port convective, radiant, and shortwave inputs
 │   ├── solar.rs         Window SHGC + IAM, opaque solar injection
 │   └── infiltration.rs  InfiltrationCoupling: conductance + forcing for per-step coupling
++-- interzone_mixing.rs  Brown-Solvason doorway flow, flat SPD/LU solvers, mixing Laplacian
 ├── boundary_rc.rs       Building geometry → RC network assembly
 ├── rc_network.rs        RCNetwork graph → Kirchhoff A_c/B_ext matrices
 ├── state_space.rs       ZOH discretization, full-column Woodbury coupling, matrix exponential, stepping
@@ -71,6 +74,15 @@ Zone air ──[R_film_int]── Layer 1 ──[R_12]── Layer 2 ──[R_23
 - **Same-zone boundaries** (party walls): Cut the stack at the EnergyPlus
   `Adiabatic` zero-flux plane and resolve each kept layer into the ISO 13786
   diurnal sub-layer count (the shared cut and subdivision rule)
+- **Inter-zone partitions**: A boundary between two distinct modelled indoor
+  zones resolves as `BoundaryCategory::InterzonePartition` and keeps its full
+  reduced multi-layer RC chain. Both faces receive their own orientation-aware
+  still-air film, surface registration, interior longwave and solar
+  distribution wiring, TARP metadata, and per-zone diagnostics. Only
+  `ZoneRef::Adiabatic` and same-key modelled boundaries take the adiabatic
+  zero-flux cut above; different-key partitions never do. A linked conductive
+  door scales its effective area by `1 - open_fraction` for a constant
+  opening fraction and fails closed when its fraction is scheduled.
 - **Fallback**: No layers → material resistance plus runtime films:
   `R = (fallback_r + r_film_int + r_film_ext) / area`; `fallback_r` is
   material-only
@@ -104,14 +116,14 @@ The continuous-time RC system `dx/dt = A_c·x + B_c·u` is discretized using the
 ZOH (zero-order hold) method:
 
 ```
-A_d = exp(A_c·dt)                   — matrix exponential (13th-order Padé)
-B_d = A_c⁻¹·(A_d − I)·B_c           — solved via LU factorization
+A_d = exp(A_c*dt)                    : matrix exponential (13th-order Pade)
+B_d = A_c^-1*(A_d - I)*B_c           : solved via LU factorization
 ```
 
 ZOH is the same approach used by OCHRE and is unconditionally stable: every
 stable continuous-time pole maps to a discrete-time pole inside the unit
 circle. Unlike Crank-Nicolson, ZOH is first-order accurate but introduces
-zero numerical oscillation — no overshoot from fast modes.
+zero numerical oscillation, with no overshoot from fast modes.
 
 ### Pre-Computed Matrices
 
@@ -124,7 +136,7 @@ x[k+1] = A_d·x[k] + B_d·u[k]
 
 with:
 
-- **M** = I (identity matrix — no implicit solve needed for the base step)
+- **M** = I (identity matrix, so no implicit solve is needed for the base step)
 - **N** = A_d (ZOH discrete state matrix)
 - **B_eff** = B_d (ZOH discrete input matrix)
 
@@ -197,7 +209,7 @@ Used for initialization (computing initial state from outdoor conditions).
 ### Matrix Exponential (Utility)
 
 `matrix_exp()` uses 13th-order Padé scaling-and-squaring (θ₁₃ ≈ 5.37192).
-Returns `Result` — does not panic. Used by both ZOH discretization and the
+Returns `Result` and does not panic. Used by both ZOH discretization and the
 Van Loan fallback.
 
 ### Planned Improvement: Crank-Nicolson
@@ -222,13 +234,30 @@ coupling factorization.
 
 ---
 
+## Inter-Zone Doorway Mixing
+
+`DoorwayConfig` connections are evaluated once at step start from the
+step-start zone temperatures with the Brown and Solvason (1962) doorway law,
+dry-air-basis density from `moist_air_density_kg_m3`, standard gravity, and the
+default sharp-edged discharge coefficient `0.60`. The sensible conductance
+`h_mix = rho_da * cp * Q_vol` is evaluated directly without dividing by the
+temperature difference, so equal zone temperatures yield exact zero flow and
+conductance. The frozen conductances and the fixed operator's Green's vectors
+form an `E x E` doorway system (`thermal_solver/doorway.rs`) that composes
+simultaneously with both the full-column Woodbury step and the experimental
+`PerStepTarp` diagonal step. Thermal steps publish typed `InterzoneExchange`
+records with committed sensible flows; `HumiditySolver` consumes those shared
+dry-air mass flows in a simultaneous SPD M-matrix moisture solve with
+post-solve saturation clamping. Single-zone runs with no doorway connections
+keep the untouched scalar paths bit-for-bit.
+
 ## Per-Timestep Resolve Flow
 
 `ThermalSolver::resolve(ports, env, dt)` delegates to `resolve_internal()` in
 `stepping.rs`. The resolve is split into two stages: input vector construction
 (`build_input_vector()` in `mod.rs`) and ZOH stepping with full-column
 Woodbury coupling (`resolve_internal()` in `stepping.rs`). All buffers are
-pre-allocated — zero per-step heap allocation.
+pre-allocated: zero per-step heap allocation.
 
 A fixture declaring a scheduled ventilation flow
 (`[ventilation] flow_schedule_m3_s`) additionally gets one discretized model
@@ -236,11 +265,19 @@ variant per distinct non-zero rate in the schedule's table, built with that
 rate's sensible conductance folded into the continuous matrices on the zone
 air row (and its outdoor driving column) before discretization. The step
 selects the variant by the schedule's per-step read and the full-column
-Woodbury coupling carries only the residual (the operating density's ratio
-and the infiltration and natural-ventilation shares); without the variant the
+Woodbury coupling carries only the residual (the recovery offset, the
+operating density's ratio, and the infiltration and natural-ventilation
+shares); without the variant the
 surface nodes' within-step dynamics would integrate against a fan-free air
 node and the mass's night-purge discharge would be lost (BESTEST 950's
-documented failure mode). See `docs/PHYSICS_DECISIONS.md`, "The scheduled
+documented failure mode). Every variant is discretized once at the
+recovery-independent unrecovered conductance (construction-time operating
+density times flow and heat capacity), so construction, live recovery
+updates, and snapshot restore share the same variant matrices. Recovery
+effectiveness (`-eta * g_vent`) rides the full-column Woodbury coupling,
+which a live recovery or balance change updates in place without
+re-discretizing the variants or replacing the live state or ground-domain
+soil state. See `docs/PHYSICS_DECISIONS.md`, "The scheduled
 ventilation flow's conductance joins the discretized RC model".
 
 ### Input Application Order
@@ -289,7 +326,10 @@ A `GroundDriver::LegacyKusuda` boundary evaluates the Kusuda-Achenbach
 temperature at its registered depth from the weather's annual ground harmonic
 and the configured soil diffusivity. A Kiva-coupled foundation face reads the
 conductance-weighted start-of-step interface temperature between its coupled
-HARES state rows and the mapped 2D soil face cell; a massless StarMesh face
+HARES state rows and the mapped 2D soil face cell; one deterministic Kiva
+domain is planned per connected foundation group under multi-zone routing, so
+distinct modelled zones keep separate domains while programmatic `Floor`
+boundaries and BESTEST keep the legacy Kusuda path. A massless StarMesh face
 uses its floating-surface Schur reconstruction to include the radiation star's
 exchange, with sibling solar and radiant source terms included after the
 complete source vector is assembled. The equal-and-opposite exterior-face
@@ -301,13 +341,13 @@ exact step `dt_s` only on a committed integrate.
 For each window surface in `env.weather.solar_irradiance`:
 
 1. Select EnergyPlus glazing curve from U-factor and SHGC via
-   `GlazingCurve::from_u_shgc()` (6 variants: A, Bdcd, D, E, F, J — curves
+   `GlazingCurve::from_u_shgc()` (6 variants: A, Bdcd, D, E, F, J; curves
    B/C/D are collapsed)
 2. Compute angle-of-incidence modifier:
-   - Beam: `iam_beam = window_iam(θ, curve)` — degree-4 polynomial (Horner's
+   - Beam: `iam_beam = window_iam(theta, curve)`: degree-4 polynomial (Horner's
      method), normalized by normal-incidence transmittance. Returns 0 for
      θ ≥ π/2.
-   - Diffuse: `iam_diffuse = curve.diffuse_iam()` — hemispherical average
+   - Diffuse: `iam_diffuse = curve.diffuse_iam()`: hemispherical average
 3. POA irradiance: `poa = direct·iam_beam + diffuse·iam_diffuse`
    (the diffuse share includes ground-reflected for windows: the
    ground-reflected irradiance rides the diffuse term through the same
@@ -447,7 +487,7 @@ u vector.
 |-------|---------|-------|
 | ASHRAE wind-stack | Q = √[(c_s·\|ΔT\|^n)² + (c_w·(shelter·v)^(2n))²] | n ∈ [0.5, 0.7]; default 0.65 |
 | ELA | Q = ela · √(stack·\|ΔT\| + wind·v²) | Per ASHRAE 62.2; API takes ela in m² (SI) |
-| ACH | Q = ach · volume / 3600 | Simplest; 0.3–0.7 typical |
+| ACH | Q = ach * volume / 3600 | Simplest; 0.3-0.7 typical |
 
 **Natural ventilation** (operable windows, EnergyPlus AirflowNetwork):
 - Per-facade, per-storey apertures built from the parsed window and wall
@@ -472,14 +512,14 @@ u vector.
 schedule input when the configuration declares
 `MechanicalVentilationParams::flow_schedule_col` (the synthetic
 fixture's `[ventilation] flow_schedule_m3_s` table, expanded to per-step
-schedule values): the schedule column's value for the step's schedule
-row IS the indoor zone's forced ventilation flow that step, so an
-hour-declared fan is the hour's value held across the hour's steps. The
-constants (`ventilation_flow_m3_s`, `zone_flow_m3_s`) remain the
-default when no column is declared.
+schedule values) or per-zone entries in `zone_flow_schedule_cols`: a
+scheduled column's value for the step's schedule row IS the zone's forced
+ventilation flow that step, so an hour-declared fan is the hour's value
+held across the hour's steps. The constants (`ventilation_flow_m3_s`,
+`zone_flow_m3_s`) remain the default when no column is declared.
 
 **Load calculation** (dry-air basis):
-- Density: `ρ = moist_air_density_kg_m3(P, T_out, w_out)` — inverts ASHRAE HOF
+- Density: `rho = moist_air_density_kg_m3(P, T_out, w_out)`: inverts ASHRAE HOF
   2021 Ch.1 Eq.28 specific volume `v = R_da·T·(1+W/ε)/p`, yielding kg_da/m³
   (dry air mass per unit volume, not total moist air mass)
 - Mass flow: `ṁ = ρ · q` [kg_da/s]
@@ -554,8 +594,11 @@ exchange_w = Σ_j scale·(A_d − I)[zone, j]·T_j^n
 residual   = stored_w − exchange_w
 ```
 The Woodbury path absorbs the committed coupling corrections into the
-effective input vector `u_eff`; the legacy `PerStepTarp` path adds its
-diagonal terms `scale·(f − d·(T_z^n + T_z^{n+1}))` instead.
+effective input vector `u_eff`. When doorway mixing is active, both paths
+also include the committed doorway response `G f`. The legacy `PerStepTarp`
+path evaluates its fixed diagonal terms at the pre-doorway base state
+`T_base = T_z^{n+1} - G f`, using `scale*(f - d*(T_z^n + T_base))`, and then
+adds the doorway response separately.
 
 `exchange_w` reads the active model variant's precomputed row
 (`scale·(A_d − I)[zone, :]` and the driving-temperature `B_eff` columns),
@@ -586,13 +629,16 @@ runtime-mutable inputs: pressure, outdoor temperature and humidity ratio,
 wind speed and direction, the `UnavailablePeriod` availability, the
 scheduled forced flow, the duct-leakage-normalized fan state, the
 `close_windows_for_hvac` bit, the evaluated stateless natural-ventilation
-schedule fraction, the runtime open-fraction override, the recovery
+schedule fraction, the per-zone scheduled and constant ventilation flows,
+the runtime open-fraction override, the balanced flag, the recovery
 efficiencies, the constant ventilation flow, and the per-zone
-temperature/humidity/volume snapshot. While an override is active its
-fraction replaces the schedule in the key, so schedule transitions hit but
-override transitions miss. An unchanged prepare-to-integrate step reuses the
-prepare solve; any interlock or relevant schedule flip misses the cache and
-re-solves.
+temperature/humidity/volume snapshot.
+While an override is active its fraction replaces the schedule in the key,
+so schedule transitions hit but override transitions miss. An unchanged
+prepare-to-integrate step reuses the prepare solve; any interlock or relevant
+schedule flip misses the cache and re-solves. Global and per-zone scheduled
+flows must be finite and non-negative; an invalid schedule value fails the
+airflow solve rather than creating a negative conductance.
 
 ### Ideal HVAC Capacity
 
@@ -609,9 +655,13 @@ the step's active coupling operator:
 - **Uncoupled** (no couplings): `solve_uncoupled_tail()` uses the base ZOH
   `B_d` column directly.
 
-All three paths solve a single linear equation for the HVAC input index that
-drives the zone output to the setpoint. The absolute column value is then
-reduced to the HVAC's own share by subtracting the current step's non-port
+All three scalar paths solve a single linear equation for the HVAC input index
+that drives the zone output to the setpoint; multi-zone and doorway-coupled
+targets instead use `solve_ideal_capacities_for_targets()`, which reuses the
+step's fixed-plus-doorway operator to solve all unique zone targets jointly
+through a pivoted `K x K` sensitivity matrix, resolving comfort bands and
+rejecting conflicting same-zone targets fail-closed. The absolute column value
+is then reduced to the HVAC's own share by subtracting the current step's non-port
 environmental zone-column injection (window solar, exterior-skin share,
 interior ScriptF longwave) and the non-HVAC port input vector: the prepare
 build's convective, radiant, and shortwave port contributions across every
@@ -622,7 +672,7 @@ on the one-step target as well as prepared gains do. The late delta is added
 only to a prepared background; an integrated background already contains it.
 The snapshot serializes the prepare port input vector, the late-arrival
 delta, the non-port environmental zone-column injection, and the explicit
-input phase (unprepared, prepared, or integrated, schema 10) for bitwise
+input phase (unprepared, prepared, or integrated, schema 11) for bitwise
 restore; a standalone
 integrate without an immediately preceding prepare does not donate its gains
 as late arrivals to the next prepare's solve or reuse an older baseline. It
@@ -638,9 +688,12 @@ inputs. Every solve runs on the preallocated `SolveScratch` and
 allocation. The prefix producers and scalar tails behind these paths are
 crate-internal; external callers use the public full-solve methods. The
 prepare port input vector, late-arrival delta, non-port environmental
-zone-column injection, and input phase all travel in `ThermalSnapshot`
-schema `10`, so a restored `Prepared` or `Integrated` snapshot solves
-bit-identically to the live run without a fresh prepare.
+zone-column injection, input phase, sorted step-start doorway mixing records,
+sorted per-zone mechanical ventilation flows, and the live roster's shared
+balance and direction all travel in `ThermalSnapshot` schema `11`, so a restored
+`Prepared` or `Integrated` snapshot solves bit-identically to the live run
+without a fresh prepare; the doorway operator factorization is rebuilt on
+restore rather than serialized.
 
 A failed prepare or integrate does not publish its staged input or coupling
 state. Both phases also roll back the checkpointed exterior and interior
@@ -648,10 +701,29 @@ radiative warm starts, so correcting the input and retrying does not reuse a
 surface state produced by the failed build. `DomainSolver::resolve` wraps its
 prepare and integrate phases in one transaction: if either phase fails, it
 restores the committed state captured at resolve entry, including the
-non-port environmental share and other solve-read state, so the
-untouched-state contract holds at the public boundary as well. Per-step
+non-port environmental share, doorway mixing state, and other solve-read
+state, so the untouched-state contract holds at the public boundary as well. Per-step
 diagnostic and reusable scratch buffers may be rebuilt on that retry; they are
 not committed thermal state.
+
+### Design-Day Autosizing
+
+`autosize_design_day_heating` and `autosize_design_day_cooling` run a
+two-warmup-day plus one-recording-day simulation on a scratch copy of the
+solver. Single-zone dwellings keep the scalar loop and axis-fraction
+scaling. Parsed space- and building-level Manual J internal gains now feed
+cooling sizing; other single-zone inputs return the same capacity bit-for-bit.
+Multi-zone dwellings call
+`autosize_design_day_heating_multizone` / `autosize_design_day_cooling_multizone`
+with every conditioned zone target: the coupled `K x K` ideal-capacity solve
+holds all targets at their design setpoints simultaneously while unrequested
+zones float, and each target records its own directional peak load;
+opposite-mode demand from a neighboring zone does not become capacity for
+the active design day. Doorway mixing uses the assembly-resolved
+`DoorwayConfig::sizing_open_fraction` rather than the
+runtime schedule, and cooling adds each zone's own sensible internal gain.
+Floor buoyancy and Kiva ground refresh follow the same paths as the scalar
+design day.
 
 ### EnvelopeComponentGains
 
@@ -672,13 +744,14 @@ Populated by tracking u-vector sums before/after each application phase:
 | `port_shortwave_w`     | Sum of equipment port short-wave contributions |
 | `hvac_heating_w`       | HvacHeating category from thermal accumulator |
 | `hvac_cooling_w`       | HvacCooling category from thermal accumulator |
-| `residual_ideal_hvac_w` | Signed ResidualIdealHvac category from the indoor-zone accumulator, excluded from physical HVAC delivery |
+| `residual_ideal_hvac_w` | Signed ResidualIdealHvac category from the indoor-zone accumulator on single-zone, or conditioned-zone accumulators on multi-zone, excluded from physical HVAC delivery |
 | `internal_gain_w`      | InternalGain category from thermal accumulator: convective, radiant and short-wave |
 | `jacket_loss_w`        | JacketLoss category summed across all zone accumulators |
-| `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator |
+| `indoor_jacket_loss_w` | JacketLoss category from the indoor-zone accumulator on single-zone, or conditioned-zone accumulators on multi-zone |
 | `duct_loss_w`          | Active-direction DuctLoss diagnostic summed per zone, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling) |
 | `infiltration_by_zone` | Per-zone infiltration sensible at `T_z^{n+1}` |
 | `interior_lwr_by_zone` | Per-zone interior LWR from accumulation       |
+| `by_zone` | Sorted per-zone wall/floor/roof/window/internal-mass/interzone, infiltration, ventilation, interior-LWR, internal-gain, HVAC, and air-balance-residual records; the legacy fields mirrored by these records are single-zone indoor aliases, or multi-zone sums over the conditioned zones only when the solver was built with a conditioned-zone list |
 
 Accessible via `solver.component_gains()`.
 
@@ -691,6 +764,9 @@ Accessible via `solver.component_gains()`.
 | `hares-envelope/src/thermal_solver/mod.rs` | ThermalSolver struct, DomainSolver impl, `build_input_vector()` |
 | `hares-envelope/src/thermal_solver/config.rs` | Config types, EnvelopeComponentGains, wiring |
 | `hares-envelope/src/thermal_solver/stepping.rs` | resolve_internal(), full-column Woodbury ZOH step |
+| `hares-envelope/src/thermal_solver/doorway.rs` | Doorway mixing operator, combined balance terms, exchange publication |
+| `hares-envelope/src/thermal_solver/ideal_multi_zone.rs` | Coupled K x K ideal-HVAC back-solve and comfort-band active set |
+| `hares-envelope/src/interzone_mixing.rs` | Brown-Solvason doorway flow, flat Cholesky/LU solvers, mixing Laplacian |
 | `hares-envelope/src/thermal_solver/ports.rs` | Thermal-port convective, radiant, and shortwave input application |
 | `hares-envelope/src/thermal_solver/longwave.rs` | Exterior iterative + interior LWR application |
 | `hares-envelope/src/thermal_solver/solar.rs` | Window SHGC + IAM, opaque solar |

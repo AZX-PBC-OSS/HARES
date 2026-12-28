@@ -48,6 +48,10 @@ pub struct EquipmentSpec {
     pub typed_config: Option<hares_equipment::EquipmentConfig>,
     /// HPXML SystemIdentifier/@id from the source element, for cross-referencing.
     pub system_id: Option<String>,
+    /// Canonical zone key this equipment instance serves. Retained alongside
+    /// `system_id` so a multi-head system keeps both its condenser group and
+    /// its served zone.
+    pub zone_key: Option<hares_types::ZoneKey>,
     /// HPXML `DistributionSystem/@idref` the system references, for pairing
     /// furnace and central air-conditioner air handlers that share one
     /// distribution system.
@@ -146,7 +150,7 @@ pub fn resolve_equipment(
     resolve_ev(details, defaults, &mut specs, warnings)?;
     resolve_generators(details, defaults, &mut specs)?;
     resolve_scheduled_loads(building, defaults, &mut specs, warnings)?;
-    resolve_ventilation(details, defaults, &mut specs, warnings)?;
+    resolve_ventilation(building, details, defaults, &mut specs, warnings)?;
 
     resolve_loop_wiring(&mut specs)?;
     assign_instance_names(&mut specs);
@@ -380,6 +384,7 @@ pub(crate) fn build_spec(
         zip_params,
         typed_config: None,
         system_id: None,
+        zone_key: None,
         distribution_system_idref: None,
         related_hvac_idref: None,
         primary_role: None,
@@ -421,6 +426,7 @@ where
         typed_overrides: serde_json::Map::new(),
         typed_config: Some(typed_config),
         system_id: None,
+        zone_key: None,
         distribution_system_idref: None,
         related_hvac_idref: None,
         primary_role: None,

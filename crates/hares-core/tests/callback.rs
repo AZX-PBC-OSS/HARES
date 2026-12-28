@@ -112,6 +112,7 @@ fn dwelling(sim_config: SimulationConfig, bldg_id: i64) -> Dwelling {
         weather: WeatherInput::Path(fixture.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, bldg_id, None),
+        zone_manifest: None,
     })
     .expect("the fixture dwelling builds")
 }

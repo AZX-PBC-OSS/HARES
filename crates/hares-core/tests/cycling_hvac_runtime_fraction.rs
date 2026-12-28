@@ -109,6 +109,7 @@ fn base_xml_window_config(
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

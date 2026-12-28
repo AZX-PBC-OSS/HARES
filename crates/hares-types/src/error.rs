@@ -216,6 +216,11 @@ pub enum ReplayBlocker {
     /// through the run's own steps, which no export carries.
     #[error("the tariff was replaced after an earlier attach")]
     TariffReplaced,
+    /// The dwelling was built with a `ZoneManifest` sidecar, which the
+    /// replay export does not carry: the exported inputs would rebuild the
+    /// unpartitioned legacy building rather than the run's zones.
+    #[error("the dwelling was built with a zone manifest sidecar")]
+    ZoneManifest,
 }
 
 impl ReplayBlocker {
@@ -229,6 +234,7 @@ impl ReplayBlocker {
             Self::ExternalInput => "external input",
             Self::StateRestored => "state restored",
             Self::TariffReplaced => "tariff replaced",
+            Self::ZoneManifest => "zone manifest",
         }
     }
 }

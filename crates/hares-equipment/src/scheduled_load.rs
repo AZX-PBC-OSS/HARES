@@ -1275,7 +1275,7 @@ mod tests {
     use hares_types::{
         BoundaryPolicy, ControlSignal, DomainUpdate, EnvironmentState, FuelType, GridState,
         PortSlots, SCHEDULE_DOMAIN_ID, ScheduleSource, TelemetryField, WeatherState, ZoneId,
-        ZoneMap, ZoneRole, ZoneState,
+        ZoneMap, ZoneState,
     };
     use rand::SeedableRng;
     use rand_chacha::ChaCha8Rng;
@@ -2181,6 +2181,7 @@ mod tests {
             zone_temperatures_c: vec![],
             // The schedule columns are W (SI): 2.5 kW, 7.25 kW.
             custom_payload: Some(vec![2500.0, 7250.0]),
+            interzone_exchanges: Vec::new(),
         });
         eq.init(&config, &env).unwrap();
 
@@ -2303,6 +2304,7 @@ mod tests {
             zone_temperatures_c: vec![],
             // The schedule column is W (SI): 1000 W.
             custom_payload: Some(vec![1000.0]),
+            interzone_exchanges: Vec::new(),
         });
 
         let window = hares_types::TimeWindow::new(hares_types::DayFilter::Any, 0, 1440, 1000.0);
@@ -3451,7 +3453,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.5.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3493,7 +3502,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3511,8 +3527,22 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
-        zone_map.insert(ZoneRole::Garage, ZoneId(3));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(3),
+                "garage",
+                hares_types::SpaceKind::Garage,
+                hares_types::Conditioning::Unconditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3534,9 +3564,22 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
-        zone_map.insert(ZoneRole::Basement, ZoneId(4));
-        zone_map.insert(ZoneRole::Crawlspace, ZoneId(4));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(4),
+                "foundation",
+                hares_types::SpaceKind::Foundation,
+                hares_types::Conditioning::Unconditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3558,7 +3601,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(5));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(5),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3582,7 +3632,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 1.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(5));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(5),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3610,7 +3667,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         // No Garage entry — zone should remain None.
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
@@ -3636,7 +3700,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(
             config.clone(),
@@ -3660,7 +3731,14 @@ mod tests {
             .test_extras_mut()
             .insert(KEY_SENSIBLE_GAIN_FRACTION.to_string(), 0.0.into());
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(1));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(1),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         config.zone_map = Some(zone_map);
         let mut eq = ScheduledLoad::new(config.clone(), hares_types::EndUse::EV, "Scheduled EV");
         eq.init(&config, &base_env()).unwrap();
@@ -3884,6 +3962,7 @@ mod tests {
             zone_temperatures_c: vec![],
             // The schedule columns are W (SI): 2.5 kW, 7.25 kW.
             custom_payload: Some(vec![2500.0, 7250.0]),
+            interzone_exchanges: Vec::new(),
         });
         eq.init(&config, &env).unwrap();
 

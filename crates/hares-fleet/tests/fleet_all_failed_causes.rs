@@ -98,6 +98,7 @@ fn config_with_schedule_source(bldg_id: i64, schedule_path: Option<PathBuf>) -> 
             bldg_id,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

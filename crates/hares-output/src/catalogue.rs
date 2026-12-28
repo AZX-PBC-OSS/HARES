@@ -42,6 +42,7 @@ use crate::columns::{
     equipment_reports_gas_power_column, is_reserved_output_column_name,
     island_component_excess_power_column, island_component_unserved_power_column,
 };
+use crate::metrics::ZoneMetricSpec;
 use hares_input::hpxml::EquipmentSpec;
 use hares_input::hpxml::equipment::canonical_instance_namer;
 
@@ -108,6 +109,10 @@ pub enum VariableSource {
     Dwelling,
     /// A per-zone column for the zone with this id.
     Zone(ZoneId),
+    /// A per-zone column belonging to a multi-zone model. The typed marker
+    /// survives variable-only JSON so table metrics cannot silently take the
+    /// legacy single-zone path when richer zone metadata is absent.
+    MultiZone(ZoneId),
     /// A per-equipment column owned by the equipment with this id.
     Equipment(EquipmentId),
     /// An actor column owned by the actor registered under this name.
@@ -121,7 +126,7 @@ impl VariableSource {
     pub fn tag(&self) -> String {
         match self {
             Self::Dwelling => "dwelling".to_string(),
-            Self::Zone(id) => format!("zone:{}", id.0),
+            Self::Zone(id) | Self::MultiZone(id) => format!("zone:{}", id.0),
             Self::Equipment(id) => format!("equipment:{}", id.0),
             Self::Actor(name) => format!("actor:{name}"),
         }
@@ -337,6 +342,9 @@ pub struct CatalogueInput {
     pub equipment: Vec<CatalogueEquipment>,
     /// The zones, in schema order (`(id, display name)`, Indoor included).
     pub zones: Vec<(ZoneId, String)>,
+    /// Roster-frozen conditioning, floor-area, HVAC-service and setpoint-axis
+    /// metadata for table-based multi-zone metrics. Empty on single-zone models.
+    pub zone_metrics: Vec<ZoneMetricSpec>,
     /// The actors, in registration order.
     pub actors: Vec<CatalogueActor>,
     /// The dwelling's declared electrical buses, main bus first then each
@@ -354,6 +362,14 @@ pub struct CatalogueInput {
     /// single-bus dwelling with an immediate transfer emits its main bus's
     /// switchover-energy column.
     pub has_immediate_transfer: bool,
+    /// Whether the dwelling takes the multi-zone output surface: per-zone
+    /// telemetry for every modelled zone, per-zone setpoints and envelope
+    /// gains, inter-zone heat, and per-connection doorway flows. False keeps
+    /// the legacy single-zone schema byte-identical.
+    pub multi_zone: bool,
+    /// Configured doorway connection identifiers, in deterministic order, for
+    /// per-connection flow columns on multi-zone models.
+    pub doorways: Vec<String>,
 }
 
 /// The catalogue of every output variable a built model can produce.
@@ -381,6 +397,10 @@ pub struct Catalogue {
     /// per-end-use equipment counts read this, so no column name is ever
     /// classified by its own string.
     equipment_end_uses: Vec<(String, EndUse)>,
+    /// Whether this catalogue describes a multi-zone model.
+    multi_zone: bool,
+    /// Roster-frozen zone metadata shared with the table metrics feed.
+    zone_metrics: Vec<ZoneMetricSpec>,
 }
 
 impl Catalogue {
@@ -419,14 +439,30 @@ impl Catalogue {
         &self.equipment_end_uses
     }
 
+    /// Whether this catalogue describes a multi-zone model.
+    #[must_use]
+    pub fn is_multi_zone(&self) -> bool {
+        self.multi_zone
+    }
+
+    /// Roster-frozen conditioning, floor-area, HVAC-service and setpoint-axis
+    /// metadata for table-based multi-zone metrics.
+    #[must_use]
+    pub fn zone_metric_specs(&self) -> &[ZoneMetricSpec] {
+        &self.zone_metrics
+    }
+
     /// Builds a catalogue from explicit variable definitions, in order:
     /// the shape `to_json` round trips. The schema-derivation tags default
     /// (every variable at minimum verbosity 0, none observe-only, none
     /// diagnostics) and no column reads a telemetry key: the definitions
-    /// carry the catalogue's variables alone. Every definition is
-    /// validated (`AggregationMismatch` for an aggregation that
-    /// contradicts its kind) and an empty definitions list is refused (a
-    /// catalogue must carry variables). A duplicate name is an error
+    /// carry the catalogue's variables alone. The typed multi-zone source
+    /// marker round trips, but richer zone conditioning, floor-area, HVAC and
+    /// setpoint-axis metadata does not; table metrics rejects a rebuilt multi-zone
+    /// catalogue rather than silently using the legacy summary. Every
+    /// definition is validated (`AggregationMismatch` for an aggregation
+    /// that contradicts its kind) and an empty definitions list is refused
+    /// (a catalogue must carry variables). A duplicate name is an error
     /// naming both sources.
     pub fn from_defs(defs: Vec<VariableDef>) -> Result<Self, CatalogueError> {
         if defs.is_empty() {
@@ -447,6 +483,9 @@ impl Catalogue {
             }
             index.insert(name, i);
         }
+        let multi_zone = defs
+            .iter()
+            .any(|def| matches!(def.source, VariableSource::MultiZone(_)));
         let tags = vec![
             VarTag {
                 min_verbosity: 0,
@@ -462,6 +501,8 @@ impl Catalogue {
             telemetry_keys: HashMap::new(),
             equipment_names: Vec::new(),
             equipment_end_uses: Vec::new(),
+            multi_zone,
+            zone_metrics: Vec::new(),
         })
     }
 
@@ -910,14 +951,27 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
 
     // ── Block: verbosity 2 — per-zone temperatures, unmet load, ground ─────
     for (zone_id, label) in &input.zones {
-        if label != "Indoor" {
+        if input.multi_zone || label != "Indoor" {
             push_traced(
                 &mut defs,
                 &mut tags,
-                zone_variable(&ZONE_TEMP_TEMPLATE, *zone_id, label),
+                zone_variable(&ZONE_TEMP_TEMPLATE, *zone_id, label, input.multi_zone),
                 2,
                 false,
             )?;
+        }
+    }
+    if input.multi_zone {
+        for (zone_id, label) in &input.zones {
+            for template in [&HUMIDITY_RATIO_TEMPLATE, &RELATIVE_HUMIDITY_TEMPLATE] {
+                push_traced(
+                    &mut defs,
+                    &mut tags,
+                    zone_variable(template, *zone_id, label, input.multi_zone),
+                    2,
+                    false,
+                )?;
+            }
         }
     }
     push_statics(&mut defs, &mut tags, 2)?;
@@ -1027,18 +1081,18 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
     // ── Block: verbosity 6 — envelope gains and per-zone attribution ───────
     push_statics(&mut defs, &mut tags, 6)?;
     for (zone_id, label) in &input.zones {
-        if label != "Indoor" {
+        if input.multi_zone || label != "Indoor" {
             push_traced(
                 &mut defs,
                 &mut tags,
-                zone_variable(&INFILTRATION_TEMPLATE, *zone_id, label),
+                zone_variable(&INFILTRATION_TEMPLATE, *zone_id, label, input.multi_zone),
                 6,
                 false,
             )?;
             push_traced(
                 &mut defs,
                 &mut tags,
-                zone_variable(&LWR_TEMPLATE, *zone_id, label),
+                zone_variable(&LWR_TEMPLATE, *zone_id, label, input.multi_zone),
                 6,
                 false,
             )?;
@@ -1048,20 +1102,122 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
         push_traced(
             &mut defs,
             &mut tags,
-            zone_variable(&HEATING_DELIVERED_TEMPLATE, *zone_id, label),
+            zone_variable(
+                &HEATING_DELIVERED_TEMPLATE,
+                *zone_id,
+                label,
+                input.multi_zone,
+            ),
             6,
             false,
         )?;
         push_traced(
             &mut defs,
             &mut tags,
-            zone_variable(&COOLING_DELIVERED_TEMPLATE, *zone_id, label),
+            zone_variable(
+                &COOLING_DELIVERED_TEMPLATE,
+                *zone_id,
+                label,
+                input.multi_zone,
+            ),
             6,
             false,
         )?;
     }
+    if input.multi_zone {
+        for (zone_id, label) in &input.zones {
+            for template in [
+                &WINDOW_SOLAR_TEMPLATE,
+                &WALL_HEAT_GAIN_TEMPLATE,
+                &FLOOR_HEAT_GAIN_TEMPLATE,
+                &ROOF_HEAT_GAIN_TEMPLATE,
+                &WINDOW_HEAT_GAIN_TEMPLATE,
+                &INTERNAL_MASS_HEAT_GAIN_TEMPLATE,
+                &INTERZONE_PARTITION_HEAT_GAIN_TEMPLATE,
+                &INTERZONE_SENSIBLE_HEAT_GAIN_TEMPLATE,
+                &INTERNAL_GAIN_TEMPLATE,
+                &FORCED_VENTILATION_TEMPLATE,
+                &NATURAL_VENTILATION_TEMPLATE,
+                &RESIDUAL_TEMPLATE,
+            ] {
+                push_traced(
+                    &mut defs,
+                    &mut tags,
+                    zone_variable(template, *zone_id, label, input.multi_zone),
+                    6,
+                    false,
+                )?;
+            }
+        }
+        for connection_id in &input.doorways {
+            let doorway_columns = [
+                (
+                    " Volume Flow (m3/s)",
+                    Unit::CubicMeterPerSecond,
+                    VariableKind::Quantity {
+                        across_homes: AcrossHomes::Sum,
+                    },
+                    "Doorway buoyancy one-way volumetric exchange flow",
+                ),
+                (
+                    " Mass Flow (kg/s)",
+                    Unit::KilogramPerSecond,
+                    VariableKind::Quantity {
+                        across_homes: AcrossHomes::Sum,
+                    },
+                    "Doorway buoyancy dry-air mass exchange flow",
+                ),
+                (
+                    " Sensible Heat Flow (W)",
+                    Unit::Watt,
+                    VariableKind::Power,
+                    "Committed doorway sensible exchange heat flow from from_zone to to_zone",
+                ),
+                (
+                    " Moisture Flow (kg/s)",
+                    Unit::KilogramPerSecond,
+                    VariableKind::Quantity {
+                        across_homes: AcrossHomes::Sum,
+                    },
+                    "Doorway moisture exchange mass flow from from_zone to to_zone",
+                ),
+            ];
+            for (suffix, unit, kind, description) in doorway_columns {
+                let name = format!("Doorway {connection_id}{suffix}");
+                let def = VariableDef {
+                    name: Cow::Owned(name),
+                    unit,
+                    kind,
+                    aggregation: Aggregation::Mean,
+                    sampling: Sampling::IntervalMean,
+                    nullable: true,
+                    source: VariableSource::Dwelling,
+                    description: Cow::Borrowed(description),
+                };
+                push_traced(&mut defs, &mut tags, def, 6, false)?;
+            }
+        }
+    }
 
     // ── Block: verbosity 7 — schedule, defrost/ER, HVAC performance ────────
+    if input.multi_zone {
+        for (zone_id, label) in &input.zones {
+            for template in [
+                &SCHEDULED_HEATING_SETPOINT_TEMPLATE,
+                &SCHEDULED_COOLING_SETPOINT_TEMPLATE,
+                &RUNTIME_HEATING_SETPOINT_TEMPLATE,
+                &RUNTIME_COOLING_SETPOINT_TEMPLATE,
+            ] {
+                push_traced(
+                    &mut defs,
+                    &mut tags,
+                    zone_variable(template, *zone_id, label, input.multi_zone),
+                    7,
+                    false,
+                )?;
+            }
+        }
+    }
     for (eq, name) in &instances {
         let families = EquipmentColumnFamilies::of_input(
             &eq.end_use,
@@ -1294,6 +1450,8 @@ pub fn build_catalogue(input: &CatalogueInput) -> Result<Catalogue, CatalogueErr
         telemetry_keys,
         equipment_names,
         equipment_end_uses,
+        multi_zone: input.multi_zone,
+        zone_metrics: input.zone_metrics.clone(),
     })
 }
 
@@ -1496,10 +1654,19 @@ fn column_field_contradiction(def: &VariableDef, field: &TelemetryField) -> bool
 }
 
 /// Builds a per-zone variable from a zone-template declaration.
-fn zone_variable(template: &ZoneTemplate, zone_id: ZoneId, label: &str) -> VariableDef {
+fn zone_variable(
+    template: &ZoneTemplate,
+    zone_id: ZoneId,
+    label: &str,
+    multi_zone: bool,
+) -> VariableDef {
     let mut def = template.def.clone();
     def.name = Cow::Owned(format!("{}{label}{}", template.prefix, template.suffix));
-    def.source = VariableSource::Zone(zone_id);
+    def.source = if multi_zone {
+        VariableSource::MultiZone(zone_id)
+    } else {
+        VariableSource::Zone(zone_id)
+    };
     def
 }
 
@@ -1798,6 +1965,168 @@ static COOLING_DELIVERED_TEMPLATE: ZoneTemplate = zone_template!(
     Aggregation::Mean,
     Sampling::IntervalMean,
     "HVAC cooling delivered to the zone"
+);
+static HUMIDITY_RATIO_TEMPLATE: ZoneTemplate = zone_template!(
+    "Humidity Ratio - ",
+    " (kg/kg)",
+    Unit::KilogramPerKilogram,
+    VariableKind::Ratio,
+    Aggregation::Mean,
+    Sampling::InstantAtEnd,
+    "Zone air humidity ratio"
+);
+static RELATIVE_HUMIDITY_TEMPLATE: ZoneTemplate = zone_template!(
+    "Relative Humidity - ",
+    " (%)",
+    Unit::Percent,
+    VariableKind::Ratio,
+    Aggregation::Mean,
+    Sampling::InstantAtEnd,
+    "Zone air relative humidity"
+);
+static WINDOW_SOLAR_TEMPLATE: ZoneTemplate = zone_template!(
+    "Window Transmitted Solar Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Window transmitted solar reaching the zone"
+);
+static WALL_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Wall Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Net inside-face wall convection into the zone"
+);
+static FLOOR_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Floor Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Net inside-face floor convection into the zone"
+);
+static ROOF_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Roof Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Net inside-face roof convection into the zone"
+);
+static WINDOW_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Window Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Net inside-face window convection into the zone"
+);
+static INTERNAL_MASS_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Internal Mass Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Net inside-face internal-mass convection into the zone"
+);
+static INTERZONE_PARTITION_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Interzone Partition Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Net inside-face inter-zone partition convection into the zone"
+);
+static INTERZONE_SENSIBLE_HEAT_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Interzone Sensible Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Committed doorway buoyancy sensible exchange net into the zone"
+);
+static INTERNAL_GAIN_TEMPLATE: ZoneTemplate = zone_template!(
+    "Internal Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Internal gains in the zone"
+);
+static FORCED_VENTILATION_TEMPLATE: ZoneTemplate = zone_template!(
+    "Forced Ventilation Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Forced mechanical ventilation heat gain in the zone"
+);
+static NATURAL_VENTILATION_TEMPLATE: ZoneTemplate = zone_template!(
+    "Natural Ventilation Heat Gain - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Natural ventilation heat gain in the zone"
+);
+static RESIDUAL_TEMPLATE: ZoneTemplate = zone_template!(
+    "Zone Air Heat Balance Residual - ",
+    " (W)",
+    Unit::Watt,
+    VariableKind::Power,
+    Aggregation::Mean,
+    Sampling::IntervalMean,
+    "Zone air heat-balance residual"
+);
+static SCHEDULED_HEATING_SETPOINT_TEMPLATE: ZoneTemplate = zone_template!(
+    "Scheduled Heating Setpoint - ",
+    " (C)",
+    Unit::Celsius,
+    VariableKind::Temperature,
+    Aggregation::Mean,
+    Sampling::InstantAtEnd,
+    "Scheduled heating setpoint serving the zone"
+);
+static SCHEDULED_COOLING_SETPOINT_TEMPLATE: ZoneTemplate = zone_template!(
+    "Scheduled Cooling Setpoint - ",
+    " (C)",
+    Unit::Celsius,
+    VariableKind::Temperature,
+    Aggregation::Mean,
+    Sampling::InstantAtEnd,
+    "Scheduled cooling setpoint serving the zone"
+);
+static RUNTIME_HEATING_SETPOINT_TEMPLATE: ZoneTemplate = zone_template!(
+    "Runtime Heating Setpoint - ",
+    " (C)",
+    Unit::Celsius,
+    VariableKind::Temperature,
+    Aggregation::Mean,
+    Sampling::InstantAtEnd,
+    "Runtime heating setpoint serving the zone"
+);
+static RUNTIME_COOLING_SETPOINT_TEMPLATE: ZoneTemplate = zone_template!(
+    "Runtime Cooling Setpoint - ",
+    " (C)",
+    Unit::Celsius,
+    VariableKind::Temperature,
+    Aggregation::Mean,
+    Sampling::InstantAtEnd,
+    "Runtime cooling setpoint serving the zone"
 );
 
 /// The diagnostics report's variables: the per-step diagnostics the
@@ -2367,7 +2696,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::InstantAtEnd,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Indoor zone temperature"),
+            description: Cow::Borrowed(
+                "Conditioned-floor-area weighted mean indoor zone temperature (conditioned indoor zones only)",
+            ),
         },
         0,
         false,
@@ -2382,7 +2713,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::InstantAtEnd,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Unmet HVAC load, expressed as the temperature gap"),
+            description: Cow::Borrowed(
+                "Unmet HVAC load as the temperature gap; single-zone only, null on multi-zone reports (use the per-zone metrics)",
+            ),
         },
         2,
         false,
@@ -2896,7 +3229,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::InstantAtEnd,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Schedule-stage heating setpoint, before runtime override"),
+            description: Cow::Borrowed(
+                "Schedule-stage heating setpoint before runtime override; single-zone only, null on multi-zone reports (use the per-zone setpoints)",
+            ),
         },
         7,
         false,
@@ -2911,7 +3246,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::InstantAtEnd,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Schedule-stage cooling setpoint, before runtime override"),
+            description: Cow::Borrowed(
+                "Schedule-stage cooling setpoint before runtime override; single-zone only, null on multi-zone reports (use the per-zone setpoints)",
+            ),
         },
         7,
         false,
@@ -2926,7 +3263,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::InstantAtEnd,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Runtime-override heating setpoint"),
+            description: Cow::Borrowed(
+                "Runtime-override heating setpoint; single-zone only, null on multi-zone reports (use the per-zone setpoints)",
+            ),
         },
         7,
         false,
@@ -2941,7 +3280,9 @@ static DWELLING_VARIABLES: &[(&str, VariableDef, u8, bool)] = &[
             sampling: Sampling::InstantAtEnd,
             nullable: true,
             source: VariableSource::Dwelling,
-            description: Cow::Borrowed("Runtime-override cooling setpoint"),
+            description: Cow::Borrowed(
+                "Runtime-override cooling setpoint; single-zone only, null on multi-zone reports (use the per-zone setpoints)",
+            ),
         },
         7,
         false,
@@ -3274,10 +3615,13 @@ pub fn build_schema_for_specs(
             })
             .collect(),
         zones: zone_names.to_vec(),
+        zone_metrics: Vec::new(),
         actors: Vec::new(),
         buses: Vec::new(),
         island_components: Vec::new(),
         has_immediate_transfer: false,
+        multi_zone: false,
+        doorways: Vec::new(),
     };
     match build_catalogue(&input) {
         Ok(catalogue) => build_schema(&catalogue, verbosity, false),
@@ -3341,6 +3685,8 @@ mod digest_tests {
             telemetry_keys: HashMap::new(),
             equipment_names: Vec::new(),
             equipment_end_uses: Vec::new(),
+            multi_zone: false,
+            zone_metrics: Vec::new(),
         }
     }
 
@@ -3533,10 +3879,13 @@ mod host_equipment_columns_tests {
         CatalogueInput {
             equipment,
             zones: Vec::new(),
+            zone_metrics: Vec::new(),
             actors: Vec::new(),
             buses: Vec::new(),
             island_components: Vec::new(),
             has_immediate_transfer: false,
+            multi_zone: false,
+            doorways: Vec::new(),
         }
     }
 

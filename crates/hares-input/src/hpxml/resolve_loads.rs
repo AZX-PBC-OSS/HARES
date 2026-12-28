@@ -9,7 +9,7 @@ use hares_equipment::{EquipmentConfig, EvConfig, VentilationConfig};
 use hares_types::{FuelType, Warning};
 
 use super::HpxmlError;
-use super::building::{Building, XmlNode, ZoneType};
+use super::building::{Building, XmlNode};
 use super::equipment::{EquipmentSpec, build_spec, build_typed_spec, canonical_instance_namer};
 use super::resolve_pool::resolve_pool_and_spa_loads;
 use super::ventilation::resolve_ventilation_fan;
@@ -1077,28 +1077,44 @@ pub(super) fn resolve_scheduled_loads(
                         "Refrigerator",
                     )?
                     .unwrap_or(true);
+                let mut appliance_zone_key = None;
                 if !matches!(kind, ApplianceTag::Dehumidifier) {
-                    let location = child_text(node, &LOCATION).unwrap_or_else(|| {
-                        default_appliance_location(
-                            building,
-                            matches!(kind, ApplianceTag::Freezer) || is_non_primary_fridge,
-                        )
-                        .to_string()
-                    });
-                    match appliance_site(building, tag.name, node, &location)? {
-                        ApplianceSite::ConditionedSpace => {}
-                        ApplianceSite::Zone(zone_id) => {
+                    if node.child(&ATTACHED_TO_ZONE).is_some() {
+                        let (zone_id, zone_key) = super::zone_controls::resolve_equipment_zone(
+                            building, node, tag.name, false,
+                        )?;
+                        if let Some(zone_id) = zone_id {
                             params.insert("zone_id".to_string(), json!(zone_id));
                         }
-                        ApplianceSite::OutsideUnit => {
-                            params.insert("sensible_gain_fraction".to_string(), json!(0.0));
-                            params.insert("latent_gain_fraction".to_string(), json!(0.0));
+                        appliance_zone_key = zone_key;
+                    } else {
+                        let location = child_text(node, &LOCATION).unwrap_or_else(|| {
+                            default_appliance_location(
+                                building,
+                                matches!(kind, ApplianceTag::Freezer) || is_non_primary_fridge,
+                            )
+                            .to_string()
+                        });
+                        match appliance_site(building, tag.name, node, &location)? {
+                            ApplianceSite::ConditionedSpace => {}
+                            ApplianceSite::Zone(zone_id) => {
+                                params.insert("zone_id".to_string(), json!(zone_id));
+                                appliance_zone_key = building
+                                    .zones
+                                    .get(usize::from(zone_id.saturating_sub(1)))
+                                    .map(|zone| zone.key.clone());
+                            }
+                            ApplianceSite::OutsideUnit => {
+                                params.insert("sensible_gain_fraction".to_string(), json!(0.0));
+                                params.insert("latent_gain_fraction".to_string(), json!(0.0));
+                            }
                         }
                     }
                 }
 
                 let mut spec = build_spec(name.to_string(), fuel, params, defaults);
                 spec.system_id = element_id(node);
+                spec.zone_key = appliance_zone_key;
                 if counter > 1 {
                     spec.instance_name = Some(canonical_instance_namer(name, counter as usize));
                 }
@@ -1112,12 +1128,16 @@ pub(super) fn resolve_scheduled_loads(
                     // HARES follows. A building with no conditioned zone cannot
                     // host one, so the spec is rejected instead of silently
                     // landing on a guessed zone.
-                    let zone_id = super::resolve_hvac::conditioned_zone_id(building, name)?;
+                    let (zone_id, zone_key) =
+                        super::zone_controls::resolve_equipment_zone(building, node, name, true)?;
+                    spec.zone_key = zone_key;
                     // The autosize rebuild reconstructs the typed config from
                     // the raw parameters, so the resolved conditioned zone must
                     // ride the params like every other equipment class.
-                    spec.parameters
-                        .insert("zone_id".to_string(), json!(zone_id));
+                    if let Some(zone_id) = zone_id {
+                        spec.parameters
+                            .insert("zone_id".to_string(), json!(zone_id));
+                    }
                     let energy_factor =
                         spec.parameters.get("energy_factor").and_then(Value::as_f64);
                     let integrated_energy_factor = spec
@@ -1145,7 +1165,7 @@ pub(super) fn resolve_scheduled_loads(
                     }
                     let cfg = DehumidifierConfig {
                         equipment_id: None,
-                        zone_id: Some(zone_id),
+                        zone_id,
                         capacity_liters_per_day: spec
                             .parameters
                             .get("capacity_liters_per_day")
@@ -1357,7 +1377,7 @@ pub(super) fn resolve_scheduled_loads(
                 // explicit id preserves that heat in the merged conditioned
                 // zone without changing the garage schedule or equipment class.
                 let zone_id =
-                    super::resolve_hvac::conditioned_zone_id(building, "Garage Lighting")?;
+                    super::zone_controls::conditioned_zone_id(building, "Garage Lighting")?;
                 params.insert("zone_id".to_string(), json!(zone_id));
             }
             params.insert("annual_electric_j".to_string(), json!(annual_j));
@@ -1623,6 +1643,7 @@ pub(super) fn resolve_scheduled_loads(
 }
 
 pub(super) fn resolve_ventilation(
+    building: &Building,
     details: &XmlNode,
     defaults: &DefaultsStore,
     specs: &mut Vec<EquipmentSpec>,
@@ -1654,9 +1675,29 @@ pub(super) fn resolve_ventilation(
         }
 
         let resolved = resolve_ventilation_fan(fan, warnings)?;
+        let (zone_id, zone_key) = if fan.child(&ATTACHED_TO_ZONE).is_some() {
+            super::zone_controls::resolve_equipment_zone(building, fan, "Ventilation Fan", false)?
+        } else if building.is_multi_zone() {
+            if building.has_zone_manifest {
+                // A manifest binding may name the fan's zone; an unbound fan
+                // fails closed at assembly.
+                (None, None)
+            } else {
+                return Err(super::HpxmlError::Parse(
+                    format!(
+                        "Ventilation Fan '{}': a multi-zone building must bind each fan to its zone with <AttachedToZone idref=...> or a manifest zone binding; an unbound fan is never routed to the primary zone",
+                        super::xml_helpers::element_id(fan)
+                            .unwrap_or_else(|| "VentilationFan".to_string())
+                    )
+                    .into(),
+                ));
+            }
+        } else {
+            (None, None)
+        };
         let cfg = VentilationConfig {
             equipment_id: None,
-            zone_id: None,
+            zone_id,
             flow_rate_m3_s: resolved.flow_rate_m3_s.unwrap_or(0.0),
             fan_power_w: resolved.fan_power_w,
             supply_fan_power_w: None,
@@ -1673,12 +1714,19 @@ pub(super) fn resolve_ventilation(
             balanced: Some(resolved.kind.is_balanced()),
             hours_in_operation: resolved.hours_in_operation,
         };
-        specs.push(build_typed_spec(
+        let mut spec = build_typed_spec(
             "Ventilation Fan".to_string(),
             FuelType::Electric,
             cfg,
             defaults,
-        )?);
+        )?;
+        spec.system_id = super::xml_helpers::element_id(fan);
+        spec.zone_key = zone_key;
+        if let Some(zone_id) = zone_id {
+            spec.parameters
+                .insert("zone_id".to_string(), json!(zone_id));
+        }
+        specs.push(spec);
     }
     Ok(())
 }
@@ -1801,7 +1849,7 @@ fn appliance_site(
         value_received: location.to_string(),
         reason: reason.into(),
     };
-    let zone_type = match location.trim().to_ascii_lowercase().as_str() {
+    let zone_kind = match location.trim().to_ascii_lowercase().as_str() {
         "conditioned space"
         | "living space"
         | "basement - conditioned"
@@ -1812,23 +1860,29 @@ fn appliance_site(
         | "other heated space"
         | "other multifamily buffer space"
         | "other non-freezing space" => return Ok(ApplianceSite::OutsideUnit),
-        "garage" => ZoneType::Garage,
+        "garage" => hares_types::SpaceKind::Garage,
         "basement - unconditioned" | "crawlspace - vented" | "crawlspace - unvented" => {
-            ZoneType::Foundation
+            hares_types::SpaceKind::Foundation
         }
-        "attic - vented" | "attic - unvented" => ZoneType::Attic,
+        "attic - vented" | "attic - unvented" => hares_types::SpaceKind::Attic,
         _ => return Err(invalid("not an HPXML appliance location")),
     };
-    // The last zone of the type wins, the dwelling's zone map rule: the
-    // zone map inserts per role while it walks the zone list, so its id for
-    // a role is the last zone of the role's type. Taking the first here
-    // would put an appliance in a different zone than the zone map names
-    // when a building ever carries two zones of one type.
-    let idx = building
+    let mut matches = building
         .zones
         .iter()
-        .rposition(|zone| zone.zone_type == zone_type)
-        .ok_or_else(|| invalid("the building models no zone at this location"))?;
+        .enumerate()
+        .filter(|(_, zone)| zone.kind == zone_kind)
+        .map(|(idx, _)| idx);
+    let idx = match (matches.next(), matches.next()) {
+        (Some(idx), None) => idx,
+        (None, _) => return Err(invalid("the building models no zone at this location")),
+        (Some(_), Some(_)) => {
+            return Err(invalid(
+                "the building models more than one zone at this location; bind the appliance \
+                 explicitly by zone key",
+            ));
+        }
+    };
     u16::try_from(idx + 1)
         .map(ApplianceSite::Zone)
         .map_err(|_| invalid("zone index exceeds the zone id range"))
@@ -2016,16 +2070,16 @@ fn conditioned_floor_area_m2(building: &Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, ZoneType::Conditioned))
-        .and_then(|z| z.floor_area_m2)
-        .unwrap_or(0.0)
+        .filter(|z| z.kind == hares_types::SpaceKind::Indoor && z.is_conditioned())
+        .filter_map(|z| z.floor_area_m2)
+        .sum()
 }
 
 fn foundation_floor_area_m2(building: &Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+        .find(|z| z.kind == hares_types::SpaceKind::Foundation)
         .and_then(|z| z.floor_area_m2)
         .unwrap_or(0.0)
 }
@@ -2034,7 +2088,7 @@ fn garage_floor_area_m2(building: &Building) -> f64 {
     building
         .zones
         .iter()
-        .find(|z| matches!(z.zone_type, ZoneType::Garage))
+        .find(|z| z.kind == hares_types::SpaceKind::Garage)
         .and_then(|z| z.floor_area_m2)
         .unwrap_or(0.0)
 }
@@ -2052,7 +2106,7 @@ fn has_garage_zone(building: &Building) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::building::{Site, Zone, ZoneType, parse_building, parse_xml_document};
+    use super::super::building::{Site, Zone, parse_building, parse_xml_document};
     use super::super::test_support::{captured_debug, captured_warnings};
     use super::super::xml_helpers::assert_reads_xs_boolean;
     use super::*;
@@ -2060,7 +2114,11 @@ mod tests {
 
     fn conditioned_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -2070,12 +2128,21 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
     fn foundation_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Foundation,
+            key: hares_types::ZoneKey::from("foundation"),
+            kind: hares_types::SpaceKind::Foundation,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: None,
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -2085,12 +2152,20 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }
     }
 
     fn garage_zone() -> Zone {
         Zone {
-            zone_type: ZoneType::Garage,
+            key: hares_types::ZoneKey::from("garage"),
+            kind: hares_types::SpaceKind::Garage,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
             ..conditioned_zone()
         }
     }
@@ -2133,24 +2208,23 @@ mod tests {
         assert!(site("kitchen").is_err(), "not an HPXML appliance location");
     }
 
-    /// Two zones of one type are not constructible from HPXML (the zone map
-    /// keys each type once), but `appliance_site` must still follow the
-    /// dwelling zone map's last-wins rule so the two can never disagree.
+    /// Two zones of one kind make a location ambiguous: `appliance_site`
+    /// fails closed instead of picking the first or last zone, matching the
+    /// strict role lookup in the dwelling zone map.
     #[test]
-    fn a_second_zone_of_a_type_takes_the_zone_maps_last_wins_rule() {
+    fn a_second_zone_of_a_kind_fails_closed_as_ambiguous() {
         let mut first_garage = garage_zone();
         first_garage.floor_area_m2 = Some(20.0);
+        first_garage.key = hares_types::ZoneKey::from("garage_a");
         let mut second_garage = garage_zone();
         second_garage.floor_area_m2 = Some(40.0);
+        second_garage.key = hares_types::ZoneKey::from("garage_b");
         let building =
             appliance_test_building("", vec![conditioned_zone(), first_garage, second_garage]);
         let node = parse_xml_document("<Freezer/>").expect("parse freezer");
-        let site = appliance_site(&building, "Freezer", &node, "garage").unwrap();
-        assert_eq!(
-            site,
-            ApplianceSite::Zone(3),
-            "the appliance takes the last zone of the type, the zone map's rule"
-        );
+        let err = appliance_site(&building, "Freezer", &node, "garage")
+            .expect_err("two garages make the location ambiguous");
+        assert!(err.to_string().contains("more than one zone"), "{err}");
     }
 
     fn try_resolve_appliances(
@@ -2402,7 +2476,10 @@ mod tests {
                 ))
                 .expect("xml");
                 let mut specs = Vec::new();
+                let building =
+                    building_with_details("<BuildingDetails/>", vec![conditioned_zone()]);
                 resolve_ventilation(
+                    &building,
                     &details,
                     &DefaultsStore::empty(),
                     &mut specs,
@@ -3887,6 +3964,11 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: crate::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -4657,9 +4739,16 @@ mod tests {
         .expect("parse ventilation details");
         let mut specs = Vec::new();
         let mut warnings = Vec::new();
+        let building = building_with_details("<BuildingDetails/>", vec![conditioned_zone()]);
         let log = captured_warnings(|| {
-            resolve_ventilation(&details, &DefaultsStore::empty(), &mut specs, &mut warnings)
-                .expect("the ventilation fans must resolve");
+            resolve_ventilation(
+                &building,
+                &details,
+                &DefaultsStore::empty(),
+                &mut specs,
+                &mut warnings,
+            )
+            .expect("the ventilation fans must resolve");
         });
         (specs, warnings, log)
     }
@@ -4750,7 +4839,14 @@ mod tests {
                 .clone()
                 .expect("ventilation spec carries typed config");
             let mut zone_map = hares_types::ZoneMap::new();
-            zone_map.insert(hares_types::ZoneRole::Indoor, ZoneId(1));
+            zone_map
+                .insert(hares_types::ZoneRecord::new(
+                    ZoneId(1),
+                    "conditioned",
+                    hares_types::SpaceKind::Indoor,
+                    hares_types::Conditioning::Conditioned,
+                ))
+                .expect("unique zone");
             cfg.zone_map = Some(zone_map);
             let mut fan = Ventilation::new(cfg.clone());
             fan.init(&cfg, &env)
@@ -4839,8 +4935,15 @@ mod tests {
         .expect("parse ventilation details");
         let mut specs = Vec::new();
         let mut warnings = Vec::new();
-        let err = resolve_ventilation(&details, &DefaultsStore::empty(), &mut specs, &mut warnings)
-            .expect_err("a malformed recovery efficiency must fail closed");
+        let building = building_with_details("<BuildingDetails/>", vec![conditioned_zone()]);
+        let err = resolve_ventilation(
+            &building,
+            &details,
+            &DefaultsStore::empty(),
+            &mut specs,
+            &mut warnings,
+        )
+        .expect_err("a malformed recovery efficiency must fail closed");
         let message = err.to_string();
         assert!(
             message.contains("SensibleRecoveryEfficiency") && message.contains("abc"),

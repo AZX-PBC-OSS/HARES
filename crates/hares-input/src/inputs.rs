@@ -319,6 +319,15 @@ impl ParsedHpxml {
         Arc::clone(&self.building)
     }
 
+    /// A handle over the same source with a replaced parsed building.
+    #[must_use]
+    pub fn with_building(&self, building: Building) -> Self {
+        Self {
+            building: Arc::new(building),
+            source: self.source.clone(),
+        }
+    }
+
     /// Where the document came from: the identity the shared-parse cache
     /// keys on, and the provenance record's seed.
     #[must_use]
@@ -1709,6 +1718,9 @@ pub struct ParsedInputs {
     /// when the HPXML declared its own zone or the handles were built from
     /// already-parsed parts.
     pub climate_zone_warning: Option<hares_types::Warning>,
+    /// Optional canonical multi-zone manifest overlay applied to the
+    /// building. `None` keeps the legacy single-zone path untouched.
+    pub zone_manifest: Option<Arc<crate::zone_manifest::ZoneManifest>>,
     /// The input records of the files the parse read, computed once per
     /// parse and shared with every consumer: the HPXML, the schedule when
     /// it is a file, the weather with its resolved format, and the
@@ -1775,8 +1787,29 @@ impl ParsedInputs {
             defaults,
             effective_climate_zone,
             climate_zone_warning,
+            zone_manifest: None,
             records: None,
         })
+    }
+
+    /// Overlay a validated canonical multi-zone manifest on the parsed
+    /// building and record it on these inputs. One application path serves
+    /// the config, fleet, and Python constructors so every surface builds the
+    /// same building from the same manifest.
+    ///
+    /// # Errors
+    ///
+    /// [`HaresError::Dwelling`] when the manifest is invalid for this
+    /// building.
+    pub fn with_zone_manifest(
+        mut self,
+        manifest: &crate::ZoneManifest,
+    ) -> Result<Self, HaresError> {
+        let mut building = (*self.hpxml.building()).clone();
+        crate::apply_zone_manifest(&mut building, manifest)?;
+        self.hpxml = Arc::new(self.hpxml.with_building(building));
+        self.zone_manifest = Some(Arc::new(manifest.clone()));
+        Ok(self)
     }
 
     /// Parse every input: the HPXML, the weather, the schedule (the CSV
@@ -1867,7 +1900,9 @@ impl ParsedInputs {
 
     /// The input records of the files the parse read: the HPXML, the
     /// schedule when it is a file, the weather with its resolved format,
-    /// and the defaults digest. The defaults digest runs over every
+    /// and the defaults digest. A `ZoneManifest` overlay is not recorded;
+    /// replay rejects it through `ReplayBlocker::ZoneManifest`. The
+    /// defaults digest runs over every
     /// defaults file the load read, in load order, then the schedule
     /// profiles file. Every run with a defaults directory reads that
     /// file: a generated schedule builds on it, and a file schedule's
@@ -1954,6 +1989,7 @@ impl ParsedInputs {
             defaults,
             effective_climate_zone,
             climate_zone_warning: None,
+            zone_manifest: None,
             records: None,
         }
     }

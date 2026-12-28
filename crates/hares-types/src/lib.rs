@@ -46,6 +46,7 @@ pub mod text;
 pub mod thermostat_axis;
 pub mod thermostat_band;
 pub mod warning;
+pub mod zone;
 pub mod zone_map;
 
 pub use bus::*;
@@ -84,7 +85,10 @@ pub use thermostat_band::{
     ThermostatBandClass, thermal_setpoint_band_c, validate_thermal_setpoint_deadband,
     validate_thermostat_band_c,
 };
-pub use zone_map::{ZoneMap, ZoneRole};
+pub use zone::{
+    Conditioning, InterzoneExchange, OccupancyAssignment, SpaceKind, ZoneKey, ZoneMapError, ZoneRef,
+};
+pub use zone_map::{ZoneMap, ZoneRecord, ZoneRole};
 
 #[cfg(test)]
 pub mod test_utils {

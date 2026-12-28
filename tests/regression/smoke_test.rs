@@ -289,6 +289,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -537,6 +538,7 @@ mod tests {
                 2,
                 None,
             ),
+            zone_manifest: None,
         };
         let result = engine.run(config).expect("engine.run should succeed");
 

@@ -345,6 +345,7 @@ envelope solver:
 | `duct_loss_w`            | W    | Signed active-direction duct loss in modeled unconditioned zones, zero when duct-zone exchange assists the active delivery direction (duct heat gain to the airstream in heating, or duct heat removal from the airstream in cooling) |
 | `infiltration_by_zone`   | W    | Per-zone infiltration breakdown              |
 | `interior_lwr_by_zone`   | W    | Per-zone interior LWR net heat gains         |
+| `by_zone`                | -    | Sorted per-zone wall/floor/roof/window/internal-mass/interzone, airflow, LWR, internal-gain, HVAC, and residual gains |
 
 #### ZoneUpdateCapture
 

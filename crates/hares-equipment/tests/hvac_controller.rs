@@ -152,7 +152,14 @@ fn hvac_config(class: &str, metadata: HvacControllerMetadata) -> EquipmentConfig
     let mut cfg = sample_config_for_class(class)
         .unwrap_or_else(|| panic!("missing sample config for HVAC class '{class}'"));
     let mut zone_map = hares_types::ZoneMap::new();
-    zone_map.insert(hares_types::ZoneRole::Indoor, hares_types::ZoneId(1));
+    zone_map
+        .insert(hares_types::ZoneRecord::new(
+            hares_types::ZoneId(1),
+            "conditioned",
+            hares_types::SpaceKind::Indoor,
+            hares_types::Conditioning::Conditioned,
+        ))
+        .expect("unique zone record");
     cfg.zone_map = Some(zone_map);
     cfg.hvac_controller = metadata;
     cfg

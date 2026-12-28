@@ -11,7 +11,10 @@ use quick_xml::events::Event;
 use quick_xml::events::attributes::AttrError;
 use serde::Deserialize;
 
-use hares_types::{DstWindow, Warning, normalize_ascii, parse_trimmed_f64};
+use hares_types::{
+    Conditioning, DstWindow, SpaceKind, Warning, ZoneKey, ZoneRef, normalize_ascii,
+    parse_trimmed_f64,
+};
 
 use hares_physics::check_specific_heat_plausible;
 use hares_physics::infiltration::{NATURAL_TO_50PA_EXPONENT, ach_nat_to_ach50};
@@ -21,6 +24,7 @@ use hares_physics::units as conv;
 use super::HpxmlError;
 use super::ParseError;
 use super::SlabThermalSpec;
+use super::declared_zones::{DeclaredZones, parse_declared_zones};
 use super::electric_panels::ElectricPanel;
 use super::elements::*;
 use super::foundation_wall_thermal::{FoundationWallStrip, FoundationWallThermalSpec};
@@ -100,7 +104,8 @@ pub enum ZoneType {
     /// Earth/soil boundary condition (not a thermal zone).
     Ground,
     /// Adiabatic boundary to another dwelling unit (multifamily).
-    /// OCHRE: "other housing unit", "other heated space", etc. → same-zone thermal mass.
+    /// OCHRE: "other housing unit", "other heated space", and similar labels
+    /// map to an explicit [`ZoneRef::Adiabatic`] boundary endpoint.
     Adjacent,
     Other(String),
 }
@@ -123,9 +128,10 @@ impl ZoneType {
         }
     }
 
-    /// Whether the zone is classified as conditioned space. A conditioned
-    /// attic, garage or foundation merges into the conditioned zone at
-    /// parse, so only [`Self::Conditioned`] answers true.
+    /// Whether this legacy lookup class is `Conditioned`. This is not the
+    /// canonical conditioning predicate: a floating unconditioned indoor
+    /// zone also derives `Conditioned` for construction and film lookup.
+    /// Read [`Zone::conditioning`] for space-conditioning behavior.
     #[must_use]
     pub const fn is_conditioned(&self) -> bool {
         matches!(self, Self::Conditioned)
@@ -160,6 +166,22 @@ pub struct MaterialLayer {
     pub specific_heat_j_kg_k: f64,
 }
 
+/// How a conductive door boundary is linked to an inter-zone air opening.
+///
+/// A linked opening's state controls how much of the door's geometric area
+/// conducts: the open part is an air path handled by inter-zone mixing, not
+/// part of the door's conductive envelope area.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ConductiveDoorLink {
+    /// A constant construction-time open fraction in `[0, 1]`. The door's
+    /// conductive area scales by `1 - open_fraction` before envelope assembly.
+    Constant { open_fraction: f64 },
+    /// A time-varying scheduled opening linked to a conductive door. The
+    /// frozen zero-order-hold envelope matrices cannot carry a per-step
+    /// conductive-area change, so assembly rejects this configuration.
+    Scheduled,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Boundary {
     pub id: String,
@@ -168,8 +190,12 @@ pub struct Boundary {
     pub azimuth_deg: Option<f64>,
     pub assembly_r_value_m2_k_w: Option<f64>,
     pub r_value_layers_m2_k_w: Vec<f64>,
-    pub interior_zone: Option<ZoneType>,
-    pub exterior_zone: Option<ZoneType>,
+    /// Authoritative interior endpoint of the boundary: the modelled zone it
+    /// belongs to, or an explicit adiabatic party condition.
+    pub interior: ZoneRef,
+    /// Authoritative exterior endpoint of the boundary: the modelled zone on
+    /// the far side, or the outdoor, ground, or adiabatic boundary condition.
+    pub exterior: ZoneRef,
     pub material_layers: Vec<MaterialLayer>,
     /// HPXML construction type (e.g. "WoodStud", "ConcreteMasonryUnit") for LUT matching.
     pub construction_type: Option<String>,
@@ -199,13 +225,17 @@ pub struct Boundary {
     /// Override for LUT boundary name resolution. When set, zone-based name
     /// resolution is bypassed and this name is used directly for LUT lookup.
     /// Used for auto-generated boundaries (interior walls, furniture) and for
-    /// party surfaces and doors classified before their adjacency is rewritten.
+    /// party surfaces and doors classified before their adjacency is normalized.
     pub lut_boundary_name: Option<String>,
     /// The non-default partition interior finish an auto-generated
     /// `interior_wall` carries. `None` for every other boundary and for the
     /// shipped `Interior Wall` row; the boundary conversion derives the
     /// finish's layers from the loaded `Interior Wall,Standard` LUT rows.
     pub partition_finish: Option<PartitionWallFinish>,
+    /// Link between this conductive door and an inter-zone air opening, when
+    /// an input manifest declares one. `None` for every unlinked boundary and
+    /// for every non-door boundary.
+    pub conductive_door_link: Option<ConductiveDoorLink>,
     /// HPXML `<FloorOrCeiling>` -- distinguishes adjacent floors from ceilings.
     pub floor_or_ceiling: Option<FloorOrCeiling>,
     /// Surface tilt angle (degrees).
@@ -400,7 +430,33 @@ pub struct DuctSystem {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Zone {
-    pub zone_type: ZoneType,
+    /// Canonical, case-sensitive zone identity.
+    pub key: ZoneKey,
+    /// Physical kind of space the zone models.
+    pub kind: SpaceKind,
+    /// Whether space conditioning serves the zone.
+    pub conditioning: Conditioning,
+    /// Optional human-readable name from explicit zone declarations. Legacy
+    /// single-zone inputs leave this `None` so their output labels stay
+    /// unchanged.
+    pub display_name: Option<String>,
+    /// Optional explicit residual partition-wall mass area in m2 for this
+    /// indoor zone, overriding the auto-generated partition mass distributed
+    /// by floor area. A manifest supplies one for every indoor zone or none.
+    pub residual_partition_mass_area_m2: Option<f64>,
+    /// Optional share of the whole-building outdoor infiltration assigned to
+    /// this indoor zone. `None` derives the weight from outdoor-facing
+    /// envelope area; a manifest supplies one weight per indoor zone or none.
+    pub infiltration_weight: Option<f64>,
+    /// Optional constant mechanical ventilation flow assigned to this zone.
+    pub ventilation_flow_m3_s: Option<f64>,
+    /// Optional stateless schedule column name carrying this zone's mechanical
+    /// ventilation flow.
+    pub ventilation_schedule_column: Option<String>,
+    /// Optional manifest heating setpoint override for this zone.
+    pub heating_setpoint_c: Option<f64>,
+    /// Optional manifest cooling setpoint override for this zone.
+    pub cooling_setpoint_c: Option<f64>,
     pub floor_area_m2: Option<f64>,
     pub volume_m3: Option<f64>,
     /// Height of the space: the attic's gable rise or hip peak, the
@@ -415,6 +471,49 @@ pub struct Zone {
     pub vented: bool,
     pub ventilation_ach: Option<f64>,
     pub ventilation_sla: Option<f64>,
+}
+
+impl Zone {
+    /// The legacy read-only lookup key for construction tables and interior
+    /// still-air films.
+    ///
+    /// Both conditioned and floating unconditioned indoor spaces share the
+    /// interior construction families and still-air films, so every indoor
+    /// zone maps to `ZoneType::Conditioned`. Space conditioning behaviour
+    /// reads [`Conditioning`] directly, never this derived key.
+    #[must_use]
+    pub fn derived_zone_type(&self) -> ZoneType {
+        match self.kind {
+            SpaceKind::Indoor => ZoneType::Conditioned,
+            SpaceKind::Attic => ZoneType::Attic,
+            SpaceKind::Garage => ZoneType::Garage,
+            SpaceKind::Foundation => ZoneType::Foundation,
+        }
+    }
+
+    /// A boundary endpoint reference to this zone.
+    #[must_use]
+    pub fn zone_ref(&self) -> ZoneRef {
+        ZoneRef::Modelled(self.key.clone())
+    }
+
+    /// Whether space conditioning serves this zone.
+    #[must_use]
+    pub fn is_conditioned(&self) -> bool {
+        self.conditioning == Conditioning::Conditioned
+    }
+}
+
+/// Manual J design-load declarations from an HPXML
+/// `<extension><ManualJInputs>` block.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct ManualJDesignInputs {
+    /// Sensible internal design load in watts.
+    pub sensible_w: Option<f64>,
+    /// Latent internal design load in watts.
+    pub latent_w: Option<f64>,
+    /// Design occupant count.
+    pub occupants: Option<f64>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -569,22 +668,151 @@ pub struct Building {
     /// schema and domain-validation notices, carried to the run instead of
     /// living only as `tracing` lines.
     pub parse_warnings: Vec<Warning>,
+    /// Inter-zone doorway buoyancy connections declared by an input manifest.
+    pub doorways: Vec<Doorway>,
+    /// Per-zone Manual J design internal gains aggregated from declared
+    /// spaces' `<extension><ManualJInputs>`, keyed by zone.
+    pub space_manual_j_inputs: Vec<(ZoneKey, ManualJDesignInputs)>,
+    /// Whole-building Manual J design inputs from
+    /// `<BuildingSummary>/<extension>/<HVACSizingControl>/<ManualJInputs>`.
+    pub building_manual_j_inputs: ManualJDesignInputs,
+    /// Explicit per-zone occupancy shares declared by an input manifest.
+    pub occupancy_bindings: Vec<crate::zone_manifest::ManifestOccupancy>,
+    /// Whether a canonical `ZoneManifest` has been overlaid on this building.
+    pub has_zone_manifest: bool,
 }
 
-/// A building declares more than one conditioned zone. HARES models one
-/// conditioned zone per dwelling unit, as OS-HPXML does, and resolves
-/// everything defined relative to "the conditioned zone" (HVAC, the
-/// dehumidifier, ventilation, the thermal solver's indoor zone, the
-/// scheduled-space ambient air) through it; with several there is no single
-/// answer, so the building is rejected rather than resolved to whichever
-/// comes first.
+/// A legacy lookup asked for the unique conditioned zone of a building that
+/// declares several. Multi-zone inputs must bind each consumer explicitly
+/// rather than resolving the role to whichever zone comes first.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
-#[error("the building declares {count} conditioned zones; HARES models one per dwelling unit")]
+#[error(
+    "the building declares {count} conditioned zones; the unique conditioned-zone role is ambiguous"
+)]
 pub struct MultipleConditionedZones {
     pub count: usize,
 }
 
+/// Normalize one conditioned indoor zone plus any legacy attic, garage, and
+/// foundation zones back to the legacy `"conditioned"` key. Returns whether
+/// normalization applied.
+fn normalize_single_zone_parts(zones: &mut [Zone], boundaries: &mut [Boundary]) -> bool {
+    if is_multi_zone_parts(zones, boundaries) {
+        return false;
+    }
+    let indoor_keys: Vec<ZoneKey> = zones
+        .iter()
+        .filter(|zone| zone.kind == SpaceKind::Indoor)
+        .map(|zone| zone.key.clone())
+        .collect();
+    if indoor_keys.len() != 1 {
+        return false;
+    }
+    let old_key = indoor_keys[0].clone();
+    let legacy_key = ZoneKey::from(LEGACY_CONDITIONED_ZONE_KEY);
+    if old_key != legacy_key {
+        for boundary in boundaries.iter_mut() {
+            if let ZoneRef::Modelled(key) = &mut boundary.interior
+                && *key == old_key
+            {
+                *key = legacy_key.clone();
+            }
+            if let ZoneRef::Modelled(key) = &mut boundary.exterior
+                && *key == old_key
+            {
+                *key = legacy_key.clone();
+            }
+        }
+    }
+    if let Some(zone) = zones.iter_mut().find(|zone| zone.kind == SpaceKind::Indoor) {
+        zone.key = legacy_key;
+        zone.display_name = None;
+        if zone.infiltration_weight == Some(1.0) {
+            zone.infiltration_weight = None;
+        }
+    }
+    zones.sort_by(|a, b| {
+        zone_sort_key(a)
+            .cmp(&zone_sort_key(b))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    true
+}
+
 impl Building {
+    /// The modelled zone with the canonical `key`, if any.
+    #[must_use]
+    pub fn zone_by_key(&self, key: &ZoneKey) -> Option<&Zone> {
+        self.zones.iter().find(|zone| zone.key == *key)
+    }
+
+    /// The index of the modelled zone with `key` in [`Building::zones`], if
+    /// any.
+    #[must_use]
+    pub fn zone_index_by_key(&self, key: &ZoneKey) -> Option<usize> {
+        self.zones.iter().position(|zone| zone.key == *key)
+    }
+
+    /// Whether the building needs the multi-zone solver path.
+    ///
+    /// True when more than one indoor zone is declared, when any indoor zone
+    /// floats unconditioned, when any boundary connects two distinct modelled
+    /// indoor zones, or when any doorway connection is configured. A legacy
+    /// single-zone building (with or without unconditioned attic, garage, or
+    /// foundation zones and no doorway) is not multi-zone.
+    #[must_use]
+    pub fn is_multi_zone(&self) -> bool {
+        is_multi_zone_parts(&self.zones, &self.boundaries) || !self.doorways.is_empty()
+    }
+
+    /// Normalize a validated equivalent one-zone declaration back to the
+    /// legacy single-zone identity: one conditioned indoor zone becomes the
+    /// canonical `"conditioned"` zone, carrying the legacy label and no
+    /// display-name override. Multi-zone, floating-zone, and doorway inputs
+    /// keep their declared identities untouched. Returns the replaced indoor
+    /// zone key when normalization applied.
+    pub fn normalize_single_zone_identity(&mut self) -> Option<ZoneKey> {
+        if !self.doorways.is_empty() {
+            return None;
+        }
+        let old_key = self
+            .zones
+            .iter()
+            .find(|zone| zone.kind == SpaceKind::Indoor)
+            .map(|zone| zone.key.clone());
+        if !normalize_single_zone_parts(&mut self.zones, &mut self.boundaries) {
+            return None;
+        }
+        let legacy = ZoneKey::from(LEGACY_CONDITIONED_ZONE_KEY);
+        for binding in &mut self.occupancy_bindings {
+            if binding.zone_key == legacy || Some(&binding.zone_key) == old_key.as_ref() {
+                binding.zone_key = legacy.clone();
+            }
+        }
+        for (key, _) in &mut self.space_manual_j_inputs {
+            // Native one-zone HPXML is normalized before `Building` is
+            // assembled, so `old_key` may already be the legacy key while
+            // these inputs still carry the declared zone's original key.
+            // Normalization guarantees one conditioned zone owns every
+            // per-space Manual J entry.
+            *key = legacy.clone();
+        }
+        if self.occupancy_bindings.len() == 1 {
+            let binding = &self.occupancy_bindings[0];
+            let default_column = matches!(
+                binding.schedule_column.as_deref(),
+                None | Some("occupants") | Some("occupancy")
+            );
+            if binding.zone_key == legacy
+                && (binding.share - 1.0).abs() <= crate::zone_manifest::OCCUPANCY_SHARE_TOLERANCE
+                && default_column
+            {
+                self.occupancy_bindings.clear();
+            }
+        }
+        old_key.or(Some(legacy))
+    }
+
     /// Index into `zones` of the building's conditioned zone (its 1-indexed
     /// `ZoneId` is the index plus one); `None` when there is none.
     pub fn conditioned_zone_index(&self) -> Result<Option<usize>, MultipleConditionedZones> {
@@ -592,7 +820,7 @@ impl Building {
             .zones
             .iter()
             .enumerate()
-            .filter(|(_, zone)| zone.zone_type == ZoneType::Conditioned)
+            .filter(|(_, zone)| zone.kind == SpaceKind::Indoor && zone.is_conditioned())
             .map(|(idx, _)| idx);
         match (conditioned.next(), conditioned.count()) {
             (first, 0) => Ok(first),
@@ -606,9 +834,7 @@ impl Building {
     /// of garage-only equipment must check both rather than treating `false`
     /// as proof that the building has no garage.
     pub fn models_garage(&self) -> bool {
-        self.zones
-            .iter()
-            .any(|z| matches!(z.zone_type, ZoneType::Garage))
+        self.zones.iter().any(|z| z.kind == SpaceKind::Garage)
     }
 
     /// The fenestration record a boundary resolves to, by its boundary type
@@ -731,7 +957,7 @@ impl XmlNode {
     /// A present but empty, non-numeric, or non-finite leaf is an error
     /// naming the element and its raw text, so a malformed numeric element
     /// never reads as absent.
-    pub(super) fn text_as_f64(&self) -> Result<f64, HpxmlError> {
+    pub(crate) fn text_as_f64(&self) -> Result<f64, HpxmlError> {
         parse_trimmed_f64(&self.text).ok_or_else(|| malformed_numeric_error(self))
     }
 }
@@ -1203,6 +1429,40 @@ pub fn read_site_str(xml: &str) -> Result<Site, HpxmlError> {
     extract_site(&root)
 }
 
+/// Parse the building-level `<HVACSizingControl>/<ManualJInputs>` block.
+fn parse_building_manual_j_inputs(summary: &XmlNode) -> Result<ManualJDesignInputs, HpxmlError> {
+    let Some(manual_j) = summary.path(&[&EXTENSION, &HVACSIZING_CONTROL, &MANUAL_J_INPUTS]) else {
+        return Ok(ManualJDesignInputs::default());
+    };
+    let sensible_w =
+        parse_value_with_units(manual_j.child(&INTERNAL_LOADS_SENSIBLE), ValueKind::Power)?;
+    let latent_w =
+        parse_value_with_units(manual_j.child(&INTERNAL_LOADS_LATENT), ValueKind::Power)?;
+    let occupants = parse_value_with_units(manual_j.child(&NUMBEROF_OCCUPANTS), ValueKind::Raw)?;
+    for (field, value) in [
+        ("InternalLoadsSensible", sensible_w),
+        ("InternalLoadsLatent", latent_w),
+        ("NumberofOccupants", occupants),
+    ] {
+        if let Some(value) = value
+            && (!value.is_finite() || value < 0.0)
+        {
+            return Err(HpxmlError::InvalidField {
+                path: "BuildingDetails/BuildingSummary/extension/HVACSizingControl/ManualJInputs",
+                system_kind: "Building",
+                system_id: "manual_j_inputs".to_string(),
+                value_received: value.to_string(),
+                reason: format!("{field} must be finite and non-negative").into(),
+            });
+        }
+    }
+    Ok(ManualJDesignInputs {
+        sensible_w,
+        latent_w,
+        occupants,
+    })
+}
+
 pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> {
     let details = root
         .path(&[&BUILDING, &BUILDING_DETAILS])
@@ -1212,6 +1472,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         .child(&BUILDING_SUMMARY)
         .ok_or_else(|| HpxmlError::Parse("missing BuildingSummary".into()))?;
 
+    let building_manual_j_inputs = parse_building_manual_j_inputs(summary)?;
     let site = extract_site(root)?;
     let site_soil = super::site_soil::extract_site_soil(root)?;
 
@@ -1275,6 +1536,13 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         }
     };
     let ceiling_height_m = conditioned_volume_m3 / conditioned_floor_area_m2;
+    let declared_zones = parse_declared_zones(
+        details,
+        conditioned_floor_area_m2,
+        given_conditioned_volume_m3,
+        ceiling_height_m,
+        &mut parse_warnings,
+    )?;
 
     let total_conditioned_floors = parse_floor_count(
         summary.path(&[&BUILDING_CONSTRUCTION, &NUMBEROF_CONDITIONED_FLOORS]),
@@ -1470,7 +1738,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         None => None,
     };
 
-    let parsed = parse_boundaries(details, &mut parse_warnings)?;
+    let parsed = parse_boundaries(details, &mut parse_warnings, declared_zones.as_ref())?;
     let mut boundaries = parsed.boundaries;
     let door_attachments = parsed.door_attachments;
     let pitch_absent_ids = parsed.pitch_absent_ids;
@@ -1481,8 +1749,14 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         ceiling_height_m,
         &mut has_conditioned_garage_surface,
         &mut parse_warnings,
+        declared_zones.as_ref(),
     )?;
-    let skylights = parse_skylights(details, &mut boundaries, &mut parse_warnings)?;
+    let skylights = parse_skylights(
+        details,
+        &mut boundaries,
+        &mut parse_warnings,
+        declared_zones.as_ref(),
+    )?;
 
     // Subtract window, skylight, and door areas from their attached boundaries.
     // OCHRE hpxml.py:118-126: ext_walls[wall]["Area"] -= boundary["Area"]
@@ -1631,7 +1905,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         .iter()
         .filter(|bd| {
             bd.boundary_type == BoundaryType::Slab
-                && bd.interior_zone.as_ref() == Some(&ZoneType::Foundation)
+                && bd.interior.is_modelled(LEGACY_FOUNDATION_ZONE_KEY)
         })
         .map(|bd| bd.area_m2)
         .sum();
@@ -1663,7 +1937,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         _ => Some(total),
     };
 
-    let ZoneMap {
+    let ParsedZones {
         mut zones,
         declared_ids,
         conditioned_foundation_merged,
@@ -1674,9 +1948,10 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         indoor_floor_area_m2,
         total_conditioned_floors,
         floors_above_grade,
+        declared_zones.as_ref(),
     )?;
     let conditioned_garage_merged = declared_conditioned_garage || has_conditioned_garage_surface;
-    ensure_referenced_zones_exist(&boundaries, &mut zones);
+    ensure_referenced_zones_exist(&boundaries, &mut zones)?;
     // A space exists where an enclosure surface is adjacent to it: OS-HPXML
     // creates spaces only for the locations surfaces name (geometry.rb:1738,
     // `create_or_get_space`), and OCHRE builds no foundation zone for a
@@ -1700,132 +1975,62 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     );
     zones.retain(|_, zone| !zone_is_empty(zone, &boundaries));
 
-    // Auto-generate interior wall boundary (partition thermal mass).
-    // Area = conditioned floor area scaled by the PartitionWallMass area
-    // fraction, same-zone (Conditioned->Conditioned). The boundary always
-    // takes the shipped "Interior Wall" row; a non-default finish rides on
-    // `partition_finish` for the boundary conversion to derive from the
-    // loaded row.
-    if let Some(cond_zone) = zones
-        .values()
-        .find(|z| z.zone_type == ZoneType::Conditioned)
-        && let Some(area) = cond_zone.floor_area_m2
-        && area > 0.0
-    {
-        let partition = parse_partition_wall_mass(details, area)?;
-        if partition.area_m2 > 0.0 {
-            if let Some(warning) = partition.warning {
-                parse_warnings.push(warning);
-            }
-            boundaries.push(Boundary {
-                id: "interior_wall".to_string(),
-                boundary_type: BoundaryType::Wall,
-                area_m2: partition.area_m2,
-                azimuth_deg: None,
-                assembly_r_value_m2_k_w: None,
-                r_value_layers_m2_k_w: Vec::new(),
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Conditioned),
-                material_layers: Vec::new(),
-                framing_factor: None,
-                construction_type: None,
-                finish_type: None,
-                insulation_details: None,
-                has_radiant_barrier: false,
-                solar_absorptance: None,
-                emittance: None,
-                tilt_deg: Some(90.0),
-                lut_boundary_name: Some("Interior Wall".to_string()),
-                partition_finish: partition.partition_finish,
-                floor_or_ceiling: None,
-                perimeter_m: None,
-                perimeter_insulation_r_m2_k_w: None,
-                foundation_depth_m: None,
-                slab_spec: None,
-                foundation_wall_spec: None,
-                subsurface_area_m2: 0.0,
-            });
+    let mut zones_vec: Vec<Zone> = zones.into_values().collect();
+    zones_vec.sort_by(|a, b| {
+        zone_sort_key(a)
+            .cmp(&zone_sort_key(b))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    normalize_single_zone_parts(&mut zones_vec, &mut boundaries);
+
+    // Auto-generate interior wall boundaries (partition thermal mass). The
+    // declared partition-mass target covers both faces of every interior
+    // partition, so explicit inter-zone partitions subtract twice their
+    // one-face area before the remainder is distributed across the indoor
+    // zones or replaced by explicit per-zone residual areas.
+    let conditioned_floor_area_for_partition_m2: f64 = zones_vec
+        .iter()
+        .filter(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
+        .filter_map(|z| z.floor_area_m2)
+        .sum();
+    let partition_budget = if conditioned_floor_area_for_partition_m2 > 0.0 {
+        let partition =
+            parse_partition_wall_mass(details, conditioned_floor_area_for_partition_m2)?;
+        if partition.area_m2 > 0.0
+            && let Some(warning) = partition.warning
+        {
+            parse_warnings.push(warning);
         }
-    }
+        Some(super::thermal_mass::PartitionMassBudget {
+            area_m2: partition.area_m2,
+            finish: partition.partition_finish,
+        })
+    } else {
+        None
+    };
+    let generated_partition_mass = super::thermal_mass::generate_partition_wall_mass_boundaries(
+        &zones_vec,
+        &boundaries,
+        partition_budget,
+    )?;
+    boundaries.extend(generated_partition_mass);
 
     // Auto-generate furniture boundaries per zone (same-zone thermal mass).
-    // HPXML extension/FurnitureMass/AreaFraction overrides the conditioned zone default.
+    // HPXML extension/FurnitureMass/AreaFraction overrides the conditioned zone
+    // default; a floating unconditioned indoor room keeps the default indoor
+    // fraction. Boundary IDs are scoped by the zone's canonical key.
     let furniture_area_fraction_override = details
         .path(&[&ENCLOSURE, &EXTENSION, &FURNITURE_MASS, &AREA_FRACTION])
         .map(XmlNode::text_as_f64)
         .transpose()?;
-    const FURNITURE_FRACTIONS: &[(ZoneType, f64)] = &[
-        (ZoneType::Conditioned, 0.4),
-        (ZoneType::Foundation, 0.4),
-        (ZoneType::Garage, 0.1),
-        // Attic: 0 (no furniture)
-    ];
-    for (zone_type, default_fraction) in FURNITURE_FRACTIONS {
-        if let Some(zone) = zones.values().find(|z| z.zone_type == *zone_type)
-            && let Some(area) = zone.floor_area_m2
-        {
-            let fraction = if *zone_type == ZoneType::Conditioned {
-                furniture_area_fraction_override.unwrap_or(*default_fraction)
-            } else {
-                *default_fraction
-            };
-            let furniture_area = area * fraction;
-            if furniture_area > 0.0 {
-                let lut_name = match zone_type {
-                    ZoneType::Conditioned => "Indoor Furniture",
-                    ZoneType::Foundation => "Foundation Furniture",
-                    ZoneType::Garage => "Garage Furniture",
-                    // Unreachable: the FURNITURE_FRACTIONS loop above iterates
-                    // exactly Conditioned, Foundation, and Garage; no other
-                    // ZoneType variants can appear here.
-                    _ => unreachable!(
-                        "FURNITURE_FRACTIONS iterated {zone_type:?} which has no furniture LUT entry"
-                    ),
-                };
-                boundaries.push(Boundary {
-                    id: format!("{}_furniture", zone_key(zone_type)),
-                    boundary_type: BoundaryType::Wall,
-                    area_m2: furniture_area,
-                    azimuth_deg: None,
-                    assembly_r_value_m2_k_w: None,
-                    r_value_layers_m2_k_w: Vec::new(),
-                    interior_zone: Some(zone_type.clone()),
-                    exterior_zone: Some(zone_type.clone()),
-                    material_layers: Vec::new(),
-                    framing_factor: None,
-                    construction_type: None,
-                    finish_type: None,
-                    insulation_details: None,
-                    has_radiant_barrier: false,
-                    solar_absorptance: None,
-                    emittance: None,
-                    tilt_deg: Some(90.0),
-                    lut_boundary_name: Some(lut_name.to_string()),
-                    partition_finish: None,
-                    floor_or_ceiling: None,
-                    perimeter_m: None,
-                    perimeter_insulation_r_m2_k_w: None,
-                    foundation_depth_m: None,
-                    slab_spec: None,
-                    foundation_wall_spec: None,
-                    subsurface_area_m2: 0.0,
-                });
-            }
-        }
-    }
+    let generated_furniture = super::thermal_mass::generate_furniture_boundaries(
+        &zones_vec,
+        furniture_area_fraction_override,
+    );
+    boundaries.extend(generated_furniture);
 
-    // Filter out Outdoor -- it's a boundary condition, not a thermal zone.
-    // OCHRE only creates thermal zones for Conditioned, Attic, Garage, Foundation.
-    let mut zones_vec: Vec<Zone> = zones
-        .into_values()
-        .filter(|z| {
-            !matches!(
-                z.zone_type,
-                ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent
-            )
-        })
-        .collect();
-    zones_vec.sort_by_key(|zone| zone_sort_key(&zone.zone_type));
+    // Only modelled thermal zones live in the zone set; Outdoor, Ground, and
+    // Adjacent are boundary conditions carried by boundary endpoints.
 
     // Attic floor area: OCHRE defines attic_floor_area as the top-floor
     // boundary area (Attic Floor / Roof / Adjacent Ceiling) plus Garage Ceiling area.
@@ -1833,20 +2038,17 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     //
     // If the zone's <FloorArea> was not specified, derive it from the
     // Conditioned→Attic floor boundary plus any Garage→Attic floor boundaries.
-    if let Some(attic_zone) = zones_vec
-        .iter_mut()
-        .find(|z| z.zone_type == ZoneType::Attic)
-    {
+    if let Some(attic_zone) = zones_vec.iter_mut().find(|z| z.kind == SpaceKind::Attic) {
         if attic_zone.floor_area_m2.is_none() {
             // Sum "Attic Floor" boundaries (Conditioned↔Attic).
             let attic_floor_from_boundaries: f64 = boundaries
                 .iter()
                 .filter(|b| {
                     b.boundary_type == BoundaryType::Floor
-                        && ((b.interior_zone.as_ref() == Some(&ZoneType::Conditioned)
-                            && b.exterior_zone.as_ref() == Some(&ZoneType::Attic))
-                            || (b.interior_zone.as_ref() == Some(&ZoneType::Attic)
-                                && b.exterior_zone.as_ref() == Some(&ZoneType::Conditioned)))
+                        && ((b.interior.is_modelled(LEGACY_CONDITIONED_ZONE_KEY)
+                            && b.exterior.is_modelled(LEGACY_ATTIC_ZONE_KEY))
+                            || (b.interior.is_modelled(LEGACY_ATTIC_ZONE_KEY)
+                                && b.exterior.is_modelled(LEGACY_CONDITIONED_ZONE_KEY)))
                 })
                 .map(|b| b.area_m2)
                 .sum();
@@ -1860,10 +2062,10 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
             .iter()
             .filter(|b| {
                 b.boundary_type == BoundaryType::Floor
-                    && ((b.interior_zone.as_ref() == Some(&ZoneType::Garage)
-                        && b.exterior_zone.as_ref() == Some(&ZoneType::Attic))
-                        || (b.interior_zone.as_ref() == Some(&ZoneType::Attic)
-                            && b.exterior_zone.as_ref() == Some(&ZoneType::Garage)))
+                    && ((b.interior.is_modelled(LEGACY_GARAGE_ZONE_KEY)
+                        && b.exterior.is_modelled(LEGACY_ATTIC_ZONE_KEY))
+                        || (b.interior.is_modelled(LEGACY_ATTIC_ZONE_KEY)
+                            && b.exterior.is_modelled(LEGACY_GARAGE_ZONE_KEY)))
             })
             .map(|b| b.area_m2)
             .sum();
@@ -1881,13 +2083,21 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // height its rule used. A zone with no geometry keeps no volume and the
     // environment rejects it.
     for zone in &mut zones_vec {
-        let geometry = match zone.zone_type {
-            ZoneType::Conditioned => {
-                zone.volume_m3 = zone.floor_area_m2.map(|a| a * ceiling_height_m);
-                zone.height_m = Some(ceiling_height_m);
+        let geometry = match zone.kind {
+            SpaceKind::Indoor => {
+                if zone.volume_m3.is_none() {
+                    zone.volume_m3 = zone.floor_area_m2.map(|a| a * ceiling_height_m);
+                }
+                if zone.height_m.is_none() {
+                    zone.height_m = Some(
+                        zone.floor_area_m2
+                            .map(|a| zone.volume_m3.unwrap_or(a * ceiling_height_m) / a)
+                            .unwrap_or(ceiling_height_m),
+                    );
+                }
                 continue;
             }
-            ZoneType::Attic => super::zone_geometry::attic_geometry(
+            SpaceKind::Attic => super::zone_geometry::attic_geometry(
                 details,
                 total_conditioned_floors.map(|all| super::zone_geometry::Storey {
                     wall_height_m: floors_above_grade * average_ceiling_height_m,
@@ -1895,14 +2105,12 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
                 }),
                 &mut parse_warnings,
             )?,
-            ZoneType::Garage | ZoneType::Foundation => super::zone_geometry::slab_space_geometry(
+            SpaceKind::Garage | SpaceKind::Foundation => super::zone_geometry::slab_space_geometry(
                 details,
-                &zone.zone_type,
+                &zone.derived_zone_type(),
                 zone.floor_area_m2,
                 &mut parse_warnings,
             )?,
-            // Outdoor, Ground, Adjacent are filtered above; Other has no volume model.
-            ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent | ZoneType::Other(_) => None,
         };
         if let Some(geometry) = geometry {
             zone.floor_area_m2 = zone.floor_area_m2.or(Some(geometry.floor_area_m2));
@@ -1918,28 +2126,7 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
     // <AirLeakage> ACH50 / ACHnatural (HPXML 4.x inline or HPXML 3.x wrapper).
     let (infiltration_ach50, infiltration_ach_natural) = parse_air_leakage_ach50(details)?;
 
-    // Invariant: no boundary pair contains ZoneType::Adjacent after the rewrite stage.
-    // OCHRE hpxml.py:96-97 rewrites exterior=interior when exterior is "Adjacent";
-    // HARES applies the same rewrite via rewrite_adjacent_zone_pair during boundary
-    // and window parsing. An Adjacent zone surviving to this point is a bug.
-    // Debug-build check of the rewrite logic: no input reaches it.
-    #[cfg(debug_assertions)]
-    {
-        for bd in &boundaries {
-            assert!(
-                !matches!(bd.interior_zone, Some(ZoneType::Adjacent)),
-                "boundary '{}' interior_zone is Adjacent after rewrite stage",
-                bd.id
-            );
-            assert!(
-                !matches!(bd.exterior_zone, Some(ZoneType::Adjacent)),
-                "boundary '{}' exterior_zone is Adjacent after rewrite stage",
-                bd.id
-            );
-        }
-    }
-
-    Ok(Building {
+    let mut building = Building {
         site,
         zones: zones_vec,
         boundaries,
@@ -2009,7 +2196,17 @@ pub fn parse_building_from_node(root: &XmlNode) -> Result<Building, HpxmlError> 
         ventilation_flow_schedule_values: Vec::new(),
         details_xml: details.clone(),
         parse_warnings,
-    })
+        doorways: Vec::new(),
+        space_manual_j_inputs: declared_zones
+            .as_ref()
+            .map(|zones| zones.space_manual_j_inputs.clone())
+            .unwrap_or_default(),
+        building_manual_j_inputs,
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
+    };
+    let _ = building.normalize_single_zone_identity();
+    Ok(building)
 }
 
 /// Parse and validate HVAC thermostat setpoints from `<HVACControl>`.
@@ -2044,10 +2241,9 @@ fn parse_hvac_setpoints(
 fn parse_boundaries(
     details: &XmlNode,
     _parse_warnings: &mut Vec<Warning>,
+    declared_zones: Option<&DeclaredZones>,
 ) -> Result<ParsedBoundaries, HpxmlError> {
-    let mut out = Vec::new();
     let mut pitch_absent_ids = Vec::new();
-    let mut door_attachments = Vec::new();
     let mut has_conditioned_garage_surface = false;
     let boundary_specs = [
         (&WALLS, &WALL, BoundaryType::Wall),
@@ -2072,15 +2268,21 @@ fn parse_boundaries(
         Some(node) => node,
         None => {
             return Ok(ParsedBoundaries {
-                boundaries: out,
-                door_attachments,
+                boundaries: Vec::new(),
+                door_attachments: Vec::new(),
                 pitch_absent_ids,
                 has_conditioned_garage_surface,
             });
         }
     };
 
-    let mut door_indices = Vec::new();
+    // Doors keep their original slot in the boundary order but are resolved
+    // after every structural surface is parsed: a door may attach to a
+    // foundation wall parsed after the Doors group, and its zone endpoints
+    // are inherited from that fully parsed parent.
+    let mut slots: Vec<Option<Boundary>> = Vec::with_capacity(64);
+    let mut pending_doors: Vec<(usize, &XmlNode)> = Vec::new();
+    let mut door_attachments: Vec<(String, usize, f64)> = Vec::new();
     for (container, item_name, boundary_type) in boundary_specs {
         if let Some(group) = enclosure.child(container) {
             for node in group.children_named(item_name) {
@@ -2089,52 +2291,33 @@ fn parse_boundaries(
                 {
                     has_conditioned_garage_surface = true;
                 }
-                let idx = out.len();
-                out.push(parse_boundary(
+                let slot = slots.len();
+                if boundary_type == BoundaryType::Door {
+                    pending_doors.push((slot, node));
+                    slots.push(None);
+                    continue;
+                }
+                slots.push(Some(parse_boundary(
                     node,
                     boundary_type.clone(),
                     &mut pitch_absent_ids,
-                )?);
-                if matches!(boundary_type, BoundaryType::Door) {
-                    door_indices.push(idx);
-                }
+                    None,
+                    None,
+                    declared_zones,
+                )?));
             }
         }
     }
 
-    // A door attached to an adiabatic party wall (both its sides naming the
-    // same zone) is skipped: EnergyPlus prohibits subsurfaces on
-    // adiabatic surfaces (SurfaceGeometry.cc:5246, 5661), and OS-HPXML v1.12.0
-    // (hpxml.rb delete_adiabatic_subsurfaces, :1995-2008) and OCHRE
-    // (hpxml.py:109-133) drop such subsurfaces before parent area
-    // subtraction. The skip runs in this post-wall pass, so the party
-    // parent's zones are final and the door never subtracts area from the
-    // wall it would otherwise pierce.
-    // Every other attached door inherits the zones of the wall it is
-    // attached to: OS-HPXML gives a subsurface its parent surface's outside
-    // boundary condition (hpxml.rb subsurface handling,
-    // `OutsideBoundaryCondition` from AttachedToWall), so an exterior
-    // adjacency the door does not state is derived from the wall, never
-    // defaulted to Outdoor. An attached wall the boundary list does not
-    // hold is an error naming both ids.
-    // Windows follow the same skip-and-inherit rules, from their own parse
-    // pass (their boundary entries join the list after this block); see
-    // `inherit_subsurface_interior_zone`. Skylights follow the skylight
-    // rule in their own parse pass (`skylight_interior_zone`): the
-    // conditioned space their attached roof or floor names, failing when
-    // that parent surface is unconditioned.
-    if let Some(doors) = enclosure.child(&DOORS) {
-        let mut drop_door_indices = Vec::new();
-        for (door, door_idx) in doors.children_named(&DOOR).zip(door_indices) {
-            let Some(wall_id) = door
-                .child(&ATTACHED_TO_WALL)
-                .and_then(|n| n.attrs.get("idref"))
-                .map(|id| id.to_string())
-            else {
-                continue;
-            };
-            let door_id = element_id(door).unwrap_or_else(|| "unknown".to_string());
-            let Some(wall) = out.iter().find(|bd| bd.id == wall_id) else {
+    for (slot, node) in pending_doors {
+        let door_id = element_id(node).unwrap_or_else(|| "unknown".to_string());
+        let attached_wall_id = node
+            .child(&ATTACHED_TO_WALL)
+            .and_then(|n| n.attrs.get("idref"))
+            .map(|id| id.to_string());
+        let mut defaults = (None, None);
+        if let Some(wall_id) = attached_wall_id.as_deref() {
+            let Some(wall) = slots.iter().flatten().find(|bd| bd.id == wall_id) else {
                 return Err(HpxmlError::MissingField {
                     path: "Door/AttachedToWall",
                     system_kind: "Door",
@@ -2150,25 +2333,31 @@ fn parse_boundaries(
                     kind = "door",
                     "subsurface skipped: its parent wall is an adiabatic party surface"
                 );
-                drop_door_indices.push(door_idx);
                 continue;
             }
-            let (wall_interior, wall_exterior) =
-                (wall.interior_zone.clone(), wall.exterior_zone.clone());
-            let bd = &mut out[door_idx];
-            let mut inherited: Vec<String> = Vec::new();
-            if bd.interior_zone.is_none() {
-                bd.interior_zone = wall_interior;
-                inherited.push("interior".to_string());
-            }
-            if bd.exterior_zone.is_none() {
-                bd.exterior_zone = wall_exterior;
-                inherited.push("exterior".to_string());
-            }
+            defaults = (Some(wall.interior.clone()), Some(wall.exterior.clone()));
+        }
+        let boundary = parse_boundary(
+            node,
+            BoundaryType::Door,
+            &mut pitch_absent_ids,
+            defaults.0,
+            defaults.1,
+            declared_zones,
+        )?;
+        if let Some(wall_id) = attached_wall_id {
+            let inherited: Vec<&str> = [
+                node.child(&INTERIOR_ADJACENT_TO)
+                    .is_none()
+                    .then_some("interior"),
+                node.child(&EXTERIOR_ADJACENT_TO)
+                    .is_none()
+                    .then_some("exterior"),
+            ]
+            .into_iter()
+            .flatten()
+            .collect();
             if !inherited.is_empty() {
-                // A derivation from stated input (the wall's own adjacency),
-                // not a substituted default: recorded as a parse trace, not
-                // a run warning.
                 tracing::debug!(
                     door = %door_id,
                     wall = %wall_id,
@@ -2177,38 +2366,31 @@ fn parse_boundaries(
                      parent surface's boundary condition, as OS-HPXML does)"
                 );
             }
-            // The door's own stated zones (or the wall pair it inherited)
-            // decide its construction: a same-zone pair takes the party door
-            // row, not the standard exterior door.
-            if bd.lut_boundary_name.is_none()
-                && let Some(name) = door_lut_name(
-                    &bd.boundary_type,
-                    bd.interior_zone.as_ref(),
-                    bd.exterior_zone.as_ref(),
-                )
-            {
-                bd.lut_boundary_name = Some(name);
-            }
-            door_attachments.push(DoorAttachment {
-                wall_id,
-                boundary_index: door_idx,
-                area_m2: bd.area_m2,
-            });
+            door_attachments.push((wall_id, slot, boundary.area_m2));
         }
-        if !drop_door_indices.is_empty() {
-            let mut idx = 0usize;
-            out.retain(|_| {
-                let keep = drop_door_indices.binary_search(&idx).is_err();
-                idx += 1;
-                keep
-            });
-            for attachment in &mut door_attachments {
-                let removed_before =
-                    drop_door_indices.partition_point(|&i| i < attachment.boundary_index);
-                attachment.boundary_index -= removed_before;
-            }
+        slots[slot] = Some(boundary);
+    }
+
+    // Flatten the ordered slots, adjusting each kept door attachment to the
+    // final boundary index after any skipped party-wall doors are removed.
+    let mut skipped_prefix = Vec::with_capacity(slots.len());
+    let mut skipped = 0usize;
+    for entry in &slots {
+        skipped_prefix.push(skipped);
+        if entry.is_none() {
+            skipped += 1;
         }
     }
+    let mut out = Vec::with_capacity(slots.len() - skipped);
+    out.extend(slots.into_iter().flatten());
+    let door_attachments: Vec<DoorAttachment> = door_attachments
+        .into_iter()
+        .map(|(wall_id, slot, area_m2)| DoorAttachment {
+            wall_id,
+            boundary_index: slot - skipped_prefix[slot],
+            area_m2,
+        })
+        .collect();
 
     Ok(ParsedBoundaries {
         boundaries: out,
@@ -2230,13 +2412,17 @@ struct ParsedBoundaries {
 }
 
 /// Whether a parsed boundary is an adiabatic party parent: both its sides
-/// name the same zone, the pair `rewrite_adjacent_zone_pair` leaves a party
-/// surface with. Equal sides carry no temperature difference, so a
-/// subsurface on them is prohibited whatever zone the pair names. This is
-/// the adiabatic question, not the narrower construction-row question
+/// name the same modelled zone, or either side is the explicit adiabatic
+/// condition. Equal sides carry no temperature difference, so a subsurface
+/// on them is prohibited whatever zone the pair names. This is the adiabatic
+/// question, not the narrower construction-row question
 /// `adiabatic_party_zone` answers (opaque surfaces, modelled shared zone).
 fn is_adiabatic_party_parent(bd: &Boundary) -> bool {
-    bd.interior_zone.is_some() && bd.interior_zone == bd.exterior_zone
+    match (&bd.interior, &bd.exterior) {
+        (ZoneRef::Modelled(a), ZoneRef::Modelled(b)) => a == b,
+        (ZoneRef::Adiabatic, _) | (_, ZoneRef::Adiabatic) => true,
+        _ => false,
+    }
 }
 
 /// A kept door attached to its parent wall, reported by `parse_boundaries`
@@ -2264,10 +2450,19 @@ pub(crate) fn inherit_subsurface_interior_zone(
     subsurface_kind: &'static str,
     subsurface_id: &str,
     attached_id: Option<&str>,
-    interior_zone: Option<ZoneType>,
-) -> Result<Option<ZoneType>, HpxmlError> {
+    interior: Option<ZoneRef>,
+) -> Result<ZoneRef, HpxmlError> {
     let Some(wall_id) = attached_id else {
-        return Ok(interior_zone);
+        return interior.ok_or_else(|| {
+            HpxmlError::Parse(
+                format!(
+                    "{subsurface_kind} '{subsurface_id}': neither it nor an attached \
+                     surface names an interior adjacency; no zone may be substituted \
+                     for a location the input does not name"
+                )
+                .into(),
+            )
+        });
     };
     let Some(wall) = boundaries.iter().find(|bd| bd.id == wall_id) else {
         return Err(HpxmlError::Parse(
@@ -2278,18 +2473,8 @@ pub(crate) fn inherit_subsurface_interior_zone(
             .into(),
         ));
     };
-    if interior_zone.is_some() {
-        return Ok(interior_zone);
-    }
-    if wall.interior_zone.is_none() {
-        return Err(HpxmlError::Parse(
-            format!(
-                "{subsurface_kind} '{subsurface_id}': neither it nor its attached \
-                 surface '{wall_id}' names an interior adjacency; no zone may be \
-                 substituted for a location the input does not name"
-            )
-            .into(),
-        ));
+    if let Some(interior) = interior {
+        return Ok(interior);
     }
     tracing::debug!(
         subsurface = %subsurface_id,
@@ -2297,7 +2482,7 @@ pub(crate) fn inherit_subsurface_interior_zone(
         "subsurface interior zone derived from its attached surface (the \
          subsurface's parent surface's space, as OS-HPXML does)"
     );
-    Ok(wall.interior_zone.clone())
+    Ok(wall.interior.clone())
 }
 
 fn parse_windows(
@@ -2306,6 +2491,7 @@ fn parse_windows(
     ceiling_height_m: f64,
     has_conditioned_garage_surface: &mut bool,
     warnings: &mut Vec<Warning>,
+    declared_zones: Option<&DeclaredZones>,
 ) -> Result<Vec<Window>, HpxmlError> {
     let mut windows = Vec::new();
     let Some(enclosure) = details.child(&ENCLOSURE) else {
@@ -2389,26 +2575,55 @@ fn parse_windows(
         let (height_m, overhang, overhang_depth_m) =
             parse_window_overhang(window, &id, ceiling_height_m, warnings)?;
 
-        let window_interior = parse_zone_ref(window.child(&INTERIOR_ADJACENT_TO));
-        let window_exterior = parse_zone_ref(window.child(&EXTERIOR_ADJACENT_TO))
+        let window_interior_raw = parse_zone_ref(window.child(&INTERIOR_ADJACENT_TO));
+        let window_exterior_raw = parse_zone_ref(window.child(&EXTERIOR_ADJACENT_TO))
             .or_else(|| infer_exterior_zone(&BoundaryType::Window));
+        let (window_interior_ref, window_exterior_ref) = if let Some(declared) = declared_zones {
+            let interior =
+                declared.resolve_endpoint(window, &INTERIOR_ADJACENT_TO, true, &id, "interior")?;
+            let exterior = declared
+                .resolve_endpoint(window, &EXTERIOR_ADJACENT_TO, false, &id, "exterior")?
+                .or_else(|| {
+                    infer_exterior_zone(&BoundaryType::Window).map(|t| zone_ref_from_legacy_type(&t))
+                })
+                .ok_or_else(|| {
+                    HpxmlError::Parse(
+                        format!(
+                            "window '{id}': no exterior adjacency; the boundary names neither its exterior adjacency nor a boundary type default"
+                        )
+                        .into(),
+                    )
+                })?;
+            (interior, exterior)
+        } else {
+            let interior = window_interior_raw.as_ref().map(zone_ref_from_legacy_type);
+            let exterior = window_exterior_raw
+                .as_ref()
+                .map(zone_ref_from_legacy_type)
+                .ok_or_else(|| {
+                    HpxmlError::Parse(
+                        format!(
+                            "window '{id}': no exterior adjacency; the boundary names neither its exterior adjacency nor a boundary type default"
+                        )
+                        .into(),
+                    )
+                })?;
+            (interior, exterior)
+        };
 
         #[cfg(feature = "observe")]
-        if window_interior == Some(ZoneType::Adjacent)
-            || window_exterior == Some(ZoneType::Adjacent)
+        if window_interior_raw == Some(ZoneType::Adjacent)
+            || window_exterior_raw == Some(ZoneType::Adjacent)
         {
             tracing::info!(
                 target: "observe",
                 column = "adjacent_boundary_rewrite",
                 boundary_id = id,
-                interior_before = ?window_interior,
-                exterior_before = ?window_exterior,
-                "rewriting Adjacent zone reference to match non-Adjacent zone"
+                interior_before = ?window_interior_raw,
+                exterior_before = ?window_exterior_raw,
+                "interpreted Adjacent zone reference as the explicit adiabatic condition"
             );
         }
-
-        let (window_interior, window_exterior) =
-            rewrite_adjacent_zone_pair(window_interior, window_exterior);
 
         // A window attached to an adiabatic party wall is skipped, exactly
         // like a party door (see the door pass in `parse_boundaries`):
@@ -2434,7 +2649,7 @@ fn parse_windows(
             "Window",
             &id,
             attached_to_wall_id.as_deref(),
-            window_interior,
+            window_interior_ref,
         )?;
         if node_names_conditioned_garage(window.child(&INTERIOR_ADJACENT_TO))
             || node_names_conditioned_garage(window.child(&EXTERIOR_ADJACENT_TO))
@@ -2488,8 +2703,8 @@ fn parse_windows(
             azimuth_deg,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: window_interior,
-            exterior_zone: window_exterior,
+            interior: window_interior,
+            exterior: window_exterior_ref,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -2501,6 +2716,7 @@ fn parse_windows(
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -2840,6 +3056,7 @@ fn parse_skylights(
     details: &XmlNode,
     boundaries: &mut Vec<Boundary>,
     warnings: &mut Vec<Warning>,
+    declared_zones: Option<&DeclaredZones>,
 ) -> Result<Vec<Window>, HpxmlError> {
     let mut skylights = Vec::new();
     let Some(enclosure) = details.child(&ENCLOSURE) else {
@@ -2931,11 +3148,19 @@ fn parse_skylights(
             &id,
             attached_to_roof_id.as_deref(),
             attached_to_floor_id.as_deref(),
+            declared_zones,
         )?;
         // The exterior is outdoors: geometry.rb apply_skylights sets the
         // skylight's parent surface's outside boundary condition outdoors
         // unconditionally (:689).
-        let skylight_exterior = infer_exterior_zone(&BoundaryType::Skylight);
+        let skylight_exterior = match infer_exterior_zone(&BoundaryType::Skylight) {
+            Some(zone_type) => zone_ref_from_legacy_type(&zone_type),
+            None => {
+                return Err(HpxmlError::Parse(
+                    format!("skylight '{id}': no exterior boundary condition").into(),
+                ));
+            }
+        };
 
         skylights.push(Window {
             id: id.clone(),
@@ -2971,8 +3196,8 @@ fn parse_skylights(
             azimuth_deg,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: skylight_interior,
-            exterior_zone: skylight_exterior,
+            interior: skylight_interior,
+            exterior: skylight_exterior,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -2984,6 +3209,7 @@ fn parse_skylights(
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -3018,7 +3244,8 @@ fn skylight_interior_zone(
     skylight_id: &str,
     attached_roof_id: Option<&str>,
     attached_floor_id: Option<&str>,
-) -> Result<Option<ZoneType>, HpxmlError> {
+    declared_zones: Option<&DeclaredZones>,
+) -> Result<ZoneRef, HpxmlError> {
     let roof_id = attached_roof_id.ok_or_else(|| {
         HpxmlError::Parse(
             format!(
@@ -3042,27 +3269,26 @@ fn skylight_interior_zone(
         )?,
         None => roof,
     };
-    match deciding.interior_zone {
-        // The conditioned locations ("conditioned space", "basement -
-        // conditioned", "crawlspace - conditioned"; hpxml.rb
-        // `conditioned_locations` :12311-12316, less its "other housing
-        // unit" member: that label parses as an Adjacent zone here, the
-        // OCHRE adiabatic reading, and the rewrite removes every Adjacent
-        // before the skylights parse; the label family's treatment is
-        // registered as docs/alignment/DIVERGENCES.md D-033) merge into
-        // the one conditioned space here: geometry.rb seats the skylight's
-        // parent surface in the conditioned space, never in the named
-        // location.
-        Some(ZoneType::Conditioned) => Ok(Some(ZoneType::Conditioned)),
-        // The rewrite stage removes every Adjacent adjacency before the
-        // skylights parse (the parse_boundaries invariant); a parent
-        // surface still carrying one is that stage's bug, not an input
-        // case.
-        Some(ZoneType::Adjacent) => unreachable!(
-            "skylight '{skylight_id}': its parent surface's interior adjacency \
-             is Adjacent after the rewrite stage, which removes every Adjacent"
-        ),
-        _ => Err(HpxmlError::Parse(
+    // The conditioned locations merge into the one conditioned space here:
+    // geometry.rb seats the skylight's parent surface in the conditioned
+    // space, never in the named location. Any other interior endpoint (an
+    // unconditioned zone, adiabatic party condition, or unrecognised text)
+    // fails closed.
+    let connected_conditioned = match (&deciding.interior, declared_zones) {
+        (ZoneRef::Modelled(key), Some(declared)) => declared
+            .zones
+            .iter()
+            .find(|zone| zone.key == *key)
+            .is_some_and(|zone| {
+                zone.kind == SpaceKind::Indoor && zone.conditioning == Conditioning::Conditioned
+            }),
+        (ZoneRef::Modelled(key), None) => key.0 == LEGACY_CONDITIONED_ZONE_KEY,
+        _ => false,
+    };
+    if connected_conditioned {
+        Ok(deciding.interior.clone())
+    } else {
+        Err(HpxmlError::Parse(
             format!(
                 "skylight '{skylight_id}': not connected to conditioned space; if \
                  it's a skylight with a shaft, use AttachedToFloor to connect it \
@@ -3072,7 +3298,7 @@ fn skylight_interior_zone(
                  parent surface in the conditioned space)"
             )
             .into(),
-        )),
+        ))
     }
 }
 
@@ -3105,6 +3331,9 @@ fn parse_boundary(
     node: &XmlNode,
     boundary_type: BoundaryType,
     pitch_absent_ids: &mut Vec<String>,
+    default_interior: Option<ZoneRef>,
+    default_exterior: Option<ZoneRef>,
+    declared_zones: Option<&DeclaredZones>,
 ) -> Result<Boundary, HpxmlError> {
     let id = element_id(node).unwrap_or_else(|| "unknown".to_string());
     let area_m2 = parse_boundary_area(node, &boundary_type, &id)?;
@@ -3138,9 +3367,64 @@ fn parse_boundary(
     // Surface tilt from HPXML <Pitch> (roofs) or implied by boundary type.
     // Pitch is rise:12 run (US roofing convention); tilt = atan(pitch/12).
     // Ref: OCHRE hpxml.py pitch2deg().
-    let interior_zone = parse_zone_ref(node.child(&INTERIOR_ADJACENT_TO));
-    let exterior_zone = parse_zone_ref(node.child(&EXTERIOR_ADJACENT_TO))
+    let interior_type = parse_zone_ref(node.child(&INTERIOR_ADJACENT_TO));
+    let exterior_type = parse_zone_ref(node.child(&EXTERIOR_ADJACENT_TO))
         .or_else(|| infer_exterior_zone(&boundary_type));
+    let (interior, exterior) = if let Some(declared) = declared_zones {
+        let interior = declared
+            .resolve_endpoint(node, &INTERIOR_ADJACENT_TO, true, &id, "interior")?
+            .or(default_interior)
+            .ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!(
+                        "boundary '{id}': no interior zone; the boundary names neither its interior adjacency nor a wall to derive it from, and no zone may be substituted for a location the input does not name"
+                    )
+                    .into(),
+                )
+            })?;
+        let exterior = declared
+            .resolve_endpoint(node, &EXTERIOR_ADJACENT_TO, false, &id, "exterior")?
+            .or_else(|| {
+                infer_exterior_zone(&boundary_type).map(|t| zone_ref_from_legacy_type(&t))
+            })
+            .or(default_exterior)
+            .ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!(
+                        "boundary '{id}': no exterior zone; the boundary names neither its exterior adjacency nor a boundary type default"
+                    )
+                    .into(),
+                )
+            })?;
+        (interior, exterior)
+    } else {
+        let interior = interior_type
+            .as_ref()
+            .map(zone_ref_from_legacy_type)
+            .or(default_interior)
+            .ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!(
+                        "boundary '{id}': no interior zone; the boundary names neither its interior adjacency nor a wall to derive it from, and no zone may be substituted for a location the input does not name"
+                    )
+                    .into(),
+                )
+            })?;
+        let exterior = exterior_type
+            .as_ref()
+            .map(zone_ref_from_legacy_type)
+            .or(default_exterior)
+            .ok_or_else(|| {
+                HpxmlError::Parse(
+                    format!(
+                        "boundary '{id}': no exterior zone; the boundary names neither its exterior adjacency nor a boundary type default"
+                    )
+                    .into(),
+                )
+            })?;
+        (interior, exterior)
+    };
+    let (_, normalized_exterior_type) = rewrite_adjacent_zone_pair(&interior, &exterior);
     let floor_or_ceiling = match node.child(&FLOOR_OR_CEILING) {
         Some(n) => match n.text.trim().to_ascii_lowercase().as_str() {
             "floor" => Some(FloorOrCeiling::Floor),
@@ -3167,8 +3451,8 @@ fn parse_boundary(
                     tracing::warn!(
                         boundary_id = id,
                         area_m2 = area_m2,
-                        interior_zone = ?interior_zone,
-                        exterior_zone = ?exterior_zone,
+                        interior_zone = ?interior_type,
+                        exterior_zone = ?exterior_type,
                         "Roof boundary missing <Pitch> element; defaulting to 4:12 pitch \
                          (~18.4°). HPXML v4.0 does not require <Pitch> — roof slope may be \
                          implied by other building geometry. If inference from gable end \
@@ -3217,7 +3501,7 @@ fn parse_boundary(
         BoundaryType::Floor => Some(match floor_or_ceiling {
             Some(FloorOrCeiling::Ceiling) => 0.0,
             Some(FloorOrCeiling::Floor) => 180.0,
-            None if exterior_zone == Some(ZoneType::Attic) => 0.0,
+            None if normalized_exterior_type == Some(ZoneType::Attic) => 0.0,
             None => 180.0,
         }),
         BoundaryType::Slab => Some(180.0),
@@ -3231,27 +3515,26 @@ fn parse_boundary(
     };
 
     #[cfg(feature = "observe")]
-    if interior_zone == Some(ZoneType::Adjacent) || exterior_zone == Some(ZoneType::Adjacent) {
+    if interior_type == Some(ZoneType::Adjacent) || exterior_type == Some(ZoneType::Adjacent) {
         tracing::info!(
             target: "observe",
             column = "adjacent_boundary_rewrite",
             boundary_id = id,
-            interior_before = ?interior_zone,
-            exterior_before = ?exterior_zone,
-            "rewriting Adjacent zone reference to match non-Adjacent zone"
+            interior_before = ?interior_type,
+            exterior_before = ?exterior_type,
+            "interpreted Adjacent zone reference as the explicit adiabatic condition"
         );
     }
 
-    // Pre-rewrite adiabatic party-surface classification: an opaque surface
-    // whose two sides name the same modelled thermal zone, or either of which
-    // is the adiabatic `Adjacent` pseudo-zone, is a multifamily party surface.
-    // Its construction is the `Adjacent*` row, not the same-zone furniture
-    // row, so stamp the party name before `rewrite_adjacent_zone_pair`
-    // collapses the pair to a same-zone key.
+    // Adiabatic party-surface classification: an opaque surface whose two
+    // sides name the same modelled thermal zone, or either of which is the
+    // adiabatic `Adjacent` condition, is a multifamily party surface. Its
+    // construction is the `Adjacent*` row, not the same-zone furniture row,
+    // so stamp the party name before the endpoint lookup normalization.
     let party_name = match adiabatic_party_zone(
         &boundary_type,
-        interior_zone.as_ref(),
-        exterior_zone.as_ref(),
+        interior_type.as_ref(),
+        exterior_type.as_ref(),
     ) {
         Some(zone) => {
             if boundary_type == BoundaryType::Floor && floor_or_ceiling.is_none() {
@@ -3275,17 +3558,10 @@ fn parse_boundary(
         None => None,
     };
 
-    let (interior_zone, exterior_zone) = rewrite_adjacent_zone_pair(interior_zone, exterior_zone);
-
-    // A door whose (stated or rewritten) zones match takes the party door
-    // construction rather than the standard exterior door.
-    let lut_boundary_name = party_name.or_else(|| {
-        door_lut_name(
-            &boundary_type,
-            interior_zone.as_ref(),
-            exterior_zone.as_ref(),
-        )
-    });
+    // A door whose (stated, inherited, or normalized) zones match takes the
+    // party door construction rather than the standard exterior door.
+    let lut_boundary_name =
+        party_name.or_else(|| door_lut_name_for_endpoints(&boundary_type, &interior, &exterior));
 
     Ok(Boundary {
         id,
@@ -3294,8 +3570,8 @@ fn parse_boundary(
         azimuth_deg: parse_value_with_units(node.child(&AZIMUTH), ValueKind::Raw)?,
         assembly_r_value_m2_k_w,
         r_value_layers_m2_k_w,
-        interior_zone,
-        exterior_zone,
+        interior,
+        exterior,
         material_layers,
         framing_factor: parse_framing_factor(node, construction_type.as_deref())?,
         construction_type,
@@ -3307,6 +3583,7 @@ fn parse_boundary(
         tilt_deg,
         lut_boundary_name,
         partition_finish: None,
+        conductive_door_link: None,
         floor_or_ceiling,
         perimeter_m: None,
         perimeter_insulation_r_m2_k_w: None,
@@ -3371,27 +3648,36 @@ fn is_modelled_thermal_zone(zone: &ZoneType) -> bool {
     )
 }
 
-/// The LUT name for a same-zone door: `Garage Door` in a garage, `Door`
-/// otherwise. A door with different zones is an ordinary door and takes its
-/// name from the LUT's standard resolution.
-fn door_lut_name(
+/// The LUT name for a same-zone door from canonical endpoints: `Garage Door`
+/// in a garage, `Door` otherwise. Adiabatic party pairs count as same-zone
+/// after normalization.
+fn door_lut_name_for_endpoints(
     boundary_type: &BoundaryType,
-    interior_zone: Option<&ZoneType>,
-    exterior_zone: Option<&ZoneType>,
+    interior: &ZoneRef,
+    exterior: &ZoneRef,
 ) -> Option<String> {
     if *boundary_type != BoundaryType::Door {
         return None;
     }
-    match (interior_zone, exterior_zone) {
-        (Some(interior), Some(exterior)) if interior == exterior => Some(
-            match interior {
-                ZoneType::Garage => "Garage Door",
-                _ => "Door",
-            }
-            .to_string(),
-        ),
-        _ => None,
+    let same_zone = interior == exterior
+        || matches!(
+            (interior, exterior),
+            (ZoneRef::Adiabatic, _) | (_, ZoneRef::Adiabatic)
+        );
+    if !same_zone {
+        return None;
     }
+    let zone_type = legacy_type_from_zone_ref(interior)
+        .filter(|t| *t != ZoneType::Adjacent)
+        .or_else(|| legacy_type_from_zone_ref(exterior).filter(|t| *t != ZoneType::Adjacent));
+    Some(
+        if zone_type == Some(ZoneType::Garage) {
+            "Garage Door"
+        } else {
+            "Door"
+        }
+        .to_string(),
+    )
 }
 
 /// Compute the assembly-level framing fraction from stud geometry per
@@ -3749,7 +4035,7 @@ fn split_ground_foundation_walls(
     // The gross length of the ground-coupled walls per raw HPXML space.
     let mut wall_length: std::collections::HashMap<String, f64> = std::collections::HashMap::new();
     for (slot, &index) in wall_indices.iter().enumerate() {
-        if boundaries[index].exterior_zone == Some(ZoneType::Ground) {
+        if boundaries[index].exterior == ZoneRef::Ground {
             let geometry = &geometries[slot];
             if geometry.effective_height_m > 0.0 && !geometry.interior_adjacent_to.is_empty() {
                 *wall_length
@@ -3767,7 +4053,7 @@ fn split_ground_foundation_walls(
         *id_counts.entry(bd.id.as_str()).or_default() += 1;
     }
     for (slot, &index) in wall_indices.iter().enumerate() {
-        if boundaries[index].exterior_zone != Some(ZoneType::Ground) {
+        if boundaries[index].exterior != ZoneRef::Ground {
             continue;
         }
         if let Some(id) = element_id(wall_nodes[slot])
@@ -3790,9 +4076,7 @@ fn split_ground_foundation_walls(
     // before generating siblings: otherwise every matching wall loses the
     // aperture area and the aperture ends up on the last sibling.
     for (slot, &index) in wall_indices.iter().enumerate() {
-        if boundaries[index].exterior_zone != Some(ZoneType::Ground)
-            || element_id(wall_nodes[slot]).is_some()
-        {
+        if boundaries[index].exterior != ZoneRef::Ground || element_id(wall_nodes[slot]).is_some() {
             continue;
         }
         let id = &boundaries[index].id;
@@ -3833,7 +4117,7 @@ fn split_ground_foundation_walls(
         let insulation =
             foundation_wall_insulation_details(wall_node, geometry.effective_height_m)?;
         boundaries[index].insulation_details = insulation;
-        if boundaries[index].exterior_zone != Some(ZoneType::Ground) {
+        if boundaries[index].exterior != ZoneRef::Ground {
             // A non-ground interzonal or same-zone adiabatic foundation wall
             // keeps its full area and adjacency; no ISO 13370 routing.
             boundaries[index].foundation_depth_m = None;
@@ -3911,7 +4195,7 @@ fn split_ground_foundation_walls(
             sibling.id = sibling_id.clone();
             sibling.area_m2 = above_net;
             sibling.subsurface_area_m2 = subsurface_exposed;
-            sibling.exterior_zone = Some(ZoneType::Outdoor);
+            sibling.exterior = ZoneRef::Outdoor;
             sibling.foundation_depth_m = None;
             sibling.foundation_wall_spec = Some(above_spec);
             apply_default_foundation_finish(&mut sibling);
@@ -3921,7 +4205,7 @@ fn split_ground_foundation_walls(
             // Walkout: the whole wall is above grade.
             boundaries[index].area_m2 = above_net;
             boundaries[index].subsurface_area_m2 = subsurface_exposed;
-            boundaries[index].exterior_zone = Some(ZoneType::Outdoor);
+            boundaries[index].exterior = ZoneRef::Outdoor;
             boundaries[index].foundation_depth_m = None;
             boundaries[index].foundation_wall_spec = Some(above_spec);
             apply_default_foundation_finish(&mut boundaries[index]);
@@ -3948,7 +4232,7 @@ fn split_ground_foundation_walls(
             }
             if let Some(door) = boundaries.get_mut(attachment.boundary_index) {
                 debug_assert_eq!(door.boundary_type, BoundaryType::Door);
-                door.exterior_zone = Some(ZoneType::Outdoor);
+                door.exterior = ZoneRef::Outdoor;
             }
         }
     }
@@ -4246,29 +4530,37 @@ fn build_zone_map(
     above_grade_floor_area_m2: Option<f64>,
     total_conditioned_floors: Option<f64>,
     floors_above_grade: f64,
-) -> Result<ZoneMap, HpxmlError> {
+    declared_zones: Option<&DeclaredZones>,
+) -> Result<ParsedZones, HpxmlError> {
     // A conditioned foundation (finished basement, conditioned crawlspace)
     // merges into the conditioned space per OS-HPXML and builds no zone.
     let mut merged = false;
     let mut conditioned_garage_merged = false;
     let mut zones: HashMap<String, Zone> = HashMap::new();
     let mut declared_ids: HashMap<String, Vec<String>> = HashMap::new();
-
-    zones.insert(
-        "outdoor".to_string(),
-        Zone {
-            zone_type: ZoneType::Outdoor,
-            floor_area_m2: None,
-            volume_m3: None,
-            attached_wall_ids: Vec::new(),
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        },
-    );
+    let has_declared_zones = declared_zones.is_some();
+    if let Some(declared) = declared_zones {
+        for zone in &declared.zones {
+            if zone.kind == hares_types::SpaceKind::Indoor
+                && matches!(
+                    zone.key.0.as_str(),
+                    LEGACY_ATTIC_ZONE_KEY | LEGACY_GARAGE_ZONE_KEY | LEGACY_FOUNDATION_ZONE_KEY
+                )
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "Zones/Zone/SystemIdentifier",
+                    system_kind: "Zone",
+                    system_id: zone.key.0.clone(),
+                    value_received: zone.key.0.clone(),
+                    reason: std::borrow::Cow::Owned(format!(
+                        "declared indoor zone key '{}' collides with the legacy auxiliary zone namespace",
+                        zone.key.0
+                    )),
+                });
+            }
+            zones.insert(zone.key.0.clone(), zone.clone());
+        }
+    }
 
     if let Some(enclosure) = details.child(&ENCLOSURE) {
         // Attics
@@ -4319,7 +4611,11 @@ fn build_zone_map(
                     "build_zone_map creating attic zone from <Attics> group"
                 );
                 zones.entry("attic".to_string()).or_insert(Zone {
-                    zone_type: ZoneType::Attic,
+                    key: ZoneKey::from("attic"),
+                    kind: SpaceKind::Attic,
+                    conditioning: Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2,
                     volume_m3: None,
                     attached_wall_ids: Vec::new(),
@@ -4329,6 +4625,11 @@ fn build_zone_map(
                     ventilation_sla,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 });
             }
         }
@@ -4346,7 +4647,11 @@ fn build_zone_map(
                 let floor_area_m2 =
                     parse_value_with_units(node.child(&FLOOR_AREA), ValueKind::Area)?;
                 zones.entry("garage".to_string()).or_insert(Zone {
-                    zone_type: ZoneType::Garage,
+                    key: ZoneKey::from("garage"),
+                    kind: SpaceKind::Garage,
+                    conditioning: Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2,
                     volume_m3: None,
                     attached_wall_ids: Vec::new(),
@@ -4356,6 +4661,11 @@ fn build_zone_map(
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 });
             }
         }
@@ -4442,7 +4752,11 @@ fn build_zone_map(
                 let (ventilation_ach, ventilation_sla) = parse_ventilation_rate(node)?;
 
                 zones.entry("foundation".to_string()).or_insert(Zone {
-                    zone_type: ZoneType::Foundation,
+                    key: ZoneKey::from("foundation"),
+                    kind: SpaceKind::Foundation,
+                    conditioning: Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2,
                     volume_m3: None,
                     attached_wall_ids: Vec::new(),
@@ -4452,6 +4766,11 @@ fn build_zone_map(
                     ventilation_sla,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 });
             }
         }
@@ -4462,27 +4781,38 @@ fn build_zone_map(
     // area is the HPXML ConditionedFloorArea, the basement's included
     // (OCHRE hpxml.py:253, "indoor + foundation"); otherwise only the
     // above-grade share, the foundation zone holding the rest.
-    zones.insert(
-        "conditioned".to_string(),
-        Zone {
-            zone_type: ZoneType::Conditioned,
-            floor_area_m2: if merged {
-                conditioned_floor_area_m2
-            } else {
-                above_grade_floor_area_m2
+    if !has_declared_zones {
+        zones.insert(
+            "conditioned".to_string(),
+            Zone {
+                key: ZoneKey::from("conditioned"),
+                kind: SpaceKind::Indoor,
+                conditioning: Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
+                floor_area_m2: if merged {
+                    conditioned_floor_area_m2
+                } else {
+                    above_grade_floor_area_m2
+                },
+                volume_m3: None,
+                attached_wall_ids: Vec::new(),
+                duct_systems: Vec::new(),
+                vented: false,
+                ventilation_ach: None,
+                ventilation_sla: None,
+                height_m: None,
+                hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
-            volume_m3: None,
-            attached_wall_ids: Vec::new(),
-            duct_systems: Vec::new(),
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
-            height_m: None,
-            hpxml_location: None,
-        },
-    );
+        );
+    }
 
-    Ok(ZoneMap {
+    Ok(ParsedZones {
         zones,
         declared_ids,
         conditioned_foundation_merged: merged,
@@ -4490,11 +4820,11 @@ fn build_zone_map(
     })
 }
 
-/// The zone map `build_zone_map` builds, with the parse-time provenance its
+/// The zone set `build_zone_map` builds, with the parse-time provenance its
 /// prune diagnostics need: the declared `SystemIdentifier` IDs each zone key
 /// was built from, in document order. The IDs live here rather than on
 /// [`Zone`], which models thermal state, not document provenance.
-struct ZoneMap {
+struct ParsedZones {
     zones: HashMap<String, Zone>,
     declared_ids: HashMap<String, Vec<String>>,
     /// A conditioned foundation (finished basement, conditioned crawlspace)
@@ -4549,14 +4879,13 @@ fn foundation_type_names_no_zone(choice: &HpxmlElement) -> bool {
 /// name, geometry.rb:1738 `create_or_get_space`).
 fn zone_is_empty(zone: &Zone, boundaries: &[Boundary]) -> bool {
     matches!(
-        zone.zone_type,
-        ZoneType::Attic | ZoneType::Garage | ZoneType::Foundation
+        zone.kind,
+        SpaceKind::Attic | SpaceKind::Garage | SpaceKind::Foundation
     ) && zone.floor_area_m2.is_none()
         && zone.duct_systems.is_empty()
-        && !boundaries.iter().any(|b| {
-            b.interior_zone.as_ref() == Some(&zone.zone_type)
-                || b.exterior_zone.as_ref() == Some(&zone.zone_type)
-        })
+        && !boundaries
+            .iter()
+            .any(|b| b.interior.is_modelled(&zone.key.0) || b.exterior.is_modelled(&zone.key.0))
 }
 
 /// The `" declared as SystemIdentifier 'A'"` (or plural) phrase naming a
@@ -4581,22 +4910,12 @@ fn declared_ids_phrase(declared_ids: &[String]) -> String {
 /// `SystemIdentifier` the zone key was built from, so the document's broken
 /// declaration is findable. The parse pushes it and `tracing` reports it;
 /// without it a declared zone would disappear silently.
-fn dropped_thermal_zone_warning(zone_type: &ZoneType, declared_ids: &[String]) -> Warning {
-    let type_name = match zone_type {
-        ZoneType::Attic => "Attic",
-        ZoneType::Garage => "Garage",
-        ZoneType::Foundation => "Foundation",
-        // Unreachable: zone_is_empty only matches the three cavity zone
-        // types, and report_empty_declared_zones reads zones it matched.
-        // Named rather than `_` so a new ZoneType variant is a compile
-        // error here instead of a runtime panic on the parse path.
-        ZoneType::Conditioned
-        | ZoneType::Outdoor
-        | ZoneType::Ground
-        | ZoneType::Adjacent
-        | ZoneType::Other(_) => {
-            unreachable!("zone_is_empty matched {zone_type:?} which is not a cavity zone")
-        }
+fn dropped_thermal_zone_warning(kind: SpaceKind, declared_ids: &[String]) -> Warning {
+    let type_name = match kind {
+        SpaceKind::Attic => "Attic",
+        SpaceKind::Garage => "Garage",
+        SpaceKind::Foundation => "Foundation",
+        SpaceKind::Indoor => "Indoor",
     };
     Warning::new(
         "hpxml",
@@ -4645,7 +4964,7 @@ fn report_empty_declared_zones(
     dropped.sort_unstable_by_key(|(key, _)| *key);
     for (key, zone) in dropped {
         let declared = declared_ids.get(key).map(Vec::as_slice).unwrap_or(&[]);
-        let warning = if zone.zone_type == ZoneType::Foundation {
+        let warning = if zone.kind == SpaceKind::Foundation {
             // The zone's own foundation type: `foundation_name` reads the
             // first Foundation node, which is the one that built the zone in
             // every single-foundation document. A zone built by a later node
@@ -4653,13 +4972,13 @@ fn report_empty_declared_zones(
             // warning; the invariant stays silent either way.
             foundation_name
                 .map(|name| dropped_foundation_zone_warning(name, declared))
-                .unwrap_or_else(|| dropped_thermal_zone_warning(&zone.zone_type, declared))
+                .unwrap_or_else(|| dropped_thermal_zone_warning(zone.kind, declared))
         } else {
-            dropped_thermal_zone_warning(&zone.zone_type, declared)
+            dropped_thermal_zone_warning(zone.kind, declared)
         };
         tracing::warn!(
             zone = %key,
-            zone_type = ?zone.zone_type,
+            zone_kind = ?zone.kind,
             declared_ids = ?declared,
             "dropping a declared thermal zone with no floor area, no ducts, and no \
              touching surfaces"
@@ -4668,43 +4987,71 @@ fn report_empty_declared_zones(
     }
 }
 
-fn ensure_referenced_zones_exist(boundaries: &[Boundary], zones: &mut HashMap<String, Zone>) {
+fn ensure_referenced_zones_exist(
+    boundaries: &[Boundary],
+    zones: &mut HashMap<String, Zone>,
+) -> Result<(), HpxmlError> {
     for boundary in boundaries {
-        for zone_type in [&boundary.interior_zone, &boundary.exterior_zone]
-            .into_iter()
-            .flatten()
-        {
-            match zone_type {
-                ZoneType::Attic | ZoneType::Garage | ZoneType::Foundation => {
-                    let vented = matches!(zone_type, ZoneType::Attic);
-                    zones.entry(zone_key(zone_type)).or_insert_with(|| {
-                        tracing::debug!(
-                            zone_type = ?zone_type,
-                            vented,
-                            "ensure_referenced_zones_exist creating zone"
-                        );
-                        Zone {
-                            zone_type: zone_type.clone(),
-                            floor_area_m2: None,
-                            volume_m3: None,
-                            attached_wall_ids: Vec::new(),
-                            duct_systems: Vec::new(),
-                            vented,
-                            ventilation_ach: None,
-                            ventilation_sla: None,
-                            height_m: None,
-                            hpxml_location: None,
-                        }
-                    });
-                }
-                ZoneType::Conditioned
-                | ZoneType::Outdoor
-                | ZoneType::Ground
-                | ZoneType::Adjacent
-                | ZoneType::Other(_) => {}
+        for zone_ref in [&boundary.interior, &boundary.exterior] {
+            let ZoneRef::Modelled(key) = zone_ref else {
+                continue;
+            };
+            let legacy_type = match key.0.as_str() {
+                LEGACY_ATTIC_ZONE_KEY => ZoneType::Attic,
+                LEGACY_GARAGE_ZONE_KEY => ZoneType::Garage,
+                LEGACY_FOUNDATION_ZONE_KEY => ZoneType::Foundation,
+                _ => continue,
+            };
+            if let Some(existing) = zones.get(&key.0)
+                && !zone_matches_legacy_type(existing, &legacy_type)
+            {
+                return Err(HpxmlError::InvalidField {
+                    path: "Enclosure/Boundaries/Boundary/InteriorAdjacentTo",
+                    system_kind: "Zone",
+                    system_id: key.0.clone(),
+                    value_received: key.0.clone(),
+                    reason: std::borrow::Cow::Owned(format!(
+                        "zone key '{}' is referenced as {} but is declared as another zone kind",
+                        key.0,
+                        legacy_type.label()
+                    )),
+                });
             }
+            let vented = matches!(legacy_type, ZoneType::Attic);
+            let Some((zone_key, kind, conditioning)) = legacy_zone_identity(&legacy_type) else {
+                continue;
+            };
+            zones.entry(key.0.clone()).or_insert_with(|| {
+                tracing::debug!(
+                    zone_key = %key,
+                    vented,
+                    "ensure_referenced_zones_exist creating zone"
+                );
+                Zone {
+                    key: zone_key.clone(),
+                    kind,
+                    conditioning,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
+                    floor_area_m2: None,
+                    volume_m3: None,
+                    attached_wall_ids: Vec::new(),
+                    duct_systems: Vec::new(),
+                    vented,
+                    ventilation_ach: None,
+                    ventilation_sla: None,
+                    height_m: None,
+                    hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
+                }
+            });
         }
     }
+    Ok(())
 }
 
 fn assign_walls_to_zones(boundaries: &[Boundary], zones: &mut HashMap<String, Zone>) {
@@ -4715,17 +5062,9 @@ fn assign_walls_to_zones(boundaries: &[Boundary], zones: &mut HashMap<String, Zo
         ) {
             continue;
         }
-        if let Some(interior_zone) = &boundary.interior_zone {
-            let key = zone_key(interior_zone);
-            if let Some(zone) = zones.get_mut(&key)
-                && !zone.attached_wall_ids.iter().any(|id| id == &boundary.id)
-            {
-                zone.attached_wall_ids.push(boundary.id.clone());
-            }
-        }
-        if let Some(exterior_zone) = &boundary.exterior_zone {
-            let key = zone_key(exterior_zone);
-            if let Some(zone) = zones.get_mut(&key)
+        for zone_ref in [&boundary.interior, &boundary.exterior] {
+            if let Some(key) = zone_ref.as_modelled_key()
+                && let Some(zone) = zones.get_mut(&key.0)
                 && !zone.attached_wall_ids.iter().any(|id| id == &boundary.id)
             {
                 zone.attached_wall_ids.push(boundary.id.clone());
@@ -4990,9 +5329,50 @@ fn parse_duct_systems(
                 continue;
             }
 
-            // A modeled location must name a zone the building declares; a
-            // missing zone fails closed with the location and key named.
+            // A modeled location resolves its legacy canonical key first;
+            // otherwise it matches exactly one declared zone of the
+            // classified zone type, failing closed on zero or multiple
+            // candidates.
             let key = zone_key(&duct.classified.zone_type);
+            let key = if zones
+                .get(&key)
+                .is_some_and(|zone| zone_matches_legacy_type(zone, &duct.classified.zone_type))
+            {
+                key
+            } else {
+                let mut candidates: Vec<String> = zones
+                    .iter()
+                    .filter(|(_, zone)| zone_matches_legacy_type(zone, &duct.classified.zone_type))
+                    .map(|(candidate, _)| candidate.clone())
+                    .collect();
+                candidates.sort();
+                match candidates.len() {
+                    0 => {
+                        return Err(HpxmlError::InvalidField {
+                            path: "Ducts/DuctLocation",
+                            system_kind: "Ducts",
+                            system_id: duct.id.clone(),
+                            value_received: duct.raw_location.clone(),
+                            reason: std::borrow::Cow::Owned(format!(
+                                "the building models no '{key}' thermal zone for this duct location"
+                            )),
+                        });
+                    }
+                    1 => candidates.remove(0),
+                    _ => {
+                        return Err(HpxmlError::InvalidField {
+                            path: "Ducts/DuctLocation",
+                            system_kind: "Ducts",
+                            system_id: duct.id.clone(),
+                            value_received: duct.raw_location.clone(),
+                            reason: std::borrow::Cow::Owned(format!(
+                                "the duct location matches multiple modelled zones ({}) and is ambiguous",
+                                candidates.join(", ")
+                            )),
+                        });
+                    }
+                }
+            };
             let Some(zone) = zones.get_mut(&key) else {
                 return Err(HpxmlError::InvalidField {
                     path: "Ducts/DuctLocation",
@@ -6039,12 +6419,108 @@ fn parse_shielding_of_home(text: &str) -> Result<ShieldingOfHome, HpxmlError> {
     }
 }
 
+/// The legacy canonical keys a parsed single-zone HPXML building uses.
+pub(crate) const LEGACY_CONDITIONED_ZONE_KEY: &str = "conditioned";
+pub(crate) const LEGACY_ATTIC_ZONE_KEY: &str = "attic";
+pub(crate) const LEGACY_GARAGE_ZONE_KEY: &str = "garage";
+pub(crate) const LEGACY_FOUNDATION_ZONE_KEY: &str = "foundation";
+
+/// Converts a parser-internal legacy label into the canonical boundary
+/// endpoint reference. `ZoneType::Adjacent` becomes the explicit adiabatic
+/// condition; unrecognised text stays `ZoneRef::Other` so assembly fails
+/// closed naming the input.
+pub(crate) fn zone_ref_from_legacy_type(zone_type: &ZoneType) -> ZoneRef {
+    match zone_type {
+        ZoneType::Conditioned => ZoneRef::modelled(LEGACY_CONDITIONED_ZONE_KEY),
+        ZoneType::Attic => ZoneRef::modelled(LEGACY_ATTIC_ZONE_KEY),
+        ZoneType::Garage => ZoneRef::modelled(LEGACY_GARAGE_ZONE_KEY),
+        ZoneType::Foundation => ZoneRef::modelled(LEGACY_FOUNDATION_ZONE_KEY),
+        ZoneType::Outdoor => ZoneRef::Outdoor,
+        ZoneType::Ground => ZoneRef::Ground,
+        ZoneType::Adjacent => ZoneRef::Adiabatic,
+        ZoneType::Other(raw) => ZoneRef::Other(raw.clone()),
+    }
+}
+
+/// Maps a canonical boundary endpoint back to its legacy boundary-condition
+/// class for parser-internal name resolution. Unknown modelled keys map to
+/// `None` (never silently to a legacy condition).
+pub(crate) fn legacy_type_from_zone_ref(zone_ref: &ZoneRef) -> Option<ZoneType> {
+    match zone_ref {
+        ZoneRef::Modelled(key) => match key.0.as_str() {
+            LEGACY_CONDITIONED_ZONE_KEY => Some(ZoneType::Conditioned),
+            LEGACY_ATTIC_ZONE_KEY => Some(ZoneType::Attic),
+            LEGACY_GARAGE_ZONE_KEY => Some(ZoneType::Garage),
+            LEGACY_FOUNDATION_ZONE_KEY => Some(ZoneType::Foundation),
+            _ => None,
+        },
+        ZoneRef::Outdoor => Some(ZoneType::Outdoor),
+        ZoneRef::Ground => Some(ZoneType::Ground),
+        ZoneRef::Adiabatic => Some(ZoneType::Adjacent),
+        ZoneRef::Other(raw) => Some(ZoneType::Other(raw.clone())),
+    }
+}
+
+/// How a doorway's opening fraction is supplied by the input.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DoorwayOpening {
+    /// A constant open fraction in `[0, 1]`.
+    Constant(f64),
+    /// A stateless schedule column name evaluated per step.
+    ScheduleColumn(String),
+    /// A canonical stateless schedule source evaluated per step.
+    ScheduleConfig(Box<hares_types::ScheduleSourceConfig>),
+}
+
+/// One manifest doorway or open partition connecting two modelled zones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doorway {
+    pub connection_id: String,
+    pub zone_a: ZoneKey,
+    pub zone_b: ZoneKey,
+    pub width_m: f64,
+    pub height_m: f64,
+    pub discharge_coefficient: f64,
+    pub opening: DoorwayOpening,
+    pub permanent_opening: bool,
+    pub sizing_open_fraction: Option<f64>,
+}
+
+/// The canonical zone record fields for a legacy single-zone declaration.
+pub(crate) fn legacy_zone_identity(
+    zone_type: &ZoneType,
+) -> Option<(ZoneKey, SpaceKind, Conditioning)> {
+    match zone_type {
+        ZoneType::Conditioned => Some((
+            ZoneKey::from(LEGACY_CONDITIONED_ZONE_KEY),
+            SpaceKind::Indoor,
+            Conditioning::Conditioned,
+        )),
+        ZoneType::Attic => Some((
+            ZoneKey::from(LEGACY_ATTIC_ZONE_KEY),
+            SpaceKind::Attic,
+            Conditioning::Unconditioned,
+        )),
+        ZoneType::Garage => Some((
+            ZoneKey::from(LEGACY_GARAGE_ZONE_KEY),
+            SpaceKind::Garage,
+            Conditioning::Unconditioned,
+        )),
+        ZoneType::Foundation => Some((
+            ZoneKey::from(LEGACY_FOUNDATION_ZONE_KEY),
+            SpaceKind::Foundation,
+            Conditioning::Unconditioned,
+        )),
+        ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent | ZoneType::Other(_) => None,
+    }
+}
+
 fn parse_zone_ref(node: Option<&XmlNode>) -> Option<ZoneType> {
     let node = node?;
     Some(parse_zone_label(node.text.trim()))
 }
 
-fn is_conditioned_label(norm: &str) -> bool {
+pub(super) fn is_conditioned_label(norm: &str) -> bool {
     norm.contains("condition")
         && !norm.contains("unconditioned")
         && !norm.contains("non-conditioned")
@@ -6104,26 +6580,25 @@ pub(crate) fn is_living_space_label(text: &str) -> bool {
     )
 }
 
-/// Rewrite `ZoneType::Adjacent` to match the non-Adjacent zone in the pair.
+/// Normalize a canonical `(interior, exterior)` endpoint pair for legacy
+/// construction-name and tilt lookups: an adiabatic side takes the opposite
+/// modelled side's zone type, and two adiabatic sides have no modelled zone to
+/// borrow a type from.
 ///
-/// OCHRE hpxml.py:96-97: when exterior is `"Adjacent"`, rewrite `exterior = interior`.
-/// This makes the adiabatic-same-zone intent explicit and eliminates the fragile
-/// dependency on `find_zone_idx` fallback behavior in the downstream conversions layer.
-///
-/// If both zones are `Adjacent` (two different adjacent dwelling units on each side),
-/// both are rewritten to `Conditioned` — the most common zone type for party walls
-/// between dwelling units. This produces a same-zone pair that classifies as
-/// InternalMass, consistent with OCHRE's treatment of any same-zone boundary.
+/// The explicit [`ZoneRef::Adiabatic`] endpoint itself is preserved on the
+/// boundary. A pair of adiabatic endpoints cannot name a zone class on its
+/// own; assembly resolves it only when the building has one unambiguous
+/// conditioned indoor zone, and fails closed otherwise.
 fn rewrite_adjacent_zone_pair(
-    interior: Option<ZoneType>,
-    exterior: Option<ZoneType>,
+    interior: &ZoneRef,
+    exterior: &ZoneRef,
 ) -> (Option<ZoneType>, Option<ZoneType>) {
-    match (interior, exterior) {
-        (Some(ZoneType::Adjacent), Some(ZoneType::Adjacent)) => {
-            (Some(ZoneType::Conditioned), Some(ZoneType::Conditioned))
-        }
-        (Some(ZoneType::Adjacent), Some(ref ext)) => (Some(ext.clone()), Some(ext.clone())),
-        (Some(ref int), Some(ZoneType::Adjacent)) => (Some(int.clone()), Some(int.clone())),
+    let interior_type = legacy_type_from_zone_ref(interior);
+    let exterior_type = legacy_type_from_zone_ref(exterior);
+    match (interior_type, exterior_type) {
+        (Some(ZoneType::Adjacent), Some(ZoneType::Adjacent)) => (None, None),
+        (Some(ZoneType::Adjacent), Some(ext)) => (Some(ext.clone()), Some(ext)),
+        (Some(int), Some(ZoneType::Adjacent)) => (Some(int.clone()), Some(int)),
         (None, Some(ZoneType::Adjacent)) => (None, None),
         (Some(ZoneType::Adjacent), None) => (None, None),
         (int, ext) => (int, ext),
@@ -6200,6 +6675,18 @@ fn classify_duct_location(text: &str) -> Option<ClassifiedDuctLocation> {
     })
 }
 
+fn zone_matches_legacy_type(zone: &Zone, zone_type: &ZoneType) -> bool {
+    match zone_type {
+        ZoneType::Conditioned => {
+            zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned()
+        }
+        ZoneType::Attic => zone.kind == hares_types::SpaceKind::Attic,
+        ZoneType::Garage => zone.kind == hares_types::SpaceKind::Garage,
+        ZoneType::Foundation => zone.kind == hares_types::SpaceKind::Foundation,
+        _ => false,
+    }
+}
+
 pub(crate) fn zone_key(zone_type: &ZoneType) -> String {
     match zone_type {
         ZoneType::Conditioned => "conditioned".to_string(),
@@ -6242,10 +6729,10 @@ fn infer_roof_tilt_from_geometry(boundaries: &mut [Boundary], pitch_absent_ids: 
         .iter()
         .find(|b| {
             b.boundary_type == BoundaryType::Floor
-                && ((b.interior_zone.as_ref() == Some(&ZoneType::Conditioned)
-                    && b.exterior_zone.as_ref() == Some(&ZoneType::Attic))
-                    || (b.interior_zone.as_ref() == Some(&ZoneType::Attic)
-                        && b.exterior_zone.as_ref() == Some(&ZoneType::Conditioned)))
+                && ((b.interior.is_modelled(LEGACY_CONDITIONED_ZONE_KEY)
+                    && b.exterior.is_modelled(LEGACY_ATTIC_ZONE_KEY))
+                    || (b.interior.is_modelled(LEGACY_ATTIC_ZONE_KEY)
+                        && b.exterior.is_modelled(LEGACY_CONDITIONED_ZONE_KEY)))
         })
         .map(|b| b.area_m2);
     let Some(floor_area) = attic_floor_area else {
@@ -6260,8 +6747,8 @@ fn infer_roof_tilt_from_geometry(boundaries: &mut [Boundary], pitch_absent_ids: 
         .iter()
         .filter(|b| {
             b.boundary_type == BoundaryType::Wall
-                && b.interior_zone.as_ref() == Some(&ZoneType::Attic)
-                && matches!(b.exterior_zone.as_ref(), Some(&ZoneType::Outdoor) | None)
+                && b.interior.is_modelled(LEGACY_ATTIC_ZONE_KEY)
+                && matches!(b.exterior, ZoneRef::Outdoor)
         })
         .map(|b| b.area_m2)
         .collect();
@@ -6345,14 +6832,49 @@ fn default_vented_space_sla(zone: &mut Zone, warnings: &mut Vec<Warning>) {
     zone.ventilation_sla = Some(sla);
 }
 
-fn zone_sort_key(zone_type: &ZoneType) -> u8 {
-    match zone_type {
-        ZoneType::Conditioned => 0,
-        ZoneType::Attic => 1,
-        ZoneType::Garage => 2,
-        ZoneType::Foundation => 3,
-        ZoneType::Outdoor | ZoneType::Ground | ZoneType::Adjacent => 4,
-        ZoneType::Other(_) => 5,
+/// Whether `zones` and `boundaries` form a structurally multi-zone building:
+/// more than one indoor zone, any floating unconditioned indoor zone, or a
+/// boundary between two distinct modelled indoor zones. Configured doorways
+/// are checked by [`Building::is_multi_zone`], the public multi-zone gate.
+pub(crate) fn is_multi_zone_parts(zones: &[Zone], boundaries: &[Boundary]) -> bool {
+    let mut indoor_count = 0usize;
+    for zone in zones {
+        if zone.kind != SpaceKind::Indoor {
+            continue;
+        }
+        indoor_count += 1;
+        if zone.conditioning == Conditioning::Unconditioned {
+            return true;
+        }
+    }
+    if indoor_count > 1 {
+        return true;
+    }
+    let indoor_key = |zone_ref: &ZoneRef| -> Option<&ZoneKey> {
+        let key = zone_ref.as_modelled_key()?;
+        zones
+            .iter()
+            .find(|zone| zone.key == *key && zone.kind == SpaceKind::Indoor)
+            .map(|zone| &zone.key)
+    };
+    boundaries.iter().any(|boundary| {
+        let (Some(interior), Some(exterior)) = (
+            indoor_key(&boundary.interior),
+            indoor_key(&boundary.exterior),
+        ) else {
+            return false;
+        };
+        interior != exterior
+    })
+}
+
+pub(crate) fn zone_sort_key(zone: &Zone) -> u8 {
+    match (zone.kind, zone.conditioning) {
+        (SpaceKind::Indoor, Conditioning::Conditioned) => 0,
+        (SpaceKind::Indoor, Conditioning::Unconditioned) => 0,
+        (SpaceKind::Attic, _) => 1,
+        (SpaceKind::Garage, _) => 2,
+        (SpaceKind::Foundation, _) => 3,
     }
 }
 
@@ -6386,7 +6908,7 @@ pub fn check_foundation_zone_invariant(building: &Building) -> Option<Warning> {
     let has_foundation_zone = building
         .zones
         .iter()
-        .any(|z| z.zone_type == ZoneType::Foundation);
+        .any(|z| z.kind == SpaceKind::Foundation);
 
     // A conditioned foundation merged into the conditioned space has no
     // Foundation zone by design: its mass and surfaces are the conditioned
@@ -6449,9 +6971,11 @@ mod tests {
         BoundaryType, Building, DefrostModelType, DstWindow, DuctLocation, DuctType, HpxmlError,
         WindowHeight, ZoneType, assembly_framing_factor, check_foundation_zone_invariant,
         is_living_space_label, parse_building, parse_xml_document, parse_zone_label, read_site_str,
+        zone_matches_legacy_type,
     };
     use crate::hpxml::elements::TEXT;
     use crate::hpxml::xml_helpers::assert_reads_xs_boolean;
+    use hares_types::{SpaceKind, ZoneRef};
 
     /// Every `ZoneType` variant owns its canonical label, and a custom
     /// zone keeps the raw HPXML location string unchanged.
@@ -6586,11 +7110,8 @@ mod tests {
             .iter()
             .find(|bd| bd.id == "Window1")
             .expect("the base fixture declares Window1");
-        assert_eq!(window.interior_zone, wall.interior_zone);
-        assert!(
-            window.interior_zone.is_some(),
-            "the window inherits the wall's stated interior zone"
-        );
+        assert_eq!(window.interior, wall.interior);
+        assert_eq!(window.interior, ZoneRef::modelled("conditioned"));
 
         // The attached wall the list does not hold: the derivation cannot
         // run, and no zone is substituted for it.
@@ -6822,7 +7343,7 @@ mod tests {
             building
                 .zones
                 .iter()
-                .any(|z| matches!(z.zone_type, ZoneType::Conditioned))
+                .any(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
         );
 
         let wall = building
@@ -6848,7 +7369,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Attic))
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone expected");
         assert_eq!(attic.duct_systems.len(), 2);
         let supply = attic
@@ -6891,7 +7412,7 @@ mod tests {
         let conditioned = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Conditioned))
+            .find(|z| z.kind == SpaceKind::Indoor && z.is_conditioned())
             .expect("conditioned zone");
         assert!(conditioned.volume_m3.is_some());
 
@@ -6899,7 +7420,7 @@ mod tests {
         let attic_vol = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Attic))
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone");
         assert!(attic_vol.volume_m3.is_none());
     }
@@ -7309,7 +7830,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Attic))
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone expected");
         assert!(
             attic.vented,
@@ -7327,7 +7848,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Attic))
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone expected");
         assert!(
             attic.vented,
@@ -7345,7 +7866,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Attic))
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone expected");
         assert!(
             !attic.vented,
@@ -7365,7 +7886,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Attic))
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone expected from boundary reference");
         assert!(
             attic.vented,
@@ -7453,10 +7974,7 @@ mod tests {
         );
         let building = parse_building(&xml).expect("the document parses");
         assert!(
-            !building
-                .zones
-                .iter()
-                .any(|z| z.zone_type == ZoneType::Attic),
+            !building.zones.iter().any(|z| z.kind == SpaceKind::Attic),
             "a conditioned attic must merge into the conditioned space, got {:?}",
             building.zones
         );
@@ -7483,7 +8001,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Attic)
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("the unvented sibling builds an Attic zone");
         assert!(
             !attic.vented,
@@ -7512,7 +8030,7 @@ mod tests {
             .iter()
             .find(|boundary| boundary.id == "W1")
             .expect("the garage wall parses");
-        assert_eq!(wall.interior_zone, Some(ZoneType::Conditioned));
+        assert_eq!(wall.interior, ZoneRef::modelled("conditioned"));
         assert!(
             building.conditioned_garage_merged,
             "a conditioned garage must record its merge on Building"
@@ -7521,7 +8039,7 @@ mod tests {
             !building
                 .zones
                 .iter()
-                .any(|zone| zone.zone_type == ZoneType::Garage),
+                .any(|zone| zone.kind == SpaceKind::Garage),
             "a conditioned garage must not also build an unconditioned Garage zone: {:?}",
             building.zones
         );
@@ -7541,7 +8059,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Attic)
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("<Conditioned>false</Conditioned> must preserve the Attic zone");
         assert!(attic.vented, "an attic without <Vented> defaults to vented");
     }
@@ -7603,7 +8121,7 @@ mod tests {
             let attic = building
                 .zones
                 .iter()
-                .find(|z| z.zone_type == ZoneType::Attic)
+                .find(|z| z.kind == SpaceKind::Attic)
                 .unwrap_or_else(|| panic!("<Vented>{vented}</Vented> must keep the attic zone"));
             assert_eq!(attic.vented, expected, "<Vented>{vented}</Vented>");
         }
@@ -7938,7 +8456,21 @@ mod tests {
         assert!((total_r - 5.283).abs() < 0.01, "R-value: got {total_r}");
     }
 
+    /// Wrap a window snippet in a minimal house. Window-field tests may omit
+    /// the adjacency children because they exercise shading and optics rather
+    /// than topology; this fixture completes them with the conditioned space
+    /// and outdoors so the parser's fail-closed endpoint validation is met.
     fn xml_with_window(window_xml: &str) -> String {
+        let window_xml = if window_xml.contains("<InteriorAdjacentTo>") {
+            window_xml.to_string()
+        } else {
+            window_xml.replacen(
+                "</Window>",
+                "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>\
+                 <ExteriorAdjacentTo>outside</ExteriorAdjacentTo></Window>",
+                1,
+            )
+        };
         format!(
             r#"
 <HPXML schemaVersion="4.0" xmlns="http://hpxmlonline.com/2019/10">
@@ -8008,6 +8540,8 @@ mod tests {
         let xml = xml_with_window(
             r#"<Window>
                 <SystemIdentifier id="W1"/>
+                <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+                <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
                 <Area>10</Area>
                 <SHGC>0.40</SHGC>
             </Window>"#,
@@ -8157,7 +8691,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "FoundationWall1__above_grade")
             .expect("the above-grade sibling is emitted");
-        assert_eq!(above.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(above.exterior, ZoneRef::Outdoor);
         assert!(
             (above.area_m2 - original_area_m2 * 0.5).abs() < 0.01,
             "the sibling holds the above-grade net area: got {}",
@@ -8242,7 +8776,7 @@ mod tests {
         let foundation = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+            .find(|z| z.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
 
         let height_m = hares_physics::units::length_ft_to_m(7.0);
@@ -8281,12 +8815,12 @@ mod tests {
         let conditioned = building
             .zones
             .iter()
-            .find(|zone| matches!(zone.zone_type, ZoneType::Conditioned))
+            .find(|zone| zone.kind == SpaceKind::Indoor && zone.is_conditioned())
             .expect("conditioned zone expected");
         let foundation = building
             .zones
             .iter()
-            .find(|zone| matches!(zone.zone_type, ZoneType::Foundation))
+            .find(|zone| zone.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
 
         // The slab adjacent to the basement is 80 ft2: the split takes the
@@ -8334,12 +8868,12 @@ mod tests {
         let conditioned = building
             .zones
             .iter()
-            .find(|zone| matches!(zone.zone_type, ZoneType::Conditioned))
+            .find(|zone| zone.kind == SpaceKind::Indoor && zone.is_conditioned())
             .expect("conditioned zone expected");
         let foundation = building
             .zones
             .iter()
-            .find(|zone| matches!(zone.zone_type, ZoneType::Foundation))
+            .find(|zone| zone.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
 
         let conditioned_area_m2 = conditioned
@@ -8381,7 +8915,7 @@ mod tests {
         let conditioned = building
             .zones
             .iter()
-            .find(|zone| matches!(zone.zone_type, ZoneType::Conditioned))
+            .find(|zone| zone.kind == SpaceKind::Indoor && zone.is_conditioned())
             .expect("conditioned zone expected");
 
         let conditioned_area_m2 = conditioned
@@ -8553,7 +9087,7 @@ mod tests {
             building
                 .zones
                 .iter()
-                .any(|z| z.zone_type == ZoneType::Conditioned),
+                .any(|z| z.kind == SpaceKind::Indoor && z.is_conditioned()),
             "conditioned zone expected"
         );
     }
@@ -8619,12 +9153,12 @@ mod tests {
         building.foundation_name = Some("Crawlspace".to_string());
         building
             .zones
-            .retain(|z| z.zone_type != ZoneType::Foundation);
+            .retain(|z| !(z.kind == SpaceKind::Foundation));
         assert!(
             !building
                 .zones
                 .iter()
-                .any(|z| z.zone_type == ZoneType::Foundation),
+                .any(|z| z.kind == SpaceKind::Foundation),
             "fixture must reproduce the gated state: no Foundation zone"
         );
         building
@@ -8681,7 +9215,7 @@ mod tests {
         let foundation = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+            .find(|z| z.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
         assert!(
             foundation.vented,
@@ -8699,7 +9233,7 @@ mod tests {
         let foundation = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+            .find(|z| z.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
         assert!(
             !foundation.vented,
@@ -8718,7 +9252,7 @@ mod tests {
         let foundation = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+            .find(|z| z.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
         assert!(
             !foundation.vented,
@@ -8736,7 +9270,7 @@ mod tests {
         let foundation = building
             .zones
             .iter()
-            .find(|z| matches!(z.zone_type, ZoneType::Foundation))
+            .find(|z| z.kind == SpaceKind::Foundation)
             .expect("foundation zone expected");
         assert!(
             foundation.vented,
@@ -8970,7 +9504,7 @@ mod tests {
             .boundaries
             .iter()
             .find(|b| {
-                b.boundary_type == BoundaryType::Slab && b.interior_zone == Some(ZoneType::Garage)
+                b.boundary_type == BoundaryType::Slab && b.interior == ZoneRef::modelled("garage")
             })
             .expect("the garage slab remains in the model");
         let spec = garage
@@ -9022,7 +9556,7 @@ mod tests {
             .iter()
             .filter(|boundary| {
                 boundary.boundary_type == BoundaryType::FoundationWall
-                    && boundary.exterior_zone == Some(ZoneType::Outdoor)
+                    && boundary.exterior == ZoneRef::Outdoor
             })
             .collect();
         assert_eq!(siblings.len(), 6);
@@ -9133,8 +9667,8 @@ mod tests {
             (wall.area_m2 + above.area_m2 - net_m2 * exposed_fraction).abs() < 1e-6,
             "the net opaque area is conserved"
         );
-        assert_eq!(wall.exterior_zone, Some(ZoneType::Ground));
-        assert_eq!(above.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(wall.exterior, ZoneRef::Ground);
+        assert_eq!(above.exterior, ZoneRef::Outdoor);
         assert!(wall.foundation_wall_spec.is_some());
         assert!(above.foundation_wall_spec.is_some());
         assert_eq!(above.foundation_depth_m, None);
@@ -9179,8 +9713,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "FoundationWall2")
             .expect("the party foundation wall is in the model");
-        assert_eq!(party.exterior_zone, party.interior_zone);
-        assert!(party.exterior_zone.is_some());
+        assert!(super::is_adiabatic_party_parent(party));
         assert!((party.area_m2 - 186.4 * 0.092_903_04).abs() < 1e-6);
         assert_eq!(party.foundation_wall_spec, None);
         assert_eq!(party.foundation_depth_m, None);
@@ -9209,7 +9742,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "FoundationWall1")
             .expect("the walkout wall is in the model");
-        assert_eq!(wall.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(wall.exterior, ZoneRef::Outdoor);
         assert!(
             building
                 .boundaries
@@ -9227,7 +9760,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "FoundationWall1")
             .expect("the buried wall is in the model");
-        assert_eq!(wall.exterior_zone, Some(ZoneType::Ground));
+        assert_eq!(wall.exterior, ZoneRef::Ground);
         assert!(
             building
                 .boundaries
@@ -9373,7 +9906,7 @@ mod tests {
             .find(|b| b.id == "FoundationWall1__above_grade")
             .expect("the aperture retains its above-grade host");
         assert_eq!(above.area_m2, 0.0);
-        assert_eq!(above.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(above.exterior, ZoneRef::Outdoor);
         let window = building
             .windows
             .iter()
@@ -9406,7 +9939,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "WalkoutDoor")
             .expect("the walkout door is parsed");
-        assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(door.exterior, ZoneRef::Outdoor);
     }
 
     /// An existing surface may already use the sibling's deterministic ID.
@@ -9445,7 +9978,7 @@ mod tests {
             .iter()
             .find(|b| b.id == "BasementDoor")
             .expect("the basement door is parsed");
-        assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(door.exterior, ZoneRef::Outdoor);
     }
 
     /// Multiple attached doors without a SystemIdentifier all share the
@@ -9475,8 +10008,8 @@ mod tests {
         assert_eq!(unidentified_doors.len(), 2, "both unidentified doors stay");
         for door in unidentified_doors {
             assert_eq!(
-                door.exterior_zone,
-                Some(ZoneType::Outdoor),
+                door.exterior,
+                ZoneRef::Outdoor,
                 "each unidentified door on a split foundation wall must become Outdoor"
             );
         }
@@ -9523,8 +10056,8 @@ mod tests {
             "only the adiabatic party door is dropped"
         );
         for door in &unidentified_doors {
-            assert_eq!(door.interior_zone, Some(ZoneType::Conditioned));
-            assert_eq!(door.exterior_zone, Some(ZoneType::Outdoor));
+            assert_eq!(door.interior, ZoneRef::modelled("conditioned"));
+            assert_eq!(door.exterior, ZoneRef::Outdoor);
         }
         let above = building
             .boundaries
@@ -9589,8 +10122,8 @@ mod tests {
             .find(|b| b.id == "conditioned_furniture")
             .unwrap();
         // Same-zone: interior == exterior.
-        assert_eq!(cond_furn.interior_zone, Some(ZoneType::Conditioned));
-        assert_eq!(cond_furn.exterior_zone, Some(ZoneType::Conditioned));
+        assert_eq!(cond_furn.interior, ZoneRef::modelled("conditioned"));
+        assert_eq!(cond_furn.exterior, ZoneRef::modelled("conditioned"));
         // Area = floor_area × 0.4.
         let expected_floor_m2 = 2152.0 * 0.092_903_04;
         assert!(
@@ -9610,8 +10143,8 @@ mod tests {
             .find(|b| b.id == "garage_furniture");
         assert!(garage_furn.is_some(), "garage furniture boundary expected");
         let gf = garage_furn.unwrap();
-        assert_eq!(gf.interior_zone, Some(ZoneType::Garage));
-        assert_eq!(gf.exterior_zone, Some(ZoneType::Garage));
+        assert_eq!(gf.interior, ZoneRef::modelled("garage"));
+        assert_eq!(gf.exterior, ZoneRef::modelled("garage"));
         // Area = 400 ft² × 0.0929 × 0.1
         let expected = 400.0 * 0.092_903_04 * 0.1;
         assert!(
@@ -9631,8 +10164,8 @@ mod tests {
             .find(|b| b.id == "foundation_furniture");
         assert!(fnd_furn.is_some(), "foundation furniture boundary expected");
         let ff = fnd_furn.unwrap();
-        assert_eq!(ff.interior_zone, Some(ZoneType::Foundation));
-        assert_eq!(ff.exterior_zone, Some(ZoneType::Foundation));
+        assert_eq!(ff.interior, ZoneRef::modelled("foundation"));
+        assert_eq!(ff.exterior, ZoneRef::modelled("foundation"));
         // Area = 800 ft² × 0.0929 × 0.4
         let expected = 800.0 * 0.092_903_04 * 0.4;
         assert!(
@@ -9658,9 +10191,9 @@ mod tests {
 
     #[test]
     fn adjacent_zone_label_parsed() {
-        // "other housing unit" parses to ZoneType::Adjacent, then is rewritten
-        // to match the non-Adjacent zone in the pair (OCHRE hpxml.py:96-97).
-        // (Conditioned, Adjacent) → (Conditioned, Conditioned).
+        // "other housing unit" parses to the explicit adiabatic condition on
+        // the exterior endpoint, leaving the conditioned interior endpoint
+        // distinct from a same-key modelled pair.
         let xml = SAMPLE_XML.replace(
             "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>",
             "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>",
@@ -9671,15 +10204,15 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::Wall && b.id == "Wall1")
             .expect("wall expected");
-        assert_eq!(wall.interior_zone, Some(ZoneType::Conditioned));
-        assert_eq!(wall.exterior_zone, Some(ZoneType::Conditioned));
+        assert_eq!(wall.interior, ZoneRef::modelled("conditioned"));
+        assert_eq!(wall.exterior, ZoneRef::Adiabatic);
     }
 
     #[test]
-    fn attic_adjacent_pair_rewritten_to_attic() {
-        // (Attic, Adjacent) → (Attic, Attic) after rewrite.
-        // Uses Roof1 which has interior = "attic vented". Change exterior from
-        // "outside" to "other housing unit" (Adjacent), verify both become Attic.
+    fn attic_adjacent_pair_keeps_adiabatic_exterior() {
+        // (Attic, Adjacent) keeps the attic interior modelled endpoint and the
+        // explicit adiabatic exterior condition. Uses Roof1 whose interior is
+        // "attic vented"; change exterior from "outside" to "other housing unit".
         let xml = SAMPLE_XML.replace(
             "<InteriorAdjacentTo>attic vented</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>",
             "<InteriorAdjacentTo>attic vented</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>",
@@ -9690,14 +10223,14 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::Roof && b.id == "Roof1")
             .expect("roof expected");
-        assert_eq!(roof.interior_zone, Some(ZoneType::Attic));
-        assert_eq!(roof.exterior_zone, Some(ZoneType::Attic));
+        assert_eq!(roof.interior, ZoneRef::modelled("attic"));
+        assert_eq!(roof.exterior, ZoneRef::Adiabatic);
     }
 
     #[test]
-    fn adjacent_interior_rewritten_to_match_exterior() {
-        // (Adjacent, Attic) → (Attic, Attic) — handles the case where Adjacent is
-        // the interior reference (e.g. party ceiling where Attic is the other side).
+    fn adjacent_interior_keeps_the_adiabatic_condition_separate() {
+        // (Adjacent, Attic) keeps the adiabatic interior condition and the
+        // modelled attic exterior endpoint (e.g. a party ceiling).
         let xml = SAMPLE_XML.replace(
             "<InteriorAdjacentTo>attic vented</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>",
             "<InteriorAdjacentTo>other housing unit</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>attic vented</ExteriorAdjacentTo>",
@@ -9708,13 +10241,14 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::Roof && b.id == "Roof1")
             .expect("roof expected");
-        assert_eq!(roof.interior_zone, Some(ZoneType::Attic));
-        assert_eq!(roof.exterior_zone, Some(ZoneType::Attic));
+        assert_eq!(roof.interior, ZoneRef::Adiabatic);
+        assert_eq!(roof.exterior, ZoneRef::modelled("attic"));
     }
 
     #[test]
-    fn adjacent_window_zone_rewritten_to_conditioned() {
-        // Window with (Conditioned, Adjacent) → (Conditioned, Conditioned).
+    fn adjacent_window_zone_keeps_the_adiabatic_condition_separate() {
+        // Window with (Conditioned, Adjacent) keeps the explicit adiabatic
+        // exterior endpoint.
         let xml = SAMPLE_XML.replace(
             "<ExteriorAdjacentTo>outside</ExteriorAdjacentTo>\n            <Area units=\"ft2\">15</Area>\n            <Azimuth>180</Azimuth>\n            <UFactor>0.31</UFactor>\n            <SHGC>0.25</SHGC>",
             "<ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>\n            <Area units=\"ft2\">15</Area>\n            <Azimuth>180</Azimuth>\n            <UFactor>0.31</UFactor>\n            <SHGC>0.25</SHGC>",
@@ -9725,18 +10259,15 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::Window && b.id == "Window1")
             .expect("window expected");
-        assert_eq!(window.interior_zone, Some(ZoneType::Conditioned));
-        assert_eq!(window.exterior_zone, Some(ZoneType::Conditioned));
+        assert_eq!(window.interior, ZoneRef::modelled("conditioned"));
+        assert_eq!(window.exterior, ZoneRef::Adiabatic);
     }
 
     #[test]
-    fn adjacent_adjacent_boundary_rewritten_to_conditioned() {
-        // (Adjacent, Adjacent) → (Conditioned, Conditioned) after rewrite.
+    fn adjacent_adjacent_boundary_keeps_both_adiabatic_endpoints() {
         // Multi-family party wall between two dwelling units where both sides
-        // are "other housing unit" (Adjacent). Since neither side provides a
-        // non-Adjacent zone reference, both are rewritten to Conditioned —
-        // the most common zone type for adjacent-unit boundaries — producing
-        // a same-zone pair that classifies as InternalMass.
+        // are "other housing unit": both endpoints carry the explicit
+        // adiabatic condition and the boundary is an adiabatic party parent.
         let xml = SAMPLE_XML.replace(
             "<InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>",
             "<InteriorAdjacentTo>other housing unit</InteriorAdjacentTo>\n            <ExteriorAdjacentTo>other housing unit</ExteriorAdjacentTo>",
@@ -9747,8 +10278,97 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::Wall && b.id == "Wall1")
             .expect("wall expected");
-        assert_eq!(wall.interior_zone, Some(ZoneType::Conditioned));
-        assert_eq!(wall.exterior_zone, Some(ZoneType::Conditioned));
+        assert_eq!(wall.interior, ZoneRef::Adiabatic);
+        assert_eq!(wall.exterior, ZoneRef::Adiabatic);
+        assert!(super::is_adiabatic_party_parent(wall));
+    }
+
+    #[test]
+    fn distinct_modelled_zone_endpoints_are_not_an_adiabatic_party_parent() {
+        let boundary = super::Boundary {
+            interior: ZoneRef::modelled("living"),
+            exterior: ZoneRef::modelled("sunroom"),
+            ..super::tests::sample_wall_boundary()
+        };
+        assert!(!super::is_adiabatic_party_parent(&boundary));
+
+        let same_key = super::Boundary {
+            interior: ZoneRef::modelled("living"),
+            exterior: ZoneRef::modelled("living"),
+            ..boundary.clone()
+        };
+        assert!(super::is_adiabatic_party_parent(&same_key));
+    }
+
+    #[test]
+    fn equal_non_zone_endpoints_are_not_adiabatic_party_parents() {
+        for (interior, exterior) in [
+            (ZoneRef::Outdoor, ZoneRef::Outdoor),
+            (ZoneRef::Ground, ZoneRef::Ground),
+            (
+                ZoneRef::Other("unknown".to_string()),
+                ZoneRef::Other("unknown".to_string()),
+            ),
+        ] {
+            let boundary = super::Boundary {
+                interior,
+                exterior,
+                ..super::tests::sample_wall_boundary()
+            };
+            assert!(
+                !super::is_adiabatic_party_parent(&boundary),
+                "{:?} must not delete party subsurfaces",
+                boundary.interior
+            );
+        }
+    }
+
+    #[test]
+    fn adjacent_rewrite_maps_only_an_unambiguous_opposite_modelled_endpoint() {
+        let (interior, exterior) =
+            super::rewrite_adjacent_zone_pair(&ZoneRef::Adiabatic, &ZoneRef::Adiabatic);
+        assert_eq!((interior, exterior), (None, None));
+
+        let (interior, exterior) = super::rewrite_adjacent_zone_pair(
+            &ZoneRef::modelled("conditioned"),
+            &ZoneRef::Adiabatic,
+        );
+        assert_eq!(
+            (interior, exterior),
+            (Some(ZoneType::Conditioned), Some(ZoneType::Conditioned))
+        );
+    }
+
+    fn sample_wall_boundary() -> super::Boundary {
+        super::Boundary {
+            id: "sample".to_string(),
+            boundary_type: BoundaryType::Wall,
+            area_m2: 10.0,
+            azimuth_deg: None,
+            assembly_r_value_m2_k_w: None,
+            r_value_layers_m2_k_w: Vec::new(),
+            interior: ZoneRef::modelled("conditioned"),
+            exterior: ZoneRef::Outdoor,
+            material_layers: Vec::new(),
+            construction_type: None,
+            finish_type: None,
+            insulation_details: None,
+            has_radiant_barrier: false,
+            solar_absorptance: None,
+            emittance: None,
+            lut_boundary_name: None,
+            partition_finish: None,
+            conductive_door_link: None,
+            floor_or_ceiling: None,
+            tilt_deg: Some(90.0),
+            framing_factor: None,
+            perimeter_m: None,
+            perimeter_insulation_r_m2_k_w: None,
+            foundation_depth_m: None,
+            slab_spec: None,
+            foundation_wall_spec: None,
+            subsurface_area_m2: 0.0,
+        }
     }
 
     // ── Insulation details dispatch tests ───────────────────────────────
@@ -10772,8 +11392,8 @@ mod tests {
             .find(|b| b.id == "interior_wall")
             .expect("interior wall expected");
         assert_eq!(iw.lut_boundary_name.as_deref(), Some("Interior Wall"));
-        assert_eq!(iw.interior_zone, Some(ZoneType::Conditioned));
-        assert_eq!(iw.exterior_zone, Some(ZoneType::Conditioned));
+        assert_eq!(iw.interior, ZoneRef::modelled("conditioned"));
+        assert_eq!(iw.exterior, ZoneRef::modelled("conditioned"));
         // The shipped LUT leaves the Interior Wall insulation column blank,
         // so the auto-generated boundary must not stamp a filter value the
         // LUT cannot use.
@@ -10966,6 +11586,8 @@ mod tests {
         let xml = xml_with_window(
             r#"<Window>
                 <SystemIdentifier id="W1"/>
+                <InteriorAdjacentTo>conditioned space</InteriorAdjacentTo>
+                <ExteriorAdjacentTo>outside</ExteriorAdjacentTo>
                 <Area>10</Area>
                 <SHGC>0.40</SHGC>
             </Window>"#,
@@ -11188,8 +11810,8 @@ mod tests {
             .iter()
             .find(|b| b.boundary_type == BoundaryType::Skylight)
             .expect("skylight boundary expected");
-        assert_eq!(boundary.interior_zone, Some(ZoneType::Conditioned));
-        assert_eq!(boundary.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(boundary.interior, ZoneRef::modelled("conditioned"));
+        assert_eq!(boundary.exterior, ZoneRef::Outdoor);
     }
 
     #[test]
@@ -11256,11 +11878,11 @@ mod tests {
             .find(|b| b.boundary_type == BoundaryType::Skylight)
             .expect("skylight boundary expected");
         assert_eq!(
-            boundary.interior_zone,
-            Some(ZoneType::Conditioned),
+            boundary.interior,
+            ZoneRef::modelled("conditioned"),
             "the shaft's floor connects the skylight to the conditioned space"
         );
-        assert_eq!(boundary.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(boundary.exterior, ZoneRef::Outdoor);
     }
 
     #[test]
@@ -11469,11 +12091,11 @@ mod tests {
             .find(|b| b.boundary_type == BoundaryType::Skylight)
             .expect("skylight boundary expected");
         assert_eq!(
-            boundary.interior_zone,
-            Some(ZoneType::Conditioned),
+            boundary.interior,
+            ZoneRef::modelled("conditioned"),
             "the skylight seats in the conditioned space its roof names"
         );
-        assert_eq!(boundary.exterior_zone, Some(ZoneType::Outdoor));
+        assert_eq!(boundary.exterior, ZoneRef::Outdoor);
     }
 
     #[test]
@@ -11671,7 +12293,7 @@ mod tests {
         let attic = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Attic)
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("attic zone expected");
         // Attic floor area should be 500 + 200 = 700 ft² converted to m²
         let expected_m2 = 700.0 * 0.092_903_04;
@@ -11761,10 +12383,8 @@ mod tests {
             .iter()
             .filter(|b| {
                 b.boundary_type == BoundaryType::Wall
-                    && ((b.interior_zone.as_ref() == Some(&ZoneType::Garage)
-                        && b.exterior_zone.as_ref() == Some(&ZoneType::Attic))
-                        || (b.interior_zone.as_ref() == Some(&ZoneType::Attic)
-                            && b.exterior_zone.as_ref() == Some(&ZoneType::Garage)))
+                    && ((b.interior.is_modelled("garage") && b.exterior.is_modelled("attic"))
+                        || (b.interior.is_modelled("attic") && b.exterior.is_modelled("garage")))
             })
             .collect();
         assert_eq!(garage_attic_walls.len(), 1);
@@ -12572,10 +13192,7 @@ mod tests {
 "#;
         let building = parse_building(xml).expect("flat roof HPXML should parse");
         assert!(
-            !building
-                .zones
-                .iter()
-                .any(|z| matches!(z.zone_type, ZoneType::Attic)),
+            !building.zones.iter().any(|z| z.kind == SpaceKind::Attic),
             "FlatRoof should not create an attic zone"
         );
     }
@@ -12654,7 +13271,7 @@ mod tests {
                 !building
                     .zones
                     .iter()
-                    .any(|z| matches!(z.zone_type, ZoneType::Attic | ZoneType::Foundation)),
+                    .any(|z| matches!(z.kind, SpaceKind::Attic | SpaceKind::Foundation)),
                 "{attic_groups} {foundation_groups}: a non-cavity declaration must not create a zone"
             );
             assert!(
@@ -12692,8 +13309,8 @@ mod tests {
         let building = parse_building(&xml).expect("the document parses");
         assert!(
             !building.zones.iter().any(|z| matches!(
-                z.zone_type,
-                ZoneType::Attic | ZoneType::Garage | ZoneType::Foundation
+                z.kind,
+                SpaceKind::Attic | SpaceKind::Garage | SpaceKind::Foundation
             )),
             "the empty declared zones are dropped"
         );
@@ -14325,7 +14942,7 @@ mod tests {
         let garage_zone = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Garage)
+            .find(|z| z.kind == SpaceKind::Garage)
             .expect("must have garage zone");
 
         let volume = garage_zone
@@ -14507,7 +15124,7 @@ mod tests {
         let attic_zone = building
             .zones
             .iter()
-            .find(|z| z.zone_type == ZoneType::Attic)
+            .find(|z| z.kind == SpaceKind::Attic)
             .expect("must have an Attic zone");
         assert!(
             attic_zone.volume_m3.is_some(),
@@ -14895,7 +15512,7 @@ mod tests {
         building
             .zones
             .iter()
-            .find(|z| z.zone_type == zone_type)
+            .find(|z| zone_matches_legacy_type(z, &zone_type))
             .expect("zone")
             .vented
     }
@@ -15001,7 +15618,7 @@ mod tests {
                 ),
                 SLAB_ON_GRADE_FOUNDATION,
             );
-            parse_building(&xml).map(|b| b.zones.iter().any(|z| z.zone_type == ZoneType::Attic))
+            parse_building(&xml).map(|b| b.zones.iter().any(|z| z.kind == SpaceKind::Attic))
         });
     }
 
@@ -15103,7 +15720,7 @@ mod tests {
         building
             .zones
             .iter()
-            .find(|zone| zone.zone_type == zone_type)
+            .find(|zone| zone_matches_legacy_type(zone, &zone_type))
             .unwrap_or_else(|| panic!("no {zone_type:?} zone"))
     }
 
@@ -15438,7 +16055,9 @@ mod tests {
             );
             assert!(
                 building.zones.iter().all(|zone| {
-                    zone.zone_type == ZoneType::Conditioned && zone.duct_systems.is_empty()
+                    zone.kind == SpaceKind::Indoor
+                        && zone.is_conditioned()
+                        && zone.duct_systems.is_empty()
                 }),
                 "{location}: no nonthermal zone may be fabricated to host the duct"
             );
@@ -15540,7 +16159,9 @@ mod tests {
         );
         assert!(
             building.zones.iter().all(|zone| {
-                zone.zone_type == ZoneType::Conditioned && zone.duct_systems.is_empty()
+                zone.kind == SpaceKind::Indoor
+                    && zone.is_conditioned()
+                    && zone.duct_systems.is_empty()
             }),
             "an omitted location must not fabricate a zone"
         );
@@ -15592,5 +16213,122 @@ mod tests {
         ))
         .expect_err("a present but empty DuctLocation must fail closed");
         assert_invalid_duct_location(err, "", "unrecognized HPXML DuctLocation value");
+    }
+
+    fn indoor_zone(key: &str, conditioning: hares_types::Conditioning) -> super::Zone {
+        super::Zone {
+            key: hares_types::ZoneKey::from(key),
+            kind: SpaceKind::Indoor,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            floor_area_m2: Some(100.0),
+            volume_m3: Some(250.0),
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+            height_m: None,
+            hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+        }
+    }
+
+    #[test]
+    fn legacy_single_zone_building_is_not_multi_zone() {
+        let building = parse_building(SAMPLE_XML).expect("the legacy fixture parses");
+        assert!(
+            !building.is_multi_zone(),
+            "one conditioned indoor zone plus unconditioned attic, garage, and foundation \
+             stays on the single-zone path"
+        );
+        let conditioned = building
+            .zones
+            .iter()
+            .find(|zone| zone.kind == SpaceKind::Indoor)
+            .expect("conditioned zone");
+        assert_eq!(conditioned.key.as_str(), "conditioned");
+        assert_eq!(conditioned.derived_zone_type(), ZoneType::Conditioned);
+        assert!(
+            building
+                .zones
+                .iter()
+                .all(|zone| zone.display_name.is_none())
+        );
+    }
+
+    #[test]
+    fn configured_doorway_makes_building_multi_zone() {
+        let mut building = parse_building(SAMPLE_XML).expect("the legacy fixture parses");
+        assert!(!building.is_multi_zone());
+        building.doorways.push(super::Doorway {
+            connection_id: "conditioned-attic-hatch".to_string(),
+            zone_a: hares_types::ZoneKey::from("conditioned"),
+            zone_b: hares_types::ZoneKey::from("attic"),
+            width_m: 0.9,
+            height_m: 2.1,
+            discharge_coefficient: 0.6,
+            opening: super::DoorwayOpening::Constant(1.0),
+            permanent_opening: false,
+            sizing_open_fraction: Some(1.0),
+        });
+        assert!(
+            building.is_multi_zone(),
+            "any configured doorway activates the multi-zone path, even to a non-indoor attic"
+        );
+    }
+
+    #[test]
+    fn two_conditioned_indoor_zones_are_multi_zone() {
+        let mut building = parse_building(SAMPLE_XML).expect("the legacy fixture parses");
+        building.zones = vec![
+            indoor_zone("living", hares_types::Conditioning::Conditioned),
+            indoor_zone("bedroom", hares_types::Conditioning::Conditioned),
+        ];
+        assert!(building.is_multi_zone());
+        assert_eq!(
+            building.zone_index_by_key(&hares_types::ZoneKey::from("bedroom")),
+            Some(1)
+        );
+        assert_eq!(
+            building
+                .zone_by_key(&hares_types::ZoneKey::from("living"))
+                .map(|zone| zone.derived_zone_type()),
+            Some(ZoneType::Conditioned)
+        );
+    }
+
+    #[test]
+    fn floating_unconditioned_indoor_zone_is_multi_zone_but_keeps_derived_conditioned_type() {
+        let mut building = parse_building(SAMPLE_XML).expect("the legacy fixture parses");
+        building.zones = vec![
+            indoor_zone("living", hares_types::Conditioning::Conditioned),
+            indoor_zone("sunroom", hares_types::Conditioning::Unconditioned),
+        ];
+        assert!(
+            building.is_multi_zone(),
+            "a floating unconditioned indoor room needs the multi-zone path"
+        );
+        let sunroom = building
+            .zone_by_key(&hares_types::ZoneKey::from("sunroom"))
+            .expect("sunroom record");
+        assert!(!sunroom.is_conditioned());
+        assert_eq!(
+            sunroom.derived_zone_type(),
+            ZoneType::Conditioned,
+            "indoor spaces share interior construction lookup and still-air films"
+        );
+        assert_eq!(
+            building
+                .conditioned_zone_index()
+                .expect("one conditioned zone"),
+            Some(0),
+            "the floating room must not compete for the conditioned zone index"
+        );
     }
 }

@@ -144,6 +144,7 @@ fn run_batches_with(
             project_root().join("python/hares/defaults"),
         ),
         settings: DwellingSettings::new(config.clone(), None, 1, None),
+        zone_manifest: None,
     })
     .expect("the dwelling builds");
     let result = dwelling.simulate().expect("the run completes");

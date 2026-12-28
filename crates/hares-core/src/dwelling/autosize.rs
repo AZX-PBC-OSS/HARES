@@ -13,16 +13,14 @@
 //! HPXML `<AutosizingLimits>` elements (Min/Max capacity bounds) are
 //! applied as a clamp on the final sized capacity when present.
 //!
-//! The raw zone design load is scaled once by the equipment's axis load
-//! fraction (`fraction_heating_load_served` for heating and backup,
-//! `fraction_cooling_load_served` for cooling, each falling back to
-//! `fraction_load_served`, default 1.0) before the oversizing factor and
-//! the clamps, so a partial-fraction system is sized to its share of the
-//! design load and the runtime's sequential allocation delivers up to 100%
-//! of the sized capacity with no second fraction attenuation. A zero axis
-//! fraction skips sizing entirely: the spec keeps the positive capacity
-//! floor (1 Btu/h) equipment constructors require, and the runtime holds
-//! the unit in `Standby`.
+//! The legacy single-zone path scales the raw zone design load once by the
+//! equipment's axis load fraction (`fraction_heating_load_served` for heating
+//! and backup, `fraction_cooling_load_served` for cooling, each falling back
+//! to `fraction_load_served`, default 1.0) before the oversizing factor and
+//! clamps. Multi-zone design-day loads are not scaled: those fractions remain
+//! runtime delivery shares. A zero axis fraction skips sizing entirely: the
+//! spec keeps the positive capacity floor (1 Btu/h) equipment constructors
+//! require, and the runtime holds the unit in `Standby`.
 //!
 //! ## Water heater autosizing
 //!
@@ -188,6 +186,151 @@ pub struct AutosizeContext {
     pub internal_gains_latent_w: f64,
 }
 
+/// The conditioned indoor zones in canonical zone-id order with their floor
+/// areas.
+fn conditioned_zones_with_areas(building: &Building) -> hares_types::Result<Vec<(ZoneId, f64)>> {
+    let mut zones = Vec::new();
+    for (index, zone) in building.zones.iter().enumerate() {
+        if zone.kind != hares_types::SpaceKind::Indoor
+            || zone.conditioning != hares_types::Conditioning::Conditioned
+        {
+            continue;
+        }
+        let id = ZoneId(u16::try_from(index + 1).map_err(|_| {
+            hares_types::HaresError::Dwelling(
+                "autosizing: zone index exceeds the u16 zone range".to_string(),
+            )
+        })?);
+        let area = zone.floor_area_m2.ok_or_else(|| {
+            hares_types::HaresError::Dwelling(format!(
+                "cooling autosizing: conditioned zone '{}' has no floor_area_m2; multi-zone design gains cannot be apportioned by conditioned floor area",
+                zone.key
+            ))
+        })?;
+        if !area.is_finite() || area <= 0.0 {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "cooling autosizing: conditioned zone '{}' floor_area_m2 must be finite and positive, got {area}",
+                zone.key
+            )));
+        }
+        zones.push((id, area));
+    }
+    Ok(zones)
+}
+
+/// Computes the design-day sensible and latent internal gains for one zone.
+///
+/// Single-zone dwellings return the untouched whole-building value. In a
+/// multi-zone dwelling, per-zone Manual J declarations are used when present
+/// and must cover every conditioned zone consistently; otherwise the
+/// whole-building design gains are apportioned by conditioned floor area for
+/// design-day sizing only.
+fn manual_j_design_gains(
+    inputs: &hares_input::hpxml::building::ManualJDesignInputs,
+    declaration: &str,
+) -> hares_types::Result<Option<(f64, f64)>> {
+    match (inputs.sensible_w, inputs.latent_w, inputs.occupants) {
+        (None, None, None) => Ok(None),
+        (Some(sensible_w), Some(latent_w), Some(occupants)) => Ok(Some((
+            sensible_w + occupants * OCCUPANT_SENSIBLE_GAIN_W,
+            latent_w + occupants * OCCUPANT_LATENT_GAIN_W,
+        ))),
+        _ => Err(hares_types::HaresError::Dwelling(format!(
+            "cooling autosizing: {declaration} Manual J design inputs must declare InternalLoadsSensible, InternalLoadsLatent, and NumberofOccupants consistently"
+        ))),
+    }
+}
+
+fn compute_zone_internal_gains(
+    ctx: &AutosizeContext,
+    building: &Building,
+    zone_id: ZoneId,
+) -> hares_types::Result<(f64, f64)> {
+    if !building.is_multi_zone() {
+        if ctx.internal_gains_w > 0.0 {
+            return compute_default_internal_gains(ctx, building);
+        }
+        let index = usize::from(zone_id.0).saturating_sub(1);
+        if let Some(key) = building.zones.get(index).map(|zone| &zone.key)
+            && let Some((_, inputs)) = building
+                .space_manual_j_inputs
+                .iter()
+                .find(|(declared_key, _)| declared_key == key)
+            && let Some(gains) = manual_j_design_gains(inputs, "per-zone")?
+        {
+            return Ok(gains);
+        }
+        if let Some(gains) =
+            manual_j_design_gains(&building.building_manual_j_inputs, "whole-building")?
+        {
+            return Ok(gains);
+        }
+        return compute_default_internal_gains(ctx, building);
+    }
+    let conditioned = conditioned_zones_with_areas(building)?;
+    if building.space_manual_j_inputs.is_empty() {
+        let (whole_sensible_w, whole_latent_w) =
+            match manual_j_design_gains(&building.building_manual_j_inputs, "whole-building")? {
+                Some(gains) => gains,
+                None => compute_default_internal_gains(ctx, building)?,
+            };
+        let total_area: f64 = conditioned.iter().map(|(_, area)| *area).sum();
+        let area = conditioned
+            .iter()
+            .find(|(candidate, _)| *candidate == zone_id)
+            .map(|(_, area)| *area)
+            .ok_or_else(|| {
+                hares_types::HaresError::Dwelling(format!(
+                    "cooling autosizing: design gains requested for non-conditioned zone {}",
+                    zone_id.0
+                ))
+            })?;
+        let share = area / total_area;
+        return Ok((whole_sensible_w * share, whole_latent_w * share));
+    }
+    let mut found = None;
+    for &(candidate_id, _) in &conditioned {
+        let candidate_key = building
+            .zones
+            .get(usize::from(candidate_id.0).saturating_sub(1))
+            .map(|zone| &zone.key)
+            .ok_or_else(|| {
+                hares_types::HaresError::Dwelling(format!(
+                    "cooling autosizing: zone {} is not modelled",
+                    candidate_id.0
+                ))
+            })?;
+        let inputs = building
+            .space_manual_j_inputs
+            .iter()
+            .find(|(declared_key, _)| declared_key == candidate_key)
+            .map(|(_, inputs)| *inputs)
+            .ok_or_else(|| {
+                hares_types::HaresError::Dwelling(format!(
+                    "cooling autosizing: per-zone Manual J design gains are present for some conditioned zones but absent for zone '{}'; declare Manual J inputs for every conditioned space or none",
+                    candidate_key
+                ))
+            })?;
+        let Some(gains) =
+            manual_j_design_gains(&inputs, &format!("per-zone (zone '{candidate_key}')"))?
+        else {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "cooling autosizing: per-zone Manual J design inputs for zone '{}' must declare InternalLoadsSensible, InternalLoadsLatent, and NumberofOccupants consistently",
+                candidate_key
+            )));
+        };
+        if candidate_id == zone_id {
+            found = Some(gains);
+        }
+    }
+    found.ok_or_else(|| {
+        hares_types::HaresError::Dwelling(format!(
+            "cooling autosizing: no per-zone Manual J design gains for zone {}",
+            zone_id.0
+        ))
+    })
+}
+
 /// Compute default internal gains for cooling autosizing from building geometry.
 ///
 /// Returns `(sensible_w, latent_w)`:
@@ -231,10 +374,8 @@ pub fn compute_default_internal_gains(
                 .zones
                 .iter()
                 .find(|z| {
-                    matches!(
-                        z.zone_type,
-                        hares_input::hpxml::building::ZoneType::Conditioned
-                    )
+                    z.kind == hares_types::SpaceKind::Indoor
+                        && z.conditioning == hares_types::Conditioning::Conditioned
                 })
                 .and_then(|z| z.floor_area_m2)
         });
@@ -391,6 +532,256 @@ pub(crate) fn needs_hvac_autosize(spec: &EquipmentSpec) -> bool {
     heating || cooling || backup
 }
 
+/// Resolve one autosized equipment spec's target `ZoneId`.
+///
+/// Multi-zone buildings require an explicit `zone_key` or numeric `zone_id`
+/// binding; single-zone dwellings fall back to the thermal solver's legacy
+/// primary indoor zone.
+fn resolve_autosize_zone_id(
+    spec: &EquipmentSpec,
+    building: &Building,
+    thermal: &ThermalSolver,
+) -> hares_types::Result<ZoneId> {
+    if !building.is_multi_zone() {
+        return Ok(thermal.config().indoor_zone_id);
+    }
+    let raw_zone_id = spec
+        .parameters
+        .get("zone_id")
+        .and_then(Value::as_f64)
+        .filter(|value| {
+            value.is_finite()
+                && *value >= 1.0
+                && value.fract() == 0.0
+                && *value <= f64::from(u16::MAX)
+        })
+        .map(|value| ZoneId(value as u16));
+    let typed_zone_id = spec
+        .typed_config
+        .as_ref()
+        .map(hares_equipment::EquipmentConfig::zone_id)
+        .transpose()?
+        .flatten();
+    if let (Some(raw), Some(typed)) = (raw_zone_id, typed_zone_id)
+        && raw != typed
+    {
+        return Err(hares_types::HaresError::Dwelling(format!(
+            "autosizing: equipment '{}' has conflicting zone bindings: raw zone_id is {} but the typed config names {}",
+            spec.effective_instance_name(),
+            raw.0,
+            typed.0
+        )));
+    }
+    let numeric_zone_id = raw_zone_id.or(typed_zone_id);
+    if let Some(key) = spec.zone_key.as_ref() {
+        let index = building.zone_index_by_key(key).ok_or_else(|| {
+            hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{}' references unknown zone '{}'",
+                spec.effective_instance_name(),
+                key
+            ))
+        })?;
+        let zone = &building.zones[index];
+        if zone.kind != hares_types::SpaceKind::Indoor
+            || zone.conditioning != hares_types::Conditioning::Conditioned
+        {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{}' targets zone '{}' which is not a conditioned indoor zone",
+                spec.effective_instance_name(),
+                key
+            )));
+        }
+        let id = ZoneId(u16::try_from(index + 1).map_err(|_| {
+            hares_types::HaresError::Dwelling(format!(
+                "autosizing: zone '{}' id exceeds the u16 zone range",
+                key
+            ))
+        })?);
+        if let Some(numeric) = numeric_zone_id
+            && numeric != id
+        {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{}' has conflicting zone bindings: zone_key '{}' resolves to zone {}, but zone_id is {}",
+                spec.effective_instance_name(),
+                key,
+                id.0,
+                numeric.0
+            )));
+        }
+        return Ok(id);
+    }
+    if let Some(id) = numeric_zone_id {
+        let index = usize::from(id.0).saturating_sub(1);
+        let zone = building.zones.get(index).ok_or_else(|| {
+            hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{}' targets zone {} which is not modelled",
+                spec.effective_instance_name(),
+                id.0
+            ))
+        })?;
+        if zone.kind != hares_types::SpaceKind::Indoor
+            || zone.conditioning != hares_types::Conditioning::Conditioned
+        {
+            return Err(hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{}' targets zone {} which is not a conditioned indoor zone",
+                spec.effective_instance_name(),
+                id.0
+            )));
+        }
+        return Ok(id);
+    }
+    Err(hares_types::HaresError::Dwelling(format!(
+        "autosizing: equipment '{}' has no resolved zone binding in a multi-zone building",
+        spec.effective_instance_name()
+    )))
+}
+
+/// The conditioned indoor zone ids in building order.
+fn conditioned_zone_ids(building: &Building) -> hares_types::Result<Vec<ZoneId>> {
+    let mut ids = Vec::new();
+    for (index, zone) in building.zones.iter().enumerate() {
+        if zone.kind == hares_types::SpaceKind::Indoor
+            && zone.conditioning == hares_types::Conditioning::Conditioned
+        {
+            let id = u16::try_from(index + 1).map_err(|_| {
+                hares_types::HaresError::Dwelling(
+                    "autosizing: zone index exceeds the u16 zone range".to_string(),
+                )
+            })?;
+            ids.push(ZoneId(id));
+        }
+    }
+    Ok(ids)
+}
+
+/// Read a constant design setpoint or the midnight value of a daily design
+/// profile from its serialized source.
+fn design_setpoint_from_source(value: &Value) -> Option<f64> {
+    let source = serde_json::from_value::<hares_types::ScheduleSourceConfig>(value.clone()).ok()?;
+    match source {
+        hares_types::ScheduleSourceConfig::Constant(setpoint) => Some(setpoint),
+        hares_types::ScheduleSourceConfig::DailyProfile { weekday, .. } => Some(weekday[0]),
+        _ => None,
+    }
+}
+
+/// Read an equipment's constant design setpoint or the midnight value of
+/// its daily design profile.
+fn spec_design_setpoint_c(spec: &EquipmentSpec, axis: &str) -> Option<f64> {
+    if let Some(setpoint) = spec
+        .parameters
+        .get(&format!("{axis}_setpoint_c"))
+        .and_then(Value::as_f64)
+    {
+        return Some(setpoint);
+    }
+    if let Some(setpoint) = spec
+        .parameters
+        .get(&format!("{axis}_setpoint_source"))
+        .and_then(design_setpoint_from_source)
+    {
+        return Some(setpoint);
+    }
+    let hares_equipment::ConfigPayload::Typed { data, .. } = &spec.typed_config.as_ref()?.payload
+    else {
+        return None;
+    };
+    let setpoints = data.get("setpoint")?;
+    if let Some(setpoint) = setpoints
+        .get(format!("{axis}_setpoint_source"))
+        .and_then(design_setpoint_from_source)
+    {
+        return Some(setpoint);
+    }
+    setpoints
+        .get(format!("{axis}_setpoint_c"))
+        .and_then(Value::as_f64)
+}
+
+/// Resolve one zone's heating design setpoint from an explicitly bound
+/// equipment spec, the zone declaration, the building profile, or the
+/// ASHRAE 90.1 default, in that order.
+fn resolve_zone_heating_setpoint_c(
+    building: &Building,
+    zone_id: ZoneId,
+    specs: &[EquipmentSpec],
+    spec_zone_ids: &[Option<ZoneId>],
+) -> f64 {
+    for (spec, spec_zone) in specs.iter().zip(spec_zone_ids) {
+        if *spec_zone == Some(zone_id)
+            && let Some(setpoint) = spec_design_setpoint_c(spec, "heating")
+        {
+            return setpoint;
+        }
+    }
+    let index = usize::from(zone_id.0).saturating_sub(1);
+    if let Some(setpoint) = building
+        .zones
+        .get(index)
+        .and_then(|zone| zone.heating_setpoint_c)
+    {
+        return setpoint;
+    }
+    if let Some(profile) = building.heating_weekday_setpoints_c.as_ref()
+        && !profile.is_empty()
+    {
+        return profile[0];
+    }
+    DEFAULT_HEATING_SETPOINT_C
+}
+
+/// Resolve one zone's cooling design setpoint from an explicitly bound
+/// equipment spec, the zone declaration, the building profile, or the
+/// ASHRAE 90.1 default, in that order.
+fn resolve_zone_cooling_setpoint_c(
+    building: &Building,
+    zone_id: ZoneId,
+    specs: &[EquipmentSpec],
+    spec_zone_ids: &[Option<ZoneId>],
+) -> f64 {
+    for (spec, spec_zone) in specs.iter().zip(spec_zone_ids) {
+        if *spec_zone == Some(zone_id)
+            && let Some(setpoint) = spec_design_setpoint_c(spec, "cooling")
+        {
+            return setpoint;
+        }
+    }
+    let index = usize::from(zone_id.0).saturating_sub(1);
+    if let Some(setpoint) = building
+        .zones
+        .get(index)
+        .and_then(|zone| zone.cooling_setpoint_c)
+    {
+        return setpoint;
+    }
+    if let Some(profile) = building.cooling_weekday_setpoints_c.as_ref()
+        && !profile.is_empty()
+    {
+        return profile[0];
+    }
+    DEFAULT_COOLING_SETPOINT_C
+}
+
+/// The zone-binding lookup used by multi-zone design setpoint resolution.
+/// One entry per spec, naming the explicitly bound zone of every HVAC
+/// setpoint-bearing spec regardless of whether that spec is autosizing.
+fn design_zone_ids_for(
+    specs: &[EquipmentSpec],
+    building: &Building,
+    thermal: &ThermalSolver,
+) -> hares_types::Result<Vec<Option<ZoneId>>> {
+    specs
+        .iter()
+        .map(|spec| {
+            if hares_input::hpxml::is_hvac_setpoint_equipment(&spec.name) {
+                resolve_autosize_zone_id(spec, building, thermal).map(Some)
+            } else {
+                Ok(None)
+            }
+        })
+        .collect()
+}
+
 /// Autosize HVAC equipment capacities for all specs that are missing
 /// explicit capacity values from HPXML.
 ///
@@ -406,12 +797,13 @@ pub(crate) fn needs_hvac_autosize(spec: &EquipmentSpec) -> bool {
 ///    [`ThermalSolver::autosize_design_day_cooling`] to compute the
 ///    required HVAC capacity via iterative design-day simulation (<xref>EnergyPlus
 ///    SizingManager.cc ZoneSizingCalc methodology</xref>).
-/// 3. Scale the raw design load by the axis load fraction
-///    (`fraction_heating_load_served` / `fraction_cooling_load_served`,
-///    falling back to `fraction_load_served`, default 1.0) before
-///    oversizing and clamping. A zero fraction skips the design-day
-///    simulation: the spec keeps the positive capacity floor and the
-///    runtime holds the unit in `Standby`.
+/// 3. On the legacy scalar path, scale the raw design load by the axis load
+///    fraction (`fraction_heating_load_served` /
+///    `fraction_cooling_load_served`, falling back to `fraction_load_served`,
+///    default 1.0) before oversizing and clamping. Multi-zone loads stay
+///    unscaled because the fraction is a runtime delivery share. A zero
+///    fraction skips the design-day simulation: the spec keeps the positive
+///    capacity floor and the runtime holds the unit in `Standby`.
 /// 4. Apply oversizing factor from HPXML `<HeatingAutosizingFactor>` /
 ///    `<CoolingAutosizingFactor>` when present; fall back to Manual S
 ///    defaults (1.4x heating, 1.15x cooling) when absent.
@@ -426,7 +818,6 @@ pub(crate) fn needs_hvac_autosize(spec: &EquipmentSpec) -> bool {
 /// * `thermal` - The assembled building thermal solver.
 /// * `ctx` - Autosizing context (design conditions, weather location, duct params).
 /// * `building` - HPXML building data (for setpoint defaults and site lat/lon).
-/// * `indoor_zone_id` - The primary conditioned zone for HVAC delivery.
 /// * `overrides` - The dwelling's effective override layers, applied after the
 ///   typed config's own declarations and before any design-day work.
 pub(crate) fn autosize_equipment_capacities(
@@ -434,7 +825,6 @@ pub(crate) fn autosize_equipment_capacities(
     thermal: &ThermalSolver,
     ctx: &AutosizeContext,
     building: &Building,
-    indoor_zone_id: ZoneId,
     overrides: &Value,
 ) -> hares_types::Result<()> {
     inherit_typed_load_fractions(specs);
@@ -450,17 +840,125 @@ pub(crate) fn autosize_equipment_capacities(
         building.site.longitude_deg,
     );
 
-    // Compute internal gains for cooling autosizing.
-    // ACCA Manual J-2016 §7: cooling design loads must include sensible
-    // internal gains from occupancy, lighting, and appliances.
-    let (internal_gains_w, internal_gains_latent_w) =
-        compute_default_internal_gains(ctx, building)?;
+    let multi_zone = building.is_multi_zone();
+    let mut spec_zone_ids: Vec<Option<ZoneId>> = Vec::with_capacity(specs.len());
+    for spec in specs.iter() {
+        let (needs_heating, needs_cooling, needs_backup) = hvac_autosize_flags(spec);
+        let zone_id = if needs_heating || needs_cooling || needs_backup {
+            Some(resolve_autosize_zone_id(spec, building, thermal)?)
+        } else {
+            None
+        };
+        spec_zone_ids.push(zone_id);
+    }
+    let design_zone_ids = design_zone_ids_for(specs, building, thermal)?;
+    let spec_heating_setpoints: Vec<f64> = specs
+        .iter()
+        .zip(&spec_zone_ids)
+        .map(|(spec, zone_id)| match zone_id {
+            Some(zone_id) if multi_zone => {
+                resolve_zone_heating_setpoint_c(building, *zone_id, specs, &design_zone_ids)
+            }
+            _ => resolve_heating_setpoint_c(spec, building),
+        })
+        .collect();
+    let spec_cooling_setpoints: Vec<f64> = specs
+        .iter()
+        .zip(&spec_zone_ids)
+        .map(|(spec, zone_id)| match zone_id {
+            Some(zone_id) if multi_zone => {
+                resolve_zone_cooling_setpoint_c(building, *zone_id, specs, &design_zone_ids)
+            }
+            _ => resolve_cooling_setpoint_c(spec, building),
+        })
+        .collect();
 
-    for spec in specs.iter_mut() {
+    // Compute internal gains for cooling autosizing on the single-zone path.
+    // ACCA Manual J-2016 section 7: cooling design loads must include sensible
+    // internal gains from occupancy, lighting, and appliances.
+    let (internal_gains_w, internal_gains_latent_w) = if multi_zone {
+        (0.0, 0.0)
+    } else {
+        compute_zone_internal_gains(ctx, building, thermal.config().indoor_zone_id)?
+    };
+
+    let mut heating_loads: Vec<(ZoneId, f64)> = Vec::new();
+    let mut cooling_loads: Vec<(ZoneId, f64)> = Vec::new();
+    if multi_zone {
+        let conditioned_zones = conditioned_zone_ids(building)?;
+        let heating_requested = specs.iter().zip(&spec_zone_ids).any(|(spec, _)| {
+            let (needs_heating, _, needs_backup) = hvac_autosize_flags(spec);
+            (needs_heating || needs_backup)
+                && resolve_axis_load_fraction(&spec.parameters, "fraction_heating_load_served")
+                    > 0.0
+        });
+        let cooling_requested = specs.iter().zip(&spec_zone_ids).any(|(spec, _)| {
+            let (_, needs_cooling, _) = hvac_autosize_flags(spec);
+            needs_cooling
+                && resolve_axis_load_fraction(&spec.parameters, "fraction_cooling_load_served")
+                    > 0.0
+        });
+        if heating_requested {
+            let targets: Vec<(ZoneId, f64)> = conditioned_zones
+                .iter()
+                .map(|&zone_id| {
+                    (
+                        zone_id,
+                        resolve_zone_heating_setpoint_c(building, zone_id, specs, &design_zone_ids),
+                    )
+                })
+                .collect();
+            heating_loads = thermal
+                .autosize_design_day_heating_multizone(&targets, heating_design_c)
+                .map_err(|err| {
+                    hares_types::HaresError::Envelope(format!("heating autosizing failed: {err}"))
+                })?;
+        }
+        if cooling_requested {
+            let targets: Vec<(ZoneId, f64)> = conditioned_zones
+                .iter()
+                .map(|&zone_id| {
+                    (
+                        zone_id,
+                        resolve_zone_cooling_setpoint_c(building, zone_id, specs, &design_zone_ids),
+                    )
+                })
+                .collect();
+            let gains: Vec<(ZoneId, f64)> = targets
+                .iter()
+                .map(|(zone_id, _)| {
+                    compute_zone_internal_gains(ctx, building, *zone_id)
+                        .map(|(sensible_w, _)| (*zone_id, sensible_w))
+                })
+                .collect::<hares_types::Result<Vec<_>>>()?;
+            cooling_loads = thermal
+                .autosize_design_day_cooling_multizone(
+                    &targets,
+                    cooling_design_c,
+                    SiteLocation {
+                        latitude_deg: ctx.weather_lat,
+                        longitude_deg: ctx.weather_lon,
+                        elevation_m: ctx.weather_elevation_m,
+                    },
+                    &gains,
+                )
+                .map_err(|err| {
+                    hares_types::HaresError::Envelope(format!("cooling autosizing failed: {err}"))
+                })?;
+        }
+    }
+
+    for (spec_index, spec) in specs.iter_mut().enumerate() {
         let (needs_heating, needs_cooling, needs_backup) = hvac_autosize_flags(spec);
         if !needs_heating && !needs_cooling && !needs_backup {
             continue;
         }
+        let zone_id = spec_zone_ids[spec_index].ok_or_else(|| {
+            hares_types::HaresError::Dwelling(format!(
+                "autosizing: equipment '{}' has no resolved zone binding",
+                spec.effective_instance_name()
+            ))
+        })?;
 
         // The rebuild contract at the end of the loop: a spec whose typed
         // config existed (placeholders to replace) or which carried autosize
@@ -473,30 +971,42 @@ pub(crate) fn autosize_equipment_capacities(
         // Determine indoor design setpoints.
         // Prefer the equipment's own setpoint; fall back to building setpoints;
         // fall back to ASHRAE 90.1 defaults.
-        let heating_setpoint_c = resolve_heating_setpoint_c(spec, building);
-        let cooling_setpoint_c = resolve_cooling_setpoint_c(spec, building);
+        let heating_setpoint_c = spec_heating_setpoints[spec_index];
+        let cooling_setpoint_c = spec_cooling_setpoints[spec_index];
+        let (zone_internal_gains_w, zone_internal_gains_latent_w) = if needs_cooling && multi_zone {
+            compute_zone_internal_gains(ctx, building, zone_id)?
+        } else {
+            (internal_gains_w, internal_gains_latent_w)
+        };
 
         if needs_heating {
             let axis_fraction =
                 resolve_axis_load_fraction(&spec.parameters, "fraction_heating_load_served");
-            // Multiplying the raw load by the axis fraction before the
-            // oversizing factor and the limits clamps sizes a partial-fraction
-            // system to its share of the design load. Multiplying by 1.0 is
-            // exact, so a full-fraction home keeps its previous rounding bit
-            // for bit.
+            // The legacy scalar path sizes to the axis fraction's share.
+            // Multi-zone equipment instead receives the zone's full raw load;
+            // its fraction remains a runtime delivery share.
             let (raw_capacity, factor, sized_capacity) = if axis_fraction > 0.0 {
-                let raw_capacity = thermal
-                    .autosize_design_day_heating(
-                        indoor_zone_id,
-                        heating_setpoint_c,
-                        heating_design_c,
-                    )
-                    .map_err(|err| {
-                        hares_types::HaresError::Envelope(format!(
-                            "heating autosizing failed: {err}"
-                        ))
-                    })?
-                    .abs();
+                let raw_capacity = if multi_zone {
+                    heating_loads
+                        .iter()
+                        .find(|(zone, _)| *zone == zone_id)
+                        .map(|(_, capacity)| capacity.abs())
+                        .ok_or_else(|| {
+                            hares_types::HaresError::Envelope(format!(
+                                "heating autosizing failed: no design-day load for zone {}",
+                                zone_id.0
+                            ))
+                        })?
+                } else {
+                    thermal
+                        .autosize_design_day_heating(zone_id, heating_setpoint_c, heating_design_c)
+                        .map_err(|err| {
+                            hares_types::HaresError::Envelope(format!(
+                                "heating autosizing failed: {err}"
+                            ))
+                        })?
+                        .abs()
+                };
 
                 // Oversizing factor: prefer HPXML <HeatingAutosizingFactor>;
                 // fall back to ACCA Manual S default 1.4x.
@@ -540,11 +1050,19 @@ pub(crate) fn autosize_equipment_capacities(
                     }
                 }
 
-                let scaled = raw_capacity * axis_fraction;
-                let mut sized_capacity = scaled * factor;
+                let sizing_load = if multi_zone {
+                    raw_capacity
+                } else {
+                    raw_capacity * axis_fraction
+                };
+                let mut sized_capacity = if multi_zone && sizing_load == 0.0 {
+                    POSITIVE_CAPACITY_FLOOR_W
+                } else {
+                    sizing_load * factor
+                };
 
                 // Apply capacity limits from HPXML <AutosizingLimits> if
-                // present. The clamps apply to the scaled load; a zero
+                // present. The clamps apply to the sizing load; a zero
                 // fraction skips them entirely so a minimum clamp cannot
                 // lift a unit that serves no load out of the floor.
                 if let Some(min_w) = spec
@@ -628,28 +1146,41 @@ pub(crate) fn autosize_equipment_capacities(
             // SizingManager.cc:285-390 (ZoneSizingCalc design-day methodology).
             let axis_fraction =
                 resolve_axis_load_fraction(&spec.parameters, "fraction_cooling_load_served");
-            // As on the heating axis: scale the raw load by the axis
-            // fraction before the oversizing factor and the clamps, and
-            // skip the design-day simulation entirely at a zero fraction.
+            // As on the heating axis, the legacy scalar path scales by the
+            // delivery share while the multi-zone path retains the raw load.
+            // A zero fraction skips the design-day simulation entirely.
             let (raw_capacity, factor, sized_capacity) = if axis_fraction > 0.0 {
-                let raw_capacity = thermal
-                    .autosize_design_day_cooling(
-                        indoor_zone_id,
-                        cooling_setpoint_c,
-                        cooling_design_c,
-                        SiteLocation {
-                            latitude_deg: ctx.weather_lat,
-                            longitude_deg: ctx.weather_lon,
-                            elevation_m: ctx.weather_elevation_m,
-                        },
-                        internal_gains_w,
-                    )
-                    .map_err(|err| {
-                        hares_types::HaresError::Envelope(format!(
-                            "cooling autosizing failed: {err}"
-                        ))
-                    })?
-                    .abs();
+                let raw_capacity = if multi_zone {
+                    cooling_loads
+                        .iter()
+                        .find(|(zone, _)| *zone == zone_id)
+                        .map(|(_, capacity)| capacity.abs())
+                        .ok_or_else(|| {
+                            hares_types::HaresError::Envelope(format!(
+                                "cooling autosizing failed: no design-day load for zone {}",
+                                zone_id.0
+                            ))
+                        })?
+                } else {
+                    thermal
+                        .autosize_design_day_cooling(
+                            zone_id,
+                            cooling_setpoint_c,
+                            cooling_design_c,
+                            SiteLocation {
+                                latitude_deg: ctx.weather_lat,
+                                longitude_deg: ctx.weather_lon,
+                                elevation_m: ctx.weather_elevation_m,
+                            },
+                            internal_gains_w,
+                        )
+                        .map_err(|err| {
+                            hares_types::HaresError::Envelope(format!(
+                                "cooling autosizing failed: {err}"
+                            ))
+                        })?
+                        .abs()
+                };
 
                 // Oversizing factor: prefer HPXML <CoolingAutosizingFactor>;
                 // fall back to ACCA Manual S default 1.15x.
@@ -659,12 +1190,20 @@ pub(crate) fn autosize_equipment_capacities(
                     .and_then(|v| v.as_f64())
                     .unwrap_or(COOLING_OVERSIZE_FACTOR);
 
-                let scaled = raw_capacity * axis_fraction;
-                let mut sized_capacity = scaled * factor;
+                let sizing_load = if multi_zone {
+                    raw_capacity
+                } else {
+                    raw_capacity * axis_fraction
+                };
+                let mut sized_capacity = if multi_zone && sizing_load == 0.0 {
+                    POSITIVE_CAPACITY_FLOOR_W
+                } else {
+                    sizing_load * factor
+                };
 
                 // Apply capacity limits from HPXML <AutosizingLimits> if
                 // present. As on the heating axis, the clamps apply to the
-                // scaled load and a zero fraction skips them entirely.
+                // sizing load and a zero fraction skips them entirely.
                 if let Some(min_w) = spec
                     .parameters
                     .get("autosize_cooling_min_w")
@@ -718,8 +1257,8 @@ pub(crate) fn autosize_equipment_capacities(
                     factor,
                     design_outdoor_c = cooling_design_c,
                     indoor_setpoint_c = cooling_setpoint_c,
-                    internal_gains_w = internal_gains_w,
-                    internal_gains_latent_w = internal_gains_latent_w,
+                    internal_gains_w = zone_internal_gains_w,
+                    internal_gains_latent_w = zone_internal_gains_latent_w,
                     "autosized cooling capacity"
                 );
             } else {
@@ -735,28 +1274,37 @@ pub(crate) fn autosize_equipment_capacities(
         }
 
         if needs_backup {
-            // Backup heating autosizing: sized to the heating axis's share of
-            // the design heating load, with no Manual S oversizing factor.
+            // Legacy single-zone backup sizing uses the heating axis's share;
+            // multi-zone backup retains the full zone design heating load.
             // When heating capacity was already computed above, the same raw
             // capacity applies. Otherwise recompute it.
             let axis_fraction =
                 resolve_axis_load_fraction(&spec.parameters, "fraction_heating_load_served");
             let (raw_capacity, factor, backup_capacity) = if axis_fraction > 0.0 {
-                let raw_capacity = thermal
-                    .autosize_design_day_heating(
-                        indoor_zone_id,
-                        heating_setpoint_c,
-                        heating_design_c,
-                    )
-                    .map_err(|err| {
-                        hares_types::HaresError::Envelope(format!(
-                            "heating autosizing failed: {err}"
-                        ))
-                    })?
-                    .abs();
+                let raw_capacity = if multi_zone {
+                    heating_loads
+                        .iter()
+                        .find(|(zone, _)| *zone == zone_id)
+                        .map(|(_, capacity)| capacity.abs())
+                        .ok_or_else(|| {
+                            hares_types::HaresError::Envelope(format!(
+                                "heating autosizing failed: no design-day load for zone {}",
+                                zone_id.0
+                            ))
+                        })?
+                } else {
+                    thermal
+                        .autosize_design_day_heating(zone_id, heating_setpoint_c, heating_design_c)
+                        .map_err(|err| {
+                            hares_types::HaresError::Envelope(format!(
+                                "heating autosizing failed: {err}"
+                            ))
+                        })?
+                        .abs()
+                };
 
                 // Backup factor: prefer HPXML <BackupHeatingAutosizingFactor>;
-                // fall back to the scaled design load (BACKUP_CAPACITY_FACTOR
+                // fall back to the design load (BACKUP_CAPACITY_FACTOR
                 // = 1.0).
                 let factor = spec
                     .parameters
@@ -764,8 +1312,17 @@ pub(crate) fn autosize_equipment_capacities(
                     .and_then(|v| v.as_f64())
                     .unwrap_or(BACKUP_CAPACITY_FACTOR);
 
-                let scaled = raw_capacity * axis_fraction;
-                (raw_capacity, factor, scaled * factor)
+                let sizing_load = if multi_zone {
+                    raw_capacity
+                } else {
+                    raw_capacity * axis_fraction
+                };
+                let backup_capacity = if multi_zone && sizing_load == 0.0 {
+                    POSITIVE_CAPACITY_FLOOR_W
+                } else {
+                    sizing_load * factor
+                };
+                (raw_capacity, factor, backup_capacity)
             } else {
                 tracing::info!(
                     equipment = %spec.name,
@@ -1550,14 +2107,12 @@ mod tests {
         thermal: &ThermalSolver,
         ctx: &AutosizeContext,
         building: &Building,
-        indoor_zone_id: ZoneId,
     ) -> hares_types::Result<()> {
         super::autosize_equipment_capacities(
             specs,
             thermal,
             ctx,
             building,
-            indoor_zone_id,
             &Value::Object(Map::new()),
         )
     }
@@ -1722,6 +2277,11 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -1791,6 +2351,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -1808,7 +2369,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -1856,6 +2417,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -1873,7 +2435,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -1929,6 +2491,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -1946,7 +2509,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -1996,6 +2559,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -2013,7 +2577,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -2069,6 +2633,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -2086,7 +2651,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -2141,6 +2706,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -2158,7 +2724,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -2244,6 +2810,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
 
         // The declared twin: an up-front resolve with a stated capacity.
@@ -2288,7 +2855,7 @@ mod tests {
             internal_gains_latent_w: 0.0,
         };
         let mut specs = vec![auto_spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the autosized twin sizes");
         let auto_spec = &specs[0];
         assert!(
@@ -2390,6 +2957,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -2454,7 +3022,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         for spec in specs {
@@ -2591,7 +3159,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         for spec in specs {
@@ -2686,14 +3254,8 @@ mod tests {
         let env = one_zone_env(20.0, 10.0);
         let thermal = build_1r1c_solver(&env, 20.0);
         let mut specs = vec![spec];
-        autosize_equipment_capacities(
-            &mut specs,
-            &thermal,
-            &fraction_ctx(),
-            &minimal_building(),
-            ZONE,
-        )
-        .expect("the ratio-based furnace autosizes");
+        autosize_equipment_capacities(&mut specs, &thermal, &fraction_ctx(), &minimal_building())
+            .expect("the ratio-based furnace autosizes");
 
         let hares_equipment::ConfigPayload::Typed { data, .. } = &specs[0]
             .typed_config
@@ -2806,7 +3368,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         fn payload_of(spec: &EquipmentSpec) -> &serde_json::Value {
@@ -2951,7 +3513,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         for spec in &specs {
@@ -3047,7 +3609,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         for spec in &specs {
@@ -3085,9 +3647,9 @@ mod tests {
 
     #[test]
     fn autosize_rebuild_merges_duct_updates_onto_previous_config_and_metadata() {
+        use hares_input::hpxml::Zone;
         use hares_input::hpxml::building::{DuctLocation, DuctSystem, DuctType};
         use hares_input::hpxml::resolve_hvac::compute_duct_dse_params;
-        use hares_input::hpxml::{Zone, ZoneType};
 
         let mut spec = typed_autosize_spec(
             "Air Conditioner",
@@ -3143,7 +3705,11 @@ mod tests {
 
         let mut building = minimal_building();
         building.zones.push(Zone {
-            zone_type: ZoneType::Attic,
+            key: hares_types::ZoneKey::from("attic"),
+            kind: hares_types::SpaceKind::Attic,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: Some(250.0),
             height_m: Some(2.5),
@@ -3174,6 +3740,11 @@ mod tests {
             vented: true,
             ventilation_ach: None,
             ventilation_sla: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         });
         let duct_params =
             compute_duct_dse_params(&building, None).expect("the attic duct measurements resolve");
@@ -3208,7 +3779,7 @@ mod tests {
             config.hvac_controller = controller;
         }
         let mut specs = vec![spec, raw_spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building)
             .expect("the typed equipment autosizes");
 
         let expected =
@@ -3384,17 +3955,51 @@ mod tests {
             location: DuctLocation::OutsideConditionedSpace,
             duct_type,
         };
-        let zone = |zone_type, location: &str, duct_systems| Zone {
-            zone_type,
-            floor_area_m2: Some(100.0),
-            volume_m3: Some(250.0),
-            height_m: Some(2.5),
-            hpxml_location: Some(location.to_string()),
-            attached_wall_ids: Vec::new(),
-            duct_systems,
-            vented: false,
-            ventilation_ach: None,
-            ventilation_sla: None,
+        let zone = |zone_type: ZoneType, location: &str, duct_systems| {
+            let (key, kind, conditioning) = match zone_type {
+                ZoneType::Conditioned => (
+                    "conditioned",
+                    hares_types::SpaceKind::Indoor,
+                    hares_types::Conditioning::Conditioned,
+                ),
+                ZoneType::Attic => (
+                    "attic",
+                    hares_types::SpaceKind::Attic,
+                    hares_types::Conditioning::Unconditioned,
+                ),
+                ZoneType::Garage => (
+                    "garage",
+                    hares_types::SpaceKind::Garage,
+                    hares_types::Conditioning::Unconditioned,
+                ),
+                ZoneType::Foundation => (
+                    "foundation",
+                    hares_types::SpaceKind::Foundation,
+                    hares_types::Conditioning::Unconditioned,
+                ),
+                other => panic!("{other:?} is not a modelled zone type"),
+            };
+            Zone {
+                key: hares_types::ZoneKey::from(key),
+                kind,
+                conditioning,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
+                floor_area_m2: Some(100.0),
+                volume_m3: Some(250.0),
+                height_m: Some(2.5),
+                hpxml_location: Some(location.to_string()),
+                attached_wall_ids: Vec::new(),
+                duct_systems,
+                vented: false,
+                ventilation_ach: None,
+                ventilation_sla: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
+            }
         };
         let mut building = minimal_building();
         building.zones.push(zone(
@@ -3424,7 +4029,7 @@ mod tests {
             internal_gains_latent_w: 0.0,
         };
         let mut specs = vec![spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building)
             .expect("the typed equipment autosizes");
 
         let config = specs[0]
@@ -3496,6 +4101,7 @@ mod tests {
                 hvac_sequence_rank: None,
                 hvac_cooling_sequence_rank: None,
                 hvac_is_backup: false,
+                zone_key: None,
             }
         };
         let mut specs = vec![
@@ -3533,7 +4139,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         for spec in &specs {
@@ -3598,6 +4204,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let mut hpxml_params = Map::new();
         hpxml_params.insert("autosize_heating".to_string(), json!(true));
@@ -3622,6 +4229,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         });
 
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
@@ -3645,7 +4253,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the furnace specs autosize");
 
         let hares_equipment::ConfigPayload::Typed { data, .. } = &specs[0]
@@ -3724,6 +4332,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -3744,7 +4353,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the furnace spec autosizes");
 
         let rebuilt: hares_equipment::GasFurnaceConfig = specs[0]
@@ -3802,6 +4411,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }];
         let defaults = hares_input::DefaultsStore::load(&crate::dwelling::shipped_defaults_dir())
             .expect("the shipped defaults tree loads");
@@ -3822,7 +4432,7 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
             .expect("the typed equipment autosizes");
 
         let config: hares_equipment::CentralAirConditionerConfig = specs[0]
@@ -3870,6 +4480,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -3885,9 +4496,8 @@ mod tests {
             internal_gains_w: 0.0,
             internal_gains_latent_w: 0.0,
         };
-        let err =
-            autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building(), ZONE)
-                .expect_err("a malformed curves payload must fail the autosize rebuild");
+        let err = autosize_equipment_capacities(&mut specs, &thermal, &ctx, &minimal_building())
+            .expect_err("a malformed curves payload must fail the autosize rebuild");
         assert!(
             err.to_string().contains("curves"),
             "the failure names the malformed field: {err}"
@@ -3924,6 +4534,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -3941,7 +4552,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -4002,6 +4613,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -4046,14 +4658,8 @@ mod tests {
             hvac_spec("Gas Furnace", FuelType::Gas, clamped),
             hvac_spec("Gas Furnace", FuelType::Gas, null_axis),
         ];
-        autosize_equipment_capacities(
-            &mut specs,
-            &thermal,
-            &fraction_ctx(),
-            &minimal_building(),
-            ZONE,
-        )
-        .unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &fraction_ctx(), &minimal_building())
+            .unwrap();
 
         let sized = read_capacity(&specs[0], "heating_capacity_w");
         assert!(scaled > 0.0, "the scaled capacity must be positive");
@@ -4119,7 +4725,7 @@ mod tests {
             ac("fraction_load_served"),
             clamped,
         ];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         for (spec, key) in specs[..2].iter().zip([
             "the axis-specific cooling fraction key",
@@ -4174,14 +4780,8 @@ mod tests {
             .expect("the typed furnace config builds"),
         );
         let mut specs = vec![spec];
-        autosize_equipment_capacities(
-            &mut specs,
-            &thermal,
-            &fraction_ctx(),
-            &minimal_building(),
-            ZONE,
-        )
-        .expect("the typed furnace autosizes");
+        autosize_equipment_capacities(&mut specs, &thermal, &fraction_ctx(), &minimal_building())
+            .expect("the typed furnace autosizes");
 
         let expected = raw_capacity * 0.4 * HEATING_OVERSIZE_FACTOR;
         let sized = read_capacity(&specs[0], "heating_capacity_w");
@@ -4221,14 +4821,8 @@ mod tests {
             hvac_spec("Gas Furnace", FuelType::Gas, absent),
             hvac_spec("Gas Furnace", FuelType::Gas, full),
         ];
-        autosize_equipment_capacities(
-            &mut specs,
-            &thermal,
-            &fraction_ctx(),
-            &minimal_building(),
-            ZONE,
-        )
-        .unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &fraction_ctx(), &minimal_building())
+            .unwrap();
 
         let absent_w = read_capacity(&specs[0], "heating_capacity_w");
         let full_w = read_capacity(&specs[1], "heating_capacity_w");
@@ -4270,14 +4864,8 @@ mod tests {
             hvac_spec("Air Conditioner", FuelType::Electric, cooling),
             hvac_spec("ASHP Heater", FuelType::Electric, backup),
         ];
-        autosize_equipment_capacities(
-            &mut specs,
-            &thermal,
-            &fraction_ctx(),
-            &minimal_building(),
-            ZONE,
-        )
-        .expect("zero axis fractions must skip sizing without error");
+        autosize_equipment_capacities(&mut specs, &thermal, &fraction_ctx(), &minimal_building())
+            .expect("zero axis fractions must skip sizing without error");
 
         for (spec, (capacity_key, autosize_key)) in specs.iter().zip([
             ("heating_capacity_w", "autosize_heating"),
@@ -4325,14 +4913,8 @@ mod tests {
         params.insert("autosize_backup".to_string(), json!(true));
         params.insert("fraction_heating_load_served".to_string(), json!(0.4));
         let mut specs = vec![hvac_spec("ASHP Heater", FuelType::Electric, params)];
-        autosize_equipment_capacities(
-            &mut specs,
-            &thermal,
-            &fraction_ctx(),
-            &minimal_building(),
-            ZONE,
-        )
-        .unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &fraction_ctx(), &minimal_building())
+            .unwrap();
 
         let backup_w = read_capacity(&specs[0], "backup_capacity_w");
         let expected = raw_capacity * 0.4 * BACKUP_CAPACITY_FACTOR;
@@ -4546,6 +5128,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -4563,7 +5146,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let backup_w = result
@@ -4614,6 +5197,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -4631,7 +5215,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let backup_w = result
@@ -4686,6 +5270,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -4703,7 +5288,7 @@ mod tests {
         };
         let building = minimal_building();
 
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         // Cooler specs should NOT receive backup_capacity_w.
@@ -5044,7 +5629,7 @@ mod tests {
         };
 
         let mut specs = vec![spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -5126,7 +5711,7 @@ mod tests {
             internal_gains_latent_w: 0.0,
         };
         let mut specs = vec![spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE)
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building)
             .expect("the connected furnace autosizes");
 
         let config = specs[0]
@@ -5171,7 +5756,7 @@ mod tests {
         };
 
         let mut specs = vec![spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         let capacity_w = result
@@ -5254,7 +5839,7 @@ mod tests {
         };
 
         let mut specs = vec![spec];
-        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building, ZONE).unwrap();
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building).unwrap();
 
         let result = &specs[0];
         assert!(
@@ -5692,13 +6277,17 @@ mod tests {
     fn compute_default_internal_gains_includes_lighting_plug_from_floor_area() {
         // When the building has a conditioned floor area, the default internal
         // gains should include occupancy + 5 W/m² lights/plug loads.
-        use hares_input::hpxml::building::{Zone, ZoneType};
+        use hares_input::hpxml::building::Zone;
 
         let mut building = minimal_building();
         building.conditioned_volume_m3 = 180.0; // 150 m² × 2.4 m ceiling
         building.ceiling_height_m = 2.4;
         building.zones = vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(75.0),
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -5708,6 +6297,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }];
 
         let ctx = AutosizeContext {
@@ -5821,6 +6415,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -6195,6 +6790,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -6917,6 +7513,7 @@ mod tests {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         };
         let mut specs = vec![spec];
 
@@ -6946,6 +7543,403 @@ mod tests {
             BTU_PER_HR_PER_W,
             hares_physics::constants::BTU_PER_HR_PER_W,
             "the autosize conversion factor is the physics constant's value"
+        );
+    }
+
+    fn zone_with_area(
+        key: &str,
+        conditioning: hares_types::Conditioning,
+        area_m2: f64,
+    ) -> hares_input::hpxml::building::Zone {
+        hares_input::hpxml::building::Zone {
+            key: hares_types::ZoneKey::from(key),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
+            floor_area_m2: Some(area_m2),
+            volume_m3: Some(area_m2 * 2.5),
+            height_m: Some(2.5),
+            hpxml_location: None,
+            attached_wall_ids: Vec::new(),
+            duct_systems: Vec::new(),
+            vented: false,
+            ventilation_ach: None,
+            ventilation_sla: None,
+        }
+    }
+
+    fn multi_zone_gain_building() -> Building {
+        let mut building = minimal_building();
+        building.conditioned_volume_m3 = 225.0;
+        building.ceiling_height_m = 2.5;
+        building.zones = vec![
+            zone_with_area("living", hares_types::Conditioning::Conditioned, 60.0),
+            zone_with_area("bedroom", hares_types::Conditioning::Conditioned, 30.0),
+            zone_with_area("sunroom", hares_types::Conditioning::Unconditioned, 30.0),
+        ];
+        building
+    }
+
+    #[test]
+    fn multi_zone_whole_building_gains_apportion_by_conditioned_floor_area() {
+        assert!(multi_zone_gain_building().is_multi_zone());
+        let building = multi_zone_gain_building();
+        let ctx = fraction_ctx();
+        let living = compute_zone_internal_gains(&ctx, &building, ZoneId(1)).unwrap();
+        let bedroom = compute_zone_internal_gains(&ctx, &building, ZoneId(2)).unwrap();
+        let whole_sensible = 2.0 * OCCUPANT_SENSIBLE_GAIN_W + 90.0 * 5.0;
+        let whole_latent = 2.0 * OCCUPANT_LATENT_GAIN_W;
+        assert!((living.0 - whole_sensible * 60.0 / 90.0).abs() < 1e-6);
+        assert!((bedroom.0 - whole_sensible * 30.0 / 90.0).abs() < 1e-6);
+        assert!((living.1 - whole_latent * 60.0 / 90.0).abs() < 1e-6);
+        assert!((bedroom.1 - whole_latent * 30.0 / 90.0).abs() < 1e-6);
+        assert!(
+            (living.0 + bedroom.0 - whole_sensible).abs() < 1e-6
+                && (living.1 + bedroom.1 - whole_latent).abs() < 1e-6,
+            "apportioned zone gains must sum to the whole-building design gains, never duplicate them"
+        );
+        let sunroom = compute_zone_internal_gains(&ctx, &building, ZoneId(3));
+        assert!(
+            sunroom.is_err(),
+            "an unconditioned zone must not receive design gains apportionment"
+        );
+    }
+
+    #[test]
+    fn multi_zone_mixed_manual_j_gain_presence_fails_closed() {
+        let mut building = multi_zone_gain_building();
+        let ctx = fraction_ctx();
+        building.space_manual_j_inputs = vec![(
+            hares_types::ZoneKey::from("living"),
+            hares_input::hpxml::building::ManualJDesignInputs {
+                sensible_w: Some(500.0),
+                latent_w: Some(100.0),
+                occupants: Some(2.0),
+            },
+        )];
+        let err = compute_zone_internal_gains(&ctx, &building, ZoneId(1))
+            .expect_err("mixed per-zone Manual J presence must fail closed");
+        let message = err.to_string();
+        assert!(
+            message.contains("Manual J") && message.contains("bedroom"),
+            "the error must name the missing conditioned zone: {message}"
+        );
+
+        building.space_manual_j_inputs.push((
+            hares_types::ZoneKey::from("bedroom"),
+            hares_input::hpxml::building::ManualJDesignInputs {
+                sensible_w: Some(300.0),
+                latent_w: None,
+                occupants: Some(1.0),
+            },
+        ));
+        let err = compute_zone_internal_gains(&ctx, &building, ZoneId(1))
+            .expect_err("incomplete per-zone Manual J fields must fail closed");
+        assert!(
+            err.to_string().contains("consistently"),
+            "the error must explain the inconsistent fields: {err}"
+        );
+    }
+
+    #[test]
+    fn multi_zone_consistent_manual_j_gains_are_used_per_zone() {
+        let mut building = multi_zone_gain_building();
+        let ctx = fraction_ctx();
+        building.space_manual_j_inputs = vec![
+            (
+                hares_types::ZoneKey::from("living"),
+                hares_input::hpxml::building::ManualJDesignInputs {
+                    sensible_w: Some(500.0),
+                    latent_w: Some(100.0),
+                    occupants: Some(2.0),
+                },
+            ),
+            (
+                hares_types::ZoneKey::from("bedroom"),
+                hares_input::hpxml::building::ManualJDesignInputs {
+                    sensible_w: Some(300.0),
+                    latent_w: Some(50.0),
+                    occupants: Some(1.0),
+                },
+            ),
+        ];
+        let living = compute_zone_internal_gains(&ctx, &building, ZoneId(1)).unwrap();
+        let bedroom = compute_zone_internal_gains(&ctx, &building, ZoneId(2)).unwrap();
+        assert!((living.0 - (500.0 + 2.0 * OCCUPANT_SENSIBLE_GAIN_W)).abs() < 1e-6);
+        assert!((living.1 - (100.0 + 2.0 * OCCUPANT_LATENT_GAIN_W)).abs() < 1e-6);
+        assert!((bedroom.0 - (300.0 + OCCUPANT_SENSIBLE_GAIN_W)).abs() < 1e-6);
+        assert!((bedroom.1 - (50.0 + OCCUPANT_LATENT_GAIN_W)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn multi_zone_building_manual_j_inputs_apportion_by_conditioned_floor_area() {
+        let mut building = multi_zone_gain_building();
+        let ctx = fraction_ctx();
+        building.building_manual_j_inputs = hares_input::hpxml::building::ManualJDesignInputs {
+            sensible_w: Some(800.0),
+            latent_w: Some(100.0),
+            occupants: Some(3.0),
+        };
+        let living = compute_zone_internal_gains(&ctx, &building, ZoneId(1)).unwrap();
+        let bedroom = compute_zone_internal_gains(&ctx, &building, ZoneId(2)).unwrap();
+        let total_sensible = 800.0 + 3.0 * OCCUPANT_SENSIBLE_GAIN_W;
+        let total_latent = 100.0 + 3.0 * OCCUPANT_LATENT_GAIN_W;
+        assert!((living.0 - total_sensible * 60.0 / 90.0).abs() < 1e-6);
+        assert!((bedroom.0 - total_sensible * 30.0 / 90.0).abs() < 1e-6);
+        assert!((living.1 - total_latent * 60.0 / 90.0).abs() < 1e-6);
+        assert!((bedroom.1 - total_latent * 30.0 / 90.0).abs() < 1e-6);
+
+        building.building_manual_j_inputs.occupants = None;
+        let err = compute_zone_internal_gains(&ctx, &building, ZoneId(1))
+            .expect_err("partial whole-building Manual J inputs must fail closed");
+        assert!(err.to_string().contains("consistently"));
+    }
+
+    #[test]
+    fn multi_zone_autosize_resolution_reads_a_typed_zone_id() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let building = multi_zone_gain_building();
+        let spec = typed_autosize_spec("Gas Furnace", "autosize_heating", json!({"zone_id": 2}));
+
+        assert_eq!(
+            resolve_autosize_zone_id(&spec, &building, &thermal).unwrap(),
+            ZoneId(2)
+        );
+    }
+
+    #[test]
+    fn multi_zone_autosize_resolution_rejects_conflicting_numeric_zone_ids() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let building = multi_zone_gain_building();
+        let mut spec =
+            typed_autosize_spec("Gas Furnace", "autosize_heating", json!({"zone_id": 2}));
+        spec.parameters.insert("zone_id".to_string(), json!(1));
+
+        let err = resolve_autosize_zone_id(&spec, &building, &thermal)
+            .expect_err("conflicting numeric bindings must fail closed");
+        assert!(
+            err.to_string().contains("conflicting zone bindings"),
+            "the error names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn multi_zone_autosize_resolution_rejects_a_key_that_conflicts_with_zone_id() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let building = multi_zone_gain_building();
+        let mut spec =
+            typed_autosize_spec("Gas Furnace", "autosize_heating", json!({"zone_id": 2}));
+        spec.zone_key = Some(hares_types::ZoneKey::from("living"));
+        spec.parameters.insert("zone_id".to_string(), json!(2));
+
+        let err = resolve_autosize_zone_id(&spec, &building, &thermal)
+            .expect_err("a zone key that conflicts with zone_id must fail closed");
+        assert!(
+            err.to_string().contains("conflicting zone bindings"),
+            "the error names the conflict: {err}"
+        );
+    }
+
+    #[test]
+    fn multi_zone_design_setpoints_read_typed_daily_profiles() {
+        let mut building = multi_zone_gain_building();
+        building.heating_weekday_setpoints_c = Some(vec![21.1; 24]);
+        building.cooling_weekday_setpoints_c = Some(vec![23.9; 24]);
+        let source = |midnight: f64| {
+            serde_json::to_value(hares_types::ScheduleSourceConfig::DailyProfile {
+                weekday: [midnight; 24],
+                weekend: [midnight; 24],
+                month_multipliers: [1.0; 12],
+                max_value: 1.0,
+            })
+            .expect("the setpoint profile serializes")
+        };
+        let spec = typed_autosize_spec(
+            "Gas Furnace",
+            "autosize_heating",
+            json!({
+                "zone_id": 1,
+                "setpoint": {
+                    "heating_setpoint_source": source(18.0),
+                    "cooling_setpoint_source": source(22.0)
+                }
+            }),
+        );
+        let specs = [spec];
+        let spec_zone_ids = [Some(ZoneId(1))];
+
+        assert_eq!(
+            resolve_zone_heating_setpoint_c(&building, ZoneId(1), &specs, &spec_zone_ids),
+            18.0
+        );
+        assert_eq!(
+            resolve_zone_cooling_setpoint_c(&building, ZoneId(1), &specs, &spec_zone_ids),
+            22.0
+        );
+    }
+
+    #[test]
+    fn multi_zone_design_setpoints_use_each_specs_daily_profile() {
+        let mut building = multi_zone_gain_building();
+        building.heating_weekday_setpoints_c = Some(vec![21.1; 24]);
+        building.cooling_weekday_setpoints_c = Some(vec![23.9; 24]);
+        let profile = |midnight: f64| {
+            serde_json::to_value(hares_types::ScheduleSourceConfig::DailyProfile {
+                weekday: [midnight; 24],
+                weekend: [midnight; 24],
+                month_multipliers: [1.0; 12],
+                max_value: 1.0,
+            })
+            .expect("the setpoint profile serializes")
+        };
+        let mut living = hvac_spec("Gas Furnace", FuelType::Gas, Map::new());
+        living.zone_key = Some(hares_types::ZoneKey::from("living"));
+        living
+            .parameters
+            .insert("heating_setpoint_source".to_string(), profile(18.0));
+        living
+            .parameters
+            .insert("cooling_setpoint_source".to_string(), profile(22.0));
+        let mut bedroom = hvac_spec("Gas Furnace", FuelType::Gas, Map::new());
+        bedroom.zone_key = Some(hares_types::ZoneKey::from("bedroom"));
+        bedroom
+            .parameters
+            .insert("heating_setpoint_source".to_string(), profile(24.0));
+        bedroom
+            .parameters
+            .insert("cooling_setpoint_source".to_string(), profile(27.0));
+        let specs = [living, bedroom];
+        let spec_zone_ids = [Some(ZoneId(1)), Some(ZoneId(2))];
+
+        assert_eq!(
+            resolve_zone_heating_setpoint_c(&building, ZoneId(1), &specs, &spec_zone_ids),
+            18.0
+        );
+        assert_eq!(
+            resolve_zone_heating_setpoint_c(&building, ZoneId(2), &specs, &spec_zone_ids),
+            24.0
+        );
+        assert_eq!(
+            resolve_zone_cooling_setpoint_c(&building, ZoneId(1), &specs, &spec_zone_ids),
+            22.0
+        );
+        assert_eq!(
+            resolve_zone_cooling_setpoint_c(&building, ZoneId(2), &specs, &spec_zone_ids),
+            27.0
+        );
+    }
+    #[test]
+    fn single_zone_design_gains_read_space_and_building_manual_j_inputs() {
+        let ctx = fraction_ctx();
+        let mut building = minimal_building();
+        building.zones = vec![zone_with_area(
+            "living",
+            hares_types::Conditioning::Conditioned,
+            100.0,
+        )];
+        assert!(!building.is_multi_zone());
+        let space_inputs = hares_input::hpxml::building::ManualJDesignInputs {
+            sensible_w: Some(500.0),
+            latent_w: Some(100.0),
+            occupants: Some(2.0),
+        };
+        building
+            .space_manual_j_inputs
+            .push((hares_types::ZoneKey::from("living"), space_inputs));
+        let (sensible, latent) = compute_zone_internal_gains(&ctx, &building, ZoneId(1))
+            .expect("single-zone space Manual J gains resolve");
+        assert!((sensible - (500.0 + 2.0 * OCCUPANT_SENSIBLE_GAIN_W)).abs() < 1e-9);
+        assert!((latent - (100.0 + 2.0 * OCCUPANT_LATENT_GAIN_W)).abs() < 1e-9);
+
+        building.space_manual_j_inputs.clear();
+        building.building_manual_j_inputs.sensible_w = Some(700.0);
+        building.building_manual_j_inputs.latent_w = Some(150.0);
+        building.building_manual_j_inputs.occupants = Some(3.0);
+        let (sensible, latent) = compute_zone_internal_gains(&ctx, &building, ZoneId(1))
+            .expect("single-zone building Manual J gains resolve");
+        assert!((sensible - (700.0 + 3.0 * OCCUPANT_SENSIBLE_GAIN_W)).abs() < 1e-9);
+        assert!((latent - (150.0 + 3.0 * OCCUPANT_LATENT_GAIN_W)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn single_zone_manual_j_gains_reach_cooling_capacity() {
+        let env = one_zone_env(26.0, 35.0);
+        let thermal = build_1r1c_solver(&env, 26.0);
+        let mut building = minimal_building();
+        building.building_manual_j_inputs = hares_input::hpxml::building::ManualJDesignInputs {
+            sensible_w: Some(500.0),
+            latent_w: Some(100.0),
+            occupants: Some(0.0),
+        };
+        let ctx = AutosizeContext {
+            design_conditions: Some(DesignConditions {
+                heating_design_db_c: -15.0,
+                cooling_design_db_c: 35.0,
+            }),
+            weather_lat: 39.74,
+            weather_lon: -104.87,
+            weather_elevation_m: 0.0,
+            duct_params: DuctDseParams::default(),
+            internal_gains_w: 0.0,
+            internal_gains_latent_w: 0.0,
+        };
+        let mut spec = hvac_spec("Air Conditioner", FuelType::Electric, Map::new());
+        spec.parameters
+            .insert("autosize_cooling".to_string(), json!(true));
+        spec.parameters
+            .insert("efficiency_seer".to_string(), json!(16.0));
+        let mut specs = [spec];
+        autosize_equipment_capacities(&mut specs, &thermal, &ctx, &building)
+            .expect("the Manual J declaration reaches scalar cooling autosizing");
+
+        let actual = specs[0]
+            .parameters
+            .get("cooling_capacity_w")
+            .and_then(Value::as_f64)
+            .expect("cooling capacity is assigned");
+        let expected = thermal
+            .autosize_design_day_cooling(
+                ZONE,
+                DEFAULT_COOLING_SETPOINT_C,
+                35.0,
+                denver_site(),
+                500.0,
+            )
+            .expect("the expected design-day solve runs")
+            .abs()
+            * COOLING_OVERSIZE_FACTOR;
+        assert!(
+            (actual - expected).abs() <= expected * 1e-9,
+            "the sized capacity must include the declared Manual J gains: actual={actual}, expected={expected}"
+        );
+    }
+
+    #[test]
+    fn design_zone_ids_include_explicitly_sized_hvac_specs() {
+        let env = one_zone_env(20.0, 10.0);
+        let thermal = build_1r1c_solver(&env, 20.0);
+        let building = multi_zone_gain_building();
+        let mut fixed_heat = hvac_spec("Gas Furnace", FuelType::Gas, Map::new());
+        fixed_heat.zone_key = Some(hares_types::ZoneKey::from("living"));
+        let mut fixed_cool = hvac_spec("Air Conditioner", FuelType::Electric, Map::new());
+        fixed_cool.zone_key = Some(hares_types::ZoneKey::from("bedroom"));
+        let mut water_heater = hvac_spec("Gas Water Heater", FuelType::Gas, Map::new());
+        water_heater.zone_key = Some(hares_types::ZoneKey::from("living"));
+        let specs = [fixed_heat, fixed_cool, water_heater];
+        let ids = design_zone_ids_for(&specs, &building, &thermal).expect("bindings resolve");
+        assert_eq!(
+            ids,
+            vec![Some(ZoneId(1)), Some(ZoneId(2)), None],
+            "both explicitly bound HVAC specs supply their design zone regardless of autosize flags"
         );
     }
 }

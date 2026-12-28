@@ -3,7 +3,6 @@
 //! `validate()` and `build()` fail identically on an infeasible input, and
 //! a valid blueprint's read-back equals the built dwelling's.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError};
 
@@ -17,89 +16,21 @@ use std::sync::{Mutex, PoisonError};
 /// the lock for its whole body and the samples read the counter alone.
 static STEP_COUNT_EXCLUSIVITY: Mutex<()> = Mutex::new(());
 
-use chrono::{DateTime, Duration, FixedOffset, TimeZone};
 use hares_core::{
     DwellingBlueprint, DwellingBlueprintBuilder, DwellingConfig, DwellingSettings,
     ResolvedBoundary, ResolvedClock, ResolvedLayer, ResolvedModel,
 };
 use hares_input::Building;
-use hares_input::hpxml::{BoundaryType, ZoneType};
+use hares_input::hpxml::BoundaryType;
 use hares_input::{
-    DefaultsSource, Destination, Frequency, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs,
-    ParsedSchedule, ParsedWeather, ReportSpec, Selection, SimulationConfig, SiteLocationOverride,
-    WeatherInput,
+    DefaultsSource, InputSource, ParsedDefaults, ParsedHpxml, ParsedInputs, ParsedSchedule,
+    ParsedWeather, WeatherInput,
 };
 use hares_output::Catalogue;
 
-fn project_root() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
-}
+mod common;
 
-fn site_offset() -> FixedOffset {
-    FixedOffset::east_opt(-7 * 3600).expect("offset")
-}
-
-fn start_at() -> DateTime<FixedOffset> {
-    site_offset()
-        .with_ymd_and_hms(2023, 1, 1, 0, 0, 0)
-        .single()
-        .expect("start")
-}
-
-fn sim_config(duration_s: i64, step_s: i64) -> SimulationConfig {
-    SimulationConfig {
-        metrics_min_hvac_runtime_fraction: hares_input::DEFAULT_METRICS_MIN_HVAC_RUNTIME_FRACTION,
-        metrics_min_hvac_delivered_j: hares_input::DEFAULT_METRICS_MIN_HVAC_DELIVERED_J,
-        daylight_saving: hares_input::DaylightSavingMode::default(),
-        grid: Default::default(),
-        max_memory_rows: None,
-        scenario_seed: None,
-        schedule_diversity: Default::default(),
-        start_time: start_at(),
-        duration: Duration::seconds(duration_s),
-        time_res: Duration::seconds(step_s),
-        reports: vec![ReportSpec {
-            name: "frame".to_string(),
-            selection: Selection::Verbosity(2),
-            frequency: Frequency::default(),
-            destination: Destination::Memory,
-        }],
-        diagnostics: false,
-        metrics: true,
-        output_chunk_size: 10_000,
-        setpoint_deadband_c: None,
-        master_seed: 0,
-        civil_timezone: None,
-        site_location: SiteLocationOverride::default(),
-        max_consecutive_step_failures: hares_input::DEFAULT_MAX_CONSECUTIVE_STEP_FAILURES,
-        health_policy: hares_input::HealthPolicy::default(),
-        first_hour_interpolation: Default::default(),
-        weather_year: hares_input::WeatherYear::default(),
-        warmup: hares_input::Warmup::Disabled,
-        strict_envelope_lut: false,
-    }
-}
-
-/// The full-year hourly inputs: the gas furnace fixture.
-fn cz2a_config(
-    duration_s: i64,
-    step_s: i64,
-    overrides: Option<serde_json::Value>,
-) -> DwellingConfig {
-    let fixture = project_root().join("tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh");
-    DwellingConfig {
-        hpxml: InputSource::Path(fixture.join("building.xml")),
-        schedule: Some(InputSource::Path(fixture.join("schedule.csv"))),
-        weather: WeatherInput::Path(fixture.join("weather.epw")),
-        defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
-        settings: DwellingSettings {
-            sim_config: sim_config(duration_s, step_s),
-            overrides,
-            bldg_id: 1,
-            patches: None,
-        },
-    }
-}
+use common::{cz2a_config, project_root, sim_config};
 
 /// An override that sets the furnace's AFUE to 1.33, outside [0, 1].
 fn afue_above_one_config() -> DwellingConfig {
@@ -425,7 +356,7 @@ fn a_non_exterior_window_overhang_warns_once_and_resolves_to_none() {
             "Window1 must declare an overhang, or the drop is vacuous"
         );
         let index = window1_index(building);
-        building.boundaries[index].exterior_zone = Some(ZoneType::Attic);
+        building.boundaries[index].exterior = hares_types::ZoneRef::modelled("attic");
         index
     });
 
@@ -600,6 +531,7 @@ fn validate_exposes_connected_device_controller_metadata() {
         ),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config(3600, 900), None, 1, None),
+        zone_manifest: None,
     };
     let blueprint = DwellingBlueprint::from_config(config.clone()).expect("the blueprint builds");
     let model = blueprint.validate().expect("the blueprint validates");

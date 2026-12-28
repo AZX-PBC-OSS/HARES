@@ -63,6 +63,7 @@ fn cz5a_config(master_seed: u64, warmup: bool) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

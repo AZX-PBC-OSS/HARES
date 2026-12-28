@@ -40,6 +40,61 @@ use crate::resolved::ResolvedEquipment;
 use super::conversions;
 use super::{Dwelling, Result};
 
+/// Materialize a live spec's canonical zone key on the numeric payload that
+/// equipment construction and zone-capacitance setup read.
+fn bind_live_spec_zone(spec: &mut EquipmentSpec, building: &hares_input::Building) -> Result<()> {
+    let Some(zone_key) = spec.zone_key.clone() else {
+        return Ok(());
+    };
+    let zone_index = building.zone_index_by_key(&zone_key).ok_or_else(|| {
+        HaresError::Dwelling(format!(
+            "equipment '{}' references unknown zone '{}'",
+            spec.effective_instance_name(),
+            zone_key
+        ))
+    })?;
+    let zone_id = u16::try_from(zone_index + 1).map_err(|_| {
+        HaresError::Dwelling(format!("zone '{}' exceeds the u16 zone range", zone_key))
+    })?;
+    let raw_zone = spec
+        .parameters
+        .get("zone_id")
+        .map(|value| {
+            let raw = value.as_f64().filter(|raw| {
+                raw.is_finite() && raw.fract() == 0.0 && (1.0..=f64::from(u16::MAX)).contains(raw)
+            });
+            raw.map(|raw| ZoneId(raw as u16)).ok_or_else(|| {
+                HaresError::Dwelling(format!(
+                    "equipment '{}' has invalid zone_id {}; expected an integer in 1..={}",
+                    spec.effective_instance_name(),
+                    value,
+                    u16::MAX
+                ))
+            })
+        })
+        .transpose()?;
+    let typed_zone = spec
+        .typed_config
+        .as_ref()
+        .map(hares_equipment::EquipmentConfig::zone_id)
+        .transpose()?
+        .flatten();
+    if let Some(existing) = [raw_zone, typed_zone]
+        .into_iter()
+        .flatten()
+        .find(|existing| existing.0 != zone_id)
+    {
+        return Err(HaresError::Dwelling(format!(
+            "equipment '{}' has conflicting zone bindings: zone_key '{}' resolves to zone {}, but zone_id is {}",
+            spec.effective_instance_name(),
+            zone_key,
+            zone_id,
+            existing.0
+        )));
+    }
+    super::blueprint::bind_spec_zone(spec, zone_id, &zone_key)
+}
+
 fn wet_appliance_class(name: &str) -> Option<&'static str> {
     ["Clothes Washer", "Dishwasher"]
         .into_iter()
@@ -761,6 +816,7 @@ impl Dwelling {
             hvac_sequence_rank: None,
             hvac_cooling_sequence_rank: None,
             hvac_is_backup: false,
+            zone_key: None,
         }
     }
 
@@ -1235,6 +1291,8 @@ impl Dwelling {
 
         conversions::apply_spec_bag_to_typed_config(&mut spec)
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        bind_live_spec_zone(&mut spec, &bp.building)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
         if spec.zip_params.is_none()
             && spec
                 .typed_config
@@ -1269,7 +1327,6 @@ impl Dwelling {
                 &mut staged_warnings,
             )
         })?;
-        let indoor_zone = self.thermal_solver.config().indoor_zone_id;
         let autosize_ctx = super::autosize::AutosizeContext {
             design_conditions: bp.design_conditions,
             weather_lat: bp.site_location.latitude_deg,
@@ -1297,15 +1354,39 @@ impl Dwelling {
             None
         };
         let thermal_for_autosize = state_reset_thermal.as_ref().unwrap_or(&self.thermal_solver);
+        // The simultaneous design-day solve needs every zone-bound HVAC
+        // spec, including explicitly sized survivors whose control profiles
+        // determine their zones' design targets. Only the incoming spec is
+        // autosized: surviving specs already had their autosize flags
+        // consumed during assembly. Keep roster order and exclude the
+        // replacement target, matching a fresh blueprint composition.
+        let mut autosize_specs = if super::autosize::needs_hvac_autosize(&spec) {
+            self.equipment
+                .iter()
+                .filter(|equipment| {
+                    replace_name.is_none_or(|target| target != equipment.descriptor().name)
+                })
+                .filter_map(|equipment| {
+                    self.live_equipment_specs
+                        .get(&equipment.descriptor().name)
+                        .cloned()
+                })
+                .collect::<Vec<_>>()
+        } else {
+            Vec::new()
+        };
+        autosize_specs.push(spec);
         super::autosize::autosize_equipment_capacities(
-            std::slice::from_mut(&mut spec),
+            &mut autosize_specs,
             thermal_for_autosize,
             &autosize_ctx,
             &bp.building,
-            indoor_zone,
             &override_root,
         )
         .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
+        spec = autosize_specs
+            .pop()
+            .expect("the incoming equipment spec is appended before autosizing");
 
         let n_bedrooms =
             hares_input::hpxml::extract_bedroom_count(&bp.building, bp.settings.patches.as_ref())
@@ -1513,7 +1594,8 @@ impl Dwelling {
         let zone_capacitances = self
             .zone_capacitances_j_per_k()
             .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
-        let zone_map = super::zone_role_map(&bp.building);
+        let zone_map = super::zone_role_map(&bp.building)
+            .map_err(|err| reject_live_spec(err, None, &mut staged_warnings))?;
 
         merged_cfg.bldg_id = self.bldg_id;
         let registry = EquipmentRegistry::new();
@@ -1569,13 +1651,14 @@ impl Dwelling {
             }
             merged_cfg.rng_stream = Some(stream);
         }
-        let zone_id = merged_cfg
-            .zone_id()
-            .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?
-            .or_else(|| zone_map.get(hares_types::ZoneRole::Indoor));
-        if let Some(zone_id) = zone_id
-            && let Some(&cap) = zone_capacitances.get(&zone_id)
-        {
+        let zone_capacitance = super::equipment_zone_capacitance_j_per_k(
+            &merged_cfg,
+            &eq.descriptor().end_use,
+            &zone_map,
+            &zone_capacitances,
+        )
+        .map_err(|err| reject_live_spec(err, Some(eq.as_mut()), &mut staged_warnings))?;
+        if let Some(cap) = zone_capacitance {
             merged_cfg.zone_capacitance_j_per_k = cap;
         }
         // A PV-owning candidate (standalone PV or a hybrid battery's DC array)
@@ -1663,7 +1746,7 @@ impl Dwelling {
                 &mut staged_warnings,
             ));
         }
-        if let Err(err) = self.validate_candidate_ports(eq.as_ref()) {
+        if let Err(err) = self.validate_candidate_ports(eq.as_ref(), replace_name) {
             return Err(reject_live_spec(
                 err,
                 Some(eq.as_mut()),

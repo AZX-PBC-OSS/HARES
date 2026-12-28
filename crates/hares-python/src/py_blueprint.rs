@@ -39,7 +39,7 @@ impl PyDwellingBlueprint {
     /// or parsed handles. A handle is shared: its parse is used as is, a
     /// path is parsed here.
     #[classmethod]
-    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, natural_ventilation = None, **unexpected))]
+    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, zone_manifest = None, natural_ventilation = None, **unexpected))]
     // PyO3 #[classmethod] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     pub fn from_hpxml(
@@ -51,6 +51,7 @@ impl PyDwellingBlueprint {
         bldg_id: i64,
         defaults: Option<&Bound<'_, PyAny>>,
         overrides: Option<&Bound<'_, PyDict>>,
+        zone_manifest: Option<&Bound<'_, PyAny>>,
         natural_ventilation: Option<PyNaturalVentilationConfig>,
         unexpected: Option<&Bound<'_, PyDict>>,
     ) -> PyResult<Self> {
@@ -67,6 +68,7 @@ impl PyDwellingBlueprint {
                 config,
                 bldg_id,
                 overrides,
+                zone_manifest: crate::py_inputs::zone_manifest_arg(zone_manifest)?,
                 unexpected,
             })?;
         apply_natural_ventilation_override(&mut config, natural_ventilation.as_ref())?;
@@ -326,6 +328,10 @@ pub(crate) fn builder_inputs(
         defaults_handle,
         inputs.generation,
     )?;
+    if let Some(source) = &inputs.zone_manifest {
+        let manifest = hares_input::parse_zone_manifest(source, "the zone manifest")?;
+        parsed = parsed.with_zone_manifest(&manifest)?;
+    }
     // The HPXML and schedule handles re-read their sources for the record
     // digests, so records are computed only when those are sources (a
     // handle there may outlive its file). The weather handle carries the

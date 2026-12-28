@@ -1565,6 +1565,7 @@ mod control_domain_tests {
                 domain_id: SCHEDULE_DOMAIN_ID,
                 zone_temperatures_c: Vec::new(),
                 custom_payload: Some(vec![0.0, *draw_kg_s]),
+                interzone_exchanges: Vec::new(),
             });
             env.current_time = chrono::FixedOffset::east_opt(0)
                 .expect("UTC offset")

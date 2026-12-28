@@ -7,7 +7,7 @@ use std::time::Duration as StdDuration;
 use chrono::Duration;
 use chrono::{DateTime, Datelike, FixedOffset, NaiveDateTime, Timelike};
 use hares_input::forcing::{ForcingKey, ForcingRow, ForcingTable};
-use hares_input::hpxml::building::{Boundary, BoundaryType, ZoneType};
+use hares_input::hpxml::building::{Boundary, BoundaryType};
 use hares_input::{
     Building, GridServiceConfig, ParsedWeather, PressureSource, ScheduleTimeSeries,
     ScheduleTimestampOrigin, SiteLocation, WeatherAddressing, WeatherInput, WeatherMeta,
@@ -728,7 +728,7 @@ pub(crate) fn effective_overhang(
     if boundary.boundary_type != BoundaryType::Window {
         return None;
     }
-    if boundary.exterior_zone != Some(ZoneType::Outdoor) {
+    if boundary.exterior != hares_types::ZoneRef::Outdoor {
         return None;
     }
     let tilt_deg = boundary.tilt_deg.unwrap_or(90.0);
@@ -1288,7 +1288,7 @@ impl EnvironmentManager {
         let zone_types = building
             .zones
             .iter()
-            .map(|zone| zone.zone_type.clone())
+            .map(hares_input::hpxml::Zone::derived_zone_type)
             .collect();
         // The schedule rows' expansion: an upsample resample holds the
         // source-resolution rows (each standing for `factor` sim steps)
@@ -1306,8 +1306,11 @@ impl EnvironmentManager {
         // per-sub-step flag the materialised rows carried.
         let unavailable_flags = unavailable_period_flags(building, &schedule);
         let conditioned_zone = building
-            .conditioned_zone_index()?
-            .map(|idx| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
+            .zones
+            .iter()
+            .enumerate()
+            .find(|(_, zone)| zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned())
+            .map(|(idx, _)| ZoneId(u16::try_from(idx + 1).unwrap_or(u16::MAX)));
         let surfaces = build_surface_geometry(building)?;
         let envelope_surface_count = surfaces.len();
         let roof_surface_ids = building
@@ -2588,7 +2591,7 @@ fn build_surface_geometry(
             let (azimuth_deg, omni_directional) = match boundary.azimuth_deg {
                 Some(az) => (az, false),
                 None => {
-                    let is_exterior = matches!(boundary.exterior_zone, Some(ZoneType::Outdoor));
+                    let is_exterior = boundary.exterior == hares_types::ZoneRef::Outdoor;
                     match (&boundary.boundary_type, is_exterior) {
                         (BoundaryType::Window, _) | (BoundaryType::Skylight, _) => {
                             return Err(EnvironmentManagerError::MissingAzimuth {
@@ -2669,20 +2672,16 @@ fn initial_zones(
     initial_rng: Option<ChaCha8Rng>,
     setpoint_deadband_c: Option<f64>,
 ) -> Result<Vec<ZoneState>, EnvironmentManagerError> {
-    let default_temp = determine_initial_indoor_temp_c(
-        building,
-        outdoor_temp_c,
-        start_time.hour() as usize,
-        matches!(
-            start_time.weekday(),
-            chrono::Weekday::Sat | chrono::Weekday::Sun
-        ),
-        initial_rng,
-        setpoint_deadband_c,
-    );
     if building.zones.is_empty() {
         return Err(EnvironmentManagerError::NoZones);
     }
+    let is_weekend = matches!(
+        start_time.weekday(),
+        chrono::Weekday::Sat | chrono::Weekday::Sun
+    );
+    let start_hour = start_time.hour() as usize;
+    let multi_zone = building.is_multi_zone();
+    let mut initial_rng = initial_rng;
 
     let zones: Vec<ZoneState> = building
         .zones
@@ -2690,13 +2689,27 @@ fn initial_zones(
         .enumerate()
         .map(
             |(idx, zone)| -> Result<ZoneState, EnvironmentManagerError> {
-                use hares_input::hpxml::ZoneType;
-                // Conditioned zones start near the active HVAC setpoint.
-                // Foundation zones start at ground temperature.
-                // Other unconditioned zones (attic, garage) start at outdoor temp.
-                let temp = match zone.zone_type {
-                    ZoneType::Conditioned => default_temp,
-                    ZoneType::Foundation => ground_temp_c,
+                // Conditioned indoor zones start near their own HVAC setpoint;
+                // the multi-zone path also pins other conditioned non-foundation
+                // kinds. Draws follow canonical zone order so one conditioned
+                // zone takes the identical first draw as the legacy path.
+                // Foundations start at ground temperature and unconditioned
+                // zones at outdoor temperature.
+                let temp = match (zone.kind, zone.conditioning) {
+                    (hares_types::SpaceKind::Foundation, _) => ground_temp_c,
+                    (kind, hares_types::Conditioning::Conditioned)
+                        if kind == hares_types::SpaceKind::Indoor || multi_zone =>
+                    {
+                        determine_initial_conditioned_temp_c(
+                            building,
+                            Some(zone),
+                            outdoor_temp_c,
+                            start_hour,
+                            is_weekend,
+                            &mut initial_rng,
+                            setpoint_deadband_c,
+                        )
+                    }
                     _ => outdoor_temp_c,
                 };
                 let volume_m3 = zone
@@ -2704,7 +2717,7 @@ fn initial_zones(
                     .filter(|v| v.is_finite() && *v > 0.0)
                     .ok_or_else(|| EnvironmentManagerError::ZoneVolume {
                         zone_idx: idx,
-                        zone_type: format!("{:?}", zone.zone_type),
+                        zone_type: format!("{:?}", zone.kind),
                         volume_m3: zone.volume_m3,
                     })?;
                 Ok(ZoneState {
@@ -2733,7 +2746,9 @@ fn initial_zones(
         if !has_setpoints {
             for (idx, zone_state) in zones.iter().enumerate() {
                 let zone = &building.zones[idx];
-                if matches!(zone.zone_type, hares_input::hpxml::ZoneType::Conditioned) {
+                if zone.kind == hares_types::SpaceKind::Indoor
+                    && zone.conditioning == hares_types::Conditioning::Conditioned
+                {
                     let delta = (zone_state.temperature_c - outdoor_temp_c).abs();
                     assert!(
                         delta <= 5.0,
@@ -2760,12 +2775,38 @@ fn initial_zones(
 /// - No setpoints available → outdoor temperature (free-float zone)
 ///
 /// `start_hour` must be in `[0, 23]` (e.g. from `chrono::DateTime::hour()`).
+#[cfg(test)]
 fn determine_initial_indoor_temp_c(
     building: &Building,
     outdoor_temp_c: f64,
     start_hour: usize,
     is_weekend: bool,
-    mut initial_rng: Option<ChaCha8Rng>,
+    initial_rng: Option<ChaCha8Rng>,
+    setpoint_deadband_c: Option<f64>,
+) -> f64 {
+    let mut rng = initial_rng;
+    determine_initial_conditioned_temp_c(
+        building,
+        None,
+        outdoor_temp_c,
+        start_hour,
+        is_weekend,
+        &mut rng,
+        setpoint_deadband_c,
+    )
+}
+
+/// Initializes one conditioned zone from its own declared setpoints when it
+/// carries them, falling back to the building's start-hour profile otherwise.
+/// The shared RNG draws once per conditioned zone in canonical zone order, so
+/// the single-conditioned-zone path consumes exactly the same first draw.
+fn determine_initial_conditioned_temp_c(
+    building: &Building,
+    zone: Option<&hares_input::hpxml::Zone>,
+    outdoor_temp_c: f64,
+    start_hour: usize,
+    is_weekend: bool,
+    initial_rng: &mut Option<ChaCha8Rng>,
     setpoint_deadband_c: Option<f64>,
 ) -> f64 {
     debug_assert!(start_hour <= 23, "start_hour out of range: {start_hour}");
@@ -2776,7 +2817,7 @@ fn determine_initial_indoor_temp_c(
     // comfort start, it is the off-state leaking into the initial condition.
     let comfort_setpoint =
         |sp: Option<f64>, disabled: f64| -> Option<f64> { sp.filter(|&value| value != disabled) };
-    let (heating_sp, cooling_sp) = if is_weekend {
+    let profile = if is_weekend {
         (
             comfort_setpoint(
                 building
@@ -2835,6 +2876,14 @@ fn determine_initial_indoor_temp_c(
             ),
         )
     };
+    let heating_sp = zone
+        .and_then(|zone| zone.heating_setpoint_c)
+        .map(|value| comfort_setpoint(Some(value), HEATING_DISABLED_SETPOINT_C))
+        .unwrap_or(profile.0);
+    let cooling_sp = zone
+        .and_then(|zone| zone.cooling_setpoint_c)
+        .map(|value| comfort_setpoint(Some(value), COOLING_DISABLED_SETPOINT_C))
+        .unwrap_or(profile.1);
 
     let deadband_c = setpoint_deadband_c.unwrap_or(DEFAULT_SETPOINT_DEADBAND_C);
 
@@ -2861,12 +2910,10 @@ fn determine_initial_indoor_temp_c(
                 } else {
                     c
                 }
+            } else if let Some(rng) = initial_rng.as_mut() {
+                select_with_noise(h, rng)
             } else {
-                if let Some(rng) = initial_rng.as_mut() {
-                    select_with_noise(h, rng)
-                } else {
-                    h
-                }
+                h
             }
         }
         (Some(h), None) => {
@@ -3049,7 +3096,7 @@ mod tests {
     use hares_input::WeatherDstDates;
     use hares_input::WeatherYear;
     use hares_input::hpxml::building::XmlNode;
-    use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone, ZoneType};
+    use hares_input::hpxml::{Boundary, BoundaryType, Site, Window, Zone};
     use hares_input::schedule::ScheduleColumn;
     use hares_physics::psychrometrics::wet_bulb_from_humidity_ratio;
     use std::collections::HashMap;
@@ -4235,7 +4282,11 @@ mod tests {
                 dst_window: None,
             },
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(100.0),
                 volume_m3: Some(244.0),
                 attached_wall_ids: vec![],
@@ -4245,6 +4296,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![
                 Boundary {
@@ -4254,8 +4310,8 @@ mod tests {
                     azimuth_deg: Some(180.0),
                     assembly_r_value_m2_k_w: None,
                     r_value_layers_m2_k_w: vec![],
-                    interior_zone: Some(ZoneType::Conditioned),
-                    exterior_zone: Some(ZoneType::Outdoor),
+                    interior: hares_types::ZoneRef::modelled("conditioned"),
+                    exterior: hares_types::ZoneRef::Outdoor,
                     material_layers: vec![],
                     construction_type: None,
                     finish_type: None,
@@ -4267,6 +4323,7 @@ mod tests {
                     framing_factor: None,
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -4282,8 +4339,8 @@ mod tests {
                     azimuth_deg: Some(0.0),
                     assembly_r_value_m2_k_w: None,
                     r_value_layers_m2_k_w: vec![],
-                    interior_zone: Some(ZoneType::Conditioned),
-                    exterior_zone: Some(ZoneType::Outdoor),
+                    interior: hares_types::ZoneRef::modelled("conditioned"),
+                    exterior: hares_types::ZoneRef::Outdoor,
                     material_layers: vec![],
                     construction_type: None,
                     finish_type: None,
@@ -4295,6 +4352,7 @@ mod tests {
                     framing_factor: None,
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -4345,6 +4403,11 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -4377,7 +4440,11 @@ mod tests {
     fn building_with_missing_attic_volume() -> Building {
         let mut b = building(Some(21.0));
         b.zones.push(Zone {
-            zone_type: ZoneType::Attic,
+            key: hares_types::ZoneKey::from("attic"),
+            kind: hares_types::SpaceKind::Attic,
+            conditioning: hares_types::Conditioning::Unconditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(100.0),
             volume_m3: None,
             attached_wall_ids: vec![],
@@ -4387,6 +4454,11 @@ mod tests {
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         });
         b
     }
@@ -4395,7 +4467,11 @@ mod tests {
         let mut b = building(Some(21.0));
         b.zones = vec![
             Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(100.0),
                 volume_m3: Some(250.0),
                 attached_wall_ids: vec![],
@@ -4405,9 +4481,18 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
             Zone {
-                zone_type: ZoneType::Foundation,
+                key: hares_types::ZoneKey::from("foundation"),
+                kind: hares_types::SpaceKind::Foundation,
+                conditioning: hares_types::Conditioning::Unconditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(50.0),
                 volume_m3: Some(120.0),
                 attached_wall_ids: vec![],
@@ -4417,9 +4502,18 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
             Zone {
-                zone_type: ZoneType::Garage,
+                key: hares_types::ZoneKey::from("garage"),
+                kind: hares_types::SpaceKind::Garage,
+                conditioning: hares_types::Conditioning::Unconditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: Some(40.0),
                 volume_m3: Some(90.0),
                 attached_wall_ids: vec![],
@@ -4429,6 +4523,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             },
         ];
         b
@@ -4542,7 +4641,7 @@ mod tests {
     fn ambient_placements_needing_the_conditioned_zone_are_rejected_without_one() {
         let mut b = building_with_conditioned_foundation_and_garage();
         b.zones
-            .retain(|zone| zone.zone_type != ZoneType::Conditioned);
+            .retain(|zone| !(zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned()));
         let (mut manager, _) = ambient_test_manager(&b);
         for location in [
             AmbientLocation::OtherHeatedSpace,
@@ -4615,16 +4714,16 @@ mod tests {
         );
     }
 
-    /// HARES models one conditioned zone per dwelling unit (as OS-HPXML
-    /// does); a building declaring two is rejected rather than resolving
-    /// the conditioned zone to whichever comes first.
+    /// A multi-zone building declares several conditioned indoor zones and
+    /// constructs an environment with one zone state per modelled zone.
     #[test]
-    fn manager_rejects_more_than_one_conditioned_zone() {
+    fn manager_accepts_more_than_one_conditioned_zone() {
         let mut b = building(Some(21.0));
-        let second = b.zones[0].clone();
+        let mut second = b.zones[0].clone();
+        second.key = hares_types::ZoneKey::from("second");
         b.zones.push(second);
         let start = utc_offset().with_ymd_and_hms(2023, 1, 1, 0, 0, 0).unwrap();
-        let err = EnvironmentManager::new(
+        let mut manager = EnvironmentManager::new(
             weather_series(),
             schedule_series(),
             &b,
@@ -4632,11 +4731,10 @@ mod tests {
             start,
             None,
         )
-        .expect_err("two conditioned zones must fail construction");
-        assert!(
-            err.to_string().contains("conditioned"),
-            "the error must say why, got: {err}"
-        );
+        .expect("two conditioned zones construct a multi-zone environment");
+        let clock = SimClock::new(start, Duration::seconds(3600), Duration::hours(1));
+        let env = manager.update(&clock, &[]).expect("initial update");
+        assert_eq!(env.zones.len(), 2);
     }
 
     /// A building with no zones has nothing to simulate: construction fails
@@ -7610,8 +7708,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7623,6 +7721,7 @@ mod tests {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -7690,8 +7789,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7703,6 +7802,7 @@ mod tests {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -7746,8 +7846,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Conditioned), // interior surface
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::modelled("conditioned"), // interior surface
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7759,6 +7859,7 @@ mod tests {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -7804,8 +7905,8 @@ mod tests {
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: None,
                 r_value_layers_m2_k_w: vec![],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ZoneType::Outdoor),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: hares_types::ZoneRef::Outdoor,
                 material_layers: vec![],
                 construction_type: None,
                 finish_type: None,
@@ -7817,6 +7918,7 @@ mod tests {
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,

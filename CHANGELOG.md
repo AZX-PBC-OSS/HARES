@@ -13,6 +13,59 @@ Every callable, class and keyword added to, changed in or removed from
 `hares._hares` since `ebdb1a17`, each removed or renamed one with its
 replacement, plus the user-visible behavior changes in the same surfaces.
 
+- Changed: multi-zone `metrics_from_table` requires every modelled zone's
+  `Temperature - {label} (C)` column (report verbosity 2+) and, for each
+  conditioned zone with a declared setpoint axis, at least one scheduled or
+  runtime setpoint column for that axis (all per-zone setpoint columns are
+  emitted from verbosity 7); missing required columns raise
+  `HaresSimulationError` naming the zone, label, and minimum verbosity.
+  `rows_with_partial_setpoint_data_fraction` now aggregates every scored
+  setpoint chain/axis once per row and is `None` when no scored setpoint
+  surface is configured. `ZoneMetrics.__repr__` formats optional metrics as
+  Python floats or `None`. A manifest zone may declare
+  `conditioning = "conditioned"` only when its kind is `indoor`; conditioned
+  attic, garage, or foundation manifest zones are rejected at validation.
+
+- Added: multi-zone conditioned spaces and floating unconditioned indoor
+  rooms. HPXML v4.2 `<Zones>/<Spaces>` declarations and the shared canonical
+  `ZoneManifest` sidecar (`schema_version = 1`) declare multiple modelled
+  zones, multi-layer inter-zone partitions, Brown and Solvason doorway
+  buoyancy mixing with the sharp-edged `C_D = 0.60` coefficient, per-zone
+  simultaneous design-day HVAC autosizing, and explicit per-zone HVAC,
+  occupancy, load, and ventilation bindings that fail closed when ambiguous or
+  missing. Inter-zone partitions keep their full reduced multi-layer RC stack
+  with dual-face convection, longwave, solar, TARP, and diagnostic wiring and
+  never take the same-zone adiabatic party-surface cut; floating unconditioned
+  indoor rooms participate in interior exchange without claiming a conditioned
+  role. Doorway mixing composes exactly with the full-column Woodbury thermal
+  operator and the simultaneous moisture M-matrix solve, and the joint
+  `K x K` ideal-HVAC solve reuses the step factorization for every
+  conditioned zone target. Per-zone outputs and `ZoneMetrics` (with
+  `worst_zone_unmet_load_hours`, area-weighted summaries, and floating-zone
+  exclusion) describe each zone by canonical key; Kiva 2D ground domains are
+  planned per connected foundation group under multi-zone routing while
+  programmatic `Floor` boundaries and BESTEST keep the legacy driver.
+  `THERMAL_SNAPSHOT_SCHEMA_VERSION` moves from `10` to `11` and
+  `CHECKPOINT_VERSION` from `41` to `42` to persist sorted doorway mixing
+  records, per-zone mechanical ventilation flows, the live ventilation
+  roster's shared balance and direction, and the per-zone metrics plan and
+  accumulators, with the pinned schema digest re-pinned and fuzz checkpoint
+  seeds refreshed.
+  Multi-zone ventilation fans obey one fan per zone, one shared
+  balance/direction/recovery configuration, and at most one heat-recovery fan
+  at assembly and on live equipment add or replacement (the evicted fan is
+  excluded from the surviving roster). Live fan additions, removals, and
+  replacements atomically reconcile per-zone flow and shared recovery state,
+  updating the affected full-column couplings in place without
+  re-discretizing the recovery-independent scheduled-flow variants. Variants
+  bake the unrecovered conductance basis once, and recovery effectiveness
+  rides the coupling, so live bypass or defrost derating stays consistent
+  with a freshly constructed solver and with snapshot restore.
+  `HARESFS\0 ENVELOPE_VERSION` stays `3` and no additional per-equipment
+  checkpoint version changes for multi-zone state. Single-zone inputs keep
+  the legacy scalar solver path; their Python step keys follow the label
+  migration recorded below.
+
 - Added: an explicit, opt-in EnergyPlus-parity Kiva soil capacity mode through
   `overrides["envelope"]["soil_capacity_mode"] = "energyplus_parity"` (default
   `"physical_hpxml"`). It overrides only the soil volumetric heat capacity to
@@ -30,6 +83,30 @@ replacement, plus the user-visible behavior changes in the same surfaces.
 - Changed: replay `overrides.json` loading rejects duplicate object keys at
   every depth, reporting the offending key instead of silently keeping the
   last value.
+
+- Fixed: Python step dictionaries now key zone temperatures by the canonical
+  ZoneMap label (`Temperature - Indoor (C)`, `Temperature - Attic (C)`, or a
+  multi-zone unique display name/canonical key) instead of the dead
+  `zone_id.0 == 0` branch that emitted `Temperature - Zone_1 (C)` for the
+  first zone. `Dwelling.step()`, the batch step, and `SteppableFleet.step()`
+  share one dwelling-owned label cache, so Python and Rust output labels
+  agree. Callers reading `Temperature - Zone_1 (C)` must read
+  `Temperature - Indoor (C)`, and a legacy attic zone's former
+  `Temperature - Zone_2 (C)` key must read `Temperature - Attic (C)`.
+
+- Added: Python multi-zone configuration and read-back.
+  `DwellingConfig`, `Dwelling.from_hpxml`, and
+  `DwellingBlueprint.from_hpxml` accept `zone_manifest` as a file path,
+  inline TOML/JSON string, or `ZoneManifestDict` mapping normalized through
+  the canonical `ZoneManifest` schema, and `DwellingConfig.zone_manifest`
+  reports its retained source. `Dwelling.zones` returns `ZoneInfoDict`
+  entries with each zone's id, key, display name, kind, conditioning, floor
+  area, volume, and primary legacy alias;
+  `RunMetrics.zone_metrics` and `RunMetrics.worst_zone_unmet_load_hours`
+  expose per-zone and summary comfort metrics as typed `ZoneMetrics`
+  objects, and `FleetResult.zone_metrics` nests them by building id and zone
+  key without altering the fleet tables. Duplicate building ids carrying
+  metrics fail that read-back rather than overwriting one home's records.
 
 - Changed: Python equipment wrappers reject Python `bool` for integer ID
   keywords (`zone_id`, `electrical_bus_id`, `backed_buses` elements, and

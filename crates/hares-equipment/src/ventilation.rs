@@ -116,7 +116,41 @@ pub struct VentilationConfig {
     pub hours_in_operation: Option<f64>,
 }
 
+/// The solver-wide balance, mechanical direction, and rated recovery
+/// efficiencies a ventilation device declares and shared multi-zone fan
+/// roster validation compares.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VentilationRosterPhysics {
+    /// Whether the system exchanges supply and exhaust air in balance.
+    pub balanced: bool,
+    /// The mechanical supply/exhaust direction the duct model classifies.
+    pub direction: hares_physics::duct_model::MechanicalVentilationDirection,
+    /// Rated sensible heat-recovery effectiveness after no-core normalization.
+    pub sensible_recovery_efficiency: f64,
+    /// Rated latent heat-recovery effectiveness after no-core normalization.
+    pub latent_recovery_efficiency: f64,
+}
+
 impl VentilationConfig {
+    /// Resolve the ventilation roster physics this configuration declares.
+    ///
+    /// Recovery efficiencies are normalized to the fields the runtime unit
+    /// actually applies: no-recovery types report zero, an HRV reports its
+    /// sensible effectiveness (defaulting as the unit does), and an ERV
+    /// additionally reports its latent effectiveness. Invalid type spellings
+    /// fall back to the runtime constructor's HRV default and are rejected at
+    /// equipment init.
+    #[must_use]
+    pub fn roster_physics(&self) -> VentilationRosterPhysics {
+        let ventilation_type = parse_ventilation_type(self.ventilation_type.as_deref())
+            .unwrap_or(VentilationType::Hrv);
+        let mut physics =
+            ventilation_type.roster_physics(self.sensible_effectiveness, self.latent_effectiveness);
+        physics.balanced = self.resolved_balanced();
+        physics.direction = self.resolved_mechanical_direction();
+        physics
+    }
+
     /// The balance the envelope's recovery gate reads: the field when
     /// set, else the ventilation type's own balance (a balanced fan, an
     /// HRV, or an ERV exchanges supply and exhaust; an exhaust or supply
@@ -450,6 +484,56 @@ impl VentilationType {
     }
 }
 
+impl VentilationType {
+    /// Build the roster physics for this unit type from configured
+    /// effectiveness values, using the same defaults the runtime initializer
+    /// resolves. No-recovery types report zero recovery because the runtime
+    /// effectiveness derivation never applies one.
+    fn roster_physics(
+        self,
+        sensible_effectiveness: Option<f64>,
+        latent_effectiveness: Option<f64>,
+    ) -> VentilationRosterPhysics {
+        let (balanced, direction) = match self {
+            VentilationType::ExhaustFan => (
+                false,
+                hares_physics::duct_model::MechanicalVentilationDirection::Exhaust,
+            ),
+            VentilationType::SupplyFan => (
+                false,
+                hares_physics::duct_model::MechanicalVentilationDirection::Supply,
+            ),
+            VentilationType::Balanced | VentilationType::Hrv | VentilationType::Erv => (
+                true,
+                hares_physics::duct_model::MechanicalVentilationDirection::Balanced,
+            ),
+        };
+        let sensible_recovery_efficiency = match self {
+            VentilationType::Hrv | VentilationType::Erv => sensible_effectiveness
+                .unwrap_or(DEFAULT_SENSIBLE_EFFECTIVENESS)
+                .clamp(0.0, 1.0),
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced => 0.0,
+        };
+        let latent_recovery_efficiency = match self {
+            VentilationType::Erv => latent_effectiveness
+                .unwrap_or(DEFAULT_LATENT_EFFECTIVENESS)
+                .clamp(0.0, 1.0),
+            VentilationType::ExhaustFan
+            | VentilationType::SupplyFan
+            | VentilationType::Balanced
+            | VentilationType::Hrv => 0.0,
+        };
+        VentilationRosterPhysics {
+            balanced,
+            direction,
+            sensible_recovery_efficiency,
+            latent_recovery_efficiency,
+        }
+    }
+}
+
 /// A validated, allocation-free economizer bypass configuration.
 ///
 /// Built once at init from the three required config fields and read by the
@@ -507,6 +591,9 @@ pub struct Ventilation {
     zip_pf_cache: PowerFactorCache,
 
     ventilation_type: VentilationType,
+    /// The configured roster physics resolved at init, retained so live
+    /// multi-zone roster validation reads the same profile as construction.
+    roster_physics: VentilationRosterPhysics,
     /// The zone the unit exchanges air with; `None` until `init` resolves it.
     zone_id: Option<ZoneId>,
     /// Rated supply fan power [W] for balanced systems; 0 for exhaust-only.
@@ -617,6 +704,7 @@ impl Ventilation {
             zip: ResolvedZip::reactive_only(ZipLoad::constant_power()),
             zip_pf_cache: PowerFactorCache::new(0.0),
             ventilation_type,
+            roster_physics: ventilation_type.roster_physics(None, None),
             zone_id,
             // Default type is HRV (balanced): pre-init split is 25 W / 25 W.
             // init_typed() overrides with actual config values.
@@ -797,6 +885,7 @@ impl Ventilation {
     fn init_typed(&mut self, config: &EquipmentConfig) -> crate::Result<()> {
         let c = config.require_typed::<VentilationConfig>("Ventilation")?;
         self.ventilation_type = parse_ventilation_type(c.ventilation_type.as_deref())?;
+        self.roster_physics = c.roster_physics();
         self.descriptor.equipment_type = Cow::Borrowed(self.ventilation_type.equipment_type_name());
         // Resolve the opt-in bypass before the remaining field checks: a
         // non-null bypass field on a coreless type names the unit and type
@@ -1524,6 +1613,10 @@ impl Equipment for Ventilation {
         &self.core_output
     }
 
+    fn ventilation_roster_physics(&self) -> Option<VentilationRosterPhysics> {
+        Some(self.roster_physics)
+    }
+
     fn effective_ventilation_effectiveness(&self) -> Option<(f64, f64)> {
         Some((
             self.effective_sensible_effectiveness,
@@ -1533,6 +1626,10 @@ impl Equipment for Ventilation {
 
     fn effective_ventilation_flow_m3_s(&self) -> Option<f64> {
         Some(self.effective_flow_rate_m3_s)
+    }
+
+    fn declared_ventilation_flow_m3_s(&self) -> Option<f64> {
+        Some(self.flow_rate_m3_s)
     }
 
     fn preview_effective_ventilation_flow_m3_s(
@@ -1856,8 +1953,7 @@ mod tests {
     use chrono::{FixedOffset, TimeZone};
     use hares_physics::psychrometrics::humidity_ratio_from_enthalpy;
     use hares_types::{
-        GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneMap, ZoneRole,
-        ZoneState,
+        GridState, PortSlots, ThermalAccumulator, WeatherState, ZoneId, ZoneMap, ZoneState,
     };
 
     fn env(outdoor_c: f64, indoor_c: f64) -> EnvironmentState {
@@ -3115,6 +3211,81 @@ mod tests {
     }
 
     #[test]
+    fn declared_ventilation_flow_stays_rated_under_schedule_and_off() {
+        let e = env(0.0, 20.0);
+        let half_config = VentilationConfig {
+            hours_in_operation: Some(12.0),
+            sensible_effectiveness: Some(0.70),
+            latent_effectiveness: Some(0.0),
+            fan_power_w: Some(50.0),
+            ventilation_type: Some("hrv".to_string()),
+            balanced: None,
+            ..minimal_ventilation_config()
+        };
+        let cfg =
+            EquipmentConfig::from_typed("HRV-half".to_string(), "HRV".to_string(), half_config)
+                .unwrap();
+        let rated = 0.035_f64;
+        let mut hrv = Ventilation::new(cfg.clone());
+        hrv.init(&cfg, &e).expect("init");
+        assert_eq!(hrv.declared_ventilation_flow_m3_s(), Some(rated));
+
+        let mut ports = PortSlots {
+            thermal: vec![ThermalAccumulator::new(ZoneId(1))],
+            ..PortSlots::default()
+        };
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step half");
+        let effective = hrv
+            .effective_ventilation_flow_m3_s()
+            .expect("the fan reports its effective flow");
+        assert!(
+            (effective - rated * 0.5).abs() < 1e-12,
+            "partial-hour operation halves the effective flow: {effective}"
+        );
+        assert_eq!(
+            hrv.declared_ventilation_flow_m3_s(),
+            Some(rated),
+            "the declared flow stays at the rated flow under a partial-hour schedule"
+        );
+
+        hrv.apply_control_unchecked(&ControlSignal::ModeOverride {
+            mode: OperatingMode::Off,
+        })
+        .expect("mode override off");
+        hrv.step(&e, Duration::from_secs(300), &mut ports)
+            .expect("step off");
+        assert_eq!(hrv.effective_ventilation_flow_m3_s(), Some(0.0));
+        assert_eq!(
+            hrv.declared_ventilation_flow_m3_s(),
+            Some(rated),
+            "the declared flow stays at the rated flow while the fan is off"
+        );
+
+        let detached = crate::DetachedEquipment::new(Box::new(hrv), Box::new(()));
+        assert_eq!(
+            detached.declared_ventilation_flow_m3_s(),
+            Some(rated),
+            "the detached roster wrapper forwards the rated declaration, not the stopped effective flow"
+        );
+        assert_eq!(detached.effective_ventilation_flow_m3_s(), Some(0.0));
+    }
+
+    #[test]
+    fn detached_ventilation_forwards_roster_physics() {
+        let hrv = Ventilation::new(hrv_config());
+        let expected = hrv
+            .ventilation_roster_physics()
+            .expect("the underlying ventilation device declares roster physics");
+        let detached = crate::DetachedEquipment::new(Box::new(hrv), Box::new(()));
+        assert_eq!(
+            detached.ventilation_roster_physics(),
+            Some(expected),
+            "DetachedEquipment must forward ventilation_roster_physics"
+        );
+    }
+
+    #[test]
     fn constant_half_schedule_halves_flow_and_power() {
         let e = env(0.0, 20.0);
 
@@ -4242,7 +4413,14 @@ mod tests {
         // independent of zone sort order.
         let mut cfg = hrv_config_without_zone();
         let mut zone_map = ZoneMap::new();
-        zone_map.insert(ZoneRole::Indoor, ZoneId(5));
+        zone_map
+            .insert(hares_types::ZoneRecord::new(
+                ZoneId(5),
+                "conditioned",
+                hares_types::SpaceKind::Indoor,
+                hares_types::Conditioning::Conditioned,
+            ))
+            .expect("unique zone record");
         cfg.zone_map = Some(zone_map);
 
         let mut hrv = Ventilation::new(cfg.clone());

@@ -84,6 +84,78 @@ pub(crate) struct SyntheticTomlConfig {
     /// fixture with CSV schedule columns.
     #[serde(default)]
     pub(crate) event_load: Option<SyntheticEventLoadConfig>,
+    /// Canonical multi-zone manifest schema version (`1` when any multi-zone
+    /// table is declared; absent on legacy single-zone inputs).
+    #[serde(default)]
+    pub(crate) schema_version: Option<u32>,
+    /// Opt-in floor-area expansion helper for occupancy shares.
+    #[serde(default)]
+    pub(crate) apportion_by_floor_area: bool,
+    /// Multi-zone declarations sharing the canonical `ZoneManifest` schema.
+    #[serde(default)]
+    pub(crate) zones: Vec<hares_input::ManifestZone>,
+    #[serde(default)]
+    pub(crate) partitions: Vec<hares_input::ManifestPartition>,
+    #[serde(default)]
+    pub(crate) doorways: Vec<hares_input::ManifestDoorway>,
+    #[serde(default)]
+    pub(crate) hvac_bindings: Vec<hares_input::ManifestHvacBinding>,
+    #[serde(default)]
+    pub(crate) occupancy: Vec<hares_input::ManifestOccupancy>,
+    #[serde(default)]
+    pub(crate) zone_loads: Vec<hares_input::ManifestZoneLoad>,
+}
+
+/// Build the canonical manifest from the synthetic multi-zone tables, or
+/// `None` for the legacy single-zone fixture.
+pub(crate) fn synthetic_zone_manifest(
+    config: &SyntheticTomlConfig,
+) -> Result<Option<hares_input::ZoneManifest>> {
+    if config.apportion_by_floor_area {
+        return Err(HaresError::Dwelling(
+            "apportion_by_floor_area is supported only in the HPXML ZoneManifest sidecar, not SyntheticTomlConfig"
+                .to_string(),
+        ));
+    }
+    let has_tables = !config.zones.is_empty()
+        || !config.partitions.is_empty()
+        || !config.doorways.is_empty()
+        || !config.hvac_bindings.is_empty()
+        || !config.occupancy.is_empty()
+        || !config.zone_loads.is_empty()
+        || config.apportion_by_floor_area;
+    if !has_tables {
+        if let Some(version) = config.schema_version
+            && version != hares_input::ZONE_MANIFEST_SCHEMA_VERSION
+        {
+            return Err(HaresError::Dwelling(format!(
+                "synthetic schema_version {version} is unsupported; only schema_version = {} is accepted",
+                hares_input::ZONE_MANIFEST_SCHEMA_VERSION
+            )));
+        }
+        return Ok(None);
+    }
+    let schema_version = config
+        .schema_version
+        .unwrap_or(hares_input::ZONE_MANIFEST_SCHEMA_VERSION);
+    if schema_version != hares_input::ZONE_MANIFEST_SCHEMA_VERSION {
+        return Err(HaresError::Dwelling(format!(
+            "synthetic schema_version {schema_version} is unsupported; only schema_version = {} is accepted",
+            hares_input::ZONE_MANIFEST_SCHEMA_VERSION
+        )));
+    }
+    let manifest = hares_input::ZoneManifest {
+        schema_version,
+        apportion_by_floor_area: config.apportion_by_floor_area,
+        zones: config.zones.clone(),
+        partitions: config.partitions.clone(),
+        doorways: config.doorways.clone(),
+        hvac_bindings: config.hvac_bindings.clone(),
+        occupancy: config.occupancy.clone(),
+        zone_loads: config.zone_loads.clone(),
+    };
+    manifest.validate()?;
+    Ok(Some(manifest))
 }
 
 /// Configuration for a stochastic event-based load (CookingRange) injected
@@ -512,16 +584,16 @@ fn default_schedule_value() -> f64 {
     1.0
 }
 
-fn parse_zone_type(s: &str) -> hares_input::hpxml::ZoneType {
-    use hares_input::hpxml::ZoneType;
+fn parse_zone_ref(s: &str) -> hares_types::ZoneRef {
     match s {
-        "Conditioned" => ZoneType::Conditioned,
-        "Outdoor" => ZoneType::Outdoor,
-        "Ground" => ZoneType::Ground,
-        "Attic" => ZoneType::Attic,
-        "Garage" => ZoneType::Garage,
-        "Foundation" => ZoneType::Foundation,
-        other => ZoneType::Other(other.to_string()),
+        "Conditioned" => hares_types::ZoneRef::modelled("conditioned"),
+        "Attic" => hares_types::ZoneRef::modelled("attic"),
+        "Garage" => hares_types::ZoneRef::modelled("garage"),
+        "Foundation" => hares_types::ZoneRef::modelled("foundation"),
+        "Outdoor" => hares_types::ZoneRef::Outdoor,
+        "Ground" => hares_types::ZoneRef::Ground,
+        "Adjacent" => hares_types::ZoneRef::Adiabatic,
+        other => hares_types::ZoneRef::Other(other.to_string()),
     }
 }
 
@@ -676,9 +748,10 @@ pub(crate) fn build_synthetic_building(
     event_window_schedule_col: Option<usize>,
     event_probability_schedule_col: Option<usize>,
     ventilation_flow_schedule_col: Option<usize>,
+    manifest: Option<&hares_input::ZoneManifest>,
 ) -> Result<Building> {
     use hares_input::hpxml::{
-        Boundary, BoundaryType, MaterialLayer, Site, Window, WindowHeight, Zone, ZoneType,
+        Boundary, BoundaryType, MaterialLayer, Site, Window, WindowHeight, Zone,
     };
     use hares_physics::units as conv;
 
@@ -1335,6 +1408,16 @@ pub(crate) fn build_synthetic_building(
         },
     };
 
+    let declared_zone_keys: Vec<hares_types::ZoneKey> = manifest
+        .map(|manifest| manifest.zones.iter().map(|zone| zone.key.clone()).collect())
+        .unwrap_or_default();
+    let parse_zone_ref_for = |s: &str| -> hares_types::ZoneRef {
+        if let Some(key) = declared_zone_keys.iter().find(|key| key.0 == s) {
+            hares_types::ZoneRef::Modelled(key.clone())
+        } else {
+            parse_zone_ref(s)
+        }
+    };
     let mut boundaries: Vec<Boundary> = if let Some(boundary_configs) = &config.boundaries {
         boundary_configs
             .iter()
@@ -1369,8 +1452,8 @@ pub(crate) fn build_synthetic_building(
                     azimuth_deg: bc.azimuth_deg,
                     assembly_r_value_m2_k_w: r_value,
                     r_value_layers_m2_k_w: r_value.map(|r| vec![r]).unwrap_or_default(),
-                    interior_zone: Some(parse_zone_type(&bc.interior_zone)),
-                    exterior_zone: Some(parse_zone_type(&bc.exterior_zone)),
+                    interior: parse_zone_ref_for(&bc.interior_zone),
+                    exterior: parse_zone_ref_for(&bc.exterior_zone),
                     material_layers: layers,
                     construction_type: None,
                     finish_type: bc.outside_material.clone(),
@@ -1382,6 +1465,7 @@ pub(crate) fn build_synthetic_building(
                     framing_factor: None,
                     lut_boundary_name: None,
                     partition_finish: None,
+                    conductive_door_link: None,
                     floor_or_ceiling: None,
                     perimeter_m: None,
                     perimeter_insulation_r_m2_k_w: None,
@@ -1448,8 +1532,8 @@ pub(crate) fn build_synthetic_building(
             azimuth_deg: Some(azimuth),
             assembly_r_value_m2_k_w: Some(r_value),
             r_value_layers_m2_k_w: vec![r_value],
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: vec![make_concrete_layer()],
             construction_type: None,
             finish_type: None,
@@ -1461,6 +1545,7 @@ pub(crate) fn build_synthetic_building(
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1471,15 +1556,15 @@ pub(crate) fn build_synthetic_building(
         };
 
         let make_horizontal =
-            |id: &str, btype: BoundaryType, ext_zone: ZoneType, tilt: f64| Boundary {
+            |id: &str, btype: BoundaryType, ext_zone: hares_types::ZoneRef, tilt: f64| Boundary {
                 id: id.to_string(),
                 boundary_type: btype,
                 area_m2: config.geometry.floor_area_m2,
                 azimuth_deg: None,
                 assembly_r_value_m2_k_w: Some(r_value),
                 r_value_layers_m2_k_w: vec![r_value],
-                interior_zone: Some(ZoneType::Conditioned),
-                exterior_zone: Some(ext_zone),
+                interior: hares_types::ZoneRef::modelled("conditioned"),
+                exterior: ext_zone,
                 material_layers: vec![make_concrete_layer()],
                 construction_type: None,
                 finish_type: None,
@@ -1491,6 +1576,7 @@ pub(crate) fn build_synthetic_building(
                 framing_factor: None,
                 lut_boundary_name: None,
                 partition_finish: None,
+                conductive_door_link: None,
                 floor_or_ceiling: None,
                 perimeter_m: None,
                 perimeter_insulation_r_m2_k_w: None,
@@ -1505,8 +1591,18 @@ pub(crate) fn build_synthetic_building(
             make_wall("wall-east", 90.0),
             make_wall("wall-south", 180.0),
             make_wall("wall-west", 270.0),
-            make_horizontal("roof", BoundaryType::Roof, ZoneType::Outdoor, 0.0),
-            make_horizontal("floor", BoundaryType::Floor, ZoneType::Ground, 180.0),
+            make_horizontal(
+                "roof",
+                BoundaryType::Roof,
+                hares_types::ZoneRef::Outdoor,
+                0.0,
+            ),
+            make_horizontal(
+                "floor",
+                BoundaryType::Floor,
+                hares_types::ZoneRef::Ground,
+                180.0,
+            ),
         ]
     };
 
@@ -1570,8 +1666,8 @@ pub(crate) fn build_synthetic_building(
             azimuth_deg: win.azimuth_deg,
             assembly_r_value_m2_k_w: None,
             r_value_layers_m2_k_w: Vec::new(),
-            interior_zone: Some(ZoneType::Conditioned),
-            exterior_zone: Some(ZoneType::Outdoor),
+            interior: hares_types::ZoneRef::modelled("conditioned"),
+            exterior: hares_types::ZoneRef::Outdoor,
             material_layers: Vec::new(),
             construction_type: None,
             finish_type: None,
@@ -1583,6 +1679,7 @@ pub(crate) fn build_synthetic_building(
             framing_factor: None,
             lut_boundary_name: None,
             partition_finish: None,
+            conductive_door_link: None,
             floor_or_ceiling: None,
             perimeter_m: None,
             perimeter_insulation_r_m2_k_w: None,
@@ -1691,7 +1788,7 @@ pub(crate) fn build_synthetic_building(
         // an opening in a face, not a face.
         let closes_with = |categories: &[BoundaryType]| {
             boundaries.iter().any(|b| {
-                b.interior_zone == Some(ZoneType::Conditioned)
+                b.interior.is_modelled("conditioned")
                     && b.area_m2 > 0.0
                     && categories.contains(&b.boundary_type)
             })
@@ -1805,7 +1902,7 @@ pub(crate) fn build_synthetic_building(
         .map(|b| b.id.clone())
         .collect();
 
-    let building = Building {
+    let mut building = Building {
         site: Site {
             elevation_m: Some(1609.0),
             site_type: config.site_type,
@@ -1817,7 +1914,11 @@ pub(crate) fn build_synthetic_building(
             dst_window: None,
         },
         zones: vec![Zone {
-            zone_type: ZoneType::Conditioned,
+            key: hares_types::ZoneKey::from("conditioned"),
+            kind: hares_types::SpaceKind::Indoor,
+            conditioning: hares_types::Conditioning::Conditioned,
+            display_name: None,
+            residual_partition_mass_area_m2: None,
             floor_area_m2: Some(floor_area),
             volume_m3: Some(config.geometry.zone_volume_m3),
             attached_wall_ids: wall_ids,
@@ -1827,6 +1928,11 @@ pub(crate) fn build_synthetic_building(
             ventilation_sla: None,
             height_m: None,
             hpxml_location: None,
+            infiltration_weight: None,
+            ventilation_flow_m3_s: None,
+            ventilation_schedule_column: None,
+            heating_setpoint_c: None,
+            cooling_setpoint_c: None,
         }],
         boundaries,
         windows,
@@ -1881,7 +1987,15 @@ pub(crate) fn build_synthetic_building(
         details_xml,
         parse_warnings: Vec::new(),
         eri_calculation_version: None,
+        doorways: Vec::new(),
+        space_manual_j_inputs: Vec::new(),
+        building_manual_j_inputs: hares_input::hpxml::building::ManualJDesignInputs::default(),
+        occupancy_bindings: Vec::new(),
+        has_zone_manifest: false,
     };
+    if let Some(manifest) = manifest {
+        hares_input::apply_zone_manifest(&mut building, manifest)?;
+    }
 
     // Post-construction debug assertions: verify ranges hold in the built object
     // to catch internal construction bugs.  These are redundant with the
@@ -2588,8 +2702,8 @@ fn process_vm_hwm_kb() -> std::result::Result<u64, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hares_input::hpxml::BoundaryType;
     use hares_input::hpxml::building::XmlNode;
-    use hares_input::hpxml::{BoundaryType, ZoneType};
     use std::collections::HashSet;
 
     fn find_xml_child<'a>(children: &'a [XmlNode], name: &'a str) -> Option<&'a XmlNode> {
@@ -3573,7 +3687,7 @@ flow_schedule_m3_s = {schedule}
         };
         let config: SyntheticTomlConfig =
             toml::from_str(&base(&array(24, "0.4731"))).expect("a 24-element schedule builds");
-        build_synthetic_building(&config, None, None, None)
+        build_synthetic_building(&config, None, None, None, None)
             .expect("a well-formed fan schedule builds");
 
         for (bad, name) in [
@@ -3584,7 +3698,7 @@ flow_schedule_m3_s = {schedule}
             let config: SyntheticTomlConfig = toml::from_str(&base(&bad)).unwrap_or_else(|err| {
                 panic!("{name}: the TOML itself must parse before the build: {err}")
             });
-            let err = build_synthetic_building(&config, None, None, None)
+            let err = build_synthetic_building(&config, None, None, None, None)
                 .expect_err(&format!("{name} must fail the build"));
             assert!(
                 err.to_string().contains("flow_schedule_m3_s"),
@@ -4328,8 +4442,8 @@ shgc = 0.7
 attached_to_wall_id = "wall-1"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let wall = building
             .boundaries
@@ -4419,8 +4533,8 @@ attached_to_wall_id = "wall-1"
         // The normal case: the subsurface record is the window's area and
         // the identity recovers the 10.0 m² gross.
         let config: SyntheticTomlConfig = toml::from_str(&toml_for(10.0)).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
         let wall = building
             .boundaries
             .iter()
@@ -4549,8 +4663,8 @@ shgc = 0.769
 attached_to_wall_id = "south-wall"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let south_wall = building
             .boundaries
@@ -4610,7 +4724,7 @@ attached_to_wall_id = "south-wall"
                  equipment_name = \"None\"\n"
             );
             let config: SyntheticTomlConfig = toml::from_str(&toml).expect("parse");
-            let err = build_synthetic_building(&config, None, None, None)
+            let err = build_synthetic_building(&config, None, None, None, None)
                 .expect_err("a zone with no floor area or volume has no ceiling height");
             assert!(err.to_string().contains(field), "{err}");
         }
@@ -4646,7 +4760,7 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         let err = result.expect_err("a one-wall zone with positive volume must be rejected");
         let message = err.to_string();
         assert!(
@@ -4703,8 +4817,8 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
         assert!(
             building
                 .boundaries
@@ -4769,7 +4883,7 @@ specific_heat_j_kg_k = 900.0
                 ("Roof", 10.0, "Conditioned", "Outdoor"),
             ],
         ] {
-            build_synthetic_building(&closure_test_config(&faces), None, None, None)
+            build_synthetic_building(&closure_test_config(&faces), None, None, None, None)
                 .unwrap_or_else(|err| panic!("{faces:?} is a closed envelope: {err}"));
         }
     }
@@ -4781,7 +4895,7 @@ specific_heat_j_kg_k = 900.0
             ("Wall", 10.0, "Conditioned", "Outdoor"),
             ("Roof", 0.0, "Conditioned", "Outdoor"),
         ];
-        build_synthetic_building(&closure_test_config(&faces), None, None, None)
+        build_synthetic_building(&closure_test_config(&faces), None, None, None, None)
             .expect_err("a zero-area roof must not close the envelope");
     }
 
@@ -4793,7 +4907,7 @@ specific_heat_j_kg_k = 900.0
             ("Wall", 10.0, "Conditioned", "Outdoor"),
             ("Roof", 10.0, "Attic", "Outdoor"),
         ];
-        build_synthetic_building(&closure_test_config(&faces), None, None, None)
+        build_synthetic_building(&closure_test_config(&faces), None, None, None, None)
             .expect_err("another zone's roof must not close the conditioned zone");
     }
 
@@ -4823,8 +4937,8 @@ wall_r_value_m2_k_w = 2.5
 equipment_name = "None"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         // Exclude windows from the face count (none configured here).
         let non_window: Vec<_> = building
@@ -4921,10 +5035,10 @@ equipment_name = "None"
         assert_eq!(floor.tilt_deg, Some(180.0), "Floor tilt should be 180°");
 
         // Wall exterior = Outdoor, floor exterior = Ground, roof exterior = Outdoor.
-        assert_eq!(roof.exterior_zone, Some(ZoneType::Outdoor));
-        assert_eq!(floor.exterior_zone, Some(ZoneType::Ground));
+        assert_eq!(roof.exterior, hares_types::ZoneRef::Outdoor);
+        assert_eq!(floor.exterior, hares_types::ZoneRef::Ground);
         for wall in &walls {
-            assert_eq!(wall.exterior_zone, Some(ZoneType::Outdoor));
+            assert_eq!(wall.exterior, hares_types::ZoneRef::Outdoor);
         }
     }
 
@@ -4972,8 +5086,8 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         // The builder must use the explicit boundaries, not auto-generate.
         assert_eq!(
@@ -5036,8 +5150,8 @@ pressure_kpa = 101.325
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let non_window: Vec<_> = building
             .boundaries
@@ -5126,8 +5240,8 @@ wall_r_value_m2_k_w = 2.0
 equipment_name = "None"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         // Verify each non-window boundary carries exactly one concrete
         // material layer with non-zero density and specific_heat.
@@ -5263,8 +5377,8 @@ wall_r_value_m2_k_w = 2.0
 equipment_name = "None"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let n_non_window = building
             .boundaries
@@ -5390,8 +5504,8 @@ pressure_kpa = 101.325
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let store = hares_input::DefaultsStore::empty();
         let boundary_inputs = crate::dwelling::conversions::building_to_boundary_inputs(
@@ -5481,8 +5595,8 @@ dew_point_c = 5.0
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         assert!(
             building.hvac_capacity_w.is_none(),
@@ -5526,8 +5640,8 @@ dew_point_c = 5.0
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let expected_w = hares_physics::units::power_btu_h_to_w(25.0 * 1000.0);
         let actual_w = building
@@ -5576,8 +5690,8 @@ dew_point_c = 5.0
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let hvac = find_xml_child(&building.details_xml.children, "Systems")
             .and_then(|s| find_xml_child(&s.children, "HVAC"))
@@ -5628,8 +5742,8 @@ dew_point_c = 5.0
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let hvac = find_xml_child(&building.details_xml.children, "Systems")
             .and_then(|s| find_xml_child(&s.children, "HVAC"))
@@ -5684,8 +5798,8 @@ dew_point_c = 5.0
 occupancy = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let building =
-            build_synthetic_building(&config, None, None, None).expect("build synthetic building");
+        let building = build_synthetic_building(&config, None, None, None, None)
+            .expect("build synthetic building");
 
         let hvac = find_xml_child(&building.details_xml.children, "Systems")
             .and_then(|s| find_xml_child(&s.children, "HVAC"))
@@ -5730,7 +5844,7 @@ wall_r_value_m2_k_w = 0.0
 equipment_name = "None"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(result.is_err(), "should fail with zero wall_r_value");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -5766,7 +5880,7 @@ wall_r_value_m2_k_w = -1.0
 equipment_name = "None"
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(result.is_err(), "should fail with negative wall_r_value");
     }
 
@@ -5798,7 +5912,7 @@ u_factor_w_m2_k = 3.0
 shgc = 1.5
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(result.is_err(), "should fail with shgc = 1.5");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -5835,7 +5949,7 @@ u_factor_w_m2_k = 3.0
 shgc = 1.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(
             result.is_ok(),
             "shgc = 1.0 should be accepted as a boundary value"
@@ -5870,7 +5984,7 @@ u_factor_w_m2_k = 3.0
 shgc = 0.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(
             result.is_ok(),
             "shgc = 0.0 should be accepted as a boundary value"
@@ -5924,7 +6038,7 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(
             result.is_err(),
             "should fail with conductivity = 0.0 and thickness = 0.1 m"
@@ -5987,7 +6101,7 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(
             result.is_ok(),
             "zero density with positive thickness should succeed (warning emitted)"
@@ -6040,7 +6154,7 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(
             result.is_ok(),
             "zero specific_heat with positive thickness should succeed (warning emitted)"
@@ -6093,7 +6207,7 @@ density_kg_m3 = 500.0
 specific_heat_j_kg_k = 900.0
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(result.is_err(), "negative density should be rejected");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -6130,7 +6244,7 @@ u_factor_w_m2_k = -0.5
 shgc = 0.7
 "#;
         let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
-        let result = build_synthetic_building(&config, None, None, None);
+        let result = build_synthetic_building(&config, None, None, None, None);
         assert!(result.is_err(), "negative u_factor should be rejected");
         let err = result.unwrap_err().to_string();
         assert!(
@@ -6641,7 +6755,7 @@ equipment_name = "None"
         ] {
             let config: SyntheticTomlConfig = toml::from_str(&body(field)).expect("parse");
             assert_eq!(config.site_type, expected, "{field}");
-            let building = build_synthetic_building(&config, None, None, None)
+            let building = build_synthetic_building(&config, None, None, None, None)
                 .expect("build synthetic building");
             assert_eq!(building.site.site_type, expected, "{field}");
             assert_eq!(
@@ -6659,5 +6773,41 @@ equipment_name = "None"
             err.to_string().contains("coastal") || err.to_string().contains("unknown variant"),
             "the parse error must name the rejected site type: {err}"
         );
+    }
+
+    #[test]
+    fn synthetic_single_zone_building_stays_single_zone_with_legacy_key() {
+        let toml = r#"
+building_id = 1
+[simulation]
+start_time = "2024-01-01T00:00:00Z"
+time_res = 3600
+duration = 3600
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 48.0
+zone_volume_m3 = 120.0
+[materials]
+wall_r_value_m2_k_w = 2.0
+[hvac]
+equipment_name = "None"
+"#;
+        let config: SyntheticTomlConfig = toml::from_str(toml).expect("parse");
+        let building =
+            build_synthetic_building(&config, None, None, None, None).expect("synthetic building");
+        assert_eq!(building.zones.len(), 1);
+        assert!(!building.is_multi_zone());
+        let zone = &building.zones[0];
+        assert_eq!(zone.key.as_str(), "conditioned");
+        assert_eq!(zone.kind, hares_types::SpaceKind::Indoor);
+        assert_eq!(zone.conditioning, hares_types::Conditioning::Conditioned);
+        assert_eq!(
+            zone.derived_zone_type(),
+            hares_input::hpxml::ZoneType::Conditioned
+        );
+        assert!(zone.display_name.is_none());
+        assert!(building.boundaries.iter().all(|boundary| {
+            boundary.interior == hares_types::ZoneRef::modelled("conditioned")
+        }));
     }
 }

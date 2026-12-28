@@ -597,6 +597,29 @@ impl SteppableFleet {
         })
     }
 
+    /// The dwelling-owned zone label and temperature-key cache for one
+    /// dwelling, cloned as a shared handle. The Python step dictionaries read
+    /// the same cache the dwelling's output columns use.
+    ///
+    /// # Errors
+    ///
+    /// [`FleetError::NoSuchHome`] naming the index and the length when the
+    /// index is out of range.
+    pub fn zone_labels(
+        &self,
+        dwelling_index: usize,
+    ) -> Result<std::sync::Arc<hares_core::ZoneLabelCache>> {
+        let len = self.dwellings.len();
+        let dwelling = self
+            .dwellings
+            .get(dwelling_index)
+            .ok_or(FleetError::NoSuchHome {
+                index: dwelling_index,
+                len,
+            })?;
+        Ok(dwelling.zone_labels())
+    }
+
     /// The fleet's process-unique identity, stable across snapshot and
     /// restore: the stamp an observation plan carries.
     #[must_use]

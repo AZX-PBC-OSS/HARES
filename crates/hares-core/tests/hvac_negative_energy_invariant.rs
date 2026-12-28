@@ -142,3 +142,190 @@ fn hvac_negative_energy_accumulator_wiring_present() {
         "expected NegativeDeliveredEnergy, got {err:?}"
     );
 }
+
+/// A synthetic equipment instance that injects negative HVAC heating into a
+/// specific non-primary conditioned zone, to prove the invariant checks every
+/// conditioned zone rather than only the primary indoor zone.
+struct NegativeHvacOnZone {
+    descriptor: hares_types::EquipmentDescriptor,
+    ports: [hares_types::PortDeclaration; 1],
+    telemetry: hares_types::Telemetry,
+    core_output: hares_types::CoreOutput,
+    target_zone: hares_types::ZoneId,
+}
+
+impl NegativeHvacOnZone {
+    fn new(target_zone: hares_types::ZoneId) -> Self {
+        Self {
+            descriptor: hares_types::EquipmentDescriptor {
+                id: hares_types::EquipmentId(0),
+                name: "NegativeZoneHvac".to_string(),
+                end_use: hares_types::EndUse::HVAC_HEATING,
+                equipment_type: std::borrow::Cow::Borrowed("NegativeHvacOnZone"),
+                zone: Some(target_zone),
+                fuel: hares_types::FuelType::Electric,
+                stage: hares_types::ExecutionStage::Thermal,
+                control_capabilities: hares_types::ControlCapabilities::empty(),
+                core_capabilities: hares_types::CoreCapabilities::THERMAL,
+                telemetry_fields: Vec::new(),
+                zone_type: None,
+            },
+            ports: [hares_types::PortDeclaration::thermal(target_zone)],
+            telemetry: hares_types::Telemetry::with_capacity(0),
+            core_output: hares_types::CoreOutput::default(),
+            target_zone,
+        }
+    }
+}
+
+impl hares_equipment::Equipment for NegativeHvacOnZone {
+    fn descriptor(&self) -> &hares_types::EquipmentDescriptor {
+        &self.descriptor
+    }
+    fn resolved_parameters(&self) -> Vec<hares_types::ResolvedParameter> {
+        Vec::new()
+    }
+    fn rename(&mut self, name: String) {
+        self.descriptor.name = name;
+    }
+    fn set_equipment_id(&mut self, id: hares_types::EquipmentId) -> hares_equipment::Result<()> {
+        hares_equipment::apply_identity_write(false, &mut self.descriptor, id)
+    }
+    fn ports(&self) -> &[hares_types::PortDeclaration] {
+        &self.ports
+    }
+    fn init(
+        &mut self,
+        _config: &hares_equipment::EquipmentConfig,
+        _env: &hares_types::EnvironmentState,
+    ) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+    fn update_control(
+        &mut self,
+        _env: &hares_types::EnvironmentState,
+    ) -> hares_types::OperatingMode {
+        hares_types::OperatingMode::Heating
+    }
+    fn step(
+        &mut self,
+        _env: &hares_types::EnvironmentState,
+        _dt: std::time::Duration,
+        ports: &mut hares_types::PortSlots,
+    ) -> Result<(), hares_types::HaresError> {
+        if let Some(acc) = ports
+            .thermal
+            .iter_mut()
+            .find(|acc| acc.zone == self.target_zone)
+        {
+            acc.add(-1000.0, 0.0, 0.0, hares_types::ThermalCategory::HvacHeating);
+        }
+        self.core_output.flows.thermal_output_w = Some(-1000.0);
+        Ok(())
+    }
+    fn telemetry(&self) -> &hares_types::Telemetry {
+        &self.telemetry
+    }
+    fn core_output(&self) -> &hares_types::CoreOutput {
+        &self.core_output
+    }
+    fn save_state(&self) -> Result<Vec<u8>, hares_types::HaresError> {
+        Ok(vec![])
+    }
+    fn load_state(&mut self, _state: &[u8]) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+    fn apply_signal(
+        &mut self,
+        _signal: &hares_types::ControlSignal,
+    ) -> Result<(), hares_types::HaresError> {
+        Ok(())
+    }
+}
+
+#[test]
+fn multi_zone_invariant_rejects_negative_hvac_power_in_a_non_primary_conditioned_zone() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("two_conditioned.toml");
+    fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Bedroom"
+floor_area_m2 = 16.0
+volume_m3 = 43.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 24.0
+volume_m3 = 64.8
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 24.0
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.4
+
+[[occupancy]]
+zone_key = "living"
+share = 0.6
+
+[simulation]
+start_time = "2024-06-15T12:00:00Z"
+time_res = 60
+duration = 600
+output_chunk_size = 1000
+master_seed = 0
+warmup = "disabled"
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 40.0
+zone_volume_m3 = 108.0
+
+[materials]
+wall_r_value_m2_k_w = 2.8
+
+[hvac]
+equipment_name = "None"
+
+[weather]
+outdoor_temp_c = 20.0
+dew_point_c = 10.0
+rel_humidity_pct = 50.0
+pressure_kpa = 101.325
+
+[infiltration]
+ach = 0.0
+
+[schedule]
+occupancy = 0.0
+"#,
+    )
+    .expect("write TOML");
+
+    let mut dwelling = Dwelling::from_toml_config(&path).expect("multi-zone dwelling builds");
+    // Zone ids follow sorted keys: bedroom 1, living 2. The primary indoor
+    // zone is bedroom 1; inject the negative heating into living 2.
+    dwelling
+        .add_equipment(Box::new(NegativeHvacOnZone::new(hares_types::ZoneId(2))))
+        .expect("negative HVAC stub joins");
+    let err = dwelling
+        .step()
+        .expect_err("negative HVAC in a non-primary conditioned zone must fail");
+    match err {
+        HaresError::NegativeDeliveredEnergy { zone_id, .. } => {
+            assert_eq!(zone_id, Some(hares_types::ZoneId(2)));
+        }
+        other => panic!("expected NegativeDeliveredEnergy, got {other:?}"),
+    }
+}

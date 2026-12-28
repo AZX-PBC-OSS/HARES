@@ -372,6 +372,7 @@ impl ThermalSolver {
         work.config.film_coefficient_model = FilmCoefficientModel::AshraeSimple;
         work.active_flow_model = None;
         work.invalidate_woodbury_factorization();
+        work.reset_doorway_mixing_state();
         work.invalidate_shared_prefix();
         // The shared iterative LWR path reads irradiance through these slots.
         // Use a compact design-day vector containing only iterative opaque
@@ -1012,6 +1013,25 @@ impl ThermalSolver {
         else {
             return 0.0;
         };
+        let prior_failure_count = self
+            .ideal_capacity_failure_counts
+            .get(&zone)
+            .copied()
+            .unwrap_or(0);
+        let prior_warned = self.ideal_capacity_warned_zones.contains(&zone);
+        let prior_degraded_warned = self.ideal_capacity_degraded_warned_zones.contains(&zone);
+        if self.doorway_mixing_active() {
+            return match self.solve_ideal_capacity_doorway_coupled(zone, target_c) {
+                Ok(capacity) => self.record_scalar_ideal_capacity_success(
+                    zone,
+                    capacity,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                ),
+                Err(err) => self.record_scalar_ideal_capacity_failure(zone, target_c, &err),
+            };
+        }
 
         let has_diag = !self.diag_coupling_buf.is_empty();
         let legacy_result = if has_diag {
@@ -1201,104 +1221,135 @@ impl ThermalSolver {
                         .copied()
                         .unwrap_or(0.0);
                 let hvac_share = zone_input - non_port_w - non_hvac_w;
-                self.last_good_capacity_w.insert(zone, hvac_share);
-                let prethreshold = self.ideal_capacity_warned_zones.remove(&zone);
-                let degraded = self.ideal_capacity_degraded_warned_zones.remove(&zone);
-                if prethreshold || degraded {
-                    let count = self
-                        .ideal_capacity_failure_counts
-                        .remove(&zone)
-                        .unwrap_or(0);
-                    tracing::info!(
-                        zone_id = zone.0,
-                        consecutive_failures = count,
-                        degraded_fallback = degraded,
-                        "solve_ideal_capacity_for_target: recovered after {count} \
-                         consecutive failures"
-                    );
-                } else if !self.ideal_capacity_failure_counts.is_empty() {
-                    self.ideal_capacity_failure_counts.remove(&zone);
-                }
-                hvac_share
+                self.record_scalar_ideal_capacity_success(
+                    zone,
+                    hvac_share,
+                    prior_failure_count,
+                    prior_warned,
+                    prior_degraded_warned,
+                )
             }
-            Err(e) => {
-                let t_zone = self
-                    .wiring
-                    .zone_state_indices
-                    .get(&zone)
-                    .map(|&idx| self.x[idx])
-                    .unwrap_or(f64::NAN);
-                let t_out = self
-                    .wiring
-                    .outdoor_temp_input_indices
-                    .first()
-                    .map(|&idx| self.last_u[idx])
-                    .unwrap_or(f64::NAN);
-                let count = self
-                    .ideal_capacity_failure_counts
-                    .entry(zone)
-                    .and_modify(|c| *c += 1)
-                    .or_insert(1);
-
-                let threshold = self.config.ideal_capacity_degraded_threshold;
-                if *count >= threshold
-                    && let Some(&last_good) = self.last_good_capacity_w.get(&zone)
-                {
-                    self.ideal_capacity_degraded_zones.insert(zone);
-                    if self.ideal_capacity_degraded_warned_zones.insert(zone) {
-                        tracing::error!(
-                            zone_id = zone.0,
-                            target_c,
-                            t_zone_c = t_zone,
-                            oat_c = t_out,
-                            consecutive_failures = count,
-                            last_good_capacity_w = last_good,
-                            error = %e,
-                            "solve_ideal_capacity_for_target: threshold {threshold} exceeded, \
-                                 falling back to last-good capacity {last_good:.0} W"
-                        );
-                    } else {
-                        tracing::debug!(
-                            zone_id = zone.0,
-                            target_c,
-                            consecutive_failures = count,
-                            last_good_capacity_w = last_good,
-                            "solve_ideal_capacity_for_target: degraded fallback \
-                                 (suppressed), using last-good {last_good:.0} W"
-                        );
-                    }
-                    return last_good;
-                }
-
-                if self.ideal_capacity_warned_zones.insert(zone) {
-                    tracing::warn!(
-                        zone_id = zone.0,
-                        target_c,
-                        t_zone_c = t_zone,
-                        oat_c = t_out,
-                        consecutive_failures = count,
-                        threshold,
-                        error = %e,
-                        "solve_ideal_capacity_for_target failed, returning 0"
-                    );
-                } else {
-                    tracing::debug!(
-                        zone_id = zone.0,
-                        target_c,
-                        consecutive_failures = count,
-                        threshold,
-                        error = %e,
-                        "solve_ideal_capacity_for_target failed (suppressed), returning 0"
-                    );
-                }
-                0.0
-            }
+            Err(e) => self.record_scalar_ideal_capacity_failure(zone, target_c, &e),
         }
+    }
+
+    /// Scalar ideal-capacity success accounting: records the zone's last-good
+    /// capacity and clears its failure, warning and degraded-warning state,
+    /// logging recovery when the captured prior state shows a warning or
+    /// degraded fallback. The step-scoped active degraded set is left to
+    /// `prepare_inputs`.
+    fn record_scalar_ideal_capacity_success(
+        &mut self,
+        zone: ZoneId,
+        hvac_share: f64,
+        prior_failure_count: usize,
+        prior_warned: bool,
+        prior_degraded_warned: bool,
+    ) -> f64 {
+        self.last_good_capacity_w.insert(zone, hvac_share);
+        let prethreshold = self.ideal_capacity_warned_zones.remove(&zone) || prior_warned;
+        let degraded =
+            self.ideal_capacity_degraded_warned_zones.remove(&zone) || prior_degraded_warned;
+        self.ideal_capacity_failure_counts.remove(&zone);
+        if prethreshold || degraded {
+            tracing::info!(
+                zone_id = zone.0,
+                consecutive_failures = prior_failure_count,
+                degraded_fallback = degraded,
+                "solve_ideal_capacity_for_target: recovered after {prior_failure_count} \
+                 consecutive failures"
+            );
+        }
+        hvac_share
+    }
+
+    /// Scalar ideal-capacity failure accounting: increments the zone's
+    /// consecutive failure count, degrades to its last-good capacity at the
+    /// configured threshold, and logs each state transition once.
+    fn record_scalar_ideal_capacity_failure(
+        &mut self,
+        zone: ZoneId,
+        target_c: f64,
+        error: &dyn std::fmt::Display,
+    ) -> f64 {
+        let t_zone = self
+            .wiring
+            .zone_state_indices
+            .get(&zone)
+            .map(|&idx| self.x[idx])
+            .unwrap_or(f64::NAN);
+        let t_out = self
+            .wiring
+            .outdoor_temp_input_indices
+            .first()
+            .map(|&idx| self.last_u[idx])
+            .unwrap_or(f64::NAN);
+        let count = self
+            .ideal_capacity_failure_counts
+            .entry(zone)
+            .and_modify(|c| *c += 1)
+            .or_insert(1);
+
+        let threshold = self.config.ideal_capacity_degraded_threshold;
+        if *count >= threshold
+            && let Some(&last_good) = self.last_good_capacity_w.get(&zone)
+        {
+            self.ideal_capacity_degraded_zones.insert(zone);
+            if self.ideal_capacity_degraded_warned_zones.insert(zone) {
+                tracing::error!(
+                    zone_id = zone.0,
+                    target_c,
+                    t_zone_c = t_zone,
+                    oat_c = t_out,
+                    consecutive_failures = count,
+                    last_good_capacity_w = last_good,
+                    error = %error,
+                    "solve_ideal_capacity_for_target: threshold {threshold} exceeded, \
+                         falling back to last-good capacity {last_good:.0} W"
+                );
+            } else {
+                tracing::debug!(
+                    zone_id = zone.0,
+                    target_c,
+                    consecutive_failures = count,
+                    last_good_capacity_w = last_good,
+                    "solve_ideal_capacity_for_target: degraded fallback \
+                         (suppressed), using last-good {last_good:.0} W"
+                );
+            }
+            return last_good;
+        }
+
+        if self.ideal_capacity_warned_zones.insert(zone) {
+            tracing::warn!(
+                zone_id = zone.0,
+                target_c,
+                t_zone_c = t_zone,
+                oat_c = t_out,
+                consecutive_failures = count,
+                threshold,
+                error = %error,
+                "solve_ideal_capacity_for_target failed, returning 0"
+            );
+        } else {
+            tracing::debug!(
+                zone_id = zone.0,
+                target_c,
+                consecutive_failures = count,
+                threshold,
+                error = %error,
+                "solve_ideal_capacity_for_target failed (suppressed), returning 0"
+            );
+        }
+        0.0
     }
 
     pub(super) fn build_coupling(&mut self) -> std::result::Result<(), HaresError> {
         use crate::state_space::{ColumnCoupling, coalesce_validated_column_couplings};
 
+        if !self.doorway_connections.is_empty() {
+            self.invalidate_doorway_operator();
+        }
         if self.raw_coupling_buf.capacity() < self.max_column_couplings
             || self.coupling_buf.capacity() < self.max_column_couplings
             || self.last_coupling.capacity() < self.max_column_couplings
@@ -1331,8 +1382,9 @@ impl ThermalSolver {
         // The scheduled flow's share of the indoor zone's airflow conductance
         // rides the active variant's discretized matrices (the conductance is
         // folded into the continuous matrices before discretization); the
-        // coupling carries only the residual: the operating density's ratio
-        // and the infiltration and natural-ventilation shares. Without an
+        // coupling carries only the residual: the recovery offset, the
+        // operating density's ratio, and the infiltration and natural-ventilation
+        // shares. Without an
         // active variant the whole conductance rides the coupling.
         let indoor_forced_conductance_w_k = self.active_forced_conductance_w_k();
         let indoor_zone = self.config.indoor_zone_id;
@@ -1678,7 +1730,10 @@ impl ThermalSolver {
     /// carries the production coupled operator and is advanced by each
     /// sequential contraction, matching the operator the step applies to the
     /// corrected inputs.
-    fn floor_buoyancy_fluxes(&mut self, u: &DVector<f64>) -> std::result::Result<(), HaresError> {
+    pub(super) fn floor_buoyancy_fluxes(
+        &mut self,
+        u: &DVector<f64>,
+    ) -> std::result::Result<(), HaresError> {
         self.floor_buoyancy_base_next_into(u)?;
         self.floor_buoyancy_surface_fluxes(u)
     }
@@ -1715,34 +1770,40 @@ impl ThermalSolver {
                 &self.legacy_coupling_buf,
                 d_agg,
             );
-            return Ok(());
+        } else {
+            self.floor_buoyancy_d_agg.fill(0.0);
+            if self.coupling_buf.is_empty() || self.coupling_is_inert {
+                let n_x = self.solve_scratch.n_x();
+                let model = match self.active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.step_from_nx_into(n_x, u, &mut self.floor_buoyancy_base_next);
+            } else {
+                let result = {
+                    let n_x = self.solve_scratch.n_x();
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.step_with_column_coupling_from_nx_into(
+                        n_x,
+                        u,
+                        &mut self.floor_buoyancy_base_next,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                result.map_err(|err| {
+                    HaresError::Envelope(format!(
+                        "floor buoyancy base next-state step failed: {err}"
+                    ))
+                })?;
+            }
         }
-        self.floor_buoyancy_d_agg.fill(0.0);
-        if self.coupling_buf.is_empty() || self.coupling_is_inert {
-            let n_x = self.solve_scratch.n_x();
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_from_nx_into(n_x, u, &mut self.floor_buoyancy_base_next);
-            return Ok(());
-        }
-        let result = {
-            let n_x = self.solve_scratch.n_x();
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_with_column_coupling_from_nx_into(
-                n_x,
-                u,
-                &mut self.floor_buoyancy_base_next,
-                &mut self.woodbury_scratch,
-            )
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!("floor buoyancy base next-state step failed: {err}"))
-        })
+        let mut base_next = std::mem::take(&mut self.floor_buoyancy_base_next);
+        let result = self.apply_doorway_operator_to_base(&mut base_next);
+        self.floor_buoyancy_base_next = base_next;
+        result
     }
 
     /// Builds `floor_buoyancy_base_next` from an already-computed
@@ -1771,29 +1832,35 @@ impl ThermalSolver {
                 &self.legacy_coupling_buf,
                 d_agg,
             );
-            return Ok(());
+        } else {
+            self.floor_buoyancy_d_agg.fill(0.0);
+            if self.coupling_buf.is_empty() || self.coupling_is_inert {
+                let rhs = self.solve_scratch.rhs();
+                self.floor_buoyancy_base_next.copy_from(rhs);
+            } else {
+                let result = {
+                    let rhs = self.solve_scratch.rhs();
+                    let model = match self.active_flow_model {
+                        Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                        None => &self.model,
+                    };
+                    model.step_with_column_coupling_from_raw_into(
+                        rhs,
+                        &mut self.floor_buoyancy_base_next,
+                        &mut self.woodbury_scratch,
+                    )
+                };
+                result.map_err(|err| {
+                    HaresError::Envelope(format!(
+                        "floor buoyancy base next-state step failed: {err}"
+                    ))
+                })?;
+            }
         }
-        self.floor_buoyancy_d_agg.fill(0.0);
-        if self.coupling_buf.is_empty() || self.coupling_is_inert {
-            self.floor_buoyancy_base_next
-                .copy_from(self.solve_scratch.rhs());
-            return Ok(());
-        }
-        let result = {
-            let rhs = self.solve_scratch.rhs();
-            let model = match self.active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
-            };
-            model.step_with_column_coupling_from_raw_into(
-                rhs,
-                &mut self.floor_buoyancy_base_next,
-                &mut self.woodbury_scratch,
-            )
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!("floor buoyancy base next-state step failed: {err}"))
-        })
+        let mut base_next = std::mem::take(&mut self.floor_buoyancy_base_next);
+        let result = self.apply_doorway_operator_to_base(&mut base_next);
+        self.floor_buoyancy_base_next = base_next;
+        result
     }
 
     /// Fills `floor_buoyancy_response_buf` with the next-state response of a
@@ -1815,39 +1882,38 @@ impl ThermalSolver {
             })?,
             None => &response.d_base,
         };
+        let mut output = std::mem::take(&mut self.floor_buoyancy_response_buf);
         if self.diag_coupling_buf.is_empty()
             && (self.coupling_buf.is_empty() || self.coupling_is_inert)
         {
-            self.floor_buoyancy_response_buf.copy_from(raw);
-            return Ok(());
-        }
-        if !self.diag_coupling_buf.is_empty() {
+            output.copy_from(raw);
+        } else if !self.diag_coupling_buf.is_empty() {
             for row in 0..self.model.state_dim() {
                 let damp = self.floor_buoyancy_d_agg[row];
-                self.floor_buoyancy_response_buf[row] = if damp != 0.0 {
+                output[row] = if damp != 0.0 {
                     raw[row] / (1.0 + damp)
                 } else {
                     raw[row]
                 };
             }
-            return Ok(());
-        }
-        let result = {
-            let model = match active_flow_model {
-                Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                None => &self.model,
+        } else {
+            let result = {
+                let model = match active_flow_model {
+                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                    None => &self.model,
+                };
+                model.column_coupling_response_into(raw, &mut output, &mut self.woodbury_scratch)
             };
-            model.column_coupling_response_into(
-                raw,
-                &mut self.floor_buoyancy_response_buf,
-                &mut self.woodbury_scratch,
-            )
-        };
-        result.map_err(|err| {
-            HaresError::Envelope(format!(
-                "floor buoyancy transfer response failed for surface {surface_idx}: {err}"
-            ))
-        })
+            if let Err(err) = result {
+                self.floor_buoyancy_response_buf = output;
+                return Err(HaresError::Envelope(format!(
+                    "floor buoyancy transfer response failed for surface {surface_idx}: {err}"
+                )));
+            }
+        }
+        let doorway = self.apply_doorway_operator_to_base(&mut output);
+        self.floor_buoyancy_response_buf = output;
+        doorway
     }
 
     /// Runs the sequential per-surface buoyancy balance against the current
@@ -2309,6 +2375,9 @@ impl ThermalSolver {
     ) -> Result<(), HaresError> {
         let previous_active_flow_model = self.active_flow_model;
         self.save_lwr_warm_starts();
+        if !self.doorway_connections.is_empty() {
+            self.save_doorway_mixing();
+        }
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_trial_u
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2329,6 +2398,7 @@ impl ThermalSolver {
         // previously committed operator.
         self.active_flow_model = previous_active_flow_model;
         self.restore_lwr_warm_starts();
+        self.restore_doorway_mixing();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u
                 .copy_from(&self.floor_buoyancy_trial_u);
@@ -2362,6 +2432,9 @@ impl ThermalSolver {
             .copy_from_slice(&self.ext_temps_save_buf);
 
         self.build_coupling()?;
+        if !self.doorway_connections.is_empty() {
+            self.refresh_doorway_mixing(env)?;
+        }
         // The ideal-capacity solve reads the pre-buoyancy vector: its absolute
         // zone-column result is the pre-transfer value the integration then
         // projects, so the nonlinear transfer is not counted twice. The raw
@@ -2416,7 +2489,10 @@ impl ThermalSolver {
         self.input_phase = ThermalInputPhase::Prepared;
 
         self.last_u.copy_from(&u);
-        self.last_coupling.clone_from(&self.coupling_buf);
+        self.last_coupling.clear();
+        for &coupling in &self.coupling_buf {
+            self.last_coupling.push(coupling);
+        }
         if let Some(diag) = self.last_diag_coupling.as_mut() {
             diag.clone_from(&self.diag_coupling_buf);
         }
@@ -2442,6 +2518,7 @@ impl ThermalSolver {
     ///
     /// Zero allocation: the couplings and the per-zone report vector update in
     /// place; their lengths and zone order are unchanged.
+    #[inline(always)]
     fn recompute_airflow_diagnostics(&mut self) {
         let indoor_zone = self.config.indoor_zone_id;
         for c in &mut self.infiltration_buf {
@@ -2466,6 +2543,30 @@ impl ThermalSolver {
         for entry in &mut self.component_gains.infiltration_by_zone {
             if let Some(c) = self.infiltration_buf.iter().find(|c| c.zone == entry.0) {
                 entry.1 = c.q_infiltration_w;
+            }
+        }
+        if self.component_gains.by_zone.len() == 1 {
+            let zone = self.component_gains.by_zone[0].0;
+            for coupling in &self.infiltration_buf {
+                if coupling.zone == zone {
+                    let gains = &mut self.component_gains.by_zone[0].1;
+                    gains.infiltration_w = coupling.q_infiltration_w;
+                    gains.ventilation_w = coupling.q_forced_vent_w;
+                    gains.natural_ventilation_w = coupling.q_natural_vent_w;
+                }
+            }
+        } else {
+            for coupling in &self.infiltration_buf {
+                if let Ok(index) = self
+                    .component_gains
+                    .by_zone
+                    .binary_search_by_key(&coupling.zone, |(zone, _)| *zone)
+                {
+                    let gains = &mut self.component_gains.by_zone[index].1;
+                    gains.infiltration_w = coupling.q_infiltration_w;
+                    gains.ventilation_w = coupling.q_forced_vent_w;
+                    gains.natural_ventilation_w = coupling.q_natural_vent_w;
+                }
             }
         }
         if let Some(c) = self.infiltration_buf.iter().find(|c| c.zone == indoor_zone) {
@@ -2495,6 +2596,9 @@ impl ThermalSolver {
         let previous_active_flow_model = self.active_flow_model;
         let previous_input_phase = self.input_phase;
         self.save_lwr_warm_starts();
+        if !self.doorway_connections.is_empty() {
+            self.save_doorway_mixing();
+        }
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u_save_buf
                 .copy_from(&self.floor_buoyancy_pre_u);
@@ -2538,6 +2642,7 @@ impl ThermalSolver {
         self.active_flow_model = previous_active_flow_model;
         self.input_phase = previous_input_phase;
         self.restore_lwr_warm_starts();
+        self.restore_doorway_mixing();
         if !self.config.floor_buoyancy_surfaces.is_empty() {
             self.floor_buoyancy_pre_u
                 .copy_from(&self.floor_buoyancy_pre_u_save_buf);
@@ -2588,6 +2693,9 @@ impl ThermalSolver {
         // below, so the cached `N·x` survives into the step and balance; the
         // step's token check guards a model switch from `build_input_vector`.
         self.invalidate_solve_prefix();
+        if self.input_phase != ThermalInputPhase::Prepared && !self.doorway_connections.is_empty() {
+            self.refresh_doorway_mixing(env)?;
+        }
 
         // Save pre-step exterior surface temperatures so an error before the
         // step commits never advances the checkpointed `lwr_t_prev_c` warm
@@ -2736,6 +2844,16 @@ impl ThermalSolver {
                 self.woodbury_scratch.commit_step_products();
             }
         }
+        // The staged floor-buoyancy base state already carries the doorway
+        // operator; every other branch formed the fixed-operator base and
+        // completes the combined step here.
+        let base_has_doorway = buoyancy_base_next_valid && self.diag_coupling_buf.is_empty();
+        if !self.doorway_connections.is_empty() && !base_has_doorway {
+            let mut next = std::mem::take(&mut self.rhs_buf);
+            let result = self.apply_doorway_operator_to_base(&mut next);
+            self.rhs_buf = next;
+            result?;
+        }
 
         std::mem::swap(&mut self.x, &mut self.rhs_buf);
         *state_swapped = true;
@@ -2768,7 +2886,15 @@ impl ThermalSolver {
 
             let has_diag = !self.diag_coupling_buf.is_empty();
             let column_coupled = !self.coupling_buf.is_empty() && !self.coupling_is_inert;
-            if !column_coupled && !has_diag {
+            if self.doorway_operator_active {
+                let x_prev = std::mem::take(&mut self.rhs_buf);
+                let terms = self.combined_balance_terms_w(&u, &x_prev);
+                self.rhs_buf = x_prev;
+                let (external_w, internal_w, affine_w) = terms?;
+                self.thermal_balance_q_gains.push(external_w);
+                self.thermal_balance_q_gains.push(affine_w);
+                self.thermal_balance_q_loss = -internal_w;
+            } else if !column_coupled && !has_diag {
                 // Uncoupled step: external = B_d*u, internal = (A_d-I)*x_prev.
                 // The zero-state input product reuses the model's precomputed
                 // `N*0` so the control path stays bitwise with the uncoupled
@@ -2849,7 +2975,13 @@ impl ThermalSolver {
                     None => &self.model,
                 };
                 model.b_eff().mul_to(&u_port, &mut self.balance_buf_b);
-                if self.diag_coupling_buf.is_empty()
+                if !self.doorway_connections.is_empty() {
+                    let b_u_port = std::mem::take(&mut self.balance_buf_b);
+                    let response = self.fixed_linear_response_into(&b_u_port, &mut b_d_port);
+                    self.balance_buf_b = b_u_port;
+                    response?;
+                    self.apply_doorway_operator_to_base(&mut b_d_port)?;
+                } else if self.diag_coupling_buf.is_empty()
                     && (self.coupling_buf.is_empty() || self.coupling_is_inert)
                 {
                     model.step_u_only_into(&u_port, &mut b_d_port);
@@ -2992,55 +3124,83 @@ impl ThermalSolver {
         // effective input vector and includes the zone column's within-step
         // absorption, so both free-floating and conditioned steps close to
         // machine precision.
-        if let Some((zone_state_idx, c_zone, zone_input_idx)) = self.indoor_zone_balance_indices
-            && !self.active_zone_exchange_row().row_w.is_empty()
-            && zone_state_idx < self.x.len()
-            && zone_state_idx < self.rhs_buf.len()
-            && zone_input_idx < u.len()
-        {
-            // After the swap, self.x is T_next and self.rhs_buf is T_prev.
-            let t_prev = self.rhs_buf[zone_state_idx];
-            let t_next = self.x[zone_state_idx];
-            let stored_w = c_zone * (t_next - t_prev) / self.dt_s;
-            // Exact RC exchange into zone air (all matrix paths) for the active
-            // model variant: the discrete operator's own row, so a scheduled
-            // forced-flow step closes against the matrices that moved it.
-            let exchange = self.active_zone_exchange_row();
-            let mut exchange_w: f64 = exchange
-                .row_w
-                .iter()
-                .zip(self.rhs_buf.iter())
-                .map(|(c, t)| c * t)
-                .sum();
-            for &(col, coeff) in &exchange.env_col_coeffs {
-                if col < u.len() {
-                    exchange_w += coeff * u[col];
-                }
-            }
-            let scale = c_zone / self.dt_s;
-            if self.diag_coupling_buf.is_empty() {
-                // Full-column Woodbury closure. The step is
-                // `x_next = A_d x_prev + B_d (u + sum_k q_k e_{c_k})`, so the
-                // committed coupling corrections are absorbed into the
-                // effective input vector. Splitting the zone's own column out
-                // makes the direct zone-air injection explicit and leaves the
-                // remaining matrix and coupling terms in the exchange.
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
+        if !self.zone_energy_balance_specs.is_empty() {
+            let n_states = self.model.state_dim();
+            let active = self.active_flow_model;
+            let rows = match active {
+                Some(idx) => &self.zone_exchange_rows[idx + 1],
+                None => &self.zone_exchange_rows[0],
+            };
+            let model = match active {
+                Some(idx) => &self.config.ventilation.flow_models[idx].model,
+                None => &self.model,
+            };
+            let b_eff = model.b_eff();
+            let single_exchange_row = rows.len() == 1;
+            let single_by_zone = self.component_gains.by_zone.len() == 1;
+            let indoor_zone = self.config.indoor_zone_id;
+            for &(zone, zone_state_idx, c_zone, zone_input_idx) in &self.zone_energy_balance_specs {
+                let exchange = if single_exchange_row {
+                    if rows[0].0 == zone {
+                        Some(&rows[0].1)
+                    } else {
+                        None
+                    }
+                } else {
+                    rows.iter().find(|(z, _)| *z == zone).map(|(_, r)| r)
                 };
-                let b_row = model.b_eff().row(zone_state_idx);
-                let committed_q = self.woodbury_scratch.committed_q();
-                let mut q_zone = 0.0;
-                let mut q_other_exchange = 0.0;
-                for (cc, &q_k) in self.coupling_buf.iter().zip(committed_q) {
-                    if cc.input_col == zone_input_idx {
-                        q_zone += q_k;
-                    } else if cc.input_col < b_row.len() {
-                        q_other_exchange += q_k * b_row[cc.input_col];
+                let Some(exchange) = exchange else {
+                    continue;
+                };
+                if exchange.row_w.is_empty()
+                    || zone_state_idx >= self.x.len()
+                    || zone_state_idx >= self.rhs_buf.len()
+                    || zone_input_idx >= u.len()
+                {
+                    continue;
+                }
+                // After the swap, self.x is T_next and self.rhs_buf is T_prev.
+                let t_prev = self.rhs_buf[zone_state_idx];
+                let t_next = self.x[zone_state_idx];
+                let stored_w = c_zone * (t_next - t_prev) / self.dt_s;
+                // Exact RC exchange into zone air (all matrix paths) for the
+                // active model variant: the discrete operator's own row, so a
+                // scheduled forced-flow step closes against the matrices that
+                // moved it.
+                let mut exchange_w: f64 = exchange
+                    .row_w
+                    .iter()
+                    .zip(self.rhs_buf.iter())
+                    .map(|(c, t)| c * t)
+                    .sum();
+                for &(col, coeff) in &exchange.env_col_coeffs {
+                    if col < u.len() {
+                        exchange_w += coeff * u[col];
                     }
                 }
-                self.component_gains.zone_air_balance_residual_w =
+                let scale = c_zone / self.dt_s;
+                let mut doorway_response = 0.0;
+                if self.doorway_operator_active {
+                    for (edge, connection) in self.doorway_connections.iter().enumerate() {
+                        let h_mix = self.last_mixing[edge].sensible_conductance_w_k;
+                        let injection_w =
+                            h_mix * (self.x[connection.state_b] - self.x[connection.state_a]);
+                        doorway_response +=
+                            self.doorway_g_buf[edge * n_states + zone_state_idx] * injection_w;
+                    }
+                }
+                let mut residual = if self.diag_coupling_buf.is_empty() {
+                    let b_row = b_eff.row(zone_state_idx);
+                    let committed_q = self.woodbury_scratch.committed_q();
+                    let mut q_zone = 0.0;
+                    let mut q_other_exchange = 0.0;
+                    for (cc, &q_k) in self.coupling_buf.iter().zip(committed_q) {
+                        if cc.input_col == zone_input_idx {
+                            q_zone += q_k;
+                        } else if cc.input_col < b_row.len() {
+                            q_other_exchange += q_k * b_row[cc.input_col];
+                        }
+                    }
                     woodbury_zone_air_balance_residual_w(
                         c_zone,
                         self.dt_s,
@@ -3051,28 +3211,42 @@ impl ThermalSolver {
                         u[zone_input_idx],
                         q_zone,
                         q_other_exchange,
-                    );
-            } else {
-                // Legacy PerStepTarp diagonal operator:
-                // `(I + D)·x_next = (N − D)·x_prev + B_eff·u + f`, so each
-                // entry `(idx, d, f)` at this node contributes
-                // `scale·(f − d·(t_prev + t_next))` to `stored_w`.
-                let coupled_w: f64 = self
-                    .legacy_coupling_buf
-                    .iter()
-                    .filter(|&&(idx, _, _)| idx == zone_state_idx)
-                    .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_next)))
-                    .sum();
-                let model = match self.active_flow_model {
-                    Some(idx) => &self.config.ventilation.flow_models[idx].model,
-                    None => &self.model,
+                    )
+                } else {
+                    let t_base = t_next - doorway_response;
+                    let coupled_w: f64 = self
+                        .legacy_coupling_buf
+                        .iter()
+                        .filter(|&&(idx, _, _)| idx == zone_state_idx)
+                        .map(|&(_, d_j, f_j)| scale * (f_j - d_j * (t_prev + t_base)))
+                        .sum();
+                    let b_zz = b_eff[(zone_state_idx, zone_input_idx)];
+                    let direct_input_w =
+                        u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
+                    let terms_w = direct_input_w + exchange_w + coupled_w;
+                    stored_w - terms_w
                 };
-                let b_zz = model.b_eff()[(zone_state_idx, zone_input_idx)];
-                // The direct zone input has the same within-step RC absorption
-                // as in the Woodbury branch, alongside the diagonal terms.
-                let direct_input_w = u[zone_input_idx] + (scale * b_zz - 1.0) * u[zone_input_idx];
-                let terms_w = direct_input_w + exchange_w + coupled_w;
-                self.component_gains.zone_air_balance_residual_w = stored_w - terms_w;
+                if self.doorway_operator_active {
+                    residual -= scale * doorway_response;
+                }
+                if single_by_zone {
+                    if self.component_gains.by_zone[0].0 == zone {
+                        self.component_gains.by_zone[0]
+                            .1
+                            .zone_air_balance_residual_w = residual;
+                    }
+                } else if let Ok(index) = self
+                    .component_gains
+                    .by_zone
+                    .binary_search_by_key(&zone, |(z, _)| *z)
+                {
+                    self.component_gains.by_zone[index]
+                        .1
+                        .zone_air_balance_residual_w = residual;
+                }
+                if zone == indoor_zone {
+                    self.component_gains.zone_air_balance_residual_w = residual;
+                }
             }
         }
 
@@ -3281,7 +3455,10 @@ impl ThermalSolver {
         self.input_phase = ThermalInputPhase::Integrated;
 
         self.last_u.copy_from(&u);
-        self.last_coupling.clone_from(&self.coupling_buf);
+        self.last_coupling.clear();
+        for &coupling in &self.coupling_buf {
+            self.last_coupling.push(coupling);
+        }
         if self.config.film_coefficient_model == FilmCoefficientModel::PerStepTarp {
             match self.last_diag_coupling.as_mut() {
                 Some(diag) => diag.clone_from(&self.diag_coupling_buf),
@@ -3291,6 +3468,13 @@ impl ThermalSolver {
             self.last_diag_coupling = None;
         }
         self.u_buf = u;
+        if !self.doorway_connections.is_empty() {
+            self.commit_doorway_sensible_flows();
+            self.apply_doorway_zone_gains();
+        }
+        if self.is_multi_zone() {
+            self.recompute_multi_zone_aggregate_gains();
+        }
 
         let y_next = std::mem::replace(&mut self.y_buf, DVector::zeros(0));
         self.format_domain_update(&y_next, latent_by_zone, out);
@@ -3333,16 +3517,6 @@ impl ThermalSolver {
 
     #[inline(never)]
     fn accumulate_boundary_diagnostics(&mut self, u: &DVector<f64>) {
-        let zone_output_idx = self
-            .wiring
-            .zone_output_indices
-            .get(&self.config.indoor_zone_id)
-            .copied()
-            .expect(
-                "indoor zone output index must exist in the wiring; \
-                     validated at ThermalSolver construction",
-            );
-        let t_zone = self.y_buf[zone_output_idx];
         // Live window exterior-film conductance deltas augment the static
         // steady-state window conduction when that exact surface owns a
         // diagnostic, so window_heat_gain_w reports the solved U_live. The
@@ -3356,14 +3530,25 @@ impl ThermalSolver {
         }
         for (i, diag) in self.config.boundary_diagnostics.iter().enumerate() {
             use super::config::{BoundaryDiagnosticInfo, DrivingTemp};
-            let (q, category) = match diag {
+            let (q, category, zone_id) = match diag {
                 BoundaryDiagnosticInfo::RCNode {
                     inner_state_index,
+                    zone_id,
                     area_m2,
                     tilt_deg,
                     radiation_frac,
                     category,
                 } => {
+                    let zone_output_idx = self
+                        .wiring
+                        .zone_output_indices
+                        .get(zone_id)
+                        .copied()
+                        .expect(
+                            "diagnostic zone output index must exist in the wiring; \
+                             validated at ThermalSolver construction",
+                        );
+                    let t_zone = self.y_buf[zone_output_idx];
                     let t_surface = if let Some(surface_idx) = self.floor_buoyancy_by_diagnostic[i]
                     {
                         // An exact-Schur slab's diagnostic must include
@@ -3414,7 +3599,7 @@ impl ThermalSolver {
                         above_hotter,
                     );
                     let q_conv_w = h_nat * area_m2 * (t_surface - t_zone);
-                    (q_conv_w, *category)
+                    (q_conv_w, *category, *zone_id)
                 }
                 BoundaryDiagnosticInfo::SteadyState {
                     zone_id,
@@ -3466,23 +3651,121 @@ impl ThermalSolver {
                     (
                         ua_w_k * (t_driving - t_zone) + self.window_diagnostic_residual_w[i],
                         *category,
+                        *zone_id,
                     )
                 }
             };
+            let zone_entry = self
+                .component_gains
+                .by_zone
+                .binary_search_by_key(&zone_id, |(z, _)| *z)
+                .ok()
+                .map(|index| &mut self.component_gains.by_zone[index].1);
             match category {
-                super::config::BoundaryCategory::Wall => self.component_gains.wall_heat_gain_w += q,
-                super::config::BoundaryCategory::Floor => {
-                    self.component_gains.floor_heat_gain_w += q
+                super::config::BoundaryCategory::Wall => {
+                    self.component_gains.wall_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.wall_heat_gain_w += q;
+                    }
                 }
-                super::config::BoundaryCategory::Roof => self.component_gains.roof_heat_gain_w += q,
+                super::config::BoundaryCategory::Floor => {
+                    self.component_gains.floor_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.floor_heat_gain_w += q;
+                    }
+                }
+                super::config::BoundaryCategory::Roof => {
+                    self.component_gains.roof_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.roof_heat_gain_w += q;
+                    }
+                }
                 super::config::BoundaryCategory::Window => {
-                    self.component_gains.window_heat_gain_w += q
+                    self.component_gains.window_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.window_heat_gain_w += q;
+                    }
                 }
                 super::config::BoundaryCategory::InternalMass => {
-                    self.component_gains.internal_mass_heat_gain_w += q
+                    self.component_gains.internal_mass_heat_gain_w += q;
+                    if let Some(gains) = zone_entry {
+                        gains.internal_mass_heat_gain_w += q;
+                    }
+                }
+                super::config::BoundaryCategory::InterzonePartition => {
+                    if let Some(gains) = zone_entry {
+                        gains.interzone_partition_heat_gain_w += q;
+                    }
                 }
             }
         }
+    }
+
+    /// Publishes the legacy aggregate gains mirrored by
+    /// `component_gains.by_zone` as their multi-zone sums. Single-zone models
+    /// leave the legacy indoor aliases untouched bit-for-bit.
+    fn recompute_multi_zone_aggregate_gains(&mut self) {
+        if !self.is_multi_zone() {
+            return;
+        }
+        let mut window_solar = 0.0;
+        let mut window_through_glass = 0.0;
+        let mut wall = 0.0;
+        let mut floor = 0.0;
+        let mut roof = 0.0;
+        let mut window = 0.0;
+        let mut internal_mass = 0.0;
+        let mut infiltration = 0.0;
+        let mut ventilation = 0.0;
+        let mut natural_ventilation = 0.0;
+        let mut interior_lwr = 0.0;
+        let mut internal_gain = 0.0;
+        let mut hvac_heating = 0.0;
+        let mut hvac_cooling = 0.0;
+        let mut residual = 0.0;
+        for (zone, gains) in &self.component_gains.by_zone {
+            if !self.is_legacy_aggregate_zone(*zone) {
+                continue;
+            }
+            window_solar += gains.window_injected_w;
+            window_through_glass += gains.window_solar_w;
+            wall += gains.wall_heat_gain_w;
+            floor += gains.floor_heat_gain_w;
+            roof += gains.roof_heat_gain_w;
+            window += gains.window_heat_gain_w;
+            internal_mass += gains.internal_mass_heat_gain_w;
+            infiltration += gains.infiltration_w;
+            ventilation += gains.ventilation_w;
+            natural_ventilation += gains.natural_ventilation_w;
+            interior_lwr += gains.interior_lwr_w;
+            internal_gain += gains.internal_gain_w;
+            hvac_heating += gains.hvac_heating_w;
+            hvac_cooling += gains.hvac_cooling_w;
+            residual += gains.zone_air_balance_residual_w;
+        }
+        let combined_airflow_sensible_w = self
+            .infiltration_buf
+            .iter()
+            .filter(|coupling| self.is_legacy_aggregate_zone(coupling.zone))
+            .map(|coupling| coupling.q_sensible_diagnostic_w)
+            .sum();
+        let gains = &mut self.component_gains;
+        gains.combined_airflow_sensible_w = combined_airflow_sensible_w;
+        gains.window_solar_w = window_solar;
+        gains.window_through_glass_w = window_through_glass;
+        gains.wall_heat_gain_w = wall;
+        gains.floor_heat_gain_w = floor;
+        gains.roof_heat_gain_w = roof;
+        gains.window_heat_gain_w = window;
+        gains.internal_mass_heat_gain_w = internal_mass;
+        gains.infiltration_w = infiltration;
+        gains.ventilation_w = ventilation;
+        gains.natural_ventilation_w = natural_ventilation;
+        gains.interior_lwr_w = interior_lwr;
+        gains.internal_gain_w = internal_gain;
+        gains.hvac_heating_w = hvac_heating;
+        gains.hvac_cooling_w = hvac_cooling;
+        gains.zone_air_balance_residual_w = residual;
     }
 
     #[inline(never)]
@@ -3616,6 +3899,12 @@ impl ThermalSolver {
         backup.active_flow_model = self.active_flow_model;
         backup.input_phase = self.input_phase;
         backup.last_prepared_natural_vent_flow_m3_s = self.last_prepared_natural_vent_flow_m3_s;
+        for (save, live) in backup.doorway_mixing.iter_mut().zip(&self.last_mixing) {
+            save.open_fraction = live.open_fraction;
+            save.volume_flow_m3_s = live.volume_flow_m3_s;
+            save.mass_flow_kg_s = live.mass_flow_kg_s;
+            save.sensible_conductance_w_k = live.sensible_conductance_w_k;
+        }
     }
 
     #[inline(never)]
@@ -3705,6 +3994,15 @@ impl ThermalSolver {
             None => self.diag_coupling_buf.clear(),
         }
         self.last_prepared_natural_vent_flow_m3_s = backup.last_prepared_natural_vent_flow_m3_s;
+        for (live, save) in self.last_mixing.iter_mut().zip(&backup.doorway_mixing) {
+            live.open_fraction = save.open_fraction;
+            live.volume_flow_m3_s = save.volume_flow_m3_s;
+            live.mass_flow_kg_s = save.mass_flow_kg_s;
+            live.sensible_conductance_w_k = save.sensible_conductance_w_k;
+        }
+        if !self.doorway_connections.is_empty() {
+            self.invalidate_doorway_operator();
+        }
         self.non_port_zone_input_buf.clear();
         self.non_hvac_port_input_buf.fill(0.0);
         self.raw_coupling_buf.clear();
@@ -3771,7 +4069,8 @@ impl ThermalSolver {
     /// persistent state (`x`, `last_u`, couplings).
     ///
     /// Returns the required heating capacity in watts (positive), or 0.0 if
-    /// the zone is unknown or solving fails.
+    /// the zone is unknown. The legacy scalar path returns 0.0 when its solve
+    /// fails; the simultaneous path propagates solver errors.
     ///
     /// Reference: EnergyPlus `SizingManager.cc:285-390` (ZoneSizingCalc
     /// design-day methodology using ideal loads).
@@ -3781,15 +4080,52 @@ impl ThermalSolver {
         target_c: f64,
         design_outdoor_c: f64,
     ) -> Result<f64, ThermalSolverError> {
-        self.run_design_day(
-            zone,
-            target_c,
+        if !self.wiring.zone_sensible_input_indices.contains_key(&zone)
+            || !self.wiring.zone_output_indices.contains_key(&zone)
+        {
+            return Ok(0.0);
+        }
+        let targets = [(zone, target_c)];
+        let gains = [0.0];
+        let results = self.run_design_day(
+            &targets,
             design_outdoor_c,
             DesignDayProfile {
                 daily_range_c: 0.0,
                 solar_data: None,
             },
-            0.0,
+            &gains,
+            SiteLocation::default(),
+        )?;
+        Ok(results[0].1)
+    }
+
+    /// Run a simultaneous multi-zone design-day simulation for heating
+    /// equipment sizing.
+    ///
+    /// Every requested zone is held at its own target through the coupled
+    /// `K x K` ideal-capacity solve while all other zones float. Returns one
+    /// `(zone, capacity_w)` peak per requested zone in request order.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on a duplicate zone target, a non-finite target or design
+    /// temperature, an unregistered zone, or a coupled solve failure. An
+    /// empty target list returns an empty result.
+    pub fn autosize_design_day_heating_multizone(
+        &self,
+        zone_targets: &[(ZoneId, f64)],
+        design_outdoor_c: f64,
+    ) -> Result<Vec<(ZoneId, f64)>, ThermalSolverError> {
+        let gains = vec![0.0; zone_targets.len()];
+        self.run_design_day(
+            zone_targets,
+            design_outdoor_c,
+            DesignDayProfile {
+                daily_range_c: 0.0,
+                solar_data: None,
+            },
+            &gains,
             SiteLocation::default(),
         )
     }
@@ -3812,8 +4148,9 @@ impl ThermalSolver {
     /// * `site_elevation_m` — site elevation in meters
     ///
     /// Returns the peak HVAC input (positive) across the recording day
-    /// timesteps as the sizing capacity, or 0.0 if the zone is unknown or
-    /// solving fails.
+    /// timesteps as the sizing capacity, or 0.0 if the zone is unknown. The
+    /// legacy scalar path returns 0.0 when its solve fails; the simultaneous
+    /// path propagates solver errors.
     pub fn autosize_design_day_cooling(
         &self,
         zone: ZoneId,
@@ -3822,6 +4159,90 @@ impl ThermalSolver {
         site: SiteLocation,
         internal_gains_w: f64,
     ) -> Result<f64, ThermalSolverError> {
+        if !self.wiring.zone_sensible_input_indices.contains_key(&zone)
+            || !self.wiring.zone_output_indices.contains_key(&zone)
+        {
+            return Ok(0.0);
+        }
+        let SiteLocation {
+            latitude_deg: site_lat_deg,
+            longitude_deg: site_lon_deg,
+            elevation_m: site_elevation_m,
+        } = site;
+        let solar = precompute_hourly_solar_july21(site_lat_deg, site_lon_deg);
+        let targets = [(zone, target_c)];
+        let gains = [internal_gains_w];
+        let results = self.run_design_day(
+            &targets,
+            design_outdoor_c,
+            DesignDayProfile {
+                daily_range_c: COOLING_DESIGN_DAY_RANGE_C,
+                solar_data: Some(&solar),
+            },
+            &gains,
+            SiteLocation {
+                latitude_deg: site_lat_deg,
+                longitude_deg: site_lon_deg,
+                elevation_m: site_elevation_m,
+            },
+        )?;
+        Ok(results[0].1)
+    }
+
+    /// Run a simultaneous multi-zone design-day simulation for cooling
+    /// equipment sizing.
+    ///
+    /// Every requested zone is held at its own target through the coupled
+    /// `K x K` ideal-capacity solve while all other zones float.
+    /// `internal_gains_by_zone` supplies the sensible internal gain in watts for
+    /// every requested zone; an absent, duplicate, or unknown entry fails
+    /// closed.
+    ///
+    /// # Errors
+    ///
+    /// Fails closed on a duplicate zone target, a non-finite target or design
+    /// temperature, an unregistered zone, incomplete or duplicate per-zone
+    /// internal gains, a negative or implausible gain, or a coupled solve
+    /// failure. An empty target list returns an empty result.
+    pub fn autosize_design_day_cooling_multizone(
+        &self,
+        zone_targets: &[(ZoneId, f64)],
+        design_outdoor_c: f64,
+        site: SiteLocation,
+        internal_gains_by_zone: &[(ZoneId, f64)],
+    ) -> Result<Vec<(ZoneId, f64)>, ThermalSolverError> {
+        let mut gains = Vec::with_capacity(zone_targets.len());
+        for (zone, _) in zone_targets {
+            let matches: Vec<f64> = internal_gains_by_zone
+                .iter()
+                .filter(|(candidate, _)| candidate == zone)
+                .map(|(_, gain)| *gain)
+                .collect();
+            match matches.as_slice() {
+                [gain] => gains.push(*gain),
+                [] => {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "multi-zone cooling autosizing: no internal_gains_w supplied for zone {}",
+                        zone.0
+                    )));
+                }
+                _ => {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "multi-zone cooling autosizing: duplicate internal_gains_w entries for zone {}",
+                        zone.0
+                    )));
+                }
+            }
+        }
+        if let Some((zone, _)) = internal_gains_by_zone
+            .iter()
+            .find(|(zone, _)| !zone_targets.iter().any(|(target, _)| target == zone))
+        {
+            return Err(ThermalSolverError::Configuration(format!(
+                "multi-zone cooling autosizing: internal_gains_w names zone {}, which is not a sizing target",
+                zone.0
+            )));
+        }
         let SiteLocation {
             latitude_deg: site_lat_deg,
             longitude_deg: site_lon_deg,
@@ -3829,14 +4250,13 @@ impl ThermalSolver {
         } = site;
         let solar = precompute_hourly_solar_july21(site_lat_deg, site_lon_deg);
         self.run_design_day(
-            zone,
-            target_c,
+            zone_targets,
             design_outdoor_c,
             DesignDayProfile {
                 daily_range_c: COOLING_DESIGN_DAY_RANGE_C,
                 solar_data: Some(&solar),
             },
-            internal_gains_w,
+            &gains,
             SiteLocation {
                 latitude_deg: site_lat_deg,
                 longitude_deg: site_lon_deg,
@@ -3848,23 +4268,43 @@ impl ThermalSolver {
     /// Shared design-day simulation loop.
     ///
     /// Parameters:
+    /// - `zone_targets`: `(zone, target_c)` pairs to hold simultaneously via
+    ///   the coupled `K x K` ideal-capacity solve; other zones float.
     /// - `profile`: the design-day outdoor profile: the diurnal range for the
-    ///   dry-bulb profile (0 for constant, heating; ∼12 °C for cooling) and
+    ///   dry-bulb profile (0 for constant, heating; ~12 C for cooling) and
     ///   pre-computed hourly solar data, or `None` for zero solar (heating
     ///   design day)
-    /// - `internal_gains_w`: sensible internal gains [W]; added to the
-    ///   HVAC load for cooling design days (solar is `Some`).
-    ///   Zero for heating design days (conservative per Manual J).
+    /// - `internal_gains_by_zone`: sensible internal gains [W] parallel to
+    ///   `zone_targets`, added to each zone's HVAC load for cooling design
+    ///   days (solar is `Some`). Zero for heating design days (conservative
+    ///   per Manual J).
     /// - `site`: site coordinates; only the elevation is read here.
+    ///
+    /// Returns one `(zone, peak_load_w)` per target in target order.
     fn run_design_day(
         &self,
-        zone: ZoneId,
-        target_c: f64,
+        zone_targets: &[(ZoneId, f64)],
         design_outdoor_c: f64,
         profile: DesignDayProfile<'_>,
-        internal_gains_w: f64,
+        internal_gains_by_zone: &[f64],
         site: SiteLocation,
-    ) -> Result<f64, ThermalSolverError> {
+    ) -> Result<Vec<(ZoneId, f64)>, ThermalSolverError> {
+        if zone_targets.is_empty() {
+            return Ok(Vec::new());
+        }
+        if internal_gains_by_zone.len() != zone_targets.len() {
+            return Err(ThermalSolverError::Configuration(format!(
+                "design-day autosizing: {} targets require {} per-zone gains, got {}",
+                zone_targets.len(),
+                zone_targets.len(),
+                internal_gains_by_zone.len()
+            )));
+        }
+        if !design_outdoor_c.is_finite() {
+            return Err(ThermalSolverError::Configuration(format!(
+                "design-day autosizing: design_outdoor_c ({design_outdoor_c}) must be finite"
+            )));
+        }
         let DesignDayProfile {
             daily_range_c,
             solar_data,
@@ -3874,12 +4314,59 @@ impl ThermalSolver {
             longitude_deg: _,
             elevation_m: site_elevation_m,
         } = site;
-        let Some(&input_idx) = self.wiring.zone_sensible_input_indices.get(&zone) else {
-            return Ok(0.0);
-        };
-        let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
-            return Ok(0.0);
-        };
+        let target_count = zone_targets.len();
+        let mut input_indices = Vec::with_capacity(target_count);
+        let mut output_indices = Vec::with_capacity(target_count);
+        for (position, &(zone, target_c)) in zone_targets.iter().enumerate() {
+            if !target_c.is_finite() {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: target_c ({target_c}) for zone {} must be finite",
+                    zone.0
+                )));
+            }
+            if zone_targets[..position]
+                .iter()
+                .any(|(earlier, _)| *earlier == zone)
+            {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: duplicate target for zone {}",
+                    zone.0
+                )));
+            }
+            let Some(&input_idx) = self.wiring.zone_sensible_input_indices.get(&zone) else {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: zone {} has no sensible input column",
+                    zone.0
+                )));
+            };
+            let Some(&output_idx) = self.wiring.zone_output_indices.get(&zone) else {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: zone {} has no output row",
+                    zone.0
+                )));
+            };
+            input_indices.push(input_idx);
+            output_indices.push(output_idx);
+        }
+        // A configured doorway activates the coupled multi-zone path, so
+        // only a solver with neither the multi-zone flag nor doorways keeps
+        // the legacy scalar design-day loop.
+        let scalar_legacy = target_count == 1 && !self.is_multi_zone();
+        if !scalar_legacy {
+            for (&(zone, _), &gain) in zone_targets.iter().zip(internal_gains_by_zone) {
+                if !gain.is_finite() {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "design-day autosizing: internal_gains_w ({gain}) for zone {} must be finite",
+                        zone.0
+                    )));
+                }
+            }
+        }
+        let input_idx = input_indices[0];
+        let output_idx = output_indices[0];
+        let zone = zone_targets[0].0;
+        let target_c = zone_targets[0].1;
+        let internal_gains_w = internal_gains_by_zone[0];
 
         let dt_s = self.dt_s;
         let timesteps_per_hour = (3600.0 / dt_s).round().max(1.0) as usize;
@@ -3890,6 +4377,14 @@ impl ThermalSolver {
         let n_states = self.model.state_dim();
         let mut u = DVector::zeros(n_inputs);
         let mut x_next = DVector::zeros(n_states);
+        let mut background_zone_w = vec![0.0_f64; target_count];
+        let mut hvac_inputs = vec![0.0_f64; target_count];
+        let mut raw_state = DVector::zeros(n_states);
+        let requests: Vec<super::IdealCapacityRequest> = zone_targets
+            .iter()
+            .map(|&(zone, target_c)| super::IdealCapacityRequest::fixed(zone, target_c))
+            .collect();
+        let mut capacities = Vec::with_capacity(target_count);
         // The design day must size against the runtime's base coupled
         // operator, including the upward floor buoyancy projection and its
         // ideal-capacity fold; otherwise an autosized slab home is sized
@@ -4048,11 +4543,16 @@ impl ThermalSolver {
             .unzip();
 
         let mut peak_load: f64 = 0.0;
+        let mut peak_loads = vec![0.0_f64; target_count];
         #[cfg(feature = "observe")]
         let mut peak_timestep: usize = 0;
 
         #[cfg(feature = "observe")]
-        let zone_state_idx = self.wiring.zone_state_indices.get(&zone).copied();
+        let zone_state_idx = self
+            .wiring
+            .zone_state_indices
+            .get(&zone_targets[0].0)
+            .copied();
         #[cfg(feature = "observe")]
         let (mut observe_loads, mut observe_temps) = (
             Vec::with_capacity(timesteps_per_day),
@@ -4119,143 +4619,233 @@ impl ThermalSolver {
             })?;
             let coupled = !work.coupling_buf.is_empty();
 
-            // Solve for ideal HVAC input
-            // The pre-transfer background the projection and the ideal-capacity
-            // fold read. The zone column can already contain solar heat; the
-            // scalar solve treats that column as its variable and excludes its
-            // existing value, so retain the non-HVAC share explicitly.
-            let zone_non_hvac_w = u[input_idx];
-            if has_floor_buoyancy {
-                work.ideal_background_buf.copy_from(&u);
-            }
-            let total_result = if coupled {
-                work.model
-                    .fill_shared_prefix(&work.x, &u, &mut work.solve_scratch);
-                work.model.solve_column_coupled_tail(
-                    &u,
-                    ScalarSolveTarget {
-                        y_target: target_c,
-                        output_index: output_idx,
-                        input_index: input_idx,
-                    },
-                    &mut work.solve_scratch,
-                    &mut work.woodbury_scratch,
-                )
-            } else {
-                work.model.solve_for_output_input(
-                    &work.x,
-                    &u,
-                    target_c,
-                    output_idx,
-                    input_idx,
-                    &mut work.solve_scratch,
-                )
-            };
-            let total = match total_result {
-                Ok(val) if val.is_finite() => Some(val),
-                _other => {
-                    tracing::debug!(
-                        timestep = t,
-                        coupled,
-                        "design-day ideal-input solve returned non-finite or \
-                         errored; using 0.0 for this timestep"
-                    );
-                    None
+            if scalar_legacy {
+                // The untouched single-zone scalar loop.
+                let zone_non_hvac_w = u[input_idx];
+                if has_floor_buoyancy {
+                    work.ideal_background_buf.copy_from(&u);
                 }
-            };
-            // Both scalar solves fill `work.solve_scratch.n_x()` for `work.x`
-            // and the base model before running the tail.
-            work.n_x_valid = true;
-            work.n_x_model = ActiveModelToken(None);
-            // Fold the nonlinear upward floor transfer into the ideal input,
-            // exactly as `solve_ideal_capacity_for_target` does. The returned
-            // HVAC share excludes the non-HVAC heat already in the zone column;
-            // adding it back below preserves that background for the state step.
-            let (hvac_input, buoyancy_fluxes_ready) = match total {
-                Some(total) => {
-                    if !has_floor_buoyancy {
-                        (total - zone_non_hvac_w, true)
-                    } else {
-                        let (required, fluxes_ready) =
-                            work.floor_buoyancy_capacity_share(zone, total, coupled);
-                        (required - zone_non_hvac_w, fluxes_ready)
-                    }
-                }
-                None => (0.0, false),
-            };
-            u[input_idx] += hvac_input;
-            if has_floor_buoyancy {
-                if buoyancy_fluxes_ready {
-                    work.apply_floor_buoyancy_flux_buf(&mut u);
-                } else {
-                    work.apply_floor_buoyancy_forcing(&mut u).map_err(|err| {
-                        ThermalSolverError::Configuration(format!(
-                            "design-day floor buoyancy projection failed at timestep {t}: {err}"
-                        ))
-                    })?;
-                }
-                if work.ground_system.has_cross_surface_sources() {
-                    work.refresh_kiva_ground_temperatures(&mut u)
-                        .map_err(|err| {
-                            ThermalSolverError::Configuration(format!(
-                                "design-day Kiva ground refresh failed at timestep {t}: {err}"
-                            ))
-                        })?;
-                }
-            }
-
-            // Step the state-space model forward reusing `work.solve_scratch.n_x()`,
-            // through the active coupling operator when the LWR coupling is present.
-            if coupled {
-                work.model
-                    .step_with_column_coupling_from_nx_into(
-                        work.solve_scratch.n_x(),
+                let total_result = if coupled {
+                    work.model
+                        .fill_shared_prefix(&work.x, &u, &mut work.solve_scratch);
+                    work.model.solve_column_coupled_tail(
                         &u,
-                        &mut x_next,
+                        ScalarSolveTarget {
+                            y_target: target_c,
+                            output_index: output_idx,
+                            input_index: input_idx,
+                        },
+                        &mut work.solve_scratch,
                         &mut work.woodbury_scratch,
                     )
+                } else {
+                    work.model.solve_for_output_input(
+                        &work.x,
+                        &u,
+                        target_c,
+                        output_idx,
+                        input_idx,
+                        &mut work.solve_scratch,
+                    )
+                };
+                let total = match total_result {
+                    Ok(val) if val.is_finite() => Some(val),
+                    _other => {
+                        tracing::debug!(
+                            timestep = t,
+                            coupled,
+                            "design-day ideal-input solve returned non-finite or \
+                             errored; using 0.0 for this timestep"
+                        );
+                        None
+                    }
+                };
+                work.n_x_valid = true;
+                work.n_x_model = ActiveModelToken(None);
+                let (hvac_input, buoyancy_fluxes_ready) = match total {
+                    Some(total) => {
+                        if !has_floor_buoyancy {
+                            (total - zone_non_hvac_w, true)
+                        } else {
+                            let (required, fluxes_ready) =
+                                work.floor_buoyancy_capacity_share(zone, total, coupled);
+                            (required - zone_non_hvac_w, fluxes_ready)
+                        }
+                    }
+                    None => (0.0, false),
+                };
+                hvac_inputs[0] = hvac_input;
+                u[input_idx] += hvac_input;
+                if has_floor_buoyancy {
+                    if buoyancy_fluxes_ready {
+                        work.apply_floor_buoyancy_flux_buf(&mut u);
+                    } else {
+                        work.apply_floor_buoyancy_forcing(&mut u).map_err(|err| {
+                            ThermalSolverError::Configuration(format!(
+                                "design-day floor buoyancy projection failed at timestep {t}: {err}"
+                            ))
+                        })?;
+                    }
+                    if work.ground_system.has_cross_surface_sources() {
+                        work.refresh_kiva_ground_temperatures(&mut u)
+                            .map_err(|err| {
+                                ThermalSolverError::Configuration(format!(
+                                    "design-day Kiva ground refresh failed at timestep {t}: {err}"
+                                ))
+                            })?;
+                    }
+                }
+
+                if coupled {
+                    work.model
+                        .step_with_column_coupling_from_nx_into(
+                            work.solve_scratch.n_x(),
+                            &u,
+                            &mut x_next,
+                            &mut work.woodbury_scratch,
+                        )
+                        .map_err(|err| {
+                            ThermalSolverError::Configuration(format!(
+                                "design-day coupled step failed at timestep {t}: {err}"
+                            ))
+                        })?;
+                } else {
+                    work.model
+                        .step_from_nx_into(work.solve_scratch.n_x(), &u, &mut x_next);
+                }
+                std::mem::swap(&mut work.x, &mut x_next);
+                work.invalidate_n_x();
+            } else {
+                // Simultaneous multi-zone design day: hold every requested
+                // zone at its target through the coupled K x K ideal solve
+                // while unrequested zones float.
+                work.refresh_doorway_mixing_for_design_day()
                     .map_err(|err| {
                         ThermalSolverError::Configuration(format!(
-                            "design-day coupled step failed at timestep {t}: {err}"
+                            "design-day doorway mixing failed at timestep {t}: {err}"
                         ))
                     })?;
-            } else {
+                for pos in 0..target_count {
+                    background_zone_w[pos] = u[input_indices[pos]];
+                }
+                work.invalidate_shared_prefix();
+                work.input_phase = ThermalInputPhase::Unprepared;
+                work.late_non_hvac_port_input_delta.fill(0.0);
+                work.non_port_zone_input_w.clear();
+                work.non_hvac_port_input_w.fill(0.0);
+                work.last_u.copy_from(&u);
+                if has_floor_buoyancy {
+                    work.floor_buoyancy_pre_u.copy_from(&u);
+                }
+                work.solve_ideal_capacities_for_targets(&requests, &mut capacities)
+                    .map_err(|err| {
+                        ThermalSolverError::Configuration(format!(
+                            "design-day multi-zone ideal solve failed at timestep {t}: {err}"
+                        ))
+                    })?;
+                for pos in 0..target_count {
+                    let (zone_id, _) = zone_targets[pos];
+                    let capacity = capacities
+                        .iter()
+                        .find(|(zone, _)| *zone == zone_id)
+                        .map(|(_, capacity)| *capacity)
+                        .ok_or_else(|| {
+                            ThermalSolverError::Configuration(format!(
+                                "design-day multi-zone ideal solve omitted zone {}",
+                                zone_id.0
+                            ))
+                        })?;
+                    if !capacity.is_finite() {
+                        return Err(ThermalSolverError::Configuration(format!(
+                            "design-day multi-zone ideal solve returned non-finite capacity {capacity} for zone {}",
+                            zone_id.0
+                        )));
+                    }
+                    hvac_inputs[pos] = capacity - background_zone_w[pos];
+                    u[input_indices[pos]] = capacity;
+                }
+                if has_floor_buoyancy {
+                    work.apply_floor_buoyancy_flux_buf(&mut u);
+                    if work.ground_system.has_cross_surface_sources() {
+                        work.refresh_kiva_ground_temperatures(&mut u)
+                            .map_err(|err| {
+                                ThermalSolverError::Configuration(format!(
+                                    "design-day Kiva ground refresh failed at timestep {t}: {err}"
+                                ))
+                            })?;
+                    }
+                }
+                work.invalidate_shared_prefix();
                 work.model
-                    .step_from_nx_into(work.solve_scratch.n_x(), &u, &mut x_next);
+                    .fill_shared_prefix(&work.x, &u, &mut work.solve_scratch);
+                work.n_x_valid = true;
+                work.n_x_model = ActiveModelToken(None);
+                raw_state.copy_from(work.solve_scratch.rhs());
+                work.combined_step_from_raw_into(&raw_state, &mut x_next)
+                    .map_err(|err| {
+                        ThermalSolverError::Configuration(format!(
+                            "design-day multi-zone coupled step failed at timestep {t}: {err}"
+                        ))
+                    })?;
+                std::mem::swap(&mut work.x, &mut x_next);
+                work.invalidate_n_x();
             }
-            std::mem::swap(&mut work.x, &mut x_next);
-            work.invalidate_n_x();
 
             // ── Record on the recording day ────────────────────────────
             if t >= WARMUP_DAYS * timesteps_per_day {
-                // ACCA Manual J-2016 §7: cooling design loads must include
-                // internal gains from occupancy, lighting, and appliances.
-                // Internal gains are added to the required HVAC input:
-                // they increase the cooling requirement because the HVAC
-                // must remove additional heat generated inside the zone.
-                let load = hvac_input.abs() + internal_gains_w;
-                if load > peak_load {
-                    peak_load = load;
+                if scalar_legacy {
+                    // ACCA Manual J-2016 section 7: cooling design loads must include
+                    // internal gains from occupancy, lighting, and appliances.
+                    // Internal gains are added to the required HVAC input:
+                    // they increase the cooling requirement because the HVAC
+                    // must remove additional heat generated inside the zone.
+                    let hvac_input = hvac_inputs[0];
+                    let load = hvac_input.abs() + internal_gains_w;
+                    if load > peak_load {
+                        peak_load = load;
+                        #[cfg(feature = "observe")]
+                        {
+                            peak_timestep = timestep_in_day;
+                        }
+                    }
                     #[cfg(feature = "observe")]
                     {
-                        peak_timestep = timestep_in_day;
+                        observe_loads.push(hvac_input);
+                        let zone_db = if let Some(si) = zone_state_idx {
+                            observe_temps.push(work.x[si]);
+                            work.x[si]
+                        } else {
+                            f64::NAN
+                        };
+                        tracing::debug!(
+                            sizing.timestep = timestep_in_day,
+                            sizing.zone_db_c = zone_db,
+                            sizing.hvac_input_w = hvac_input,
+                            "design-day per-timestep telemetry"
+                        );
                     }
-                }
-                #[cfg(feature = "observe")]
-                {
-                    observe_loads.push(hvac_input);
-                    let zone_db = if let Some(si) = zone_state_idx {
-                        observe_temps.push(work.x[si]);
-                        work.x[si]
-                    } else {
-                        f64::NAN
-                    };
-                    tracing::debug!(
-                        sizing.timestep = timestep_in_day,
-                        sizing.zone_db_c = zone_db,
-                        sizing.hvac_input_w = hvac_input,
-                        "design-day per-timestep telemetry"
-                    );
+                } else {
+                    for pos in 0..target_count {
+                        // Opposite-mode demand is not capacity for this design
+                        // day. Cooling gains offset a positive (heating) base
+                        // load before the directional peak is taken.
+                        let signed_load = if solar_data.is_some() {
+                            internal_gains_by_zone[pos] - hvac_inputs[pos]
+                        } else {
+                            hvac_inputs[pos]
+                        };
+                        let load = signed_load.max(0.0);
+                        if load > peak_loads[pos] {
+                            peak_loads[pos] = load;
+                        }
+                        #[cfg(feature = "observe")]
+                        tracing::debug!(
+                            sizing.timestep = timestep_in_day,
+                            sizing.zone_id = zone_targets[pos].0.0,
+                            sizing.hvac_input_w = hvac_inputs[pos],
+                            "design-day multi-zone per-timestep telemetry"
+                        );
+                    }
                 }
             }
         }
@@ -4263,50 +4853,98 @@ impl ThermalSolver {
         // ── Invariant: peak load must be non-negative and finite; the gains
         //    input must be in range. Unconditional in every build profile:
         //    the peak is a solver product and the gains are caller input. ──
-        if !peak_load.is_finite() || peak_load < 0.0 {
-            return Err(ThermalSolverError::Configuration(format!(
-                "design-day autosizing: peak_load ({peak_load}) must be non-negative and finite"
-            )));
-        }
-        if internal_gains_w < 0.0 {
-            return Err(ThermalSolverError::Configuration(format!(
-                "design-day autosizing: internal_gains_w ({internal_gains_w}) must be non-negative"
-            )));
-        }
-        if internal_gains_w >= 5_000.0 {
-            return Err(ThermalSolverError::Configuration(format!(
-                "design-day autosizing: internal_gains_w ({internal_gains_w}) implausibly large \
-                 for a single-family residence (>= 5 kW)"
-            )));
+        if scalar_legacy {
+            if !peak_load.is_finite() || peak_load < 0.0 {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: peak_load ({peak_load}) must be non-negative and finite"
+                )));
+            }
+            if internal_gains_w < 0.0 {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: internal_gains_w ({internal_gains_w}) must be non-negative"
+                )));
+            }
+            if internal_gains_w >= 5_000.0 {
+                return Err(ThermalSolverError::Configuration(format!(
+                    "design-day autosizing: internal_gains_w ({internal_gains_w}) implausibly large \
+                     for a single-family residence (>= 5 kW)"
+                )));
+            }
+        } else {
+            for pos in 0..target_count {
+                let zone_id = zone_targets[pos].0;
+                let peak = peak_loads[pos];
+                if !peak.is_finite() || peak < 0.0 {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "design-day autosizing: peak_load ({peak}) for zone {} must be non-negative and finite",
+                        zone_id.0
+                    )));
+                }
+                let gain = internal_gains_by_zone[pos];
+                if gain < 0.0 {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "design-day autosizing: internal_gains_w ({gain}) for zone {} must be non-negative",
+                        zone_id.0
+                    )));
+                }
+                if gain >= 5_000.0 {
+                    return Err(ThermalSolverError::Configuration(format!(
+                        "design-day autosizing: internal_gains_w ({gain}) for zone {} is implausibly large for a single-family residence (>= 5 kW)",
+                        zone_id.0
+                    )));
+                }
+            }
         }
 
         // ── Telemetry ──────────────────────────────────────────────────────
         #[cfg(feature = "observe")]
         {
-            let mean_load = if observe_loads.is_empty() {
-                f64::NAN
+            if scalar_legacy {
+                let mean_load = if observe_loads.is_empty() {
+                    f64::NAN
+                } else {
+                    observe_loads.iter().sum::<f64>() / observe_loads.len() as f64
+                };
+                let mean_temp = if observe_temps.is_empty() {
+                    f64::NAN
+                } else {
+                    observe_temps.iter().sum::<f64>() / observe_temps.len() as f64
+                };
+                tracing::info!(
+                    sizing.peak_load_w = peak_load,
+                    sizing.peak_timestep = peak_timestep,
+                    sizing.num_warmup_days = WARMUP_DAYS,
+                    sizing.mean_load_w = mean_load,
+                    sizing.mean_zone_db_c = mean_temp,
+                    sizing.daily_range_c = daily_range_c,
+                    sizing.timesteps_per_day = timesteps_per_day,
+                    sizing.internal_gains_w = internal_gains_w,
+                    "design-day autosizing complete"
+                );
             } else {
-                observe_loads.iter().sum::<f64>() / observe_loads.len() as f64
-            };
-            let mean_temp = if observe_temps.is_empty() {
-                f64::NAN
-            } else {
-                observe_temps.iter().sum::<f64>() / observe_temps.len() as f64
-            };
-            tracing::info!(
-                sizing.peak_load_w = peak_load,
-                sizing.peak_timestep = peak_timestep,
-                sizing.num_warmup_days = WARMUP_DAYS,
-                sizing.mean_load_w = mean_load,
-                sizing.mean_zone_db_c = mean_temp,
-                sizing.daily_range_c = daily_range_c,
-                sizing.timesteps_per_day = timesteps_per_day,
-                sizing.internal_gains_w = internal_gains_w,
-                "design-day autosizing complete"
-            );
+                for pos in 0..target_count {
+                    tracing::info!(
+                        sizing.zone_id = zone_targets[pos].0.0,
+                        sizing.peak_load_w = peak_loads[pos],
+                        sizing.num_warmup_days = WARMUP_DAYS,
+                        sizing.daily_range_c = daily_range_c,
+                        sizing.timesteps_per_day = timesteps_per_day,
+                        sizing.internal_gains_w = internal_gains_by_zone[pos],
+                        "design-day multi-zone autosizing complete"
+                    );
+                }
+            }
         }
 
-        Ok(peak_load)
+        if scalar_legacy {
+            Ok(vec![(zone, peak_load)])
+        } else {
+            Ok(zone_targets
+                .iter()
+                .zip(peak_loads)
+                .map(|(&(zone, _), peak)| (zone, peak))
+                .collect())
+        }
     }
 }
 

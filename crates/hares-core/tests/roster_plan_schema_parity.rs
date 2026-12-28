@@ -88,6 +88,7 @@ fn ochre_dwelling(hpxml_name: &str, output_dir: &tempfile::TempDir) -> Dwelling 
             100,
             None,
         ),
+        zone_manifest: None,
     })
     .unwrap_or_else(|err| panic!("assemble {hpxml_name}: {err}"))
 }
@@ -266,6 +267,7 @@ fn hybrid_dwelling(output_dir: &tempfile::TempDir) -> Dwelling {
             100,
             None,
         ),
+        zone_manifest: None,
     })
     .expect("assemble the hybrid dwelling")
 }

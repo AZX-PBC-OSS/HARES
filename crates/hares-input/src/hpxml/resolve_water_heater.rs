@@ -71,18 +71,32 @@ fn resolve_bedroom_count(
 
 /// Resolve the numeric `zone_id` (1-indexed) corresponding to an HPXML
 /// `<Location>` string (e.g. "garage", "conditioned space"), by matching
-/// against the zone types in the parsed `Building`.
+/// canonical space kinds and conditioning in the parsed `Building`.
 ///
-/// Returns `None` when the location string does not match any zone in the
-/// building (should not happen for well-formed HPXML but is not a hard error).
+/// Returns `None` when no zone or more than one zone matches, so a modeled
+/// location never resolves to an arbitrary zone.
 fn zone_id_for_location(building: &Building, location_text: &str) -> Option<u16> {
     let zone_type = super::building::parse_zone_label(location_text);
-    let key = super::building::zone_key(&zone_type);
-    building
-        .zones
-        .iter()
-        .position(|z| super::building::zone_key(&z.zone_type) == key)
-        .map(|idx| (idx as u16) + 1)
+    let mut matches = building.zones.iter().enumerate().filter(|(_, zone)| {
+        use hares_types::SpaceKind;
+        match &zone_type {
+            super::building::ZoneType::Conditioned => {
+                zone.kind == SpaceKind::Indoor && zone.is_conditioned()
+            }
+            super::building::ZoneType::Attic => zone.kind == SpaceKind::Attic,
+            super::building::ZoneType::Garage => zone.kind == SpaceKind::Garage,
+            super::building::ZoneType::Foundation => zone.kind == SpaceKind::Foundation,
+            super::building::ZoneType::Outdoor
+            | super::building::ZoneType::Ground
+            | super::building::ZoneType::Adjacent
+            | super::building::ZoneType::Other(_) => false,
+        }
+    });
+    let (idx, _) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    u16::try_from(idx + 1).ok()
 }
 
 /// Share of a heat pump water heater's sensible gain that lands on interior
@@ -647,6 +661,12 @@ pub(super) fn resolve_water_heaters(
             }
         }
 
+        spec.zone_key = zone_id.and_then(|id| {
+            building
+                .zones
+                .get(usize::from(id.saturating_sub(1)))
+                .map(|zone| zone.key.clone())
+        });
         specs.push(spec);
     }
     // Invariant: when multiple WaterHeatingSystem elements are present, each
@@ -883,6 +903,7 @@ where
         hvac_sequence_rank: None,
         hvac_cooling_sequence_rank: None,
         hvac_is_backup: false,
+        zone_key: None,
     })
 }
 
@@ -1645,7 +1666,7 @@ mod tests {
 
     use crate::defaults::DefaultsStore;
 
-    use super::super::building::{Building, Site, SiteType, Zone, ZoneType};
+    use super::super::building::{Building, Site, SiteType, Zone};
 
     use super::super::test_support::captured_warnings;
 
@@ -1672,7 +1693,11 @@ mod tests {
             },
             // Every HPXML building has its conditioned zone.
             zones: vec![Zone {
-                zone_type: ZoneType::Conditioned,
+                key: hares_types::ZoneKey::from("conditioned"),
+                kind: hares_types::SpaceKind::Indoor,
+                conditioning: hares_types::Conditioning::Conditioned,
+                display_name: None,
+                residual_partition_mass_area_m2: None,
                 floor_area_m2: None,
                 volume_m3: None,
                 attached_wall_ids: vec![],
@@ -1682,6 +1707,11 @@ mod tests {
                 ventilation_sla: None,
                 height_m: None,
                 hpxml_location: None,
+                infiltration_weight: None,
+                ventilation_flow_m3_s: None,
+                ventilation_schedule_column: None,
+                heating_setpoint_c: None,
+                cooling_setpoint_c: None,
             }],
             boundaries: vec![],
             windows: vec![],
@@ -1725,6 +1755,11 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: crate::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         }
     }
 
@@ -4533,7 +4568,11 @@ mod tests {
             },
             zones: vec![
                 Zone {
-                    zone_type: ZoneType::Conditioned,
+                    key: hares_types::ZoneKey::from("conditioned"),
+                    kind: hares_types::SpaceKind::Indoor,
+                    conditioning: hares_types::Conditioning::Conditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: None,
                     volume_m3: None,
                     attached_wall_ids: vec![],
@@ -4543,9 +4582,18 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Garage,
+                    key: hares_types::ZoneKey::from("garage"),
+                    kind: hares_types::SpaceKind::Garage,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: None,
                     volume_m3: None,
                     attached_wall_ids: vec![],
@@ -4555,9 +4603,18 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
                 Zone {
-                    zone_type: ZoneType::Attic,
+                    key: hares_types::ZoneKey::from("attic"),
+                    kind: hares_types::SpaceKind::Attic,
+                    conditioning: hares_types::Conditioning::Unconditioned,
+                    display_name: None,
+                    residual_partition_mass_area_m2: None,
                     floor_area_m2: None,
                     volume_m3: None,
                     attached_wall_ids: vec![],
@@ -4567,6 +4624,11 @@ mod tests {
                     ventilation_sla: None,
                     height_m: None,
                     hpxml_location: None,
+                    infiltration_weight: None,
+                    ventilation_flow_m3_s: None,
+                    ventilation_schedule_column: None,
+                    heating_setpoint_c: None,
+                    cooling_setpoint_c: None,
                 },
             ],
             boundaries: vec![],
@@ -4616,6 +4678,11 @@ mod tests {
             eri_calculation_version: None,
             ventilation_flow_schedule_col: None,
             ventilation_flow_schedule_values: Vec::new(),
+            doorways: Vec::new(),
+            space_manual_j_inputs: Vec::new(),
+            building_manual_j_inputs: crate::hpxml::building::ManualJDesignInputs::default(),
+            occupancy_bindings: Vec::new(),
+            has_zone_manifest: false,
         };
 
         // Conditioned zone is at index 0 → zone_id 1
@@ -4631,6 +4698,38 @@ mod tests {
         assert_eq!(zone_id_for_location(&building, "unfinished basement"), None);
         // Unknown location → None
         assert_eq!(zone_id_for_location(&building, "rooftop"), None);
+    }
+
+    #[test]
+    fn zone_id_for_location_follows_space_kinds_with_custom_zone_keys() {
+        let details = parse_xml_document("<BuildingDetails/>").expect("test details parse");
+        let mut building = building_for_test(&details);
+        building.zones[0].key = hares_types::ZoneKey::from("living");
+        let mut garage = building.zones[0].clone();
+        garage.key = hares_types::ZoneKey::from("parking");
+        garage.kind = hares_types::SpaceKind::Garage;
+        garage.conditioning = hares_types::Conditioning::Unconditioned;
+        building.zones.push(garage);
+        let mut attic = building.zones[0].clone();
+        attic.key = hares_types::ZoneKey::from("roof_cavity");
+        attic.kind = hares_types::SpaceKind::Attic;
+        attic.conditioning = hares_types::Conditioning::Unconditioned;
+        building.zones.push(attic);
+
+        assert_eq!(
+            zone_id_for_location(&building, "conditioned space"),
+            Some(1)
+        );
+        assert_eq!(zone_id_for_location(&building, "garage"), Some(2));
+        assert_eq!(zone_id_for_location(&building, "attic vented"), Some(3));
+    }
+
+    #[test]
+    fn conditioned_location_does_not_resolve_to_a_floating_indoor_zone() {
+        let details = parse_xml_document("<BuildingDetails/>").expect("test details parse");
+        let mut building = building_for_test(&details);
+        building.zones[0].conditioning = hares_types::Conditioning::Unconditioned;
+        assert_eq!(zone_id_for_location(&building, "conditioned space"), None);
     }
 
     #[test]

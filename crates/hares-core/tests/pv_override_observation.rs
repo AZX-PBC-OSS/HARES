@@ -61,6 +61,7 @@ fn pv_dwelling() -> Dwelling {
             42,
             None,
         ),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("dwelling builds")
 }

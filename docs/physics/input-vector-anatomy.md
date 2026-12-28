@@ -10,10 +10,13 @@ construction in `hares-core::dwelling::solver_builder`:
                                       (ground-node temps…, outdoor air temp)
 [ n_ext .. +n_ext_surface_inputs )    one column per outdoor boundary with
                                       RC layers, plus each non-same-zone
-                                      inter-zone boundary in ScriptF mode
-                                      (outer_wiring), gain 1/C_outer_node
-[ … .. +n_int_surface_inputs )        StarMesh: one column per conditioned-
-                                      interior boundary with RC layers.
+                                      inter-zone boundary in ScriptF mode and
+                                      each indoor-to-indoor partition in
+                                      StarMesh mode (outer_wiring),
+                                      gain 1/C_outer_node
+[ ... .. +n_int_surface_inputs )      StarMesh: one column per indoor-interior
+                                      boundary with RC layers, conditioned or
+                                      floating unconditioned.
                                       ScriptF: every enclosed-zone interior
                                       boundary with RC layers (inner_wiring),
                                       gain 1/C_inner_node
@@ -29,7 +32,7 @@ Writers per column class (all in `thermal_solver/`):
 | Columns | Writer | Contents |
 |---|---|---|
 | environmental | `apply_outdoor_inputs` | driving temperatures (outdoor, and each ground driver's legacy Kusuda depth temperature or coupled 2D Kiva interface temperature) |
-| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr+DeltaQ_conv)·rad_frac`; rad_frac==0 surfaces: explicit `DeltaQ_conv`). ScriptF inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
+| ext-surface | Outdoor columns: `apply_exterior_solar_inputs` (rad_frac==0 surfaces), `apply_exterior_longwave_inputs_iterative` (rad_frac>0 surfaces: `(solar+q_lwr+DeltaQ_conv)*rad_frac`; rad_frac==0 surfaces: explicit `DeltaQ_conv`). Inter-zone columns: solar distribution, interior LWR, and radiant port distribution | Outdoor skin fluxes, or adjacent-zone interior flux splits via `radiation_frac`; see `docs/physics/exterior-surface-balance.md` |
 | int-surface | solar distribution deposits (`solar.rs`), interior LWR (ScriptF mode), radiant port distribution | interior flux splits via `radiation_frac` |
 | zone sensible | port accumulators (convective, radiant, shortwave), window solar air share, window sky-LWR correction, opaque iterative skin share, interior-LWR air residual, no-node boundary fallbacks | direct zone-air watts |
 
@@ -54,9 +57,13 @@ scheduled-ventilation residual, and the linearized exterior LWR branch
 (rad_frac==0) travel as `ColumnCoupling` records through the full-column
 Woodbury operator rather than through the `u` vector; each record carries its
 `input_col` and the coupled step injects `q_k` through that column of `B_d`
-(`x_next = x_raw + sum_k q_k B_d[:, input_col_k]`). Nonempty experimental
-per-step TARP records in `diag_coupling_buf` select the combined legacy
-diagonal operator for all state-dependent couplings (infiltration,
-mechanical and natural ventilation, scheduled residuals, and `rad_frac == 0`
-exterior LWR), not only convection. See `stepping.rs::build_coupling` and
+(`x_next = x_raw + sum_k q_k B_d[:, input_col_k]`). Doorway mixing similarly
+bypasses `u`: its step-start frozen sensible conductance is solved through the
+`E x E` doorway operator composed with the active fixed coupling operator and
+injects equal-and-opposite heat into the two zones' sensible columns
+(`doorway.rs`, `interzone_mixing.rs`). Nonempty experimental per-step TARP
+records in `diag_coupling_buf` select the combined legacy diagonal operator
+for all state-dependent couplings (infiltration, mechanical and natural
+ventilation, scheduled residuals, and `rad_frac == 0` exterior LWR), not only
+convection. See `stepping.rs::build_coupling` and
 `state_space.rs::finish_column_coupled_step_into`.

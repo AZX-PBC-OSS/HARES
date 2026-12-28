@@ -40,7 +40,7 @@ use crate::scheduler::{ActorSlot, ExecutionPhase};
 
 use hares_output::recording::{
     OutputRowBindings, ZoneColumnCaches, build_output_column_index, build_output_row_bindings,
-    build_zone_column_caches, enrich_schema_with_telemetry_units, zone_display_name,
+    build_zone_column_caches_with_meta, enrich_schema_with_telemetry_units,
 };
 
 use super::bus_topology::{self, BusTopology};
@@ -336,6 +336,10 @@ struct FreshOutputCaches {
 /// Everything [`Dwelling::plan_roster_caches`] derives from a prospective
 /// roster, installed verbatim by [`Dwelling::install_roster_caches`].
 pub(super) struct RosterPlan {
+    /// `Some` only when the fan roster changed; the update is preflighted
+    /// against the live solver and applied deferred after the equipment
+    /// commit.
+    ventilation_roster: Option<hares_envelope::VentilationRosterUpdate>,
     equipment_id_by_name: HashMap<String, EquipmentId>,
     dispatch_targets: Vec<DispatchTarget>,
     ambient_locations: Vec<AmbientLocation>,
@@ -1351,7 +1355,7 @@ impl Dwelling {
         super::ensure_host_rng_stream_free(eq, &self.equipment, replace_name, self.rng.get_seed())?;
         super::initialize_host_equipment(
             eq,
-            super::zone_role_map(&self.blueprint.building),
+            super::zone_role_map(&self.blueprint.building)?,
             self.bldg_id,
             self.rng.get_seed(),
             self.electrical_service,
@@ -1375,7 +1379,7 @@ impl Dwelling {
             )));
         }
         let planned_next_equipment_id = self.assign_equipment_identity(eq, None)?;
-        self.validate_candidate_ports(eq.as_ref())?;
+        self.validate_candidate_ports(eq.as_ref(), None)?;
         Ok(planned_next_equipment_id)
     }
 
@@ -1407,7 +1411,7 @@ impl Dwelling {
             )));
         }
         let planned_next_equipment_id = self.assign_equipment_identity(eq, Some(replaced_name))?;
-        self.validate_candidate_ports(eq.as_ref())?;
+        self.validate_candidate_ports(eq.as_ref(), Some(replaced_name))?;
         Ok(planned_next_equipment_id)
     }
 
@@ -1417,9 +1421,68 @@ impl Dwelling {
     /// begun every declared port must already be carried by the live table
     /// or be an appendable `Thermal`, `Humidity`, or non-conflicting `Fluid`
     /// slot.
-    pub(super) fn validate_candidate_ports(&self, eq: &dyn Equipment) -> Result<()> {
+    pub(super) fn validate_candidate_ports(
+        &self,
+        eq: &dyn Equipment,
+        replaced_name: Option<&str>,
+    ) -> Result<()> {
         let env_zone_ids: HashSet<ZoneId> = self.latest_env.zones.iter().map(|z| z.id).collect();
         validate_equipment_zones(eq.ports(), &env_zone_ids)?;
+        {
+            let descriptor = eq.descriptor();
+            let fan_physics = eq.ventilation_roster_physics();
+            let is_ventilation_fan = fan_physics.is_some();
+            let is_conditioning_equipment = descriptor.end_use.is_hvac() || is_ventilation_fan;
+            let multi_zone = self.thermal_solver.is_multi_zone();
+            if is_conditioning_equipment {
+                let zone = match descriptor.zone {
+                    Some(zone) => Some(zone),
+                    None if multi_zone => {
+                        return Err(HaresError::Equipment(format!(
+                            "equipment '{}' has no explicit zone binding in a multi-zone building",
+                            descriptor.name
+                        )));
+                    }
+                    None => None,
+                };
+                if let Some(zone) = zone {
+                    super::blueprint::validate_conditioning_equipment_zone(
+                        &self.blueprint.building,
+                        &descriptor.name,
+                        zone,
+                        is_ventilation_fan,
+                    )?;
+                }
+                if let Some(physics) = fan_physics {
+                    let target_zone =
+                        zone.unwrap_or_else(|| self.thermal_solver.config().indoor_zone_id);
+                    super::ventilation_roster::validate_manifest_zone_exclusivity(
+                        &descriptor.name,
+                        target_zone,
+                        &self.ventilation_baseline.manifest_flows,
+                    )?;
+                    if let Some(zone) = zone {
+                        let mut fans: Vec<super::ventilation_roster::FanRosterEntry> = self
+                            .equipment
+                            .iter()
+                            .filter_map(|existing| {
+                                let descriptor = existing.descriptor();
+                                if replaced_name == Some(descriptor.name.as_str()) {
+                                    return None;
+                                }
+                                existing.ventilation_roster_physics().and_then(|physics| {
+                                    descriptor
+                                        .zone
+                                        .map(|zone| (descriptor.name.clone(), zone, physics))
+                                })
+                            })
+                            .collect();
+                        fans.push((descriptor.name.clone(), zone, physics));
+                        super::ventilation_roster::validate_fan_roster(&fans)?;
+                    }
+                }
+            }
+        }
         validate_equipment_stage(eq)?;
         if let Some(location) = eq.ambient_location() {
             self.environment.check_ambient_location(location)?;
@@ -2454,16 +2517,117 @@ impl Dwelling {
     }
 
     pub(super) fn zone_names(&self) -> Vec<(ZoneId, String)> {
-        let indoor_zone = self.thermal_solver.config().indoor_zone_id;
+        self.zone_labels
+            .entries()
+            .iter()
+            .map(|entry| (entry.id, entry.label.clone()))
+            .collect()
+    }
+
+    /// Per-zone declared manifold setpoints aligned to the environment's
+    /// zone order, used as a fallback output chain when no serving equipment
+    /// publishes a thermostat state.
+    fn zone_column_meta(
+        &self,
+        zone_names: &[(ZoneId, String)],
+        conditioned_floor_areas: &[(ZoneId, f64)],
+    ) -> Vec<hares_output::recording::ZoneColumnMeta> {
+        let building_zones = &self.blueprint.building.zones;
         self.latest_env
             .zones
             .iter()
             .enumerate()
-            .map(|(idx, z)| {
-                (
-                    z.id,
-                    zone_display_name(z.id, indoor_zone, self.environment.zone_types().get(idx)),
-                )
+            .map(|(idx, zone)| {
+                let building_zone = building_zones.get(idx);
+                hares_output::recording::ZoneColumnMeta {
+                    zone_id: zone.id,
+                    label: zone_names
+                        .iter()
+                        .find(|(id, _)| *id == zone.id)
+                        .map(|(_, label)| label.clone())
+                        .unwrap_or_else(|| format!("Zone_{}", zone.id.0)),
+                    conditioned_floor_area_m2: conditioned_floor_areas
+                        .iter()
+                        .find(|(id, _)| *id == zone.id)
+                        .map(|(_, area)| *area)
+                        .unwrap_or(0.0),
+                    heating_setpoint_c: building_zone.and_then(|bz| bz.heating_setpoint_c),
+                    cooling_setpoint_c: building_zone.and_then(|bz| bz.cooling_setpoint_c),
+                }
+            })
+            .collect()
+    }
+
+    /// Per-zone conditioned floor-area weights aligned to the environment's
+    /// zone order, zero for any zone excluded from the area-weighted indoor
+    /// temperature summary.
+    fn conditioned_floor_areas(&self) -> Vec<(ZoneId, f64)> {
+        let building_zones = &self.blueprint.building.zones;
+        self.latest_env
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(idx, zone)| {
+                let area = building_zones
+                    .get(idx)
+                    .filter(|bz| bz.is_conditioned())
+                    .and_then(|bz| bz.floor_area_m2)
+                    .unwrap_or(0.0);
+                (zone.id, area)
+            })
+            .collect()
+    }
+
+    /// Roster-frozen zone metadata shared by the catalogue and the live
+    /// metrics plan. The prospective equipment slice, not the previously
+    /// installed roster, determines HVAC service and setpoint axes during a
+    /// mid-run change.
+    fn zone_metric_specs(&self, equipment: &[&dyn Equipment]) -> Vec<hares_output::ZoneMetricSpec> {
+        let zone_names = self.zone_names();
+        let building_zones = &self.blueprint.building.zones;
+        self.latest_env
+            .zones
+            .iter()
+            .enumerate()
+            .map(|(idx, zone)| {
+                let building_zone = building_zones.get(idx);
+                let zone_key = building_zone
+                    .map(|bz| bz.key.0.clone())
+                    .unwrap_or_else(|| format!("zone_{}", zone.id.0));
+                let display_name = zone_names
+                    .get(idx)
+                    .map(|(_, label)| label.clone())
+                    .unwrap_or_else(|| zone_key.clone());
+                let is_conditioned = building_zone.is_some_and(|bz| bz.is_conditioned());
+                let floor_area_m2 = building_zone.and_then(|bz| bz.floor_area_m2).unwrap_or(0.0);
+                let served_by_hvac = equipment.iter().any(|eq| {
+                    let descriptor = eq.descriptor();
+                    descriptor.zone == Some(zone.id)
+                        && (descriptor.end_use == hares_types::EndUse::HVAC_HEATING
+                            || descriptor.end_use == hares_types::EndUse::HVAC_COOLING)
+                });
+                let equipment_serves = |axis| {
+                    equipment.iter().any(|eq| {
+                        eq.descriptor().zone == Some(zone.id)
+                            && eq.thermostat_axes().is_some_and(|axes| axes.serves(axis))
+                    })
+                };
+                let has_heating_setpoint =
+                    building_zone.and_then(|bz| bz.heating_setpoint_c).is_some()
+                        || equipment_serves(ThermostatAxis::Heating);
+                let has_cooling_setpoint =
+                    building_zone.and_then(|bz| bz.cooling_setpoint_c).is_some()
+                        || equipment_serves(ThermostatAxis::Cooling);
+                hares_output::ZoneMetricSpec {
+                    zone_key,
+                    display_name,
+                    zone_id: zone.id,
+                    floor_area_m2,
+                    is_conditioned,
+                    served_by_hvac,
+                    has_heating_setpoint,
+                    has_cooling_setpoint,
+                }
             })
             .collect()
     }
@@ -2473,12 +2637,21 @@ impl Dwelling {
     /// fuel and typed telemetry declarations; the zone display names;
     /// every actor's registered name and typed declarations.
     fn catalogue_input(
+        &self,
         equipment: &[&dyn Equipment],
         actors: &[&dyn Actor],
         zones: Vec<(ZoneId, String)>,
         buses: &[BusId],
         island_components: &[BusId],
     ) -> CatalogueInput {
+        let multi_zone = self.thermal_solver.is_multi_zone();
+        let doorways: Vec<String> = self
+            .thermal_solver
+            .config()
+            .doorways
+            .iter()
+            .map(|doorway| doorway.connection_id.clone())
+            .collect();
         let equipment_input = equipment
             .iter()
             .map(|eq| {
@@ -2506,12 +2679,19 @@ impl Dwelling {
         CatalogueInput {
             equipment: equipment_input,
             zones,
+            zone_metrics: if multi_zone {
+                self.zone_metric_specs(equipment)
+            } else {
+                Vec::new()
+            },
             actors: actor_input,
             buses: buses.to_vec(),
             island_components: island_components.to_vec(),
             has_immediate_transfer: equipment
                 .iter()
                 .any(|eq| eq.island_transfer().is_immediate()),
+            multi_zone,
+            doorways,
         }
     }
 
@@ -2582,6 +2762,27 @@ impl Dwelling {
         actors: &[&dyn Actor],
     ) -> Result<RosterPlan> {
         let prospective = actor_equipment(equipment);
+        let primary_zone = self.thermal_solver.config().indoor_zone_id;
+        let multi_zone = self.thermal_solver.is_multi_zone();
+        let previous_fans =
+            super::ventilation_roster::signature(&self.equipment_refs(), primary_zone, multi_zone);
+        let prospective_fans =
+            super::ventilation_roster::signature(equipment, primary_zone, multi_zone);
+        let ventilation_roster = if previous_fans != prospective_fans {
+            let update = super::ventilation_roster::update_for(
+                &self.ventilation_baseline.roster,
+                &prospective_fans,
+                primary_zone,
+            );
+            self.thermal_solver
+                .validate_ventilation_roster(&update)
+                .map_err(|err| {
+                    HaresError::Equipment(format!("live ventilation roster rejected: {err}"))
+                })?;
+            Some(update)
+        } else {
+            None
+        };
         // Assembly retains its legacy unwired-tank allocation behavior. Every
         // later roster plan, including pre-step trait-object changes, must
         // keep each indirect tank coupled to a surviving boiler loop.
@@ -2611,11 +2812,20 @@ impl Dwelling {
         self.environment
             .validate_pv_roof_coverage(&pv_roof_attachments)?;
 
-        let declarations: Vec<PortDeclaration> = equipment
+        let mut declarations: Vec<PortDeclaration> = equipment
             .iter()
             .flat_map(|eq| eq.ports())
             .copied()
             .collect();
+        if self.thermal_solver.is_multi_zone() {
+            // Every modelled zone owns thermal and humidity accumulator slots
+            // so occupancy shares and zone gains can target a floating room
+            // with no equipment of its own.
+            for zone in &self.latest_env.zones {
+                declarations.push(PortDeclaration::thermal(zone.id));
+                declarations.push(PortDeclaration::humidity(zone.id));
+            }
+        }
         let port_plan = if self.clock.current_step == 0 {
             let fluid_loop_types = hares_envelope::fluid_solver::plan_loop_types(
                 &hares_types::ports::fluid_loop_declarations(&declarations),
@@ -2664,11 +2874,20 @@ impl Dwelling {
         // actor registration), readable from build on, before the first
         // step; a duplicate name or a contradicting aggregation fails the
         // change here.
+        let zone_names = self.zone_names();
+        let multi_zone = self.thermal_solver.is_multi_zone();
+        let doorway_ids: Vec<String> = self
+            .thermal_solver
+            .config()
+            .doorways
+            .iter()
+            .map(|doorway| doorway.connection_id.clone())
+            .collect();
         let catalogue = Arc::new(
-            build_catalogue(&Self::catalogue_input(
+            build_catalogue(&self.catalogue_input(
                 equipment,
                 actors,
-                self.zone_names(),
+                zone_names.clone(),
                 topology.topology.buses(),
                 topology.topology.components(),
             ))
@@ -2693,10 +2912,14 @@ impl Dwelling {
             }
             OutputCachesPlan::Disabled => build_output_column_index(&self.roster.union_schema),
         };
-        let zones = build_zone_column_caches(
+        let floor_areas = self.conditioned_floor_areas();
+        let zone_meta = self.zone_column_meta(&zone_names, &floor_areas);
+        let zones = build_zone_column_caches_with_meta(
             &self.latest_env.zones,
-            self.environment.zone_types(),
+            &zone_meta,
             self.thermal_solver.config().indoor_zone_id,
+            multi_zone,
+            &doorway_ids,
             &column_index,
         );
 
@@ -2746,6 +2969,7 @@ impl Dwelling {
             super::companion_interlock::order_equipment(equipment, &companion, &sequential_hvac);
 
         Ok(RosterPlan {
+            ventilation_roster,
             equipment_id_by_name,
             dispatch_targets: compute_equipment_dispatch_targets(equipment),
             ambient_locations,
@@ -2919,6 +3143,7 @@ impl Dwelling {
             &expected_columns,
             topology.buses(),
             topology.components(),
+            self.thermal_solver.is_multi_zone(),
         )?;
         let envelope_columns = build_envelope_columns(&column_index);
 
@@ -2963,7 +3188,8 @@ impl Dwelling {
         // (the run's numbers are either computed or the run is refused);
         // a run without the request builds no plan and no accumulator and
         // pays nothing.
-        let metrics_calculator = self.build_metrics_calculator(&union_schema, catalogue)?;
+        let metrics_calculator =
+            self.build_metrics_calculator(equipment, &union_schema, catalogue)?;
         // An attached batch callback survives the rebuild: the dwelling
         // holds the attachment and hands a clone to the named report's
         // fresh recorder (the recorders are in `reports` order).
@@ -3054,15 +3280,18 @@ impl Dwelling {
             &expected_columns,
             topology.buses(),
             topology.components(),
+            self.thermal_solver.is_multi_zone(),
         )?;
         let metrics_calculator = match self.metrics_calculator.as_ref() {
-            Some(calculator) => match self.metrics_input_plan(&union_schema, catalogue)? {
-                Some(plan) => Some(calculator.evolve_plan(plan).map_err(|err| {
-                    HaresError::InvalidState(format!("metrics plan evolution failed: {err}"))
-                })?),
-                None => None,
-            },
-            None => self.build_metrics_calculator(&union_schema, catalogue)?,
+            Some(calculator) => {
+                match self.metrics_input_plan(equipment, &union_schema, catalogue)? {
+                    Some(plan) => Some(calculator.evolve_plan(plan).map_err(|err| {
+                        HaresError::InvalidState(format!("metrics plan evolution failed: {err}"))
+                    })?),
+                    None => None,
+                }
+            }
+            None => self.build_metrics_calculator(equipment, &union_schema, catalogue)?,
         };
         Ok(OutputCachesPlan::FrozenUpdate(Box::new(
             FrozenOutputCaches {
@@ -3079,6 +3308,7 @@ impl Dwelling {
     /// when the run requested metrics, or `None` when it did not.
     fn metrics_input_plan(
         &self,
+        equipment: &[&dyn Equipment],
         union_schema: &Schema,
         catalogue: &Catalogue,
     ) -> Result<Option<hares_output::MetricsInputPlan>> {
@@ -3091,11 +3321,21 @@ impl Dwelling {
             .skip(1)
             .map(|f| f.name().clone())
             .collect();
-        let plan = hares_output::MetricsInputPlan::build(
-            &available,
-            &self.sim_config,
-            catalogue.equipment_end_uses(),
-        )
+        let plan = if self.thermal_solver.is_multi_zone() {
+            let specs = self.zone_metric_specs(equipment);
+            hares_output::MetricsInputPlan::build_with_zones(
+                &available,
+                &self.sim_config,
+                catalogue.equipment_end_uses(),
+                &specs,
+            )
+        } else {
+            hares_output::MetricsInputPlan::build(
+                &available,
+                &self.sim_config,
+                catalogue.equipment_end_uses(),
+            )
+        }
         .map_err(|err| {
             HaresError::InvalidState(format!("metrics calculator init failed: {err}"))
         })?;
@@ -3106,10 +3346,11 @@ impl Dwelling {
     /// `catalogue` when the run requested metrics, or `None` when it did not.
     pub(super) fn build_metrics_calculator(
         &self,
+        equipment: &[&dyn Equipment],
         union_schema: &Schema,
         catalogue: &Catalogue,
     ) -> Result<Option<MetricsCalculator>> {
-        let Some(plan) = self.metrics_input_plan(union_schema, catalogue)? else {
+        let Some(plan) = self.metrics_input_plan(equipment, union_schema, catalogue)? else {
             return Ok(None);
         };
         let time_res_secs = self.sim_config.time_res_secs_u32().map_err(|err| {
@@ -3137,6 +3378,12 @@ impl Dwelling {
             .roster_epoch
             .checked_add(1)
             .expect("roster epoch overflow is unreachable in a simulation");
+        if let Some(update) = plan.ventilation_roster {
+            self.declared_ventilation_roster = update;
+            self.thermal_solver
+                .apply_ventilation_roster_ref(&self.declared_ventilation_roster)
+                .expect("roster planning preflighted the live ventilation roster update");
+        }
         // Every roster change funnels here (add, remove, replace, actor
         // changes, the assembly install). The step path's persistent
         // stage-rank scratch (`stepped_stage_ranks`) is deliberately NOT
@@ -3335,6 +3582,9 @@ impl Dwelling {
         // every equipment and actor change funnels through, so a new
         // mutation cannot forget it.
         self.reconcile_pv_environment();
+        // Build the actor execution plan now so the first step after a live
+        // roster change reuses it instead of allocating on the step path.
+        let _ = self.scheduler.build();
     }
 
     /// Re-applies the roster-frozen sequential-allocation mode to every

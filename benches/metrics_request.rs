@@ -69,6 +69,7 @@ fn cz4a_config(metrics: bool) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

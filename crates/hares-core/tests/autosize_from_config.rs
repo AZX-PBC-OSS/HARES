@@ -11,6 +11,10 @@ use hares_types::{ControlSignal, OperatingMode, telemetry_keys as tk};
 #[path = "../../../tests/support/fixture_start.rs"]
 mod fixture_start;
 
+#[path = "../../../tests/support/cz2a_geometry.rs"]
+mod cz2a_geometry;
+use cz2a_geometry::*;
+
 mod common;
 
 fn write_file(dir: &Path, name: &str, contents: &str) -> PathBuf {
@@ -220,6 +224,7 @@ fn build_minimal_dwelling(hpxml_xml: &str) -> Dwelling {
             42,
             None,
         ),
+        zone_manifest: None,
     };
 
     Dwelling::from_config(config)
@@ -284,6 +289,7 @@ warmup = "disabled"
         weather: WeatherInput::Path(home.join("weather.epw")),
         defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
         settings: DwellingSettings::new(sim_config, overrides, 42, None),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the cz4a HPWH fixture builds after compressor autosizing")
 }
@@ -650,6 +656,7 @@ fn january_config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -865,17 +872,21 @@ fn autosize_multi_system_home(value: &str) -> (tempfile::TempDir, PathBuf) {
 }
 
 /// The assembled equipment named `name`'s autosized rated capacity.
-fn named_nameplate_w(dwelling: &Dwelling, name: &str) -> f64 {
+fn named_parameter_w(dwelling: &Dwelling, name: &str, parameter: &str) -> f64 {
     dwelling
         .equipment()
         .iter()
-        .find(|e| e.descriptor().name == name)
+        .find(|equipment| equipment.descriptor().name == name)
         .unwrap_or_else(|| panic!("the dwelling carries '{name}'"))
         .resolved_parameters()
         .iter()
-        .find(|p| p.name == "rated_capacity_w")
-        .unwrap_or_else(|| panic!("'{name}' publishes its rated capacity"))
+        .find(|candidate| candidate.name == parameter)
+        .unwrap_or_else(|| panic!("'{name}' publishes '{parameter}'"))
         .value
+}
+
+fn named_nameplate_w(dwelling: &Dwelling, name: &str) -> f64 {
+    named_parameter_w(dwelling, name, "rated_capacity_w")
 }
 
 /// The full pipeline on a real multi-system fixture: the heating capacities are
@@ -1018,4 +1029,626 @@ fn live_autosized_unit_carries_duct_params_and_matches_blueprint_assembly() {
         0.0,
         "the ductless twin carries no duct loss"
     );
+}
+
+// -- Multi-zone design-day autosizing -------------------------------------
+
+fn cz2a_fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/parity/cz2a_gas_furnace_ac_res_wh")
+}
+
+/// The cz2a fixture with two gas furnaces and two air conditioners, all with
+/// omitted capacities so every axis autosizes, and one system pair per
+/// conditioned zone.
+fn cz2a_two_system_autosize_xml() -> String {
+    let base = std::fs::read_to_string(cz2a_fixture_dir().join("building.xml"))
+        .expect("the cz2a fixture reads");
+    let base = base
+        .replace("<HeatingCapacity>36000.0</HeatingCapacity>", "")
+        .replace("<CoolingCapacity>24000.0</CoolingCapacity>", "")
+        .replace(
+            "<DuctLocation>attic - vented</DuctLocation>",
+            "<DuctLocation>conditioned space</DuctLocation>",
+        );
+    let heating_start = base.find("<HeatingSystem>").expect("heating system opens");
+    let heating_end = base
+        .find("</HeatingSystem>")
+        .expect("heating system closes")
+        + "</HeatingSystem>".len();
+    let heating_block = &base[heating_start..heating_end];
+    let heating_second = heating_block.replace("id='HeatingSystem1'", "id='HeatingSystem2'");
+    let cooling_start = base.find("<CoolingSystem>").expect("cooling system opens");
+    let cooling_end = base
+        .find("</CoolingSystem>")
+        .expect("cooling system closes")
+        + "</CoolingSystem>".len();
+    let cooling_block = &base[cooling_start..cooling_end];
+    let cooling_second = cooling_block.replace("id='CoolingSystem1'", "id='CoolingSystem2'");
+    base.replace(heating_block, &format!("{heating_block}{heating_second}"))
+        .replace(cooling_block, &format!("{cooling_block}{cooling_second}"))
+}
+
+fn cz2a_multi_zone_autosize_config() -> DwellingConfig {
+    let home = cz2a_fixture_dir();
+    let sim_config = SimulationConfig::from_toml(
+        r#"
+start_time = "2024-01-15T00:00:00-07:00"
+duration = 3600
+time_res = 900
+warmup = "disabled"
+"#,
+    )
+    .expect("the multi-zone simulation config parses");
+    let manifest = format!(
+        r#"
+schema_version = 1
+apportion_by_floor_area = true
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = {CZ2A_THREE_ZONE_LIVING_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_LIVING_VOLUME_M3}
+heating_setpoint_c = 18.0
+cooling_setpoint_c = 22.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Bedroom"
+floor_area_m2 = {CZ2A_THREE_ZONE_BEDROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_BEDROOM_VOLUME_M3}
+heating_setpoint_c = 24.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "sunroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Sunroom"
+floor_area_m2 = {CZ2A_THREE_ZONE_SUNROOM_AREA_M2}
+volume_m3 = {CZ2A_THREE_ZONE_SUNROOM_VOLUME_M3}
+
+[[partitions]]
+id = "living-bedroom"
+zone_a = "living"
+zone_b = "bedroom"
+area_m2 = 10.0
+r_value_m2_k_w = 0.65
+
+[[partitions]]
+id = "living-sunroom"
+zone_a = "living"
+zone_b = "sunroom"
+area_m2 = 6.0
+r_value_m2_k_w = 0.65
+
+[[doorways]]
+connection_id = "living-sunroom-arch"
+zone_a = "living"
+zone_b = "sunroom"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 0.5
+permanent_opening = true
+
+[[hvac_bindings]]
+equipment = "HeatingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "CoolingSystem1"
+zone_key = "living"
+
+[[hvac_bindings]]
+equipment = "HeatingSystem2"
+zone_key = "bedroom"
+
+[[hvac_bindings]]
+equipment = "CoolingSystem2"
+zone_key = "bedroom"
+
+[[hvac_bindings]]
+equipment = "WholeVentilationFan"
+zone_key = "living"
+
+[[zone_loads]]
+load = "Electric Resistance Water Heater"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.5
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.3
+
+[[occupancy]]
+zone_key = "sunroom"
+share = 0.2
+"#
+    );
+    DwellingConfig {
+        hpxml: InputSource::Text(std::sync::Arc::from(cz2a_two_system_autosize_xml())),
+        schedule: Some(InputSource::Path(home.join("schedule.csv"))),
+        weather: WeatherInput::Path(home.join("weather.epw")),
+        defaults: DefaultsSource::directory(hares_core::shipped_defaults_dir()),
+        settings: DwellingSettings::new(sim_config, None, 42, None),
+        zone_manifest: Some(InputSource::Text(std::sync::Arc::from(manifest))),
+    }
+}
+
+/// In a multi-zone dwelling, load-served fractions allocate delivery between
+/// units; they do not resize any unit's raw simultaneous design-day load.
+#[test]
+fn multi_zone_autosizing_does_not_scale_nameplates_by_delivery_share() {
+    let full = Dwelling::from_config(cz2a_multi_zone_autosize_config())
+        .expect("the full-share multi-zone dwelling builds");
+    let mut partial_config = cz2a_multi_zone_autosize_config();
+    let InputSource::Text(xml) = &partial_config.hpxml else {
+        panic!("the multi-zone fixture carries inline HPXML")
+    };
+    let partial_xml = xml
+        .replace(
+            "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+            "<FractionHeatLoadServed>0.5</FractionHeatLoadServed>",
+        )
+        .replace(
+            "<FractionCoolLoadServed>1.0</FractionCoolLoadServed>",
+            "<FractionCoolLoadServed>0.5</FractionCoolLoadServed>",
+        );
+    assert_ne!(partial_xml, xml.to_string());
+    partial_config.hpxml = InputSource::Text(std::sync::Arc::from(partial_xml));
+    let partial = Dwelling::from_config(partial_config)
+        .expect("the partial-share multi-zone dwelling builds");
+
+    for zone_key in ["living", "bedroom"] {
+        let zone = zone_id_for_key(&full, zone_key);
+        for equipment_type in ["Gas Furnace", "Air Conditioner"] {
+            let full_w = equipment_capacity_on_zone(&full, equipment_type, zone);
+            let partial_w = equipment_capacity_on_zone(&partial, equipment_type, zone);
+            assert_eq!(
+                partial_w.to_bits(),
+                full_w.to_bits(),
+                "zone {zone} {equipment_type}: a 0.5 delivery share must not scale \
+                 the autosized nameplate; full={full_w} W, partial={partial_w} W"
+            );
+        }
+    }
+}
+
+fn zone_id_for_key(dwelling: &Dwelling, key: &str) -> u16 {
+    let key = hares_types::ZoneKey::from(key);
+    dwelling
+        .blueprint()
+        .inputs()
+        .hpxml
+        .building()
+        .zone_index_by_key(&key)
+        .map(|index| u16::try_from(index + 1).expect("zone id fits"))
+        .unwrap_or_else(|| panic!("zone '{key}' resolves"))
+}
+
+fn equipment_capacity_on_zone(dwelling: &Dwelling, equipment_type: &str, zone: u16) -> f64 {
+    let equipment = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| {
+            eq.descriptor().equipment_type.as_ref() == equipment_type
+                && eq.descriptor().zone == Some(hares_types::ZoneId(zone))
+        })
+        .unwrap_or_else(|| panic!("dwelling has {equipment_type} on zone {zone}"));
+    equipment
+        .resolved_parameters()
+        .iter()
+        .find(|parameter| parameter.name == "rated_capacity_w")
+        .unwrap_or_else(|| panic!("{equipment_type} publishes rated_capacity_w"))
+        .value
+}
+
+/// The real assembly path autosizes each conditioned zone's HVAC against its
+/// own simultaneous design-day load while the floating unconditioned indoor
+/// room receives no equipment capacity.
+#[test]
+fn from_config_autosizes_each_conditioned_zone_and_floats_unconditioned_room() {
+    let mut dwelling = Dwelling::from_config(cz2a_multi_zone_autosize_config())
+        .expect("the multi-zone dwelling builds after per-zone autosizing");
+
+    let building = dwelling.blueprint().inputs().hpxml.building();
+    let living_id = zone_id_for_key(&dwelling, "living");
+    let bedroom_id = zone_id_for_key(&dwelling, "bedroom");
+    let sunroom_id = zone_id_for_key(&dwelling, "sunroom");
+    let living_heat = equipment_capacity_on_zone(&dwelling, "Gas Furnace", living_id);
+    let bedroom_heat = equipment_capacity_on_zone(&dwelling, "Gas Furnace", bedroom_id);
+    let living_cool = equipment_capacity_on_zone(&dwelling, "Air Conditioner", living_id);
+    let bedroom_cool = equipment_capacity_on_zone(&dwelling, "Air Conditioner", bedroom_id);
+    for (label, value) in [
+        ("living heating", living_heat),
+        ("bedroom heating", bedroom_heat),
+        ("living cooling", living_cool),
+        ("bedroom cooling", bedroom_cool),
+    ] {
+        assert!(
+            value.is_finite() && value > 0.0,
+            "{label} capacity must be autosized positive, got {value}"
+        );
+    }
+
+    let design = dwelling
+        .blueprint()
+        .inputs()
+        .weather
+        .series()
+        .design_conditions
+        .expect("the EPW supplies design conditions");
+    let conditioned: Vec<(u16, &hares_input::hpxml::building::Zone)> = building
+        .zones
+        .iter()
+        .enumerate()
+        .filter(|(_, zone)| {
+            zone.kind == hares_types::SpaceKind::Indoor
+                && zone.conditioning == hares_types::Conditioning::Conditioned
+        })
+        .map(|(index, zone)| {
+            (
+                u16::try_from(index + 1).expect("conditioned zone id fits"),
+                zone,
+            )
+        })
+        .collect();
+    let heating_targets: Vec<_> = conditioned
+        .iter()
+        .map(|(id, zone)| {
+            (
+                hares_types::ZoneId(*id),
+                zone.heating_setpoint_c.expect("zone heating setpoint"),
+            )
+        })
+        .collect();
+    let heating_loads = dwelling
+        .thermal_solver()
+        .autosize_design_day_heating_multizone(&heating_targets, design.heating_design_db_c)
+        .expect("the assembled solver repeats its simultaneous heating design day");
+    let cooling_targets: Vec<_> = conditioned
+        .iter()
+        .map(|(id, zone)| {
+            (
+                hares_types::ZoneId(*id),
+                zone.cooling_setpoint_c.expect("zone cooling setpoint"),
+            )
+        })
+        .collect();
+    let conditioned_area: f64 = conditioned
+        .iter()
+        .map(|(_, zone)| zone.floor_area_m2.expect("conditioned floor area"))
+        .sum();
+    let whole_sensible_w = 2.0 * hares_physics::constants::OCCUPANT_SENSIBLE_GAIN_W
+        + 5.0 * building.conditioned_volume_m3 / building.ceiling_height_m;
+    let gains: Vec<_> = conditioned
+        .iter()
+        .map(|(id, zone)| {
+            let share = zone.floor_area_m2.expect("conditioned floor area") / conditioned_area;
+            (hares_types::ZoneId(*id), whole_sensible_w * share)
+        })
+        .collect();
+    let resolved_site = dwelling.resolved_model().site;
+    let site = hares_envelope::thermal_solver::SiteLocation {
+        latitude_deg: resolved_site.latitude_deg,
+        longitude_deg: resolved_site.longitude_deg,
+        elevation_m: resolved_site.elevation_m,
+    };
+    let cooling_loads = dwelling
+        .thermal_solver()
+        .autosize_design_day_cooling_multizone(
+            &cooling_targets,
+            design.cooling_design_db_c,
+            site,
+            &gains,
+        )
+        .expect("the assembled solver repeats its simultaneous cooling design day");
+    for (id, zone) in &conditioned {
+        let heating_load = heating_loads
+            .iter()
+            .find(|(candidate, _)| candidate.0 == *id)
+            .map(|(_, load)| *load)
+            .expect("the zone has a heating design load");
+        let cooling_load = cooling_loads
+            .iter()
+            .find(|(candidate, _)| candidate.0 == *id)
+            .map(|(_, load)| *load)
+            .expect("the zone has a cooling design load");
+        let actual_heat = equipment_capacity_on_zone(&dwelling, "Gas Furnace", *id);
+        let actual_cool = equipment_capacity_on_zone(&dwelling, "Air Conditioner", *id);
+        let expected_heat = heating_load * 1.4;
+        let expected_cool = cooling_load * 1.15;
+        assert!(
+            (actual_heat - expected_heat).abs() <= expected_heat * 1e-9,
+            "zone '{}' heating nameplate must match its own simultaneous load: \
+             actual={actual_heat} W, expected={expected_heat} W",
+            zone.key
+        );
+        assert!(
+            (actual_cool - expected_cool).abs() <= expected_cool * 1e-9,
+            "zone '{}' cooling nameplate must match its own simultaneous load and gain share: \
+             actual={actual_cool} W, expected={expected_cool} W",
+            zone.key
+        );
+    }
+    assert_ne!(
+        living_heat.to_bits(),
+        bedroom_heat.to_bits(),
+        "different per-zone design loads and setpoints must produce distinct heating capacities"
+    );
+    assert_ne!(
+        living_cool.to_bits(),
+        bedroom_cool.to_bits(),
+        "different per-zone design gains and solar exposure must produce distinct cooling capacities"
+    );
+    assert!(
+        dwelling
+            .equipment()
+            .iter()
+            .filter(|eq| {
+                let end_use = &eq.descriptor().end_use;
+                *end_use == hares_types::EndUse::HVAC_HEATING
+                    || *end_use == hares_types::EndUse::HVAC_COOLING
+            })
+            .all(|eq| eq.descriptor().zone != Some(hares_types::ZoneId(sunroom_id))),
+        "the floating unconditioned indoor room must receive no HVAC equipment"
+    );
+
+    let doorway = dwelling
+        .resolved_model()
+        .doorways
+        .iter()
+        .find(|doorway| doorway.connection_id == "living-sunroom-arch")
+        .expect("the resolved model reports the configured doorway");
+    assert_eq!(doorway.zone_a, hares_types::ZoneId(living_id));
+    assert_eq!(doorway.zone_b, hares_types::ZoneId(sunroom_id));
+    assert_eq!(
+        doorway.sizing_open_fraction, 0.5,
+        "a permanent archway retains its declared constant fraction during sizing"
+    );
+
+    let step = dwelling
+        .step()
+        .expect("the autosized multi-zone dwelling steps");
+    assert!(step.net_electric_power_w.is_finite());
+}
+
+/// An explicitly sized unit supplies its zone's design setpoint to another
+/// zone's autosized equipment during initial assembly and live replacement.
+#[test]
+fn mixed_sized_and_autosized_zones_use_each_bound_control_profile() {
+    let mut config = cz2a_multi_zone_autosize_config();
+    let InputSource::Text(xml) = &config.hpxml else {
+        panic!("the multi-zone fixture carries inline HPXML")
+    };
+    let mut mixed_xml = xml.replace(
+        "<SystemIdentifier id='HeatingSystem2'/>",
+        "<SystemIdentifier id='HeatingSystem2'/><HeatingCapacity>60000.0</HeatingCapacity>",
+    );
+    let control_start = mixed_xml.find("<HVACControl>").expect("control opens");
+    let control_end =
+        mixed_xml.find("</HVACControl>").expect("control closes") + "</HVACControl>".len();
+    let control = &mixed_xml[control_start..control_end];
+    let living_control = control
+        .replace(
+            "<SystemIdentifier id='HVACControl'/>",
+            "<SystemIdentifier id='LivingControl'/><AttachedToZone idref=\"living\"/>",
+        )
+        .replace("65.0", "64.4")
+        .replace("71.0", "71.6");
+    let bedroom_control = control
+        .replace(
+            "<SystemIdentifier id='HVACControl'/>",
+            "<SystemIdentifier id='BedroomControl'/><AttachedToZone idref=\"bedroom\"/>",
+        )
+        .replace("65.0", "50.0")
+        .replace("71.0", "50.0");
+    mixed_xml.replace_range(
+        control_start..control_end,
+        &format!("{living_control}{bedroom_control}"),
+    );
+    config.hpxml = InputSource::Text(std::sync::Arc::from(mixed_xml));
+    let Some(InputSource::Text(manifest)) = &config.zone_manifest else {
+        panic!("the multi-zone fixture carries an inline manifest")
+    };
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(
+        manifest
+            .replace("heating_setpoint_c = 18.0\n", "")
+            .replace("cooling_setpoint_c = 22.0\n", "")
+            .replace("heating_setpoint_c = 24.0\n", "")
+            .replace("cooling_setpoint_c = 27.0\n", ""),
+    )));
+
+    let mut dwelling = Dwelling::from_config(config).expect("the mixed-size dwelling builds");
+    let living_id = zone_id_for_key(&dwelling, "living");
+    let bedroom_id = zone_id_for_key(&dwelling, "bedroom");
+    let design = dwelling
+        .blueprint()
+        .inputs()
+        .weather
+        .series()
+        .design_conditions
+        .expect("the EPW supplies design conditions");
+    let heating_loads = dwelling
+        .thermal_solver()
+        .autosize_design_day_heating_multizone(
+            &[
+                (hares_types::ZoneId(living_id), 18.0),
+                (hares_types::ZoneId(bedroom_id), 10.0),
+            ],
+            design.heating_design_db_c,
+        )
+        .expect("the bound bedroom control supplies its 10 C design target");
+    let living_load = heating_loads
+        .iter()
+        .find(|(zone, _)| zone.0 == living_id)
+        .map(|(_, load)| *load)
+        .expect("the living design load is present");
+    let actual = equipment_capacity_on_zone(&dwelling, "Gas Furnace", living_id);
+    let expected = living_load * 1.4;
+    assert!(
+        (actual - expected).abs() <= expected * 1e-9,
+        "the autosized living unit must use the explicitly sized bedroom unit's bound control: \
+         actual={actual} W, expected={expected} W"
+    );
+
+    let wrong_loads = dwelling
+        .thermal_solver()
+        .autosize_design_day_heating_multizone(
+            &[
+                (hares_types::ZoneId(living_id), 18.0),
+                (hares_types::ZoneId(bedroom_id), 24.0),
+            ],
+            design.heating_design_db_c,
+        )
+        .expect("the fallback comparison solve runs");
+    let wrong_living_load = wrong_loads
+        .iter()
+        .find(|(zone, _)| zone.0 == living_id)
+        .map(|(_, load)| *load)
+        .expect("the comparison living design load is present");
+    assert!(
+        (living_load - wrong_living_load).abs() > 1e-6,
+        "the fixture must distinguish the bound control from the bedroom fallback"
+    );
+
+    let target = dwelling
+        .equipment()
+        .iter()
+        .find(|equipment| {
+            equipment.descriptor().equipment_type.as_ref() == "Gas Furnace"
+                && equipment.descriptor().zone == Some(hares_types::ZoneId(living_id))
+        })
+        .map(|equipment| equipment.descriptor().name.clone())
+        .expect("the autosized living furnace is present");
+    let mut replacement =
+        common::autosized_equipment_spec("Gas Furnace", &target, &["autosize_heating"]);
+    replacement.zone_key = Some(hares_types::ZoneKey::from("living"));
+    replacement
+        .parameters
+        .insert("zone_id".to_string(), serde_json::json!(living_id));
+    replacement.parameters.insert(
+        "fraction_heating_load_served".to_string(),
+        serde_json::json!(1.0),
+    );
+    dwelling
+        .replace_equipment_spec(&target, replacement)
+        .expect("live replacement uses the same mixed-control design inputs");
+    let live_capacity = equipment_capacity_on_zone(&dwelling, "Gas Furnace", living_id);
+    assert!(
+        (live_capacity - actual).abs() <= actual * 1e-9,
+        "live autosizing must retain the explicitly sized bedroom unit's bound control: \
+         live={live_capacity} W, initial={actual} W"
+    );
+}
+
+/// Live insertion uses the new unit's explicit zone binding and the same
+/// simultaneous multi-zone design-day load as the initial assembly.
+#[test]
+fn live_multi_zone_autosizing_uses_the_declared_zone() {
+    let name = "Live Bedroom ASHP";
+    let mut config = cz2a_multi_zone_autosize_config();
+    let InputSource::Text(xml) = &config.hpxml else {
+        panic!("the multi-zone fixture carries inline HPXML")
+    };
+    let xml = xml.replace(
+        "<FractionHeatLoadServed>1.0</FractionHeatLoadServed>",
+        "<FractionHeatLoadServed>0.5</FractionHeatLoadServed>",
+    );
+    config.hpxml = InputSource::Text(std::sync::Arc::from(xml));
+    let mut dwelling = Dwelling::from_config(config).expect("the multi-zone dwelling builds");
+    let bedroom = hares_types::ZoneKey::from("bedroom");
+    let bedroom_id = zone_id_for_key(&dwelling, "bedroom");
+    let furnace_w = equipment_capacity_on_zone(&dwelling, "Gas Furnace", bedroom_id);
+
+    let mut spec = common::autosized_equipment_spec(
+        "ASHP Heater",
+        name,
+        &["autosize_heating", "autosize_backup"],
+    );
+    spec.zone_key = Some(bedroom);
+    spec.parameters
+        .insert("zone_id".to_string(), serde_json::json!(bedroom_id));
+    spec.parameters.insert(
+        "fraction_heating_load_served".to_string(),
+        serde_json::json!(0.5),
+    );
+    spec.typed_overrides.insert(
+        "fraction_heating_load_served".to_string(),
+        serde_json::json!(0.5),
+    );
+    let mut conflicting = spec.clone();
+    conflicting.zone_key = Some(hares_types::ZoneKey::from("living"));
+    let err = dwelling
+        .add_equipment_spec(conflicting)
+        .expect_err("a zone key that disagrees with the numeric payload must fail closed");
+    assert!(
+        err.to_string().contains("conflicting zone bindings"),
+        "the conflict error names both binding channels: {err}"
+    );
+
+    dwelling
+        .add_equipment_spec(spec)
+        .expect("the explicitly bound live heat pump autosizes and joins the roster");
+
+    let heat_pump_w = named_nameplate_w(&dwelling, name);
+    let backup_w = named_parameter_w(&dwelling, name, "backup_capacity_w");
+    let expected_w = furnace_w / 1.4 * 1.25;
+    assert!(
+        (heat_pump_w - expected_w).abs() <= expected_w * 1e-9,
+        "the live heat pump must use the bedroom's simultaneous load and its own \
+         oversize rule: actual={heat_pump_w} W, expected={expected_w} W"
+    );
+    assert_eq!(
+        dwelling
+            .equipment()
+            .iter()
+            .find(|equipment| equipment.descriptor().name == name)
+            .and_then(|equipment| equipment.descriptor().zone),
+        Some(hares_types::ZoneId(bedroom_id)),
+        "the live unit remains bound to its declared zone after assembly"
+    );
+    let expected_backup_w = furnace_w / 1.4;
+    assert!(
+        (backup_w - expected_backup_w).abs() <= expected_backup_w * 1e-9,
+        "backup heating must retain the raw zone load without delivery-share scaling \
+         or compressor oversizing: actual={backup_w} W, expected={expected_backup_w} W"
+    );
+}
+
+/// Declared equipment whose strong inter-zone coupling covers its whole design
+/// load still completes construction at the positive capacity floor.
+#[test]
+fn multi_zone_zero_design_loads_use_positive_capacity_floors() {
+    let mut config = cz2a_multi_zone_autosize_config();
+    let Some(InputSource::Text(manifest)) = &config.zone_manifest else {
+        panic!("the multi-zone fixture carries an inline manifest")
+    };
+    let manifest = manifest
+        .replacen("heating_setpoint_c = 18.0", "heating_setpoint_c = 30.0", 1)
+        .replacen("heating_setpoint_c = 24.0", "heating_setpoint_c = 10.0", 1)
+        .replacen("cooling_setpoint_c = 22.0", "cooling_setpoint_c = 18.0", 1)
+        .replacen("cooling_setpoint_c = 27.0", "cooling_setpoint_c = 30.0", 1)
+        .replacen("area_m2 = 10.0", "area_m2 = 20.0", 1)
+        .replacen("r_value_m2_k_w = 0.65", "r_value_m2_k_w = 0.25", 1);
+    config.zone_manifest = Some(InputSource::Text(std::sync::Arc::from(manifest)));
+
+    let dwelling =
+        Dwelling::from_config(config).expect("a zone with no positive design load still assembles");
+    let bedroom_id = zone_id_for_key(&dwelling, "bedroom");
+    for equipment_type in ["Gas Furnace", "Air Conditioner"] {
+        let bedroom_capacity = equipment_capacity_on_zone(&dwelling, equipment_type, bedroom_id);
+        assert_eq!(
+            bedroom_capacity, 0.293_071_07,
+            "the declared {equipment_type} retains the constructor's positive floor"
+        );
+    }
 }

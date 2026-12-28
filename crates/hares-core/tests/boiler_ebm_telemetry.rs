@@ -100,6 +100,7 @@ fn bldg2_january_config() -> DwellingConfig {
             2,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

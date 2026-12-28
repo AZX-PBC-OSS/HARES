@@ -38,6 +38,7 @@ fn load_fixture(fixture_name: &str) -> Dwelling {
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
         settings: DwellingSettings::new(sim_config, None, bldg_id, None),
+        zone_manifest: None,
     };
 
     Dwelling::from_config(config).expect("fixture dwelling must load")

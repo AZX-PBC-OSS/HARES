@@ -1068,6 +1068,7 @@ impl Equipment for Dehumidifier {
             ports.accumulate(&PortContribution::Humidity {
                 zone: zone_id,
                 moisture_mass_flow_kg_s: -water_removal_kg_s,
+                paired_latent_gain_w: -snapshot.latent_removal_w,
             })?;
         }
 

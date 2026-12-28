@@ -116,6 +116,7 @@ mod tests {
                 1,
                 None,
             ),
+            zone_manifest: None,
         }
     }
 
@@ -158,12 +159,24 @@ mod tests {
                 .thermal_solver()
                 .config()
                 .natural_ventilation
-                .is_none(),
+                .is_empty(),
             "fixed windows must leave natural ventilation unmodeled"
         );
-        dwelling
-            .clear_equipment()
-            .expect("clear must refresh caches");
+        // Remove every non-ventilation unit so no HVAC or internal-gain
+        // equipment influences the envelope. The whole-building ventilation
+        // fan stays: its declared rated flow and operating schedule are the
+        // HPXML mechanical-ventilation boundary this oracle validates.
+        let non_ventilation: Vec<String> = dwelling
+            .equipment()
+            .iter()
+            .filter(|eq| eq.descriptor().end_use != hares_types::EndUse::VENTILATION)
+            .map(|eq| eq.descriptor().name.clone())
+            .collect();
+        for name in non_ventilation {
+            dwelling
+                .remove_equipment(&name)
+                .expect("non-ventilation equipment removal must refresh caches");
+        }
         FreefloatRun {
             dwelling,
             n_steps,
@@ -491,6 +504,7 @@ mod tests {
                     tilt_deg,
                     radiation_frac,
                     category,
+                    ..
                 } => {
                     eprintln!(
                         "  bd_diag[{i}]: RC state={inner_state_index} area={area_m2:.1}m² tilt={tilt_deg:.1}° rad_frac={radiation_frac:.4} cat={category:?}",
@@ -519,7 +533,8 @@ mod tests {
                     n_i,
                 } => {
                     eprintln!(
-                        "    Zone {:?}: ASHRAE c_s={:.10}, c_w={:.10}, shelter={:.6}, n_i={:.2}",
+                        "    Zone {:?
+}: ASHRAE c_s={:.10}, c_w={:.10}, shelter={:.6}, n_i={:.2}",
                         zone_id, c_s, c_w, shielding_coeff, n_i
                     );
                 }
@@ -529,12 +544,17 @@ mod tests {
                     wind_coeff,
                 } => {
                     eprintln!(
-                        "    Zone {:?}: ELA ela={:.6} m², stack={:.10}, wind={:.10}",
+                        "    Zone {:?
+}: ELA ela={:.6} m^2, stack={:.10}, wind={:.10}",
                         zone_id, ela_m2, stack_coeff, wind_coeff
                     );
                 }
                 hares_envelope::InfiltrationMethod::Ach { ach } => {
-                    eprintln!("    Zone {:?}: ACH={:.4}", zone_id, ach);
+                    eprintln!(
+                        "    Zone {:?
+}: ACH={:.4}",
+                        zone_id, ach
+                    );
                 }
             }
         }

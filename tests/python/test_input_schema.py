@@ -43,6 +43,27 @@ def test_input_schema_publishes_the_duct_leakage_total_or_to_outside_element():
     )
 
 
+def test_input_schema_publishes_every_attached_to_zone_context():
+    """AttachedToZone is declared at each element position the parser reads."""
+    import hares
+
+    schema = hares.input_schema()
+    elements = {element["name"]: element for element in schema["hpxml_elements"]}
+    attached = elements["AttachedToZone"]
+    for context in (
+        "BuildingDetails/Systems/HVAC/*/AttachedToZone",
+        "BuildingDetails/Systems/HVAC/HVACControl/AttachedToZone",
+        "BuildingDetails/Appliances/*/AttachedToZone",
+        "BuildingDetails/Systems/MechanicalVentilation/VentilationFans/VentilationFan/AttachedToZone",
+    ):
+        assert context in attached["context"], (
+            f"AttachedToZone must declare the parser context {context}"
+        )
+    description = attached["description"].lower()
+    assert "appliance" in description, "the description names appliance loads"
+    assert "ventilation fan" in description, "the description names ventilation fans"
+
+
 def test_input_schema_config_fields_name_the_sim_config():
     import hares
 

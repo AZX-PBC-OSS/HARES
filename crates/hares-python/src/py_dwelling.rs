@@ -813,30 +813,14 @@ impl StepFailure {
     }
 }
 
-/// The per-zone temperature keys a step dict carries, in the step's zone
-/// order: "Temperature - Indoor (C)" for zone 0, "Temperature - Zone_N (C)"
-/// beyond it.
-pub(crate) fn zone_keys_for_step(step: &hares_core::StepResult) -> Vec<String> {
-    step.zone_temperatures_c
-        .iter()
-        .map(|(zone_id, _)| {
-            if zone_id.0 == 0 {
-                "Temperature - Indoor (C)".to_string()
-            } else {
-                format!("Temperature - Zone_{} (C)", zone_id.0)
-            }
-        })
-        .collect()
-}
-
 /// The dict `PyDwelling.step()` returns, built from one step result and the
-/// zone keys [`zone_keys_for_step`] names: the one conversion both
-/// `PyDwelling.step()` and every `batch_step` row go through, so both paths
-/// hand Python the same step dict.
+/// dwelling-owned [`hares_core::ZoneLabelCache`]: the one conversion every
+/// single-step and batch path goes through, so all paths hand Python the
+/// same step dict and the same ZoneMap-backed temperature keys.
 pub(crate) fn step_result_to_py_dict(
     py: Python<'_>,
     step: &hares_core::StepResult,
-    zone_keys: &[String],
+    zone_labels: &hares_core::ZoneLabelCache,
 ) -> PyResult<Py<PyAny>> {
     let out = PyDict::new(py);
     out.set_item(
@@ -847,7 +831,13 @@ pub(crate) fn step_result_to_py_dict(
     out.set_item("hvac_heating_w", step.hvac_heating_w)?;
     out.set_item("hvac_cooling_w", step.hvac_cooling_w)?;
     out.set_item("gas_power_w", step.gas_power_w)?;
-    for ((_zone_id, temp_c), key) in step.zone_temperatures_c.iter().zip(zone_keys.iter()) {
+    for (zone_id, temp_c) in &step.zone_temperatures_c {
+        let key = zone_labels.temperature_key(*zone_id).ok_or_else(|| {
+            PyRuntimeError::new_err(format!(
+                "zone {} is missing from the dwelling's zone label cache",
+                zone_id.0
+            ))
+        })?;
         out.set_item(key, *temp_c)?;
     }
     Ok(out.unbind().into())
@@ -1067,13 +1057,6 @@ pub struct PyDwelling {
     initialized: bool,
     registry: ActorRegistry,
     equipment_registry: EquipmentRegistry,
-    /// The per-zone temperature keys a step dict carries, cached at the
-    /// first dict build (the zone structure never changes under a built
-    /// dwelling): the single-step path and the batch path's dict builds
-    /// share the cache, so a step allocates no key strings after the
-    /// first. The mutex is the batch path's handle: it builds dicts from
-    /// a shared borrow of the dwelling on the parent thread.
-    pub(crate) zone_keys: Mutex<Option<Vec<String>>>,
     /// Per-dwelling cache of resolved reserved equipment-group expansions for
     /// `ActionPlan` batch stepping (`batch_step_with_plan` and `batch_step`).
     /// Keyed inside `ActionTargetCache` by `(action_plan_id, dwelling_id,
@@ -1116,7 +1099,7 @@ pub struct PyDwelling {
 #[pymethods]
 impl PyDwelling {
     #[classmethod]
-    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, natural_ventilation = None, scenario_sample = None, **unexpected))]
+    #[pyo3(signature = (hpxml, schedule, weather, config, *, bldg_id = 0, defaults = None, overrides = None, zone_manifest = None, natural_ventilation = None, scenario_sample = None, **unexpected))]
     // PyO3 #[classmethod] constructor must match the Python API parameter list.
     #[allow(clippy::too_many_arguments)]
     pub fn from_hpxml(
@@ -1128,6 +1111,7 @@ impl PyDwelling {
         bldg_id: i64,
         defaults: Option<&Bound<'_, PyAny>>,
         overrides: Option<&Bound<'_, PyDict>>,
+        zone_manifest: Option<&Bound<'_, PyAny>>,
         natural_ventilation: Option<crate::py_config::PyNaturalVentilationConfig>,
         scenario_sample: Option<&crate::py_scenario::PyScenarioSample>,
         unexpected: Option<&Bound<'_, PyDict>>,
@@ -1205,6 +1189,7 @@ impl PyDwelling {
                 config,
                 bldg_id,
                 overrides: overrides_arg.as_ref(),
+                zone_manifest: crate::py_inputs::zone_manifest_arg(zone_manifest)?,
                 unexpected,
             })?;
         crate::py_config::apply_natural_ventilation_override(
@@ -1229,7 +1214,6 @@ impl PyDwelling {
             initialized: false,
             registry: ActorRegistry::new(),
             equipment_registry: EquipmentRegistry::new(),
-            zone_keys: Mutex::new(None),
             action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
@@ -1476,15 +1460,18 @@ impl PyDwelling {
         // control signal, an equipment override, a checkpoint restore, a
         // reseed or reset) cannot leak a stale result into a later dict.
         let mut scratch = std::mem::take(&mut self.step_scratch);
-        let stepped: Result<Result<(), HaresError>, _> = py.detach(|| {
-            std::panic::catch_unwind(AssertUnwindSafe(|| {
-                let mut dwelling = self.acquire_hares()?;
-                dwelling.step_into(&mut scratch)
-            }))
-        });
+        let stepped: Result<Result<std::sync::Arc<hares_core::ZoneLabelCache>, HaresError>, _> = py
+            .detach(|| {
+                std::panic::catch_unwind(AssertUnwindSafe(|| {
+                    let mut dwelling = self.acquire_hares()?;
+                    let zone_labels = dwelling.zone_labels();
+                    dwelling.step_into(&mut scratch)?;
+                    Ok(zone_labels)
+                }))
+            });
         self.step_scratch = scratch;
-        match stepped {
-            Ok(Ok(())) => {}
+        let zone_labels = match stepped {
+            Ok(Ok(zone_labels)) => zone_labels,
             Ok(Err(e)) => {
                 let msg = e.to_string();
                 self.set_last_step_error_msg(Some(msg.clone()));
@@ -1504,7 +1491,7 @@ impl PyDwelling {
                 self.set_last_step_error_msg(Some(msg.clone()));
                 return Err(PyRuntimeError::new_err(msg));
             }
-        }
+        };
 
         #[cfg(debug_assertions)]
         {
@@ -1514,12 +1501,7 @@ impl PyDwelling {
             );
         }
 
-        let mut cache = self
-            .zone_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let zone_keys = cache.get_or_insert_with(|| zone_keys_for_step(&self.step_scratch));
-        step_result_to_py_dict(py, &self.step_scratch, zone_keys)
+        step_result_to_py_dict(py, &self.step_scratch, &zone_labels)
     }
 
     /// Queue a control signal for every equipment with the given end use
@@ -1820,6 +1802,44 @@ impl PyDwelling {
         Ok(crate::py_catalogue::PyCatalogue {
             inner: dwelling.catalogue(),
         })
+    }
+
+    /// The dwelling's zones in ascending zone-id order, one dict per zone:
+    /// `id`, canonical `key`, the `display_name` used in output columns and
+    /// step dictionaries, `kind`, `conditioning`, resolved `floor_area_m2`
+    /// (`None` when undeclared), assembled `volume_m3`, and the primary
+    /// legacy routing `legacy_alias` where one applies.
+    #[getter]
+    pub fn zones(&self, py: Python<'_>) -> PyResult<Vec<Py<PyAny>>> {
+        let dwelling = self.acquire()?;
+        let zones = dwelling.zones().map_err(to_py_err)?;
+        let mut out = Vec::with_capacity(zones.len());
+        for zone in zones {
+            let entry = PyDict::new(py);
+            entry.set_item("id", zone.id.0)?;
+            entry.set_item("key", &zone.key)?;
+            entry.set_item("display_name", &zone.display_name)?;
+            let kind = match zone.kind {
+                hares_types::SpaceKind::Indoor => "indoor",
+                hares_types::SpaceKind::Attic => "attic",
+                hares_types::SpaceKind::Garage => "garage",
+                hares_types::SpaceKind::Foundation => "foundation",
+            };
+            let conditioning = match zone.conditioning {
+                hares_types::Conditioning::Conditioned => "conditioned",
+                hares_types::Conditioning::Unconditioned => "unconditioned",
+            };
+            entry.set_item("kind", kind)?;
+            entry.set_item("conditioning", conditioning)?;
+            entry.set_item("floor_area_m2", zone.floor_area_m2)?;
+            entry.set_item("volume_m3", zone.volume_m3)?;
+            entry.set_item(
+                "legacy_alias",
+                zone.legacy_alias.map(|role| role.to_string()),
+            )?;
+            out.push(entry.unbind().into());
+        }
+        Ok(out)
     }
 
     /// The resolved-parameter read-back: the parameters the physics
@@ -2811,10 +2831,6 @@ impl PyDwelling {
         self.mutex_poison_events.store(0, Ordering::SeqCst);
         self.config = config;
         self.initialized = false;
-        *self
-            .zone_keys
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         self.step_scratch = hares_core::StepResult::default();
         *self
             .callback_cause
@@ -3519,7 +3535,6 @@ impl PyDwelling {
             initialized: false,
             registry: ActorRegistry::new(),
             equipment_registry: EquipmentRegistry::new(),
-            zone_keys: Mutex::new(None),
             action_target_cache: Mutex::new(hares_core::ActionTargetCache::default()),
             step_scratch: hares_core::StepResult::default(),
             gas_tariff: None,
@@ -5982,6 +5997,7 @@ mod profiling_summary_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("cz2a fixture must load");
 
@@ -6121,6 +6137,7 @@ mod profiling_summary_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("cz2a fixture must load");
 
@@ -6240,6 +6257,7 @@ mod construction_gil_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("the cz4a fixture must construct");
         });
@@ -6349,6 +6367,7 @@ mod construction_gil_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("the cz4a fixture must construct");
             assert_eq!(
@@ -6376,6 +6395,7 @@ mod construction_gil_tests {
                 sim_config_1h_900s(),
                 1,
                 Some(de.as_any()),
+                None,
                 None,
                 None,
                 None,
@@ -6459,6 +6479,7 @@ mod construction_gil_tests {
                     )
                     .as_any(),
                 ),
+                None,
                 None,
                 None,
                 None,
@@ -6558,6 +6579,7 @@ mod construction_gil_tests {
                 None,
                 None,
                 None,
+                None,
             )
             .expect("the cz4a fixture must construct");
             let blueprint_before = Arc::clone(&dwelling.blueprint);
@@ -6579,6 +6601,7 @@ mod construction_gil_tests {
                 sim_config_1h_900s(),
                 1,
                 Some(defaults),
+                None,
                 None,
                 None,
                 None,
@@ -6702,6 +6725,7 @@ mod blueprint_readback_tests {
                 sim_config_1h_900s(),
                 1,
                 Some(PyString::new(py, defaults.to_str().expect("utf8")).as_any()),
+                None,
                 None,
                 None,
                 None,
@@ -7039,6 +7063,7 @@ mod blueprint_readback_tests {
             None,
             None,
             None,
+            None,
         )?;
         dwelling.initialize()?;
         Ok(dwelling)
@@ -7154,6 +7179,7 @@ mod blueprint_readback_tests {
                     )
                     .as_any(),
                 ),
+                None,
                 None,
                 None,
                 None,

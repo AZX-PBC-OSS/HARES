@@ -1871,8 +1871,8 @@ the references' differing scopes.
   nameplate to `f * Q_design` (`hvac_sizing.rb:1694-1711`): the old shape
   starved a `0.4` system to `0.16` of design load. EnergyPlus resolves
   the same problem with sequential allocation, so HARES follows that
-  contract and leaves the declared fraction to the allocator and the
-  sizing pass.
+  contract and leaves the declared fraction to the allocator and, on the
+  legacy scalar path, the sizing pass.
 - **Class:** (a). HARES follows the EnergyPlus / OpenStudio-HPXML
   sequential-allocation contract rather than OCHRE's results-only
   scaling.
@@ -1888,7 +1888,7 @@ the references' differing scopes.
   and `crates/hares-core/tests/autosize_from_config.rs` (fraction-aware
   sizing through the real assembly path).
 
-## D-036: The declared load fraction is consumed once, at sizing time, and never re-applied at runtime
+## D-036: The declared load fraction is consumed by the plan and legacy sizing, never re-applied at runtime
 
 - **Quantity:** whether the furnace, boiler, baseboard, air conditioner,
   and heat pump classes share one convention for the declared HPXML load
@@ -1897,18 +1897,20 @@ the references' differing scopes.
   element. The resolver reads it into `fraction_load_served` for the
   symmetric heating units or the axis key for heat pumps, and equipment
   init keeps it as the static `space_fraction` (absent means the whole
-  load, `1.0`; validated fail-closed in `[0.0, 1.0]`). The value now
-  feeds the sequential plan and the autosizing pass rather than the step's
-  output scaling.
+  load, `1.0`; validated fail-closed in `[0.0, 1.0]`). The value feeds the
+  sequential plan and, on the legacy scalar path, the autosizing pass rather
+  than the step's output scaling.
 - **Reference behavior:** none to cite for the fuel units. OCHRE's
   furnace is a resistance element whose meter scales (`HVAC.py:556-565`,
   D-035) with the gains arriving unscaled; OCHRE's gas boiler is a stub.
   EnergyPlus and OpenStudio-HPXML apply the fraction through sequential
   allocation and sizing, not through a runtime multiplier.
-- **HARES behavior (since this fix):** every HVAC class shares one rule.
-  The fraction is validated into the roster-frozen sequential plan and
-  scaled into the autosized design load; no class multiplies its served
-  delivery or meter by it at runtime. For cooling, the served share is a
+- **HARES behavior (since this fix):** every HVAC class shares one runtime
+  rule. The fraction is validated into the roster-frozen sequential plan;
+  legacy single-zone autosizing also scales it into the design load, while
+  simultaneous multi-zone autosizing retains the full raw zone load. No
+  class multiplies its served delivery or meter by the fraction at runtime.
+  For cooling, the served share is a
   signed net sensible demand inverted piecewise across the six DX classes
   and `IdealHvac` (D-061), and the Room AC's zero separate blower default is
   an initialization parameter rather than a fraction effect (D-062).
@@ -2825,9 +2827,10 @@ the references' differing scopes.
   enclosed-zone predicate now also includes `Garage`: in the experimental
   `ScriptF` path its material nodes and inter-zone exterior faces are
   wired and its radiant and solar gain distributes area-weighted to its
-  surfaces, while production `StarMesh` keeps its conditioned-only surface
-  wiring, so an unconditioned zone's internal gain still lands on the zone
-  air input (its surfaces share the zone sensible input) and the production
+  surfaces. Production `StarMesh` wires every indoor zone, conditioned or
+  floating unconditioned, and both faces of an indoor-to-indoor partition;
+  enclosed non-indoor zones keep their internal gain on the zone air input
+  (their surfaces share the zone sensible input), so their production
   `last_u` layout is unchanged.
 - **Justification:** class (b). The missing exterior-side longwave edge was
   a HARES defect; the deeper upstream reference is EnergyPlus's
@@ -3990,7 +3993,8 @@ the references' differing scopes.
   exact `dt_s` only during a committed integrate, with bitwise rollback on a
   failed step. `ThermalSnapshot` persists soil temperatures and pending
   interface state in construction order under `THERMAL_SNAPSHOT_SCHEMA_VERSION`
-  10 and `CHECKPOINT_VERSION` 41, rejecting older checkpoints; the
+  11 and `CHECKPOINT_VERSION` 42, rejecting older checkpoints (the Kiva state
+  was introduced at snapshot 10 and checkpoint 41); the
   air-conditioner and heat-pump-heater checkpoints advance from versions 9 and
   10 to 10 and 11 to persist `startup_reset_count`. The resolved
   read-back reports `RValueSource::KivaSlab` and

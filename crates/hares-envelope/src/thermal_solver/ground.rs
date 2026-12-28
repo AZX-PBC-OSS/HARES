@@ -27,6 +27,34 @@ struct InterfaceIntegralWeights {
     input_weights: Vec<f64>,
 }
 
+/// Prepared exact discrete-step interface integral weights for the base model
+/// and every configured ventilation flow-model variant. Installed into a live
+/// [`GroundSystem`] when scheduled-flow discretization changes, without
+/// replacing the domains' committed soil state.
+#[derive(Debug, Clone)]
+pub(super) struct GroundVariantWeights {
+    per_variant: Vec<Vec<InterfaceIntegralWeights>>,
+}
+
+/// Compute the per-model interface integral weights in base-then-variant
+/// order at construction, the single exact-integral formula for every
+/// scheduled-flow variant.
+pub(super) fn compute_model_variant_interface_weights(
+    base_model: &StateSpaceModel,
+    variant_models: &[&StateSpaceModel],
+    interfaces: &[GroundInterface],
+    dt_s: f64,
+) -> Result<GroundVariantWeights, ThermalSolverError> {
+    let mut models: Vec<&StateSpaceModel> = Vec::with_capacity(1 + variant_models.len());
+    models.push(base_model);
+    models.extend(variant_models.iter().copied());
+    let mut per_variant: Vec<Vec<InterfaceIntegralWeights>> = Vec::with_capacity(models.len());
+    for model in &models {
+        per_variant.push(compute_variant_interface_weights(model, interfaces, dt_s)?);
+    }
+    Ok(GroundVariantWeights { per_variant })
+}
+
 /// A Kiva interface coupled to a HARES exterior-face path.
 #[derive(Debug, Clone)]
 struct GroundInterfaceRuntime {
@@ -165,17 +193,12 @@ impl GroundSystem {
             }
         }
 
-        let mut models: Vec<&StateSpaceModel> = Vec::with_capacity(1 + variant_models.len());
-        models.push(base_model);
-        models.extend(variant_models.iter().copied());
-        let mut per_variant: Vec<Vec<InterfaceIntegralWeights>> = Vec::with_capacity(models.len());
-        for model in &models {
-            per_variant.push(compute_variant_interface_weights(
-                model,
-                &config.ground_interfaces,
-                dt_s,
-            )?);
-        }
+        let model_variant_weights = compute_model_variant_interface_weights(
+            base_model,
+            variant_models,
+            &config.ground_interfaces,
+            dt_s,
+        )?;
 
         let mut interfaces = Vec::with_capacity(config.ground_interfaces.len());
         for (interface_idx, interface) in config.ground_interfaces.iter().enumerate() {
@@ -202,7 +225,8 @@ impl GroundSystem {
                 FoundationFace::Wall => 1,
             };
             let flux_slot = domain_face_offsets[domain] + face_index;
-            let variant_weights = per_variant
+            let variant_weights = model_variant_weights
+                .per_variant
                 .iter()
                 .map(|weights| weights[interface_idx].clone())
                 .collect();

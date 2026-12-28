@@ -1370,6 +1370,7 @@ mod tests {
                 domain_id: crate::DomainId(9),
                 zone_temperatures_c: vec![(ZoneId(1), 21.0)],
                 custom_payload: Some(vec![1.0, 2.0, 3.0]),
+                interzone_exchanges: Vec::new(),
             },
         );
 
@@ -1558,6 +1559,7 @@ mod tests {
             domain_id: crate::THERMAL,
             zone_temperatures_c: vec![(ZoneId(1), 22.0)],
             custom_payload: None,
+            interzone_exchanges: Vec::new(),
         };
         state.domains.thermal.set_from(&update);
         assert_eq!(state.domains.thermal.get(), Some(&update));
@@ -1572,11 +1574,13 @@ mod tests {
             domain_id: crate::THERMAL,
             zone_temperatures_c: vec![(ZoneId(1), 20.0)],
             custom_payload: Some(vec![1.0]),
+            interzone_exchanges: Vec::new(),
         };
         let v2 = DomainUpdate {
             domain_id: crate::THERMAL,
             zone_temperatures_c: vec![(ZoneId(1), 25.0)],
             custom_payload: Some(vec![2.0, 3.0]),
+            interzone_exchanges: Vec::new(),
         };
         state.domains.thermal.set_from(&v1);
         state.domains.thermal.set_from(&v2);

@@ -69,6 +69,7 @@ fn config_for(
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

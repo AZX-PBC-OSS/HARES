@@ -72,6 +72,7 @@ fn window_dwelling(fixture: &str, start_time: Option<&str>, steps: usize) -> Dwe
             PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../python/hares/defaults"),
         ),
         settings: DwellingSettings::new(sim_config, overrides, bldg_id, None),
+        zone_manifest: None,
     };
 
     Dwelling::from_config(config).expect("fixture dwelling must load")
@@ -170,6 +171,7 @@ fn coordinated_hybrid_dwelling(steps: usize) -> Dwelling {
         ),
         defaults: DefaultsSource::directory(root.join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, Some(overrides), 1, None),
+        zone_manifest: None,
     };
     Dwelling::from_config(config).expect("the coordinated hybrid dwelling builds")
 }

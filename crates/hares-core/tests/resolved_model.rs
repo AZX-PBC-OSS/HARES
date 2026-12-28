@@ -96,6 +96,7 @@ fn config(hpxml: &Path) -> DwellingConfig {
             1,
             None,
         ),
+        zone_manifest: None,
     }
 }
 
@@ -389,6 +390,7 @@ fn parity_furnace_dwelling() -> Dwelling {
         weather: WeatherInput::Path(root.join("weather.epw")),
         defaults: DefaultsSource::directory(project_root().join("python/hares/defaults")),
         settings: DwellingSettings::new(sim_config, None, 1, None),
+        zone_manifest: None,
     })
     .expect("the fixture dwelling builds")
 }
@@ -1344,7 +1346,7 @@ fn boundary_warn_log_count(xml: &str, boundary_id: &'static str) -> usize {
 /// material layers, and a LUT name that matches no row: the genuine
 /// 2.5 m2*K/W default-R fallback.
 fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
-    use hares_input::hpxml::{Boundary, BoundaryType, ZoneType};
+    use hares_input::hpxml::{Boundary, BoundaryType};
 
     Boundary {
         id: "genuine-missing-r".to_string(),
@@ -1353,8 +1355,8 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         azimuth_deg: Some(180.0),
         assembly_r_value_m2_k_w: None,
         r_value_layers_m2_k_w: Vec::new(),
-        interior_zone: Some(ZoneType::Conditioned),
-        exterior_zone: Some(ZoneType::Outdoor),
+        interior: hares_types::ZoneRef::modelled("conditioned"),
+        exterior: hares_types::ZoneRef::Outdoor,
         material_layers: Vec::new(),
         construction_type: None,
         finish_type: None,
@@ -1365,6 +1367,7 @@ fn genuine_missing_r_boundary() -> hares_input::hpxml::Boundary {
         tilt_deg: Some(90.0),
         lut_boundary_name: Some("__test_no_match__".to_string()),
         partition_finish: None,
+        conductive_door_link: None,
         floor_or_ceiling: None,
         framing_factor: None,
         perimeter_m: None,
@@ -1607,7 +1610,7 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
     use hares_envelope::boundary_rc::{
         InteriorLwrMethod, assemble_building_rc, derive_zone_capacitances,
     };
-    use hares_input::hpxml::{MaterialLayer, ZoneType};
+    use hares_input::hpxml::MaterialLayer;
 
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
         .expect("the multifamily fixture reads");
@@ -1615,7 +1618,7 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
         hares_input::hpxml::building::parse_building(&xml).expect("the fixture parses");
     let mut boundary = genuine_missing_r_boundary();
     boundary.id = "invalid-party-wall".to_string();
-    boundary.exterior_zone = Some(ZoneType::Conditioned);
+    boundary.exterior = hares_types::ZoneRef::modelled("conditioned");
     boundary.material_layers.push(MaterialLayer {
         thickness_m: 0.02,
         conductivity_w_m_k: 0.0,
@@ -1666,7 +1669,7 @@ fn rejected_same_zone_stack_does_not_report_default_r_fallback() {
 /// assembly skips, so it neither takes nor reports the lumped default-R fallback.
 #[test]
 fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
-    use hares_input::hpxml::{BoundaryType, ZoneType};
+    use hares_input::hpxml::BoundaryType;
 
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
         .expect("the multifamily fixture reads");
@@ -1675,7 +1678,7 @@ fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
     let mut boundary = genuine_missing_r_boundary();
     boundary.id = "zero-area-foundation".to_string();
     boundary.boundary_type = BoundaryType::FoundationWall;
-    boundary.exterior_zone = Some(ZoneType::Ground);
+    boundary.exterior = hares_types::ZoneRef::Ground;
     boundary.area_m2 = 0.0;
     let _boundary_idx = building.boundaries.len();
     building.boundaries.push(boundary);
@@ -1706,7 +1709,7 @@ fn skipped_zero_area_boundary_does_not_report_default_r_fallback() {
 #[test]
 fn failed_boundary_resolution_does_not_emit_default_r_warning() {
     use hares_core::dwelling::building_to_boundary_inputs;
-    use hares_input::hpxml::{Boundary, ZoneType};
+    use hares_input::hpxml::Boundary;
 
     let xml = std::fs::read_to_string(fixture("base-bldgtype-multifamily.xml"))
         .expect("the multifamily fixture reads");
@@ -1720,7 +1723,7 @@ fn failed_boundary_resolution_does_not_emit_default_r_warning() {
     let mut party_lut_miss = base.clone();
     party_lut_miss.boundaries.push(Boundary {
         id: "party-lut-miss".to_string(),
-        exterior_zone: Some(ZoneType::Conditioned),
+        exterior: hares_types::ZoneRef::modelled("conditioned"),
         ..genuine_missing_r_boundary()
     });
 
@@ -2382,8 +2385,7 @@ fn assert_natural_ventilation_mirrors_solver(dwelling: &Dwelling) {
     let config = dwelling
         .thermal_solver()
         .config()
-        .natural_ventilation
-        .as_ref()
+        .primary_natural_ventilation()
         .expect("the solver assembled a natural-ventilation config");
     assert_eq!(read_back.terrain, config.terrain);
     assert_eq!(read_back.open_fraction, config.open_fraction);
@@ -2706,7 +2708,7 @@ fn resolved_model_reports_no_natural_ventilation_without_operable_windows() {
             .thermal_solver()
             .config()
             .natural_ventilation
-            .is_none(),
+            .is_empty(),
         "the solver assembles no natural-ventilation config either"
     );
 }
@@ -3259,6 +3261,176 @@ fn resolved_model_reports_each_windows_geometric_overhang() {
     );
 }
 
+/// The read-back records every configured doorway's resolved sizing open
+/// fraction: a closeable interior door defaults to `0.0` (room isolation), a
+/// permanent archway keeps its declared fraction, and an explicit
+/// `sizing_open_fraction` overrides both.
+#[test]
+fn resolved_model_reports_every_doorway_sizing_open_fraction() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("doorway_sizing.toml");
+    std::fs::write(
+        &path,
+        r#"schema_version = 1
+
+[[zones]]
+key = "living"
+kind = "indoor"
+conditioning = "conditioned"
+display_name = "Living"
+floor_area_m2 = 36.0
+volume_m3 = 97.2
+heating_setpoint_c = 20.0
+cooling_setpoint_c = 27.0
+
+[[zones]]
+key = "bedroom"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Bedroom"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[zones]]
+key = "hall"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Hall"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[zones]]
+key = "den"
+kind = "indoor"
+conditioning = "unconditioned"
+display_name = "Den"
+floor_area_m2 = 12.0
+volume_m3 = 32.4
+
+[[doorways]]
+connection_id = "closeable-bedroom-door"
+zone_a = "living"
+zone_b = "bedroom"
+width_m = 0.9
+height_m = 2.1
+open_fraction = 1.0
+
+[[doorways]]
+connection_id = "permanent-hall-arch"
+zone_a = "living"
+zone_b = "hall"
+width_m = 1.2
+height_m = 2.1
+open_fraction = 0.4
+permanent_opening = true
+
+[[doorways]]
+connection_id = "override-den-arch"
+zone_a = "living"
+zone_b = "den"
+width_m = 1.2
+height_m = 2.1
+open_fraction = 0.9
+permanent_opening = true
+sizing_open_fraction = 0.25
+
+[[hvac_bindings]]
+equipment = "Ideal HVAC"
+zone_key = "living"
+
+[[occupancy]]
+zone_key = "living"
+share = 0.4
+
+[[occupancy]]
+zone_key = "bedroom"
+share = 0.2
+
+[[occupancy]]
+zone_key = "hall"
+share = 0.2
+
+[[occupancy]]
+zone_key = "den"
+share = 0.2
+
+[simulation]
+start_time = "2024-01-01T00:00:00-07:00"
+duration = 3600
+time_res = 3600
+master_seed = 0
+
+[geometry]
+number_of_bedrooms = 3.0
+floor_area_m2 = 72.0
+zone_volume_m3 = 194.4
+
+[materials]
+wall_r_value_m2_k_w = 2.0
+
+[hvac]
+equipment_name = "IdealHVAC"
+fuel = "electricity"
+heating_capacity_kbtu_h = 30.0
+deadband_c = 0.0
+
+[setpoints]
+heating_c = 20.0
+cooling_c = 27.0
+
+[infiltration]
+ach = 0.5
+"#,
+    )
+    .expect("write doorway sizing fixture");
+
+    let dwelling = Dwelling::from_toml_config(&path).expect("the synthetic dwelling builds");
+    let building = dwelling.blueprint().inputs().hpxml.building();
+    let zone_id_for = |key: &str| {
+        let key = hares_types::ZoneKey::from(key);
+        building
+            .zone_index_by_key(&key)
+            .map(|index| u16::try_from(index + 1).expect("zone id fits"))
+            .expect("declared zone exists")
+    };
+    let doorways: Vec<_> = dwelling
+        .resolved_model()
+        .doorways
+        .iter()
+        .map(|doorway| {
+            (
+                doorway.connection_id.as_str(),
+                doorway.zone_a.0,
+                doorway.zone_b.0,
+                doorway.sizing_open_fraction,
+            )
+        })
+        .collect();
+    assert_eq!(
+        doorways,
+        vec![
+            (
+                "closeable-bedroom-door",
+                zone_id_for("living"),
+                zone_id_for("bedroom"),
+                0.0,
+            ),
+            (
+                "permanent-hall-arch",
+                zone_id_for("living"),
+                zone_id_for("hall"),
+                0.4,
+            ),
+            (
+                "override-den-arch",
+                zone_id_for("living"),
+                zone_id_for("den"),
+                0.25,
+            ),
+        ]
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Zone metadata read-back
 // ---------------------------------------------------------------------------
@@ -3418,7 +3590,9 @@ fn a_conditioned_garage_reports_no_garage_zone() {
     let dwelling = Dwelling::from_config(config(&path)).expect("the dwelling builds");
     let zones = &dwelling.resolved_model().zones;
     assert!(
-        zones.iter().all(|zone| zone.zone_type != ZoneType::Garage),
+        zones
+            .iter()
+            .all(|zone| zone.zone_type != hares_input::hpxml::ZoneType::Garage),
         "a conditioned garage merges into the conditioned zone, got {zones:?}"
     );
     assert!(zones.iter().any(|zone| zone.is_conditioned));
@@ -3463,16 +3637,16 @@ fn an_unconditioned_foundation_reports_an_unconditioned_zone() {
     let zones = &dwelling.resolved_model().zones;
     let foundation = zones
         .iter()
-        .find(|zone| zone.zone_type == ZoneType::Foundation)
+        .find(|zone| zone.zone_type == hares_input::hpxml::ZoneType::Foundation)
         .expect("an unconditioned crawlspace reports a Foundation zone");
     assert!(
         !foundation.is_conditioned,
         "an unconditioned foundation is flagged unconditioned"
     );
     assert!(
-        zones
-            .iter()
-            .any(|zone| zone.zone_type == ZoneType::Attic && !zone.is_conditioned),
+        zones.iter().any(|zone| {
+            zone.zone_type == hares_input::hpxml::ZoneType::Attic && !zone.is_conditioned
+        }),
         "the unconditioned attic is flagged unconditioned, got {zones:?}"
     );
 }

@@ -69,6 +69,7 @@ pub fn base_config_with(
             100,
             None,
         ),
+        zone_manifest: None,
     }
 }
 

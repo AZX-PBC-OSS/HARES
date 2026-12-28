@@ -19,7 +19,7 @@ use hares_envelope::{
     InfiltrationMethod, OutputMapping, StateSpaceModel, StateSpaceWiring, ThermalSolver,
     ThermalSolverConfig,
 };
-use hares_input::hpxml::{DuctType, ZoneType};
+use hares_input::hpxml::DuctType;
 use hares_physics::constants::CFM_TO_M3_S;
 use hares_physics::units::volume_ft3_to_m3;
 use hares_types::{
@@ -108,7 +108,7 @@ fn resolved_leakage(dwelling: &Dwelling) -> (Vec<f64>, Vec<f64>) {
     let mut supply = Vec::new();
     let mut ret = Vec::new();
     for zone in &building.zones {
-        if matches!(zone.zone_type, ZoneType::Conditioned) {
+        if zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned() {
             continue;
         }
         for duct in &zone.duct_systems {
@@ -132,7 +132,7 @@ fn resolved_cfm25(dwelling: &Dwelling) -> (Vec<f64>, Vec<f64>) {
     let mut supply = Vec::new();
     let mut ret = Vec::new();
     for zone in &building.zones {
-        if matches!(zone.zone_type, ZoneType::Conditioned) {
+        if zone.kind == hares_types::SpaceKind::Indoor && zone.is_conditioned() {
             continue;
         }
         for duct in &zone.duct_systems {
