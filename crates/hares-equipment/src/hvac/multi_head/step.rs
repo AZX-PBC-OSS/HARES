@@ -535,7 +535,10 @@ impl MultiHeadMiniSplit {
                     }
                 })
                 .sum();
-            let raw_total = outdoor_eval.p_compressor_w + outdoor_eval.p_defrost_w + fan_request;
+            let raw_total = (outdoor_eval.p_compressor_w * compressor_multiplier
+                + outdoor_eval.p_defrost_w * defrost_multiplier
+                + fan_request * fan_multiplier)
+                * availability_fraction;
             if raw_total > limit && raw_total > 0.0 {
                 let ratio = (limit / raw_total).clamp(0.0, 1.0);
                 available *= ratio;

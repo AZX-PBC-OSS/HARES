@@ -669,10 +669,13 @@ fn manifest_mini_split_with_unbound_hpxml_control_and_manifest_zone_setpoints_re
     .expect("fixture reads");
     let living_control = "          <HVACControl>\n            <SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>\n          </HVACControl>\n";
     assert!(xml.contains(living_control));
-    let unbound_xml = xml.replace(living_control, "").replace(
-        "<SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>",
-        "<SystemIdentifier id=\"ControlBedroom\"/>",
-    );
+    let bound_bedroom = "          <HVACControl>\n            <SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    let unbound_bedroom = "          <HVACControl>\n            <SystemIdentifier id=\"ControlBedroom\"/>\n            <ConnectedDevice>\n              <IsConnected>true</IsConnected>\n              <DemandResponseCapability>false</DemandResponseCapability>\n            </ConnectedDevice>\n            <SetpointTempHeatingSeason>80</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>75</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    assert!(xml.contains(bound_bedroom));
+    let unbound_xml = xml
+        .replace(living_control, "")
+        .replace(bound_bedroom, unbound_bedroom);
+    assert_ne!(unbound_xml, xml, "the unbound control was installed");
     let manifest =
         parse_zone_manifest_str(&manifest_toml("SEER2", "HSPF2"), "manifest").expect("parses");
     let mut building = parse_hpxml_str(&unbound_xml).expect("xml parses");
@@ -686,9 +689,29 @@ fn manifest_mini_split_with_unbound_hpxml_control_and_manifest_zone_setpoints_re
         &defaults(),
         &mut warnings,
     );
-    assert!(
-        result.is_ok(),
-        "an unbound legacy HVACControl replaced by manifest zone setpoints must resolve for manifest mini_split_systems: {result:?}"
+    result.expect(
+        "an unbound legacy HVACControl replaced by manifest zone setpoints must resolve for manifest mini_split_systems",
     );
     assert_eq!(specs.len(), 1);
+    let spec = &specs[0];
+    assert!(
+        spec.parameters.get("hvac_controller").is_none(),
+        "the skipped unbound control's controller metadata must not leak into the manifest composite: {:?}",
+        spec.parameters.get("hvac_controller")
+    );
+    assert!(
+        spec.parameters.get("setpoints_reconciled").is_none(),
+        "the skipped unbound control's reconciliation metadata must not leak into the manifest composite: {:?}",
+        spec.parameters.get("setpoints_reconciled")
+    );
+    let config = spec.typed_config.as_ref().expect("resolved typed config");
+    assert_eq!(
+        config.hvac_controller,
+        hares_types::HvacControllerMetadata::default(),
+        "the skipped unbound control must not declare the manifest composite controller"
+    );
+    assert!(
+        config.setpoints_reconciled.is_none(),
+        "the skipped unbound control must not reconcile manifest composite setpoints"
+    );
 }

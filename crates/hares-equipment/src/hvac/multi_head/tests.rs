@@ -2511,6 +2511,40 @@ fn demand_response_offsets_explicit_zone_setpoint_override() {
 }
 
 #[test]
+fn grid_emergency_keeps_active_zone_setpoint_override_in_reported_state() {
+    let env = env_with_zones(&[(1, 20.0), (2, 20.0)], 10.0, 0.008);
+    let mut eq = initialize(base_config(), &env);
+    eq.apply_control(&ControlSignal::ZoneThermalSetpoint {
+        zone: ZoneId(1),
+        heating_setpoint_c: Some(18.0),
+        cooling_setpoint_c: Some(30.0),
+        deadband_c: None,
+    })
+    .unwrap();
+    eq.apply_control(&ControlSignal::DemandResponse {
+        level: hares_types::DRLevel::GridEmergency,
+        duration_s: None,
+    })
+    .unwrap();
+    eq.prepare_control(&env);
+
+    assert_eq!(
+        eq.per_zone_setpoints_c(ZoneId(1)),
+        Some((18.0, 30.0)),
+        "the control path still holds the explicit override during GridEmergency"
+    );
+    let state = eq
+        .thermostat_setpoint_state_for_zone(ZoneId(1))
+        .expect("head state");
+    assert_eq!(
+        state.runtime_heating_c,
+        Some(18.0),
+        "the recorded runtime tier must report the active override: {state:?}"
+    );
+    assert_eq!(state.runtime_cooling_c, Some(30.0), "{state:?}");
+}
+
+#[test]
 fn demand_response_uses_current_scheduled_setpoints_after_profile_transition() {
     let mut cfg = base_config();
     let mut weekday = [18.0; 24];
@@ -3452,6 +3486,87 @@ fn staged_heating_defrost_scales_compressor_power_by_power_multiplier_only() {
         "Stage-0 cycling defrost full-power ratio {stage0_full_power_ratio} must equal power_multiplier {}",
         defrost.power_multiplier
     );
+    let expected_rtf = |q_op: f64, q_min: f64| {
+        let cycling_ratio = q_op / q_min;
+        let plf = (0.75 + 0.25 * cycling_ratio).clamp(0.7, 1.0);
+        (cycling_ratio / plf).min(1.0)
+    };
+    let clear_min = 2000.0_f64.max(0.5 * 4000.0);
+    let frosted_min =
+        (2000.0 * defrost.capacity_multiplier).max(0.5 * 4000.0 * defrost.capacity_multiplier);
+    let expected_clear_rtf = expected_rtf(1000.0, clear_min);
+    let expected_frosted_rtf = expected_rtf(1000.0, frosted_min);
+    assert!(
+        (clear_stage0.rtf - expected_clear_rtf).abs() < 1e-9,
+        "Stage-0 clear cycling RTF {} must equal {expected_clear_rtf}",
+        clear_stage0.rtf
+    );
+    assert!(
+        (frosted_stage0.rtf - expected_frosted_rtf).abs() < 1e-9,
+        "Stage-0 defrost cycling RTF {} must equal {expected_frosted_rtf}",
+        frosted_stage0.rtf
+    );
+
+    // Discrete defrost retains the pre-defrost cycling floor even when the
+    // configured min_plr sits below the bottom/top stage ratio.
+    let discrete_model = OutdoorPerformanceModel::MultispeedStages(MultispeedOutdoorAxisConfig {
+        stage_capacities_w: vec![2000.0, 3000.0, 4000.0],
+        stage_eirs: vec![0.40, 0.35, 0.30],
+        speed_control_mode: crate::hvac::SpeedControlMode::MultiSpeedInterpolated,
+        plf_cd: 0.25,
+        min_plr: Some(0.1),
+        curves: None,
+    });
+    let mut discrete_warnings = Vec::new();
+    let discrete_axis = physics::resolve_outdoor_axis(
+        &discrete_model,
+        None,
+        1.0,
+        4000.0,
+        "staged_defrost_discrete",
+        "heating",
+        &mut discrete_warnings,
+    )
+    .expect("discrete axis resolves");
+    let discrete_defrost = EffectiveDefrost {
+        active: true,
+        time_fraction: 1.0,
+        capacity_multiplier: 0.0,
+        power_multiplier: 1.0,
+        q_defrost_load_w: 0.0,
+        power_base_w: 240.0,
+        discrete_defrosting: true,
+    };
+    let discrete_input = OutdoorEvalInput {
+        is_heating: true,
+        oat_c: 0.0,
+        entering_db_c: 20.0,
+        entering_wb_c: 15.0,
+        total_request_w: 1000.0,
+        f_max: 1.0,
+        defrost: discrete_defrost,
+    };
+    let discrete_eval = evaluate_outdoor(
+        &discrete_axis,
+        &discrete_input,
+        &mut fractions,
+        "staged_defrost_discrete",
+    )
+    .expect("discrete staged defrost evaluates");
+    let expected_discrete_rtf = expected_rtf(1000.0, 2000.0);
+    assert!(
+        (discrete_eval.rtf - expected_discrete_rtf).abs() < 1e-9,
+        "discrete staged defrost RTF {} must equal {expected_discrete_rtf}",
+        discrete_eval.rtf
+    );
+    let expected_defrost_w = discrete_defrost.power_base_w * expected_discrete_rtf;
+    assert!(
+        (discrete_eval.p_defrost_w - expected_defrost_w).abs() < 1e-9,
+        "discrete staged defrost power {} W must equal {expected_defrost_w} W",
+        discrete_eval.p_defrost_w
+    );
+    assert_eq!(discrete_eval.p_compressor_w, 0.0);
+    assert_eq!(discrete_eval.q_eff_w, 0.0);
 }
 
 #[test]
@@ -3612,6 +3727,38 @@ fn resistive_defrost_power_limit_at_elevated_voltage_caps_the_meter() {
 }
 
 #[test]
+fn power_limit_meter_stays_at_the_limit_under_voltage_sag() {
+    let run = |voltage_pu: f64, limit: f64| -> f64 {
+        let mut env = env_with_zones(&[(1, 16.0), (2, 16.0)], 10.0, 0.002);
+        env.grid.voltage_pu = voltage_pu;
+        let mut eq = initialize(base_config(), &env);
+        eq.apply_control(&ControlSignal::PowerLimit {
+            max_power_w: limit,
+            ramp_rate_w_per_s: None,
+        })
+        .unwrap();
+        run_step(
+            &mut eq,
+            &env,
+            Duration::from_secs(60),
+            &[(ZoneId(1), 3000.0), (ZoneId(2), 3000.0)],
+        );
+        metered_electric_w(&eq)
+    };
+    let limit = 1200.0;
+    let nominal = run(1.0, limit);
+    let sag = run(0.9, limit);
+    assert!(
+        (nominal - limit).abs() < 1e-6,
+        "nominal meter {nominal} should equal the limit {limit}"
+    );
+    assert!(
+        (sag - limit).abs() < 1e-6,
+        "meter {sag} at 0.90 pu should equal the limit {limit} (nominal was {nominal})"
+    );
+}
+
+#[test]
 fn delivery_preview_agrees_with_step_arbitration_across_all_heads() {
     let mut config = base_config();
     config.mode_priority = ModePriority::LoadPriority;
@@ -3645,8 +3792,9 @@ fn delivery_preview_agrees_with_step_arbitration_across_all_heads() {
     let deferred_cooling_verdict =
         eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(2), &fresh_solved);
 
-    // Stale-reconcile shape: prior capacities remain on the heads while the
-    // solver now returns +500 W and -1000 W.
+    // Stale-reconcile shape: prior capacities remain on the heads (stale
+    // +3000/-1000 selects Heating) while the solver now returns +500/-1000
+    // (fresh Cooling).
     eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
         zone: ZoneId(1),
         capacity_w: 3000.0,
@@ -3655,7 +3803,7 @@ fn delivery_preview_agrees_with_step_arbitration_across_all_heads() {
     .expect("ideal signal accepted");
     eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
         zone: ZoneId(2),
-        capacity_w: -4000.0,
+        capacity_w: -1000.0,
         degraded: false,
     }))
     .expect("ideal signal accepted");
@@ -3663,7 +3811,6 @@ fn delivery_preview_agrees_with_step_arbitration_across_all_heads() {
         eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(1), &fresh_solved);
     let stale_cooling_verdict =
         eq.ideal_capacity_has_delivery_for_zone(&env, ZoneId(2), &fresh_solved);
-    let stale_preview_any = stale_heating_verdict || stale_cooling_verdict;
 
     // Deliver the fresh capacities and commit the real step.
     eq.apply_control(&ControlSignal::IdealCapacityForZone(IdealZoneCapacity {
@@ -3690,8 +3837,12 @@ fn delivery_preview_agrees_with_step_arbitration_across_all_heads() {
     assert!(eq.per_zone_thermal_output_w(ZoneId(1)).unwrap().abs() <= 1.0);
 
     assert!(
-        stale_preview_any,
-        "stale-vector preview must agree that cooling delivers (heating={stale_heating_verdict}, cooling={stale_cooling_verdict}, deferred cooling={deferred_cooling_verdict})"
+        deferred_cooling_verdict,
+        "the fresh cooling head must report delivery in preview"
+    );
+    assert!(
+        !stale_heating_verdict && stale_cooling_verdict,
+        "preview must arbitrate the fresh -1000 W cooling slice, not stale +3000/-1000 W heating (stale heating={stale_heating_verdict}, stale cooling={stale_cooling_verdict}, deferred cooling={deferred_cooling_verdict})"
     );
     assert!(
         !deferred_heating_verdict,
@@ -3858,6 +4009,144 @@ fn checkpoint_rejects_mode_flow_and_thermal_sign_contradictions_atomically() {
     assert!(
         err.to_string().contains("Off mode with nonzero flows"),
         "the rejection must come from the Off-mode guard, not an earlier consistency check: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    let clear_flows = |state: &mut checkpoint::MultiHeadCheckpointState| {
+        state.last_electric_w = 0.0;
+        state.last_reactive_var = 0.0;
+        state.last_thermal_output_w = Some(0.0);
+        state.last_sensible_cooling_w = Some(0.0);
+        state.last_latent_cooling_w = Some(0.0);
+        state.last_electric_heating_w = 0.0;
+        state.last_electric_cooling_w = 0.0;
+        for head in &mut state.heads {
+            head.last_electric_w = 0.0;
+            head.last_reactive_var = 0.0;
+            head.last_thermal_output_w = 0.0;
+            head.last_sensible_cooling_w = 0.0;
+            head.last_coil_sensible_cooling_w = 0.0;
+            head.last_latent_cooling_w = 0.0;
+        }
+    };
+
+    // Case 7: Off mode with a zero-sum cancelling split of positive and
+    // negative head thermal output.
+    let mut off_split_thermal = decode(&state_before);
+    clear_flows(&mut off_split_thermal);
+    off_split_thermal.outdoor.active_mode = OutdoorMode::Off;
+    off_split_thermal.last_operating_mode = OperatingMode::Off;
+    off_split_thermal.heads[0].last_thermal_output_w = 100.0;
+    off_split_thermal.heads[1].last_thermal_output_w = -100.0;
+    let err = eq
+        .load_state(&encode(&off_split_thermal))
+        .expect_err("Off mode with cancelling split thermal signs must fail closed");
+    assert!(
+        err.to_string().contains("positive thermal output")
+            && err.to_string().contains("contradicts mode"),
+        "the rejection must come from the per-head thermal-sign guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 8: Cooling mode with a consistent-sum split whose positive head
+    // contradicts the restored mode.
+    let mut cooling_split_thermal = decode(&state_before);
+    clear_flows(&mut cooling_split_thermal);
+    cooling_split_thermal.outdoor.active_mode = OutdoorMode::Cooling;
+    cooling_split_thermal.outdoor.last_non_off_mode = Some(OutdoorMode::Cooling);
+    cooling_split_thermal.last_operating_mode = OperatingMode::Cooling;
+    cooling_split_thermal.last_electric_w = 100.0;
+    cooling_split_thermal.last_electric_cooling_w = 100.0;
+    cooling_split_thermal.heads[0].last_electric_w = 100.0;
+    cooling_split_thermal.last_thermal_output_w = Some(-100.0);
+    cooling_split_thermal.heads[0].last_thermal_output_w = 500.0;
+    cooling_split_thermal.heads[1].last_thermal_output_w = -600.0;
+    let err = eq
+        .load_state(&encode(&cooling_split_thermal))
+        .expect_err("Cooling mode with a positive split head must fail closed");
+    assert!(
+        err.to_string().contains("positive thermal output")
+            && err.to_string().contains("contradicts mode"),
+        "the rejection must come from the per-head thermal-sign guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 9: Off mode with cancelling per-head reactive signs whose sum is
+    // zero.
+    let mut off_cancel_reactive = decode(&state_before);
+    clear_flows(&mut off_cancel_reactive);
+    off_cancel_reactive.outdoor.active_mode = OutdoorMode::Off;
+    off_cancel_reactive.last_operating_mode = OperatingMode::Off;
+    off_cancel_reactive.heads[0].last_reactive_var = 50.0;
+    off_cancel_reactive.heads[1].last_reactive_var = -50.0;
+    let err = eq
+        .load_state(&encode(&off_cancel_reactive))
+        .expect_err("Off mode with cancelling split reactive power must fail closed");
+    assert!(
+        err.to_string().contains("Off mode with nonzero flows"),
+        "the rejection must come from the per-head Off-mode flow guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    // Case 10: cooling channels outside Cooling mode, including a channel
+    // ignored by the aggregate flow check.
+    let mut heating_coil_channel = decode(&state_before);
+    heating_coil_channel.heads[0].last_coil_sensible_cooling_w = 25.0;
+    let err = eq
+        .load_state(&encode(&heating_coil_channel))
+        .expect_err("Heating with a nonzero coil sensible cooling channel must fail closed");
+    assert!(
+        err.to_string().contains("cooling channel")
+            && err.to_string().contains("zero outside Cooling"),
+        "the rejection must come from the per-head cooling-channel guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    let mut heating_sensible_channel = decode(&state_before);
+    heating_sensible_channel.heads[0].last_sensible_cooling_w = -25.0;
+    heating_sensible_channel.last_sensible_cooling_w = Some(-25.0);
+    let err = eq
+        .load_state(&encode(&heating_sensible_channel))
+        .expect_err("Heating with a nonzero sensible cooling channel must fail closed");
+    assert!(
+        err.to_string().contains("cooling channel")
+            && err.to_string().contains("zero outside Cooling"),
+        "the rejection must come from the per-head cooling-channel guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    let mut heating_latent_channel = decode(&state_before);
+    heating_latent_channel.heads[0].last_latent_cooling_w = 10.0;
+    heating_latent_channel.last_latent_cooling_w = Some(-10.0);
+    let err = eq
+        .load_state(&encode(&heating_latent_channel))
+        .expect_err("Heating with a nonzero latent cooling channel must fail closed");
+    assert!(
+        err.to_string().contains("cooling channel")
+            && err.to_string().contains("zero outside Cooling"),
+        "the rejection must come from the per-head cooling-channel guard: {err}"
+    );
+    assert_eq!(eq.save_state().unwrap(), state_before);
+    assert_eq!(eq.core_output(), &core_before);
+
+    let mut off_coil_channel = decode(&state_before);
+    clear_flows(&mut off_coil_channel);
+    off_coil_channel.outdoor.active_mode = OutdoorMode::Off;
+    off_coil_channel.last_operating_mode = OperatingMode::Off;
+    off_coil_channel.heads[0].last_coil_sensible_cooling_w = 25.0;
+    let err = eq
+        .load_state(&encode(&off_coil_channel))
+        .expect_err("Off mode with a nonzero coil sensible cooling channel must fail closed");
+    assert!(
+        err.to_string().contains("cooling channel")
+            && err.to_string().contains("zero outside Cooling"),
+        "the rejection must come from the per-head cooling-channel guard: {err}"
     );
     assert_eq!(eq.save_state().unwrap(), state_before);
     assert_eq!(eq.core_output(), &core_before);

@@ -94,6 +94,20 @@ fn valid_config() -> DwellingConfig {
     config_with_xml_and_manifest(&fixture_xml(), Some(&manifest_with("")))
 }
 
+fn unbound_control_xml() -> String {
+    let xml = fixture_xml();
+    let living_control = "          <HVACControl>\n            <SystemIdentifier id=\"ControlLiving\"/>\n            <AttachedToZone idref=\"living\"/>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    let bound_bedroom = "          <HVACControl>\n            <SystemIdentifier id=\"ControlBedroom\"/>\n            <AttachedToZone idref=\"bedroom\"/>\n            <SetpointTempHeatingSeason>68</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>78</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    let unbound_bedroom = "          <HVACControl>\n            <SystemIdentifier id=\"ControlBedroom\"/>\n            <ConnectedDevice>\n              <IsConnected>true</IsConnected>\n              <DemandResponseCapability>false</DemandResponseCapability>\n            </ConnectedDevice>\n            <SetpointTempHeatingSeason>80</SetpointTempHeatingSeason>\n            <SetpointTempCoolingSeason>75</SetpointTempCoolingSeason>\n          </HVACControl>\n";
+    assert!(xml.contains(living_control));
+    assert!(xml.contains(bound_bedroom));
+    let unbound = xml
+        .replace(living_control, "")
+        .replace(bound_bedroom, unbound_bedroom);
+    assert_ne!(unbound, xml, "the unbound control was installed");
+    unbound
+}
+
 fn xml_without_heat_pump() -> String {
     let xml = fixture_xml();
     let start = xml.find("<HeatPump>").expect("heat pump opens");
@@ -958,6 +972,51 @@ fn live_removal_of_multi_head_succeeds_after_recording_with_metrics_enabled() {
             .values()
             .any(|zone| zone.hvac_electric_kwh.is_some_and(|kwh| kwh > 0.0)),
         "pre-removal multi-head electric energy is preserved, not reset to zero"
+    );
+}
+
+#[test]
+fn blueprint_resolves_manifest_replaced_empty_unbound_control_without_metadata_leak() {
+    let manifest = manifest_with("");
+    let blueprint = DwellingBlueprint::from_config(config_with_xml_and_manifest(
+        &unbound_control_xml(),
+        Some(&manifest),
+    ))
+    .expect("the blueprint builds when the manifest replaces an unbound HPXML control");
+    assert!(
+        blueprint
+            .multi_head_stage_table("Multi Head Mini Split")
+            .is_some(),
+        "the blueprint resolves the HPXML composite under ManifestReplacedEmpty"
+    );
+    let dwelling = blueprint.build().expect("the dwelling builds");
+    let composite = dwelling
+        .equipment()
+        .iter()
+        .find(|eq| eq.descriptor().equipment_type.as_ref() == "Multi Head Mini Split")
+        .expect("composite assembled");
+    for zone in [ZoneId(1), ZoneId(2)] {
+        assert_eq!(
+            composite.per_zone_setpoints_c(zone),
+            Some((20.0, 27.0)),
+            "zone {zone:?} uses the manifest zone setpoints replacing the skipped control"
+        );
+    }
+    let controller = dwelling
+        .hvac_controller("Multi Head Mini Split")
+        .expect("the composite has controller metadata")
+        .expect("the composite thermostat exposes controller metadata");
+    assert_eq!(
+        controller.metadata(),
+        hares_types::HvacControllerMetadata::default(),
+        "the skipped unbound control's controller metadata must not reach the composite"
+    );
+    assert!(
+        dwelling
+            .setpoints_reconciled()
+            .get("Multi Head Mini Split")
+            .is_some_and(Option::is_none),
+        "the skipped unbound control must not contribute reconciliation metadata"
     );
 }
 

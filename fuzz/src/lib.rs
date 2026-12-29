@@ -308,14 +308,53 @@ pub mod checkpoint {
         frame
     }
 
-    /// Drive the decode path `frame` names over `payload`. Fleet arms return
-    /// their decoder outcome so deterministic tests can prove which gate
-    /// rejected the input; the other arms keep discarding their decoders'
-    /// heterogeneous error types and return `None`.
-    pub fn decode(
-        frame: CheckpointFrame,
+    /// The observable result of the decoder arm [`decode`] ran.
+    #[derive(Debug)]
+    pub enum DecodeOutcome {
+        /// The arm ran a decoder whose heterogeneous error is discarded.
+        Ran,
+        /// The fleet-snapshot arm returned its typed decoder verdict.
+        FleetSnapshot(std::result::Result<(), hares_fleet::FleetError>),
+        /// The multi-head arm returned the framed decode and validation
+        /// verdict, carrying the decoded checkpoint on success.
+        MultiHeadCheckpoint(
+            Box<
+                std::result::Result<
+                    hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState,
+                    hares_types::HaresError,
+                >,
+            >,
+        ),
+    }
+
+    /// Frame `payload` and run the multi-head versioned decoder and its
+    /// checkpoint validation, returning the validated state.
+    fn decode_multi_head_checkpoint(
         payload: &[u8],
-    ) -> Option<std::result::Result<(), hares_fleet::FleetError>> {
+    ) -> std::result::Result<
+        hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState,
+        hares_types::HaresError,
+    > {
+        let framed =
+            versioned_crc_frame(payload, hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION);
+        let decoded = hares_equipment::load_versioned::<
+            hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState,
+        >(
+            &framed,
+            hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
+            "Multi Head Mini Split",
+            hares_types::EquipmentId(0),
+        )?;
+        decoded.validate("Multi Head Mini Split", &decoded.topology)?;
+        Ok(decoded)
+    }
+
+    /// Drive the decode path `frame` names over `payload`. Fleet and
+    /// multi-head arms return their decoder outcomes so deterministic tests
+    /// can prove which gate rejected the input or that the committed seed
+    /// decoded and validated; the other arms keep discarding their decoders'
+    /// heterogeneous error types.
+    pub fn decode(frame: CheckpointFrame, payload: &[u8]) -> DecodeOutcome {
         match frame {
             CheckpointFrame::RawSha256 => {
                 let _ = hares_core::checksum::verify_sha256(payload);
@@ -345,29 +384,22 @@ pub mod checkpoint {
                 );
             }
             CheckpointFrame::RawFleetSnapshot => {
-                return Some(hares_fleet::FleetSnapshot::from_bytes(payload).map(|_| ()));
+                return DecodeOutcome::FleetSnapshot(
+                    hares_fleet::FleetSnapshot::from_bytes(payload).map(|_| ()),
+                );
             }
             CheckpointFrame::FramedFleetSnapshot => {
                 let framed = fleet_snapshot_frame(payload);
-                return Some(hares_fleet::FleetSnapshot::from_bytes(&framed).map(|_| ()));
+                return DecodeOutcome::FleetSnapshot(
+                    hares_fleet::FleetSnapshot::from_bytes(&framed).map(|_| ()),
+                );
             }
             CheckpointFrame::FramedMultiHeadCheckpoint => {
-                let framed = versioned_crc_frame(
+                return DecodeOutcome::MultiHeadCheckpoint(Box::new(decode_multi_head_checkpoint(
                     payload,
-                    hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
-                );
-                if let Ok(decoded) = hares_equipment::load_versioned::<
-                    hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState,
-                >(
-                    &framed,
-                    hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
-                    "Multi Head Mini Split",
-                    hares_types::EquipmentId(0),
-                ) {
-                    let _ = decoded.validate("Multi Head Mini Split", &decoded.topology);
-                }
+                )));
             }
         }
-        None
+        DecodeOutcome::Ran
     }
 }

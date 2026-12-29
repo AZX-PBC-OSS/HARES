@@ -241,10 +241,10 @@ impl MultiHeadCheckpointState {
                 &format!("{label}.last_delivery_q_w"),
                 head.last_delivery_q_w,
             )?;
-            check_finite_non_negative(
+            check_finite(
                 owner,
                 &format!("{label}.last_thermal_output_w"),
-                head.last_thermal_output_w.abs(),
+                head.last_thermal_output_w,
             )?;
             check_finite_non_positive(
                 owner,
@@ -421,7 +421,11 @@ impl MultiHeadCheckpointState {
         }
         let has_flow = self.last_electric_w != 0.0
             || self.last_reactive_var != 0.0
-            || self.last_thermal_output_w.is_some_and(|value| value != 0.0);
+            || self.last_thermal_output_w.is_some_and(|value| value != 0.0)
+            || self
+                .last_sensible_cooling_w
+                .is_some_and(|value| value != 0.0)
+            || self.last_latent_cooling_w.is_some_and(|value| value != 0.0);
         if self.last_operating_mode.is_active() && !has_flow {
             return Err(HaresError::Equipment(format!(
                 "Multi Head Mini Split '{owner}' checkpoint: active mode {:?} with zero flows",
@@ -445,6 +449,55 @@ impl MultiHeadCheckpointState {
                 return Err(HaresError::Equipment(format!(
                     "Multi Head Mini Split '{owner}' checkpoint: negative thermal output {thermal} W contradicts mode {:?}",
                     self.last_operating_mode
+                )));
+            }
+        }
+
+        let mode = self.last_operating_mode;
+        for (index, head) in self.heads.iter().enumerate() {
+            let label = format!("heads[{index}] ('{}')", expected_topology[index].1);
+            if head.last_thermal_output_w > 0.0 && !mode.is_heating_variant() {
+                return Err(HaresError::Equipment(format!(
+                    "Multi Head Mini Split '{owner}' checkpoint: {label} positive thermal output {} W contradicts mode {mode:?}",
+                    head.last_thermal_output_w
+                )));
+            }
+            if head.last_thermal_output_w < 0.0 && !mode.is_cooling_variant() {
+                return Err(HaresError::Equipment(format!(
+                    "Multi Head Mini Split '{owner}' checkpoint: {label} negative thermal output {} W contradicts mode {mode:?}",
+                    head.last_thermal_output_w
+                )));
+            }
+            if mode != OperatingMode::Cooling {
+                for (name, value) in [
+                    ("last_sensible_cooling_w", head.last_sensible_cooling_w),
+                    (
+                        "last_coil_sensible_cooling_w",
+                        head.last_coil_sensible_cooling_w,
+                    ),
+                    ("last_latent_cooling_w", head.last_latent_cooling_w),
+                ] {
+                    if value != 0.0 {
+                        return Err(HaresError::Equipment(format!(
+                            "Multi Head Mini Split '{owner}' checkpoint: {label} cooling channel {name} {value} W must be zero outside Cooling mode {mode:?}"
+                        )));
+                    }
+                }
+            }
+            let head_has_flow = head.last_electric_w != 0.0
+                || head.last_reactive_var != 0.0
+                || head.last_thermal_output_w != 0.0
+                || head.last_sensible_cooling_w != 0.0
+                || head.last_coil_sensible_cooling_w != 0.0
+                || head.last_latent_cooling_w != 0.0;
+            if mode == OperatingMode::Off && head_has_flow {
+                return Err(HaresError::Equipment(format!(
+                    "Multi Head Mini Split '{owner}' checkpoint: {label} Off mode with nonzero flows (electric={} W, reactive={} var, thermal={} W, sensible={} W, latent={} W)",
+                    head.last_electric_w,
+                    head.last_reactive_var,
+                    head.last_thermal_output_w,
+                    head.last_sensible_cooling_w,
+                    head.last_latent_cooling_w
                 )));
             }
         }

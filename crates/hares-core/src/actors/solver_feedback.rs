@@ -80,10 +80,6 @@ struct PendingIdealCapacity {
 pub struct SolverFeedbackActor {
     /// Pre-allocated buffer for pending ideal capacity dispatches.
     pending: Vec<PendingIdealCapacity>,
-    /// Per-zone preview entries parallel to the zone-scoped `pending` entries
-    /// (scalar entries contribute none). Contiguous per equipment because
-    /// `collect_and_solve` iterates equipment in index order.
-    pending_previews: Vec<IdealZonePreview>,
     /// Pre-cached dispatch targets indexed by equipment position.
     /// Set once at init via `set_dispatch_targets()`, avoids per-step name cloning.
     dispatch_targets: Vec<DispatchTarget>,
@@ -110,7 +106,6 @@ impl SolverFeedbackActor {
     pub fn new() -> Self {
         Self {
             pending: Vec::with_capacity(4),
-            pending_previews: Vec::with_capacity(4),
             dispatch_targets: Vec::new(),
             sequential_delivery_scales: Vec::new(),
             requests: Vec::with_capacity(4),
@@ -136,17 +131,9 @@ impl SolverFeedbackActor {
 
     fn clear_pending(&mut self) {
         self.pending.clear();
-        self.pending_previews.clear();
     }
 
     fn push_pending(&mut self, entry: PendingIdealCapacity) {
-        if let Some(zone) = entry.zone {
-            self.pending_previews.push(IdealZonePreview {
-                zone,
-                target_c: entry.target_c,
-                solved_capacity_w: entry.capacity_w,
-            });
-        }
         self.pending.push(entry);
     }
 
@@ -388,7 +375,6 @@ impl SolverFeedbackActor {
         env: &EnvironmentState,
         is_indoor_hvac: &[bool],
     ) -> bool {
-        let mut preview_base = 0usize;
         let mut start = 0usize;
         while start < self.pending.len() {
             let idx = self.pending[start].equipment_index;
@@ -400,8 +386,17 @@ impl SolverFeedbackActor {
             let zone_scoped = run.iter().all(|entry| entry.zone.is_some());
             if is_indoor_hvac.get(idx).copied().unwrap_or(false) {
                 if zone_scoped {
-                    let previews = &self.pending_previews[preview_base..preview_base + run.len()];
-                    if equipment[idx].ideal_capacities_have_delivery(env, previews) {
+                    let previews: Vec<IdealZonePreview> = run
+                        .iter()
+                        .filter_map(|entry| {
+                            entry.zone.map(|zone| IdealZonePreview {
+                                zone,
+                                target_c: entry.target_c,
+                                solved_capacity_w: entry.capacity_w,
+                            })
+                        })
+                        .collect();
+                    if equipment[idx].ideal_capacities_have_delivery(env, &previews) {
                         return true;
                     }
                 } else if run.iter().any(|entry| {
@@ -414,9 +409,6 @@ impl SolverFeedbackActor {
                     return true;
                 }
             }
-            if zone_scoped {
-                preview_base += run.len();
-            }
             start = end;
         }
         false
@@ -427,7 +419,6 @@ impl SolverFeedbackActor {
     /// Used by the pipeline's reconciliation path, which has already run the
     /// step's main pass and must dispatch only the re-solved capacities.
     pub fn decide_ideal_capacities_only(&mut self, out: &mut Vec<DispatchRequest>) {
-        self.pending_previews.clear();
         for entry in self.pending.drain(..) {
             let Some(target) = self.dispatch_targets.get(entry.equipment_index) else {
                 tracing::warn!(
@@ -645,6 +636,7 @@ mod tests {
         band: Option<(ZoneId, f64, f64)>,
         axes: Option<hares_types::ThermostatAxes>,
         targets: Vec<IdealTarget>,
+        expected_solved: Vec<(ZoneId, f64, f64)>,
     }
 
     impl MockIdealEquipment {
@@ -674,6 +666,7 @@ mod tests {
                 band,
                 axes: None,
                 targets: Vec::new(),
+                expected_solved: Vec::new(),
             }
         }
 
@@ -686,6 +679,16 @@ mod tests {
             let mut equipment = Self::new(name, None, None);
             equipment.descriptor.zone = None;
             equipment.targets = targets;
+            equipment
+        }
+
+        fn multi_target_with_expected(
+            name: &str,
+            targets: Vec<IdealTarget>,
+            expected_solved: Vec<(ZoneId, f64, f64)>,
+        ) -> Self {
+            let mut equipment = Self::multi_target(name, targets);
+            equipment.expected_solved = expected_solved;
             equipment
         }
     }
@@ -782,18 +785,48 @@ mod tests {
             out.extend_from_slice(&self.targets);
         }
 
+        fn ideal_capacity_has_delivery(
+            &self,
+            _env: &EnvironmentState,
+            target_c: f64,
+            solved_capacity_w: f64,
+        ) -> bool {
+            self.target.is_some_and(|(_, expected_target_c)| {
+                expected_target_c == target_c && solved_capacity_w.abs() > 1.0
+            })
+        }
+
         fn ideal_capacities_have_delivery(
             &self,
             _env: &EnvironmentState,
             solved: &[IdealZonePreview],
         ) -> bool {
             !self.targets.is_empty()
-                && solved.len() == self.targets.len()
-                && solved.iter().all(|entry| {
-                    self.targets.iter().any(|target| {
-                        target.zone == entry.zone && target.target_c == entry.target_c
+                && solved.len() == self.expected_solved.len()
+                && self
+                    .expected_solved
+                    .iter()
+                    .all(|&(zone, target_c, expected_capacity)| {
+                        let Some(target) = self
+                            .targets
+                            .iter()
+                            .find(|target| target.zone == zone && target.target_c == target_c)
+                        else {
+                            return false;
+                        };
+                        let expected_sign_ok = match target.axis {
+                            ThermostatAxis::Heating => expected_capacity > 0.0,
+                            ThermostatAxis::Cooling => expected_capacity < 0.0,
+                        };
+                        expected_sign_ok
+                            && solved.iter().any(|entry| {
+                                entry.zone == zone
+                                    && entry.target_c == target_c
+                                    && (entry.solved_capacity_w - expected_capacity).abs() < 1e-9
+                                    && entry.solved_capacity_w.signum()
+                                        == expected_capacity.signum()
+                            })
                     })
-                })
         }
     }
 
@@ -1193,8 +1226,10 @@ mod tests {
                 axis: ThermostatAxis::Cooling,
             },
         ];
-        let equipment: Vec<Box<dyn Equipment>> =
-            vec![Box::new(MockIdealEquipment::multi_target("MSHP", targets))];
+        let expected = vec![(ZoneId(1), 21.0, 900.0), (ZoneId(2), 25.0, -600.0)];
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(
+            MockIdealEquipment::multi_target_with_expected("MSHP", targets, expected),
+        )];
         let mut actor = SolverFeedbackActor::new();
         actor.push_pending(PendingIdealCapacity {
             equipment_index: 0,
@@ -1214,6 +1249,154 @@ mod tests {
             actor.any_indoor_hvac_will_deliver(&equipment, &env, &[true]),
             "the multi-target preview must receive both zones' solved capacities together"
         );
+    }
+
+    #[test]
+    fn multi_target_delivery_preview_uses_capacities_from_the_joint_collect_solve() {
+        let env = two_zone_env();
+        let mut solver = two_zone_solver(&env, true);
+        prepare_two_zone_solver(&mut solver, &env);
+        let targets = vec![
+            IdealTarget {
+                zone: ZoneId(1),
+                target_c: 21.0,
+                axis: ThermostatAxis::Heating,
+            },
+            IdealTarget {
+                zone: ZoneId(2),
+                target_c: 19.0,
+                axis: ThermostatAxis::Cooling,
+            },
+        ];
+        let requests = vec![
+            IdealCapacityRequest {
+                zone: ZoneId(1),
+                target: IdealCapacityTarget::Heating(21.0),
+            },
+            IdealCapacityRequest {
+                zone: ZoneId(2),
+                target: IdealCapacityTarget::Cooling(19.0),
+            },
+        ];
+        let mut reference = solver.clone();
+        let mut solved = Vec::new();
+        reference
+            .solve_ideal_capacities_for_targets(&requests, &mut solved)
+            .expect("the reference joint solve succeeds");
+        assert_eq!(solved.len(), 2);
+        let expected: Vec<(ZoneId, f64, f64)> = targets
+            .iter()
+            .map(|target| {
+                let capacity = solved
+                    .iter()
+                    .find(|(zone, _)| *zone == target.zone)
+                    .map(|(_, capacity)| *capacity)
+                    .expect("the joint solve returns every requested zone");
+                match target.axis {
+                    ThermostatAxis::Heating => {
+                        assert!(
+                            capacity > 1.0,
+                            "heating solved capacity must be positive: {capacity}"
+                        );
+                    }
+                    ThermostatAxis::Cooling => {
+                        assert!(
+                            capacity < -1.0,
+                            "cooling solved capacity must be negative: {capacity}"
+                        );
+                    }
+                }
+                (target.zone, target.target_c, capacity)
+            })
+            .collect();
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(
+            MockIdealEquipment::multi_target_with_expected("MSHP", targets, expected),
+        )];
+        let mut actor = SolverFeedbackActor::new();
+        actor
+            .collect_ideal_capacities_only(&equipment, &mut solver)
+            .expect("the joint collect solve succeeds");
+        assert_eq!(actor.pending.len(), 2);
+        assert!(
+            actor.any_indoor_hvac_will_deliver(&equipment, &env, &[true]),
+            "the preview must carry the capacities from the joint collect solve"
+        );
+    }
+
+    #[test]
+    fn delivery_preview_handles_mixed_scalar_and_multi_target_equipment() {
+        let env = two_zone_env();
+        let make_equipment = || -> Vec<Box<dyn Equipment>> {
+            let targets = vec![
+                IdealTarget {
+                    zone: ZoneId(1),
+                    target_c: 21.0,
+                    axis: ThermostatAxis::Heating,
+                },
+                IdealTarget {
+                    zone: ZoneId(2),
+                    target_c: 25.0,
+                    axis: ThermostatAxis::Cooling,
+                },
+            ];
+            let expected = vec![(ZoneId(1), 21.0, 900.0), (ZoneId(2), 25.0, -600.0)];
+            vec![
+                Box::new(MockIdealEquipment::new(
+                    "Scalar",
+                    Some((ZoneId(1), 20.0)),
+                    None,
+                )),
+                Box::new(MockIdealEquipment::multi_target_with_expected(
+                    "MSHP", targets, expected,
+                )),
+            ]
+        };
+        let pending_scalar = PendingIdealCapacity {
+            equipment_index: 0,
+            zone: None,
+            target_c: 20.0,
+            capacity_w: 500.0,
+            degraded: false,
+        };
+        let pending_multi_heat = PendingIdealCapacity {
+            equipment_index: 1,
+            zone: Some(ZoneId(1)),
+            target_c: 21.0,
+            capacity_w: 900.0,
+            degraded: false,
+        };
+        let pending_multi_cool = PendingIdealCapacity {
+            equipment_index: 1,
+            zone: Some(ZoneId(2)),
+            target_c: 25.0,
+            capacity_w: -600.0,
+            degraded: false,
+        };
+        for scalar_first in [false, true] {
+            let equipment = make_equipment();
+            let mut actor = SolverFeedbackActor::new();
+            if scalar_first {
+                actor.push_pending(pending_scalar);
+                actor.push_pending(pending_multi_heat);
+                actor.push_pending(pending_multi_cool);
+            } else {
+                actor.push_pending(pending_multi_heat);
+                actor.push_pending(pending_multi_cool);
+                actor.push_pending(pending_scalar);
+            }
+            assert!(
+                actor.any_indoor_hvac_will_deliver(&equipment, &env, &[true, true]),
+                "scalar_first={scalar_first}: mixed scalar and multi-target previews must both deliver"
+            );
+            assert!(
+                actor.any_indoor_hvac_will_deliver(&equipment, &env, &[true, false]),
+                "scalar_first={scalar_first}: the scalar unit's delivery must be visible"
+            );
+            assert!(
+                actor.any_indoor_hvac_will_deliver(&equipment, &env, &[false, true]),
+                "scalar_first={scalar_first}: the multi-target unit's delivery must be visible"
+            );
+        }
     }
 
     #[test]

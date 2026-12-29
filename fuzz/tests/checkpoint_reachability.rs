@@ -9,8 +9,8 @@
 
 use arbitrary::Arbitrary;
 use hares_fuzz::checkpoint::{
-    CheckpointFrame, CheckpointProbe, PROBE_VERSION, crc_frame, fleet_snapshot_frame,
-    versioned_crc_frame,
+    CheckpointFrame, CheckpointProbe, DecodeOutcome, PROBE_VERSION, crc_frame,
+    fleet_snapshot_frame, versioned_crc_frame,
 };
 use hares_types::{EquipmentId, HaresError};
 
@@ -189,12 +189,12 @@ fn raw_json_bytes_never_panic_the_gated_decoder() {
 /// decoder's accept path instead of stopping at the checksum.
 #[test]
 fn framed_fleet_snapshot_reaches_the_postcard_decoder() {
-    let err = hares_fuzz::checkpoint::decode(
+    let DecodeOutcome::FleetSnapshot(Err(err)) = hares_fuzz::checkpoint::decode(
         CheckpointFrame::FramedFleetSnapshot,
         b"not a fleet payload",
-    )
-    .expect("the fleet arm returns its decoder outcome")
-    .expect_err("arbitrary payload bytes cannot decode into a fleet snapshot");
+    ) else {
+        panic!("the fleet arm must return its typed decoder error");
+    };
     let hares_fleet::FleetError::MalformedSnapshot { message } = err else {
         panic!("expected a malformed-frame error, got: {err:?}");
     };
@@ -237,9 +237,11 @@ fn raw_fleet_snapshot_bytes_never_panic() {
         (&[0xFF; 64], "frame magic"),
         (&[0u8; 56], "frame magic"),
     ] {
-        let err = hares_fuzz::checkpoint::decode(CheckpointFrame::RawFleetSnapshot, payload)
-            .expect("the fleet arm returns its decoder outcome")
-            .expect_err("arbitrary bytes cannot decode into a fleet snapshot");
+        let DecodeOutcome::FleetSnapshot(Err(err)) =
+            hares_fuzz::checkpoint::decode(CheckpointFrame::RawFleetSnapshot, payload)
+        else {
+            panic!("the raw fleet arm must return its typed decoder error");
+        };
         let hares_fleet::FleetError::MalformedSnapshot { message } = err else {
             panic!("expected a malformed-frame error, got: {err:?}");
         };
@@ -302,9 +304,10 @@ fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
         matches!(frame, CheckpointFrame::FramedFleetSnapshot),
         "got {frame:?}"
     );
-    let err = hares_fuzz::checkpoint::decode(frame, payload)
-        .expect("the fleet arm returns its decoder outcome")
-        .expect_err("the fleet seed's arbitrary payload cannot decode");
+    let DecodeOutcome::FleetSnapshot(Err(err)) = hares_fuzz::checkpoint::decode(frame, payload)
+    else {
+        panic!("the fleet seed must return a typed decoder error");
+    };
     let hares_fleet::FleetError::MalformedSnapshot { message } = err else {
         panic!("expected a malformed-frame error, got: {err:?}");
     };
@@ -323,12 +326,17 @@ fn committed_seeds_select_their_variant_and_reach_the_inner_decoder() {
         matches!(frame, CheckpointFrame::FramedMultiHeadCheckpoint),
         "got {frame:?}"
     );
-    let framed = versioned_crc_frame(payload, hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION);
-    let decoded = load_multi_head_checkpoint(&framed)
-        .expect("the committed multi-head seed must pass the version and CRC gates");
-    decoded
-        .validate("Multi Head Mini Split", &decoded.topology)
-        .expect("the committed multi-head seed must validate");
+    let decoded = match hares_fuzz::checkpoint::decode(frame, payload) {
+        DecodeOutcome::MultiHeadCheckpoint(result) => (*result).expect(
+            "the committed multi-head seed must decode and validate through the multi-head arm",
+        ),
+        other => panic!("expected the multi-head arm outcome, got {other:?}"),
+    };
+    assert_eq!(
+        decoded.topology.len(),
+        2,
+        "the committed seed carries the two-head fixture topology"
+    );
 }
 
 fn load_multi_head_checkpoint(
@@ -344,17 +352,20 @@ fn load_multi_head_checkpoint(
 
 #[test]
 fn multi_head_checkpoint_frame_round_trips_and_rejects_malformed_payloads() {
-    use hares_equipment::hvac::multi_head::checkpoint::MultiHeadCheckpointState;
-
-    let (_, payload) = split_seed(include_bytes!(
+    let (frame, payload) = split_seed(include_bytes!(
         "../corpus/checkpoint_decode/multi_head_checkpoint"
     ));
+    assert!(
+        matches!(frame, CheckpointFrame::FramedMultiHeadCheckpoint),
+        "got {frame:?}"
+    );
+    let decoded = match hares_fuzz::checkpoint::decode(frame, payload) {
+        DecodeOutcome::MultiHeadCheckpoint(result) => {
+            (*result).expect("the valid seed must decode and validate through the multi-head arm")
+        }
+        other => panic!("expected the multi-head arm outcome, got {other:?}"),
+    };
     let framed = versioned_crc_frame(payload, hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION);
-    let decoded: MultiHeadCheckpointState =
-        load_multi_head_checkpoint(&framed).expect("valid seed decodes");
-    decoded
-        .validate("Multi Head Mini Split", &decoded.topology)
-        .expect("valid seed validates");
     let reencoded = hares_equipment::try_save_versioned(
         &decoded,
         hares_equipment::MULTI_HEAD_MSHP_CHECKPOINT_VERSION,
@@ -376,9 +387,11 @@ fn multi_head_checkpoint_frame_round_trips_and_rejects_malformed_payloads() {
         load_multi_head_checkpoint(&malformed).expect_err("an unterminated varint cannot decode");
     assert!(matches!(err, HaresError::Equipment(_)), "got: {err:?}");
     assert!(
-        hares_fuzz::checkpoint::decode(CheckpointFrame::FramedMultiHeadCheckpoint, &[0xFF; 8])
-            .is_none(),
-        "the multi-head arm discards its decoder error and returns None"
+        matches!(
+            hares_fuzz::checkpoint::decode(CheckpointFrame::FramedMultiHeadCheckpoint, &[0xFF; 8]),
+            DecodeOutcome::MultiHeadCheckpoint(result) if (*result).is_err()
+        ),
+        "the multi-head arm reports its framed decoder error"
     );
 
     // A flipped CRC byte is rejected at the integrity gate before decoding.

@@ -1872,19 +1872,26 @@ mod tests {
     #[test]
     fn fleet_mode_widens_enum_labels_across_heterogeneous_homes() {
         let key = 0_i64;
-        let cases: [(bool, f64, f64, f64); 3] = [
-            (false, 6.0, 3.0, 6.0),
-            (true, 6.0, 3.0, 6.0),
-            (true, 7.0, 4.0, 7.0),
+        let cases: [(bool, f64, f64, f64, f64, f64); 4] = [
+            (false, 1.0, 2.0, 6.0, 3.0, 6.0),
+            (true, 1.0, 2.0, 6.0, 3.0, 6.0),
+            (true, 1.0, 2.0, 7.0, 4.0, 7.0),
+            (false, 2.0, 1.0, 6.0, 3.0, 3.0),
         ];
-        for (wide_first, wide_code, narrow_code, expected) in cases {
+        for (wide_first, narrow_weight, wide_weight, wide_code, narrow_code, expected) in cases {
             let wide = vec![enum_field("Speed (-)", 8)];
             let narrow = vec![enum_field("Speed (-)", 5)];
             let mut fold = default_fold();
             let homes: [(Vec<Field>, f64, f64); 2] = if wide_first {
-                [(wide, 2.0, wide_code), (narrow, 1.0, narrow_code)]
+                [
+                    (wide, wide_weight, wide_code),
+                    (narrow, narrow_weight, narrow_code),
+                ]
             } else {
-                [(narrow, 1.0, narrow_code), (wide, 2.0, wide_code)]
+                [
+                    (narrow, narrow_weight, narrow_code),
+                    (wide, wide_weight, wide_code),
+                ]
             };
             for (index, (fields, weight, code)) in homes.iter().enumerate() {
                 let mut table = BTreeMap::new();
@@ -1896,7 +1903,7 @@ mod tests {
             assert_eq!(
                 column(&aggregate, 1)[0].unwrap().to_bits(),
                 expected.to_bits(),
-                "wide_first={wide_first}: the wider stage code must survive the fold"
+                "wide_first={wide_first}, narrow_weight={narrow_weight}, wide_weight={wide_weight}: the weighted stage vote must survive widening"
             );
             assert_eq!(
                 aggregate

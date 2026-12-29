@@ -26,13 +26,12 @@ use crate::hvac::heat_pump::defrost::{
 use crate::hvac::helpers::lookup_zone;
 use crate::hvac::reactive::{FAN_MOTOR_ZIP, secondary_motor_real_multiplier, secondary_motor_zip};
 use crate::hvac::thermostat::{
-    RuntimeSetpointOverride, ThermalSetpoints, ThermostatFsm, ThermostatMode,
+    DrSetpoint, RuntimeSetpointOverride, ThermalSetpoints, ThermostatFsm, ThermostatMode,
 };
 use crate::{
     Equipment, EquipmentConfig, EquipmentRegistry, ThermostatSetpointState, load_versioned,
     try_save_versioned,
 };
-use hares_physics::constants::{COOLING_DISABLED_SETPOINT_C, HEATING_DISABLED_SETPOINT_C};
 use hares_physics::psychrometrics::{humidity_ratio_from_twb, zone_wet_bulb_c};
 use hares_physics::zip::PowerFactorCache;
 use hares_types::{
@@ -722,28 +721,11 @@ impl MultiHeadMiniSplit {
             return None;
         }
         let fsm = &self.heads[idx].thermostat;
-        let scheduled = fsm
-            .static_setpoints
-            .with_schedule_override(fsm.schedule_setpoints);
-        let explicit = fsm.runtime_setpoints;
-        let heating_base = explicit
-            .and_then(|runtime| runtime.heating_c)
-            .unwrap_or(scheduled.heating_c);
-        let cooling_base = explicit
-            .and_then(|runtime| runtime.cooling_c)
-            .unwrap_or(scheduled.cooling_c);
+        let state = self.head_thermostat_setpoint_state(&self.heads[idx]);
         Some(RuntimeSetpointOverride {
-            heating_c: Some(if heating_base == HEATING_DISABLED_SETPOINT_C {
-                heating_base
-            } else {
-                heating_base + self.dr_heating_offset_c()
-            }),
-            cooling_c: Some(if cooling_base == COOLING_DISABLED_SETPOINT_C {
-                cooling_base
-            } else {
-                cooling_base + self.dr_cooling_offset_c()
-            }),
-            deadband_c: explicit.and_then(|runtime| runtime.deadband_c),
+            heating_c: state.runtime_heating_c,
+            cooling_c: state.runtime_cooling_c,
+            deadband_c: fsm.runtime_setpoints.and_then(|runtime| runtime.deadband_c),
         })
     }
 
@@ -982,49 +964,19 @@ impl MultiHeadMiniSplit {
 
     fn head_thermostat_setpoint_state(&self, head: &HeadRuntime) -> ThermostatSetpointState {
         let fsm = &head.thermostat;
-        let scheduled = fsm
-            .static_setpoints
-            .with_schedule_override(fsm.schedule_setpoints);
-        let explicit = fsm.runtime_setpoints.unwrap_or_default();
-        let offset_c = match self.dr_level {
-            DRLevel::Moderate => 1.0,
-            DRLevel::High => 2.0,
-            DRLevel::Critical => 3.0,
-            DRLevel::Normal | DRLevel::GridEmergency => 0.0,
-        };
-        let dr_active = matches!(
-            self.dr_level,
-            DRLevel::Moderate | DRLevel::High | DRLevel::Critical
+        let heating = fsm.setpoint_state(
+            ThermostatAxes::One(ThermostatAxis::Heating),
+            DrSetpoint::on_effective_tier(ThermostatAxis::Heating, self.dr_heating_offset_c()),
         );
-        let runtime_heating_c = if dr_active {
-            let base = explicit.heating_c.unwrap_or(scheduled.heating_c);
-            Some(if base == HEATING_DISABLED_SETPOINT_C {
-                base
-            } else {
-                base - offset_c
-            })
-        } else if self.dr_level == DRLevel::GridEmergency {
-            None
-        } else {
-            explicit.heating_c
-        };
-        let runtime_cooling_c = if dr_active {
-            let base = explicit.cooling_c.unwrap_or(scheduled.cooling_c);
-            Some(if base == COOLING_DISABLED_SETPOINT_C {
-                base
-            } else {
-                base + offset_c
-            })
-        } else if self.dr_level == DRLevel::GridEmergency {
-            None
-        } else {
-            explicit.cooling_c
-        };
+        let cooling = fsm.setpoint_state(
+            ThermostatAxes::One(ThermostatAxis::Cooling),
+            DrSetpoint::on_effective_tier(ThermostatAxis::Cooling, self.dr_cooling_offset_c()),
+        );
         ThermostatSetpointState {
-            scheduled_heating_c: Some(scheduled.heating_c),
-            scheduled_cooling_c: Some(scheduled.cooling_c),
-            runtime_heating_c,
-            runtime_cooling_c,
+            scheduled_heating_c: heating.scheduled_heating_c,
+            scheduled_cooling_c: cooling.scheduled_cooling_c,
+            runtime_heating_c: heating.runtime_heating_c,
+            runtime_cooling_c: cooling.runtime_cooling_c,
         }
     }
 
