@@ -18,6 +18,27 @@ use crate::Actor;
 use crate::dwelling::Result;
 use crate::dwelling::sequential_hvac::SequentialDeliveryScales;
 
+/// Maps one equipment's ideal targets to a typed solver request, preserving
+/// the band-first precedence and the thermostat-axis mapping shared by the
+/// joint and single-zone solver branches.
+fn typed_ideal_request(equipment: &dyn Equipment) -> Option<IdealCapacityRequest> {
+    if let Some((zone, heating_c, cooling_c)) = equipment.ideal_band_targets() {
+        return Some(IdealCapacityRequest::band(zone, heating_c, cooling_c));
+    }
+    equipment.ideal_target().map(|(zone, target_c)| {
+        let target = match equipment.thermostat_axes() {
+            Some(hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Heating)) => {
+                IdealCapacityTarget::Heating(target_c)
+            }
+            Some(hares_types::ThermostatAxes::One(hares_types::ThermostatAxis::Cooling)) => {
+                IdealCapacityTarget::Cooling(target_c)
+            }
+            _ => IdealCapacityTarget::Fixed(target_c),
+        };
+        IdealCapacityRequest { zone, target }
+    })
+}
+
 /// Actor that bridges the thermal solver back-solve to ideal-capacity equipment.
 ///
 /// Stored as a typed field on `Dwelling` (not in the generic `actors` Vec)
@@ -108,61 +129,43 @@ impl SolverFeedbackActor {
         self.request_equipment.clear();
         self.solved_capacities.clear();
         for (idx, eq) in equipment.iter().enumerate() {
-            if let Some((zone, heating_c, cooling_c)) = eq.ideal_band_targets() {
-                self.requests
-                    .push(IdealCapacityRequest::band(zone, heating_c, cooling_c));
-                self.request_equipment.push(idx);
-            } else if let Some((zone, target_c)) = eq.ideal_target() {
-                let target = match eq.thermostat_axes() {
-                    Some(hares_types::ThermostatAxes::One(
-                        hares_types::ThermostatAxis::Heating,
-                    )) => IdealCapacityTarget::Heating(target_c),
-                    Some(hares_types::ThermostatAxes::One(
-                        hares_types::ThermostatAxis::Cooling,
-                    )) => IdealCapacityTarget::Cooling(target_c),
-                    _ => IdealCapacityTarget::Fixed(target_c),
-                };
-                self.requests.push(IdealCapacityRequest { zone, target });
+            if let Some(request) = typed_ideal_request(eq.as_ref()) {
+                self.requests.push(request);
                 self.request_equipment.push(idx);
             }
         }
         let multi_zone_solve = solver.is_multi_zone();
         if !multi_zone_solve {
-            // Legacy single-zone fast path: preserve the untouched per-unit
-            // scalar solve bit-for-bit, including multiple units on the one
-            // zone with different targets (for example a staged backup).
+            // Single-zone fast path: per-unit ordering and target selection
+            // stay as before, while the typed directed solve skips roots the
+            // exact free-float projection proves non-delivering. Multiple
+            // units on the one zone with different targets (for example a
+            // staged backup) still each resolve through the scalar tail.
             self.requests.clear();
             self.request_equipment.clear();
             for (idx, eq) in equipment.iter().enumerate() {
-                let resolved = if let Some((zone, heating_c, cooling_c)) = eq.ideal_band_targets() {
-                    let q_heat = solver.solve_ideal_capacity_for_target(zone, heating_c);
-                    if q_heat > 0.0 {
-                        Some((heating_c, q_heat, zone))
-                    } else {
-                        let q_cool = solver.solve_ideal_capacity_for_target(zone, cooling_c);
-                        if q_cool < 0.0 {
-                            Some((cooling_c, q_cool, zone))
-                        } else {
-                            Some((heating_c, 0.0, zone))
-                        }
-                    }
-                } else {
-                    eq.ideal_target().map(|(zone, target_c)| {
-                        let solved_capacity_w =
-                            solver.solve_ideal_capacity_for_target(zone, target_c);
-                        (target_c, solved_capacity_w, zone)
-                    })
+                let Some(request) = typed_ideal_request(eq.as_ref()) else {
+                    continue;
                 };
-                if let Some((target_c, solved_capacity_w, zone)) = resolved {
-                    let scale = self
-                        .sequential_delivery_scales
-                        .get(idx)
-                        .copied()
-                        .map_or(1.0, |scales| scales.for_solved_capacity(solved_capacity_w));
-                    let capacity_w = solved_capacity_w * scale;
-                    let degraded = solver.zone_capacity_degraded(zone);
-                    self.pending.push((idx, target_c, capacity_w, degraded));
-                }
+                let solved_capacity_w =
+                    solver.solve_ideal_capacity_for_target_directed(request.zone, request.target);
+                let target_c = match request.target {
+                    IdealCapacityTarget::Band { cooling_c, .. } if solved_capacity_w < 0.0 => {
+                        cooling_c
+                    }
+                    IdealCapacityTarget::Band { heating_c, .. } => heating_c,
+                    IdealCapacityTarget::Heating(heating_c) => heating_c,
+                    IdealCapacityTarget::Cooling(cooling_c) => cooling_c,
+                    IdealCapacityTarget::Fixed(target_c) => target_c,
+                };
+                let scale = self
+                    .sequential_delivery_scales
+                    .get(idx)
+                    .copied()
+                    .map_or(1.0, |scales| scales.for_solved_capacity(solved_capacity_w));
+                let capacity_w = solved_capacity_w * scale;
+                let degraded = solver.zone_capacity_degraded(request.zone);
+                self.pending.push((idx, target_c, capacity_w, degraded));
             }
             return Ok(());
         }
@@ -442,6 +445,7 @@ mod tests {
         core_output: CoreOutput,
         target: Option<(ZoneId, f64)>,
         band: Option<(ZoneId, f64, f64)>,
+        axes: Option<hares_types::ThermostatAxes>,
     }
 
     impl MockIdealEquipment {
@@ -469,7 +473,13 @@ mod tests {
                 core_output: CoreOutput::default(),
                 target,
                 band,
+                axes: None,
             }
+        }
+
+        fn with_axes(mut self, axes: hares_types::ThermostatAxes) -> Self {
+            self.axes = Some(axes);
+            self
         }
     }
 
@@ -552,6 +562,10 @@ mod tests {
         fn ideal_band_targets(&self) -> Option<(ZoneId, f64, f64)> {
             self.band
         }
+
+        fn thermostat_axes(&self) -> Option<hares_types::ThermostatAxes> {
+            self.axes
+        }
     }
 
     fn single_zone_solver(env: &EnvironmentState) -> ThermalSolver {
@@ -620,6 +634,75 @@ mod tests {
             ..ThermalSolverConfig::new(ZoneId(1))
         };
         ThermalSolver::new(model, wiring, config, 60.0, env, 20.0).unwrap()
+    }
+
+    #[test]
+    fn single_zone_furnace_and_ac_skip_the_non_delivering_heating_root() {
+        use hares_types::{ThermostatAxes, ThermostatAxis};
+
+        let mut env = multi_zone_env();
+        env.zones[0].temperature_c = 26.0;
+        env.zones.push(hares_types::ZoneState {
+            id: ZoneId(2),
+            temperature_c: 26.0,
+            humidity_ratio: 0.008,
+            volume_m3: 200.0,
+        });
+        let mut solver = two_zone_solver(&env, false);
+        let ports = PortSlots {
+            thermal: vec![
+                hares_types::ThermalAccumulator::new(ZoneId(1)),
+                hares_types::ThermalAccumulator::new(ZoneId(2)),
+            ],
+            ..Default::default()
+        };
+        solver.prepare_inputs(&ports, &env).unwrap();
+        let mut reference = solver.clone();
+        let expected_ac = reference.solve_ideal_capacity_for_target(ZoneId(1), 25.0);
+
+        let furnace = MockIdealEquipment::new("furnace", Some((ZoneId(1), 21.0)), None)
+            .with_axes(ThermostatAxes::One(ThermostatAxis::Heating));
+        let ac = MockIdealEquipment::new("ac", Some((ZoneId(1), 25.0)), None)
+            .with_axes(ThermostatAxes::One(ThermostatAxis::Cooling));
+        let equipment: Vec<Box<dyn Equipment>> = vec![Box::new(furnace), Box::new(ac)];
+        let mut actor = SolverFeedbackActor::new();
+        actor.set_dispatch_targets(vec![
+            DispatchTarget::ByName(Arc::from("furnace")),
+            DispatchTarget::ByName(Arc::from("ac")),
+        ]);
+        actor.collect_and_solve(&equipment, &mut solver).unwrap();
+        let mut requests = Vec::new();
+        actor.decide(&env, &mut requests);
+        assert_eq!(requests.len(), 2, "both units keep their pending dispatch");
+        let capacity = |idx: usize| match &requests[idx].signal {
+            ControlSignal::IdealCapacity {
+                capacity_w,
+                degraded,
+            } => {
+                assert!(!*degraded);
+                *capacity_w
+            }
+            other => panic!("expected IdealCapacity, got {other:?}"),
+        };
+        assert_eq!(
+            capacity(0),
+            0.0,
+            "the furnace's heating root is proven non-delivering and dispatched as zero"
+        );
+        assert_eq!(
+            capacity(1).to_bits(),
+            expected_ac.to_bits(),
+            "the air conditioner's delivering cooling root must be unchanged bitwise"
+        );
+        assert_eq!(requests[0].priority, PriorityTier::Schedule);
+        assert_eq!(requests[1].priority, PriorityTier::Schedule);
+        #[cfg(feature = "profiling")]
+        {
+            let counters = solver.ideal_capacity_counters();
+            assert_eq!(counters.roots_skipped, 1);
+            assert_eq!(counters.roots_solved, 1);
+            assert_eq!(counters.free_float_projections, 1);
+        }
     }
 
     #[test]

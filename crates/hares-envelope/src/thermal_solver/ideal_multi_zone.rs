@@ -547,6 +547,42 @@ impl ThermalSolver {
             self.ideal_neutral_buf[pos] = non_port_w + non_hvac_w;
         }
 
+        let floor_count = self.config.floor_buoyancy_surfaces.len();
+        // Zero-extra-work all-inactive shortcut: with no fixed request, no
+        // floor-buoyancy surface, exactly-zero neutral buffers (bitwise), and
+        // every base temperature already inside its one-sided or band
+        // inactive region, the full active set starts empty, the first
+        // system solve returns the neutral buffers unchanged, and the success
+        // loop publishes zero for every request. Return that same result
+        // before paying for sensitivity responses or the active-set loop.
+        let all_inactive = floor_count == 0
+            && (0..request_count).all(|pos| self.ideal_neutral_buf[pos].to_bits() == 0)
+            && (0..request_count).all(|pos| {
+                let base_temp = self.ideal_base_temps[pos];
+                match self.ideal_target_kind[pos] {
+                    TARGET_KIND_HEATING => base_temp >= self.ideal_heat_bounds[pos],
+                    TARGET_KIND_COOLING => base_temp <= self.ideal_cool_bounds[pos],
+                    TARGET_KIND_BAND => {
+                        base_temp >= self.ideal_heat_bounds[pos]
+                            && base_temp <= self.ideal_cool_bounds[pos]
+                    }
+                    _ => false,
+                }
+            });
+        if all_inactive {
+            #[cfg(any(test, feature = "profiling"))]
+            {
+                self.ideal_capacity_counters.joint_early_returns += 1;
+            }
+            for pos in 0..request_count {
+                let zone = self.ideal_request_zones[pos];
+                self.last_good_capacity_w.insert(zone, 0.0);
+                self.ideal_capacity_failure_counts.remove(&zone);
+                out.push((zone, 0.0));
+            }
+            return Ok(());
+        }
+
         // Exact K x K sensitivity matrix through the combined operator.
         for col_pos in 0..request_count {
             let zone_idx = self.ideal_order[col_pos];
@@ -573,6 +609,10 @@ impl ThermalSolver {
                     detail: format!("sensitivity response failed: {err}"),
                 });
             }
+            #[cfg(any(test, feature = "profiling"))]
+            {
+                self.ideal_capacity_counters.joint_sensitivity_responses += 1;
+            }
             for row_pos in 0..request_count {
                 let row_zone_idx = self.ideal_order[row_pos];
                 let (_, _, output_idx) = self.zone_solve_indices[row_zone_idx];
@@ -597,7 +637,6 @@ impl ThermalSolver {
             self.ideal_response_buf = response;
         }
 
-        let floor_count = self.config.floor_buoyancy_surfaces.len();
         if floor_count > 0 {
             self.compute_ideal_floor_coefficients(request_count, floor_count)?;
             self.ideal_floor_flux.fill(0.0);

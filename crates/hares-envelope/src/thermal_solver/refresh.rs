@@ -131,6 +131,7 @@ impl ThermalSolver {
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
+            self.solve_scratch.invalidate_free_tail_cache();
             return Ok(true);
         }
         let no_current_port_gains = ports.thermal.iter().all(|thermal| {
@@ -144,6 +145,7 @@ impl ThermalSolver {
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
+            self.solve_scratch.invalidate_free_tail_cache();
             return Ok(true);
         }
         // Recompute the current non-HVAC port-only vector through the same
@@ -187,6 +189,7 @@ impl ThermalSolver {
             }
             self.late_non_hvac_port_input_delta.fill(0.0);
             self.shared_prefix_valid = false;
+            self.solve_scratch.invalidate_free_tail_cache();
             return Ok(true);
         }
 
@@ -233,6 +236,7 @@ impl ThermalSolver {
         }
         self.record_prepared_non_hvac_ports(ports);
         self.shared_prefix_valid = false;
+        self.solve_scratch.invalidate_free_tail_cache();
         Ok(true)
     }
 }
